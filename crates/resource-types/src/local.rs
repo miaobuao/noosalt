@@ -8,6 +8,8 @@ use crate::{LocalRecordId, LocalStoreId};
 pub enum LocalRecordPurpose {
     StoreCheck,
     FileOperation,
+    ControlFrontier,
+    ControlTransition,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -15,6 +17,8 @@ impl WireValue for LocalRecordPurpose {
         encoder.unsigned(match self {
             Self::StoreCheck => 0,
             Self::FileOperation => 1,
+            Self::ControlFrontier => 2,
+            Self::ControlTransition => 3,
         });
     }
 
@@ -22,6 +26,8 @@ impl WireValue for LocalRecordPurpose {
         match decoder.unsigned()? {
             0 => Ok(Self::StoreCheck),
             1 => Ok(Self::FileOperation),
+            2 => Ok(Self::ControlFrontier),
+            3 => Ok(Self::ControlTransition),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

@@ -1,8 +1,8 @@
 //! Deterministic file/directory metadata, access-control and key-distribution model,
 //! without network or storage IO or application-content semantics.
 //!
-//! Resource metadata uses canonical encoding; control transitions remain model
-//! values. Neither is an encrypted transport protocol. File roots are opaque:
+//! Resource metadata and control evidence share strict canonical encoding.
+//! Neither is an encrypted transport protocol. File roots are opaque:
 //! body/key availability, durable save and recoverable backup are not established.
 
 pub mod authority;
@@ -21,6 +21,6 @@ pub use control::{
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
-    Caller, FileWritePlan, Kernel, KeyPublication, PreparedAdmission, PreparedKeyDistribution,
-    ReadHandle, WorkDisposition,
+    Caller, ControlCheckpoint, ControlTransition, FileWritePlan, Kernel, KeyPublication,
+    PreparedAdmission, PreparedKeyDistribution, ReadHandle, WorkDisposition,
 };

@@ -1,6 +1,7 @@
+use resource_core::RuleError;
 use resource_core::authority::Role;
 use resource_core::files::ResourceMetadata;
-use resource_core::{Kernel, RuleError};
+use resource_service::ResourceSession;
 use resource_service::{FileOperationStage, IntentError};
 use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::*;
@@ -22,7 +23,7 @@ fn restore(source: FactId) -> FileWriteIntent {
 fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
-    let caller = alice.caller(&kernel);
+    let caller = alice.caller(kernel.kernel().unwrap());
     let mut service = service();
     let mut entropy = Entropy(0x60);
     let intent = FileWriteIntent::Create {
@@ -34,35 +35,54 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
         },
     };
     let submitted = service
-        .submit(&kernel, &caller, OPERATION, intent.clone(), &mut entropy)
+        .submit(
+            &mut kernel,
+            &caller,
+            OPERATION,
+            intent.clone(),
+            &mut entropy,
+        )
         .unwrap();
     assert_eq!(submitted.stage, FileOperationStage::Submitted);
     assert_eq!(submitted.request, intent.digest());
     let plan = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     let prepared = kernel
+        .kernel()
+        .unwrap()
         .prepare_file_plan_admission(&caller, plan, &alice.device)
         .unwrap();
     let fact = prepared.fact().clone();
     kernel.commit_admission(prepared).unwrap();
     let retried = service
-        .submit(&kernel, &caller, OPERATION, intent, &mut entropy)
+        .submit(&mut kernel, &caller, OPERATION, intent, &mut entropy)
         .unwrap();
     assert_eq!(retried.stage, FileOperationStage::Planned);
     assert_eq!(retried.request, submitted.request);
     let plan = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     assert_eq!(plan.fact(), &fact.body);
     let prepared = kernel
+        .kernel()
+        .unwrap()
         .prepare_file_plan_admission(&caller, plan, &alice.device)
         .unwrap();
     assert_eq!(prepared.fact(), &fact);
     assert_eq!(kernel.commit_admission(prepared), Ok(fact.id()));
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel
+        .kernel()
+        .unwrap()
+        .open_read(&caller, DOMAIN, RESOURCE)
+        .unwrap();
     assert_eq!(
-        kernel.file_history(&reader).unwrap().versions(),
+        kernel
+            .kernel()
+            .unwrap()
+            .file_history(&reader)
+            .unwrap()
+            .versions(),
         [fact.id()]
     );
     assert_eq!(
@@ -76,47 +96,61 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
 fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
-    let caller = alice.caller(&kernel);
-    let first = file(&kernel, &alice, vec![], 1);
-    let second = file(&kernel, &alice, vec![first.id()], 2);
+    let caller = alice.caller(kernel.kernel().unwrap());
+    let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
+    let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
     kernel.retain_history_candidate(&first).unwrap();
     kernel.retain_history_candidate(&second).unwrap();
     let mut service = service();
     let mut entropy = Entropy(0x60);
     let intent = restore(first.id());
     service
-        .submit(&kernel, &caller, OPERATION, intent.clone(), &mut entropy)
+        .submit(
+            &mut kernel,
+            &caller,
+            OPERATION,
+            intent.clone(),
+            &mut entropy,
+        )
         .unwrap();
     let fixed = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap()
         .fact()
         .clone();
     assert_eq!(fixed.parents.as_slice(), [second.id()]);
-    let late = file(&kernel, &alice, vec![second.id()], 3);
+    let late = file(kernel.kernel().unwrap(), &alice, vec![second.id()], 3);
     kernel.retain_history_candidate(&late).unwrap();
     service
-        .submit(&kernel, &caller, OPERATION, intent, &mut entropy)
+        .submit(&mut kernel, &caller, OPERATION, intent, &mut entropy)
         .unwrap();
     let plan = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     assert_eq!(plan.fact(), &fixed);
     let prepared = kernel
+        .kernel()
+        .unwrap()
         .prepare_file_plan_admission(&caller, plan, &alice.device)
         .unwrap();
     let restored = prepared.fact().clone();
     kernel.commit_admission(prepared).unwrap();
     let retry = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     let prepared = kernel
+        .kernel()
+        .unwrap()
         .prepare_file_plan_admission(&caller, retry, &alice.device)
         .unwrap();
     assert_eq!(prepared.fact(), &restored);
     kernel.commit_admission(prepared).unwrap();
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-    let history = kernel.file_history(&reader).unwrap();
+    let reader = kernel
+        .kernel()
+        .unwrap()
+        .open_read(&caller, DOMAIN, RESOURCE)
+        .unwrap();
+    let history = kernel.kernel().unwrap().file_history(&reader).unwrap();
     assert_eq!(history.versions().len(), 4);
     for version in [first.id(), second.id(), late.id(), restored.id()] {
         assert!(history.versions().contains(&version));
@@ -128,9 +162,9 @@ fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() 
 fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_history() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
-    let caller = alice.caller(&kernel);
-    let first = file(&kernel, &alice, vec![], 1);
-    let second = file(&kernel, &alice, vec![first.id()], 2);
+    let caller = alice.caller(kernel.kernel().unwrap());
+    let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
+    let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
     kernel.retain_history_candidate(&first).unwrap();
     kernel.retain_history_candidate(&second).unwrap();
     let mut service = service();
@@ -144,10 +178,10 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
         },
     };
     service
-        .submit(&kernel, &caller, OPERATION, save, &mut entropy)
+        .submit(&mut kernel, &caller, OPERATION, save, &mut entropy)
         .unwrap();
     let save_plan = service
-        .prepare(&kernel, &caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     assert_eq!(save_plan.fact().parents.as_slice(), [first.id()]);
     assert_eq!(save_plan.fact().profile, PROFILE);
@@ -161,7 +195,7 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     let restore_id = OperationId::from_bytes([2; 32]);
     service
         .submit(
-            &kernel,
+            &mut kernel,
             &caller,
             restore_id,
             restore(first.id()),
@@ -169,7 +203,7 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
         )
         .unwrap();
     let restore_plan = service
-        .prepare(&kernel, &caller, restore_id, &mut entropy)
+        .prepare(&mut kernel, &caller, restore_id, &mut entropy)
         .unwrap();
     assert_eq!(restore_plan.fact().parents.as_slice(), [second.id()]);
     let ResourceMetadata::File(version) = &restore_plan.fact().metadata else {
@@ -178,18 +212,34 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     assert_eq!(version.root, ObjectId::from_bytes([1; 32]));
     assert_eq!(version.length, u64::MAX);
     assert_eq!(version.adopted_from, Some(first.id()));
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel
+        .kernel()
+        .unwrap()
+        .open_read(&caller, DOMAIN, RESOURCE)
+        .unwrap();
     assert_eq!(
-        kernel.file_history(&reader).unwrap().versions(),
+        kernel
+            .kernel()
+            .unwrap()
+            .file_history(&reader)
+            .unwrap()
+            .versions(),
         [first.id(), second.id()]
     );
     let prepared = kernel
+        .kernel()
+        .unwrap()
         .prepare_file_plan_admission(&caller, restore_plan, &alice.device)
         .unwrap();
     let restored = prepared.fact().id();
     kernel.commit_admission(prepared).unwrap();
     assert_eq!(
-        kernel.file_history(&reader).unwrap().versions(),
+        kernel
+            .kernel()
+            .unwrap()
+            .file_history(&reader)
+            .unwrap()
+            .versions(),
         [first.id(), second.id(), restored]
     );
 
@@ -202,10 +252,10 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     };
     let wrong_id = OperationId::from_bytes([3; 32]);
     service
-        .submit(&kernel, &caller, wrong_id, wrong_scope, &mut entropy)
+        .submit(&mut kernel, &caller, wrong_id, wrong_scope, &mut entropy)
         .unwrap();
     assert!(matches!(
-        service.prepare(&kernel, &caller, wrong_id, &mut entropy),
+        service.prepare(&mut kernel, &caller, wrong_id, &mut entropy),
         Err(IntentError::Rule(RuleError::WrongScope))
     ));
 }
@@ -225,16 +275,16 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
         vec![],
         1,
     );
-    let first = file(&kernel, &alice, vec![], 1);
+    let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     kernel.retain_history_candidate(&first).unwrap();
-    let alice_caller = alice.caller(&kernel);
-    let bob_caller = bob.caller(&kernel);
+    let alice_caller = alice.caller(kernel.kernel().unwrap());
+    let bob_caller = bob.caller(kernel.kernel().unwrap());
     let mut service = service();
     let mut entropy = Entropy(0x60);
     let intent = restore(first.id());
     service
         .submit(
-            &kernel,
+            &mut kernel,
             &alice_caller,
             OPERATION,
             intent.clone(),
@@ -255,7 +305,7 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
     };
     assert_eq!(
         service.submit(
-            &kernel,
+            &mut kernel,
             &alice_caller,
             OPERATION,
             other_intent.clone(),
@@ -264,12 +314,24 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
         Err(IntentError::OperationConflict)
     );
     service
-        .submit(&kernel, &bob_caller, OPERATION, other_intent, &mut entropy)
+        .submit(
+            &mut kernel,
+            &bob_caller,
+            OPERATION,
+            other_intent,
+            &mut entropy,
+        )
         .unwrap();
     service
-        .prepare(&kernel, &alice_caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &alice_caller, OPERATION, &mut entropy)
         .unwrap();
-    let other = Kernel::new(&mut Entropy(0xf1)).unwrap();
+    let other = ResourceSession::create(
+        TestRepository::default(),
+        STORE,
+        store_key(),
+        &mut Entropy(0xf1),
+    )
+    .unwrap();
     assert_eq!(
         service.observe(&other, &alice_caller, OPERATION),
         Err(IntentError::Rule(RuleError::StaleGeneration))
@@ -288,17 +350,21 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
         Err(IntentError::Rule(RuleError::NotAuthorized))
     );
     assert!(matches!(
-        service.prepare(&kernel, &bob_caller, OPERATION, &mut entropy),
+        service.prepare(&mut kernel, &bob_caller, OPERATION, &mut entropy),
         Err(IntentError::Rule(RuleError::NotAuthorized))
     ));
     service
-        .submit(&kernel, &alice_caller, OPERATION, intent, &mut entropy)
+        .submit(&mut kernel, &alice_caller, OPERATION, intent, &mut entropy)
         .unwrap();
     let stale_plan = service
-        .prepare(&kernel, &alice_caller, OPERATION, &mut entropy)
+        .prepare(&mut kernel, &alice_caller, OPERATION, &mut entropy)
         .unwrap();
     assert!(matches!(
-        kernel.prepare_file_plan_admission(&alice_caller, stale_plan, &alice.device),
+        kernel.kernel().unwrap().prepare_file_plan_admission(
+            &alice_caller,
+            stale_plan,
+            &alice.device
+        ),
         Err(RuleError::StaleGeneration)
     ));
     kernel.lock().unwrap();
@@ -322,16 +388,16 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
 fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
-    let caller = alice.caller(&kernel);
-    let first = file(&kernel, &alice, vec![], 1);
+    let caller = alice.caller(kernel.kernel().unwrap());
+    let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let intent = restore(first.id());
     let mut service = service();
     let mut entropy = Entropy(0x60);
     service
-        .submit(&kernel, &caller, OPERATION, intent, &mut entropy)
+        .submit(&mut kernel, &caller, OPERATION, intent, &mut entropy)
         .unwrap();
     assert!(
-        matches!(service.prepare(&kernel, &caller, OPERATION, &mut entropy), Err(IntentError::Rule(RuleError::MissingFact(id))) if id == first.id())
+        matches!(service.prepare(&mut kernel, &caller, OPERATION, &mut entropy), Err(IntentError::Rule(RuleError::MissingFact(id))) if id == first.id())
     );
     assert_eq!(
         service.observe(&kernel, &caller, OPERATION).unwrap().stage,
@@ -346,13 +412,13 @@ fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
         },
     };
     assert_eq!(
-        service.submit(&kernel, &caller, OPERATION, conflicting, &mut entropy),
+        service.submit(&mut kernel, &caller, OPERATION, conflicting, &mut entropy),
         Err(IntentError::OperationConflict)
     );
     kernel.retain_history_candidate(&first).unwrap();
     assert_eq!(
         service
-            .prepare(&kernel, &caller, OPERATION, &mut entropy)
+            .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
             .unwrap()
             .fact()
             .parents

@@ -3,14 +3,13 @@ use std::collections::BTreeMap;
 use resource_core::files::{FileVersion, FileVersionProposal, ResourceFact, ResourceMetadata};
 use resource_core::repository::{Repository, StoredRecord};
 use resource_core::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError};
-use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
+use resource_crypto::{DeviceSigner, EntropySource};
 use resource_types::intent::FileWriteIntent;
 use resource_types::local::RecordRevision;
-use resource_types::{CanonicalSet, IntentDigest, LocalRecordId, LocalStoreId, OperationId};
+use resource_types::{CanonicalSet, IntentDigest, LocalRecordId, OperationId};
 
-use crate::IntentError;
 use crate::operation::FileOperation;
-use crate::store::OperationStore;
+use crate::{IntentError, ResourceSession};
 
 /// Durable workflow stages, not body/key availability or file-save receipts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -45,59 +44,33 @@ impl FileOperation {
 
 /// Retries are scoped to the authenticated device subject and operation ID.
 /// No operation state advances shared metadata; only the kernel can admit it.
-pub struct FileIntentService<R: Repository> {
-    store: OperationStore<R>,
+#[derive(Default)]
+pub struct FileIntentService {
     plans: BTreeMap<LocalRecordId, FileWritePlan>,
 }
 
-impl<R: Repository> FileIntentService<R> {
-    /// Requires an installation K_store already protected by its host.
-    pub fn create(
-        repository: R,
-        store: LocalStoreId,
-        key: LocalStoreKey,
-        entropy: &mut impl EntropySource,
-    ) -> Result<Self, IntentError> {
-        Ok(Self {
-            store: OperationStore::create(repository, store, key, entropy)?,
-            plans: BTreeMap::new(),
-        })
+impl FileIntentService {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Restores workflow data only. The host must restore control evidence and
-    /// invalidate old sessions before reopening resource services.
-    pub fn open(
-        repository: R,
-        store: LocalStoreId,
-        key: LocalStoreKey,
-    ) -> Result<Self, IntentError> {
-        Ok(Self {
-            store: OperationStore::open(repository, store, key)?,
-            plans: BTreeMap::new(),
-        })
-    }
-
-    pub fn recover(&mut self) -> Result<(), IntentError> {
+    /// Cached plans are process-local; replay always requires current qualification.
+    pub fn clear_plans(&mut self) {
         self.plans.clear();
-        self.store.recover()
-    }
-
-    /// Closing the unlocked workflow drops its K_store copy and live plans.
-    pub fn into_repository(self) -> R {
-        self.store.into_repository()
     }
 
     pub fn submit(
         &mut self,
-        kernel: &Kernel,
+        session: &mut ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
         intent: FileWriteIntent,
         entropy: &mut impl EntropySource,
     ) -> Result<FileOperationStatus, IntentError> {
+        let (kernel, store) = session.parts_mut()?;
         let subject = kernel.caller_subject(caller)?;
-        let key = self.store.operation_key(subject, id)?;
-        if let Some((operation, record)) = self.store.read_operation(key, subject, id)? {
+        let key = FileOperation::key(store, subject, id)?;
+        if let Some((operation, record)) = FileOperation::load(store, key, subject, id)? {
             Self::check_access(kernel, caller, &operation.intent)?;
             if operation.intent != intent {
                 return Err(IntentError::OperationConflict);
@@ -111,17 +84,18 @@ impl<R: Repository> FileIntentService<R> {
             intent,
             fact: None,
         };
-        self.store.write_operation(key, None, &operation, entropy)?;
+        operation.persist(store, key, None, entropy)?;
         Ok(operation.status(RecordRevision::FIRST))
     }
 
     pub fn observe(
         &self,
-        kernel: &Kernel,
+        session: &ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
     ) -> Result<FileOperationStatus, IntentError> {
-        let (operation, record) = self.load(kernel, caller, id)?;
+        let (kernel, _) = session.parts()?;
+        let (operation, record) = self.load(session, caller, id)?;
         Self::check_access(kernel, caller, &operation.intent)?;
         Ok(operation.status(record.revision))
     }
@@ -130,20 +104,22 @@ impl<R: Repository> FileIntentService<R> {
     /// Signing/admitting it separately rechecks the kernel's current generations.
     pub fn prepare(
         &mut self,
-        kernel: &Kernel,
+        session: &mut ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
         entropy: &mut impl EntropySource,
     ) -> Result<&FileWritePlan, IntentError> {
-        let (mut operation, record) = self.load(kernel, caller, id)?;
-        let key = self.store.operation_key(operation.subject, id)?;
+        let (kernel, store) = session.parts_mut()?;
+        let subject = kernel.caller_subject(caller)?;
+        let key = FileOperation::key(store, subject, id)?;
+        let (mut operation, record) =
+            FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)?;
         Self::check_access(kernel, caller, &operation.intent)?;
         if operation.fact.is_none() {
             let proposal = Self::resolve(kernel, caller, &operation.intent)?;
             let plan = kernel.plan_file_version(caller, &proposal)?;
             operation.fact = Some(plan.fact().clone());
-            self.store
-                .write_operation(key, Some(record.revision), &operation, entropy)?;
+            operation.persist(store, key, Some(record.revision), entropy)?;
             self.plans.insert(key, plan);
         }
         self.plans
@@ -154,11 +130,12 @@ impl<R: Repository> FileIntentService<R> {
     /// A controlled read of fixed data, never a recovered capability.
     pub fn fixed_fact(
         &self,
-        kernel: &Kernel,
+        session: &ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
     ) -> Result<ResourceFact, IntentError> {
-        let (operation, _) = self.load(kernel, caller, id)?;
+        let (kernel, _) = session.parts()?;
+        let (operation, _) = self.load(session, caller, id)?;
         Self::check_access(kernel, caller, &operation.intent)?;
         operation.fact.ok_or(IntentError::UnplannedOperation)
     }
@@ -167,26 +144,26 @@ impl<R: Repository> FileIntentService<R> {
     /// and legal ancestry without changing any fixed fact byte or policy.
     pub fn reauthorize(
         &self,
-        kernel: &Kernel,
+        session: &ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
         signer: &impl DeviceSigner,
     ) -> Result<PreparedAdmission, IntentError> {
-        let fact = self.fixed_fact(kernel, caller, id)?;
+        let (kernel, _) = session.parts()?;
+        let fact = self.fixed_fact(session, caller, id)?;
         Ok(kernel.prepare_fixed_file_admission(caller, &fact, signer)?)
     }
 
     fn load(
         &self,
-        kernel: &Kernel,
+        session: &ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
     ) -> Result<(FileOperation, StoredRecord), IntentError> {
+        let (kernel, store) = session.parts()?;
         let subject = kernel.caller_subject(caller)?;
-        let key = self.store.operation_key(subject, id)?;
-        self.store
-            .read_operation(key, subject, id)?
-            .ok_or(IntentError::UnknownOperation)
+        let key = FileOperation::key(store, subject, id)?;
+        FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)
     }
 
     fn resolve(

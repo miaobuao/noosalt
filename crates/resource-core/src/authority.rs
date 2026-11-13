@@ -5,14 +5,14 @@ use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, RecoverySigner, RecoverySigningPurpose, SigningDomain,
     verify_ed25519_signature,
 };
-use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
     ManagementKeyId, ObjectId, UserId,
 };
 
-use crate::control::{ControlAction, ModelValue, next};
+use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
 use crate::identity::VerifiedDevice;
 use crate::journal::Journal;
@@ -57,8 +57,8 @@ impl Role {
     }
 }
 
-impl ModelValue for Role {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for Role {
+    fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Owner => {
                 encoder.array(1);
@@ -78,6 +78,20 @@ impl ModelValue for Role {
                 encoder.array(1);
                 encoder.unsigned(3);
             }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, decoder.unsigned()?) {
+            (1, 0) => Ok(Self::Owner),
+            (3, 1) => Ok(Self::Manager {
+                editors: decoder.boolean()?,
+                viewers: decoder.boolean()?,
+            }),
+            (1, 2) => Ok(Self::Editor),
+            (1, 3) => Ok(Self::Viewer),
+            _ => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -113,8 +127,8 @@ impl DomainChange {
     }
 }
 
-impl ModelValue for DomainChange {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for DomainChange {
+    fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Seal => {
                 encoder.array(1);
@@ -123,30 +137,54 @@ impl ModelValue for DomainChange {
             Self::RotateSecret { distribution } => {
                 encoder.array(2);
                 encoder.unsigned(4);
-                distribution.encode_model(encoder);
+                distribution.encode(encoder);
             }
             Self::SetMember { user, role } => {
                 encoder.array(3);
                 encoder.unsigned(1);
                 user.encode(encoder);
                 match role {
-                    Some(role) => role.encode_model(encoder),
+                    Some(role) => role.encode(encoder),
                     None => encoder.null(),
                 }
             }
             Self::Handoff { manager, host } => {
                 encoder.array(3);
                 encoder.unsigned(2);
-                manager.encode_model(encoder);
-                host.encode_model(encoder);
+                manager.encode(encoder);
+                host.encode(encoder);
             }
             Self::TransferOwnership { to, manager, host } => {
                 encoder.array(4);
                 encoder.unsigned(3);
                 to.encode(encoder);
-                manager.encode_model(encoder);
-                host.encode_model(encoder);
+                manager.encode(encoder);
+                host.encode(encoder);
             }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, decoder.unsigned()?) {
+            (1, 0) => Ok(Self::Seal),
+            (3, 1) => Ok(Self::SetMember {
+                user: UserId::decode(decoder)?,
+                role: decoder.optional()?,
+            }),
+            (3, 2) => Ok(Self::Handoff {
+                manager: Appointment::decode(decoder)?,
+                host: DeviceRef::decode(decoder)?,
+            }),
+            (4, 3) => Ok(Self::TransferOwnership {
+                to: UserId::decode(decoder)?,
+                manager: Appointment::decode(decoder)?,
+                host: DeviceRef::decode(decoder)?,
+            }),
+            (2, 4) => Ok(Self::RotateSecret {
+                distribution: Box::new(KeyDistribution::decode(decoder)?),
+            }),
+            _ => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -165,11 +203,19 @@ impl ControlAction for DomainProposal {
     }
 }
 
-impl ModelValue for DomainProposal {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for DomainProposal {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
-        self.change.encode_model(encoder);
+        self.change.encode(encoder);
         self.seal.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            change: DomainChange::decode(decoder)?,
+            seal: CanonicalSet::decode(decoder)?,
+        })
     }
 }
 
@@ -213,15 +259,40 @@ impl DomainGenesis {
         encoder.array(6);
         SchemaVersion.encode(&mut encoder);
         self.domain.encode(&mut encoder);
-        self.owner.encode_model(&mut encoder);
-        self.manager.encode_model(&mut encoder);
-        self.host.encode_model(&mut encoder);
+        self.owner.encode(&mut encoder);
+        self.manager.encode(&mut encoder);
+        self.host.encode(&mut encoder);
         self.nonce.encode(&mut encoder);
         encoder.into_bytes()
     }
 
     pub fn id(&self) -> DomainControlId {
-        domain_id(&self.body_bytes(), &self.signature)
+        DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+}
+
+impl WireValue for DomainGenesis {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(6)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            domain: AccessDomainId::decode(&mut body)?,
+            owner: DeviceRef::decode(&mut body)?,
+            manager: Appointment::decode(&mut body)?,
+            host: DeviceRef::decode(&mut body)?,
+            nonce: IntentNonce::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 
@@ -255,14 +326,41 @@ impl DomainRecovery {
         self.owner.encode(&mut encoder);
         self.parents.encode(&mut encoder);
         self.selected.encode(&mut encoder);
-        self.manager.encode_model(&mut encoder);
-        self.host.encode_model(&mut encoder);
+        self.manager.encode(&mut encoder);
+        self.host.encode(&mut encoder);
         self.nonce.encode(&mut encoder);
         encoder.into_bytes()
     }
 
     pub fn id(&self) -> DomainControlId {
-        domain_id(&self.body_bytes(), &self.signature)
+        DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+}
+
+impl WireValue for DomainRecovery {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(8)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            domain: AccessDomainId::decode(&mut body)?,
+            owner: UserId::decode(&mut body)?,
+            parents: CanonicalSet::decode(&mut body)?,
+            selected: DomainControlId::decode(&mut body)?,
+            manager: Appointment::decode(&mut body)?,
+            host: DeviceRef::decode(&mut body)?,
+            nonce: IntentNonce::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 
@@ -346,6 +444,9 @@ impl Authority {
     }
     pub fn generation(&self) -> u64 {
         self.journal.generation()
+    }
+    pub(crate) fn management_suspended(&self) -> bool {
+        self.management_suspended
     }
     pub fn has_control(&self, id: DomainControlId) -> bool {
         self.journal.contains(id.object_id())
@@ -842,12 +943,4 @@ fn owner_of(state: &DomainState) -> UserId {
         .find(|(_, role)| **role == Role::Owner)
         .unwrap()
         .0
-}
-
-fn domain_id(body: &[u8], signature: &Ed25519Signature) -> DomainControlId {
-    let mut encoder = Encoder::default();
-    encoder.array(2);
-    encoder.bytes(body);
-    signature.encode(&mut encoder);
-    DomainControlId::from_object_id(ObjectId::for_stored_object(&encoder.into_bytes()))
 }

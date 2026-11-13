@@ -1,8 +1,14 @@
 use resource_core::Subject;
 use resource_core::files::{ResourceFact, ResourceMetadata};
-use resource_types::OperationId;
+use resource_core::repository::{Repository, StoredRecord};
+use resource_crypto::EntropySource;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::intent::FileWriteIntent;
+use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::{LocalRecordId, OperationId};
+
+use crate::IntentError;
+use crate::store::EncryptedStore;
 
 /// Persisted workflow data, deliberately excluding kernel capabilities and
 /// generations. The request and its fixed fact never change on a retry.
@@ -14,6 +20,53 @@ pub(crate) struct FileOperation {
 }
 
 impl FileOperation {
+    pub fn key(
+        store: &EncryptedStore<impl Repository>,
+        subject: Subject,
+        id: OperationId,
+    ) -> Result<LocalRecordId, IntentError> {
+        let mut locator = Encoder::default();
+        locator.array(3);
+        SchemaVersion.encode(&mut locator);
+        subject.encode(&mut locator);
+        id.encode(&mut locator);
+        store.record_key(LocalRecordPurpose::FileOperation, &locator.into_bytes())
+    }
+
+    pub fn load(
+        store: &EncryptedStore<impl Repository>,
+        key: LocalRecordId,
+        subject: Subject,
+        id: OperationId,
+    ) -> Result<Option<(Self, StoredRecord)>, IntentError> {
+        let Some((operation, record)) =
+            store.read::<Self>(key, LocalRecordPurpose::FileOperation)?
+        else {
+            return Ok(None);
+        };
+        if operation.subject != subject || operation.id != id {
+            return Err(IntentError::InvalidOperation);
+        }
+        Ok(Some((operation, record)))
+    }
+
+    pub fn persist(
+        &self,
+        store: &mut EncryptedStore<impl Repository>,
+        key: LocalRecordId,
+        expected: Option<RecordRevision>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        let write = store.prepare_write(
+            key,
+            LocalRecordPurpose::FileOperation,
+            expected,
+            self,
+            entropy,
+        )?;
+        store.commit(vec![write])
+    }
+
     fn consistent(&self) -> bool {
         let Some(fact) = &self.fact else {
             return true;

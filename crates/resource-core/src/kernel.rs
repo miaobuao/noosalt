@@ -7,7 +7,7 @@ use resource_types::codec::{Encoder, SchemaVersion, WireValue};
 use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserControlId, UserId};
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
-use crate::control::{ModelValue, next};
+use crate::control::next;
 use crate::files::{
     DirectoryView, LinearFileHistory, ResourceHistory, SignedResourceFact, ValidatedResourceFact,
 };
@@ -18,6 +18,8 @@ mod keys;
 pub use keys::{KeyPublication, PreparedKeyDistribution};
 mod files;
 pub use files::FileWritePlan;
+mod control;
+pub use control::{ControlCheckpoint, ControlTransition};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Generations {
@@ -170,6 +172,13 @@ impl Kernel {
     ) -> Result<(), RuleError> {
         self.check_caller(caller)?;
         if caller.subject != genesis.owner.subject || self.domains.contains_key(&genesis.domain) {
+            return Err(RuleError::InvalidChange);
+        }
+        self.install_domain(genesis)
+    }
+
+    fn install_domain(&mut self, genesis: &DomainGenesis) -> Result<(), RuleError> {
+        if self.domains.contains_key(&genesis.domain) {
             return Err(RuleError::InvalidChange);
         }
         let owner = self.current_bound(genesis.owner)?;
@@ -587,7 +596,7 @@ impl Kernel {
         SchemaVersion.encode(&mut encoder);
         encoder.bytes(&self.instance);
         encoder.unsigned(self.lock_generation);
-        subject.encode_model(&mut encoder);
+        subject.encode(&mut encoder);
         let bytes = encoder.into_bytes();
         let signature = signer.sign_device(DeviceSigningPurpose::LocalAuthentication, &bytes)?;
         verify_ed25519_signature(

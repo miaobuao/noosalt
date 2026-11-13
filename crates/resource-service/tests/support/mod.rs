@@ -1,18 +1,20 @@
-use std::cell::RefCell;
+#![allow(dead_code)]
+
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
 use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
-use resource_core::identity::{DeviceRegistration, Identity, UserGenesis};
+use resource_core::identity::{DeviceRegistration, UserGenesis};
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::*;
 use resource_crypto::{
-    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, LocalStoreKey,
-    ManagementSigningKey,
+    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey,
+    LocalStoreKey, ManagementSigningKey,
 };
 use resource_identity::RecoveryPhrase;
-use resource_service::FileIntentService;
+use resource_service::{FileIntentService, ResourceSession};
 use resource_types::control::ControlScope;
 use resource_types::*;
 
@@ -61,20 +63,14 @@ impl Repository for TestRepository {
     }
 }
 
-pub fn service() -> FileIntentService<TestRepository> {
-    FileIntentService::create(
-        TestRepository::default(),
-        STORE,
-        store_key(),
-        &mut Entropy(0x50),
-    )
-    .unwrap()
+pub fn service() -> FileIntentService {
+    FileIntentService::new()
 }
 
 pub const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0xa0; 32]);
 pub const RESOURCE: ResourceId = ResourceId::from_bytes([0xb0; 32]);
 pub const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc0; 32]);
-const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
+pub const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
 
 pub struct Entropy(pub u8);
 
@@ -89,7 +85,10 @@ impl EntropySource for Entropy {
 pub struct Actor {
     pub subject: Subject,
     pub device: DeviceSigningKey,
-    genesis: UserGenesis,
+    pub receiving: HpkeReceivingKey,
+    pub genesis: UserGenesis,
+    pub root: RecoveryPhrase,
+    pub manager: ManagementSigningKey,
 }
 
 impl Actor {
@@ -100,10 +99,11 @@ impl Actor {
         let manager =
             ManagementSigningKey::generate(ControlScope::User(root.user_id()), &mut entropy)
                 .unwrap();
+        let receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
         let registration = DeviceRegistration::sign(
             root.user_id(),
             EndpointId::from_bytes([seed; 32]),
-            [seed; 32],
+            receiving.public_key(),
             &device,
         )
         .unwrap();
@@ -121,7 +121,10 @@ impl Actor {
         Self {
             subject,
             device,
+            receiving,
             genesis,
+            root,
+            manager,
         }
     }
 
@@ -139,39 +142,67 @@ impl Actor {
     }
 }
 
-pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
+pub fn setup(actors: &[&Actor]) -> (ResourceSession<TestRepository>, ManagementSigningKey) {
     setup_with_entropy(actors, 0xf0)
 }
 
-pub fn setup_with_entropy(actors: &[&Actor], seed: u8) -> (Kernel, ManagementSigningKey) {
-    let mut kernel = Kernel::new(&mut Entropy(seed)).unwrap();
+pub fn setup_with_entropy(
+    actors: &[&Actor],
+    seed: u8,
+) -> (ResourceSession<TestRepository>, ManagementSigningKey) {
+    setup_repository(TestRepository::default(), actors, seed)
+}
+
+pub fn setup_repository<R: Repository>(
+    repository: R,
+    actors: &[&Actor],
+    seed: u8,
+) -> (ResourceSession<R>, ManagementSigningKey) {
+    let mut entropy = Entropy(seed);
+    let mut session =
+        ResourceSession::create(repository, STORE, store_key(), &mut entropy).unwrap();
+    let manager = bootstrap(&mut session, actors, &mut entropy);
+    (session, manager)
+}
+
+pub fn bootstrap<R: Repository>(
+    session: &mut ResourceSession<R>,
+    actors: &[&Actor],
+    entropy: &mut Entropy,
+) -> ManagementSigningKey {
     for actor in actors {
-        kernel
-            .add_identity(
-                Identity::initialize(&actor.genesis, actor.subject.user, IDENTITY_PROFILE).unwrap(),
+        session
+            .apply_control(
+                ControlTransition::InitializeUser {
+                    genesis: Box::new(actor.genesis.clone()),
+                    expected_user: actor.subject.user,
+                    expected_profile: IDENTITY_PROFILE,
+                },
+                entropy,
             )
             .unwrap();
     }
     let owner = actors[0];
     let manager =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(0xe0)).unwrap();
+    let kernel = session.kernel().unwrap();
     let genesis = DomainGenesis::sign(
         DOMAIN,
-        owner.reference(&kernel),
+        owner.reference(kernel),
         Appointment::new(0, owner.subject, &manager).unwrap(),
-        owner.reference(&kernel),
+        owner.reference(kernel),
         IntentNonce::from_bytes([0; 32]),
         &owner.device,
     )
     .unwrap();
-    kernel
-        .create_domain(&owner.caller(&kernel), &genesis)
+    session
+        .apply_control(ControlTransition::CreateDomain(Box::new(genesis)), entropy)
         .unwrap();
-    (kernel, manager)
+    manager
 }
 
 pub fn set_member(
-    kernel: &mut Kernel,
+    session: &mut ResourceSession<impl Repository>,
     owner: &Actor,
     manager: &ManagementSigningKey,
     user: UserId,
@@ -179,6 +210,34 @@ pub fn set_member(
     seal: Vec<FactId>,
     nonce: u8,
 ) {
+    let kernel = session.kernel().unwrap();
+    let record = domain_record(
+        kernel,
+        owner,
+        manager,
+        DomainChange::SetMember { user, role },
+        seal,
+        nonce,
+    );
+    let id = DomainControlId::from_object_id(record.object_id());
+    let mut entropy = Entropy(nonce);
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(record)),
+            &mut entropy,
+        )
+        .unwrap();
+    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+}
+
+pub fn domain_record(
+    kernel: &Kernel,
+    owner: &Actor,
+    manager: &ManagementSigningKey,
+    change: DomainChange,
+    seal: Vec<FactId>,
+    nonce: u8,
+) -> ControlRecord<DomainProposal> {
     let authority = kernel.authority(DOMAIN).unwrap();
     let request = Request {
         scope: ControlScope::Domain(DOMAIN),
@@ -187,18 +246,45 @@ pub fn set_member(
         requester: owner.reference(kernel),
         nonce: IntentNonce::from_bytes([nonce; 32]),
         action: DomainProposal {
-            change: DomainChange::SetMember { user, role },
+            change,
             seal: CanonicalSet::new(seal),
         },
     };
-    let record = ControlRecord::sign(
+    ControlRecord::sign(
         SignedRequest::sign(request, &owner.device).unwrap(),
         owner.reference(kernel),
         manager,
     )
-    .unwrap();
-    let id = kernel.observe_domain(DOMAIN, &record).unwrap();
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    .unwrap()
+}
+
+pub fn user_record(
+    actor: &Actor,
+    predecessor: UserControlId,
+    changes: resource_core::identity::DeviceChanges,
+    nonce: u8,
+) -> ControlRecord<resource_core::identity::DeviceChanges> {
+    let reference = DeviceRef {
+        subject: actor.subject,
+        control: predecessor,
+    };
+    ControlRecord::sign(
+        SignedRequest::sign(
+            Request {
+                scope: ControlScope::User(actor.subject.user),
+                predecessor,
+                term: 0,
+                requester: reference,
+                nonce: IntentNonce::from_bytes([nonce; 32]),
+                action: changes,
+            },
+            &actor.device,
+        )
+        .unwrap(),
+        reference,
+        &actor.manager,
+    )
+    .unwrap()
 }
 
 pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedResourceFact {
@@ -225,5 +311,57 @@ pub fn target() -> ResourceRef {
     ResourceRef {
         domain: DOMAIN,
         resource: RESOURCE,
+    }
+}
+
+pub fn operation_key(subject: Subject, id: OperationId) -> LocalRecordId {
+    use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+    let mut locator = Encoder::default();
+    locator.array(3);
+    SchemaVersion.encode(&mut locator);
+    subject.encode(&mut locator);
+    id.encode(&mut locator);
+    store_key().record_id(
+        STORE,
+        resource_types::local::LocalRecordPurpose::FileOperation,
+        &locator.into_bytes(),
+    )
+}
+
+#[derive(Clone, Copy)]
+pub enum Fault {
+    BeforeCommit,
+    AfterCommit,
+    RecoveryBarrier,
+}
+
+pub struct FaultRepository {
+    pub inner: TestRepository,
+    pub fault: Rc<Cell<Option<Fault>>>,
+}
+
+impl Repository for FaultRepository {
+    fn recover(&mut self) -> Result<(), RepositoryError> {
+        if matches!(self.fault.get(), Some(Fault::RecoveryBarrier)) {
+            self.fault.take();
+            return Err(RepositoryError::Unavailable);
+        }
+        self.inner.recover()
+    }
+
+    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
+        self.inner.read(key)
+    }
+
+    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
+        match self.fault.take() {
+            Some(Fault::BeforeCommit) => Err(RepositoryError::Unavailable),
+            Some(Fault::AfterCommit) => {
+                self.inner.commit(transaction)?;
+                Err(RepositoryError::OutcomeUnknown)
+            }
+            Some(Fault::RecoveryBarrier) => panic!("expected a recovery barrier, not a commit"),
+            None => self.inner.commit(transaction),
+        }
     }
 }

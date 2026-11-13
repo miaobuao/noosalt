@@ -18,6 +18,7 @@ pub enum IntentError {
     RecoveryRequired,
     InvalidOperation,
     InvalidStore,
+    InvalidControlState,
 }
 
 impl From<RuleError> for IntentError {

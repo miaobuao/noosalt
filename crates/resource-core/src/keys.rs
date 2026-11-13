@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::envelope::{
     EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, SecretPurpose,
 };
@@ -8,8 +8,6 @@ use resource_types::{
     AccessDomainId, DomainControlId, IntentNonce, KeyContextId, ProtocolProfileId, UserControlId,
     UserId,
 };
-
-use crate::control::ModelValue;
 
 /// Candidate evidence, not a verified capability. Every member's identity cut
 /// is present even if that cut has no eligible receiving device.
@@ -30,14 +28,14 @@ impl RecipientPlan {
             profile: self.profile,
             domain: self.domain,
             phase: self.phase,
-            plan: KeyContextId::for_recipient_plan(&self.model_bytes()),
+            plan: KeyContextId::for_recipient_plan(&self.to_canonical_bytes()),
             purpose: SecretPurpose::DomainPhase,
         }
     }
 }
 
-impl ModelValue for RecipientPlan {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for RecipientPlan {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(8);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
@@ -56,6 +54,46 @@ impl ModelValue for RecipientPlan {
             recipient.encode(encoder);
         }
     }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(8)?;
+        SchemaVersion::decode(decoder)?;
+        let domain = AccessDomainId::decode(decoder)?;
+        let base = DomainControlId::decode(decoder)?;
+        let phase = decoder.unsigned()?;
+        let profile = ProtocolProfileId::decode(decoder)?;
+        let nonce = IntentNonce::decode(decoder)?;
+        let mut identities = BTreeMap::new();
+        for _ in 0..decoder.array_len()? {
+            decoder.array(2)?;
+            let user = UserId::decode(decoder)?;
+            let control = UserControlId::decode(decoder)?;
+            if identities
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= user)
+            {
+                return Err(DecodeError::NonCanonical);
+            }
+            identities.insert(user, control);
+        }
+        let mut recipients = Vec::new();
+        for _ in 0..decoder.array_len()? {
+            let recipient = EnvelopeRecipientV1::decode(decoder)?;
+            if recipients.last().is_some_and(|last| last >= &recipient) {
+                return Err(DecodeError::NonCanonical);
+            }
+            recipients.push(recipient);
+        }
+        Ok(Self {
+            domain,
+            base,
+            phase,
+            profile,
+            nonce,
+            identities,
+            recipients,
+        })
+    }
 }
 
 /// The enclosing scoped control signs both the plan and every envelope byte.
@@ -65,13 +103,23 @@ pub struct KeyDistribution {
     pub envelopes: Vec<KeyEnvelopeV1>,
 }
 
-impl ModelValue for KeyDistribution {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for KeyDistribution {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
-        self.plan.encode_model(encoder);
+        self.plan.encode(encoder);
         encoder.array(self.envelopes.len() as u64);
         for envelope in &self.envelopes {
             envelope.encode(encoder);
         }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let plan = RecipientPlan::decode(decoder)?;
+        let mut envelopes = Vec::new();
+        for _ in 0..decoder.array_len()? {
+            envelopes.push(KeyEnvelopeV1::decode(decoder)?);
+        }
+        Ok(Self { plan, envelopes })
     }
 }

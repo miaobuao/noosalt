@@ -1,0 +1,258 @@
+use std::collections::BTreeMap;
+use std::fmt::Debug;
+
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
+use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis, UserRecovery};
+use resource_core::keys::{KeyDistribution, RecipientPlan};
+use resource_core::{Appointment, ControlRecord, DeviceRef, Request, SignedRequest, Subject};
+use resource_types::codec::{DecodeError, Encoder, WireValue};
+use resource_types::control::ControlScope;
+use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
+use resource_types::*;
+
+fn subject() -> Subject {
+    Subject {
+        user: UserId::from_bytes([1; 32]),
+        device: DeviceId::from_bytes([2; 32]),
+    }
+}
+
+fn reference() -> DeviceRef {
+    DeviceRef {
+        subject: subject(),
+        control: UserControlId::from_object_id(ObjectId::from_bytes([3; 32])),
+    }
+}
+
+fn appointment() -> Appointment {
+    Appointment {
+        scope: ControlScope::User(subject().user),
+        term: u64::MAX,
+        host: subject(),
+        public_key: ManagementKeyId::from_bytes([4; 32]),
+        possession: Ed25519Signature::from_bytes([5; 64]),
+    }
+}
+
+fn registration() -> DeviceRegistration {
+    DeviceRegistration {
+        subject: subject(),
+        endpoint: EndpointId::from_bytes([6; 32]),
+        receiving_public_key: [7; 32],
+        signature: Ed25519Signature::from_bytes([8; 64]),
+    }
+}
+
+fn distribution() -> KeyDistribution {
+    let recipient = EnvelopeRecipientV1 {
+        user: subject().user,
+        device: subject().device,
+        key_id: ReceivingKeyId::from_bytes([9; 32]),
+        public_key: [10; 32],
+    };
+    KeyDistribution {
+        plan: RecipientPlan {
+            domain: AccessDomainId::from_bytes([11; 32]),
+            base: DomainControlId::from_object_id(ObjectId::from_bytes([12; 32])),
+            phase: u64::MAX,
+            profile: ProtocolProfileId::from_bytes([13; 32]),
+            nonce: IntentNonce::from_bytes([14; 32]),
+            identities: BTreeMap::from([(subject().user, reference().control)]),
+            recipients: vec![recipient.clone()],
+        },
+        envelopes: vec![KeyEnvelopeV1 {
+            recipient,
+            encapsulated_key: [15; 32],
+            ciphertext: [16; 48],
+        }],
+    }
+}
+
+fn record(change: DomainChange) -> ControlRecord<DomainProposal> {
+    ControlRecord {
+        request: SignedRequest {
+            body: Request {
+                scope: ControlScope::Domain(AccessDomainId::from_bytes([11; 32])),
+                predecessor: DomainControlId::from_object_id(ObjectId::from_bytes([12; 32])),
+                term: u64::MAX,
+                requester: reference(),
+                nonce: IntentNonce::from_bytes([14; 32]),
+                action: DomainProposal {
+                    change,
+                    seal: CanonicalSet::new(vec![]),
+                },
+            },
+            signature: Ed25519Signature::from_bytes([17; 64]),
+        },
+        host: reference(),
+        signature: Ed25519Signature::from_bytes([18; 64]),
+    }
+}
+
+fn roundtrip<T: WireValue + Debug + Eq>(value: T) {
+    let mut bytes = value.to_canonical_bytes();
+    assert_eq!(T::from_canonical_bytes(&bytes), Ok(value));
+    assert!(T::from_canonical_bytes(&bytes[..bytes.len() - 1]).is_err());
+    bytes.push(0);
+    assert_eq!(
+        T::from_canonical_bytes(&bytes),
+        Err(DecodeError::TrailingData)
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn control_evidence_uses_one_exact_signed_encoding_with_full_width_terms() {
+    let value = record(DomainChange::SetMember {
+        user: subject().user,
+        role: Some(Role::Manager {
+            editors: true,
+            viewers: false,
+        }),
+    });
+    let bytes = hex::decode(include_str!("vectors/domain_control.v1.hex").trim()).unwrap();
+    assert_eq!(value.to_canonical_bytes(), bytes);
+    assert_eq!(
+        ControlRecord::<DomainProposal>::from_canonical_bytes(&bytes),
+        Ok(value.clone())
+    );
+    assert_eq!(value.object_id(), ObjectId::for_stored_object(&bytes));
+    for end in 0..bytes.len() {
+        assert!(ControlRecord::<DomainProposal>::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    let mut body = Encoder::default();
+    body.array(2);
+    value.request.encode(&mut body);
+    value.host.encode(&mut body);
+    let mut body = body.into_bytes();
+    body.push(0);
+    let mut encoder = Encoder::default();
+    encoder.array(2);
+    encoder.bytes(&body);
+    value.signature.encode(&mut encoder);
+    assert_eq!(
+        ControlRecord::<DomainProposal>::from_canonical_bytes(&encoder.into_bytes()),
+        Err(DecodeError::TrailingData)
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
+    for role in [
+        Role::Owner,
+        Role::Manager {
+            editors: false,
+            viewers: true,
+        },
+        Role::Editor,
+        Role::Viewer,
+    ] {
+        roundtrip(role);
+    }
+    for change in [
+        DomainChange::Seal,
+        DomainChange::SetMember {
+            user: subject().user,
+            role: None,
+        },
+        DomainChange::Handoff {
+            manager: appointment(),
+            host: reference(),
+        },
+        DomainChange::TransferOwnership {
+            to: subject().user,
+            manager: appointment(),
+            host: reference(),
+        },
+        DomainChange::RotateSecret {
+            distribution: Box::new(distribution()),
+        },
+    ] {
+        roundtrip(record(change));
+    }
+    roundtrip(UserGenesis {
+        user: subject().user,
+        profile: IdentityProfileId::from_bytes([19; 32]),
+        device: registration(),
+        manager: appointment(),
+        signature: Ed25519Signature::from_bytes([20; 64]),
+    });
+    let changes = DeviceChanges {
+        enroll: vec![registration()],
+        retire: CanonicalSet::new(vec![DeviceId::from_bytes([21; 32])]),
+        next_manager: Some(appointment()),
+    };
+    let request = Request {
+        scope: appointment().scope,
+        predecessor: reference().control,
+        term: u64::MAX,
+        requester: reference(),
+        nonce: IntentNonce::from_bytes([22; 32]),
+        action: changes.clone(),
+    };
+    roundtrip(ControlRecord {
+        request: SignedRequest {
+            body: request,
+            signature: Ed25519Signature::from_bytes([23; 64]),
+        },
+        host: reference(),
+        signature: Ed25519Signature::from_bytes([24; 64]),
+    });
+    roundtrip(UserRecovery {
+        user: subject().user,
+        parents: CanonicalSet::new(vec![reference().control]),
+        selected: reference().control,
+        changes,
+        nonce: IntentNonce::from_bytes([25; 32]),
+        signature: Ed25519Signature::from_bytes([26; 64]),
+    });
+    roundtrip(DomainGenesis {
+        domain: distribution().plan.domain,
+        owner: reference(),
+        manager: appointment(),
+        host: reference(),
+        nonce: distribution().plan.nonce,
+        signature: Ed25519Signature::from_bytes([27; 64]),
+    });
+    roundtrip(DomainRecovery {
+        domain: distribution().plan.domain,
+        owner: subject().user,
+        parents: CanonicalSet::new(vec![distribution().plan.base]),
+        selected: distribution().plan.base,
+        manager: appointment(),
+        host: reference(),
+        nonce: distribution().plan.nonce,
+        signature: Ed25519Signature::from_bytes([28; 64]),
+    });
+    let invalid = DeviceChanges {
+        enroll: vec![registration(), registration()],
+        retire: CanonicalSet::new(vec![]),
+        next_manager: None,
+    }
+    .to_canonical_bytes();
+    assert_eq!(
+        DeviceChanges::from_canonical_bytes(&invalid),
+        Err(DecodeError::NonCanonical)
+    );
+    let mut plan = distribution().plan;
+    plan.recipients.push(plan.recipients[0].clone());
+    assert_eq!(
+        RecipientPlan::from_canonical_bytes(&plan.to_canonical_bytes()),
+        Err(DecodeError::NonCanonical)
+    );
+    for bytes in [&[0x81, 4][..], &[0x82, 0, 0][..]] {
+        assert_eq!(
+            Role::from_canonical_bytes(bytes),
+            Err(DecodeError::UnsupportedProfile)
+        );
+    }
+    let mut bytes = appointment().to_canonical_bytes();
+    // The nested version starts immediately after the short byte-string head.
+    let version = bytes.iter().position(|byte| *byte == 0x85).unwrap() + 1;
+    bytes[version] = 2;
+    assert_eq!(
+        Appointment::from_canonical_bytes(&bytes),
+        Err(DecodeError::UnsupportedProfile)
+    );
+}

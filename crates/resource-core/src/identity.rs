@@ -4,14 +4,14 @@ use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, RecoverySigner, RecoverySigningPurpose, SigningDomain,
     verify_ed25519_signature,
 };
-use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::{
     CanonicalSet, DeviceId, Ed25519Signature, EndpointId, IdentityProfileId, IntentNonce,
     ManagementKeyId, ObjectId, ReceivingKeyId, UserControlId, UserId,
 };
 
-use crate::control::{ControlAction, ModelValue, next};
+use crate::control::{ControlAction, next};
 use crate::journal::Journal;
 use crate::{Appointment, ControlRecord, ControlStatus, DeviceRef, RuleError, Subject};
 
@@ -55,7 +55,7 @@ impl DeviceRegistration {
         let mut encoder = Encoder::default();
         encoder.array(5);
         SchemaVersion.encode(&mut encoder);
-        self.subject.encode_model(&mut encoder);
+        self.subject.encode(&mut encoder);
         self.endpoint.encode(&mut encoder);
         encoder.unsigned(0); // Content receiving, not a transport-key conversion.
         encoder.bytes(&self.receiving_public_key);
@@ -76,11 +76,31 @@ impl DeviceRegistration {
     }
 }
 
-impl ModelValue for DeviceRegistration {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for DeviceRegistration {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
         encoder.bytes(&self.body_bytes());
         self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(5)?;
+        SchemaVersion::decode(&mut body)?;
+        let subject = Subject::decode(&mut body)?;
+        let endpoint = EndpointId::decode(&mut body)?;
+        if body.unsigned()? != 0 {
+            return Err(DecodeError::UnsupportedProfile);
+        }
+        let receiving_public_key = body.fixed_bytes()?;
+        body.finish()?;
+        Ok(Self {
+            subject,
+            endpoint,
+            receiving_public_key,
+            signature: Ed25519Signature::decode(decoder)?,
+        })
     }
 }
 
@@ -120,13 +140,37 @@ impl UserGenesis {
         SchemaVersion.encode(&mut encoder);
         self.user.encode(&mut encoder);
         self.profile.encode(&mut encoder);
-        self.device.encode_model(&mut encoder);
-        self.manager.encode_model(&mut encoder);
+        self.device.encode(&mut encoder);
+        self.manager.encode(&mut encoder);
         encoder.into_bytes()
     }
 
     pub fn id(&self) -> UserControlId {
-        user_id(&self.body_bytes(), &self.signature)
+        UserControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+}
+
+impl WireValue for UserGenesis {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(5)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            user: UserId::decode(&mut body)?,
+            profile: IdentityProfileId::decode(&mut body)?,
+            device: DeviceRegistration::decode(&mut body)?,
+            manager: Appointment::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 
@@ -145,18 +189,37 @@ impl ControlAction for DeviceChanges {
     }
 }
 
-impl ModelValue for DeviceChanges {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for DeviceChanges {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(3);
         encoder.array(self.enroll.len() as u64);
         for registration in &self.enroll {
-            registration.encode_model(encoder);
+            registration.encode(encoder);
         }
         self.retire.encode(encoder);
         match &self.next_manager {
-            Some(manager) => manager.encode_model(encoder),
+            Some(manager) => manager.encode(encoder),
             None => encoder.null(),
         }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        let mut enroll = Vec::new();
+        for _ in 0..decoder.array_len()? {
+            let registration = DeviceRegistration::decode(decoder)?;
+            if enroll.last().is_some_and(|last: &DeviceRegistration| {
+                last.subject.device >= registration.subject.device
+            }) {
+                return Err(DecodeError::NonCanonical);
+            }
+            enroll.push(registration);
+        }
+        Ok(Self {
+            enroll,
+            retire: CanonicalSet::decode(decoder)?,
+            next_manager: decoder.optional()?,
+        })
     }
 }
 
@@ -198,13 +261,38 @@ impl UserRecovery {
         self.user.encode(&mut encoder);
         self.parents.encode(&mut encoder);
         self.selected.encode(&mut encoder);
-        self.changes.encode_model(&mut encoder);
+        self.changes.encode(&mut encoder);
         self.nonce.encode(&mut encoder);
         encoder.into_bytes()
     }
 
     pub fn id(&self) -> UserControlId {
-        user_id(&self.body_bytes(), &self.signature)
+        UserControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+}
+
+impl WireValue for UserRecovery {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(6)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            user: UserId::decode(&mut body)?,
+            parents: CanonicalSet::decode(&mut body)?,
+            selected: UserControlId::decode(&mut body)?,
+            changes: DeviceChanges::decode(&mut body)?,
+            nonce: IntentNonce::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 
@@ -535,12 +623,4 @@ impl Identity {
         }
         Ok(state)
     }
-}
-
-fn user_id(body: &[u8], signature: &Ed25519Signature) -> UserControlId {
-    let mut encoder = Encoder::default();
-    encoder.array(2);
-    encoder.bytes(body);
-    signature.encode(&mut encoder);
-    UserControlId::from_object_id(ObjectId::for_stored_object(&encoder.into_bytes()))
 }

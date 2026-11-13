@@ -9,22 +9,17 @@ use resource_types::{
 
 use crate::RuleError;
 
-// Control transition encoding stays private until its configuration is settled.
-pub(crate) trait ModelValue {
-    fn encode_model(&self, encoder: &mut Encoder);
-
-    fn model_bytes(&self) -> Vec<u8> {
-        let mut encoder = Encoder::default();
-        self.encode_model(&mut encoder);
-        encoder.into_bytes()
-    }
-}
-
 /// Closed action set: each scope carries its own predecessor ID type.
-#[allow(private_bounds)]
-pub trait ControlAction: ModelValue {
+pub trait ControlAction: WireValue + sealed::ControlAction {
     type Predecessor: WireValue + Copy + std::fmt::Debug + Eq;
     fn predecessor_object_id(id: Self::Predecessor) -> ObjectId;
+}
+
+mod sealed {
+    pub trait ControlAction {}
+
+    impl ControlAction for crate::identity::DeviceChanges {}
+    impl ControlAction for crate::authority::DomainProposal {}
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -49,12 +44,6 @@ impl WireValue for Subject {
     }
 }
 
-impl ModelValue for Subject {
-    fn encode_model(&self, encoder: &mut Encoder) {
-        self.encode(encoder);
-    }
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeviceRef {
     pub subject: Subject,
@@ -74,12 +63,6 @@ impl WireValue for DeviceRef {
             subject: Subject::decode(decoder)?,
             control: UserControlId::decode(decoder)?,
         })
-    }
-}
-
-impl ModelValue for DeviceRef {
-    fn encode_model(&self, encoder: &mut Encoder) {
-        self.encode(encoder);
     }
 }
 
@@ -115,7 +98,7 @@ impl Appointment {
         SchemaVersion.encode(&mut encoder);
         self.scope.encode(&mut encoder);
         encoder.unsigned(self.term);
-        self.host.encode_model(&mut encoder);
+        self.host.encode(&mut encoder);
         self.public_key.encode(&mut encoder);
         encoder.into_bytes()
     }
@@ -137,11 +120,27 @@ impl Appointment {
     }
 }
 
-impl ModelValue for Appointment {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for Appointment {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
         encoder.bytes(&self.body_bytes());
         self.possession.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(5)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            scope: ControlScope::decode(&mut body)?,
+            term: body.unsigned()?,
+            host: Subject::decode(&mut body)?,
+            public_key: ManagementKeyId::decode(&mut body)?,
+            possession: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 
@@ -170,16 +169,29 @@ impl<A: ControlAction> Request<A> {
     }
 }
 
-impl<A: ControlAction> ModelValue for Request<A> {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl<A: ControlAction> WireValue for Request<A> {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(7);
         SchemaVersion.encode(encoder);
         self.scope.encode(encoder);
         self.predecessor.encode(encoder);
         encoder.unsigned(self.term);
-        self.requester.encode_model(encoder);
+        self.requester.encode(encoder);
         self.nonce.encode(encoder);
-        self.action.encode_model(encoder);
+        self.action.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(7)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            scope: ControlScope::decode(decoder)?,
+            predecessor: A::Predecessor::decode(decoder)?,
+            term: decoder.unsigned()?,
+            requester: DeviceRef::decode(decoder)?,
+            nonce: IntentNonce::decode(decoder)?,
+            action: A::decode(decoder)?,
+        })
     }
 }
 
@@ -194,7 +206,8 @@ impl<A: ControlAction> SignedRequest<A> {
         if signer.device_id() != body.requester.subject.device {
             return Err(RuleError::WrongSubject);
         }
-        let signature = signer.sign_device(request_purpose(body.scope), &body.model_bytes())?;
+        let signature =
+            signer.sign_device(request_purpose(body.scope), &body.to_canonical_bytes())?;
         Ok(Self { body, signature })
     }
 
@@ -202,18 +215,26 @@ impl<A: ControlAction> SignedRequest<A> {
         verify_ed25519_signature(
             self.body.requester.subject.device.as_bytes(),
             request_purpose(self.body.scope).domain(),
-            &self.body.model_bytes(),
+            &self.body.to_canonical_bytes(),
             &self.signature,
         )?;
         Ok(())
     }
 }
 
-impl<A: ControlAction> ModelValue for SignedRequest<A> {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl<A: ControlAction> WireValue for SignedRequest<A> {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
-        self.body.encode_model(encoder);
+        self.body.encode(encoder);
         self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            body: Request::decode(decoder)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        })
     }
 }
 
@@ -245,13 +266,13 @@ impl<A: ControlAction> ControlRecord<A> {
     fn body_bytes(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
         encoder.array(2);
-        self.request.encode_model(&mut encoder);
-        self.host.encode_model(&mut encoder);
+        self.request.encode(&mut encoder);
+        self.host.encode(&mut encoder);
         encoder.into_bytes()
     }
 
     pub fn object_id(&self) -> ObjectId {
-        ObjectId::for_stored_object(&self.model_bytes())
+        ObjectId::for_stored_object(&self.to_canonical_bytes())
     }
 
     pub(crate) fn verify(&self, appointment: &Appointment) -> Result<(), RuleError> {
@@ -280,11 +301,24 @@ impl<A: ControlAction> ControlRecord<A> {
     }
 }
 
-impl<A: ControlAction> ModelValue for ControlRecord<A> {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl<A: ControlAction> WireValue for ControlRecord<A> {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
         encoder.bytes(&self.body_bytes());
         self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(2)?;
+        let value = Self {
+            request: SignedRequest::decode(&mut body)?,
+            host: DeviceRef::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
     }
 }
 

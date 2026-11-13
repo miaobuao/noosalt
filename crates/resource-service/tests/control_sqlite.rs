@@ -1,0 +1,229 @@
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use resource_core::authority::{DomainChange, Role};
+use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
+use resource_core::{ControlStatus, ControlTransition, RuleError};
+use resource_repository::SqliteRepository;
+use resource_service::ResourceSession;
+use resource_types::LocalRecordId;
+use resource_types::codec::WireValue;
+
+mod support;
+use support::*;
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let directory = std::env::temp_dir().join(format!(
+                "noosalt-control-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&directory) {
+                Ok(()) => return Self(directory.join("repository.sqlite")),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+    }
+}
+
+// Exit at the repository boundary, without destructors or an acknowledgement.
+struct ExitRepository {
+    inner: SqliteRepository,
+    exit: Option<bool>,
+}
+
+impl Repository for ExitRepository {
+    fn recover(&mut self) -> Result<(), RepositoryError> {
+        self.inner.recover()
+    }
+
+    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
+        self.inner.read(key)
+    }
+
+    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
+        if let Some(after_commit) = self.exit {
+            assert_eq!(transaction.writes.len(), 2);
+            if after_commit {
+                self.inner.commit(transaction).unwrap();
+            }
+            std::process::exit(0);
+        }
+        self.inner.commit(transaction)
+    }
+}
+
+#[test]
+fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wal_private() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let scratch = Scratch::new();
+    let (mut session, manager) = setup_repository(
+        SqliteRepository::create(&scratch.0).unwrap(),
+        &[&alice, &bob],
+        0xf0,
+    );
+    set_member(
+        &mut session,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(Role::Editor),
+        vec![],
+        1,
+    );
+    let first = file(session.kernel().unwrap(), &bob, vec![], 0x61);
+    session.retain_history_candidate(&first).unwrap();
+    // Persist a real seal closure before the crash, not just empty memberships.
+    let seal = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![first.id()],
+        2,
+    );
+    let id = resource_types::DomainControlId::from_object_id(seal.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(seal)),
+            &mut Entropy(0x70),
+        )
+        .unwrap();
+    session
+        .finish_domain(DOMAIN, id, &mut Entropy(0x71))
+        .unwrap();
+    let baseline = session.kernel().unwrap().control_checkpoint();
+    let removal = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.subject.user,
+            role: None,
+        },
+        vec![],
+        3,
+    );
+    drop(session.into_repository());
+    for committed in [false, true] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "control_crash_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("NOOSALT_TEST_CONTROL_DATABASE", &scratch.0)
+            .env(
+                "NOOSALT_TEST_CONTROL_COMMITTED",
+                if committed { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for entry in std::fs::read_dir(scratch.0.parent().unwrap()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            for private in [
+                alice.genesis.to_canonical_bytes(),
+                bob.genesis.to_canonical_bytes(),
+                first.to_canonical_bytes(),
+                removal.to_canonical_bytes(),
+                bob.subject.to_canonical_bytes(),
+                first.id().object_id().as_bytes().to_vec(),
+                store_key().expose_secret().to_vec(),
+            ] {
+                assert!(!bytes.windows(private.len()).any(|window| window == private));
+            }
+        }
+        let session = ResourceSession::open(
+            SqliteRepository::open(&scratch.0).unwrap(),
+            STORE,
+            store_key(),
+            &mut Entropy(0x90),
+        )
+        .unwrap();
+        let kernel = session.kernel().unwrap();
+        let authority = kernel.authority(DOMAIN).unwrap();
+        assert_eq!(
+            authority.can_read(bob.subject.user),
+            if committed {
+                Err(RuleError::NotAuthorized)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(
+            authority.status(),
+            if committed {
+                ControlStatus::WaitingSeal
+            } else {
+                ControlStatus::Ready
+            }
+        );
+        let caller = alice.caller(kernel);
+        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        assert_eq!(kernel.read_fact(&reader, first.id()).unwrap(), &first);
+        if !committed {
+            assert_eq!(kernel.control_checkpoint(), baseline);
+        }
+        drop(session.into_repository());
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper exits without destructors"]
+fn control_crash_worker() {
+    let path = PathBuf::from(std::env::var_os("NOOSALT_TEST_CONTROL_DATABASE").unwrap());
+    let committed = std::env::var("NOOSALT_TEST_CONTROL_COMMITTED").unwrap() == "1";
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let repository = ExitRepository {
+        inner: SqliteRepository::open(&path).unwrap(),
+        exit: Some(committed),
+    };
+    let mut session =
+        ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x80)).unwrap();
+    let manager = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::Domain(DOMAIN),
+        &mut Entropy(0xe0),
+    )
+    .unwrap();
+    let record = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.subject.user,
+            role: None,
+        },
+        vec![],
+        3,
+    );
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(record)),
+            &mut Entropy(0x81),
+        )
+        .unwrap();
+    panic!("crash boundary was not reached");
+}

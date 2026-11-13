@@ -1,20 +1,20 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use resource_core::Subject;
 use resource_core::repository::{RecordWrite, Repository, RepositoryTransaction, StoredRecord};
 use resource_crypto::{EntropySource, LocalStoreKey, open_local_record, seal_local_record};
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
-use resource_types::local::{LocalRecordBinding, LocalRecordPurpose, RecordRevision};
-use resource_types::{LocalRecordId, LocalStoreId, ObjectId, OperationId};
+use resource_types::local::{
+    EncryptedLocalRecordV1, LocalRecordBinding, LocalRecordPurpose, RecordRevision,
+};
+use resource_types::{LocalRecordId, LocalStoreId, ObjectId};
 use zeroize::Zeroizing;
 
 use crate::IntentError;
-use crate::operation::FileOperation;
 
 const STORE_CHECK: LocalRecordId = LocalRecordId::from_bytes([0; 32]);
 
-pub(crate) struct OperationStore<R: Repository> {
+pub(crate) struct EncryptedStore<R: Repository> {
     repository: R,
     store: LocalStoreId,
     key: LocalStoreKey,
@@ -22,13 +22,14 @@ pub(crate) struct OperationStore<R: Repository> {
     observed: RefCell<BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>>,
 }
 
-impl<R: Repository> OperationStore<R> {
+impl<R: Repository> EncryptedStore<R> {
     /// The host must protect K_store before creating its repository. This only
     /// initializes encrypted workflow storage, not a platform key protector.
     pub fn create(
         mut repository: R,
         store: LocalStoreId,
         key: LocalStoreKey,
+        initial: &[(LocalRecordPurpose, &[u8], &[u8])],
         entropy: &mut impl EntropySource,
     ) -> Result<Self, IntentError> {
         let value = seal_local_record(
@@ -42,33 +43,43 @@ impl<R: Repository> OperationStore<R> {
             &Self::store_check(store),
             entropy,
         )?;
+        let mut writes = vec![RecordWrite {
+            key: STORE_CHECK,
+            expected: None,
+            value,
+        }];
+        for (purpose, locator, plaintext) in initial {
+            let record = key.record_id(store, *purpose, locator);
+            if record == STORE_CHECK {
+                return Err(IntentError::InvalidStore);
+            }
+            writes.push(RecordWrite {
+                key: record,
+                expected: None,
+                value: seal_local_record(
+                    &key,
+                    Self::binding(store, record, RecordRevision::FIRST, *purpose),
+                    plaintext,
+                    entropy,
+                )?,
+            });
+        }
         repository.commit(&RepositoryTransaction {
             require_empty: true,
-            writes: vec![RecordWrite {
-                key: STORE_CHECK,
-                expected: None,
-                value,
-            }],
+            writes,
         })?;
-        Self::open(repository, store, key)
+        Ok(Self::open(repository, store, key))
     }
 
-    /// SQLite/WAL recovery belongs to Repository. The host restores control
-    /// evidence before using the kernel; no serialized generations are trusted.
-    pub fn open(
-        repository: R,
-        store: LocalStoreId,
-        key: LocalStoreKey,
-    ) -> Result<Self, IntentError> {
-        let mut service = Self {
+    /// Repository restores the storage barrier before any plaintext is read.
+    pub fn open(repository: R, store: LocalStoreId, key: LocalStoreKey) -> Self {
+        Self {
             repository,
             store,
             key,
             recovery_required: true,
             observed: RefCell::default(),
-        };
-        service.recover()?;
-        Ok(service)
+        }
     }
 
     /// Resolve an uncertain commit from durable state, never from the old
@@ -96,45 +107,47 @@ impl<R: Repository> OperationStore<R> {
         if plaintext.as_bytes() != Self::store_check(self.store) {
             return Err(IntentError::InvalidStore);
         }
+        self.remember(
+            STORE_CHECK,
+            record.revision,
+            Self::fingerprint(&record.value),
+        )?;
         self.recovery_required = false;
         Ok(())
     }
 
-    /// Closing the unlocked workflow drops its K_store copy and live plans.
+    /// Closing the unlocked store drops its K_store copy.
     pub fn into_repository(self) -> R {
         self.repository
     }
 
-    pub fn operation_key(
-        &self,
-        subject: Subject,
-        id: OperationId,
-    ) -> Result<LocalRecordId, IntentError> {
+    pub fn check_ready(&self) -> Result<(), IntentError> {
         if self.recovery_required {
-            return Err(IntentError::RecoveryRequired);
+            Err(IntentError::RecoveryRequired)
+        } else {
+            Ok(())
         }
-        let mut locator = Encoder::default();
-        locator.array(3);
-        SchemaVersion.encode(&mut locator);
-        subject.encode(&mut locator);
-        id.encode(&mut locator);
-        let key = self.key.record_id(
-            self.store,
-            LocalRecordPurpose::FileOperation,
-            &locator.into_bytes(),
-        );
+    }
+
+    pub fn record_key(
+        &self,
+        purpose: LocalRecordPurpose,
+        locator: &[u8],
+    ) -> Result<LocalRecordId, IntentError> {
+        self.check_ready()?;
+        let key = self.key.record_id(self.store, purpose, locator);
         if key == STORE_CHECK {
-            return Err(IntentError::InvalidOperation);
+            return Err(IntentError::InvalidStore);
         }
         Ok(key)
     }
 
-    pub fn read_operation(
+    pub fn read<T: WireValue>(
         &self,
         key: LocalRecordId,
-        subject: Subject,
-        id: OperationId,
-    ) -> Result<Option<(FileOperation, StoredRecord)>, IntentError> {
+        purpose: LocalRecordPurpose,
+    ) -> Result<Option<(T, StoredRecord)>, IntentError> {
+        self.check_ready()?;
         let Some(record) = self.repository.read(key)? else {
             if self.observed.borrow().contains_key(&key) {
                 return Err(resource_core::repository::RepositoryError::Corrupt.into());
@@ -143,55 +156,67 @@ impl<R: Repository> OperationStore<R> {
         };
         let plaintext = open_local_record(
             &self.key,
-            Self::binding(
-                self.store,
-                key,
-                record.revision,
-                LocalRecordPurpose::FileOperation,
-            ),
+            Self::binding(self.store, key, record.revision, purpose),
             &record.value,
         )?;
-        let operation = FileOperation::from_canonical_bytes(plaintext.as_bytes())?;
-        if operation.subject != subject || operation.id != id {
-            return Err(IntentError::InvalidOperation);
-        }
+        let value = T::from_canonical_bytes(plaintext.as_bytes())?;
         self.remember(key, record.revision, Self::fingerprint(&record.value))?;
-        Ok(Some((operation, record)))
+        Ok(Some((value, record)))
     }
 
-    pub fn write_operation(
-        &mut self,
+    pub fn prepare_write<T: WireValue>(
+        &self,
         key: LocalRecordId,
+        purpose: LocalRecordPurpose,
         expected: Option<RecordRevision>,
-        operation: &FileOperation,
+        value: &T,
         entropy: &mut impl EntropySource,
-    ) -> Result<(), IntentError> {
+    ) -> Result<RecordWrite, IntentError> {
+        self.check_ready()?;
         let revision = match expected {
             Some(revision) => revision
                 .next()
                 .ok_or(resource_core::repository::RepositoryError::CounterExhausted)?,
             None => RecordRevision::FIRST,
         };
-        let plaintext = Zeroizing::new(operation.to_canonical_bytes());
-        let value = seal_local_record(
-            &self.key,
-            Self::binding(self.store, key, revision, LocalRecordPurpose::FileOperation),
-            &plaintext,
-            entropy,
-        )?;
-        let fingerprint = Self::fingerprint(&value);
+        let plaintext = Zeroizing::new(value.to_canonical_bytes());
+        Ok(RecordWrite {
+            key,
+            expected,
+            value: seal_local_record(
+                &self.key,
+                Self::binding(self.store, key, revision, purpose),
+                &plaintext,
+                entropy,
+            )?,
+        })
+    }
+
+    pub fn commit(&mut self, writes: Vec<RecordWrite>) -> Result<(), IntentError> {
+        self.check_ready()?;
+        let observed: Vec<_> = writes
+            .iter()
+            .map(|write| {
+                Ok((
+                    write.key,
+                    write.revision()?,
+                    Self::fingerprint(&write.value),
+                ))
+            })
+            .collect::<Result<_, resource_core::repository::RepositoryError>>()?;
         if let Err(error) = self.repository.commit(&RepositoryTransaction {
             require_empty: false,
-            writes: vec![RecordWrite {
-                key,
-                expected,
-                value,
-            }],
+            writes,
         }) {
             self.recovery_required = true;
             return Err(error.into());
         }
-        self.remember(key, revision, fingerprint)?;
+        for (key, revision, fingerprint) in observed {
+            if let Err(error) = self.remember(key, revision, fingerprint) {
+                self.recovery_required = true;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -214,7 +239,7 @@ impl<R: Repository> OperationStore<R> {
         Ok(())
     }
 
-    fn fingerprint(record: &resource_types::local::EncryptedLocalRecordV1) -> ObjectId {
+    fn fingerprint(record: &EncryptedLocalRecordV1) -> ObjectId {
         ObjectId::for_stored_object(&record.to_canonical_bytes())
     }
 
