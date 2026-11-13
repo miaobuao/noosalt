@@ -1,0 +1,146 @@
+use std::fmt;
+
+use crate::codec::{DecodeError, Decoder, Encoder, WireValue};
+
+macro_rules! ids {
+    ($($(#[$meta:meta])* $name:ident),+ $(,)?) => {$ (
+        $(#[$meta])*
+        #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name([u8; 32]);
+
+        impl crate::sealed::ByteOrderedId for $name {}
+        impl crate::ByteOrderedId for $name {}
+
+        impl $name {
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(bytes)
+            }
+
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                &self.0
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}(", stringify!($name))?;
+                for byte in self.0 {
+                    write!(f, "{byte:02x}")?;
+                }
+                f.write_str(")")
+            }
+        }
+
+        impl WireValue for $name {
+            fn encode(&self, encoder: &mut Encoder) {
+                encoder.bytes(&self.0);
+            }
+
+            fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+                Ok(Self(decoder.fixed_bytes()?))
+            }
+        }
+    )+};
+}
+
+ids!(
+    UserId,
+    DeviceId,
+    EndpointId,
+    SpaceId,
+    AccessDomainId,
+    ResourceId,
+    ObjectId,
+    EntryId,
+    IdentityProfileId,
+    ProtocolProfileId,
+    IntentNonce,
+    ManagementKeyId,
+    ReceivingKeyId,
+    KeyContextId,
+    OperationId,
+);
+
+impl ObjectId {
+    pub fn for_stored_object(canonical_stored_object: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-object-v1");
+        hasher.update(canonical_stored_object);
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+impl KeyContextId {
+    pub fn for_recipient_plan(canonical_plan: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-key-plan-v1");
+        hasher.update(canonical_plan);
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct FileVersionId(FactId);
+
+impl crate::sealed::ByteOrderedId for FileVersionId {}
+impl crate::ByteOrderedId for FileVersionId {}
+
+impl FileVersionId {
+    pub const fn from_fact_id(fact: FactId) -> Self {
+        Self(fact)
+    }
+
+    pub const fn fact_id(self) -> FactId {
+        self.0
+    }
+}
+
+impl WireValue for FileVersionId {
+    fn encode(&self, encoder: &mut Encoder) {
+        self.0.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(FactId::decode(decoder)?))
+    }
+}
+
+macro_rules! object_id_types {
+    ($($(#[$meta:meta])* $name:ident),+ $(,)?) => {$ (
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+        pub struct $name(ObjectId);
+
+        impl crate::sealed::ByteOrderedId for $name {}
+        impl crate::ByteOrderedId for $name {}
+
+        impl $name {
+            pub const fn from_object_id(object: ObjectId) -> Self {
+                Self(object)
+            }
+
+            pub const fn object_id(self) -> ObjectId {
+                self.0
+            }
+        }
+
+        impl WireValue for $name {
+            fn encode(&self, encoder: &mut Encoder) {
+                self.0.encode(encoder);
+            }
+
+            fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+                Ok(Self(ObjectId::decode(decoder)?))
+            }
+        }
+    )+};
+}
+
+object_id_types!(
+    /// The complete signed content fact, not an unsigned logical operation.
+    FactId,
+    /// A record in one user's device-management sequence.
+    UserControlId,
+    /// A record in one access domain's control sequence.
+    DomainControlId,
+);

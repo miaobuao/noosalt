@@ -1,0 +1,21 @@
+//! Purpose-separated cryptographic operations, without content interpretation,
+//! resource authorization, persistence or platform randomness implementations.
+
+mod device;
+mod error;
+mod hpke;
+mod object;
+mod ports;
+mod signature;
+
+pub use device::{
+    DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, ManagementSigner, ManagementSigningKey,
+    RecoverySigner, RecoverySigningPurpose,
+};
+pub use error::CryptoError;
+pub use hpke::{HpkeReceivingKey, PhaseSecret, open_key_envelope, seal_key_envelope};
+pub use object::{
+    AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object, seal_object,
+};
+pub use ports::{EntropySource, EntropyUnavailable};
+pub use signature::{SigningDomain, verify_ed25519_signature};

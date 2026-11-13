@@ -1,0 +1,45 @@
+use std::fmt;
+
+use resource_crypto::CryptoError;
+use resource_types::{FactId, ObjectId};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RuleError {
+    Crypto(CryptoError),
+    WrongScope,
+    WrongSubject,
+    WrongTerm,
+    MissingControl(ObjectId),
+    MissingFact(FactId),
+    DuplicateDevice,
+    InvalidChange,
+    NotAuthorized,
+    DeviceRetired,
+    ManagementHostUnavailable,
+    ControlFork,
+    WaitingSeal,
+    StaleRecovery,
+    OwnershipUnproven,
+    InvalidFileMetadata,
+    NonClosedSeal,
+    ClosedPhase,
+    StaleGeneration,
+    Locked,
+    CounterExhausted,
+    RecipientsMismatch,
+    WaitingKeys,
+}
+
+impl From<CryptoError> for RuleError {
+    fn from(error: CryptoError) -> Self {
+        Self::Crypto(error)
+    }
+}
+
+impl fmt::Display for RuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RuleError {}

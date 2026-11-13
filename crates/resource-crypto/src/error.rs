@@ -1,0 +1,36 @@
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CryptoError {
+    EntropyUnavailable,
+    DomainMismatch,
+    UnsupportedProfile,
+    InvalidVerificationKey,
+    InvalidSignature,
+    ObjectMismatch,
+    InvalidCipherObject,
+    AuthenticationFailed,
+    EncryptionFailed,
+    InvalidReceivingKey,
+    EnvelopeMismatch,
+}
+
+impl fmt::Display for CryptoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::EntropyUnavailable => "secure randomness unavailable",
+            Self::DomainMismatch => "domain does not match the expected domain",
+            Self::UnsupportedProfile => "protocol profile does not match the pinned profile",
+            Self::InvalidVerificationKey => "invalid, non-canonical or weak verification key",
+            Self::InvalidSignature => "invalid signature",
+            Self::ObjectMismatch => "object does not match the authenticated descriptor",
+            Self::InvalidCipherObject => "invalid cipher object shape or length",
+            Self::AuthenticationFailed => "ciphertext authentication failed",
+            Self::EncryptionFailed => "encryption failed",
+            Self::InvalidReceivingKey => "invalid HPKE receiving key",
+            Self::EnvelopeMismatch => "key envelope does not match the expected recipient",
+        })
+    }
+}
+
+impl std::error::Error for CryptoError {}

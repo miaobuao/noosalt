@@ -1,0 +1,161 @@
+use ed25519_dalek::{Signer, SigningKey};
+use resource_types::control::ControlScope;
+use resource_types::{DeviceId, Ed25519Signature, ManagementKeyId, UserId};
+use zeroize::Zeroizing;
+
+use crate::{CryptoError, EntropySource, SigningDomain};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceSigningPurpose {
+    LocalAuthentication,
+    Registration,
+    UserRequest,
+    DomainRequest,
+    ContentFact,
+}
+
+impl DeviceSigningPurpose {
+    pub const fn domain(self) -> SigningDomain {
+        match self {
+            Self::LocalAuthentication => SigningDomain::LocalAuthentication,
+            Self::Registration => SigningDomain::DeviceRegistration,
+            Self::UserRequest => SigningDomain::UserRequest,
+            Self::DomainRequest => SigningDomain::DomainRequest,
+            Self::ContentFact => SigningDomain::ContentFact,
+        }
+    }
+}
+
+/// Implemented by software or non-exportable platform keys, not by the UI.
+pub trait DeviceSigner {
+    fn device_id(&self) -> DeviceId;
+    fn sign_device(
+        &self,
+        purpose: DeviceSigningPurpose,
+        canonical_body: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError>;
+}
+
+/// Independent device secret; no cloning, logging, seed import or key export.
+///
+/// ```compile_fail
+/// use resource_crypto::DeviceSigningKey;
+/// fn copy(key: &DeviceSigningKey) -> DeviceSigningKey { key.clone() }
+/// ```
+pub struct DeviceSigningKey(SigningKey);
+
+impl DeviceSigningKey {
+    pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, CryptoError> {
+        Ok(Self(generate_key(entropy)?))
+    }
+}
+
+impl DeviceSigner for DeviceSigningKey {
+    fn device_id(&self) -> DeviceId {
+        DeviceId::from_bytes(self.0.verifying_key().to_bytes())
+    }
+
+    fn sign_device(
+        &self,
+        purpose: DeviceSigningPurpose,
+        canonical_body: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError> {
+        Ok(sign(&self.0, purpose.domain(), canonical_body))
+    }
+}
+
+pub trait ManagementSigner {
+    fn scope(&self) -> ControlScope;
+    fn public_key(&self) -> ManagementKeyId;
+    fn sign_control(&self, canonical_body: &[u8]) -> Result<Ed25519Signature, CryptoError>;
+    fn prove_possession(
+        &self,
+        canonical_appointment: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError>;
+}
+
+/// A fresh key for one scope. Host qualification is checked by control rules.
+pub struct ManagementSigningKey {
+    scope: ControlScope,
+    key: SigningKey,
+}
+
+impl ManagementSigningKey {
+    pub fn generate(
+        scope: ControlScope,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, CryptoError> {
+        Ok(Self {
+            scope,
+            key: generate_key(entropy)?,
+        })
+    }
+}
+
+impl ManagementSigner for ManagementSigningKey {
+    fn scope(&self) -> ControlScope {
+        self.scope
+    }
+
+    fn public_key(&self) -> ManagementKeyId {
+        ManagementKeyId::from_bytes(self.key.verifying_key().to_bytes())
+    }
+
+    fn sign_control(&self, canonical_body: &[u8]) -> Result<Ed25519Signature, CryptoError> {
+        let domain = match self.scope {
+            ControlScope::User(_) => SigningDomain::UserControl,
+            ControlScope::Domain(_) => SigningDomain::DomainControl,
+        };
+        Ok(sign(&self.key, domain, canonical_body))
+    }
+
+    fn prove_possession(
+        &self,
+        canonical_appointment: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError> {
+        Ok(sign(
+            &self.key,
+            SigningDomain::ManagementPossession,
+            canonical_appointment,
+        ))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoverySigningPurpose {
+    InitializeUser,
+    RecoverUser,
+    RecoverDomain,
+}
+
+impl RecoverySigningPurpose {
+    pub const fn domain(self) -> SigningDomain {
+        match self {
+            Self::InitializeUser => SigningDomain::UserInitialization,
+            Self::RecoverUser => SigningDomain::UserRecovery,
+            Self::RecoverDomain => SigningDomain::DomainRecovery,
+        }
+    }
+}
+
+/// Recovery ceremonies only; daily device management uses ManagementSigner.
+pub trait RecoverySigner {
+    fn user_id(&self) -> UserId;
+    fn sign_recovery(
+        &self,
+        purpose: RecoverySigningPurpose,
+        canonical_body: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError>;
+}
+
+fn generate_key(entropy: &mut impl EntropySource) -> Result<SigningKey, CryptoError> {
+    let mut seed = Zeroizing::new([0; 32]);
+    entropy
+        .fill_256_bits(&mut seed)
+        .map_err(|_| CryptoError::EntropyUnavailable)?;
+    Ok(SigningKey::from_bytes(&seed))
+}
+
+pub(crate) fn sign(key: &SigningKey, domain: SigningDomain, body: &[u8]) -> Ed25519Signature {
+    Ed25519Signature::from_bytes(key.sign(&domain.message(body)).to_bytes())
+}

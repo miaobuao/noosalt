@@ -1,0 +1,20 @@
+//! Stable value types and wire encoding, independent of host and vendor types.
+
+pub mod cipher;
+pub mod codec;
+pub mod control;
+pub mod envelope;
+mod ids;
+mod set;
+mod signature;
+
+pub use ids::*;
+pub use set::CanonicalSet;
+pub use signature::Ed25519Signature;
+
+mod sealed {
+    pub trait ByteOrderedId {}
+}
+
+/// Closed set of identifiers whose ordering is their raw byte ordering.
+pub trait ByteOrderedId: sealed::ByteOrderedId + Ord + codec::WireValue {}
