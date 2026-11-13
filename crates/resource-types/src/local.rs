@@ -10,6 +10,7 @@ pub enum LocalRecordPurpose {
     FileOperation,
     SessionFrontier,
     SessionEntry,
+    ObjectWork,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -19,6 +20,7 @@ impl WireValue for LocalRecordPurpose {
             Self::FileOperation => 1,
             Self::SessionFrontier => 2,
             Self::SessionEntry => 3,
+            Self::ObjectWork => 4,
         });
     }
 
@@ -28,6 +30,7 @@ impl WireValue for LocalRecordPurpose {
             1 => Ok(Self::FileOperation),
             2 => Ok(Self::SessionFrontier),
             3 => Ok(Self::SessionEntry),
+            4 => Ok(Self::ObjectWork),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

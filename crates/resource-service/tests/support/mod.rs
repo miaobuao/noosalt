@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod durable;
 pub mod objects;
 
 use std::cell::{Cell, RefCell};
@@ -326,6 +328,20 @@ pub fn operation_key(subject: Subject, id: OperationId) -> LocalRecordId {
     store_key().record_id(
         STORE,
         resource_types::local::LocalRecordPurpose::FileOperation,
+        &locator.into_bytes(),
+    )
+}
+
+pub fn work_key(subject: Subject, id: ObjectWorkId) -> LocalRecordId {
+    use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+    let mut locator = Encoder::default();
+    locator.array(3);
+    SchemaVersion.encode(&mut locator);
+    subject.encode(&mut locator);
+    id.encode(&mut locator);
+    store_key().record_id(
+        STORE,
+        resource_types::local::LocalRecordPurpose::ObjectWork,
         &locator.into_bytes(),
     )
 }

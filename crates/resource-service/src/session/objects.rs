@@ -12,7 +12,10 @@ use resource_types::{CanonicalSet, FactId, ObjectId, RetentionRootId};
 use super::{IntentError, ResourceSession, SessionEvent};
 
 impl<R: Repository> ResourceSession<R> {
-    fn check_object_repository(&self, objects: &impl ObjectRepository) -> Result<(), IntentError> {
+    pub(super) fn check_object_repository(
+        &self,
+        objects: &impl ObjectRepository,
+    ) -> Result<(), IntentError> {
         if self.store.store_id() != objects.store_id() {
             return Err(IntentError::InvalidStore);
         }

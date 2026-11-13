@@ -22,6 +22,10 @@ pub enum IntentError {
     InvalidOperation,
     InvalidStore,
     InvalidSessionState,
+    UnknownObjectWork,
+    InvalidObjectWork,
+    ObjectWorkConflict,
+    MissingWorkObject,
 }
 
 impl From<RuleError> for IntentError {

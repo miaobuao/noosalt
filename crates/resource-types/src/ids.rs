@@ -59,6 +59,8 @@ ids!(
     ReceivingKeyId,
     KeyContextId,
     OperationId,
+    /// One immutable piece of private local work, not a shared file version.
+    ObjectWorkId,
     IntentDigest,
     /// Host-bound namespace for one installation's encrypted repository.
     LocalStoreId,
@@ -82,6 +84,15 @@ impl RetentionRootId {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-original-root-v1");
         hasher.update(fact.object_id().as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_object_work(user: UserId, device: DeviceId, work: ObjectWorkId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-object-work-root-v1");
+        for bytes in [user.as_bytes(), device.as_bytes(), work.as_bytes()] {
+            hasher.update(bytes);
+        }
         Self(*hasher.finalize().as_bytes())
     }
 }

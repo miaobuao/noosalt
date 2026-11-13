@@ -15,8 +15,10 @@ use crate::journal::{
     check_frontier,
 };
 use crate::store::EncryptedStore;
+use crate::work::WorkIndex;
 
 mod objects;
+mod work;
 
 /// One unlocked host owns control, workflows and the repository writer. No
 /// kernel output escapes an uncertain transaction or incomplete control replay.
@@ -24,6 +26,7 @@ pub struct ResourceSession<R: Repository> {
     store: EncryptedStore<R>,
     kernel: Kernel,
     retention: Retention,
+    work: WorkIndex,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
     blocked: bool,
@@ -76,6 +79,7 @@ impl<R: Repository> ResourceSession<R> {
             store,
             kernel: Kernel::new(entropy)?,
             retention: Retention::new(entropy)?,
+            work: WorkIndex::default(),
             frontier: SessionFrontier::default(),
             pending: None,
             blocked: true,
@@ -232,6 +236,7 @@ impl<R: Repository> ResourceSession<R> {
         }
         let mut kernel = Kernel::new(entropy)?;
         let mut retention = Retention::new(entropy)?;
+        let mut work = WorkIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
@@ -246,7 +251,7 @@ impl<R: Repository> ResourceSession<R> {
             if record.revision != RecordRevision::FIRST || entry.previous != previous {
                 return Err(IntentError::InvalidSessionState);
             }
-            entry.event.apply(&mut kernel, &mut retention)?;
+            entry.event.apply(&mut kernel, &mut retention, &mut work)?;
             retention_events = retention_events
                 .checked_add(u64::from(entry.event.has_retention_effect()))
                 .ok_or(RepositoryError::CounterExhausted)?;
@@ -274,7 +279,9 @@ impl<R: Repository> ResourceSession<R> {
             {
                 self.pending = None;
             } else if frontier == self.frontier {
-                pending.event.apply(&mut kernel, &mut retention)?;
+                pending
+                    .event
+                    .apply(&mut kernel, &mut retention, &mut work)?;
                 retention_events = retention_events
                     .checked_add(u64::from(pending.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
@@ -290,6 +297,7 @@ impl<R: Repository> ResourceSession<R> {
         }
         self.kernel = kernel;
         self.retention = retention;
+        self.work = work;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)

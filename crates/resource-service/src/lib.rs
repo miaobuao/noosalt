@@ -7,7 +7,9 @@ mod journal;
 mod operation;
 mod session;
 mod store;
+mod work;
 
 pub use error::IntentError;
 pub use files::{FileIntentService, FileOperationStage, FileOperationStatus};
 pub use session::ResourceSession;
+pub use work::{ObjectWorkInput, ObjectWorkPhase, ObjectWorkStatus};

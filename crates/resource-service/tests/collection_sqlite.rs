@@ -2,44 +2,18 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use resource_core::repository::{
-    ObjectRepository, Repository, RepositoryError, RepositoryTransaction, StoredRecord,
-};
+use resource_core::repository::ObjectRepository;
 use resource_core::retention::{ObjectState, ProtectionReason, ProtectionRoot};
 use resource_crypto::{SealedObject, seal_object};
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::ResourceSession;
-use resource_types::cipher::{CipherKind, CipherObjectV1};
+use resource_types::cipher::CipherKind;
 use resource_types::*;
 
 mod support;
+use support::durable::{ExitObjects, ExitRepository, Scratch, assert_no_secrets};
 use support::*;
-
-struct Scratch(PathBuf);
-impl Scratch {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "noosalt-collection-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("{error}"),
-            }
-        }
-    }
-}
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
 
 fn sample(seed: u8) -> SealedObject {
     seal_object(
@@ -52,62 +26,6 @@ fn sample(seed: u8) -> SealedObject {
     .unwrap()
 }
 
-struct ExitRepository {
-    inner: SqliteRepository,
-    commits: usize,
-    exit: Option<(usize, bool)>,
-}
-impl Repository for ExitRepository {
-    fn recover(&mut self) -> Result<(), RepositoryError> {
-        self.inner.recover()
-    }
-    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
-        self.inner.read(key)
-    }
-    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
-        self.commits += 1;
-        if let Some((sequence, after)) = self.exit
-            && self.commits == sequence
-        {
-            assert_eq!(transaction.writes.len(), 2);
-            if after {
-                self.inner.commit(transaction).unwrap();
-            }
-            std::process::exit(0);
-        }
-        self.inner.commit(transaction)
-    }
-}
-
-struct ExitObjects {
-    inner: FileObjectRepository,
-    exit: Option<bool>,
-}
-impl ObjectRepository for ExitObjects {
-    fn store_id(&self) -> LocalStoreId {
-        self.inner.store_id()
-    }
-
-    fn recover(&mut self) -> Result<(), RepositoryError> {
-        self.inner.recover()
-    }
-    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
-        self.inner.read(id)
-    }
-    fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
-        self.inner.publish(object)
-    }
-    fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
-        if let Some(after) = self.exit {
-            if after {
-                self.inner.remove(id).unwrap();
-            }
-            std::process::exit(0);
-        }
-        self.inner.remove(id)
-    }
-}
-
 #[test]
 fn sqlite_and_object_crash_boundaries_never_remove_before_mark_or_lose_protected_work() {
     let cache = sample(1);
@@ -116,7 +34,7 @@ fn sqlite_and_object_crash_boundaries_never_remove_before_mark_or_lose_protected
     // Before/after mark commit, unlink, and completion commit. No sleeps or
     // graceful drops stand in for abrupt process-exit recovery at the seam.
     for boundary in 0..6 {
-        let scratch = Scratch::new();
+        let scratch = Scratch::new("collection");
         let mut entropy = Entropy(0x60);
         let database = scratch.0.join("repository.sqlite");
         let object_root = scratch.0.join("objects");
@@ -208,25 +126,15 @@ fn sqlite_and_object_crash_boundaries_never_remove_before_mark_or_lose_protected
                 ObjectState::Missing
             }
         );
-        let mut pending = vec![scratch.0.clone()];
-        while let Some(path) = pending.pop() {
-            for entry in std::fs::read_dir(path).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    pending.push(path);
-                    continue;
-                }
-                let bytes = std::fs::read(path).unwrap();
-                for private in [
-                    b"private eviction fixture\0\xff".as_slice(),
-                    cache.key.expose_secret().as_slice(),
-                    original.key.expose_secret().as_slice(),
-                    store_key().expose_secret().as_slice(),
-                ] {
-                    assert!(!bytes.windows(private.len()).any(|window| window == private));
-                }
-            }
-        }
+        assert_no_secrets(
+            &scratch.0,
+            &[
+                b"private eviction fixture\0\xff".as_slice(),
+                cache.key.expose_secret().as_slice(),
+                original.key.expose_secret().as_slice(),
+                store_key().expose_secret().as_slice(),
+            ],
+        );
     }
 }
 
@@ -250,7 +158,8 @@ fn collection_crash_worker() {
     };
     let mut objects = ExitObjects {
         inner: FileObjectRepository::open(root.join("objects")).unwrap(),
-        exit: match boundary {
+        publication_exit: None,
+        removal_exit: match boundary {
             2 => Some(false),
             3 => Some(true),
             _ => None,

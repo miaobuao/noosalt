@@ -10,6 +10,7 @@ use resource_types::local::RecordRevision;
 use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 
 use crate::IntentError;
+use crate::work::{WorkBinding, WorkIndex};
 
 pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
 
@@ -68,11 +69,13 @@ pub(crate) enum SessionEvent {
     Admit(SignedResourceFact),
     RetainHistory(SignedResourceFact),
     Retention(RetentionTransition),
+    StageObjectWork(WorkBinding),
+    PublishObjectWork(WorkBinding),
 }
 
 impl SessionEvent {
     pub fn has_retention_effect(&self) -> bool {
-        matches!(self, Self::Retention(_))
+        matches!(self, Self::Retention(_) | Self::StageObjectWork(_))
             || matches!(self, Self::Admit(fact) if matches!(fact.body.metadata, ResourceMetadata::File(_)))
     }
 
@@ -90,7 +93,12 @@ impl SessionEvent {
         Ok(())
     }
 
-    pub fn apply(&self, kernel: &mut Kernel, retention: &mut Retention) -> Result<(), IntentError> {
+    pub fn apply(
+        &self,
+        kernel: &mut Kernel,
+        retention: &mut Retention,
+        work: &mut WorkIndex,
+    ) -> Result<(), IntentError> {
         match self {
             Self::Control(transition) => kernel.apply_control(transition)?,
             Self::Admit(fact) => {
@@ -100,6 +108,22 @@ impl SessionEvent {
             Self::Retention(transition) => transition.apply(retention)?,
             Self::RetainHistory(fact) => {
                 kernel.retain_history_candidate(fact)?;
+            }
+            Self::StageObjectWork(binding) => {
+                if work.get(binding.subject, binding.id).is_some() {
+                    return Err(IntentError::InvalidObjectWork);
+                }
+                retention.protect(binding.root())?;
+                work.stage(binding)?;
+            }
+            Self::PublishObjectWork(binding) => {
+                if retention.object_state(binding.object)
+                    != resource_core::retention::ObjectState::Present
+                    || !retention.is_protected(binding.object)
+                {
+                    return Err(IntentError::InvalidObjectWork);
+                }
+                work.complete(binding)?;
             }
         }
         Ok(())
@@ -126,6 +150,14 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(2);
                 fact.encode(encoder);
             }
+            Self::StageObjectWork(binding) => {
+                encoder.unsigned(4);
+                binding.encode(encoder);
+            }
+            Self::PublishObjectWork(binding) => {
+                encoder.unsigned(5);
+                binding.encode(encoder);
+            }
         }
     }
 
@@ -136,6 +168,8 @@ impl WireValue for SessionEvent {
             1 => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
             2 => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
             3 => Ok(Self::Retention(RetentionTransition::decode(decoder)?)),
+            4 => Ok(Self::StageObjectWork(WorkBinding::decode(decoder)?)),
+            5 => Ok(Self::PublishObjectWork(WorkBinding::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
