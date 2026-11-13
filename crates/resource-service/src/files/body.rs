@@ -1,5 +1,5 @@
 use resource_core::files::ResourceMetadata;
-use resource_core::objects::FileBodyValidation;
+use resource_core::objects::FileBodyTraversal;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::ObjectLease;
 use resource_core::{Caller, PreparedAdmission, RuleError, Subject};
@@ -8,8 +8,11 @@ use resource_types::{ObjectId, OperationId};
 
 use crate::{FileIntentService, FileOperationStatus, IntentError, ResourceSession};
 
+mod checkpoint;
+pub use checkpoint::FileCommitCheckpoint;
+
 /// Runtime-only qualification and collection guard for one exact fixed fact.
-/// Finish or explicitly cancel it to release the runtime lease; dropping it
+/// Finish, suspend or explicitly cancel it to release the runtime lease; dropping it
 /// retains that lease until session recovery. It is not a persistent save receipt.
 ///
 /// ```compile_fail
@@ -21,12 +24,12 @@ use crate::{FileIntentService, FileOperationStatus, IntentError, ResourceSession
 ///     }
 /// }
 /// ```
-#[must_use = "commit or cancel the validation to release its runtime lease"]
+#[must_use = "commit, suspend or cancel the validation to release its runtime lease"]
 pub struct FileCommitValidation<'a> {
     operation: OperationId,
     subject: Subject,
     prepared: PreparedAdmission,
-    body: FileBodyValidation<'a>,
+    body: FileBodyTraversal<'a>,
     lease: ObjectLease,
 }
 
@@ -52,7 +55,7 @@ impl FileIntentService {
         let ResourceMetadata::File(version) = &prepared.fact().body.metadata else {
             return Err(RuleError::WrongResourceKind.into());
         };
-        let body = FileBodyValidation::new(version.content.clone().into_root(), index)?;
+        let body = FileBodyTraversal::new(version.content.clone().into_root(), index)?;
         session.check_object_repository(objects)?;
         objects.recover()?;
         let lease = session.acquire_prepared_file_lease(&prepared)?;

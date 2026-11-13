@@ -11,7 +11,7 @@ use crate::operation::FileOperation;
 use crate::{FileWriteIntent, IntentError, ResourceSession};
 
 mod body;
-pub use body::FileCommitValidation;
+pub use body::{FileCommitCheckpoint, FileCommitValidation};
 mod editing;
 pub use editing::FileEditSubmission;
 

@@ -17,6 +17,8 @@ pub enum LocalRecordPurpose {
     FileReadCheckpoint,
     /// Durable private assembly over one fixed range-import input.
     FileEdit,
+    /// Authenticated replayable body-commit progress, not a save receipt.
+    FileCommitCheckpoint,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -30,6 +32,7 @@ impl WireValue for LocalRecordPurpose {
             Self::FileImport => 5,
             Self::FileReadCheckpoint => 6,
             Self::FileEdit => 7,
+            Self::FileCommitCheckpoint => 8,
         });
     }
 
@@ -43,6 +46,7 @@ impl WireValue for LocalRecordPurpose {
             5 => Ok(Self::FileImport),
             6 => Ok(Self::FileReadCheckpoint),
             7 => Ok(Self::FileEdit),
+            8 => Ok(Self::FileCommitCheckpoint),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

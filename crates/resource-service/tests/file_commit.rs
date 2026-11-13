@@ -21,6 +21,8 @@ use support::imports::{BYTES, index};
 use support::objects::CountObjects;
 use support::*;
 
+#[path = "file_commit/checkpoint.rs"]
+mod checkpoint;
 #[path = "file_commit/faults.rs"]
 mod faults;
 #[path = "file_commit/guards.rs"]

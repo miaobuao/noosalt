@@ -153,6 +153,11 @@ impl Retention {
             .is_some_and(|entry| entry.references > 0)
     }
 
+    /// Host bookkeeping only, not access authority or available body evidence.
+    pub fn protection_root(&self, id: RetentionRootId) -> Option<&ProtectionRoot> {
+        self.roots.get(&id)
+    }
+
     pub fn pending_deletions(&self) -> impl ExactSizeIterator<Item = ObjectId> + '_ {
         self.deleting.iter().copied()
     }

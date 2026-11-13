@@ -133,6 +133,15 @@ impl RetentionRootId {
         }
         Self(*hasher.finalize().as_bytes())
     }
+
+    pub fn for_file_commit(user: UserId, device: DeviceId, operation: OperationId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-commit-progress-root-v1");
+        for bytes in [user.as_bytes(), device.as_bytes(), operation.as_bytes()] {
+            hasher.update(bytes);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
 }
 
 impl KeyContextId {
