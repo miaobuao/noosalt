@@ -4,6 +4,7 @@
 mod device;
 mod error;
 mod hpke;
+mod index;
 mod local;
 mod object;
 mod ports;
@@ -15,6 +16,7 @@ pub use device::{
 };
 pub use error::CryptoError;
 pub use hpke::{HpkeReceivingKey, PhaseSecret, open_key_envelope, seal_key_envelope};
+pub use index::{ChunkFingerprint, DomainIndexKey};
 pub use local::{LocalStoreKey, open_local_record, seal_local_record};
 pub use object::{
     AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object, seal_object,

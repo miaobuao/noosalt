@@ -13,6 +13,7 @@ pub mod identity;
 mod journal;
 mod kernel;
 pub mod keys;
+pub mod objects;
 pub mod repository;
 pub mod retention;
 

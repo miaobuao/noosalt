@@ -8,6 +8,8 @@ license.workspace = true
 [dependencies]
 resource-types.workspace = true
 resource-crypto.workspace = true
+blake3.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
 resource-identity.workspace = true

@@ -1,5 +1,7 @@
 #[path = "contracts/hpke.rs"]
 mod hpke;
+#[path = "contracts/index.rs"]
+mod index;
 #[path = "contracts/local.rs"]
 mod local;
 #[path = "contracts/object.rs"]
