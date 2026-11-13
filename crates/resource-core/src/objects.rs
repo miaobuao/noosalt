@@ -18,9 +18,15 @@ pub use manifest::{ManifestNode, ManifestPosition, SealedManifest, ValidatedMani
 pub use manifest::{open_manifest, seal_manifest};
 mod validation;
 pub use validation::{FileBodyValidation, ValidatedFileBody};
+mod chunking;
+pub use chunking::{ChunkBoundary, FileChunker};
+mod building;
+pub use building::{ManifestBuilder, PendingManifest};
 
 /// Physical node/chunk boundaries, not file-size or member-count limits.
 pub const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+pub const MIN_CHUNK_BYTES: u64 = 256 * 1024;
+pub const AVERAGE_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const MAX_MANIFEST_ENTRIES: usize = 128;
 pub const MIN_MANIFEST_ENTRIES: usize = MAX_MANIFEST_ENTRIES / 2;
 // Four 32-byte fields, the schema, and a chunk length of at most 4 MiB.
@@ -40,6 +46,11 @@ pub enum ObjectError {
     FingerprintMismatch,
     IncompleteValidation,
     ValidationComplete,
+    InputFinished,
+    PendingOutput,
+    NoPendingOutput,
+    IncompleteBuild,
+    PreparationMismatch,
 }
 
 impl From<CryptoError> for ObjectError {

@@ -9,6 +9,7 @@ license.workspace = true
 resource-types.workspace = true
 resource-crypto.workspace = true
 blake3.workspace = true
+fastcdc.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

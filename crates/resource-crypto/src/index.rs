@@ -72,6 +72,15 @@ impl DomainIndexKey {
         ChunkFingerprint(*hasher.finalize().as_bytes())
     }
 
+    /// Private v2020 gear-table seed, not a fingerprint, DEK or public tag.
+    pub fn chunking_seed(&self) -> u64 {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"resource-fastcdc-v2020-seed-v1");
+        hasher.update(self.domain.as_bytes());
+        let digest = hasher.finalize();
+        u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap())
+    }
+
     pub fn verify(&self, plaintext: &[u8], expected: ChunkFingerprint) -> bool {
         // BLAKE3 Hash equality is constant-time, unlike byte-array equality.
         blake3::Hash::from_bytes(*self.fingerprint(plaintext).as_bytes())

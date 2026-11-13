@@ -8,6 +8,16 @@ use super::support::{FailingEntropy, TestEntropy};
 fn private_fingerprints_match_independent_vectors_and_bind_key_domain_and_bytes() {
     let domain = AccessDomainId::from_bytes([0x42; 32]);
     let key = DomainIndexKey::from_bytes(domain, [0x31; 32]);
+    assert_eq!(key.chunking_seed(), 0xcbf831eda2ea8f67);
+    assert_ne!(
+        key.chunking_seed(),
+        DomainIndexKey::from_bytes(AccessDomainId::from_bytes([0x43; 32]), [0x31; 32])
+            .chunking_seed()
+    );
+    assert_ne!(
+        key.chunking_seed(),
+        DomainIndexKey::from_bytes(domain, [0x32; 32]).chunking_seed()
+    );
     // Independently computed with noble-hashes BLAKE3 and a big-endian u64 length.
     for (plaintext, expected) in [
         (
