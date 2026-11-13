@@ -1,0 +1,189 @@
+use resource_crypto::*;
+use resource_types::codec::WireValue;
+use resource_types::envelope::*;
+use resource_types::*;
+
+use super::support::{FailingEntropy, TestEntropy};
+
+fn context() -> EnvelopeContextV1 {
+    EnvelopeContextV1 {
+        profile: ProtocolProfileId::from_bytes([1; 32]),
+        domain: AccessDomainId::from_bytes([2; 32]),
+        phase: u64::MAX,
+        plan: KeyContextId::from_bytes([3; 32]),
+        purpose: SecretPurpose::DomainPhase,
+    }
+}
+
+fn recipient(key: &HpkeReceivingKey) -> EnvelopeRecipientV1 {
+    EnvelopeRecipientV1 {
+        user: UserId::from_bytes([4; 32]),
+        device: DeviceId::from_bytes([5; 32]),
+        key_id: ReceivingKeyId::from_bytes([6; 32]),
+        public_key: key.public_key(),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn every_context_recipient_and_ciphertext_field_is_authenticated() {
+    let mut entropy = TestEntropy(10);
+    let key = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let secret = PhaseSecret::generate(&mut entropy).unwrap();
+    let context = context();
+    let recipient = recipient(&key);
+    let sealed = seal_key_envelope(&context, &recipient, &secret, &mut entropy).unwrap();
+    let opened = open_key_envelope(&context, &recipient, &key, &sealed).unwrap();
+    assert_eq!(opened.expose_secret(), secret.expose_secret());
+    let resealed = seal_key_envelope(&context, &recipient, &secret, &mut entropy).unwrap();
+    assert_ne!(sealed.encapsulated_key, resealed.encapsulated_key);
+    assert_ne!(sealed.ciphertext, resealed.ciphertext);
+
+    for field in 0..5 {
+        let mut changed = context.clone();
+        match field {
+            0 => changed.profile = ProtocolProfileId::from_bytes([0; 32]),
+            1 => changed.domain = AccessDomainId::from_bytes([0; 32]),
+            2 => changed.phase -= 1,
+            3 => changed.plan = KeyContextId::from_bytes([0; 32]),
+            _ => changed.purpose = SecretPurpose::PersonalRecovery,
+        }
+        assert!(matches!(
+            open_key_envelope(&changed, &recipient, &key, &sealed),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+    }
+    for field in 0..4 {
+        let mut changed = recipient.clone();
+        match field {
+            0 => changed.user = UserId::from_bytes([0; 32]),
+            1 => changed.device = DeviceId::from_bytes([0; 32]),
+            2 => changed.key_id = ReceivingKeyId::from_bytes([0; 32]),
+            _ => changed.public_key[0] ^= 1,
+        }
+        let mut forged = sealed.clone();
+        forged.recipient = changed.clone();
+        assert!(open_key_envelope(&context, &changed, &key, &forged).is_err());
+        assert!(matches!(
+            open_key_envelope(&context, &recipient, &key, &forged),
+            Err(CryptoError::EnvelopeMismatch)
+        ));
+    }
+    for byte in 0..80 {
+        let mut changed = sealed.clone();
+        if byte < 32 {
+            changed.encapsulated_key[byte] ^= 1;
+        } else {
+            changed.ciphertext[byte - 32] ^= 1;
+        }
+        assert!(open_key_envelope(&context, &recipient, &key, &changed).is_err());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn low_order_keys_and_entropy_failure_never_produce_envelopes() {
+    let mut entropy = TestEntropy(10);
+    let key = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let secret = PhaseSecret::generate(&mut entropy).unwrap();
+    let mut invalid_recipient = recipient(&key);
+    // Representatives with an all-zero DH result must be rejected by the KEM.
+    for public_key in [[0; 32], {
+        let mut one = [0; 32];
+        one[0] = 1;
+        one
+    }] {
+        invalid_recipient.public_key = public_key;
+        assert_eq!(
+            seal_key_envelope(&context(), &invalid_recipient, &secret, &mut entropy),
+            Err(CryptoError::InvalidReceivingKey)
+        );
+    }
+    assert!(matches!(
+        HpkeReceivingKey::generate(&mut FailingEntropy(1)),
+        Err(CryptoError::EntropyUnavailable)
+    ));
+    assert!(matches!(
+        PhaseSecret::generate(&mut FailingEntropy(1)),
+        Err(CryptoError::EntropyUnavailable)
+    ));
+    assert_eq!(
+        seal_key_envelope(
+            &context(),
+            &invalid_recipient,
+            &secret,
+            &mut FailingEntropy(1)
+        ),
+        Err(CryptoError::EntropyUnavailable)
+    );
+    let valid_recipient = recipient(&key);
+    let mut envelope =
+        seal_key_envelope(&context(), &valid_recipient, &secret, &mut entropy).unwrap();
+    envelope.encapsulated_key = [0; 32];
+    assert!(matches!(
+        open_key_envelope(&context(), &valid_recipient, &key, &envelope),
+        Err(CryptoError::AuthenticationFailed)
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn envelope_encoding_is_strict_and_identical_on_native_and_wasm() {
+    let mut entropy = TestEntropy(10);
+    let key = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let secret = PhaseSecret::generate(&mut entropy).unwrap();
+    let recipient = recipient(&key);
+    let envelope = seal_key_envelope(&context(), &recipient, &secret, &mut entropy).unwrap();
+    let bytes = envelope.to_canonical_bytes();
+    assert_eq!(
+        EnvelopeContextV1::from_canonical_bytes(&context().to_canonical_bytes()).unwrap(),
+        context()
+    );
+    assert_eq!(
+        KeyEnvelopeV1::from_canonical_bytes(&bytes).unwrap(),
+        envelope
+    );
+    assert_eq!(
+        hex::encode(&bytes),
+        include_str!("../vectors/key_envelope.v1.hex").trim()
+    );
+    for end in 0..bytes.len() {
+        assert!(KeyEnvelopeV1::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    let mut wrong_suite = context().to_canonical_bytes();
+    *wrong_suite.last_mut().unwrap() = 2;
+    assert!(EnvelopeContextV1::from_canonical_bytes(&wrong_suite).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn rfc9180_base_mode_known_answer_uses_the_selected_suite() {
+    use ::hpke::{Deserializable, Kem, OpModeR, Serializable};
+    type KemImpl = ::hpke::kem::X25519HkdfSha256;
+    // First encryption of the CFRG RFC 9180 vector for mode 0, suite (32, 1, 3).
+    let vector: std::collections::BTreeMap<_, _> =
+        include_str!("../vectors/hpke_rfc9180_base.v1.hex")
+            .lines()
+            .map(|line| {
+                let (key, value) = line.split_once('=').unwrap();
+                (key, hex::decode(value).unwrap())
+            })
+            .collect();
+    let (private, public) = KemImpl::derive_keypair(&vector["ikmR"]);
+    assert_eq!(public.to_bytes().as_slice(), vector["pkRm"]);
+    let encapsulated = <KemImpl as Kem>::EncappedKey::from_bytes(&vector["enc"]).unwrap();
+    let opened = ::hpke::single_shot_open::<
+        ::hpke::aead::ChaCha20Poly1305,
+        ::hpke::kdf::HkdfSha256,
+        KemImpl,
+    >(
+        &OpModeR::Base,
+        &private,
+        &encapsulated,
+        &vector["info"],
+        &vector["ct"],
+        &vector["aad"],
+    )
+    .unwrap();
+    assert_eq!(opened, vector["pt"]);
+}
