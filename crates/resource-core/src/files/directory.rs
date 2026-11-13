@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 
-use resource_types::codec::{Encoder, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use resource_types::{
     CanonicalSet, EntryId, EntryName, FactId, ResourceId, ResourceKind, ResourceRef,
 };
 
 use crate::RuleError;
 use crate::authority::SealBasis;
-use crate::control::ModelValue;
 
 use super::{ResourceHistory, ResourceMetadata, SignedResourceFact};
 
@@ -42,8 +41,8 @@ impl DirectoryChange {
     }
 }
 
-impl ModelValue for DirectoryChange {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for DirectoryChange {
+    fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Initialize => {
                 encoder.array(1);
@@ -77,6 +76,28 @@ impl ModelValue for DirectoryChange {
                 entry.encode(encoder);
                 observed.encode(encoder);
             }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, decoder.unsigned()?) {
+            (1, 0) => Ok(Self::Initialize),
+            (4, 1) => Ok(Self::Create {
+                entry: EntryId::decode(decoder)?,
+                name: EntryName::decode(decoder)?,
+                target: ResourceRef::decode(decoder)?,
+            }),
+            (4, 2) => Ok(Self::Rename {
+                entry: EntryId::decode(decoder)?,
+                observed: CanonicalSet::decode(decoder)?,
+                name: EntryName::decode(decoder)?,
+            }),
+            (3, 3) => Ok(Self::Remove {
+                entry: EntryId::decode(decoder)?,
+                observed: CanonicalSet::decode(decoder)?,
+            }),
+            _ => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

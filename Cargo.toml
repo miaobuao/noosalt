@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/resource-types", "crates/resource-crypto", "crates/resource-identity", "crates/resource-core"]
+members = ["crates/resource-types", "crates/resource-crypto", "crates/resource-identity", "crates/resource-core", "crates/resource-service"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,7 @@ license = "AGPL-3.0-only"
 resource-types = { path = "crates/resource-types" }
 resource-crypto = { path = "crates/resource-crypto" }
 resource-identity = { path = "crates/resource-identity" }
+resource-core = { path = "crates/resource-core" }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
 bip39 = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }

@@ -1,7 +1,7 @@
 use std::fmt;
 
 use resource_crypto::CryptoError;
-use resource_types::{FactId, ObjectId};
+use resource_types::{FactId, ObjectId, ResourceRef};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuleError {
@@ -11,6 +11,8 @@ pub enum RuleError {
     WrongTerm,
     MissingControl(ObjectId),
     MissingFact(FactId),
+    MissingResource(ResourceRef),
+    ResourceAlreadyExists,
     DuplicateDevice,
     InvalidChange,
     NotAuthorized,

@@ -59,6 +59,7 @@ ids!(
     ReceivingKeyId,
     KeyContextId,
     OperationId,
+    IntentDigest,
 );
 
 impl ObjectId {

@@ -1,7 +1,7 @@
 use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, ManagementSigner, SigningDomain, verify_ed25519_signature,
 };
-use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::{
     DeviceId, Ed25519Signature, IntentNonce, ManagementKeyId, ObjectId, UserControlId, UserId,
@@ -9,7 +9,7 @@ use resource_types::{
 
 use crate::RuleError;
 
-// Encoding is deliberately private until the protocol configuration is frozen.
+// Control transition encoding stays private until its configuration is settled.
 pub(crate) trait ModelValue {
     fn encode_model(&self, encoder: &mut Encoder);
 
@@ -33,11 +33,25 @@ pub struct Subject {
     pub device: DeviceId,
 }
 
-impl ModelValue for Subject {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for Subject {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(2);
         self.user.encode(encoder);
         self.device.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            user: UserId::decode(decoder)?,
+            device: DeviceId::decode(decoder)?,
+        })
+    }
+}
+
+impl ModelValue for Subject {
+    fn encode_model(&self, encoder: &mut Encoder) {
+        self.encode(encoder);
     }
 }
 
@@ -47,11 +61,25 @@ pub struct DeviceRef {
     pub control: UserControlId,
 }
 
+impl WireValue for DeviceRef {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.subject.encode(encoder);
+        self.control.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            control: UserControlId::decode(decoder)?,
+        })
+    }
+}
+
 impl ModelValue for DeviceRef {
     fn encode_model(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.subject.encode_model(encoder);
-        self.control.encode(encoder);
+        self.encode(encoder);
     }
 }
 

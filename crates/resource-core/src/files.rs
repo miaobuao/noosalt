@@ -5,9 +5,11 @@ mod directory;
 mod fact;
 mod history;
 mod linear;
+mod proposal;
 
 pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView};
 pub use fact::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
 pub use history::ValidatedSeal;
 pub(crate) use history::{ResourceHistory, ValidatedResourceFact};
 pub use linear::LinearFileHistory;
+pub use proposal::FileVersionProposal;

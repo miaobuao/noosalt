@@ -35,6 +35,10 @@ pub(crate) struct ResourceHistory {
 }
 
 impl ResourceHistory {
+    pub(crate) fn contains_resource(&self, domain: AccessDomainId, resource: ResourceId) -> bool {
+        self.resources.contains_key(&(domain, resource))
+    }
+
     pub(crate) fn fact(&self, id: FactId) -> Option<&SignedResourceFact> {
         self.facts.get(&id).map(|fact| &fact.fact)
     }

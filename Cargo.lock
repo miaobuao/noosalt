@@ -662,6 +662,7 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 name = "resource-core"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "resource-crypto",
  "resource-identity",
  "resource-types",
@@ -698,6 +699,17 @@ dependencies = [
  "unicode-normalization",
  "wasm-bindgen-test",
  "zeroize",
+]
+
+[[package]]
+name = "resource-service"
+version = "0.1.0"
+dependencies = [
+ "resource-core",
+ "resource-crypto",
+ "resource-identity",
+ "resource-types",
+ "wasm-bindgen-test",
 ]
 
 [[package]]

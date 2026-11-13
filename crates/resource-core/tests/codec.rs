@@ -1,0 +1,169 @@
+use resource_core::files::{
+    DirectoryChange, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+};
+use resource_core::{DeviceRef, Subject};
+use resource_types::codec::{DecodeError, WireValue};
+use resource_types::*;
+
+fn fact_id(byte: u8) -> FactId {
+    FactId::from_object_id(ObjectId::from_bytes([byte; 32]))
+}
+
+fn fact(metadata: ResourceMetadata) -> SignedResourceFact {
+    SignedResourceFact {
+        body: ResourceFact {
+            domain: AccessDomainId::from_bytes([1; 32]),
+            resource: ResourceId::from_bytes([2; 32]),
+            profile: ProtocolProfileId::from_bytes([3; 32]),
+            author: DeviceRef {
+                subject: Subject {
+                    user: UserId::from_bytes([4; 32]),
+                    device: DeviceId::from_bytes([5; 32]),
+                },
+                control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
+            },
+            policy: DomainControlId::from_object_id(ObjectId::from_bytes([7; 32])),
+            parents: CanonicalSet::new(vec![fact_id(9), fact_id(8)]),
+            metadata,
+        },
+        signature: Ed25519Signature::from_bytes([0xff; 64]),
+    }
+}
+
+fn metadata() -> [ResourceMetadata; 6] {
+    let entry = EntryId::from_bytes([10; 32]);
+    let name = EntryName::new("caf\u{e9}").unwrap();
+    let observed = CanonicalSet::new(vec![fact_id(8), fact_id(9)]);
+    [
+        ResourceMetadata::File(FileVersion {
+            root: ObjectId::from_bytes([10; 32]),
+            length: 0,
+            adopted_from: None,
+        }),
+        ResourceMetadata::File(FileVersion {
+            root: ObjectId::from_bytes([10; 32]),
+            length: u64::MAX,
+            adopted_from: Some(fact_id(11)),
+        }),
+        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Create {
+            entry,
+            name: name.clone(),
+            target: ResourceRef {
+                domain: AccessDomainId::from_bytes([11; 32]),
+                resource: ResourceId::from_bytes([12; 32]),
+            },
+        }),
+        ResourceMetadata::Directory(DirectoryChange::Rename {
+            entry,
+            observed: observed.clone(),
+            name,
+        }),
+        ResourceMetadata::Directory(DirectoryChange::Remove { entry, observed }),
+    ]
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn signed_file_and_directory_facts_keep_their_exact_canonical_envelopes() {
+    let metadata = metadata();
+    for (value, vector) in [
+        (&metadata[1], include_str!("vectors/file_fact.v1.hex")),
+        (&metadata[3], include_str!("vectors/directory_fact.v1.hex")),
+    ] {
+        let fact = fact(value.clone());
+        let bytes = hex::decode(vector.trim()).unwrap();
+        assert_eq!(fact.to_canonical_bytes(), bytes);
+        assert_eq!(
+            SignedResourceFact::from_canonical_bytes(&bytes),
+            Ok(fact.clone())
+        );
+        assert_eq!(
+            fact.id(),
+            FactId::from_object_id(ObjectId::for_stored_object(&bytes))
+        );
+        let mut modified = fact.clone();
+        modified.signature = Ed25519Signature::from_bytes([0; 64]);
+        assert_ne!(fact.id(), modified.id());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn all_resource_variants_roundtrip_without_accepting_truncation_or_trailing_data() {
+    for metadata in metadata() {
+        let fact = fact(metadata);
+        let bytes = fact.to_canonical_bytes();
+        let decoded = SignedResourceFact::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, fact);
+        assert_eq!(decoded.to_canonical_bytes(), bytes);
+        for end in 0..bytes.len() {
+            assert!(
+                SignedResourceFact::from_canonical_bytes(&bytes[..end]).is_err(),
+                "prefix {end}"
+            );
+        }
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert_eq!(
+            SignedResourceFact::from_canonical_bytes(&trailing),
+            Err(DecodeError::TrailingData)
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
+    let mut signed = fact(metadata()[0].clone()).to_canonical_bytes();
+    signed[2] = 2;
+    assert_eq!(
+        SignedResourceFact::from_canonical_bytes(&signed),
+        Err(DecodeError::UnsupportedProfile)
+    );
+    signed[2] = 1;
+    signed.splice(2..3, [0x18, 1]);
+    assert_eq!(
+        SignedResourceFact::from_canonical_bytes(&signed),
+        Err(DecodeError::NonCanonical)
+    );
+
+    for (bytes, error) in [
+        (&[0x82, 2, 0][..], DecodeError::InvalidValue),
+        (&[0x83, 1, 0, 0][..], DecodeError::UnsupportedProfile),
+    ] {
+        assert_eq!(ResourceMetadata::from_canonical_bytes(bytes), Err(error));
+    }
+    for bytes in [&[0x81, 4][..], &[0x82, 0, 0][..]] {
+        assert_eq!(
+            DirectoryChange::from_canonical_bytes(bytes),
+            Err(DecodeError::UnsupportedProfile)
+        );
+    }
+    let mut rename = DirectoryChange::Rename {
+        entry: EntryId::from_bytes([1; 32]),
+        observed: CanonicalSet::new(vec![fact_id(8), fact_id(9)]),
+        name: EntryName::new("x").unwrap(),
+    }
+    .to_canonical_bytes();
+    let second = rename
+        .windows(32)
+        .position(|bytes| bytes == [9; 32])
+        .unwrap();
+    rename[second..second + 32].fill(8);
+    assert_eq!(
+        DirectoryChange::from_canonical_bytes(&rename),
+        Err(DecodeError::NonCanonical)
+    );
+
+    let mut create = metadata()[3].to_canonical_bytes();
+    let start = create
+        .windows(6)
+        .position(|bytes| bytes == b"\x65caf\xc3\xa9")
+        .unwrap();
+    create.splice(start..start + 6, *b"\x66cafe\xcc\x81");
+    assert_eq!(
+        ResourceMetadata::from_canonical_bytes(&create),
+        Err(DecodeError::NonCanonical)
+    );
+}

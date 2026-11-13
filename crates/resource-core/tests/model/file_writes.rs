@@ -1,0 +1,276 @@
+use resource_core::authority::{DomainChange, Role};
+use resource_core::files::{
+    DirectoryChange, FileVersion, FileVersionProposal, ResourceMetadata, SignedResourceFact,
+};
+use resource_core::identity::DeviceChanges;
+use resource_core::*;
+use resource_crypto::{CryptoError, DeviceSigningKey};
+use resource_types::codec::WireValue;
+use resource_types::*;
+
+use super::support::*;
+
+fn target() -> ResourceRef {
+    ResourceRef {
+        domain: DOMAIN,
+        resource: RESOURCE,
+    }
+}
+
+fn proposal(parents: Vec<FactId>, root: u8) -> FileVersionProposal {
+    FileVersionProposal {
+        target: target(),
+        profile: PROFILE,
+        parents: CanonicalSet::new(parents),
+        version: FileVersion {
+            root: ObjectId::from_bytes([root; 32]),
+            length: 0,
+            adopted_from: None,
+        },
+    }
+}
+
+fn adoption(source: &SignedResourceFact, parent: FactId) -> FileVersionProposal {
+    let mut result = proposal(vec![parent], 0);
+    result.version = file_version(source).clone();
+    result.version.adopted_from = Some(source.id());
+    result
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn file_metadata_proposals_use_one_signed_admission_path() {
+    let alice = Actor::new(10);
+    let (mut kernel, _) = setup(&[&alice]);
+    let caller = alice.caller(&kernel);
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let create = proposal(vec![], 1);
+    let plan = kernel.plan_file_version(&caller, &create).unwrap();
+    assert!(plan.fact().is_genesis());
+    assert!(kernel.file_history(&reader).unwrap().versions().is_empty());
+    let prepared = kernel
+        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .unwrap();
+    let first = prepared.fact().clone();
+    assert_eq!(
+        SignedResourceFact::from_canonical_bytes(&first.to_canonical_bytes()),
+        Ok(first.clone())
+    );
+    assert_eq!(kernel.commit_admission(prepared), Ok(first.id()));
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &create),
+        Err(RuleError::ResourceAlreadyExists)
+    ));
+
+    let save = proposal(vec![first.id()], 2);
+    let plan = kernel.plan_file_version(&caller, &save).unwrap();
+    assert_eq!(plan.fact().parents.as_slice(), [first.id()]);
+    assert_eq!(plan.fact().profile, PROFILE);
+    let prepared = kernel
+        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .unwrap();
+    let second = prepared.fact().id();
+    kernel.commit_admission(prepared).unwrap();
+
+    // An ordinary save never pretends to have edited a newer, unseen version.
+    let old_base_plan = kernel.plan_file_version(&caller, &save).unwrap();
+    assert_eq!(old_base_plan.fact().parents.as_slice(), [first.id()]);
+    let before_preview = kernel.file_history(&reader).unwrap();
+    assert_eq!(kernel.read_fact(&reader, first.id()).unwrap(), &first);
+    assert_eq!(kernel.file_history(&reader).unwrap(), before_preview);
+
+    let plan = kernel
+        .plan_file_version(&caller, &adoption(&first, second))
+        .unwrap();
+    assert_eq!(plan.fact().parents.as_slice(), [second]);
+    let ResourceMetadata::File(restored) = &plan.fact().metadata else {
+        panic!("expected a file")
+    };
+    assert_eq!(restored.root, ObjectId::from_bytes([1; 32]));
+    assert_eq!(restored.length, 0);
+    assert_eq!(restored.adopted_from, Some(first.id()));
+    let prepared = kernel
+        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .unwrap();
+    let restored = prepared.fact().id();
+    assert_ne!(restored, first.id());
+    kernel.commit_admission(prepared).unwrap();
+    assert_eq!(
+        kernel.file_history(&reader).unwrap().versions(),
+        [first.id(), second, restored]
+    );
+
+    let mut forged = first;
+    if let ResourceMetadata::File(version) = &mut forged.body.metadata {
+        version.root = ObjectId::from_bytes([9; 32]);
+    }
+    let decoded = SignedResourceFact::from_canonical_bytes(&forged.to_canonical_bytes()).unwrap();
+    assert!(matches!(
+        kernel.prepare_admission(&caller, &decoded),
+        Err(RuleError::Crypto(CryptoError::InvalidSignature))
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, manager) = setup(&[&alice, &bob]);
+    let caller = alice.caller(&kernel);
+    let first = file(&kernel, &alice, vec![], 1);
+    let unsealed = file(&kernel, &alice, vec![first.id()], 2);
+    kernel.retain_history_candidate(&first).unwrap();
+    kernel.retain_history_candidate(&unsealed).unwrap();
+    let other = resource_fact(
+        &kernel,
+        &alice,
+        ResourceId::from_bytes([3; 32]),
+        vec![],
+        first.body.metadata.clone(),
+    );
+    kernel.retain_history_candidate(&other).unwrap();
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &adoption(&other, first.id())),
+        Err(RuleError::WrongScope)
+    ));
+    let missing = FactId::from_object_id(ObjectId::from_bytes([4; 32]));
+    let mut missing_source = adoption(&first, first.id());
+    missing_source.version.adopted_from = Some(missing);
+    assert!(
+        matches!(kernel.plan_file_version(&caller, &missing_source), Err(RuleError::MissingFact(id)) if id == missing)
+    );
+    let mut wrong_content = adoption(&first, first.id());
+    wrong_content.version.length = 0;
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &wrong_content),
+        Err(RuleError::InvalidResourceMetadata)
+    ));
+    let mut wrong_profile = proposal(vec![first.id()], 1);
+    wrong_profile.profile = ProtocolProfileId::from_bytes([4; 32]);
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &wrong_profile),
+        Err(RuleError::InvalidResourceMetadata)
+    ));
+    let directory = resource_fact(
+        &kernel,
+        &alice,
+        ResourceId::from_bytes([5; 32]),
+        vec![],
+        ResourceMetadata::Directory(DirectoryChange::Initialize),
+    );
+    kernel.retain_history_candidate(&directory).unwrap();
+    let mut wrong_kind = proposal(vec![directory.id()], 1);
+    wrong_kind.target.resource = directory.body.resource;
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &wrong_kind),
+        Err(RuleError::WrongResourceKind)
+    ));
+
+    let competing = file(&kernel, &alice, vec![], 3);
+    kernel.retain_history_candidate(&competing).unwrap();
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &adoption(&first, first.id())),
+        Err(RuleError::AmbiguousResource)
+    ));
+
+    let grant = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Viewer),
+        },
+        vec![first.id()],
+        1,
+    );
+    apply_domain(&mut kernel, &grant);
+    assert!(matches!(
+        kernel.plan_file_version(&caller, &adoption(&unsealed, first.id())),
+        Err(RuleError::ClosedPhase)
+    ));
+    assert!(
+        kernel
+            .plan_file_version(&caller, &adoption(&first, first.id()))
+            .is_ok()
+    );
+    assert!(matches!(
+        kernel.plan_file_version(&bob.caller(&kernel), &adoption(&first, first.id())),
+        Err(RuleError::NotAuthorized)
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    for invalidation in 0..3 {
+        let (mut kernel, manager) = setup(&[&alice, &bob]);
+        let caller = alice.caller(&kernel);
+        let first = file(&kernel, &alice, vec![], 1);
+        kernel.retain_history_candidate(&first).unwrap();
+        let plan = kernel
+            .plan_file_version(&caller, &adoption(&first, first.id()))
+            .unwrap();
+        let prepared = kernel
+            .prepare_file_plan_admission(&caller, &plan, &alice.device)
+            .unwrap();
+        assert!(matches!(
+            kernel.prepare_file_plan_admission(&bob.caller(&kernel), &plan, &bob.device),
+            Err(RuleError::WrongSubject)
+        ));
+        let other = Kernel::new(&mut Entropy(0xf1)).unwrap();
+        assert!(matches!(
+            other.prepare_file_plan_admission(&caller, &plan, &alice.device),
+            Err(RuleError::StaleGeneration)
+        ));
+        match invalidation {
+            0 => {
+                let change = domain_record(
+                    &kernel,
+                    &alice,
+                    &alice,
+                    &manager,
+                    DomainChange::Seal,
+                    vec![first.id()],
+                    1,
+                );
+                apply_domain(&mut kernel, &change);
+            }
+            1 => {
+                let device = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
+                let change = user_record(
+                    &alice,
+                    alice.genesis.id(),
+                    DeviceChanges {
+                        enroll: vec![registration(alice.user, &device, 71)],
+                        retire: CanonicalSet::new(vec![]),
+                        next_manager: None,
+                    },
+                    1,
+                );
+                kernel.observe_user(&change).unwrap();
+            }
+            _ => {
+                kernel.lock().unwrap();
+                assert!(matches!(
+                    kernel.prepare_file_plan_admission(&caller, &plan, &alice.device),
+                    Err(RuleError::Locked)
+                ));
+                kernel.unlock(alice.subject(), &alice.device).unwrap();
+            }
+        }
+        let fresh = alice.caller(&kernel);
+        assert!(matches!(
+            kernel.prepare_file_plan_admission(&fresh, &plan, &alice.device),
+            Err(RuleError::StaleGeneration)
+        ));
+        assert_eq!(
+            kernel.commit_admission(prepared),
+            Err(RuleError::StaleGeneration)
+        );
+    }
+}

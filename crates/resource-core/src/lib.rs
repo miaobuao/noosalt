@@ -1,9 +1,9 @@
 //! Deterministic file/directory metadata, access-control and key-distribution model,
 //! without network or storage IO or application-content semantics.
 //!
-//! Model signing bytes describe in-memory transitions, not a frozen transport
-//! format. File roots are opaque: neither body availability, payload decryption,
-//! durable save nor recoverable backup is established here.
+//! Resource metadata uses canonical encoding; control transitions remain model
+//! values. Neither is an encrypted transport protocol. File roots are opaque:
+//! body/key availability, durable save and recoverable backup are not established.
 
 pub mod authority;
 mod control;
@@ -20,6 +20,6 @@ pub use control::{
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
-    Caller, Kernel, KeyPublication, PreparedAdmission, PreparedKeyDistribution, ReadHandle,
-    WorkDisposition,
+    Caller, FileWritePlan, Kernel, KeyPublication, PreparedAdmission, PreparedKeyDistribution,
+    ReadHandle, WorkDisposition,
 };

@@ -1,13 +1,12 @@
 use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, SigningDomain, verify_ed25519_signature,
 };
-use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, ObjectId,
     ProtocolProfileId, ResourceId, ResourceKind,
 };
 
-use crate::control::ModelValue;
 use crate::{DeviceRef, RuleError};
 
 use super::DirectoryChange;
@@ -36,8 +35,8 @@ impl ResourceMetadata {
     }
 }
 
-impl ModelValue for ResourceMetadata {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for ResourceMetadata {
+    fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::File(file) => {
                 encoder.array(4);
@@ -52,8 +51,21 @@ impl ModelValue for ResourceMetadata {
             Self::Directory(change) => {
                 encoder.array(2);
                 self.kind().encode(encoder);
-                change.encode_model(encoder);
+                change.encode(encoder);
             }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, ResourceKind::decode(decoder)?) {
+            (4, ResourceKind::File) => Ok(Self::File(FileVersion {
+                root: ObjectId::decode(decoder)?,
+                length: decoder.unsigned()?,
+                adopted_from: decoder.optional()?,
+            })),
+            (2, ResourceKind::Directory) => Ok(Self::Directory(DirectoryChange::decode(decoder)?)),
+            _ => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -77,21 +89,37 @@ impl ResourceFact {
     }
 }
 
-impl ModelValue for ResourceFact {
-    fn encode_model(&self, encoder: &mut Encoder) {
+impl WireValue for ResourceFact {
+    fn encode(&self, encoder: &mut Encoder) {
         encoder.array(8);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         self.resource.encode(encoder);
         self.profile.encode(encoder);
-        self.author.encode_model(encoder);
+        self.author.encode(encoder);
         self.policy.encode(encoder);
         self.parents.encode(encoder);
-        self.metadata.encode_model(encoder);
+        self.metadata.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(8)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            domain: AccessDomainId::decode(decoder)?,
+            resource: ResourceId::decode(decoder)?,
+            profile: ProtocolProfileId::decode(decoder)?,
+            author: DeviceRef::decode(decoder)?,
+            policy: DomainControlId::decode(decoder)?,
+            parents: CanonicalSet::decode(decoder)?,
+            metadata: ResourceMetadata::decode(decoder)?,
+        })
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// Private signed metadata in the deterministic model, not an encrypted wire
+/// envelope. Its canonical bytes require encryption before storage or relay use.
 pub struct SignedResourceFact {
     pub body: ResourceFact,
     pub signature: Ed25519Signature,
@@ -102,26 +130,42 @@ impl SignedResourceFact {
         if body.author.subject.device != signer.device_id() {
             return Err(RuleError::WrongSubject);
         }
-        let signature =
-            signer.sign_device(DeviceSigningPurpose::ContentFact, &body.model_bytes())?;
+        let signature = signer.sign_device(
+            DeviceSigningPurpose::ContentFact,
+            &body.to_canonical_bytes(),
+        )?;
         Ok(Self { body, signature })
     }
 
     pub fn id(&self) -> FactId {
-        let mut encoder = Encoder::default();
-        encoder.array(2);
-        self.body.encode_model(&mut encoder);
-        self.signature.encode(&mut encoder);
-        FactId::from_object_id(ObjectId::for_stored_object(&encoder.into_bytes()))
+        FactId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
     }
 
     pub(crate) fn verify_signature(&self) -> Result<(), RuleError> {
         verify_ed25519_signature(
             self.body.author.subject.device.as_bytes(),
             SigningDomain::ContentFact,
-            &self.body.model_bytes(),
+            &self.body.to_canonical_bytes(),
             &self.signature,
         )?;
         Ok(())
+    }
+}
+
+/// Decoding establishes only canonical structure, never signature validity,
+/// authorization, legal ancestry, body availability or durable storage.
+impl WireValue for SignedResourceFact {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.body.encode(encoder);
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            body: ResourceFact::decode(decoder)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        })
     }
 }

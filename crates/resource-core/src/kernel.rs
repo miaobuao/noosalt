@@ -16,6 +16,8 @@ use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
 mod keys;
 pub use keys::{KeyPublication, PreparedKeyDistribution};
+mod files;
+pub use files::FileWritePlan;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Generations {
@@ -52,6 +54,13 @@ pub struct PreparedAdmission {
     validated: ValidatedResourceFact,
     fact: SignedResourceFact,
     generations: Generations,
+}
+
+impl PreparedAdmission {
+    /// The signed metadata candidate, not a durable-save receipt.
+    pub fn fact(&self) -> &SignedResourceFact {
+        &self.fact
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -125,6 +134,12 @@ impl Kernel {
             instance: self.instance,
             lock: self.lock_generation,
         })
+    }
+
+    /// Revalidate a host caller before a product service accesses its state.
+    pub fn caller_subject(&self, caller: &Caller) -> Result<Subject, RuleError> {
+        self.check_caller(caller)?;
+        Ok(caller.subject)
     }
 
     pub fn lock(&mut self) -> Result<(), RuleError> {

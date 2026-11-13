@@ -5,6 +5,7 @@ pub mod codec;
 pub mod control;
 pub mod envelope;
 mod ids;
+pub mod intent;
 mod resource;
 mod set;
 mod signature;

@@ -243,6 +243,15 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub fn optional<T: WireValue>(&mut self) -> Result<Option<T>, DecodeError> {
+        if self.remaining.first() == Some(&0xf6) {
+            self.null()?;
+            Ok(None)
+        } else {
+            T::decode(self).map(Some)
+        }
+    }
+
     pub fn remaining_len(&self) -> usize {
         self.remaining.len()
     }
