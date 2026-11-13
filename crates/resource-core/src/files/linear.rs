@@ -49,42 +49,12 @@ impl ResourceHistory {
         let Some(ids) = self.resources.get(&(basis.domain, resource)) else {
             return Ok(Vec::new());
         };
-        let eligible = |id: &FactId| {
-            let candidate = &self.facts[id];
-            basis.sealed.contains(id)
-                || (candidate.phase == basis.phase
-                    && basis.policies.contains(&candidate.fact.body.policy))
-        };
-
-        // Ordering content must not arbitrarily choose a resource's security
-        // binding. A seal fixes it; otherwise competing genesis needs evidence.
-        let mut sealed = BTreeSet::new();
-        let mut unsealed = BTreeSet::new();
-        for id in self
-            .genesis
-            .get(&(basis.domain, resource))
-            .into_iter()
-            .flat_map(|bindings| &bindings.ids)
-        {
-            if basis.sealed.contains(id) {
-                sealed.insert(*id);
-            } else if eligible(id) {
-                unsealed.insert(*id);
-            }
-        }
-        let bindings = if sealed.is_empty() { unsealed } else { sealed };
-        if bindings.len() > 1 {
-            return Err(RuleError::AmbiguousResource);
-        }
-        let Some(genesis) = bindings.first() else {
+        let Some(genesis) = self.eligible_genesis(resource, kind, &basis)? else {
             return Ok(Vec::new());
         };
-        if self.facts[genesis].fact.body.metadata.kind() != kind {
-            return Err(RuleError::WrongResourceKind);
-        }
         let candidates: BTreeMap<_, _> = ids
             .iter()
-            .filter(|id| eligible(id) && self.facts[id].genesis == *genesis)
+            .filter(|id| self.eligible(id, &basis) && self.facts[id].genesis == genesis)
             .map(|id| (*id, &self.facts[id].fact))
             .collect();
 

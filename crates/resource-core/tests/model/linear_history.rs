@@ -61,9 +61,8 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
             let (mut kernel, _) = setup(&[&alice, &bob]);
             apply_domain(&mut kernel, &grant);
             kernel.retain_history_candidate(&a).unwrap();
-            let reader = kernel
-                .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE)
-                .unwrap();
+            let caller = alice.caller(&kernel);
+            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
             let mut waiting = Vec::new();
             for event in order {
                 waiting.push(suffix[event]);
@@ -89,6 +88,17 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
             assert_eq!(history.current(), expected.last().copied());
             for fact in [&a, &b, &c, &d] {
                 assert_eq!(kernel.read_fact(&reader, fact.id()).unwrap(), fact);
+                let selected = kernel
+                    .open_file_read(
+                        &caller,
+                        ResourceRef {
+                            domain: DOMAIN,
+                            resource: RESOURCE,
+                        },
+                        fact.id(),
+                    )
+                    .unwrap();
+                assert_eq!(kernel.read_file_version(&selected), Ok(file_version(fact)));
                 assert_eq!(kernel.retain_history_candidate(fact), Ok(fact.id()));
             }
             assert_eq!(kernel.file_history(&reader).unwrap(), history);

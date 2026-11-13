@@ -68,9 +68,11 @@ impl Kernel {
         if !matches!(fact.body.metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);
         }
-        if !self.file_history(&read)?.versions().contains(&version) {
-            return Err(RuleError::ClosedPhase);
-        }
+        let authority = self.authority(target.domain)?;
+        self.files.qualify_file_version(
+            version,
+            &authority.seal_basis(authority.current_control()?)?,
+        )?;
         let binding = self
             .files
             .binding_revision(target.domain, target.resource)

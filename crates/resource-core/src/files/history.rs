@@ -33,6 +33,8 @@ pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
     pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+    #[cfg(test)]
+    pub(super) eligibility_visits: std::cell::Cell<usize>,
 }
 
 pub(super) struct GenesisBindings {

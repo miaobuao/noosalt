@@ -3,6 +3,7 @@
 
 mod content;
 mod directory;
+mod eligibility;
 mod fact;
 mod history;
 mod linear;
