@@ -19,7 +19,9 @@ pub use manifest::{
 };
 pub use manifest::{open_manifest, seal_manifest};
 mod validation;
-pub use validation::{FileBodyValidation, ValidatedFileBody};
+pub use validation::{
+    BodyValidationCheckpoint, FileBodyTraversal, FileBodyValidation, ValidatedFileBody,
+};
 mod reading;
 mod request;
 pub use reading::{FileRangeFragment, FileRangeReader, RangeReadCheckpoint};

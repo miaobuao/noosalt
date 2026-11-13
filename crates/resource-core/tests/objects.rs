@@ -30,6 +30,59 @@ fn copy_private<T: WireValue>(value: &T) -> T {
     T::from_canonical_bytes(&bytes).unwrap()
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn resumable_body_work_preserves_expected_objects_but_cannot_deserialize_a_body_proof() {
+    let key = index();
+    let mut entropy = Entropy(0x40);
+    for bytes in [&b""[..], &b"\0\xffbinary"[..]] {
+        let mut objects = BTreeMap::new();
+        let node = if bytes.is_empty() {
+            ManifestNode::EmptyRoot
+        } else {
+            let chunk = seal_chunk(&key, bytes, &mut entropy).unwrap();
+            objects.insert(chunk.object.id(), chunk.object);
+            ManifestNode::Leaf(vec![copy_private(&chunk.descriptor), chunk.descriptor])
+        };
+        let root = seal_manifest(DOMAIN, &node, ManifestPosition::Root, &mut entropy).unwrap();
+        objects.insert(root.object.id(), root.object);
+        let state = FileBodyValidation::new(root.descriptor, &key)
+            .unwrap()
+            .into_checkpoint();
+        let mut work = FileBodyTraversal::resume(copy_private(&state), &key).unwrap();
+        let mut count = 0;
+        while let Some(request) = work.next_object() {
+            let state = work.into_checkpoint();
+            let encoded = Zeroizing::new(state.to_canonical_bytes());
+            work = FileBodyTraversal::resume(copy_private(&state), &key).unwrap();
+            assert_eq!(work.next_object(), Some(request));
+            let object = objects.remove(&request.object_id).unwrap();
+            let mut corrupt = object.clone();
+            corrupt.ciphertext[0] ^= 1;
+            assert!(work.supply(&corrupt).is_err());
+            assert_eq!(
+                *Zeroizing::new(work.checkpoint().to_canonical_bytes()),
+                *encoded
+            );
+            work.supply(&object).unwrap();
+            // Previously checked bodies are deliberately no longer available
+            // to this pure walker. Completion is only a progress claim.
+            work = FileBodyTraversal::resume(copy_private(work.checkpoint()), &key).unwrap();
+            count += 1;
+        }
+        let complete = work.finish().unwrap();
+        assert_eq!(complete.validated_contexts(), count);
+        assert_eq!(count, if bytes.is_empty() { 1 } else { 2 });
+        assert!(objects.is_empty());
+        let mut restored = FileBodyTraversal::resume(copy_private(&complete), &key).unwrap();
+        assert!(restored.next_object().is_none());
+        assert_eq!(
+            restored.supply(&seal_chunk(&key, b"late", &mut entropy).unwrap().object),
+            Err(ObjectError::ValidationComplete)
+        );
+    }
+}
+
 fn binding(object: &CipherObjectV1) -> ObjectBinding {
     ObjectBinding {
         object_id: object.id(),
@@ -546,4 +599,18 @@ fn enormous_logical_files_validate_shared_subtrees_once_without_materializing_th
     assert_eq!(supplied, objects.len());
     assert_eq!(proof.validated_contexts(), 12);
     assert_eq!(proof.root().content_length(), 1_u64 << 61);
+    let mut work = FileBodyTraversal::new(copy_private(proof.root()), &index).unwrap();
+    let mut recovered = 0;
+    while let Some(expected) = work.next_object() {
+        work = FileBodyTraversal::resume(copy_private(work.checkpoint()), &index).unwrap();
+        assert_eq!(work.next_object(), Some(expected));
+        work.supply(&objects[&expected.object_id]).unwrap();
+        recovered += 1;
+        assert!(
+            recovered <= 12,
+            "recovery must retain DAG context deduplication"
+        );
+    }
+    assert_eq!(recovered, supplied);
+    assert_eq!(work.finish().unwrap().validated_contexts(), 12);
 }
