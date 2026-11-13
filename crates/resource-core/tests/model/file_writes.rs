@@ -4,7 +4,7 @@ use resource_core::files::{
 };
 use resource_core::identity::DeviceChanges;
 use resource_core::*;
-use resource_crypto::{CryptoError, DeviceSigningKey};
+use resource_crypto::{CryptoError, DeviceSigningKey, ObjectKey};
 use resource_types::codec::WireValue;
 use resource_types::*;
 
@@ -23,8 +23,7 @@ fn proposal(parents: Vec<FactId>, root: u8) -> FileVersionProposal {
         profile: PROFILE,
         parents: CanonicalSet::new(parents),
         version: FileVersion {
-            root: ObjectId::from_bytes([root; 32]),
-            length: 0,
+            content: content(ObjectId::from_bytes([root; 32]), 0),
             adopted_from: None,
         },
     }
@@ -86,8 +85,8 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
     let ResourceMetadata::File(restored) = &plan.fact().metadata else {
         panic!("expected a file")
     };
-    assert_eq!(restored.root, ObjectId::from_bytes([1; 32]));
-    assert_eq!(restored.length, 0);
+    assert_eq!(restored.content.root_id(), ObjectId::from_bytes([1; 32]));
+    assert_eq!(restored.content.length(), 0);
     assert_eq!(restored.adopted_from, Some(first.id()));
     let prepared = kernel
         .prepare_file_plan_admission(&caller, &plan, &alice.device)
@@ -102,7 +101,7 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
 
     let mut forged = first;
     if let ResourceMetadata::File(version) = &mut forged.body.metadata {
-        version.root = ObjectId::from_bytes([9; 32]);
+        version.content = content(ObjectId::from_bytes([9; 32]), version.content.length());
     }
     let decoded = SignedResourceFact::from_canonical_bytes(&forged.to_canonical_bytes()).unwrap();
     assert!(matches!(
@@ -141,11 +140,52 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
         matches!(kernel.plan_file_version(&caller, &missing_source), Err(RuleError::MissingFact(id)) if id == missing)
     );
     let mut wrong_content = adoption(&first, first.id());
-    wrong_content.version.length = 0;
+    wrong_content.version.content = content(wrong_content.version.content.root_id(), 0);
     assert!(matches!(
         kernel.plan_file_version(&caller, &wrong_content),
         Err(RuleError::InvalidResourceMetadata)
     ));
+    for field in 0..4 {
+        let mut wrong_context = adoption(&first, first.id());
+        let original = wrong_context.version.content.root();
+        let mut binding = original.binding();
+        if field == 0 {
+            binding.domain_id = AccessDomainId::from_bytes([0x91; 32]);
+        } else if field == 1 {
+            binding.plaintext_length += 1;
+        }
+        wrong_context.version.content = resource_core::files::FileContentRef::new(
+            resource_core::objects::ManifestDescriptor::new(
+                binding,
+                ObjectKey::from_bytes(if field == 2 {
+                    [0x56; 32]
+                } else {
+                    *original.key().expose_secret()
+                }),
+                u64::from(field == 3),
+                original.content_length(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            kernel.plan_file_version(&caller, &wrong_context),
+            Err(RuleError::InvalidResourceMetadata)
+        ));
+        if field == 0 {
+            let mut foreign = first.body.clone();
+            foreign.metadata = ResourceMetadata::File(wrong_context.version);
+            let foreign = SignedResourceFact::sign(foreign, &alice.device).unwrap();
+            assert!(matches!(
+                kernel.retain_history_candidate(&foreign),
+                Err(RuleError::InvalidResourceMetadata)
+            ));
+            assert!(matches!(
+                kernel.prepare_admission(&caller, &foreign),
+                Err(RuleError::InvalidResourceMetadata)
+            ));
+        }
+    }
     let mut wrong_profile = proposal(vec![first.id()], 1);
     wrong_profile.profile = ProtocolProfileId::from_bytes([4; 32]);
     assert!(matches!(
@@ -300,7 +340,8 @@ fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() 
                 let ResourceMetadata::File(version) = &mut changed.metadata else {
                     unreachable!()
                 };
-                version.root = ObjectId::from_bytes([0x92; 32]);
+                version.content =
+                    content(ObjectId::from_bytes([0x92; 32]), version.content.length());
             }
             _ => {
                 let ResourceMetadata::File(version) = &mut changed.metadata else {
@@ -324,7 +365,7 @@ fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() 
     let ResourceMetadata::File(version) = &mut competing.metadata else {
         unreachable!()
     };
-    version.root = ObjectId::from_bytes([0x94; 32]);
+    version.content = content(ObjectId::from_bytes([0x94; 32]), version.content.length());
     assert!(matches!(
         kernel.prepare_fixed_file_admission(&caller, &competing, &alice.device),
         Err(RuleError::ResourceAlreadyExists)

@@ -118,7 +118,7 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     let ResourceMetadata::File(version) = &mut fact.metadata else {
         unreachable!()
     };
-    version.root = parent.id();
+    version.content = content(parent.id(), version.content.length());
     let fact = SignedResourceFact::sign(fact, &alice.device).unwrap();
     session
         .retain_history_candidate(&fact, &mut entropy)

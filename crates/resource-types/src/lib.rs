@@ -5,7 +5,6 @@ pub mod codec;
 pub mod control;
 pub mod envelope;
 mod ids;
-pub mod intent;
 pub mod local;
 mod resource;
 mod set;

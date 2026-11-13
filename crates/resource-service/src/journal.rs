@@ -8,6 +8,7 @@ use resource_core::{ControlCheckpoint, ControlTransition, Kernel};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::RecordRevision;
 use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
+use zeroize::Zeroizing;
 
 use crate::IntentError;
 use crate::import::ImportBinding;
@@ -89,7 +90,7 @@ impl SessionEvent {
             retention.protect(ProtectionRoot {
                 id: RetentionRootId::for_original_fact(fact.id()),
                 reason: ProtectionReason::LocalOriginal,
-                objects: CanonicalSet::new(vec![version.root]),
+                objects: CanonicalSet::new(vec![version.content.root_id()]),
             })?;
         }
         Ok(())
@@ -253,7 +254,8 @@ impl SessionEntry {
     }
 
     pub fn id(&self) -> ObjectId {
-        ObjectId::for_stored_object(&self.to_canonical_bytes())
+        let bytes = Zeroizing::new(self.to_canonical_bytes());
+        ObjectId::for_stored_object(&bytes)
     }
 }
 

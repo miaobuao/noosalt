@@ -1,28 +1,7 @@
-use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use crate::{FileVersionId, IntentDigest, ObjectId, ProtocolProfileId, ResourceRef};
-
-/// Opaque metadata, not evidence that the body or its decryption keys exist.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct FileContentRef {
-    pub root: ObjectId,
-    pub length: u64,
-}
-
-impl WireValue for FileContentRef {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.root.encode(encoder);
-        encoder.unsigned(self.length);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
-        Ok(Self {
-            root: ObjectId::decode(decoder)?,
-            length: decoder.unsigned()?,
-        })
-    }
-}
+use resource_core::files::FileContentRef;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::{FileVersionId, IntentDigest, ProtocolProfileId, ResourceRef};
+use zeroize::Zeroizing;
 
 /// Immutable user intent. Ordinary saves retain their editing base; restoration
 /// selects its current parent once, when the operation is first prepared.
@@ -45,6 +24,18 @@ pub enum FileWriteIntent {
 }
 
 impl FileWriteIntent {
+    pub(crate) fn valid_binding(&self) -> bool {
+        match self {
+            Self::Create {
+                target, content, ..
+            }
+            | Self::Save {
+                target, content, ..
+            } => target.domain == content.domain(),
+            Self::Restore { .. } => true,
+        }
+    }
+
     pub fn target(&self) -> ResourceRef {
         match self {
             Self::Create { target, .. }
@@ -58,7 +49,8 @@ impl FileWriteIntent {
     pub fn digest(&self) -> IntentDigest {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-file-intent-v1");
-        hasher.update(&self.to_canonical_bytes());
+        let bytes = Zeroizing::new(self.to_canonical_bytes());
+        hasher.update(&bytes);
         IntentDigest::from_bytes(*hasher.finalize().as_bytes())
     }
 }
@@ -102,22 +94,26 @@ impl WireValue for FileWriteIntent {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let fields = decoder.array_len()?;
         SchemaVersion::decode(decoder)?;
-        match (fields, decoder.unsigned()?) {
-            (5, 0) => Ok(Self::Create {
+        let intent = match (fields, decoder.unsigned()?) {
+            (5, 0) => Self::Create {
                 target: ResourceRef::decode(decoder)?,
                 profile: ProtocolProfileId::decode(decoder)?,
                 content: FileContentRef::decode(decoder)?,
-            }),
-            (5, 1) => Ok(Self::Save {
+            },
+            (5, 1) => Self::Save {
                 target: ResourceRef::decode(decoder)?,
                 base: FileVersionId::decode(decoder)?,
                 content: FileContentRef::decode(decoder)?,
-            }),
-            (4, 2) => Ok(Self::Restore {
+            },
+            (4, 2) => Self::Restore {
                 target: ResourceRef::decode(decoder)?,
                 source: FileVersionId::decode(decoder)?,
-            }),
-            _ => Err(DecodeError::UnsupportedProfile),
+            },
+            _ => return Err(DecodeError::UnsupportedProfile),
+        };
+        if !intent.valid_binding() {
+            return Err(DecodeError::InvalidValue);
         }
+        Ok(intent)
     }
 }

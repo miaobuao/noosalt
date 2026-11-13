@@ -60,6 +60,10 @@ impl ResourceHistory {
             return Err(RuleError::WrongScope);
         }
         fact.verify_signature()?;
+        if matches!(&body.metadata, ResourceMetadata::File(file) if file.content.domain() != body.domain)
+        {
+            return Err(RuleError::InvalidResourceMetadata);
+        }
         let genesis = if body.is_genesis() {
             if matches!(&body.metadata, ResourceMetadata::File(file) if file.adopted_from.is_some())
             {

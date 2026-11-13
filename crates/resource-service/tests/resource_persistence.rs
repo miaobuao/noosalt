@@ -5,8 +5,8 @@ use resource_core::authority::{DomainChange, Role};
 use resource_core::files::{DirectoryChange, ResourceMetadata, SignedResourceFact};
 use resource_core::repository::RepositoryError;
 use resource_core::{ControlTransition, RuleError};
+use resource_service::FileWriteIntent;
 use resource_service::{FileOperationStage, IntentError, ResourceSession};
-use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::*;
 
 mod support;
@@ -19,10 +19,7 @@ fn create() -> FileWriteIntent {
     FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
-        content: FileContentRef {
-            root: ObjectId::from_bytes([0x82; 32]),
-            length: u64::MAX,
-        },
+        content: content(ObjectId::from_bytes([0x82; 32]), u64::MAX),
     }
 }
 

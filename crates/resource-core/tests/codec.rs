@@ -1,9 +1,31 @@
 use resource_core::files::{
-    DirectoryChange, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+    DirectoryChange, FileContentRef, FileVersion, ResourceFact, ResourceMetadata,
+    SignedResourceFact,
 };
+use resource_core::objects::ManifestDescriptor;
 use resource_core::{DeviceRef, Subject};
+use resource_crypto::{ObjectBinding, ObjectKey};
 use resource_types::codec::{DecodeError, WireValue};
 use resource_types::*;
+use zeroize::Zeroizing;
+
+fn content(length: u64) -> FileContentRef {
+    FileContentRef::new(
+        ManifestDescriptor::new(
+            ObjectBinding {
+                object_id: ObjectId::from_bytes([10; 32]),
+                domain_id: AccessDomainId::from_bytes([1; 32]),
+                kind: resource_types::cipher::CipherKind::ManifestBranch,
+                plaintext_length: 3,
+            },
+            ObjectKey::from_bytes([0x55; 32]),
+            0,
+            length,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
 
 fn fact_id(byte: u8) -> FactId {
     FactId::from_object_id(ObjectId::from_bytes([byte; 32]))
@@ -36,13 +58,11 @@ fn metadata() -> [ResourceMetadata; 6] {
     let observed = CanonicalSet::new(vec![fact_id(8), fact_id(9)]);
     [
         ResourceMetadata::File(FileVersion {
-            root: ObjectId::from_bytes([10; 32]),
-            length: 0,
+            content: content(0),
             adopted_from: None,
         }),
         ResourceMetadata::File(FileVersion {
-            root: ObjectId::from_bytes([10; 32]),
-            length: u64::MAX,
+            content: content(u64::MAX),
             adopted_from: Some(fact_id(11)),
         }),
         ResourceMetadata::Directory(DirectoryChange::Initialize),
@@ -72,8 +92,8 @@ fn signed_file_and_directory_facts_keep_their_exact_canonical_envelopes() {
         (&metadata[3], include_str!("vectors/directory_fact.v1.hex")),
     ] {
         let fact = fact(value.clone());
-        let bytes = hex::decode(vector.trim()).unwrap();
-        assert_eq!(fact.to_canonical_bytes(), bytes);
+        let bytes = Zeroizing::new(hex::decode(vector.trim()).unwrap());
+        assert!(Zeroizing::new(fact.to_canonical_bytes()) == bytes);
         assert_eq!(
             SignedResourceFact::from_canonical_bytes(&bytes),
             Ok(fact.clone())
@@ -93,10 +113,10 @@ fn signed_file_and_directory_facts_keep_their_exact_canonical_envelopes() {
 fn all_resource_variants_roundtrip_without_accepting_truncation_or_trailing_data() {
     for metadata in metadata() {
         let fact = fact(metadata);
-        let bytes = fact.to_canonical_bytes();
+        let bytes = Zeroizing::new(fact.to_canonical_bytes());
         let decoded = SignedResourceFact::from_canonical_bytes(&bytes).unwrap();
         assert_eq!(decoded, fact);
-        assert_eq!(decoded.to_canonical_bytes(), bytes);
+        assert!(Zeroizing::new(decoded.to_canonical_bytes()) == bytes);
         for end in 0..bytes.len() {
             assert!(
                 SignedResourceFact::from_canonical_bytes(&bytes[..end]).is_err(),
@@ -115,7 +135,7 @@ fn all_resource_variants_roundtrip_without_accepting_truncation_or_trailing_data
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
-    let mut signed = fact(metadata()[0].clone()).to_canonical_bytes();
+    let mut signed = Zeroizing::new(fact(metadata()[0].clone()).to_canonical_bytes());
     signed[2] = 2;
     assert_eq!(
         SignedResourceFact::from_canonical_bytes(&signed),

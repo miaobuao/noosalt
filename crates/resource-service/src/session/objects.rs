@@ -80,7 +80,7 @@ impl<R: Repository> ResourceSession<R> {
         let ResourceMetadata::File(file) = &fact.body.metadata else {
             return Err(RuleError::WrongResourceKind.into());
         };
-        Ok(self.retention.acquire(file.root)?)
+        Ok(self.retention.acquire(file.content.root_id())?)
     }
 
     pub fn release_object_lease(&mut self, lease: ObjectLease) -> Result<(), IntentError> {

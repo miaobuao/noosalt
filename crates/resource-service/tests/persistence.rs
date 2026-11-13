@@ -5,9 +5,9 @@ use resource_core::RuleError;
 use resource_core::authority::Role;
 use resource_core::repository::RepositoryError;
 use resource_crypto::{CryptoError, EntropySource, EntropyUnavailable, LocalStoreKey};
+use resource_service::FileWriteIntent;
 use resource_service::{FileIntentService, FileOperationStage, IntentError, ResourceSession};
 use resource_types::codec::WireValue;
-use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::local::RecordRevision;
 use resource_types::*;
 
@@ -20,10 +20,7 @@ fn create() -> FileWriteIntent {
     FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
-        content: FileContentRef {
-            root: ObjectId::from_bytes([0x82; 32]),
-            length: u64::MAX,
-        },
+        content: content(ObjectId::from_bytes([0x82; 32]), u64::MAX),
     }
 }
 
@@ -107,7 +104,7 @@ fn registration_and_planning_acknowledge_only_committed_state_and_reconcile_lost
             assert_eq!(status.revision.get(), if planned { 2 } else { 1 });
             let mut changed = create();
             if let FileWriteIntent::Create { content, .. } = &mut changed {
-                content.length = 0;
+                *content = support::content(content.root_id(), 0);
             }
             assert_eq!(
                 service.submit(&mut kernel, &caller, OPERATION, changed, &mut entropy),

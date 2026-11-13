@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use resource_crypto::{DomainIndexKey, ObjectBinding};
 use resource_types::cipher::CipherObjectV1;
@@ -12,14 +13,16 @@ use super::{
 
 enum PendingObject {
     Chunk(ChunkDescriptor),
-    Manifest(ManifestDescriptor, ManifestPosition),
+    Manifest(ManifestDescriptor),
+    Root(Arc<ManifestDescriptor>),
 }
 
 impl PendingObject {
     fn binding(&self) -> ObjectBinding {
         match self {
             Self::Chunk(descriptor) => descriptor.binding(),
-            Self::Manifest(descriptor, _) => descriptor.binding(),
+            Self::Manifest(descriptor) => descriptor.binding(),
+            Self::Root(descriptor) => descriptor.binding(),
         }
     }
 
@@ -31,12 +34,12 @@ impl PendingObject {
                 encoder.unsigned(0);
                 descriptor.encode(&mut encoder);
             }
-            Self::Manifest(descriptor, position) => {
-                encoder.unsigned(if *position == ManifestPosition::Root {
-                    1
-                } else {
-                    2
-                });
+            Self::Manifest(descriptor) => {
+                encoder.unsigned(2);
+                descriptor.encode(&mut encoder);
+            }
+            Self::Root(descriptor) => {
+                encoder.unsigned(1);
                 descriptor.encode(&mut encoder);
             }
         }
@@ -53,13 +56,17 @@ impl PendingObject {
 /// Verified contexts are private to this validation and this exact K_index.
 pub struct FileBodyValidation<'a> {
     index: &'a DomainIndexKey,
-    root: Option<ManifestDescriptor>,
+    root: Option<Arc<ManifestDescriptor>>,
     pending: Vec<PendingObject>,
     verified: BTreeSet<[u8; 32]>,
 }
 
 impl<'a> FileBodyValidation<'a> {
-    pub fn new(root: ManifestDescriptor, index: &'a DomainIndexKey) -> Result<Self, ObjectError> {
+    pub fn new(
+        root: impl Into<Arc<ManifestDescriptor>>,
+        index: &'a DomainIndexKey,
+    ) -> Result<Self, ObjectError> {
+        let root = root.into();
         if root.binding().domain_id != index.domain() {
             return Err(ObjectError::WrongDomain);
         }
@@ -67,7 +74,7 @@ impl<'a> FileBodyValidation<'a> {
         Ok(Self {
             index,
             root: None,
-            pending: vec![PendingObject::Manifest(root, ManifestPosition::Root)],
+            pending: vec![PendingObject::Root(root)],
             verified: BTreeSet::new(),
         })
     }
@@ -86,13 +93,16 @@ impl<'a> FileBodyValidation<'a> {
                 open_chunk(object, descriptor, self.index)?;
                 None
             }
-            PendingObject::Manifest(descriptor, position) => {
-                Some(open_manifest(object, descriptor, *position)?.into_node())
+            PendingObject::Manifest(descriptor) => {
+                Some(open_manifest(object, descriptor, ManifestPosition::Child)?.into_node())
+            }
+            PendingObject::Root(descriptor) => {
+                Some(open_manifest(object, descriptor, ManifestPosition::Root)?.into_node())
             }
         };
         self.verified.insert(pending.context());
         let completed = self.pending.pop().unwrap();
-        if let PendingObject::Manifest(descriptor, ManifestPosition::Root) = completed {
+        if let PendingObject::Root(descriptor) = completed {
             self.root = Some(descriptor);
         }
         match node {
@@ -102,9 +112,7 @@ impl<'a> FileBodyValidation<'a> {
             }
             Some(ManifestNode::Branch(children)) => {
                 self.pending
-                    .extend(children.into_iter().rev().map(|descriptor| {
-                        PendingObject::Manifest(descriptor, ManifestPosition::Child)
-                    }));
+                    .extend(children.into_iter().rev().map(PendingObject::Manifest));
             }
             Some(ManifestNode::EmptyRoot) | None => {}
         }
@@ -140,7 +148,7 @@ impl<'a> FileBodyValidation<'a> {
 /// fn forge() -> ValidatedFileBody { ValidatedFileBody { root: todo!(), contexts: 0 } }
 /// ```
 pub struct ValidatedFileBody {
-    root: ManifestDescriptor,
+    root: Arc<ManifestDescriptor>,
     contexts: u64,
 }
 

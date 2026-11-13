@@ -3,12 +3,11 @@ use resource_core::files::{ResourceFact, ResourceMetadata, SignedResourceFact};
 use resource_core::repository::{Repository, StoredRecord};
 use resource_crypto::EntropySource;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use resource_types::intent::FileWriteIntent;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{LocalRecordId, OperationId};
 
-use crate::IntentError;
 use crate::store::EncryptedStore;
+use crate::{FileWriteIntent, IntentError};
 
 /// Persisted workflow data, deliberately excluding kernel capabilities and
 /// generations. The request and its fixed fact never change on a retry.
@@ -69,6 +68,9 @@ impl FileOperation {
     }
 
     fn consistent(&self) -> bool {
+        if !self.intent.valid_binding() {
+            return false;
+        }
         let Some(fact) = &self.fact else {
             return self.admitted.is_none();
         };
@@ -86,6 +88,7 @@ impl FileOperation {
         if fact.author.subject != self.subject
             || fact.domain != target.domain
             || fact.resource != target.resource
+            || version.content.domain() != target.domain
         {
             return false;
         }
@@ -95,14 +98,12 @@ impl FileOperation {
             } => {
                 fact.is_genesis()
                     && fact.profile == *profile
-                    && version.root == content.root
-                    && version.length == content.length
+                    && version.content == *content
                     && version.adopted_from.is_none()
             }
             FileWriteIntent::Save { base, content, .. } => {
                 fact.parents.as_slice() == [base.fact_id()]
-                    && version.root == content.root
-                    && version.length == content.length
+                    && version.content == *content
                     && version.adopted_from.is_none()
             }
             FileWriteIntent::Restore { source, .. } => {
@@ -150,9 +151,12 @@ impl WireValue for FileOperation {
 mod tests {
     use super::*;
     use resource_core::DeviceRef;
+    use resource_core::files::FileContentRef;
     use resource_core::files::FileVersion;
-    use resource_types::intent::FileContentRef;
+    use resource_core::objects::ManifestDescriptor;
+    use resource_crypto::{ObjectBinding, ObjectKey};
     use resource_types::*;
+    use zeroize::Zeroizing;
 
     fn operation() -> FileOperation {
         let subject = Subject {
@@ -163,10 +167,21 @@ mod tests {
             domain: AccessDomainId::from_bytes([3; 32]),
             resource: ResourceId::from_bytes([4; 32]),
         };
-        let content = FileContentRef {
-            root: ObjectId::from_bytes([5; 32]),
-            length: u64::MAX,
-        };
+        let content = FileContentRef::new(
+            ManifestDescriptor::new(
+                ObjectBinding {
+                    object_id: ObjectId::from_bytes([5; 32]),
+                    domain_id: target.domain,
+                    kind: resource_types::cipher::CipherKind::ManifestBranch,
+                    plaintext_length: 3,
+                },
+                ObjectKey::from_bytes([0x55; 32]),
+                0,
+                u64::MAX,
+            )
+            .unwrap(),
+        )
+        .unwrap();
         let profile = ProtocolProfileId::from_bytes([6; 32]);
         FileOperation {
             subject,
@@ -174,7 +189,7 @@ mod tests {
             intent: FileWriteIntent::Create {
                 target,
                 profile,
-                content,
+                content: content.clone(),
             },
             fact: Some(ResourceFact {
                 domain: target.domain,
@@ -187,8 +202,7 @@ mod tests {
                 policy: DomainControlId::from_object_id(ObjectId::from_bytes([9; 32])),
                 parents: CanonicalSet::new(vec![]),
                 metadata: ResourceMetadata::File(FileVersion {
-                    root: content.root,
-                    length: content.length,
+                    content,
                     adopted_from: None,
                 }),
             }),
@@ -209,9 +223,9 @@ mod tests {
                     signature: Ed25519Signature::from_bytes([0; 64]),
                 });
             }
-            let bytes = operation.to_canonical_bytes();
+            let bytes = Zeroizing::new(operation.to_canonical_bytes());
             let decoded = FileOperation::from_canonical_bytes(&bytes).unwrap();
-            assert_eq!(decoded.to_canonical_bytes(), bytes);
+            assert!(Zeroizing::new(decoded.to_canonical_bytes()) == bytes);
             for length in 0..bytes.len() {
                 assert!(FileOperation::from_canonical_bytes(&bytes[..length]).is_err());
             }
@@ -245,11 +259,23 @@ mod tests {
                     let ResourceMetadata::File(version) = &mut fact.metadata else {
                         unreachable!()
                     };
-                    version.length = 0;
+                    let root = version.content.root();
+                    version.content = FileContentRef::new(
+                        ManifestDescriptor::new(
+                            root.binding(),
+                            ObjectKey::from_bytes(*root.key().expose_secret()),
+                            root.height(),
+                            0,
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap();
                 }
             }
             assert!(matches!(
-                FileOperation::from_canonical_bytes(&operation.to_canonical_bytes()),
+                FileOperation::from_canonical_bytes(&Zeroizing::new(
+                    operation.to_canonical_bytes()
+                )),
                 Err(DecodeError::InvalidValue)
             ));
         }

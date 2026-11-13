@@ -4,12 +4,11 @@ use resource_core::files::{FileVersion, FileVersionProposal, ResourceFact, Resou
 use resource_core::repository::{Repository, StoredRecord};
 use resource_core::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError};
 use resource_crypto::{DeviceSigner, EntropySource};
-use resource_types::intent::FileWriteIntent;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{CanonicalSet, FactId, IntentDigest, LocalRecordId, OperationId};
 
 use crate::operation::FileOperation;
-use crate::{IntentError, ResourceSession};
+use crate::{FileWriteIntent, IntentError, ResourceSession};
 
 /// Durable workflow stages, not body/key availability or file-save receipts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -245,8 +244,7 @@ impl FileIntentService {
                 *profile,
                 Vec::new(),
                 FileVersion {
-                    root: content.root,
-                    length: content.length,
+                    content: content.clone(),
                     adopted_from: None,
                 },
             ),
@@ -260,8 +258,7 @@ impl FileIntentService {
                     base.body.profile,
                     vec![base.id()],
                     FileVersion {
-                        root: content.root,
-                        length: content.length,
+                        content: content.clone(),
                         adopted_from: None,
                     },
                 )
@@ -296,6 +293,9 @@ impl FileIntentService {
     ) -> Result<(), RuleError> {
         let target = intent.target();
         kernel.open_read(caller, target.domain, target.resource)?;
+        if !intent.valid_binding() {
+            return Err(RuleError::InvalidResourceMetadata);
+        }
         Ok(())
     }
 }

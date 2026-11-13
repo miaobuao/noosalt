@@ -10,13 +10,16 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
-use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{
+    FileContentRef, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+};
 use resource_core::identity::{DeviceRegistration, UserGenesis};
+use resource_core::objects::ManifestDescriptor;
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::*;
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey,
-    LocalStoreKey, ManagementSigningKey,
+    LocalStoreKey, ManagementSigningKey, ObjectBinding, ObjectKey,
 };
 use resource_identity::RecoveryPhrase;
 use resource_service::{FileIntentService, ResourceSession};
@@ -302,12 +305,30 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> S
             policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
             parents: CanonicalSet::new(parents),
             metadata: ResourceMetadata::File(FileVersion {
-                root: ObjectId::from_bytes([root; 32]),
-                length: u64::MAX,
+                content: content(ObjectId::from_bytes([root; 32]), u64::MAX),
                 adopted_from: None,
             }),
         },
         &actor.device,
+    )
+    .unwrap()
+}
+
+/// Metadata-only fixture; no actual objects or body availability are implied.
+pub fn content(root: ObjectId, length: u64) -> FileContentRef {
+    FileContentRef::new(
+        ManifestDescriptor::new(
+            ObjectBinding {
+                object_id: root,
+                domain_id: DOMAIN,
+                kind: resource_types::cipher::CipherKind::ManifestBranch,
+                plaintext_length: 3,
+            },
+            ObjectKey::from_bytes([0x55; 32]),
+            0,
+            length,
+        )
+        .unwrap(),
     )
     .unwrap()
 }

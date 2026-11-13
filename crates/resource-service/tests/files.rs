@@ -1,9 +1,9 @@
 use resource_core::RuleError;
 use resource_core::authority::Role;
 use resource_core::files::ResourceMetadata;
+use resource_service::FileWriteIntent;
 use resource_service::ResourceSession;
 use resource_service::{FileOperationStage, IntentError};
-use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::*;
 
 mod support;
@@ -29,10 +29,7 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let intent = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
-        content: FileContentRef {
-            root: ObjectId::from_bytes([1; 32]),
-            length: 0,
-        },
+        content: content(ObjectId::from_bytes([1; 32]), 0),
     };
     let submitted = service
         .submit(
@@ -191,10 +188,7 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     let save = FileWriteIntent::Save {
         target: target(),
         base: FileVersionId::from_fact_id(first.id()),
-        content: FileContentRef {
-            root: ObjectId::from_bytes([3; 32]),
-            length: 0,
-        },
+        content: content(ObjectId::from_bytes([3; 32]), 0),
     };
     service
         .submit(&mut kernel, &caller, OPERATION, save, &mut entropy)
@@ -207,8 +201,8 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     let ResourceMetadata::File(version) = &save_plan.fact().metadata else {
         panic!("expected a file")
     };
-    assert_eq!(version.root, ObjectId::from_bytes([3; 32]));
-    assert_eq!(version.length, 0);
+    assert_eq!(version.content.root_id(), ObjectId::from_bytes([3; 32]));
+    assert_eq!(version.content.length(), 0);
     assert_eq!(version.adopted_from, None);
 
     let restore_id = OperationId::from_bytes([2; 32]);
@@ -228,8 +222,8 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     let ResourceMetadata::File(version) = &restore_plan.fact().metadata else {
         panic!("expected a file")
     };
-    assert_eq!(version.root, ObjectId::from_bytes([1; 32]));
-    assert_eq!(version.length, u64::MAX);
+    assert_eq!(version.content.root_id(), ObjectId::from_bytes([1; 32]));
+    assert_eq!(version.content.length(), u64::MAX);
     assert_eq!(version.adopted_from, Some(first.id()));
     let reader = kernel
         .kernel()
@@ -321,10 +315,7 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
     let other_intent = FileWriteIntent::Save {
         target: target(),
         base: FileVersionId::from_fact_id(first.id()),
-        content: FileContentRef {
-            root: ObjectId::from_bytes([2; 32]),
-            length: 0,
-        },
+        content: content(ObjectId::from_bytes([2; 32]), 0),
     };
     assert_eq!(
         service.submit(
@@ -429,10 +420,7 @@ fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
     let conflicting = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
-        content: FileContentRef {
-            root: ObjectId::from_bytes([1; 32]),
-            length: u64::MAX,
-        },
+        content: content(ObjectId::from_bytes([1; 32]), u64::MAX),
     };
     assert_eq!(
         service.submit(&mut kernel, &caller, OPERATION, conflicting, &mut entropy),

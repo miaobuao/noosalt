@@ -1,10 +1,13 @@
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
-use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{
+    FileContentRef, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+};
 use resource_core::identity::{DeviceChanges, DeviceRegistration, Identity, UserGenesis};
+use resource_core::objects::ManifestDescriptor;
 use resource_core::*;
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey,
-    ManagementSigningKey,
+    ManagementSigningKey, ObjectBinding, ObjectKey,
 };
 use resource_identity::RecoveryPhrase;
 use resource_types::control::ControlScope;
@@ -188,11 +191,33 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> S
         RESOURCE,
         parents,
         ResourceMetadata::File(FileVersion {
-            root: ObjectId::from_bytes([root; 32]),
-            length: u64::MAX,
+            content: content(ObjectId::from_bytes([root; 32]), u64::MAX),
             adopted_from: None,
         }),
     )
+}
+
+/// Metadata-only fixture; no actual objects or body availability are implied.
+pub fn content(root: ObjectId, length: u64) -> FileContentRef {
+    content_in(DOMAIN, root, length)
+}
+
+pub fn content_in(domain: AccessDomainId, root: ObjectId, length: u64) -> FileContentRef {
+    FileContentRef::new(
+        ManifestDescriptor::new(
+            ObjectBinding {
+                object_id: root,
+                domain_id: domain,
+                kind: resource_types::cipher::CipherKind::ManifestBranch,
+                plaintext_length: 3,
+            },
+            ObjectKey::from_bytes([0x55; 32]),
+            0,
+            length,
+        )
+        .unwrap(),
+    )
+    .unwrap()
 }
 
 pub fn resource_fact(

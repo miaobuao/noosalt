@@ -26,6 +26,9 @@ impl ResourceHistory {
         if proposal.target.domain != basis.domain {
             return Err(RuleError::WrongScope);
         }
+        if proposal.version.content.domain() != proposal.target.domain {
+            return Err(RuleError::InvalidResourceMetadata);
+        }
         if proposal.parents.as_slice().is_empty() {
             if self.contains_resource(proposal.target.domain, proposal.target.resource) {
                 return Err(RuleError::ResourceAlreadyExists);
@@ -49,8 +52,7 @@ impl ResourceHistory {
                 unreachable!()
             };
             if source.body.profile != proposal.profile
-                || version.root != proposal.version.root
-                || version.length != proposal.version.length
+                || version.content != proposal.version.content
             {
                 return Err(RuleError::InvalidResourceMetadata);
             }

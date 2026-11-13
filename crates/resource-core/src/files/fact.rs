@@ -6,16 +6,16 @@ use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, ObjectId,
     ProtocolProfileId, ResourceId, ResourceKind,
 };
+use zeroize::Zeroizing;
 
 use crate::{DeviceRef, RuleError};
 
-use super::DirectoryChange;
+use super::{DirectoryChange, FileContentRef};
 
-/// Opaque file-root metadata, never plaintext file bytes.
+/// Private file-root metadata. Its descriptor includes a DEK and must be encrypted.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileVersion {
-    pub root: ObjectId,
-    pub length: u64,
+    pub content: FileContentRef,
     /// Audit reference only; never a substitute for a legal causal dependency.
     pub adopted_from: Option<FactId>,
 }
@@ -39,10 +39,9 @@ impl WireValue for ResourceMetadata {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::File(file) => {
-                encoder.array(4);
+                encoder.array(3);
                 self.kind().encode(encoder);
-                file.root.encode(encoder);
-                encoder.unsigned(file.length);
+                file.content.encode(encoder);
                 match file.adopted_from {
                     Some(id) => id.encode(encoder),
                     None => encoder.null(),
@@ -59,9 +58,8 @@ impl WireValue for ResourceMetadata {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let fields = decoder.array_len()?;
         match (fields, ResourceKind::decode(decoder)?) {
-            (4, ResourceKind::File) => Ok(Self::File(FileVersion {
-                root: ObjectId::decode(decoder)?,
-                length: decoder.unsigned()?,
+            (3, ResourceKind::File) => Ok(Self::File(FileVersion {
+                content: FileContentRef::decode(decoder)?,
                 adopted_from: decoder.optional()?,
             })),
             (2, ResourceKind::Directory) => Ok(Self::Directory(DirectoryChange::decode(decoder)?)),
@@ -130,22 +128,22 @@ impl SignedResourceFact {
         if body.author.subject.device != signer.device_id() {
             return Err(RuleError::WrongSubject);
         }
-        let signature = signer.sign_device(
-            DeviceSigningPurpose::ContentFact,
-            &body.to_canonical_bytes(),
-        )?;
+        let bytes = Zeroizing::new(body.to_canonical_bytes());
+        let signature = signer.sign_device(DeviceSigningPurpose::ContentFact, &bytes)?;
         Ok(Self { body, signature })
     }
 
     pub fn id(&self) -> FactId {
-        FactId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+        let bytes = Zeroizing::new(self.to_canonical_bytes());
+        FactId::from_object_id(ObjectId::for_stored_object(&bytes))
     }
 
     pub(crate) fn verify_signature(&self) -> Result<(), RuleError> {
+        let bytes = Zeroizing::new(self.body.to_canonical_bytes());
         verify_ed25519_signature(
             self.body.author.subject.device.as_bytes(),
             SigningDomain::ContentFact,
-            &self.body.to_canonical_bytes(),
+            &bytes,
             &self.signature,
         )?;
         Ok(())

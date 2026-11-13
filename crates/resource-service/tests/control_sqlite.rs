@@ -8,9 +8,9 @@ use resource_core::authority::{DomainChange, Role};
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::{ControlStatus, ControlTransition, RuleError};
 use resource_repository::SqliteRepository;
+use resource_service::FileWriteIntent;
 use resource_service::{FileOperationStage, ResourceSession};
 use resource_types::codec::WireValue;
-use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::{LocalRecordId, ObjectId, OperationId};
 
 mod support;
@@ -154,6 +154,7 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
                 removal.to_canonical_bytes(),
                 bob.subject.to_canonical_bytes(),
                 first.id().object_id().as_bytes().to_vec(),
+                vec![0x55; 32],
                 store_key().expose_secret().to_vec(),
             ] {
                 assert!(!bytes.windows(private.len()).any(|window| window == private));
@@ -239,10 +240,7 @@ fn file_intent() -> FileWriteIntent {
     FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
-        content: FileContentRef {
-            root: ObjectId::from_bytes([0x82; 32]),
-            length: u64::MAX,
-        },
+        content: content(ObjectId::from_bytes([0x82; 32]), u64::MAX),
     }
 }
 
@@ -293,6 +291,7 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
             for private in [
                 fixed.to_canonical_bytes(),
                 file_intent().to_canonical_bytes(),
+                vec![0x55; 32],
                 store_key().expose_secret().to_vec(),
             ] {
                 assert!(!bytes.windows(private.len()).any(|window| window == private));

@@ -644,6 +644,10 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
     let mut private = file(&kernel, &bob, vec![], 1).body;
     private.domain = private_domain;
     private.policy = genesis.id();
+    let ResourceMetadata::File(version) = &mut private.metadata else {
+        unreachable!()
+    };
+    version.content = content_in(private_domain, ObjectId::from_bytes([1; 32]), u64::MAX);
     let private = SignedResourceFact::sign(private, &bob.device).unwrap();
     admit(&mut kernel, &bob, &private);
 

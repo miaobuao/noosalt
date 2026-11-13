@@ -4,6 +4,7 @@
 mod error;
 mod files;
 mod import;
+mod intent;
 mod journal;
 mod operation;
 mod session;
@@ -15,6 +16,8 @@ pub use files::{FileIntentService, FileOperationStage, FileOperationStatus};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportPhase, FileImportResult, FileImportStatus,
 };
+pub use intent::FileWriteIntent;
+pub use resource_core::files::FileContentRef;
 pub use session::ResourceSession;
 pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,

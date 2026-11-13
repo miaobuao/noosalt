@@ -8,10 +8,10 @@ use resource_core::{
     Appointment, ControlCheckpoint, ControlStatus, ControlTransition, RuleError, Subject,
 };
 use resource_crypto::{CryptoError, DeviceSigner, DeviceSigningKey, ManagementSigningKey};
+use resource_service::FileWriteIntent;
 use resource_service::{IntentError, ResourceSession};
 use resource_types::codec::{Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::intent::{FileContentRef, FileWriteIntent};
 use resource_types::local::{LocalRecordBinding, LocalRecordPurpose};
 use resource_types::*;
 
@@ -504,10 +504,7 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
                 FileWriteIntent::Create {
                     target: target(),
                     profile: PROFILE,
-                    content: FileContentRef {
-                        root: ObjectId::from_bytes([0x82; 32]),
-                        length: 0,
-                    },
+                    content: content(ObjectId::from_bytes([0x82; 32]), 0),
                 },
                 &mut entropy,
             )

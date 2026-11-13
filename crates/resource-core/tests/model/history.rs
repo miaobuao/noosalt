@@ -141,7 +141,10 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
 
         // Choosing one payload replaces only the explicitly observed versions.
         let resolution = file(&kernel, &alice, vec![first.id(), second.id()], 2);
-        assert_eq!(file_version(&resolution).root, file_version(&first).root);
+        assert_eq!(
+            file_version(&resolution).content,
+            file_version(&first).content
+        );
         assert_ne!(resolution.id(), first.id());
         let prepared = kernel.prepare_admission(&caller, &resolution).unwrap();
         kernel.commit_admission(prepared).unwrap();

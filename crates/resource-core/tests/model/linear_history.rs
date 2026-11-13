@@ -142,11 +142,10 @@ fn saves_and_restores_follow_the_current_version_without_rewriting_history() {
     let ResourceMetadata::File(version) = &mut restored.metadata else {
         unreachable!()
     };
-    version.root = file_version(high).root;
-    version.length = file_version(high).length;
+    version.content = file_version(high).content.clone();
     version.adopted_from = Some(high.id());
     let restored = SignedResourceFact::sign(restored, &alice.device).unwrap();
-    assert_eq!(file_version(&restored).root, file_version(high).root);
+    assert_eq!(file_version(&restored).content, file_version(high).content);
     assert_eq!(restored.body.parents.as_slice(), [edit.id()]);
     assert_eq!(file_version(&restored).adopted_from, Some(high.id()));
     assert_ne!(restored.id(), high.id());
@@ -196,6 +195,10 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     let mut private = file(&kernel, &bob, vec![], 4).body;
     private.domain = private_domain;
     private.policy = private_genesis.id();
+    let ResourceMetadata::File(version) = &mut private.metadata else {
+        unreachable!()
+    };
+    version.content = content_in(private_domain, ObjectId::from_bytes([4; 32]), u64::MAX);
     let private = SignedResourceFact::sign(private, &bob.device).unwrap();
     kernel.retain_history_candidate(&private).unwrap();
     let private_reader = kernel
