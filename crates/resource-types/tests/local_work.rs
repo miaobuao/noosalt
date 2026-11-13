@@ -1,6 +1,6 @@
 use resource_types::codec::WireValue;
 use resource_types::local::LocalRecordPurpose;
-use resource_types::{DeviceId, FileImportId, ObjectWorkId, RetentionRootId, UserId};
+use resource_types::{DeviceId, FileImportId, ObjectWorkId, OperationId, RetentionRootId, UserId};
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -82,5 +82,19 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
     assert_ne!(
         root,
         RetentionRootId::for_file_edit(user, device, FileImportId::from_bytes([3; 32]))
+    );
+    let operation = OperationId::for_file_edit(import);
+    assert_ne!(
+        operation.as_bytes(),
+        ObjectWorkId::for_file_edit(import, 0).as_bytes()
+    );
+    assert_ne!(operation.as_bytes(), root.as_bytes());
+    assert_ne!(
+        operation,
+        OperationId::for_file_edit(FileImportId::from_bytes([3; 32]))
+    );
+    assert_eq!(
+        OperationId::from_canonical_bytes(&operation.to_canonical_bytes()),
+        Ok(operation)
     );
 }

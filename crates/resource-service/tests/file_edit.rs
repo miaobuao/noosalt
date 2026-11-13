@@ -18,6 +18,8 @@ use support::imports::{IMPORT, handle, index};
 use support::objects::CountObjects;
 use support::*;
 
+#[path = "file_edit/commit.rs"]
+mod commit;
 #[cfg(target_os = "linux")]
 #[path = "file_edit/crashes.rs"]
 mod crashes;
@@ -54,6 +56,20 @@ fn baseline(
     session
         .cache_object(objects, &root.object, &mut entropy)
         .unwrap();
+    retain(
+        session,
+        author,
+        vec![],
+        FileContentRef::new(root.descriptor).unwrap(),
+    )
+}
+
+fn retain(
+    session: &mut ResourceSession<impl Repository>,
+    author: &Actor,
+    parents: Vec<FactId>,
+    content: FileContentRef,
+) -> SignedResourceFact {
     let kernel = session.kernel().unwrap();
     let fact = SignedResourceFact::sign(
         ResourceFact {
@@ -62,9 +78,9 @@ fn baseline(
             profile: PROFILE,
             author: author.reference(kernel),
             policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
-            parents: CanonicalSet::new(vec![]),
+            parents: CanonicalSet::new(parents),
             metadata: ResourceMetadata::File(FileVersion {
-                content: FileContentRef::new(root.descriptor).unwrap(),
+                content,
                 adopted_from: None,
             }),
         },
@@ -72,7 +88,7 @@ fn baseline(
     )
     .unwrap();
     session
-        .retain_history_candidate(&fact, &mut entropy)
+        .retain_history_candidate(&fact, &mut Entropy(0x49))
         .unwrap();
     fact
 }

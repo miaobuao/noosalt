@@ -15,7 +15,10 @@ mod work;
 
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
-pub use files::{FileCommitValidation, FileIntentService, FileOperationStage, FileOperationStatus};
+pub use files::{
+    FileCommitValidation, FileEditSubmission, FileIntentService, FileOperationStage,
+    FileOperationStatus,
+};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
     FileImportStatus,

@@ -99,6 +99,15 @@ impl ObjectWorkId {
     }
 }
 
+impl OperationId {
+    pub fn for_file_edit(import: FileImportId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-edit-operation-v1");
+        hasher.update(import.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
 impl RetentionRootId {
     pub fn for_original_fact(fact: FactId) -> Self {
         let mut hasher = blake3::Hasher::new();

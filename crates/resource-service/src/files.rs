@@ -12,6 +12,8 @@ use crate::{FileWriteIntent, IntentError, ResourceSession};
 
 mod body;
 pub use body::FileCommitValidation;
+mod editing;
+pub use editing::FileEditSubmission;
 
 /// Durable workflow stages, not body/key availability or file-save receipts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
