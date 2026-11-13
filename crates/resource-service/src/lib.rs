@@ -12,7 +12,7 @@ mod store;
 mod work;
 
 pub use error::IntentError;
-pub use files::{FileIntentService, FileOperationStage, FileOperationStatus};
+pub use files::{FileCommitValidation, FileIntentService, FileOperationStage, FileOperationStatus};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportPhase, FileImportResult, FileImportStatus,
 };

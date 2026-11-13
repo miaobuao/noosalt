@@ -4,7 +4,7 @@ use resource_core::retention::{
     CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ProtectionRoot, Retention,
     RetentionTransition,
 };
-use resource_core::{ReadHandle, RuleError};
+use resource_core::{PreparedAdmission, ReadHandle, RuleError};
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{CanonicalSet, FactId, ObjectId, RetentionRootId};
@@ -12,7 +12,7 @@ use resource_types::{CanonicalSet, FactId, ObjectId, RetentionRootId};
 use super::{IntentError, ResourceSession, SessionEvent};
 
 impl<R: Repository> ResourceSession<R> {
-    pub(super) fn check_object_repository(
+    pub(crate) fn check_object_repository(
         &self,
         objects: &impl ObjectRepository,
     ) -> Result<(), IntentError> {
@@ -86,6 +86,18 @@ impl<R: Repository> ResourceSession<R> {
     pub fn release_object_lease(&mut self, lease: ObjectLease) -> Result<(), IntentError> {
         self.check_ready()?;
         Ok(self.retention.release(lease)?)
+    }
+
+    pub(crate) fn acquire_prepared_file_lease(
+        &mut self,
+        prepared: &PreparedAdmission,
+    ) -> Result<ObjectLease, IntentError> {
+        self.check_ready()?;
+        self.kernel.check_prepared_admission(prepared)?;
+        let ResourceMetadata::File(file) = &prepared.fact().body.metadata else {
+            return Err(RuleError::WrongResourceKind.into());
+        };
+        Ok(self.retention.acquire(file.content.root_id())?)
     }
 
     /// Rechecks the process-local plan, then durably marks its exact selection

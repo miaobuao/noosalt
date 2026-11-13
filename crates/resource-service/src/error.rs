@@ -5,6 +5,7 @@ use resource_core::objects::ObjectError;
 use resource_core::repository::RepositoryError;
 use resource_core::retention::RetentionError;
 use resource_crypto::CryptoError;
+use resource_types::ObjectId;
 use resource_types::codec::DecodeError;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,6 +34,7 @@ pub enum IntentError {
     FileImportConflict,
     FileImportOffsetMismatch { expected: u64, actual: u64 },
     IncompleteFileImport,
+    MissingFileObject(ObjectId),
 }
 
 impl From<RuleError> for IntentError {

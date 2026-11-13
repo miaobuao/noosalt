@@ -10,6 +10,9 @@ use resource_types::{CanonicalSet, FactId, IntentDigest, LocalRecordId, Operatio
 use crate::operation::FileOperation;
 use crate::{FileWriteIntent, IntentError, ResourceSession};
 
+mod body;
+pub use body::FileCommitValidation;
+
 /// Durable workflow stages, not body/key availability or file-save receipts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileOperationStage {

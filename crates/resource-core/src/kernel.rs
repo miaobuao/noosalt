@@ -363,7 +363,8 @@ impl Kernel {
         self.files.fact_count()
     }
 
-    pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, RuleError> {
+    /// Recheck a fixed preparation between bounded host steps without admitting it.
+    pub fn check_prepared_admission(&self, prepared: &PreparedAdmission) -> Result<(), RuleError> {
         self.check_generations(
             prepared.instance,
             prepared.fact.body.domain,
@@ -372,6 +373,11 @@ impl Kernel {
         self.current_subject(prepared.caller)?;
         self.authority(prepared.fact.body.domain)?
             .can_edit(prepared.caller.user)?;
+        Ok(())
+    }
+
+    pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, RuleError> {
+        self.check_prepared_admission(&prepared)?;
         let id = prepared.fact.id();
         self.files.retain(prepared.validated);
         Ok(id)
