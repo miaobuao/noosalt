@@ -18,6 +18,9 @@ pub use manifest::{ManifestNode, ManifestPosition, SealedManifest, ValidatedMani
 pub use manifest::{open_manifest, seal_manifest};
 mod validation;
 pub use validation::{FileBodyValidation, ValidatedFileBody};
+mod reading;
+mod request;
+pub use reading::{FileRangeFragment, FileRangeReader};
 mod chunking;
 pub use chunking::{ChunkBoundary, ChunkingCheckpoint, FileChunker};
 mod building;
@@ -51,6 +54,8 @@ pub enum ObjectError {
     NoPendingOutput,
     IncompleteBuild,
     PreparationMismatch,
+    InvalidRange,
+    IncompleteRead,
 }
 
 impl From<CryptoError> for ObjectError {

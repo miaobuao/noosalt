@@ -3,53 +3,11 @@ use std::sync::Arc;
 
 use resource_crypto::{DomainIndexKey, ObjectBinding};
 use resource_types::cipher::CipherObjectV1;
-use resource_types::codec::{Encoder, WireValue};
-use zeroize::Zeroizing;
 
+use super::request::ObjectRequest;
 use super::{
-    ChunkDescriptor, ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError, open_chunk,
-    open_manifest,
+    ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError, open_chunk, open_manifest,
 };
-
-enum PendingObject {
-    Chunk(ChunkDescriptor),
-    Manifest(ManifestDescriptor),
-    Root(Arc<ManifestDescriptor>),
-}
-
-impl PendingObject {
-    fn binding(&self) -> ObjectBinding {
-        match self {
-            Self::Chunk(descriptor) => descriptor.binding(),
-            Self::Manifest(descriptor) => descriptor.binding(),
-            Self::Root(descriptor) => descriptor.binding(),
-        }
-    }
-
-    fn context(&self) -> [u8; 32] {
-        let mut encoder = Encoder::default();
-        encoder.array(2);
-        match self {
-            Self::Chunk(descriptor) => {
-                encoder.unsigned(0);
-                descriptor.encode(&mut encoder);
-            }
-            Self::Manifest(descriptor) => {
-                encoder.unsigned(2);
-                descriptor.encode(&mut encoder);
-            }
-            Self::Root(descriptor) => {
-                encoder.unsigned(1);
-                descriptor.encode(&mut encoder);
-            }
-        }
-        let bytes = Zeroizing::new(encoder.into_bytes());
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"resource-private-validation-context-v1");
-        hasher.update(&bytes);
-        *hasher.finalize().as_bytes()
-    }
-}
 
 /// One object per supply step, with an explicit stack. The host controls IO,
 /// scheduling budgets and cancellation, and must keep its own access barrier.
@@ -57,7 +15,7 @@ impl PendingObject {
 pub struct FileBodyValidation<'a> {
     index: &'a DomainIndexKey,
     root: Option<Arc<ManifestDescriptor>>,
-    pending: Vec<PendingObject>,
+    pending: Vec<ObjectRequest>,
     verified: BTreeSet<[u8; 32]>,
 }
 
@@ -74,14 +32,14 @@ impl<'a> FileBodyValidation<'a> {
         Ok(Self {
             index,
             root: None,
-            pending: vec![PendingObject::Root(root)],
+            pending: vec![ObjectRequest::Root(root)],
             verified: BTreeSet::new(),
         })
     }
 
     pub fn next_object(&mut self) -> Option<ObjectBinding> {
         self.skip_verified();
-        self.pending.last().map(PendingObject::binding)
+        self.pending.last().map(ObjectRequest::binding)
     }
 
     /// An invalid supply changes no validation state and exposes no bytes.
@@ -89,30 +47,30 @@ impl<'a> FileBodyValidation<'a> {
         self.skip_verified();
         let pending = self.pending.last().ok_or(ObjectError::ValidationComplete)?;
         let node = match pending {
-            PendingObject::Chunk(descriptor) => {
+            ObjectRequest::Chunk(descriptor) => {
                 open_chunk(object, descriptor, self.index)?;
                 None
             }
-            PendingObject::Manifest(descriptor) => {
+            ObjectRequest::Manifest(descriptor) => {
                 Some(open_manifest(object, descriptor, ManifestPosition::Child)?.into_node())
             }
-            PendingObject::Root(descriptor) => {
+            ObjectRequest::Root(descriptor) => {
                 Some(open_manifest(object, descriptor, ManifestPosition::Root)?.into_node())
             }
         };
         self.verified.insert(pending.context());
         let completed = self.pending.pop().unwrap();
-        if let PendingObject::Root(descriptor) = completed {
+        if let ObjectRequest::Root(descriptor) = completed {
             self.root = Some(descriptor);
         }
         match node {
             Some(ManifestNode::Leaf(chunks)) => {
                 self.pending
-                    .extend(chunks.into_iter().rev().map(PendingObject::Chunk));
+                    .extend(chunks.into_iter().rev().map(ObjectRequest::Chunk));
             }
             Some(ManifestNode::Branch(children)) => {
                 self.pending
-                    .extend(children.into_iter().rev().map(PendingObject::Manifest));
+                    .extend(children.into_iter().rev().map(ObjectRequest::Manifest));
             }
             Some(ManifestNode::EmptyRoot) | None => {}
         }
