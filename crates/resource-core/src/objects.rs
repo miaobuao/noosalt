@@ -34,7 +34,7 @@ pub use splitting::{ManifestSplit, SplitManifestRoots};
 mod replacing;
 pub use replacing::ManifestReplace;
 mod editing;
-pub use editing::{FileEditChunker, RechunkedRange};
+pub use editing::{EditChunkingCheckpoint, FileEditChunker, RechunkedRange};
 
 /// Physical node/chunk boundaries, not file-size or member-count limits.
 pub const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;

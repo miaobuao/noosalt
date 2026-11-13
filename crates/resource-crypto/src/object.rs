@@ -56,6 +56,12 @@ impl AeadOpenedPlaintext {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    /// Move into private work data, intentionally discarding the AEAD marker.
+    /// There is no inverse constructor from deserialized plaintext.
+    pub fn into_zeroizing_bytes(self) -> Zeroizing<Vec<u8>> {
+        self.0
+    }
 }
 
 /// Each new object consumes independent entropy for its DEK and nonce.

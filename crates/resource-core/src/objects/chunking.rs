@@ -22,6 +22,24 @@ pub struct ChunkingCheckpoint {
     eof: bool,
 }
 
+impl ChunkingCheckpoint {
+    pub(super) fn context(&self) -> (AccessDomainId, ChunkFingerprint) {
+        (self.domain, self.index)
+    }
+
+    pub(super) fn received_length(&self) -> u64 {
+        self.processed + self.buffer.len() as u64
+    }
+
+    pub(super) fn processed_length(&self) -> u64 {
+        self.processed
+    }
+
+    pub(super) fn is_input_finished(&self) -> bool {
+        self.eof
+    }
+}
+
 impl WireValue for ChunkingCheckpoint {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(6);
@@ -130,6 +148,10 @@ impl FileChunker {
         &self.state
     }
 
+    pub fn into_checkpoint(self) -> ChunkingCheckpoint {
+        self.state
+    }
+
     pub fn domain(&self) -> AccessDomainId {
         self.state.domain
     }
@@ -183,15 +205,15 @@ impl FileChunker {
 
     pub fn received_length(&self) -> u64 {
         // push() checked this sum before changing the window.
-        self.state.processed + self.state.buffer.len() as u64
+        self.state.received_length()
     }
 
     pub fn processed_length(&self) -> u64 {
-        self.state.processed
+        self.state.processed_length()
     }
 
     pub fn is_input_finished(&self) -> bool {
-        self.state.eof
+        self.state.is_input_finished()
     }
 
     pub fn is_complete(&self) -> bool {

@@ -1,7 +1,41 @@
 use super::*;
 use resource_core::objects::{
-    ChunkBoundary, FileChunker, FileEditChunker, MAX_CHUNK_BYTES, ManifestBuilder, RechunkedRange,
+    ChunkBoundary, EditChunkingCheckpoint, FileChunker, FileEditChunker, MAX_CHUNK_BYTES,
+    ManifestBuilder, RechunkedRange,
 };
+
+fn recover<'a>(edit: FileEditChunker<'a>, index: &'a DomainIndexKey) -> FileEditChunker<'a> {
+    let request = edit.next_object();
+    let boundary = edit.boundary();
+    let pending = edit.pending_bytes().map(blake3::hash);
+    let input = edit.needs_input();
+    let result = edit
+        .result()
+        .map(|r| (r.source_range(), r.content_length()));
+    let state = edit.into_checkpoint();
+    let range = state.range();
+    let length = state.replacement_length();
+    let eof = state.is_input_finished();
+    let source = Zeroizing::new(state.source().to_canonical_bytes());
+    let bytes = Zeroizing::new(state.to_canonical_bytes());
+    let restored = EditChunkingCheckpoint::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(*Zeroizing::new(restored.to_canonical_bytes()), *bytes);
+    let edit = FileEditChunker::resume(restored, index).unwrap();
+    assert_eq!(edit.next_object(), request);
+    assert_eq!(edit.boundary(), boundary);
+    assert_eq!(edit.pending_bytes().map(blake3::hash), pending);
+    assert_eq!(edit.needs_input(), input);
+    assert_eq!(
+        edit.result()
+            .map(|r| (r.source_range(), r.content_length())),
+        result
+    );
+    assert_eq!(edit.range(), range);
+    assert_eq!(edit.replacement_length(), length);
+    assert_eq!(edit.is_input_finished(), eof);
+    assert_eq!(*Zeroizing::new(edit.source().to_canonical_bytes()), *source);
+    edit
+}
 
 fn build(arena: &mut Arena, chunks: Vec<ChunkDescriptor>) -> Arc<ManifestDescriptor> {
     fn accept(arena: &mut Arena, builder: &mut ManifestBuilder) {
@@ -92,6 +126,7 @@ fn edit(
     let mut boundaries = Vec::new();
     let mut reads = Vec::new();
     loop {
+        edit = recover(edit, &arena.index);
         if let Some(boundary) = edit.boundary() {
             let sealed = seal_chunk(
                 &arena.index,
@@ -310,6 +345,7 @@ fn failed_authentication_overflow_and_publication_preparation_preserve_the_pendi
     let mut damaged = arena.objects[&binding.object_id].clone();
     *damaged.ciphertext.last_mut().unwrap() ^= 1;
     for _ in 0..2 {
+        edit = recover(edit, &arena.index);
         assert!(edit.supply(&damaged).is_err());
         assert_eq!(edit.next_object(), Some(binding));
         assert_eq!(edit.replacement_length(), 0);
@@ -382,6 +418,7 @@ fn failed_authentication_overflow_and_publication_preparation_preserve_the_pendi
         seal_chunk(&arena.index, edit.pending_bytes().unwrap(), &mut NoEntropy),
         Err(ObjectError::Crypto(CryptoError::EntropyUnavailable))
     ));
+    edit = recover(edit, &arena.index);
     assert_eq!(edit.boundary(), Some(boundary));
     assert_eq!(blake3::hash(edit.pending_bytes().unwrap()), fingerprint);
     edit.finish_input();

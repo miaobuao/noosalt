@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use resource_crypto::{AeadOpenedPlaintext, ChunkFingerprint, DomainIndexKey, ObjectBinding};
 use resource_types::cipher::CipherObjectV1;
+use zeroize::{Zeroize, Zeroizing};
 
 use super::request::ObjectRequest;
 use super::{
@@ -50,6 +51,15 @@ impl FileRangeFragment {
         self.selection = 0..length as usize;
         self
     }
+
+    pub(super) fn into_selected_bytes(self) -> Zeroizing<Vec<u8>> {
+        let mut bytes = self.plaintext.into_zeroizing_bytes();
+        let length = self.selection.len();
+        bytes.copy_within(self.selection, 0);
+        bytes[length..].zeroize();
+        bytes.truncate(length);
+        bytes
+    }
 }
 
 /// Private traversal data, not a capability or proof of available objects.
@@ -75,19 +85,10 @@ impl RangeReadCheckpoint {
     pub fn position(&self) -> u64 {
         self.cursor
     }
-}
 
-/// One actual object per supply, visiting only intersecting subtrees. This
-/// owns no IO or authority; a host must guard each fragment and bind a version.
-pub struct FileRangeReader<'a> {
-    index: &'a DomainIndexKey,
-    state: RangeReadCheckpoint,
-}
-
-impl<'a> FileRangeReader<'a> {
-    pub fn new(
+    pub(super) fn new(
         root: impl Into<Arc<ManifestDescriptor>>,
-        index: &'a DomainIndexKey,
+        index: &DomainIndexKey,
         range: Range<u64>,
     ) -> Result<Self, ObjectError> {
         let root = root.into();
@@ -107,74 +108,49 @@ impl<'a> FileRangeReader<'a> {
             }]
         };
         Ok(Self {
-            index,
-            state: RangeReadCheckpoint {
-                source: root,
-                index: index.fingerprint(&[]),
-                cursor: range.start,
-                range,
-                pending,
-            },
+            source: root,
+            index: index.fingerprint(&[]),
+            cursor: range.start,
+            range,
+            pending,
         })
     }
 
-    pub fn resume(
-        state: RangeReadCheckpoint,
-        index: &'a DomainIndexKey,
-    ) -> Result<Self, ObjectError> {
-        if state.source.binding().domain_id != index.domain() {
+    pub(super) fn check_index(&self, index: &DomainIndexKey) -> Result<(), ObjectError> {
+        if self.source.binding().domain_id != index.domain() {
             return Err(ObjectError::WrongDomain);
         }
-        if !index.verify(&[], state.index) {
+        if !index.verify(&[], self.index) {
             return Err(ObjectError::FingerprintMismatch);
         }
-        Ok(Self { index, state })
+        Ok(())
     }
 
-    pub fn checkpoint(&self) -> &RangeReadCheckpoint {
-        &self.state
+    pub(super) fn index_fingerprint(&self) -> ChunkFingerprint {
+        self.index
     }
 
-    pub fn into_checkpoint(self) -> RangeReadCheckpoint {
-        self.state
-    }
-
-    pub fn range(&self) -> Range<u64> {
-        self.state.range.clone()
-    }
-
-    pub fn position(&self) -> u64 {
-        self.state.cursor
-    }
-
-    pub fn next_object(&self) -> Option<ObjectBinding> {
-        self.state
-            .pending
-            .last()
-            .map(|pending| pending.request.binding())
+    pub(super) fn next_object(&self) -> Option<ObjectBinding> {
+        self.pending.last().map(|pending| pending.request.binding())
     }
 
     /// Failure changes no read state and exposes no plaintext. Whole-chunk
     /// authentication and private fingerprint checks precede every selection.
-    pub fn supply(
+    pub(super) fn supply(
         &mut self,
         object: &CipherObjectV1,
+        index: &DomainIndexKey,
     ) -> Result<Option<FileRangeFragment>, ObjectError> {
-        let pending = self
-            .state
-            .pending
-            .last()
-            .ok_or(ObjectError::ValidationComplete)?;
+        let pending = self.pending.last().ok_or(ObjectError::ValidationComplete)?;
         let node = match &pending.request {
             ObjectRequest::Chunk(descriptor) => {
-                let plaintext = open_chunk(object, descriptor, self.index)?;
+                let plaintext = open_chunk(object, descriptor, index)?;
                 let end = pending
                     .offset
                     .checked_add(descriptor.binding().plaintext_length)
                     .ok_or(ObjectError::LengthOverflow)?;
-                let selected =
-                    self.state.range.start.max(pending.offset)..self.state.range.end.min(end);
-                if selected.is_empty() || selected.start != self.state.cursor {
+                let selected = self.range.start.max(pending.offset)..self.range.end.min(end);
+                if selected.is_empty() || selected.start != self.cursor {
                     return Err(ObjectError::InvalidRange);
                 }
                 let selection = usize::try_from(selected.start - pending.offset)
@@ -189,8 +165,8 @@ impl<'a> FileRangeReader<'a> {
                     plaintext,
                     selection,
                 };
-                self.state.pending.pop();
-                self.state.cursor = selected.end;
+                self.pending.pop();
+                self.cursor = selected.end;
                 return Ok(Some(fragment));
             }
             ObjectRequest::Manifest(descriptor) => {
@@ -227,13 +203,13 @@ impl<'a> FileRangeReader<'a> {
                 }
             }
         }
-        self.state.pending.pop();
-        self.state.pending.extend(selected.into_iter().rev());
+        self.pending.pop();
+        self.pending.extend(selected.into_iter().rev());
         Ok(None)
     }
 
-    pub fn finish(self) -> Result<(), ObjectError> {
-        if !self.state.pending.is_empty() || self.state.cursor != self.state.range.end {
+    fn finish(self) -> Result<(), ObjectError> {
+        if !self.pending.is_empty() || self.cursor != self.range.end {
             return Err(ObjectError::IncompleteRead);
         }
         Ok(())
@@ -249,7 +225,7 @@ impl<'a> FileRangeReader<'a> {
         let end = offset
             .checked_add(length)
             .ok_or(ObjectError::LengthOverflow)?;
-        if *offset < self.state.range.end && self.state.range.start < end {
+        if *offset < self.range.end && self.range.start < end {
             selected.push(PendingRange {
                 request,
                 offset: *offset,
@@ -257,5 +233,64 @@ impl<'a> FileRangeReader<'a> {
         }
         *offset = end;
         Ok(())
+    }
+}
+
+/// One actual object per supply, visiting only intersecting subtrees. This
+/// owns no IO or authority; a host must guard each fragment and bind a version.
+pub struct FileRangeReader<'a> {
+    index: &'a DomainIndexKey,
+    state: RangeReadCheckpoint,
+}
+
+impl<'a> FileRangeReader<'a> {
+    pub fn new(
+        root: impl Into<Arc<ManifestDescriptor>>,
+        index: &'a DomainIndexKey,
+        range: Range<u64>,
+    ) -> Result<Self, ObjectError> {
+        Ok(Self {
+            index,
+            state: RangeReadCheckpoint::new(root, index, range)?,
+        })
+    }
+
+    pub fn resume(
+        state: RangeReadCheckpoint,
+        index: &'a DomainIndexKey,
+    ) -> Result<Self, ObjectError> {
+        state.check_index(index)?;
+        Ok(Self { index, state })
+    }
+
+    pub fn checkpoint(&self) -> &RangeReadCheckpoint {
+        &self.state
+    }
+
+    pub fn into_checkpoint(self) -> RangeReadCheckpoint {
+        self.state
+    }
+
+    pub fn range(&self) -> Range<u64> {
+        self.state.range()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.state.position()
+    }
+
+    pub fn next_object(&self) -> Option<ObjectBinding> {
+        self.state.next_object()
+    }
+
+    pub fn supply(
+        &mut self,
+        object: &CipherObjectV1,
+    ) -> Result<Option<FileRangeFragment>, ObjectError> {
+        self.state.supply(object, self.index)
+    }
+
+    pub fn finish(self) -> Result<(), ObjectError> {
+        self.state.finish()
     }
 }
