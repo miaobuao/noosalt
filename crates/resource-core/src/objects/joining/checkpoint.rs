@@ -203,7 +203,7 @@ impl WireValue for ManifestConcat {
 }
 
 impl ManifestConcat {
-    fn check_checkpoint(&self) -> Result<(), DecodeError> {
+    pub(in crate::objects) fn check_checkpoint(&self) -> Result<u64, DecodeError> {
         let invalid = DecodeError::InvalidValue;
         if u8::from(self.reading.is_some())
             + u8::from(self.output.is_some())
@@ -215,7 +215,7 @@ impl ManifestConcat {
         if let Some(root) = &self.root {
             let (_, length) = self.check_descriptor(root, ManifestPosition::Root)?;
             return if self.frames.is_empty() && length == self.length {
-                Ok(())
+                Ok(root.height())
             } else {
                 Err(invalid)
             };
@@ -250,7 +250,7 @@ impl ManifestConcat {
         if length != self.length {
             return Err(invalid);
         }
-        Ok(())
+        Ok(height)
     }
 
     fn check_descriptor(

@@ -10,6 +10,31 @@ fn split(
     Vec<ObjectId>,
     Vec<ObjectId>,
 ) {
+    run_split(arena, source, offset, false)
+}
+
+fn restore(split: ManifestSplit) -> ManifestSplit {
+    let bytes = Zeroizing::new(split.to_canonical_bytes());
+    let recovered = ManifestSplit::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(*Zeroizing::new(recovered.to_canonical_bytes()), *bytes);
+    assert_eq!(
+        *Zeroizing::new(recovered.source().to_canonical_bytes()),
+        *Zeroizing::new(split.source().to_canonical_bytes())
+    );
+    recovered
+}
+
+fn run_split(
+    arena: &mut Arena,
+    source: Arc<ManifestDescriptor>,
+    offset: u64,
+    recover_every_step: bool,
+) -> (
+    Arc<ManifestDescriptor>,
+    Arc<ManifestDescriptor>,
+    Vec<ObjectId>,
+    Vec<ObjectId>,
+) {
     let length = source.content_length();
     let mut split = ManifestSplit::new(source, offset).unwrap();
     assert_eq!(split.domain(), DOMAIN);
@@ -18,6 +43,9 @@ fn split(
     let mut read = Vec::new();
     let mut written = Vec::new();
     loop {
+        if recover_every_step {
+            split = restore(split);
+        }
         if let Some(binding) = split.next_object() {
             assert!(split.pending_manifest().is_none());
             assert_eq!(binding.kind, CipherKind::ManifestBranch);
@@ -32,6 +60,10 @@ fn split(
             )
             .unwrap();
             written.push(sealed.object.id());
+            if recover_every_step {
+                assert_eq!(arena.objects[&sealed.object.id()], sealed.object);
+                split = restore(split);
+            }
             arena
                 .objects
                 .insert(sealed.object.id(), sealed.object.clone());
@@ -48,6 +80,41 @@ fn split(
     arena.validate(&left);
     arena.validate(&right);
     (left, right, read, written)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn split_checkpoints_resume_every_read_publication_promotion_and_rebalancing_step() {
+    let mut arena = Arena::new();
+    let empty = arena.leaf(0, 0);
+    let leaf = arena.leaf(128, b'l');
+    let branch = arena.tree(1, 128, 128, b'b');
+    let deep = arena.tree(2, 2, 128, b'd');
+    let huge = arena.tree(8, 128, 128, b'h');
+    for (source, offsets) in [
+        (&empty, vec![0]),
+        (&leaf, vec![0, 1, 127, 128]),
+        (&branch, vec![128, 129, 65 * 128 + 65]),
+        (&deep, vec![1, 128, 129, deep.content_length() - 1]),
+        (&huge, vec![huge.content_length() / 2 + 129]),
+    ] {
+        for offset in offsets {
+            let seed = arena.entropy.0;
+            let (expected_left, expected_right, expected_reads, expected_writes) =
+                split(&mut arena, Arc::clone(source), offset);
+            arena.entropy.0 = seed;
+            let (left, right, reads, writes) =
+                run_split(&mut arena, Arc::clone(source), offset, true);
+            for (actual, expected) in [(left, expected_left), (right, expected_right)] {
+                assert_eq!(
+                    *Zeroizing::new(actual.to_canonical_bytes()),
+                    *Zeroizing::new(expected.to_canonical_bytes())
+                );
+            }
+            assert_eq!(reads, expected_reads);
+            assert_eq!(writes, expected_writes);
+        }
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -201,6 +268,8 @@ fn cuts_inside_chunks_report_exact_global_bounds_without_consuming_the_expected_
             .unwrap();
         let binding = split.next_object().unwrap();
         for _ in 0..2 {
+            split = restore(split);
+            let before = Zeroizing::new(split.to_canonical_bytes());
             assert_eq!(
                 split.supply(&arena.objects[&binding.object_id]),
                 Err(ObjectError::UnalignedCut {
@@ -211,6 +280,7 @@ fn cuts_inside_chunks_report_exact_global_bounds_without_consuming_the_expected_
             assert_eq!(split.next_object(), Some(binding));
             assert!(split.pending_manifest().is_none());
             assert!(!split.is_complete());
+            assert_eq!(*Zeroizing::new(split.to_canonical_bytes()), *before);
         }
         assert!(matches!(
             split.into_roots(),
@@ -238,6 +308,7 @@ fn cuts_inside_chunks_report_exact_global_bounds_without_consuming_the_expected_
     let mut split = ManifestSplit::new(descriptor, length - 1).unwrap();
     let mut reads = 0;
     while let Some(binding) = split.next_object() {
+        split = restore(split);
         reads += 1;
         match split.supply(&arena.objects[&binding.object_id]) {
             Ok(()) => {}

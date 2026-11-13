@@ -10,6 +10,8 @@ use super::{
     PendingManifest, SealedManifest, open_manifest,
 };
 
+mod checkpoint;
+
 struct SplitRead {
     input: ManifestInput,
     offset: u64,
@@ -173,9 +175,9 @@ impl SplitManifestRoots {
 /// cuts report the surrounding logical chunk interval without changing state;
 /// the byte-editing host must authenticate and rechunk that interval first.
 /// Only a boundary path and its rebalancing nodes are opened or rewritten.
+/// Checkpoints contain private descriptors, not capabilities or IO receipts.
 pub struct ManifestSplit {
-    domain: AccessDomainId,
-    length: u64,
+    source: Arc<ManifestDescriptor>,
     offset: u64,
     reading: Option<SplitRead>,
     frames: Vec<SplitFrame>,
@@ -190,8 +192,7 @@ impl ManifestSplit {
             return Err(ObjectError::InvalidRange);
         }
         Ok(Self {
-            domain: root.binding().domain_id,
-            length: root.content_length(),
+            source: Arc::clone(&root),
             offset,
             reading: Some(SplitRead {
                 input: ManifestInput::Root(root),
@@ -203,11 +204,15 @@ impl ManifestSplit {
     }
 
     pub fn domain(&self) -> AccessDomainId {
-        self.domain
+        self.source.binding().domain_id
     }
 
     pub fn content_length(&self) -> u64 {
-        self.length
+        self.source.content_length()
+    }
+
+    pub fn source(&self) -> &Arc<ManifestDescriptor> {
+        &self.source
     }
 
     pub fn offset(&self) -> u64 {
@@ -229,11 +234,11 @@ impl ManifestSplit {
         if let Some(reading) = &self.reading {
             let (descriptor, position) = reading.input.expected();
             let node = open_manifest(object, descriptor, position)?.into_node();
-            if self.offset == 0 || self.offset == self.length {
+            if self.offset == 0 || self.offset == self.content_length() {
                 let ManifestInput::Root(root) = self.reading.take().unwrap().input else {
                     unreachable!("endpoint cuts never descend")
                 };
-                self.parts = Some(if self.length == 0 {
+                self.parts = Some(if self.content_length() == 0 {
                     Parts {
                         left: Part::Ready(Arc::clone(&root)),
                         right: Part::Ready(root),
@@ -304,6 +309,7 @@ impl ManifestSplit {
     /// One isolated node per acceptance. Exact proposal validation is shared
     /// with construction and concatenation; failure keeps the step pending.
     pub fn accept_manifest(&mut self, sealed: SealedManifest) -> Result<(), ObjectError> {
+        let domain = self.domain();
         let part = self
             .parts
             .as_mut()
@@ -314,7 +320,7 @@ impl ManifestSplit {
                 manifest,
                 attachment,
             } => {
-                manifest.check_sealed(self.domain, &sealed)?;
+                manifest.check_sealed(domain, &sealed)?;
                 let root = Arc::new(sealed.descriptor);
                 *part = if let Some(attachment) = attachment {
                     Part::Joining(Part::join(
