@@ -15,7 +15,8 @@ mod work;
 pub use error::IntentError;
 pub use files::{FileCommitValidation, FileIntentService, FileOperationStage, FileOperationStatus};
 pub use import::{
-    FileImportAppend, FileImportInput, FileImportPhase, FileImportResult, FileImportStatus,
+    FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
+    FileImportStatus,
 };
 pub use intent::FileWriteIntent;
 pub use reading::{FileReadStep, FileReadStream};

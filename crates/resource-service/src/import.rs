@@ -8,18 +8,21 @@ use resource_core::repository::Repository;
 use resource_crypto::{ChunkFingerprint, DomainIndexKey};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
-use resource_types::{FileImportId, FileVersionId, LocalRecordId, ObjectId, ResourceRef};
+use resource_types::{FileImportId, LocalRecordId, ObjectId, ResourceRef};
 
 use crate::IntentError;
 use crate::store::EncryptedStore;
 
+mod origin;
 #[cfg(test)]
 mod tests;
+pub use origin::FileImportOrigin;
 
 /// Fixed private provenance, not permission to read or edit the target/base.
+/// A byte range need not be available or qualified before preserving input.
 pub struct FileImportInput<'a> {
     pub target: ResourceRef,
-    pub base: Option<FileVersionId>,
+    pub origin: FileImportOrigin,
     pub index: &'a DomainIndexKey,
 }
 
@@ -55,7 +58,7 @@ impl WireValue for FileImportPhase {
 pub struct FileImportStatus {
     pub id: FileImportId,
     pub target: ResourceRef,
-    pub base: Option<FileVersionId>,
+    pub origin: FileImportOrigin,
     /// The acknowledged prefix, including any unprocessed private window.
     pub received: u64,
     pub incorporated: u64,
@@ -74,6 +77,8 @@ pub struct FileImportAppend {
 }
 
 /// Private construction context for further body validation, not a save proof.
+/// For a range origin this root contains only replacement input; the original
+/// interval has not been fetched, checked against its base or assembled.
 pub struct FileImportResult {
     pub status: FileImportStatus,
     pub index: DomainIndexKey,
@@ -89,7 +94,8 @@ pub(crate) struct ImportBinding {
 impl ImportBinding {
     fn consistent(&self) -> bool {
         let status = self.status;
-        status.incorporated <= status.received
+        status.origin.consistent()
+            && status.incorporated <= status.received
             && status.received - status.incorporated <= MAX_CHUNK_BYTES
             && status.pieces < status.revision.get()
             && match status.phase {
@@ -113,11 +119,7 @@ impl WireValue for ImportBinding {
         let status = self.status;
         status.id.encode(encoder);
         status.target.encode(encoder);
-        if let Some(base) = status.base {
-            base.encode(encoder);
-        } else {
-            encoder.null();
-        }
+        status.origin.encode(encoder);
         encoder.unsigned(status.received);
         encoder.unsigned(status.incorporated);
         encoder.unsigned(status.pieces);
@@ -139,7 +141,7 @@ impl WireValue for ImportBinding {
             status: FileImportStatus {
                 id: FileImportId::decode(decoder)?,
                 target: ResourceRef::decode(decoder)?,
-                base: decoder.optional()?,
+                origin: FileImportOrigin::decode(decoder)?,
                 received: decoder.unsigned()?,
                 incorporated: decoder.unsigned()?,
                 pieces: decoder.unsigned()?,
@@ -209,7 +211,7 @@ impl FileImport {
                 status: FileImportStatus {
                     id,
                     target: input.target,
-                    base: input.base,
+                    origin: input.origin,
                     received: 0,
                     incorporated: 0,
                     pieces: 0,
@@ -353,7 +355,7 @@ impl ImportIndex {
         };
         let old = previous.status;
         if new.target != old.target
-            || new.base != old.base
+            || new.origin != old.origin
             || old.revision.next() != Some(new.revision)
             || old.phase == FileImportPhase::Constructed
             || new.received < old.received

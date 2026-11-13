@@ -1,6 +1,8 @@
 use resource_core::objects::{ManifestPosition, seal_chunk, seal_manifest};
 use resource_crypto::{EntropySource, EntropyUnavailable};
-use resource_types::{AccessDomainId, DeviceId, ObjectWorkId, ResourceId, UserId};
+use resource_types::{
+    AccessDomainId, DeviceId, FactId, FileVersionId, ObjectWorkId, ResourceId, UserId,
+};
 use zeroize::Zeroizing;
 
 use super::*;
@@ -30,7 +32,7 @@ fn import() -> FileImport {
         FileImportId::from_bytes([6; 32]),
         &FileImportInput {
             target,
-            base: None,
+            origin: FileImportOrigin::Whole { base: None },
             index: &index,
         },
     )
@@ -173,4 +175,89 @@ fn import_directory_requires_ordered_progress_and_the_exact_published_piece_not_
             .status,
         done.status
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn private_input_origins_are_closed_and_range_provenance_cannot_drift_during_progress() {
+    let base =
+        FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([0x93; 32])));
+    let whole = FileImportOrigin::Whole { base: Some(base) };
+    let range = FileImportOrigin::ByteRange {
+        base,
+        start: 1_u64 << 63,
+        end: u64::MAX,
+    };
+    let identity = "93".repeat(32);
+    for (origin, expected) in [
+        (FileImportOrigin::Whole { base: None }, "8200f6".to_owned()),
+        (whole, format!("82005820{identity}")),
+        (
+            range,
+            format!("84015820{identity}1b80000000000000001bffffffffffffffff"),
+        ),
+        (
+            FileImportOrigin::ByteRange {
+                base,
+                start: 0,
+                end: 0,
+            },
+            format!("84015820{identity}0000"),
+        ),
+    ] {
+        let bytes = origin.to_canonical_bytes();
+        assert_eq!(hex::encode(&bytes), expected);
+        assert_eq!(FileImportOrigin::from_canonical_bytes(&bytes), Ok(origin));
+    }
+    assert_eq!(range.base(), Some(base));
+    assert_eq!(range.range(), Some(1_u64 << 63..u64::MAX));
+    assert_eq!(whole.range(), None);
+    let bytes = range.to_canonical_bytes();
+    for end in 0..bytes.len() {
+        assert!(FileImportOrigin::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    for prefix in [[0x83, 1], [0x84, 2], [0x82, 1], [0x84, 0]] {
+        let mut bad = bytes.clone();
+        bad[..2].copy_from_slice(&prefix);
+        assert!(FileImportOrigin::from_canonical_bytes(&bad).is_err());
+    }
+    for invalid in [
+        vec![0x84, 1, 0xf6, 0, 0],
+        FileImportOrigin::ByteRange {
+            base,
+            start: 2,
+            end: 1,
+        }
+        .to_canonical_bytes(),
+        [bytes.as_slice(), &[0]].concat(),
+    ] {
+        assert!(FileImportOrigin::from_canonical_bytes(&invalid).is_err());
+    }
+    let mut original = import();
+    original.binding.status.origin = range;
+    let bytes = Zeroizing::new(original.to_canonical_bytes());
+    let mut original = FileImport::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(original.binding.status.origin, range);
+    let mut work = WorkIndex::default();
+    work.update_import(&original.binding).unwrap();
+    original.binding.status.revision = RecordRevision::FIRST.next().unwrap();
+    original.binding.status.received = 1;
+    for changed in [
+        whole,
+        FileImportOrigin::ByteRange {
+            base,
+            start: 1_u64 << 63,
+            end: u64::MAX - 1,
+        },
+        FileImportOrigin::ByteRange {
+            base,
+            start: (1_u64 << 63) + 1,
+            end: u64::MAX,
+        },
+    ] {
+        original.binding.status.origin = changed;
+        assert!(work.update_import(&original.binding).is_err());
+    }
+    original.binding.status.origin = range;
+    work.update_import(&original.binding).unwrap();
 }

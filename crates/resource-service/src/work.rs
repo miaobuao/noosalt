@@ -304,7 +304,7 @@ impl WorkIndex {
             let incorporated = status.incorporated - previous.incorporated;
             if *phase != ObjectWorkPhase::Published
                 || piece.target != status.target
-                || piece.base != status.base
+                || piece.base != status.origin.base()
                 || (incorporated != 0 && piece.length != incorporated)
                 || status.root.is_some_and(|root| root != piece.object)
             {

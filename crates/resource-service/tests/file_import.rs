@@ -6,7 +6,9 @@ use resource_core::RuleError;
 use resource_core::objects::{FileBodyValidation, MAX_CHUNK_BYTES, ObjectError};
 use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
 use resource_crypto::{CryptoError, DomainIndexKey, EntropySource, EntropyUnavailable};
-use resource_service::{FileImportInput, FileImportPhase, IntentError, ResourceSession};
+use resource_service::{
+    FileImportInput, FileImportOrigin, FileImportPhase, IntentError, ResourceSession,
+};
 use resource_types::*;
 
 mod support;
@@ -96,9 +98,11 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
     let owner = handle(&session, &alice);
     let key = index();
     let request = FileImportInput {
-        base: Some(FileVersionId::from_fact_id(FactId::from_object_id(
-            ObjectId::from_bytes([0x80; 32]),
-        ))),
+        origin: FileImportOrigin::Whole {
+            base: Some(FileVersionId::from_fact_id(FactId::from_object_id(
+                ObjectId::from_bytes([0x80; 32]),
+            ))),
+        },
         ..input(&key)
     };
     let initial = session
@@ -231,7 +235,7 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
     let wrong_index = DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]);
     for changed in [
         FileImportInput {
-            base: None,
+            origin: FileImportOrigin::Whole { base: None },
             ..request
         },
         FileImportInput {
@@ -279,5 +283,116 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
         session.read_file_import_result(&mut objects, &owner, IMPORT),
         Err(IntentError::MissingWorkObject)
     ));
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn range_input_is_preserved_without_a_baseline_and_retries_bind_the_full_private_request() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut session, _) = setup(&[&alice, &bob]);
+    let owner = handle(&session, &bob);
+    let key = index();
+    let base = range_origin().base().unwrap();
+    let request = FileImportInput {
+        origin: FileImportOrigin::ByteRange {
+            base,
+            start: u64::MAX,
+            end: u64::MAX,
+        },
+        ..input(&key)
+    };
+    let invalid = FileImportInput {
+        origin: FileImportOrigin::ByteRange {
+            base,
+            start: 1,
+            end: 0,
+        },
+        ..request
+    };
+    assert_eq!(
+        session.begin_file_import(&owner, IMPORT, &invalid, &mut NoEntropy),
+        Err(IntentError::Object(ObjectError::InvalidRange))
+    );
+    assert_eq!(session.file_import_ids(&owner).unwrap().count(), 0);
+    session
+        .begin_file_import(&owner, IMPORT, &request, &mut Entropy(0x50))
+        .unwrap();
+    let append = session
+        .append_file_import(&owner, IMPORT, 0, BYTES, &mut Entropy(0x60))
+        .unwrap();
+    assert_eq!(append.accepted, BYTES.len());
+    assert_eq!(append.status.origin, request.origin);
+    assert_eq!(
+        session.append_file_import(&owner, IMPORT, 0, BYTES, &mut NoEntropy),
+        Ok(append)
+    );
+    for origin in [
+        FileImportOrigin::Whole { base: Some(base) },
+        FileImportOrigin::ByteRange {
+            base,
+            start: u64::MAX - 1,
+            end: u64::MAX,
+        },
+        FileImportOrigin::ByteRange {
+            base,
+            start: 0,
+            end: 0,
+        },
+        FileImportOrigin::ByteRange {
+            base: FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes(
+                [0x94; 32],
+            ))),
+            start: u64::MAX,
+            end: u64::MAX,
+        },
+    ] {
+        assert_eq!(
+            session.begin_file_import(
+                &owner,
+                IMPORT,
+                &FileImportInput { origin, ..request },
+                &mut NoEntropy
+            ),
+            Err(IntentError::FileImportConflict)
+        );
+        assert_eq!(
+            session.file_import_status(&owner, IMPORT),
+            Ok(append.status)
+        );
+    }
+    let mut session = ResourceSession::open(
+        session.into_repository(),
+        STORE,
+        store_key(),
+        &mut Entropy(0x90),
+    )
+    .unwrap();
+    let owner = handle(&session, &bob);
+    assert_eq!(
+        session.file_import_status(&owner, IMPORT),
+        Ok(append.status)
+    );
+    assert!(matches!(
+        session.kernel().unwrap().open_file_read(
+            &bob.caller(session.kernel().unwrap()),
+            target(),
+            base.fact_id()
+        ),
+        Err(RuleError::NotAuthorized)
+    ));
+    let mut objects = TestObjects::default();
+    assert!(objects.bytes.borrow().is_empty());
+    session
+        .finish_file_import(&owner, IMPORT, &mut Entropy(0xa0))
+        .unwrap();
+    drain(&mut session, &mut objects, &owner, &mut Entropy(0xb0));
+    assert_body(&session, &mut objects, &owner, BYTES);
+    let result = session
+        .read_file_import_result(&mut objects, &owner, IMPORT)
+        .unwrap();
+    assert_eq!(result.status.origin, request.origin);
+    assert_eq!(result.root.content_length(), BYTES.len() as u64);
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
 }

@@ -7,6 +7,7 @@ use resource_core::repository::ObjectRepository;
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{FileImportPhase, ResourceSession};
 use resource_types::ObjectWorkId;
+use resource_types::codec::WireValue;
 
 mod support;
 use support::durable::{ExitRepository, Scratch, assert_no_secrets};
@@ -60,6 +61,7 @@ fn abrupt_exit_preserves_the_acknowledged_cursor_eof_and_both_piece_progress_bar
             let mut objects = FileObjectRepository::open(&object_root).unwrap();
             let owner = handle(&session, &alice);
             let status = session.file_import_status(&owner, IMPORT).unwrap();
+            assert_eq!(status.origin, range_origin());
             assert_eq!(
                 status.received,
                 if seam == 2 && !committed {
@@ -122,6 +124,7 @@ fn abrupt_exit_preserves_the_acknowledged_cursor_eof_and_both_piece_progress_bar
                     chunk.descriptor.key().expose_secret(),
                     root.root.key().expose_secret(),
                     chunk.descriptor.fingerprint().as_bytes(),
+                    &range_origin().to_canonical_bytes(),
                 ],
             );
             assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
@@ -150,7 +153,7 @@ fn file_import_crash_worker() {
     let owner = handle(&session, &alice);
     let mut entropy = Entropy(0x60);
     session
-        .begin_file_import(&owner, IMPORT, &input(&index()), &mut entropy)
+        .begin_file_import(&owner, IMPORT, &range_input(&index()), &mut entropy)
         .unwrap();
     session
         .append_file_import(&owner, IMPORT, 0, BYTES, &mut entropy)

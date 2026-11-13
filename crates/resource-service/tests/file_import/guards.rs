@@ -14,8 +14,16 @@ fn import_recovery_is_private_and_never_revives_domain_or_retired_device_qualifi
     let original_author = bob.reference(session.kernel().unwrap());
     let owner = handle(&session, &bob);
     let other = handle(&session, &alice);
+    assert!(matches!(
+        session.kernel().unwrap().open_read(
+            &bob.caller(session.kernel().unwrap()),
+            DOMAIN,
+            RESOURCE
+        ),
+        Err(RuleError::NotAuthorized)
+    ));
     session
-        .begin_file_import(&owner, IMPORT, &input(&index()), &mut Entropy(0x50))
+        .begin_file_import(&owner, IMPORT, &range_input(&index()), &mut Entropy(0x50))
         .unwrap();
     session
         .append_file_import(&owner, IMPORT, 0, BYTES, &mut Entropy(0x60))
@@ -118,8 +126,16 @@ fn import_recovery_is_private_and_never_revives_domain_or_retired_device_qualifi
         .unwrap()
         .authenticate_local_work(original_author, &bob.device)
         .unwrap();
+    assert_eq!(
+        session.file_import_status(&owner, IMPORT).unwrap().origin,
+        range_origin()
+    );
     drain(&mut session, &mut objects, &owner, &mut Entropy(0xb0));
     assert_body(&session, &mut objects, &owner, BYTES);
+    let piece = session
+        .object_work_status(&owner, ObjectWorkId::for_file_import(IMPORT, 0))
+        .unwrap();
+    assert_eq!(piece.base, range_origin().base());
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
 }
 

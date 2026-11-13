@@ -48,7 +48,7 @@ fn input_acknowledgements_are_atomic_and_recovery_preserves_unacknowledged_pendi
             let owner = handle(&session, &alice);
             if stage > 0 {
                 session
-                    .begin_file_import(&owner, IMPORT, &input(&index()), &mut Entropy(0x50))
+                    .begin_file_import(&owner, IMPORT, &range_input(&index()), &mut Entropy(0x50))
                     .unwrap();
             }
             if stage > 1 {
@@ -62,9 +62,12 @@ fn input_acknowledgements_are_atomic_and_recovery_preserves_unacknowledged_pendi
                 Fault::BeforeCommit
             }));
             let failed = match stage {
-                0 => {
-                    session.begin_file_import(&owner, IMPORT, &input(&index()), &mut Entropy(0x70))
-                }
+                0 => session.begin_file_import(
+                    &owner,
+                    IMPORT,
+                    &range_input(&index()),
+                    &mut Entropy(0x70),
+                ),
                 1 => session
                     .append_file_import(&owner, IMPORT, 0, BYTES, &mut Entropy(0x70))
                     .map(|append| append.status),
@@ -107,7 +110,7 @@ fn input_acknowledgements_are_atomic_and_recovery_preserves_unacknowledged_pendi
             ));
             let owner = handle(&session, &alice);
             let retried = session
-                .begin_file_import(&owner, IMPORT, &input(&index()), &mut NoEntropy)
+                .begin_file_import(&owner, IMPORT, &range_input(&index()), &mut NoEntropy)
                 .unwrap();
             assert_eq!(
                 retried.received,
@@ -128,7 +131,7 @@ fn input_acknowledgements_are_atomic_and_recovery_preserves_unacknowledged_pendi
         let (mut session, _) = setup(&[&alice]);
         let owner = handle(&session, &alice);
         session
-            .begin_file_import(&owner, IMPORT, &input(&index()), &mut Entropy(0x50))
+            .begin_file_import(&owner, IMPORT, &range_input(&index()), &mut Entropy(0x50))
             .unwrap();
         let failed = session.append_file_import(
             &owner,

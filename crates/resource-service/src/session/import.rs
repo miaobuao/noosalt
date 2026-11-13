@@ -28,11 +28,14 @@ impl<R: Repository> ResourceSession<R> {
         if input.target.domain != input.index.domain() {
             return Err(ObjectError::WrongDomain.into());
         }
+        if !input.origin.consistent() {
+            return Err(ObjectError::InvalidRange.into());
+        }
         if self.work.imports.get(subject, id).is_some() {
             let import = self.load_file_import(handle, id)?;
             let status = import.binding.status;
             if status.target != input.target
-                || status.base != input.base
+                || status.origin != input.origin
                 || !input.index.verify(&[], import.index.fingerprint(&[]))
             {
                 return Err(IntentError::FileImportConflict);
@@ -144,7 +147,7 @@ impl<R: Repository> ResourceSession<R> {
                 work,
                 &ManifestWorkInput {
                     target: status.target,
-                    base: status.base,
+                    base: status.origin.base(),
                     node: pending.node(),
                     position: pending.position(),
                 },
@@ -163,7 +166,7 @@ impl<R: Repository> ResourceSession<R> {
                 work,
                 &ChunkWorkInput {
                     target: status.target,
-                    base: status.base,
+                    base: status.origin.base(),
                     index: &import.index,
                     plaintext,
                 },

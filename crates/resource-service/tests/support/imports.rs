@@ -4,8 +4,8 @@ use resource_core::objects::{
 };
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::{DomainIndexKey, EntropySource};
-use resource_service::{FileImportInput, FileImportPhase, ResourceSession};
-use resource_types::FileImportId;
+use resource_service::{FileImportInput, FileImportOrigin, FileImportPhase, ResourceSession};
+use resource_types::{FactId, FileImportId, FileVersionId, ObjectId};
 
 use super::{Actor, DOMAIN, target};
 
@@ -19,8 +19,23 @@ pub fn index() -> DomainIndexKey {
 pub fn input(index: &DomainIndexKey) -> FileImportInput<'_> {
     FileImportInput {
         target: target(),
-        base: None,
+        origin: FileImportOrigin::Whole { base: None },
         index,
+    }
+}
+
+pub fn range_origin() -> FileImportOrigin {
+    FileImportOrigin::ByteRange {
+        base: FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([0x93; 32]))),
+        start: 1_u64 << 63,
+        end: u64::MAX,
+    }
+}
+
+pub fn range_input(index: &DomainIndexKey) -> FileImportInput<'_> {
+    FileImportInput {
+        origin: range_origin(),
+        ..input(index)
     }
 }
 
