@@ -6,7 +6,7 @@ use std::fmt;
 
 use resource_types::cipher::CipherObjectV1;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
-use resource_types::{LocalRecordId, ObjectId};
+use resource_types::{LocalRecordId, LocalStoreId, ObjectId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepositoryError {
@@ -93,6 +93,10 @@ pub trait Repository {
 /// Publication proves durable bytes, not decryption, file completeness or a
 /// recoverable backup. Retention decisions do not belong in this adapter.
 pub trait ObjectRepository {
+    /// Stable for this adapter's lifetime and read from its persisted namespace,
+    /// not relabeled by each caller. It is a binding, never an access token.
+    fn store_id(&self) -> LocalStoreId;
+
     fn recover(&mut self) -> Result<(), RepositoryError>;
 
     /// Check the exact stored hash and public structure before returning bytes.
@@ -102,4 +106,9 @@ pub trait ObjectRepository {
     /// Ok includes file and namespace barriers. Errors do not prove absence;
     /// callers must preserve transaction roots and recover before retrying.
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError>;
+
+    /// Host-only eviction after a durable Deleting mark and a fresh retention
+    /// ticket check. Ok includes the namespace barrier, even if already absent.
+    /// This is neither a remote delete command nor plaintext secure erasure.
+    fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError>;
 }

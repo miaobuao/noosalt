@@ -1,53 +1,19 @@
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::cell::Cell;
 use std::rc::Rc;
 
-use resource_core::repository::{ObjectRepository, RepositoryError};
+#[cfg(target_os = "linux")]
+use resource_core::repository::ObjectRepository;
+use resource_core::repository::RepositoryError;
 use resource_core::retention::{ObjectState, ProtectionReason, ProtectionRoot, RetentionError};
 use resource_crypto::{SealedObject, seal_object};
 use resource_service::{IntentError, ResourceSession};
-use resource_types::cipher::{CipherKind, CipherObjectV1};
+use resource_types::cipher::CipherKind;
 use resource_types::*;
 
 mod support;
 use support::*;
 
-#[derive(Clone, Default)]
-struct Objects {
-    bytes: Rc<RefCell<BTreeMap<ObjectId, CipherObjectV1>>>,
-    fault: Rc<Cell<Option<Fault>>>,
-}
-
-impl ObjectRepository for Objects {
-    fn recover(&mut self) -> Result<(), RepositoryError> {
-        if matches!(self.fault.get(), Some(Fault::RecoveryBarrier)) {
-            self.fault.take();
-            Err(RepositoryError::Unavailable)
-        } else {
-            Ok(())
-        }
-    }
-
-    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
-        Ok(self.bytes.borrow().get(&id).cloned())
-    }
-
-    fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
-        let fault = self.fault.take();
-        if matches!(fault, Some(Fault::BeforeCommit)) {
-            return Err(RepositoryError::Unavailable);
-        }
-        let id = object.id();
-        self.bytes
-            .borrow_mut()
-            .entry(id)
-            .or_insert_with(|| object.clone());
-        if matches!(fault, Some(Fault::AfterCommit)) {
-            return Err(RepositoryError::OutcomeUnknown);
-        }
-        Ok(id)
-    }
-}
+use support::objects::TestObjects as Objects;
 
 const ROOT: RetentionRootId = RetentionRootId::from_bytes([0x81; 32]);
 
@@ -380,7 +346,7 @@ fn sqlite_and_file_objects_restore_protection_without_putting_plaintext_or_deks_
         &mut entropy,
     )
     .unwrap();
-    let mut objects = FileObjectRepository::create(&object_root).unwrap();
+    let mut objects = FileObjectRepository::create(&object_root, STORE).unwrap();
     let object = sealed(0x10, vec![]);
     session
         .protect_objects(root(object.object.id()), &mut entropy)

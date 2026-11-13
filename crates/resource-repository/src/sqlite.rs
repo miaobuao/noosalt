@@ -9,6 +9,8 @@ use resource_types::codec::WireValue;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
+use crate::writer::WriterLock;
+
 const APPLICATION_ID: u32 = 0x4e534c54;
 
 /// Single-host writer on Unix. WAL/FULL, fullfsync where supported, and parent
@@ -16,7 +18,7 @@ const APPLICATION_ID: u32 = 0x4e534c54;
 pub struct SqliteRepository {
     connection: Connection,
     directory: File,
-    _writer: File,
+    _writer: WriterLock,
     recovery_required: bool,
 }
 
@@ -35,15 +37,7 @@ impl SqliteRepository {
         let directory = File::open(parent).map_err(|_| RepositoryError::Unavailable)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".writer-lock");
-        let writer = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(lock_path)
-            .map_err(|_| RepositoryError::Unavailable)?;
-        writer.try_lock().map_err(|_| RepositoryError::Busy)?;
+        let writer = WriterLock::acquire(lock_path)?;
         if create {
             OpenOptions::new()
                 .create_new(true)

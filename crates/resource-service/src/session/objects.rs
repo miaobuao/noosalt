@@ -1,12 +1,24 @@
+use resource_core::files::ResourceMetadata;
 use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
-use resource_core::retention::{ObjectDescriptor, ProtectionRoot, Retention, RetentionTransition};
+use resource_core::retention::{
+    CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ProtectionRoot, Retention,
+    RetentionTransition,
+};
+use resource_core::{ReadHandle, RuleError};
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
-use resource_types::{CanonicalSet, ObjectId, RetentionRootId};
+use resource_types::{CanonicalSet, FactId, ObjectId, RetentionRootId};
 
 use super::{IntentError, ResourceSession, SessionEvent};
 
 impl<R: Repository> ResourceSession<R> {
+    fn check_object_repository(&self, objects: &impl ObjectRepository) -> Result<(), IntentError> {
+        if self.store.store_id() != objects.store_id() {
+            return Err(IntentError::InvalidStore);
+        }
+        Ok(())
+    }
+
     /// Host-only retention state, never a read capability or a backup receipt.
     pub fn retention(&self) -> Result<&Retention, IntentError> {
         self.check_ready()?;
@@ -53,6 +65,87 @@ impl<R: Repository> ResourceSession<R> {
         self.persist_event(SessionEvent::Retention(transition), Vec::new(), entropy)
     }
 
+    /// This lease prevents local collection only. Every data output still
+    /// requires its current kernel read handle; the lease grants no access.
+    pub fn acquire_file_lease(
+        &mut self,
+        handle: &ReadHandle,
+        version: FactId,
+    ) -> Result<ObjectLease, IntentError> {
+        self.check_ready()?;
+        let fact = self.kernel.read_fact(handle, version)?;
+        let ResourceMetadata::File(file) = &fact.body.metadata else {
+            return Err(RuleError::WrongResourceKind.into());
+        };
+        Ok(self.retention.acquire(file.root)?)
+    }
+
+    pub fn release_object_lease(&mut self, lease: ObjectLease) -> Result<(), IntentError> {
+        self.check_ready()?;
+        Ok(self.retention.release(lease)?)
+    }
+
+    /// Rechecks the process-local plan, then durably marks its exact selection
+    /// before returning any deletion tickets to the host.
+    pub fn begin_collection(
+        &mut self,
+        plan: CollectionPlan,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Vec<DeletionTicket>, IntentError> {
+        self.check_ready()?;
+        let objects = CanonicalSet::new(plan.objects().collect());
+        let tickets = self.retention.begin_collection(plan)?;
+        if tickets.is_empty() {
+            return Ok(tickets);
+        }
+        self.blocked = true;
+        self.persist_event(
+            SessionEvent::Retention(RetentionTransition::BeginCollection(objects)),
+            Vec::new(),
+            entropy,
+        )?;
+        Ok(tickets)
+    }
+
+    /// The mutable session serializes the check, IO and completion. Old tasks
+    /// cannot unlink a republished object by replaying a stale ticket.
+    pub fn evict_object(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        ticket: DeletionTicket,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        self.retention.check_deletion(&ticket)?;
+        self.check_object_repository(objects)?;
+        objects.recover()?;
+        let id = ticket.object();
+        objects.remove(id)?;
+        self.retention.finish_deletion(ticket)?;
+        self.blocked = true;
+        self.persist_event(
+            SessionEvent::Retention(RetentionTransition::FinishDeletion(id)),
+            Vec::new(),
+            entropy,
+        )
+    }
+
+    /// One recoverable scheduler step, without asking the user to reconstruct
+    /// a plan or carry a ticket across a restart. No new deletion is selected.
+    pub fn advance_collection(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Option<ObjectId>, IntentError> {
+        self.check_ready()?;
+        let Some(id) = self.retention.pending_deletions().next() else {
+            return Ok(None);
+        };
+        let ticket = self.retention.resume_deletion(id)?;
+        self.evict_object(objects, ticket, entropy)?;
+        Ok(Some(id))
+    }
+
     /// Publish ciphertext only under a previously durable protection root.
     /// The caller retains the DEK in encrypted work; this is not a saved file.
     pub fn publish_object(
@@ -61,10 +154,35 @@ impl<R: Repository> ResourceSession<R> {
         object: &CipherObjectV1,
         entropy: &mut impl EntropySource,
     ) -> Result<ObjectId, IntentError> {
+        self.publish_ciphertext(objects, object, true, entropy)
+    }
+
+    /// Host-internal ingress for disposable, already-authorized remote cache
+    /// bytes, never locally authored work. It grants no read/download ability
+    /// and makes no offline, original-save or backup promise. Unindexed crash
+    /// leftovers remain outside the collector's candidate inventory.
+    pub fn cache_object(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        object: &CipherObjectV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ObjectId, IntentError> {
+        self.publish_ciphertext(objects, object, false, entropy)
+    }
+
+    fn publish_ciphertext(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        object: &CipherObjectV1,
+        require_protection: bool,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ObjectId, IntentError> {
         self.check_ready()?;
+        self.check_object_repository(objects)?;
         let descriptor = ObjectDescriptor::of(object)?;
         let id = descriptor.id();
-        if !self.retention.is_protected(id) {
+        self.retention.check_publication(&descriptor)?;
+        if require_protection && !self.retention.is_protected(id) {
             return Err(IntentError::UnprotectedObject);
         }
         objects.recover()?;

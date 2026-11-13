@@ -108,6 +108,7 @@ pub struct Retention {
     objects: BTreeMap<ObjectId, ObjectEntry>,
     roots: BTreeMap<RetentionRootId, ProtectionRoot>,
     leases: BTreeMap<u64, ObjectId>,
+    deleting: BTreeSet<ObjectId>,
     unresolved: BTreeSet<ObjectId>,
     #[cfg(test)]
     visits: std::cell::Cell<usize>,
@@ -125,6 +126,7 @@ impl Retention {
             objects: BTreeMap::new(),
             roots: BTreeMap::new(),
             leases: BTreeMap::new(),
+            deleting: BTreeSet::new(),
             unresolved: BTreeSet::new(),
             #[cfg(test)]
             visits: std::cell::Cell::new(0),
@@ -151,6 +153,23 @@ impl Retention {
             .is_some_and(|entry| entry.references > 0)
     }
 
+    pub fn pending_deletions(&self) -> impl ExactSizeIterator<Item = ObjectId> + '_ {
+        self.deleting.iter().copied()
+    }
+
+    /// Check before object IO, not only when its index is committed. This
+    /// keeps a republish from recreating bytes across a deletion barrier.
+    pub fn check_publication(&self, descriptor: &ObjectDescriptor) -> Result<(), RetentionError> {
+        for id in
+            std::iter::once(&descriptor.id).chain(descriptor.header.storage_children.as_slice())
+        {
+            if self.object_state(*id) == ObjectState::Deleting {
+                return Err(RetentionError::ObjectDeleting(*id));
+            }
+        }
+        Ok(())
+    }
+
     /// Index authenticated public references only after durable publication.
     /// Hash/shape validation is not private manifest or AEAD validation.
     pub fn record_object(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RetentionError> {
@@ -163,25 +182,20 @@ impl Retention {
         &mut self,
         descriptor: &ObjectDescriptor,
     ) -> Result<ObjectId, RetentionError> {
+        self.check_publication(descriptor)?;
         let id = descriptor.id;
-        if let Some(entry) = self.objects.get(&id) {
-            if entry.deleting.is_some() {
-                return Err(RetentionError::ObjectDeleting(id));
-            }
-            if let Some(children) = &entry.children {
-                return if children == &descriptor.header.storage_children {
-                    Ok(id)
-                } else {
-                    Err(RetentionError::InvalidObject)
-                };
-            }
+        if let Some(children) = self
+            .objects
+            .get(&id)
+            .and_then(|entry| entry.children.as_ref())
+        {
+            return if children == &descriptor.header.storage_children {
+                Ok(id)
+            } else {
+                Err(RetentionError::InvalidObject)
+            };
         }
         let children = &descriptor.header.storage_children;
-        for child in children.as_slice() {
-            if self.object_state(*child) == ObjectState::Deleting {
-                return Err(RetentionError::ObjectDeleting(*child));
-            }
-        }
         let increments = if self
             .objects
             .get(&id)
@@ -367,6 +381,7 @@ impl Retention {
                 let entry = self.objects.get_mut(&object).unwrap();
                 entry.deleting = Some(generation);
                 entry.revision = generation;
+                self.deleting.insert(object);
                 DeletionTicket {
                     instance: self.instance,
                     mark: generation,
@@ -412,6 +427,7 @@ impl Retention {
         self.check_deletion(&ticket)?;
         let generation = self.next_generation()?;
         self.objects.remove(&ticket.object);
+        self.deleting.remove(&ticket.object);
         self.generation = generation;
         Ok(())
     }

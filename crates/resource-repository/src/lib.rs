@@ -4,6 +4,8 @@
 #[cfg(unix)]
 mod sqlite;
 #[cfg(unix)]
+mod writer;
+#[cfg(unix)]
 pub use sqlite::SqliteRepository;
 
 #[cfg(target_os = "linux")]

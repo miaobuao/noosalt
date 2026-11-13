@@ -23,6 +23,10 @@ pub(crate) struct EncryptedStore<R: Repository> {
 }
 
 impl<R: Repository> EncryptedStore<R> {
+    pub fn store_id(&self) -> LocalStoreId {
+        self.store
+    }
+
     /// The host must protect K_store before creating its repository. This only
     /// initializes encrypted workflow storage, not a platform key protector.
     pub fn create(

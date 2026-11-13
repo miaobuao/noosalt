@@ -17,6 +17,9 @@ pub(super) enum Boundary {
     Linked,
     Published,
     Cleaned,
+    BeforeRemove,
+    Removed,
+    RemovalSynced,
 }
 
 const BOUNDARIES: [Boundary; 5] = [
@@ -26,7 +29,13 @@ const BOUNDARIES: [Boundary; 5] = [
     Boundary::Published,
     Boundary::Cleaned,
 ];
+const STORE: LocalStoreId = LocalStoreId::from_bytes([0x31; 32]);
 const PLAINTEXT: &[u8] = b"opaque file body\0\xff, never a database record";
+const REMOVAL_BOUNDARIES: [Boundary; 3] = [
+    Boundary::BeforeRemove,
+    Boundary::Removed,
+    Boundary::RemovalSynced,
+];
 
 impl FileObjectRepository {
     pub(super) fn inject(&mut self, boundary: Boundary) -> Result<(), RepositoryError> {
@@ -94,9 +103,10 @@ fn sample() -> SealedObject {
 #[test]
 fn objects_are_immutable_private_and_durable_without_claiming_decryption_or_backup() {
     let scratch = Scratch::new();
-    let mut repository = FileObjectRepository::create(scratch.root()).unwrap();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+    assert_eq!(repository.store_id(), STORE);
     assert!(matches!(
-        FileObjectRepository::create(scratch.root()),
+        FileObjectRepository::create(scratch.root(), STORE),
         Err(RepositoryError::Conflict)
     ));
     assert!(matches!(
@@ -127,6 +137,7 @@ fn objects_are_immutable_private_and_durable_without_claiming_decryption_or_back
     }
     drop(repository);
     let repository = FileObjectRepository::open(scratch.root()).unwrap();
+    assert_eq!(repository.store_id(), STORE);
     let object = repository.read(id).unwrap().unwrap();
     assert_eq!(object, sealed.object);
     assert_eq!(
@@ -148,9 +159,42 @@ fn objects_are_immutable_private_and_durable_without_claiming_decryption_or_back
 }
 
 #[test]
+fn repository_format_is_canonical_and_cannot_silently_relabel_a_namespace() {
+    let scratch = Scratch::new();
+    drop(FileObjectRepository::create(scratch.root(), STORE).unwrap());
+    let format = scratch.root().join("format");
+    let valid = std::fs::read(&format).unwrap();
+    let mut unsupported = valid.clone();
+    unsupported[1] = 2;
+    let mut bad_marker = valid.clone();
+    bad_marker[4] ^= 1;
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    for damaged in [
+        unsupported,
+        bad_marker,
+        trailing,
+        valid[..valid.len() - 1].to_vec(),
+    ] {
+        std::fs::write(&format, damaged).unwrap();
+        assert!(matches!(
+            FileObjectRepository::open(scratch.root()),
+            Err(RepositoryError::Corrupt)
+        ));
+    }
+    std::fs::write(format, valid).unwrap();
+    assert_eq!(
+        FileObjectRepository::open(scratch.root())
+            .unwrap()
+            .store_id(),
+        STORE
+    );
+}
+
+#[test]
 fn malformed_inputs_corruption_and_symlinks_are_not_repaired_or_overwritten() {
     let scratch = Scratch::new();
-    let mut repository = FileObjectRepository::create(scratch.root()).unwrap();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
     let sealed = sample();
     for invalid in [
         {
@@ -211,7 +255,7 @@ fn every_uncertain_publish_boundary_blocks_reads_until_recovery_and_keeps_staged
     let id = sealed.object.id();
     for boundary in BOUNDARIES {
         let scratch = Scratch::new();
-        let mut repository = FileObjectRepository::create(scratch.root()).unwrap();
+        let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
         repository.fault = Some((boundary, false));
         assert_eq!(
             repository.publish(&sealed.object),
@@ -242,7 +286,7 @@ fn every_uncertain_publish_boundary_blocks_reads_until_recovery_and_keeps_staged
         }
     }
     let scratch = Scratch::new();
-    let mut repository = FileObjectRepository::create(scratch.root()).unwrap();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
     let orphan = scratch
         .root()
         .join("staging")
@@ -259,7 +303,7 @@ fn process_exit_at_every_publish_boundary_exposes_only_complete_objects_after_re
     let id = sealed.object.id();
     for (index, boundary) in BOUNDARIES.into_iter().enumerate() {
         let scratch = Scratch::new();
-        drop(FileObjectRepository::create(scratch.root()).unwrap());
+        drop(FileObjectRepository::create(scratch.root(), STORE).unwrap());
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -297,5 +341,114 @@ fn crash_worker() {
     let mut repository = FileObjectRepository::open(root).unwrap();
     repository.fault = Some((BOUNDARIES[boundary], true));
     repository.publish(&sample().object).unwrap();
+    panic!("crash boundary was not reached");
+}
+
+#[test]
+fn removal_is_durable_idempotent_and_never_erases_corruption_or_symlinks() {
+    let scratch = Scratch::new();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+    let sealed = sample();
+    let id = repository.publish(&sealed.object).unwrap();
+    repository.remove(id).unwrap();
+    assert_eq!(repository.read(id), Ok(None));
+    repository.remove(id).unwrap();
+    assert!(!repository.object_path(id).exists());
+    repository.publish(&sealed.object).unwrap();
+    let path = repository.object_path(id);
+    let mut corrupt = std::fs::read(&path).unwrap();
+    corrupt[0] ^= 1;
+    std::fs::write(&path, &corrupt).unwrap();
+    assert_eq!(repository.remove(id), Err(RepositoryError::Corrupt));
+    assert_eq!(std::fs::read(&path).unwrap(), corrupt);
+    repository.recover().unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let outside = scratch.0.join("outside");
+    std::fs::write(&outside, sealed.object.to_canonical_bytes()).unwrap();
+    symlink(&outside, &path).unwrap();
+    assert_eq!(repository.remove(id), Err(RepositoryError::Corrupt));
+    assert!(path.is_symlink());
+    assert_eq!(
+        std::fs::read(outside).unwrap(),
+        sealed.object.to_canonical_bytes()
+    );
+}
+
+#[test]
+fn every_uncertain_removal_boundary_blocks_object_io_until_recovery() {
+    let sealed = sample();
+    let id = sealed.object.id();
+    for boundary in REMOVAL_BOUNDARIES {
+        let scratch = Scratch::new();
+        let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+        repository.publish(&sealed.object).unwrap();
+        repository.fault = Some((boundary, false));
+        assert_eq!(repository.remove(id), Err(RepositoryError::OutcomeUnknown));
+        assert_eq!(repository.read(id), Err(RepositoryError::OutcomeUnknown));
+        assert_eq!(
+            repository.publish(&sealed.object),
+            Err(RepositoryError::OutcomeUnknown)
+        );
+        assert_eq!(repository.remove(id), Err(RepositoryError::OutcomeUnknown));
+        repository.recover().unwrap();
+        assert_eq!(
+            repository.read(id).unwrap().is_some(),
+            boundary == Boundary::BeforeRemove
+        );
+        repository.remove(id).unwrap();
+        drop(repository);
+        assert_eq!(
+            FileObjectRepository::open(scratch.root()).unwrap().read(id),
+            Ok(None)
+        );
+    }
+}
+
+#[test]
+fn process_exit_on_each_removal_boundary_can_resume_without_claiming_an_old_barrier() {
+    let sealed = sample();
+    let id = sealed.object.id();
+    for (index, boundary) in REMOVAL_BOUNDARIES.into_iter().enumerate() {
+        let scratch = Scratch::new();
+        let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+        repository.publish(&sealed.object).unwrap();
+        drop(repository);
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "objects::tests::removal_crash_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("NOOSALT_TEST_OBJECT_ROOT", scratch.root())
+            .env("NOOSALT_TEST_OBJECT_BOUNDARY", index.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut repository = FileObjectRepository::open(scratch.root()).unwrap();
+        assert_eq!(
+            repository.read(id).unwrap().is_some(),
+            boundary == Boundary::BeforeRemove
+        );
+        repository.remove(id).unwrap();
+        assert_eq!(repository.read(id), Ok(None));
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper exits without destructors"]
+fn removal_crash_worker() {
+    let root = PathBuf::from(std::env::var_os("NOOSALT_TEST_OBJECT_ROOT").unwrap());
+    let boundary: usize = std::env::var("NOOSALT_TEST_OBJECT_BOUNDARY")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut repository = FileObjectRepository::open(root).unwrap();
+    repository.fault = Some((REMOVAL_BOUNDARIES[boundary], true));
+    repository.remove(sample().object.id()).unwrap();
     panic!("crash boundary was not reached");
 }

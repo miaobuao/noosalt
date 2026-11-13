@@ -399,6 +399,7 @@ fn retention_recovery_encoding_is_strict_and_contains_neither_body_bytes_nor_run
     let leaf = object(1, vec![]);
     let mut branch = object(2, vec![leaf.id()]);
     branch.ciphertext = b"not-in-the-index".to_vec();
+    let cache = object(3, vec![]);
     let changes = [
         RetentionTransition::Protect(root(
             1,
@@ -412,6 +413,9 @@ fn retention_recovery_encoding_is_strict_and_contains_neither_body_bytes_nor_run
         RetentionTransition::RecordObject(ObjectDescriptor::of(&branch).unwrap()),
         RetentionTransition::RecordObject(ObjectDescriptor::of(&leaf).unwrap()),
         RetentionTransition::CompleteOperation(RetentionRootId::from_bytes([1; 32])),
+        RetentionTransition::RecordObject(ObjectDescriptor::of(&cache).unwrap()),
+        RetentionTransition::BeginCollection(ids(&[&cache])),
+        RetentionTransition::FinishDeletion(cache.id()),
     ];
     let mut first = Retention::new(&mut Entropy(1)).unwrap();
     let mut second = Retention::new(&mut Entropy(2)).unwrap();
@@ -434,6 +438,15 @@ fn retention_recovery_encoding_is_strict_and_contains_neither_body_bytes_nor_run
     let all = ids(&[&leaf, &branch]);
     assert_eq!(first.evaluate(&all).unwrap().objects().len(), 0);
     assert_eq!(second.evaluate(&all).unwrap().objects().len(), 0);
+    assert_eq!(first.object_state(cache.id()), ObjectState::Missing);
+    assert_eq!(second.object_state(cache.id()), ObjectState::Missing);
+    assert_eq!(first.pending_deletions().len(), 0);
+    assert!(
+        RetentionTransition::from_canonical_bytes(
+            &RetentionTransition::BeginCollection(CanonicalSet::new(vec![])).to_canonical_bytes()
+        )
+        .is_err()
+    );
     let descriptor = ObjectDescriptor::of(&branch).unwrap().to_canonical_bytes();
     assert!(
         !descriptor

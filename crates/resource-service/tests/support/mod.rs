@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod objects;
+
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;

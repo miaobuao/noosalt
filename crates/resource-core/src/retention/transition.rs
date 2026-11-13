@@ -100,6 +100,8 @@ pub enum RetentionTransition {
     },
     CompleteOperation(RetentionRootId),
     RecordObject(ObjectDescriptor),
+    BeginCollection(CanonicalSet<ObjectId>),
+    FinishDeletion(ObjectId),
 }
 
 impl RetentionTransition {
@@ -109,6 +111,19 @@ impl RetentionTransition {
             Self::Extend { root, objects } => retention.extend(*root, objects),
             Self::CompleteOperation(root) => retention.complete_operation(*root),
             Self::RecordObject(object) => retention.record_descriptor(object).map(|_| ()),
+            Self::BeginCollection(objects) => {
+                let plan = retention.evaluate(objects)?;
+                // The durable event contains exactly the selected objects,
+                // never a request to silently skip newly protected members.
+                if plan.objects().ne(objects.as_slice().iter().copied()) {
+                    return Err(RetentionError::StalePlan);
+                }
+                retention.begin_collection(plan).map(|_| ())
+            }
+            Self::FinishDeletion(object) => {
+                let ticket = retention.resume_deletion(*object)?;
+                retention.finish_deletion(ticket)
+            }
         }
     }
 }
@@ -138,6 +153,14 @@ impl WireValue for RetentionTransition {
                 encoder.unsigned(3);
                 object.encode(encoder);
             }
+            Self::BeginCollection(objects) => {
+                encoder.unsigned(4);
+                objects.encode(encoder);
+            }
+            Self::FinishDeletion(object) => {
+                encoder.unsigned(5);
+                object.encode(encoder);
+            }
         }
     }
 
@@ -151,6 +174,14 @@ impl WireValue for RetentionTransition {
             }),
             (2, 2) => Ok(Self::CompleteOperation(RetentionRootId::decode(decoder)?)),
             (2, 3) => Ok(Self::RecordObject(ObjectDescriptor::decode(decoder)?)),
+            (2, 4) => {
+                let objects: CanonicalSet<ObjectId> = CanonicalSet::decode(decoder)?;
+                if objects.as_slice().is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::BeginCollection(objects))
+            }
+            (2, 5) => Ok(Self::FinishDeletion(ObjectId::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

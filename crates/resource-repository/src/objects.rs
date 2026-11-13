@@ -4,21 +4,44 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use resource_core::repository::{ObjectRepository, RepositoryError};
-use resource_types::ObjectId;
 use resource_types::cipher::CipherObjectV1;
-use resource_types::codec::WireValue;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::{LocalStoreId, ObjectId};
+
+use crate::writer::WriterLock;
 
 const FORMAT: &[u8] = b"resource-object-repository-v1\n";
+
+struct ObjectRepositoryFormat(LocalStoreId);
+
+impl WireValue for ObjectRepositoryFormat {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.bytes(FORMAT);
+        self.0.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        if decoder.bytes()? != FORMAT {
+            return Err(DecodeError::UnsupportedProfile);
+        }
+        Ok(Self(LocalStoreId::decode(decoder)?))
+    }
+}
 
 /// Linux content-addressed files with one host writer. The host owns a private
 /// parent directory; no plaintext, DEKs or resource names enter this adapter.
 pub struct FileObjectRepository {
     root: PathBuf,
+    store: LocalStoreId,
     parent: File,
     directory: File,
     objects: File,
     staging: File,
-    _writer: File,
+    _writer: WriterLock,
     sequence: u64,
     recovery_required: bool,
     #[cfg(test)]
@@ -26,7 +49,7 @@ pub struct FileObjectRepository {
 }
 
 impl FileObjectRepository {
-    pub fn create(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
+    pub fn create(path: impl AsRef<Path>, store: LocalStoreId) -> Result<Self, RepositoryError> {
         let path = path.as_ref();
         let name = path.file_name().ok_or(RepositoryError::Unavailable)?;
         let parent = path
@@ -57,7 +80,9 @@ impl FileObjectRepository {
             .mode(0o600)
             .open(root.join("format"))
             .map_err(unavailable)?;
-        format.write_all(FORMAT).map_err(unavailable)?;
+        format
+            .write_all(&ObjectRepositoryFormat(store).to_canonical_bytes())
+            .map_err(unavailable)?;
         format
             .sync_all()
             .map_err(|_| RepositoryError::OutcomeUnknown)?;
@@ -68,29 +93,28 @@ impl FileObjectRepository {
         let root = path.as_ref().canonicalize().map_err(unavailable)?;
         let parent = root.parent().ok_or(RepositoryError::Unavailable)?;
         let mut format_file = regular_file(&root.join("format"))?;
-        if format_file.metadata().map_err(unavailable)?.len() != FORMAT.len() as u64 {
+        let length = ObjectRepositoryFormat(LocalStoreId::from_bytes([0; 32]))
+            .to_canonical_bytes()
+            .len();
+        if format_file.metadata().map_err(unavailable)?.len() != length as u64 {
             return Err(RepositoryError::Corrupt);
         }
-        let mut format = [0; FORMAT.len()];
+        let mut format = vec![0; length];
         format_file.read_exact(&mut format).map_err(unavailable)?;
-        if format != FORMAT {
+        if format_file.read(&mut [0]).map_err(unavailable)? != 0 {
             return Err(RepositoryError::Corrupt);
         }
-        let writer = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(root.join("writer-lock"))
-            .map_err(unavailable)?;
-        writer.try_lock().map_err(|_| RepositoryError::Busy)?;
+        let store = ObjectRepositoryFormat::from_canonical_bytes(&format)
+            .map_err(|_| RepositoryError::Corrupt)?
+            .0;
+        let writer = WriterLock::acquire(root.join("writer-lock"))?;
         let mut repository = Self {
             parent: File::open(parent).map_err(unavailable)?,
             directory: directory_file(&root)?,
             objects: directory_file(&root.join("objects"))?,
             staging: directory_file(&root.join("staging"))?,
             root,
+            store,
             _writer: writer,
             sequence: 0,
             recovery_required: true,
@@ -193,9 +217,45 @@ impl FileObjectRepository {
             .map_err(|_| RepositoryError::OutcomeUnknown)?;
         Ok(id)
     }
+
+    fn remove_inner(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
+        // Corruption and symlinks remain evidence, not an invitation to erase
+        // a surprising namespace entry. Already absent is an idempotent retry.
+        let present = self.read(id)?.is_some();
+        #[cfg(test)]
+        self.inject(tests::Boundary::BeforeRemove)?;
+        if present {
+            std::fs::remove_file(self.object_path(id))
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+        #[cfg(test)]
+        self.inject(tests::Boundary::Removed)?;
+        self.objects
+            .sync_all()
+            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        #[cfg(test)]
+        self.inject(tests::Boundary::RemovalSynced)?;
+        Ok(())
+    }
+
+    fn finish_io<T>(&mut self, result: Result<T, RepositoryError>) -> Result<T, RepositoryError> {
+        if matches!(
+            result,
+            Err(RepositoryError::Unavailable
+                | RepositoryError::OutcomeUnknown
+                | RepositoryError::Corrupt)
+        ) {
+            self.recovery_required = true;
+        }
+        result
+    }
 }
 
 impl ObjectRepository for FileObjectRepository {
+    fn store_id(&self) -> LocalStoreId {
+        self.store
+    }
+
     fn recover(&mut self) -> Result<(), RepositoryError> {
         self.recovery_required = true;
         // Only synced files can enter objects/. Finish uncertain namespace
@@ -232,15 +292,13 @@ impl ObjectRepository for FileObjectRepository {
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
         self.check_ready()?;
         let result = self.publish_inner(object);
-        if matches!(
-            result,
-            Err(RepositoryError::Unavailable
-                | RepositoryError::OutcomeUnknown
-                | RepositoryError::Corrupt)
-        ) {
-            self.recovery_required = true;
-        }
-        result
+        self.finish_io(result)
+    }
+
+    fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
+        self.check_ready()?;
+        let result = self.remove_inner(id);
+        self.finish_io(result)
     }
 }
 
