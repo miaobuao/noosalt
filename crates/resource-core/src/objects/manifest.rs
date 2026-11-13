@@ -171,6 +171,39 @@ pub struct SealedManifest {
     pub descriptor: ManifestDescriptor,
 }
 
+/// An isolated node proposal, not an object publication or storage receipt.
+pub struct PendingManifest {
+    pub(super) node: ManifestNode,
+    pub(super) position: ManifestPosition,
+}
+
+impl PendingManifest {
+    pub fn node(&self) -> &ManifestNode {
+        &self.node
+    }
+
+    pub fn position(&self) -> ManifestPosition {
+        self.position
+    }
+
+    pub(super) fn check_sealed(
+        &self,
+        domain: AccessDomainId,
+        sealed: &SealedManifest,
+    ) -> Result<(), ObjectError> {
+        if sealed.descriptor.binding().domain_id != domain {
+            return Err(ObjectError::WrongDomain);
+        }
+        let opened = open_manifest(&sealed.object, &sealed.descriptor, self.position)?;
+        let expected = Zeroizing::new(self.node.to_canonical_bytes());
+        let actual = Zeroizing::new(opened.node().to_canonical_bytes());
+        if *expected != *actual {
+            return Err(ObjectError::PreparationMismatch);
+        }
+        Ok(())
+    }
+}
+
 /// One node's authenticated structure, not its descendants or availability.
 pub struct ValidatedManifestNode {
     node: ManifestNode,

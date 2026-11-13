@@ -1,4 +1,4 @@
-use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 
 use super::*;
 
@@ -22,12 +22,12 @@ fn decode_frontier<T: WireValue>(decoder: &mut Decoder<'_>) -> Result<VecDeque<T
     Ok(entries)
 }
 
-impl WireValue for PendingManifest {
+impl WireValue for PendingBuild {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(3);
         encoder.unsigned(self.level as u64);
-        encoder.unsigned(u64::from(self.position == ManifestPosition::Child));
-        self.node.encode(encoder);
+        encoder.unsigned(u64::from(self.manifest.position == ManifestPosition::Child));
+        self.manifest.node.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
@@ -41,8 +41,10 @@ impl WireValue for PendingManifest {
         };
         Ok(Self {
             level,
-            position,
-            node: ManifestNode::decode(decoder)?,
+            manifest: PendingManifest {
+                position,
+                node: ManifestNode::decode(decoder)?,
+            },
         })
     }
 }
@@ -145,13 +147,14 @@ impl ManifestBuilder {
                 return Err(invalid());
             }
             let (height, length) = pending
+                .manifest
                 .node
-                .summary(self.domain, pending.position)
+                .summary(self.domain, pending.manifest.position)
                 .map_err(|_| invalid())?;
             if height != pending.level as u64 {
                 return Err(invalid());
             }
-            if pending.position == ManifestPosition::Root {
+            if pending.manifest.position == ManifestPosition::Root {
                 if !self.finishing || !queues_empty {
                     return Err(invalid());
                 }
@@ -194,6 +197,7 @@ mod tests {
     use resource_crypto::{DomainIndexKey, ObjectBinding, ObjectKey};
     use resource_types::ObjectId;
     use resource_types::cipher::CipherKind;
+    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -274,7 +278,7 @@ mod tests {
         builder.pending.as_mut().unwrap().level = usize::MAX;
         rejected(&builder);
         let mut builder = proposed();
-        builder.pending.as_mut().unwrap().position = ManifestPosition::Root;
+        builder.pending.as_mut().unwrap().manifest.position = ManifestPosition::Root;
         rejected(&builder);
         let mut builder = proposed();
         builder.branches.push(VecDeque::new());

@@ -1,31 +1,17 @@
 use std::collections::VecDeque;
 
 use resource_types::AccessDomainId;
-use resource_types::codec::WireValue;
-use zeroize::Zeroizing;
 
 use super::{
     ChunkDescriptor, MAX_MANIFEST_ENTRIES, MIN_MANIFEST_ENTRIES, ManifestDescriptor, ManifestNode,
-    ManifestPosition, ObjectError, SealedManifest, open_manifest,
+    ManifestPosition, ObjectError, PendingManifest, SealedManifest,
 };
 
 mod checkpoint;
 
-/// An isolated node proposal, not an object publication or storage receipt.
-pub struct PendingManifest {
-    node: ManifestNode,
-    position: ManifestPosition,
+struct PendingBuild {
+    manifest: PendingManifest,
     level: usize,
-}
-
-impl PendingManifest {
-    pub fn node(&self) -> &ManifestNode {
-        &self.node
-    }
-
-    pub fn position(&self) -> ManifestPosition {
-        self.position
-    }
 }
 
 /// Append construction of the single B+ range-tree format. One delayed tail
@@ -37,7 +23,7 @@ pub struct ManifestBuilder {
     domain: AccessDomainId,
     chunks: VecDeque<ChunkDescriptor>,
     branches: Vec<VecDeque<ManifestDescriptor>>,
-    pending: Option<PendingManifest>,
+    pending: Option<PendingBuild>,
     root: Option<ManifestDescriptor>,
     length: u64,
     finishing: bool,
@@ -69,7 +55,7 @@ impl ManifestBuilder {
     }
 
     pub fn pending_manifest(&self) -> Option<&PendingManifest> {
-        self.pending.as_ref()
+        self.pending.as_ref().map(|pending| &pending.manifest)
     }
 
     pub fn root(&self) -> Option<&ManifestDescriptor> {
@@ -110,17 +96,9 @@ impl ManifestBuilder {
     /// a failure does not replace or consume the pending proposal.
     pub fn accept_manifest(&mut self, sealed: SealedManifest) -> Result<(), ObjectError> {
         let pending = self.pending.as_ref().ok_or(ObjectError::NoPendingOutput)?;
-        if sealed.descriptor.binding().domain_id != self.domain {
-            return Err(ObjectError::WrongDomain);
-        }
-        let opened = open_manifest(&sealed.object, &sealed.descriptor, pending.position)?;
-        let expected = Zeroizing::new(pending.node.to_canonical_bytes());
-        let actual = Zeroizing::new(opened.node().to_canonical_bytes());
-        if *expected != *actual {
-            return Err(ObjectError::PreparationMismatch);
-        }
+        pending.manifest.check_sealed(self.domain, &sealed)?;
         let pending = self.pending.take().unwrap();
-        if pending.position == ManifestPosition::Root {
+        if pending.manifest.position == ManifestPosition::Root {
             debug_assert_eq!(sealed.descriptor.content_length(), self.length);
             self.root = Some(sealed.descriptor);
         } else {
@@ -203,9 +181,8 @@ impl ManifestBuilder {
         } else {
             ManifestNode::Branch(self.branches[level - 1].drain(..count).collect())
         };
-        self.pending = Some(PendingManifest {
-            node,
-            position,
+        self.pending = Some(PendingBuild {
+            manifest: PendingManifest { node, position },
             level,
         });
     }

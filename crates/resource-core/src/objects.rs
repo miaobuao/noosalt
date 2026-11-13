@@ -14,7 +14,9 @@ use resource_types::codec::DecodeError;
 mod descriptor;
 pub use descriptor::{ChunkDescriptor, ManifestDescriptor};
 mod manifest;
-pub use manifest::{ManifestNode, ManifestPosition, SealedManifest, ValidatedManifestNode};
+pub use manifest::{
+    ManifestNode, ManifestPosition, PendingManifest, SealedManifest, ValidatedManifestNode,
+};
 pub use manifest::{open_manifest, seal_manifest};
 mod validation;
 pub use validation::{FileBodyValidation, ValidatedFileBody};
@@ -24,7 +26,9 @@ pub use reading::{FileRangeFragment, FileRangeReader};
 mod chunking;
 pub use chunking::{ChunkBoundary, ChunkingCheckpoint, FileChunker};
 mod building;
-pub use building::{ManifestBuilder, PendingManifest};
+pub use building::ManifestBuilder;
+mod joining;
+pub use joining::ManifestConcat;
 
 /// Physical node/chunk boundaries, not file-size or member-count limits.
 pub const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
