@@ -1,0 +1,22 @@
+[tools]
+rust = "1.99.1"
+node = "24.21.0"
+"cargo:wasm-bindgen-cli" = "0.2.130"
+
+[tasks.check]
+description = "Check protocol contracts and identity rules"
+run = [
+  "cargo fmt --all -- --check",
+  "cargo clippy --workspace --all-targets --locked -- -D warnings",
+  "cargo test --workspace --locked",
+]
+
+[tasks.check-wasm]
+description = "Check and execute shared rule vectors on WebAssembly"
+run = [
+  "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
+  "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
+]
+
+[tasks.check-wasm.env]
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
