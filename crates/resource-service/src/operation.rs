@@ -1,0 +1,185 @@
+use resource_core::Subject;
+use resource_core::files::{ResourceFact, ResourceMetadata};
+use resource_types::OperationId;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::intent::FileWriteIntent;
+
+/// Persisted workflow data, deliberately excluding kernel capabilities and
+/// generations. The request and its fixed fact never change on a retry.
+pub(crate) struct FileOperation {
+    pub subject: Subject,
+    pub id: OperationId,
+    pub intent: FileWriteIntent,
+    pub fact: Option<ResourceFact>,
+}
+
+impl FileOperation {
+    fn consistent(&self) -> bool {
+        let Some(fact) = &self.fact else {
+            return true;
+        };
+        let ResourceMetadata::File(version) = &fact.metadata else {
+            return false;
+        };
+        let target = self.intent.target();
+        if fact.author.subject != self.subject
+            || fact.domain != target.domain
+            || fact.resource != target.resource
+        {
+            return false;
+        }
+        match &self.intent {
+            FileWriteIntent::Create {
+                profile, content, ..
+            } => {
+                fact.is_genesis()
+                    && fact.profile == *profile
+                    && version.root == content.root
+                    && version.length == content.length
+                    && version.adopted_from.is_none()
+            }
+            FileWriteIntent::Save { base, content, .. } => {
+                fact.parents.as_slice() == [base.fact_id()]
+                    && version.root == content.root
+                    && version.length == content.length
+                    && version.adopted_from.is_none()
+            }
+            FileWriteIntent::Restore { source, .. } => {
+                fact.parents.as_slice().len() == 1 && version.adopted_from == Some(source.fact_id())
+            }
+        }
+    }
+}
+
+impl WireValue for FileOperation {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.id.encode(encoder);
+        self.intent.encode(encoder);
+        match &self.fact {
+            Some(fact) => fact.encode(encoder),
+            None => encoder.null(),
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        let operation = Self {
+            subject: Subject::decode(decoder)?,
+            id: OperationId::decode(decoder)?,
+            intent: FileWriteIntent::decode(decoder)?,
+            fact: decoder.optional()?,
+        };
+        if !operation.consistent() {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(operation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resource_core::DeviceRef;
+    use resource_core::files::FileVersion;
+    use resource_types::intent::FileContentRef;
+    use resource_types::*;
+
+    fn operation() -> FileOperation {
+        let subject = Subject {
+            user: UserId::from_bytes([1; 32]),
+            device: DeviceId::from_bytes([2; 32]),
+        };
+        let target = ResourceRef {
+            domain: AccessDomainId::from_bytes([3; 32]),
+            resource: ResourceId::from_bytes([4; 32]),
+        };
+        let content = FileContentRef {
+            root: ObjectId::from_bytes([5; 32]),
+            length: u64::MAX,
+        };
+        let profile = ProtocolProfileId::from_bytes([6; 32]);
+        FileOperation {
+            subject,
+            id: OperationId::from_bytes([7; 32]),
+            intent: FileWriteIntent::Create {
+                target,
+                profile,
+                content,
+            },
+            fact: Some(ResourceFact {
+                domain: target.domain,
+                resource: target.resource,
+                profile,
+                author: DeviceRef {
+                    subject,
+                    control: UserControlId::from_object_id(ObjectId::from_bytes([8; 32])),
+                },
+                policy: DomainControlId::from_object_id(ObjectId::from_bytes([9; 32])),
+                parents: CanonicalSet::new(vec![]),
+                metadata: ResourceMetadata::File(FileVersion {
+                    root: content.root,
+                    length: content.length,
+                    adopted_from: None,
+                }),
+            }),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn workflow_codec_rejects_partial_unknown_or_request_inconsistent_records() {
+        for planned in [false, true] {
+            let mut operation = operation();
+            if !planned {
+                operation.fact = None;
+            }
+            let bytes = operation.to_canonical_bytes();
+            let decoded = FileOperation::from_canonical_bytes(&bytes).unwrap();
+            assert_eq!(decoded.to_canonical_bytes(), bytes);
+            for length in 0..bytes.len() {
+                assert!(FileOperation::from_canonical_bytes(&bytes[..length]).is_err());
+            }
+            let mut unknown = bytes.clone();
+            unknown[1] = 2;
+            assert!(matches!(
+                FileOperation::from_canonical_bytes(&unknown),
+                Err(DecodeError::UnsupportedProfile)
+            ));
+            unknown[0] = 0x86;
+            assert!(FileOperation::from_canonical_bytes(&unknown).is_err());
+            let mut trailing = bytes;
+            trailing.push(0);
+            assert!(matches!(
+                FileOperation::from_canonical_bytes(&trailing),
+                Err(DecodeError::TrailingData)
+            ));
+        }
+        for field in 0..4 {
+            let mut operation = operation();
+            let fact = operation.fact.as_mut().unwrap();
+            match field {
+                0 => fact.author.subject.user = UserId::from_bytes([10; 32]),
+                1 => fact.resource = ResourceId::from_bytes([10; 32]),
+                2 => {
+                    fact.parents = CanonicalSet::new(vec![FactId::from_object_id(
+                        ObjectId::from_bytes([10; 32]),
+                    )])
+                }
+                _ => {
+                    let ResourceMetadata::File(version) = &mut fact.metadata else {
+                        unreachable!()
+                    };
+                    version.length = 0;
+                }
+            }
+            assert!(matches!(
+                FileOperation::from_canonical_bytes(&operation.to_canonical_bytes()),
+                Err(DecodeError::InvalidValue)
+            ));
+        }
+    }
+}

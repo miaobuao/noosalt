@@ -1,13 +1,75 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
 use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
 use resource_core::identity::{DeviceRegistration, Identity, UserGenesis};
+use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::*;
 use resource_crypto::{
-    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, ManagementSigningKey,
+    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, LocalStoreKey,
+    ManagementSigningKey,
 };
 use resource_identity::RecoveryPhrase;
+use resource_service::FileIntentService;
 use resource_types::control::ControlScope;
 use resource_types::*;
+
+pub const STORE: LocalStoreId = LocalStoreId::from_bytes([0x41; 32]);
+
+pub fn store_key() -> LocalStoreKey {
+    LocalStoreKey::from_bytes([0x42; 32])
+}
+
+/// Deterministic transaction model, never exported as a durable adapter.
+#[derive(Clone, Default)]
+pub struct TestRepository {
+    pub records: Rc<RefCell<BTreeMap<LocalRecordId, StoredRecord>>>,
+}
+
+impl Repository for TestRepository {
+    fn recover(&mut self) -> Result<(), RepositoryError> {
+        Ok(())
+    }
+
+    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
+        Ok(self.records.borrow().get(&key).cloned())
+    }
+
+    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
+        transaction.validate()?;
+        let mut records = self.records.borrow_mut();
+        if transaction.require_empty && !records.is_empty() {
+            return Err(RepositoryError::Conflict);
+        }
+        for write in &transaction.writes {
+            if records.get(&write.key).map(|record| record.revision) != write.expected {
+                return Err(RepositoryError::Conflict);
+            }
+        }
+        for write in &transaction.writes {
+            records.insert(
+                write.key,
+                StoredRecord {
+                    revision: write.revision()?,
+                    value: write.value.clone(),
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+pub fn service() -> FileIntentService<TestRepository> {
+    FileIntentService::create(
+        TestRepository::default(),
+        STORE,
+        store_key(),
+        &mut Entropy(0x50),
+    )
+    .unwrap()
+}
 
 pub const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0xa0; 32]);
 pub const RESOURCE: ResourceId = ResourceId::from_bytes([0xb0; 32]);
@@ -78,7 +140,11 @@ impl Actor {
 }
 
 pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
-    let mut kernel = Kernel::new(&mut Entropy(0xf0)).unwrap();
+    setup_with_entropy(actors, 0xf0)
+}
+
+pub fn setup_with_entropy(actors: &[&Actor], seed: u8) -> (Kernel, ManagementSigningKey) {
+    let mut kernel = Kernel::new(&mut Entropy(seed)).unwrap();
     for actor in actors {
         kernel
             .add_identity(

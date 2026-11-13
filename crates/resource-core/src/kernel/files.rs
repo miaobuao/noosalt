@@ -21,6 +21,44 @@ impl FileWritePlan {
 }
 
 impl Kernel {
+    /// Restored workflow data has no generations. Reauthorize the exact fixed
+    /// candidate using current evidence, never by resolving user intent again.
+    pub fn prepare_fixed_file_admission(
+        &self,
+        caller: &Caller,
+        fixed: &ResourceFact,
+        signer: &impl DeviceSigner,
+    ) -> Result<PreparedAdmission, RuleError> {
+        self.check_caller(caller)?;
+        if fixed.author.subject != caller.subject {
+            return Err(RuleError::WrongSubject);
+        }
+        let authority = self.authority(fixed.domain)?;
+        authority.can_read(caller.subject.user)?;
+        authority.can_edit(caller.subject.user)?;
+        let ResourceMetadata::File(version) = &fixed.metadata else {
+            return Err(RuleError::WrongResourceKind);
+        };
+        let fact = SignedResourceFact::sign(fixed.clone(), signer)?;
+        // An exact self-admitted genesis is an idempotent retry, not a second
+        // creation. Other genesis candidates must still pass the normal gate.
+        if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
+            self.files.validate_file_proposal(
+                &FileVersionProposal {
+                    target: resource_types::ResourceRef {
+                        domain: fixed.domain,
+                        resource: fixed.resource,
+                    },
+                    profile: fixed.profile,
+                    parents: fixed.parents.clone(),
+                    version: version.clone(),
+                },
+                authority.seal_basis(authority.current_control()?)?,
+            )?;
+        }
+        self.prepare_admission(caller, &fact)
+    }
+
     pub fn plan_file_version(
         &self,
         caller: &Caller,

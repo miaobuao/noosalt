@@ -8,10 +8,14 @@ license.workspace = true
 [dependencies]
 resource-types.workspace = true
 resource-core.workspace = true
+resource-crypto.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
-resource-crypto.workspace = true
 resource-identity.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+resource-repository.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

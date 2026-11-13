@@ -60,6 +60,10 @@ ids!(
     KeyContextId,
     OperationId,
     IntentDigest,
+    /// Host-bound namespace for one installation's encrypted repository.
+    LocalStoreId,
+    /// Opaque, purpose-separated address of a local repository record.
+    LocalRecordId,
 );
 
 impl ObjectId {

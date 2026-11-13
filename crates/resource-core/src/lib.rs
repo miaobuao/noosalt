@@ -13,6 +13,7 @@ pub mod identity;
 mod journal;
 mod kernel;
 pub mod keys;
+pub mod repository;
 
 pub use control::{
     Appointment, ControlAction, ControlRecord, DeviceRef, Request, SignedRequest, Subject,

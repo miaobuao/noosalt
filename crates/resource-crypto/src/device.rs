@@ -27,6 +27,8 @@ impl DeviceSigningPurpose {
 }
 
 /// Implemented by software or non-exportable platform keys, not by the UI.
+/// Implementations use deterministic Ed25519: the same key, purpose and
+/// canonical body must produce the same signature bytes on every retry.
 pub trait DeviceSigner {
     fn device_id(&self) -> DeviceId;
     fn sign_device(

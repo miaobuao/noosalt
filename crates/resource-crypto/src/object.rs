@@ -50,7 +50,7 @@ pub struct ObjectBinding {
 
 /// AEAD succeeded, but private manifest references, fingerprints and storage
 /// structure still need validation. File payload bytes remain opaque.
-pub struct AeadOpenedPlaintext(Zeroizing<Vec<u8>>);
+pub struct AeadOpenedPlaintext(pub(crate) Zeroizing<Vec<u8>>);
 
 impl AeadOpenedPlaintext {
     pub fn as_bytes(&self) -> &[u8] {

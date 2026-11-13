@@ -1,0 +1,118 @@
+//! Local encrypted records, not resource facts or relay objects.
+
+use crate::cipher::ObjectNonce;
+use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use crate::{LocalRecordId, LocalStoreId};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalRecordPurpose {
+    StoreCheck,
+    FileOperation,
+}
+
+impl WireValue for LocalRecordPurpose {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(match self {
+            Self::StoreCheck => 0,
+            Self::FileOperation => 1,
+        });
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::StoreCheck),
+            1 => Ok(Self::FileOperation),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordRevision(u64);
+
+impl RecordRevision {
+    pub const FIRST: Self = Self(1);
+
+    pub fn from_u64(value: u64) -> Option<Self> {
+        (value != 0).then_some(Self(value))
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+
+    pub fn next(self) -> Option<Self> {
+        self.0.checked_add(1).map(Self)
+    }
+}
+
+impl WireValue for RecordRevision {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Self::from_u64(decoder.unsigned()?).ok_or(DecodeError::InvalidValue)
+    }
+}
+
+/// Supplied by the unlocked store session, never trusted from the ciphertext.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalRecordBinding {
+    pub store: LocalStoreId,
+    pub record: LocalRecordId,
+    pub revision: RecordRevision,
+    pub purpose: LocalRecordPurpose,
+}
+
+impl WireValue for LocalRecordBinding {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        self.store.encode(encoder);
+        self.record.encode(encoder);
+        self.revision.encode(encoder);
+        self.purpose.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            store: LocalStoreId::decode(decoder)?,
+            record: LocalRecordId::decode(decoder)?,
+            revision: RecordRevision::decode(decoder)?,
+            purpose: LocalRecordPurpose::decode(decoder)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncryptedLocalRecordV1 {
+    pub nonce: ObjectNonce,
+    /// Ciphertext followed by the 16-byte authentication tag.
+    pub ciphertext: Vec<u8>,
+}
+
+impl WireValue for EncryptedLocalRecordV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.nonce.encode(encoder);
+        encoder.bytes(&self.ciphertext);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let nonce = ObjectNonce::decode(decoder)?;
+        let ciphertext = decoder.bytes()?;
+        if ciphertext.len() < 16 {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self {
+            nonce,
+            ciphertext: ciphertext.to_vec(),
+        })
+    }
+}

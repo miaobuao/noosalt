@@ -1,32 +1,18 @@
 use std::collections::BTreeMap;
-use std::fmt;
 
-use resource_core::files::{FileVersion, FileVersionProposal, ResourceMetadata};
-use resource_core::{Caller, FileWritePlan, Kernel, RuleError, Subject};
+use resource_core::files::{FileVersion, FileVersionProposal, ResourceFact, ResourceMetadata};
+use resource_core::repository::{Repository, StoredRecord};
+use resource_core::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError};
+use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use resource_types::intent::FileWriteIntent;
-use resource_types::{CanonicalSet, IntentDigest, OperationId};
+use resource_types::local::RecordRevision;
+use resource_types::{CanonicalSet, IntentDigest, LocalRecordId, LocalStoreId, OperationId};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum IntentError {
-    Rule(RuleError),
-    OperationConflict,
-    UnknownOperation,
-}
+use crate::IntentError;
+use crate::operation::FileOperation;
+use crate::store::OperationStore;
 
-impl From<RuleError> for IntentError {
-    fn from(error: RuleError) -> Self {
-        Self::Rule(error)
-    }
-}
-
-impl fmt::Display for IntentError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-
-impl std::error::Error for IntentError {}
-
+/// Durable workflow stages, not body/key availability or file-save receipts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileOperationStage {
     Submitted,
@@ -39,55 +25,94 @@ pub struct FileOperationStatus {
     pub id: OperationId,
     pub request: IntentDigest,
     pub stage: FileOperationStage,
-}
-
-struct FileOperation {
-    intent: FileWriteIntent,
-    plan: Option<FileWritePlan>,
+    pub revision: RecordRevision,
 }
 
 impl FileOperation {
-    fn status(&self, id: OperationId) -> FileOperationStatus {
+    fn status(&self, revision: RecordRevision) -> FileOperationStatus {
         FileOperationStatus {
-            id,
+            id: self.id,
             request: self.intent.digest(),
-            stage: if self.plan.is_some() {
+            stage: if self.fact.is_some() {
                 FileOperationStage::Planned
             } else {
                 FileOperationStage::Submitted
             },
+            revision,
         }
     }
 }
 
 /// Retries are scoped to the authenticated device subject and operation ID.
 /// No operation state advances shared metadata; only the kernel can admit it.
-#[derive(Default)]
-pub struct FileIntentService {
-    operations: BTreeMap<(Subject, OperationId), FileOperation>,
+pub struct FileIntentService<R: Repository> {
+    store: OperationStore<R>,
+    plans: BTreeMap<LocalRecordId, FileWritePlan>,
 }
 
-impl FileIntentService {
+impl<R: Repository> FileIntentService<R> {
+    /// Requires an installation K_store already protected by its host.
+    pub fn create(
+        repository: R,
+        store: LocalStoreId,
+        key: LocalStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, IntentError> {
+        Ok(Self {
+            store: OperationStore::create(repository, store, key, entropy)?,
+            plans: BTreeMap::new(),
+        })
+    }
+
+    /// Restores workflow data only. The host must restore control evidence and
+    /// invalidate old sessions before reopening resource services.
+    pub fn open(
+        repository: R,
+        store: LocalStoreId,
+        key: LocalStoreKey,
+    ) -> Result<Self, IntentError> {
+        Ok(Self {
+            store: OperationStore::open(repository, store, key)?,
+            plans: BTreeMap::new(),
+        })
+    }
+
+    pub fn recover(&mut self) -> Result<(), IntentError> {
+        self.plans.clear();
+        self.store.recover()
+    }
+
+    /// Closing the unlocked workflow drops its K_store copy and live plans.
+    pub fn into_repository(self) -> R {
+        self.store.into_repository()
+    }
+
     pub fn submit(
         &mut self,
         kernel: &Kernel,
         caller: &Caller,
         id: OperationId,
         intent: FileWriteIntent,
+        entropy: &mut impl EntropySource,
     ) -> Result<FileOperationStatus, IntentError> {
-        let key = (kernel.caller_subject(caller)?, id);
-        if let Some(operation) = self.operations.get(&key) {
+        let subject = kernel.caller_subject(caller)?;
+        let key = self.store.operation_key(subject, id)?;
+        if let Some((operation, record)) = self.store.read_operation(key, subject, id)? {
             Self::check_access(kernel, caller, &operation.intent)?;
             if operation.intent != intent {
                 return Err(IntentError::OperationConflict);
             }
-            return Ok(operation.status(id));
+            return Ok(operation.status(record.revision));
         }
         Self::check_access(kernel, caller, &intent)?;
-        let operation = FileOperation { intent, plan: None };
-        let status = operation.status(id);
-        self.operations.insert(key, operation);
-        Ok(status)
+        let operation = FileOperation {
+            subject,
+            id,
+            intent,
+            fact: None,
+        };
+        self.store.write_operation(key, None, &operation, entropy)?;
+        Ok(operation.status(RecordRevision::FIRST))
     }
 
     pub fn observe(
@@ -96,13 +121,9 @@ impl FileIntentService {
         caller: &Caller,
         id: OperationId,
     ) -> Result<FileOperationStatus, IntentError> {
-        let key = (kernel.caller_subject(caller)?, id);
-        let operation = self
-            .operations
-            .get(&key)
-            .ok_or(IntentError::UnknownOperation)?;
+        let (operation, record) = self.load(kernel, caller, id)?;
         Self::check_access(kernel, caller, &operation.intent)?;
-        Ok(operation.status(id))
+        Ok(operation.status(record.revision))
     }
 
     /// Once prepared, a retry never silently rebases or replaces a stale plan.
@@ -112,18 +133,60 @@ impl FileIntentService {
         kernel: &Kernel,
         caller: &Caller,
         id: OperationId,
+        entropy: &mut impl EntropySource,
     ) -> Result<&FileWritePlan, IntentError> {
-        let key = (kernel.caller_subject(caller)?, id);
-        let operation = self
-            .operations
-            .get_mut(&key)
-            .ok_or(IntentError::UnknownOperation)?;
+        let (mut operation, record) = self.load(kernel, caller, id)?;
+        let key = self.store.operation_key(operation.subject, id)?;
         Self::check_access(kernel, caller, &operation.intent)?;
-        if operation.plan.is_none() {
+        if operation.fact.is_none() {
             let proposal = Self::resolve(kernel, caller, &operation.intent)?;
-            operation.plan = Some(kernel.plan_file_version(caller, &proposal)?);
+            let plan = kernel.plan_file_version(caller, &proposal)?;
+            operation.fact = Some(plan.fact().clone());
+            self.store
+                .write_operation(key, Some(record.revision), &operation, entropy)?;
+            self.plans.insert(key, plan);
         }
-        Ok(operation.plan.as_ref().unwrap())
+        self.plans
+            .get(&key)
+            .ok_or(IntentError::NeedsReauthorization)
+    }
+
+    /// A controlled read of fixed data, never a recovered capability.
+    pub fn fixed_fact(
+        &self,
+        kernel: &Kernel,
+        caller: &Caller,
+        id: OperationId,
+    ) -> Result<ResourceFact, IntentError> {
+        let (operation, _) = self.load(kernel, caller, id)?;
+        Self::check_access(kernel, caller, &operation.intent)?;
+        operation.fact.ok_or(IntentError::UnplannedOperation)
+    }
+
+    /// A host recovery step, not a user prompt. Rechecks current qualification
+    /// and legal ancestry without changing any fixed fact byte or policy.
+    pub fn reauthorize(
+        &self,
+        kernel: &Kernel,
+        caller: &Caller,
+        id: OperationId,
+        signer: &impl DeviceSigner,
+    ) -> Result<PreparedAdmission, IntentError> {
+        let fact = self.fixed_fact(kernel, caller, id)?;
+        Ok(kernel.prepare_fixed_file_admission(caller, &fact, signer)?)
+    }
+
+    fn load(
+        &self,
+        kernel: &Kernel,
+        caller: &Caller,
+        id: OperationId,
+    ) -> Result<(FileOperation, StoredRecord), IntentError> {
+        let subject = kernel.caller_subject(caller)?;
+        let key = self.store.operation_key(subject, id)?;
+        self.store
+            .read_operation(key, subject, id)?
+            .ok_or(IntentError::UnknownOperation)
     }
 
     fn resolve(

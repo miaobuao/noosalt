@@ -1,0 +1,88 @@
+//! Opaque local records and atomic compare-and-write transactions. This port
+//! grants no resource authority and makes no body-availability claims.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use resource_types::LocalRecordId;
+use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RepositoryError {
+    Busy,
+    Conflict,
+    Corrupt,
+    Unavailable,
+    /// Recover the storage barrier, then read durable state before retrying.
+    OutcomeUnknown,
+    InvalidTransaction,
+    CounterExhausted,
+}
+
+impl fmt::Display for RepositoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for RepositoryError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredRecord {
+    pub revision: RecordRevision,
+    pub value: EncryptedLocalRecordV1,
+}
+
+pub struct RecordWrite {
+    pub key: LocalRecordId,
+    /// None means the record must not exist, not an unconditional overwrite.
+    pub expected: Option<RecordRevision>,
+    pub value: EncryptedLocalRecordV1,
+}
+
+impl RecordWrite {
+    pub fn revision(&self) -> Result<RecordRevision, RepositoryError> {
+        self.expected.map_or(Ok(RecordRevision::FIRST), |revision| {
+            revision.next().ok_or(RepositoryError::CounterExhausted)
+        })
+    }
+}
+
+pub struct RepositoryTransaction {
+    pub require_empty: bool,
+    pub writes: Vec<RecordWrite>,
+}
+
+impl RepositoryTransaction {
+    pub fn validate(&self) -> Result<(), RepositoryError> {
+        let mut keys = BTreeSet::new();
+        if self.writes.is_empty() {
+            return Err(RepositoryError::InvalidTransaction);
+        }
+        for write in &self.writes {
+            if !keys.insert(write.key) {
+                return Err(RepositoryError::InvalidTransaction);
+            }
+            if write.value.ciphertext.len() < 16 {
+                return Err(RepositoryError::InvalidTransaction);
+            }
+            write.revision()?;
+        }
+        Ok(())
+    }
+}
+
+/// One host owns the writer. Implementations accept ciphertext only; they do
+/// not interpret requests, permissions, resource facts or protection policy.
+pub trait Repository {
+    /// Recover transactions and reestablish durability before exposing records,
+    /// including after an uncertain commit or a failed namespace barrier.
+    fn recover(&mut self) -> Result<(), RepositoryError>;
+
+    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError>;
+
+    /// Compare all expectations and apply all writes atomically. Ok requires
+    /// the platform's durable commit barrier, including namespace durability.
+    /// Err must never be interpreted as proof that no commit happened.
+    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError>;
+}

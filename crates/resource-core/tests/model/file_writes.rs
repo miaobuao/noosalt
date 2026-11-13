@@ -274,3 +274,62 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() {
+    let alice = Actor::new(10);
+    let (mut kernel, _) = setup(&[&alice]);
+    let caller = alice.caller(&kernel);
+    let first = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&first).unwrap();
+    let plan = kernel
+        .plan_file_version(&caller, &adoption(&first, first.id()))
+        .unwrap();
+    let fixed = plan.fact().clone();
+    let prepared = kernel
+        .prepare_fixed_file_admission(&caller, &fixed, &alice.device)
+        .unwrap();
+    assert_eq!(prepared.fact().body, fixed);
+    for field in 0..4 {
+        let mut changed = fixed.clone();
+        match field {
+            0 => changed.resource = ResourceId::from_bytes([0x90; 32]),
+            1 => changed.profile = ProtocolProfileId::from_bytes([0x91; 32]),
+            2 => {
+                let ResourceMetadata::File(version) = &mut changed.metadata else {
+                    unreachable!()
+                };
+                version.root = ObjectId::from_bytes([0x92; 32]);
+            }
+            _ => {
+                let ResourceMetadata::File(version) = &mut changed.metadata else {
+                    unreachable!()
+                };
+                version.adopted_from =
+                    Some(FactId::from_object_id(ObjectId::from_bytes([0x93; 32])));
+            }
+        }
+        assert!(
+            kernel
+                .prepare_fixed_file_admission(&caller, &changed, &alice.device)
+                .is_err()
+        );
+    }
+    let retried = kernel
+        .prepare_fixed_file_admission(&caller, &first.body, &alice.device)
+        .unwrap();
+    assert_eq!(retried.fact(), &first);
+    let mut competing = first.body.clone();
+    let ResourceMetadata::File(version) = &mut competing.metadata else {
+        unreachable!()
+    };
+    version.root = ObjectId::from_bytes([0x94; 32]);
+    assert!(matches!(
+        kernel.prepare_fixed_file_admission(&caller, &competing, &alice.device),
+        Err(RuleError::ResourceAlreadyExists)
+    ));
+    kernel.commit_admission(prepared).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(kernel.file_history(&reader).unwrap().versions().len(), 2);
+}

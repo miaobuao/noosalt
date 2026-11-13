@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/resource-types", "crates/resource-crypto", "crates/resource-identity", "crates/resource-core", "crates/resource-service"]
+members = ["crates/resource-types", "crates/resource-crypto", "crates/resource-identity", "crates/resource-core", "crates/resource-service", "crates/resource-repository"]
 
 [workspace.package]
 edition = "2024"
@@ -12,6 +12,8 @@ resource-types = { path = "crates/resource-types" }
 resource-crypto = { path = "crates/resource-crypto" }
 resource-identity = { path = "crates/resource-identity" }
 resource-core = { path = "crates/resource-core" }
+resource-repository = { path = "crates/resource-repository" }
+rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
 bip39 = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
