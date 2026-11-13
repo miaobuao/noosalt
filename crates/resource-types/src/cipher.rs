@@ -107,10 +107,18 @@ impl WireValue for CipherHeaderV1 {
 }
 
 impl CipherHeaderV1 {
-    fn validate_ciphertext_length(&self, length: usize) -> Result<(), DecodeError> {
-        if self.plaintext_length.checked_add(16) != Some(length as u64)
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        if self.plaintext_length.checked_add(16).is_none()
             || (self.kind == CipherKind::DataChunk && !self.storage_children.as_slice().is_empty())
         {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(())
+    }
+
+    fn validate_ciphertext_length(&self, length: usize) -> Result<(), DecodeError> {
+        self.validate()?;
+        if self.plaintext_length.checked_add(16) != Some(length as u64) {
             return Err(DecodeError::InvalidValue);
         }
         Ok(())

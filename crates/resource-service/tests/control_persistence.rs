@@ -883,9 +883,10 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion::decode(&mut decoder).unwrap();
     let count = decoder.unsigned().unwrap();
     let tail = ObjectId::decode(&mut decoder).unwrap();
-    decoder.array(2).unwrap();
+    decoder.array(3).unwrap();
     let checkpoint = ObjectId::decode(&mut decoder).unwrap();
     let facts = decoder.unsigned().unwrap();
+    let retention = decoder.unsigned().unwrap();
     decoder.finish().unwrap();
     let last_key = store_key().record_id(
         STORE,
@@ -934,9 +935,10 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion.encode(&mut head);
     head.unsigned(count);
     ObjectId::for_stored_object(&entry).encode(&mut head);
-    head.array(2);
+    head.array(3);
     checkpoint.encode(&mut head);
     head.unsigned(facts);
+    head.unsigned(retention);
     repository.records.borrow_mut().get_mut(&key).unwrap().value =
         resource_crypto::seal_local_record(
             &store_key(),
@@ -958,10 +960,11 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion.encode(&mut encoder);
     encoder.unsigned(count);
     tail.encode(&mut encoder);
-    encoder.array(2);
+    encoder.array(3);
     ObjectId::for_stored_object(&ControlCheckpoint::default().to_canonical_bytes())
         .encode(&mut encoder);
     encoder.unsigned(facts);
+    encoder.unsigned(retention);
     repository.records.borrow_mut().get_mut(&key).unwrap().value =
         resource_crypto::seal_local_record(
             &store_key(),

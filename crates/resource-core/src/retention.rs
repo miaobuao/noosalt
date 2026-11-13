@@ -48,6 +48,9 @@ pub struct ProtectionRoot {
     pub objects: CanonicalSet<ObjectId>,
 }
 
+mod transition;
+pub use transition::{ObjectDescriptor, RetentionTransition};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ObjectState {
     Missing,
@@ -142,26 +145,38 @@ impl Retention {
         }
     }
 
+    pub fn is_protected(&self, id: ObjectId) -> bool {
+        self.objects
+            .get(&id)
+            .is_some_and(|entry| entry.references > 0)
+    }
+
     /// Index authenticated public references only after durable publication.
     /// Hash/shape validation is not private manifest or AEAD validation.
     pub fn record_object(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RetentionError> {
-        object
-            .validate()
-            .map_err(|_| RetentionError::InvalidObject)?;
-        let id = object.id();
+        self.record_descriptor(&ObjectDescriptor::of(object)?)
+    }
+
+    /// Descriptor replay trusts only the authenticated local journal; it does
+    /// not replace checking actual bytes through ObjectRepository on access.
+    pub fn record_descriptor(
+        &mut self,
+        descriptor: &ObjectDescriptor,
+    ) -> Result<ObjectId, RetentionError> {
+        let id = descriptor.id;
         if let Some(entry) = self.objects.get(&id) {
             if entry.deleting.is_some() {
                 return Err(RetentionError::ObjectDeleting(id));
             }
             if let Some(children) = &entry.children {
-                return if children == &object.header.storage_children {
+                return if children == &descriptor.header.storage_children {
                     Ok(id)
                 } else {
                     Err(RetentionError::InvalidObject)
                 };
             }
         }
-        let children = &object.header.storage_children;
+        let children = &descriptor.header.storage_children;
         for child in children.as_slice() {
             if self.object_state(*child) == ObjectState::Deleting {
                 return Err(RetentionError::ObjectDeleting(*child));

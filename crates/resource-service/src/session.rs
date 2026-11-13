@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use resource_core::files::SignedResourceFact;
 use resource_core::repository::{RecordWrite, Repository, RepositoryError};
+use resource_core::retention::Retention;
 use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subject};
 use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use resource_types::codec::WireValue;
@@ -15,11 +16,14 @@ use crate::journal::{
 };
 use crate::store::EncryptedStore;
 
+mod objects;
+
 /// One unlocked host owns control, workflows and the repository writer. No
 /// kernel output escapes an uncertain transaction or incomplete control replay.
 pub struct ResourceSession<R: Repository> {
     store: EncryptedStore<R>,
     kernel: Kernel,
+    retention: Retention,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
     blocked: bool,
@@ -71,6 +75,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut session = Self {
             store,
             kernel: Kernel::new(entropy)?,
+            retention: Retention::new(entropy)?,
             frontier: SessionFrontier::default(),
             pending: None,
             blocked: true,
@@ -111,7 +116,8 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<(), IntentError> {
         self.check_ready()?;
         if let Err(error) = self.kernel.apply_control(&transition) {
-            self.blocked = SessionCheckpoint::of(&self.kernel) != self.frontier.checkpoint;
+            self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
+                != self.frontier.checkpoint;
             return Err(error.into());
         }
         self.persist_event(SessionEvent::Control(transition), Vec::new(), entropy)
@@ -125,11 +131,18 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<(), IntentError> {
         // Resource-only commits reuse the already verified control digest;
         // they neither scan nor serialize unrelated users and domains.
+        let retention = self
+            .frontier
+            .checkpoint
+            .retention
+            .checked_add(u64::from(event.has_retention_effect()))
+            .ok_or(RepositoryError::CounterExhausted)?;
         let checkpoint = match &event {
-            SessionEvent::Control(_) => SessionCheckpoint::of(&self.kernel),
+            SessionEvent::Control(_) => SessionCheckpoint::of(&self.kernel, retention),
             _ => SessionCheckpoint {
                 control: self.frontier.checkpoint.control,
                 facts: self.kernel.retained_fact_count(),
+                retention,
             },
         };
         if checkpoint == self.frontier.checkpoint && writes.is_empty() {
@@ -218,6 +231,8 @@ impl<R: Repository> ResourceSession<R> {
             return Err(IntentError::InvalidSessionState);
         }
         let mut kernel = Kernel::new(entropy)?;
+        let mut retention = Retention::new(entropy)?;
+        let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
         for sequence in 1..=frontier.count {
@@ -231,14 +246,17 @@ impl<R: Repository> ResourceSession<R> {
             if record.revision != RecordRevision::FIRST || entry.previous != previous {
                 return Err(IntentError::InvalidSessionState);
             }
-            entry.event.apply(&mut kernel)?;
+            entry.event.apply(&mut kernel, &mut retention)?;
+            retention_events = retention_events
+                .checked_add(u64::from(entry.event.has_retention_effect()))
+                .ok_or(RepositoryError::CounterExhausted)?;
             previous = Some(entry.id());
             effects.extend(entry.effects);
         }
         if previous != frontier.tail {
             return Err(IntentError::InvalidSessionState);
         }
-        check_frontier(&kernel, &frontier)?;
+        check_frontier(&kernel, &frontier, retention_events)?;
         for (key, (revision, fingerprint)) in effects {
             self.store.verify_effect(key, revision, fingerprint)?;
         }
@@ -256,8 +274,11 @@ impl<R: Repository> ResourceSession<R> {
             {
                 self.pending = None;
             } else if frontier == self.frontier {
-                pending.event.apply(&mut kernel)?;
-                if SessionCheckpoint::of(&kernel) != pending.checkpoint {
+                pending.event.apply(&mut kernel, &mut retention)?;
+                retention_events = retention_events
+                    .checked_add(u64::from(pending.event.has_retention_effect()))
+                    .ok_or(RepositoryError::CounterExhausted)?;
+                if SessionCheckpoint::of(&kernel, retention_events) != pending.checkpoint {
                     return Err(IntentError::InvalidSessionState);
                 }
             } else {
@@ -268,6 +289,7 @@ impl<R: Repository> ResourceSession<R> {
             kernel.lock()?;
         }
         self.kernel = kernel;
+        self.retention = retention;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)
@@ -312,13 +334,25 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<FactId, IntentError> {
         self.check_ready()?;
         let fact = prepared.fact().clone();
+        let facts = self.kernel.retained_fact_count();
+        let generation = self.retention.generation();
         let id = self.kernel.commit_admission(prepared)?;
+        self.blocked = true;
+        SessionEvent::protect_original(&fact, &mut self.retention)?;
+        if facts == self.kernel.retained_fact_count()
+            && generation == self.retention.generation()
+            && writes.is_empty()
+        {
+            self.blocked = false;
+            return Ok(id);
+        }
         self.persist_event(SessionEvent::Admit(fact), writes, entropy)?;
         Ok(id)
     }
 
     pub fn lock(&mut self) -> Result<(), IntentError> {
-        self.check_ready()?;
+        // Locking must remain possible while storage is uncertain. Recovery
+        // may reopen IO barriers, never a session the host has since locked.
         self.locked = true;
         Ok(self.kernel.lock()?)
     }

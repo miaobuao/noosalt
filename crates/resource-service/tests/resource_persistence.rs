@@ -92,6 +92,13 @@ fn admission_and_operation_result_are_atomic_across_lost_acks_and_process_recove
             recovered.kernel().unwrap().retained_fact_count(),
             u64::from(committed)
         );
+        assert_eq!(
+            recovered
+                .retention()
+                .unwrap()
+                .is_protected(ObjectId::from_bytes([0x82; 32])),
+            committed
+        );
         drop(recovered);
 
         fault.set(Some(Fault::RecoveryBarrier));

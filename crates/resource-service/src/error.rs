@@ -2,6 +2,7 @@ use std::fmt;
 
 use resource_core::RuleError;
 use resource_core::repository::RepositoryError;
+use resource_core::retention::RetentionError;
 use resource_crypto::CryptoError;
 use resource_types::codec::DecodeError;
 
@@ -11,6 +12,8 @@ pub enum IntentError {
     Crypto(CryptoError),
     Decode(DecodeError),
     Repository(RepositoryError),
+    Retention(RetentionError),
+    UnprotectedObject,
     OperationConflict,
     UnknownOperation,
     UnplannedOperation,
@@ -42,6 +45,12 @@ impl From<DecodeError> for IntentError {
 impl From<RepositoryError> for IntentError {
     fn from(error: RepositoryError) -> Self {
         Self::Repository(error)
+    }
+}
+
+impl From<RetentionError> for IntentError {
+    fn from(error: RetentionError) -> Self {
+        Self::Retention(error)
     }
 }
 

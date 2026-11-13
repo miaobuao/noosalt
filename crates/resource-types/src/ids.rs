@@ -77,6 +77,15 @@ impl ObjectId {
     }
 }
 
+impl RetentionRootId {
+    pub fn for_original_fact(fact: FactId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-original-root-v1");
+        hasher.update(fact.object_id().as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
 impl KeyContextId {
     pub fn for_recipient_plan(canonical_plan: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();

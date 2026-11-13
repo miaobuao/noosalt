@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
+use resource_core::files::ResourceMetadata;
 use resource_core::files::SignedResourceFact;
 use resource_core::repository::RecordWrite;
+use resource_core::retention::{ProtectionReason, ProtectionRoot, Retention, RetentionTransition};
 use resource_core::{ControlCheckpoint, ControlTransition, Kernel};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::RecordRevision;
-use resource_types::{LocalRecordId, ObjectId};
+use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 
 use crate::IntentError;
 
@@ -15,6 +17,7 @@ pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
 pub(crate) struct SessionCheckpoint {
     pub control: ObjectId,
     pub facts: u64,
+    pub retention: u64,
 }
 
 impl Default for SessionCheckpoint {
@@ -24,31 +27,35 @@ impl Default for SessionCheckpoint {
                 &ControlCheckpoint::default().to_canonical_bytes(),
             ),
             facts: 0,
+            retention: 0,
         }
     }
 }
 
 impl SessionCheckpoint {
-    pub fn of(kernel: &Kernel) -> Self {
+    pub fn of(kernel: &Kernel, retention: u64) -> Self {
         Self {
             control: ObjectId::for_stored_object(&kernel.control_checkpoint().to_canonical_bytes()),
             facts: kernel.retained_fact_count(),
+            retention,
         }
     }
 }
 
 impl WireValue for SessionCheckpoint {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
+        encoder.array(3);
         self.control.encode(encoder);
         encoder.unsigned(self.facts);
+        encoder.unsigned(self.retention);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        decoder.array(3)?;
         Ok(Self {
             control: ObjectId::decode(decoder)?,
             facts: decoder.unsigned()?,
+            retention: decoder.unsigned()?,
         })
     }
 }
@@ -60,15 +67,37 @@ pub(crate) enum SessionEvent {
     Control(ControlTransition),
     Admit(SignedResourceFact),
     RetainHistory(SignedResourceFact),
+    Retention(RetentionTransition),
 }
 
 impl SessionEvent {
-    pub fn apply(&self, kernel: &mut Kernel) -> Result<(), IntentError> {
+    pub fn has_retention_effect(&self) -> bool {
+        matches!(self, Self::Retention(_))
+            || matches!(self, Self::Admit(fact) if matches!(fact.body.metadata, ResourceMetadata::File(_)))
+    }
+
+    pub fn protect_original(
+        fact: &SignedResourceFact,
+        retention: &mut Retention,
+    ) -> Result<(), IntentError> {
+        if let ResourceMetadata::File(version) = &fact.body.metadata {
+            retention.protect(ProtectionRoot {
+                id: RetentionRootId::for_original_fact(fact.id()),
+                reason: ProtectionReason::LocalOriginal,
+                objects: CanonicalSet::new(vec![version.root]),
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, kernel: &mut Kernel, retention: &mut Retention) -> Result<(), IntentError> {
         match self {
             Self::Control(transition) => kernel.apply_control(transition)?,
             Self::Admit(fact) => {
                 kernel.replay_admission(fact)?;
+                Self::protect_original(fact, retention)?;
             }
+            Self::Retention(transition) => transition.apply(retention)?,
             Self::RetainHistory(fact) => {
                 kernel.retain_history_candidate(fact)?;
             }
@@ -89,6 +118,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(1);
                 fact.encode(encoder);
             }
+            Self::Retention(transition) => {
+                encoder.unsigned(3);
+                transition.encode(encoder);
+            }
             Self::RetainHistory(fact) => {
                 encoder.unsigned(2);
                 fact.encode(encoder);
@@ -102,6 +135,7 @@ impl WireValue for SessionEvent {
             0 => Ok(Self::Control(ControlTransition::decode(decoder)?)),
             1 => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
             2 => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
+            3 => Ok(Self::Retention(RetentionTransition::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -230,8 +264,9 @@ impl WireValue for SessionEntry {
 pub(crate) fn check_frontier(
     kernel: &Kernel,
     frontier: &SessionFrontier,
+    retention_events: u64,
 ) -> Result<(), IntentError> {
-    if SessionCheckpoint::of(kernel) != frontier.checkpoint {
+    if SessionCheckpoint::of(kernel, retention_events) != frontier.checkpoint {
         return Err(IntentError::InvalidSessionState);
     }
     Ok(())
