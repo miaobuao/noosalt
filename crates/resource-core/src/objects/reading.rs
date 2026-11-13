@@ -6,7 +6,8 @@ use resource_types::cipher::CipherObjectV1;
 
 use super::request::ObjectRequest;
 use super::{
-    ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError, open_chunk, open_manifest,
+    ChunkBoundary, ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError, open_chunk,
+    open_manifest,
 };
 
 struct PendingRange {
@@ -30,6 +31,22 @@ impl FileRangeFragment {
 
     pub fn as_bytes(&self) -> &[u8] {
         &self.plaintext.as_bytes()[self.selection.clone()]
+    }
+
+    pub fn chunk_boundary(&self) -> ChunkBoundary {
+        ChunkBoundary {
+            offset: self.offset - self.selection.start as u64,
+            length: self.plaintext.as_bytes().len() as u64,
+        }
+    }
+
+    pub(super) fn into_chunk_prefix(mut self, end: u64) -> Self {
+        let boundary = self.chunk_boundary();
+        let length = end - boundary.offset;
+        debug_assert!(length <= boundary.length);
+        self.offset = boundary.offset;
+        self.selection = 0..length as usize;
+        self
     }
 }
 

@@ -1,7 +1,7 @@
 use super::*;
 use resource_types::codec::{DecodeError, Encoder, SchemaVersion};
 
-fn replace(
+pub(super) fn replace(
     arena: &mut Arena,
     source: Arc<ManifestDescriptor>,
     range: Range<u64>,
