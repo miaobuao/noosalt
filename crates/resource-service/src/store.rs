@@ -158,14 +158,49 @@ impl<R: Repository> EncryptedStore<R> {
             }
             return Ok(None);
         };
-        let plaintext = open_local_record(
-            &self.key,
-            Self::binding(self.store, key, record.revision, purpose),
-            &record.value,
-        )?;
-        let value = T::from_canonical_bytes(plaintext.as_bytes())?;
+        let value = self.open_value(key, purpose, record.revision, &record.value)?;
         self.remember(key, record.revision, Self::fingerprint(&record.value))?;
         Ok(Some((value, record)))
+    }
+
+    /// Authenticated private data without a database commit or monotonic
+    /// revision claim. Each snapshot gets fresh entropy via prepare_write.
+    pub fn protect_snapshot<T: WireValue>(
+        &self,
+        purpose: LocalRecordPurpose,
+        locator: &[u8],
+        value: &T,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedLocalRecordV1, IntentError> {
+        let key = self.record_key(purpose, locator)?;
+        Ok(self
+            .prepare_write(key, purpose, None, value, entropy)?
+            .value)
+    }
+
+    pub fn open_snapshot<T: WireValue>(
+        &self,
+        purpose: LocalRecordPurpose,
+        locator: &[u8],
+        record: &EncryptedLocalRecordV1,
+    ) -> Result<T, IntentError> {
+        let key = self.record_key(purpose, locator)?;
+        self.open_value(key, purpose, RecordRevision::FIRST, record)
+    }
+
+    fn open_value<T: WireValue>(
+        &self,
+        key: LocalRecordId,
+        purpose: LocalRecordPurpose,
+        revision: RecordRevision,
+        record: &EncryptedLocalRecordV1,
+    ) -> Result<T, IntentError> {
+        let plaintext = open_local_record(
+            &self.key,
+            Self::binding(self.store, key, revision, purpose),
+            record,
+        )?;
+        Ok(T::from_canonical_bytes(plaintext.as_bytes())?)
     }
 
     pub fn prepare_write<T: WireValue>(

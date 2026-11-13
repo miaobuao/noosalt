@@ -38,6 +38,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::SessionEntry,
         LocalRecordPurpose::ObjectWork,
         LocalRecordPurpose::FileImport,
+        LocalRecordPurpose::FileReadCheckpoint,
     ]
     .into_iter()
     .enumerate()
@@ -48,7 +49,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             Ok(purpose)
         );
     }
-    for unknown in [6, 23, 0x20, 0xf6] {
+    for unknown in [7, 23, 0x20, 0xf6] {
         assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
     }
 }

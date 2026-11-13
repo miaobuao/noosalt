@@ -12,6 +12,9 @@ pub enum LocalRecordPurpose {
     SessionEntry,
     ObjectWork,
     FileImport,
+    /// An authenticated, replayable read-progress blob, not a repository row
+    /// or a durable revision receipt. Runtime authority is never included.
+    FileReadCheckpoint,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -23,6 +26,7 @@ impl WireValue for LocalRecordPurpose {
             Self::SessionEntry => 3,
             Self::ObjectWork => 4,
             Self::FileImport => 5,
+            Self::FileReadCheckpoint => 6,
         });
     }
 
@@ -34,6 +38,7 @@ impl WireValue for LocalRecordPurpose {
             3 => Ok(Self::SessionEntry),
             4 => Ok(Self::ObjectWork),
             5 => Ok(Self::FileImport),
+            6 => Ok(Self::FileReadCheckpoint),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

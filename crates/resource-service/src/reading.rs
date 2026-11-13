@@ -1,16 +1,20 @@
 use std::ops::Range;
 
+use resource_core::Caller;
 use resource_core::objects::{FileRangeFragment, FileRangeReader, ObjectError};
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::retention::ObjectLease;
-use resource_core::{Caller, FileReadHandle, RuleError, Subject};
 use resource_crypto::DomainIndexKey;
 use resource_types::{FactId, ObjectId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
+mod checkpoint;
+mod guard;
+pub use checkpoint::FileReadCheckpoint;
+pub(crate) use guard::FileReadGuard;
+
 /// One exact version and byte interval, guarded by current qualification and a
-/// runtime collection lease. Close or cancel explicitly; dropping the stream
+/// runtime collection lease. Finish, cancel or suspend explicitly; dropping it
 /// retains its lease until session recovery. Neither completion nor the lease
 /// proves availability outside the selected range, durable saving or backup.
 ///
@@ -18,25 +22,23 @@ use crate::{IntentError, ResourceSession};
 /// use resource_service::FileReadStream;
 /// fn forge<'a>() -> FileReadStream<'a> {
 ///     FileReadStream {
-///         subject: todo!(), version: todo!(), reader: todo!(), lease: todo!(),
+///         guard: todo!(), reader: todo!(),
 ///     }
 /// }
 /// ```
-#[must_use = "finish or cancel the stream to release its runtime lease"]
+#[must_use = "finish, cancel or suspend the stream to release its runtime lease"]
 pub struct FileReadStream<'a> {
-    subject: Subject,
-    version: FileReadHandle,
+    guard: FileReadGuard,
     reader: FileRangeReader<'a>,
-    lease: ObjectLease,
 }
 
 impl FileReadStream<'_> {
     pub fn target(&self) -> ResourceRef {
-        self.version.target()
+        self.guard.version.target()
     }
 
     pub fn version(&self) -> FactId {
-        self.version.version()
+        self.guard.version.version()
     }
 
     pub fn range(&self) -> Range<u64> {
@@ -71,15 +73,8 @@ impl<R: Repository> ResourceSession<R> {
         let version = kernel.open_file_read(caller, target, version)?;
         let content = &kernel.read_file_version(&version)?.content;
         let reader = FileRangeReader::new(content.clone().into_root(), index, range)?;
-        self.check_object_repository(objects)?;
-        objects.recover()?;
-        let lease = self.acquire_file_lease(&version)?;
-        Ok(FileReadStream {
-            subject: caller.subject(),
-            version,
-            reader,
-            lease,
-        })
+        let guard = self.guard_file_read(objects, caller, version)?;
+        Ok(FileReadStream { guard, reader })
     }
 
     /// Rechecks even completed and empty intervals. There is no per-object
@@ -90,7 +85,7 @@ impl<R: Repository> ResourceSession<R> {
         caller: &Caller,
         stream: &mut FileReadStream<'_>,
     ) -> Result<FileReadStep, IntentError> {
-        self.check_file_read(objects, caller, stream)?;
+        self.check_file_read_guard(objects, caller, &stream.guard)?;
         let Some(binding) = stream.reader.next_object() else {
             if stream.reader.position() != stream.reader.range().end {
                 return Err(ObjectError::IncompleteRead.into());
@@ -113,29 +108,13 @@ impl<R: Repository> ResourceSession<R> {
         stream: FileReadStream<'_>,
     ) -> Result<(), IntentError> {
         let result = self
-            .check_file_read(objects, caller, &stream)
+            .check_file_read_guard(objects, caller, &stream.guard)
             .and_then(|()| stream.reader.finish().map_err(IntentError::from));
-        let released = self.release_object_lease(stream.lease);
+        let released = self.release_object_lease(stream.guard.lease);
         result.and(released)
     }
 
     pub fn cancel_file_range(&mut self, stream: FileReadStream<'_>) -> Result<(), IntentError> {
-        self.release_object_lease(stream.lease)
-    }
-
-    fn check_file_read(
-        &self,
-        objects: &impl ObjectRepository,
-        caller: &Caller,
-        stream: &FileReadStream<'_>,
-    ) -> Result<(), IntentError> {
-        let kernel = self.kernel()?;
-        if kernel.caller_subject(caller)? != stream.subject {
-            return Err(RuleError::WrongSubject.into());
-        }
-        kernel.read_file_version(&stream.version)?;
-        self.check_object_repository(objects)?;
-        self.retention()?.check_lease(&stream.lease)?;
-        Ok(())
+        self.release_object_lease(stream.guard.lease)
     }
 }

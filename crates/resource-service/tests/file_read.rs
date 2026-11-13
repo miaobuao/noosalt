@@ -9,7 +9,7 @@ use resource_core::retention::{ObjectState, RetentionError};
 use resource_core::{Caller, RuleError};
 use resource_crypto::DomainIndexKey;
 use resource_service::{
-    FileContentRef, FileReadStep, FileReadStream, IntentError, ResourceSession,
+    FileContentRef, FileReadCheckpoint, FileReadStep, FileReadStream, IntentError, ResourceSession,
 };
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{CanonicalSet, FactId, ObjectId};
@@ -19,6 +19,8 @@ use support::imports::index;
 use support::objects::CountObjects;
 use support::*;
 
+#[path = "file_read/checkpoint.rs"]
+mod checkpoint;
 #[path = "file_read/guards.rs"]
 mod guards;
 

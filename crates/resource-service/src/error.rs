@@ -34,6 +34,7 @@ pub enum IntentError {
     FileImportConflict,
     FileImportOffsetMismatch { expected: u64, actual: u64 },
     IncompleteFileImport,
+    InvalidFileReadCheckpoint,
     MissingFileObject(ObjectId),
 }
 

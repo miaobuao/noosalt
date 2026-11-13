@@ -19,7 +19,7 @@ pub use import::{
     FileImportStatus,
 };
 pub use intent::FileWriteIntent;
-pub use reading::{FileReadStep, FileReadStream};
+pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
 pub use session::ResourceSession;
 pub use work::{

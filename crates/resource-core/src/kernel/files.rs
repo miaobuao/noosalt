@@ -42,6 +42,10 @@ pub struct FileReadHandle {
 }
 
 impl FileReadHandle {
+    pub fn subject(&self) -> Subject {
+        self.read.caller
+    }
+
     pub fn target(&self) -> ResourceRef {
         ResourceRef {
             domain: self.read.domain,
