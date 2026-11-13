@@ -441,3 +441,73 @@ fn private_root_contexts_are_checked_and_joining_an_untouched_missing_subtree_is
         Err(ObjectError::IncompleteValidation)
     ));
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn concat_checkpoints_resume_every_read_proposal_and_partial_batch_without_replacing_published_objects()
+ {
+    fn restore(concat: ManifestConcat) -> ManifestConcat {
+        let bytes = Zeroizing::new(concat.to_canonical_bytes());
+        let recovered = ManifestConcat::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(*Zeroizing::new(recovered.to_canonical_bytes()), *bytes);
+        recovered
+    }
+
+    let mut arena = Arena::new();
+    let empty = arena.leaf(0, 0);
+    let short = arena.leaf(1, b's');
+    let full = arena.leaf(128, b'f');
+    let tall = arena.tree(8, 128, 128, b't');
+    for (left, right) in [
+        (&empty, &empty),
+        (&empty, &short),
+        (&short, &empty),
+        (&short, &short),
+        (&full, &short),
+        (&short, &full),
+        (&tall, &short),
+        (&short, &tall),
+        (&tall, &full),
+    ] {
+        let seed = arena.entropy.0;
+        let (expected, expected_reads, expected_writes) =
+            arena.join(Arc::clone(left), Arc::clone(right));
+        arena.entropy.0 = seed;
+        let mut concat = ManifestConcat::new(Arc::clone(left), Arc::clone(right)).unwrap();
+        let mut reads = Vec::new();
+        let mut writes = Vec::new();
+        loop {
+            concat = restore(concat);
+            if let Some(binding) = concat.next_object() {
+                reads.push(binding.object_id);
+                concat.supply(&arena.objects[&binding.object_id]).unwrap();
+            } else if let Some(pending) = concat.pending_manifest() {
+                let sealed = seal_manifest(
+                    DOMAIN,
+                    pending.node(),
+                    pending.position(),
+                    &mut arena.entropy,
+                )
+                .unwrap();
+                writes.push(sealed.object.id());
+                let published = arena.objects.get(&sealed.object.id()).unwrap();
+                assert_eq!(published, &sealed.object);
+                // Recovery after publication must still accept the very same
+                // object and key, not reseal or consume the next proposal.
+                concat = restore(concat);
+                concat.accept_manifest(sealed).unwrap();
+            } else {
+                break;
+            }
+        }
+        let recovered = concat.into_root().unwrap();
+        assert_eq!(recovered.binding(), expected.binding());
+        assert_eq!(
+            recovered.key().expose_secret(),
+            expected.key().expose_secret()
+        );
+        assert_eq!(reads, expected_reads);
+        assert_eq!(writes, expected_writes);
+        arena.validate(&recovered);
+    }
+}

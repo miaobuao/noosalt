@@ -10,6 +10,8 @@ use super::{
     PendingManifest, SealedManifest, open_manifest,
 };
 
+mod checkpoint;
+
 enum Input {
     Root(Arc<ManifestDescriptor>),
     Child(ManifestDescriptor),
@@ -77,6 +79,8 @@ struct OutputBatch {
 /// This edits references, not chunk bytes: it neither establishes FastCDC seam
 /// alignment nor validates untouched descendants, availability, authority or
 /// persistence. A host must protect sources and durably publish each proposal.
+/// Its secret-bearing checkpoint belongs only in protected local storage;
+/// decoding restores workflow data, never a capability or publication proof.
 pub struct ManifestConcat {
     domain: AccessDomainId,
     length: u64,
