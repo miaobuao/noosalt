@@ -19,7 +19,7 @@ pub use manifest::{open_manifest, seal_manifest};
 mod validation;
 pub use validation::{FileBodyValidation, ValidatedFileBody};
 mod chunking;
-pub use chunking::{ChunkBoundary, FileChunker};
+pub use chunking::{ChunkBoundary, ChunkingCheckpoint, FileChunker};
 mod building;
 pub use building::{ManifestBuilder, PendingManifest};
 

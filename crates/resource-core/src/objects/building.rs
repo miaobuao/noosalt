@@ -9,6 +9,8 @@ use super::{
     ManifestPosition, ObjectError, SealedManifest, open_manifest,
 };
 
+mod checkpoint;
+
 /// An isolated node proposal, not an object publication or storage receipt.
 pub struct PendingManifest {
     node: ManifestNode,
@@ -29,6 +31,8 @@ impl PendingManifest {
 /// Append construction of the single B+ range-tree format. One delayed tail
 /// per level permits final balancing without reopening a published full node.
 /// All descriptors are private; no file-wide list of chunks is retained.
+/// Its WireValue checkpoint is secret-bearing and belongs only in protected
+/// local storage, never in shared facts or an authorization decision.
 pub struct ManifestBuilder {
     domain: AccessDomainId,
     chunks: VecDeque<ChunkDescriptor>,

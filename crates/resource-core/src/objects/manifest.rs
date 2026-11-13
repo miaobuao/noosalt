@@ -46,7 +46,7 @@ impl ManifestNode {
         })
     }
 
-    fn summary(
+    pub(super) fn summary(
         &self,
         domain: AccessDomainId,
         position: ManifestPosition,

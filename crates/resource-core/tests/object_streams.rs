@@ -7,6 +7,9 @@ use resource_types::codec::WireValue;
 use resource_types::{AccessDomainId, ObjectId};
 use zeroize::Zeroizing;
 
+#[path = "object_streams/checkpoints.rs"]
+mod checkpoints;
+
 const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0x42; 32]);
 
 struct Entropy(u64);
