@@ -33,3 +33,7 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = "warn"
+
+# Keep workspace debug checks while avoiding debug-mode crypto in body tests.
+[profile.test.package."*"]
+opt-level = 2
