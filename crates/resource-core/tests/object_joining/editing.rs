@@ -63,7 +63,7 @@ fn build(arena: &mut Arena, chunks: Vec<ChunkDescriptor>) -> Arc<ManifestDescrip
     Arc::new(builder.into_root().unwrap())
 }
 
-fn cuts(index: &DomainIndexKey, data: &[u8]) -> Vec<ChunkBoundary> {
+pub(super) fn cuts(index: &DomainIndexKey, data: &[u8]) -> Vec<ChunkBoundary> {
     let mut chunker = FileChunker::new(index);
     let mut position = 0;
     let mut boundaries = Vec::new();
@@ -82,7 +82,7 @@ fn cuts(index: &DomainIndexKey, data: &[u8]) -> Vec<ChunkBoundary> {
     }
 }
 
-fn import(
+pub(super) fn import(
     arena: &mut Arena,
     data: &[u8],
 ) -> (Arc<ManifestDescriptor>, Vec<ChunkBoundary>, Vec<ObjectId>) {

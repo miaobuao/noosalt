@@ -191,6 +191,20 @@ impl EditChunkingCheckpoint {
         self.data.replacement_length
     }
 
+    pub fn processed_length(&self) -> u64 {
+        match &self.state {
+            EditState::Active(active) => active.chunker.processed_length(),
+            EditState::Complete(result) => result.content_length(),
+        }
+    }
+
+    pub fn result(&self) -> Option<&RechunkedRange> {
+        match &self.state {
+            EditState::Complete(result) => Some(result),
+            _ => None,
+        }
+    }
+
     pub fn is_input_finished(&self) -> bool {
         self.data.input_eof
     }

@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([1; 32]);
 
+#[path = "object_joining/edit_building.rs"]
+mod edit_building;
 #[path = "object_joining/editing.rs"]
 mod editing;
 #[path = "object_joining/replacing.rs"]

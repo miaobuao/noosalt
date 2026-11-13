@@ -75,6 +75,12 @@ pub struct EditChunkingCheckpoint {
     state: EditState<ChunkingCheckpoint>,
 }
 
+impl EditChunkingCheckpoint {
+    pub(super) fn index_fingerprint(&self) -> ChunkFingerprint {
+        self.data.index
+    }
+}
+
 /// Replace this original chunk-aligned interval with the emitted chunks.
 /// This establishes neither object publication nor availability of the reused
 /// prefix/suffix, caller authority, durable saving or protection completion.
@@ -195,6 +201,13 @@ impl<'a> FileEditChunker<'a> {
 
     pub fn replacement_length(&self) -> u64 {
         self.data.replacement_length
+    }
+
+    pub fn processed_length(&self) -> u64 {
+        match &self.state {
+            EditState::Active(active) => active.chunker.processed_length(),
+            EditState::Complete(result) => result.content_length(),
+        }
     }
 
     pub fn is_input_finished(&self) -> bool {
