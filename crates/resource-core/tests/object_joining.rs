@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use resource_core::objects::{
     ChunkDescriptor, FileBodyValidation, FileRangeReader, ManifestConcat, ManifestDescriptor,
-    ManifestNode, ManifestPosition, ManifestSplit, ObjectError, seal_chunk, seal_manifest,
+    ManifestNode, ManifestPosition, ManifestReplace, ManifestSplit, ObjectError, seal_chunk,
+    seal_manifest,
 };
 use resource_crypto::{
     DomainIndexKey, EntropySource, EntropyUnavailable, ObjectBinding, ObjectKey,
@@ -16,6 +17,8 @@ use zeroize::Zeroizing;
 
 const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([1; 32]);
 
+#[path = "object_joining/replacing.rs"]
+mod replacing;
 #[path = "object_joining/splitting.rs"]
 mod splitting;
 

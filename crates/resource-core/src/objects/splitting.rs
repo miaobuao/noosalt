@@ -352,6 +352,23 @@ impl ManifestSplit {
                 .is_some_and(|parts| parts.active().is_none())
     }
 
+    pub fn roots(&self) -> Option<SplitManifestRoots> {
+        if !self.is_complete() {
+            return None;
+        }
+        let Parts {
+            left: Part::Ready(left),
+            right: Part::Ready(right),
+        } = self.parts.as_ref().unwrap()
+        else {
+            unreachable!()
+        };
+        Some(SplitManifestRoots {
+            left: Arc::clone(left),
+            right: Arc::clone(right),
+        })
+    }
+
     pub fn into_roots(self) -> Result<SplitManifestRoots, ObjectError> {
         if !self.is_complete() {
             return Err(ObjectError::IncompleteBuild);
