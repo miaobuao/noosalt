@@ -1,0 +1,186 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
+
+use crate::RuleError;
+use crate::authority::{SealBasis, WriterAuthorization};
+
+use super::directory::EntryLineage;
+use super::{ResourceMetadata, SignedResourceFact};
+
+pub(crate) struct ValidatedResourceFact {
+    pub(super) fact: SignedResourceFact,
+    pub(super) phase: u64,
+    pub(super) genesis: FactId,
+    pub(super) entry: Option<EntryLineage>,
+}
+
+/// Only resource-metadata validation can create this proof, not an administrator signature.
+///
+/// ```compile_fail
+/// use resource_core::files::ValidatedSeal;
+/// fn forge() -> ValidatedSeal { ValidatedSeal { domain: todo!(), base: todo!(), additions: todo!() } }
+/// ```
+pub struct ValidatedSeal {
+    pub(crate) domain: AccessDomainId,
+    pub(crate) base: DomainControlId,
+    pub(crate) additions: CanonicalSet<FactId>,
+}
+
+#[derive(Default)]
+pub(crate) struct ResourceHistory {
+    pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
+    pub(super) genesis: BTreeMap<ResourceId, BTreeSet<FactId>>,
+    pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+}
+
+impl ResourceHistory {
+    pub(crate) fn fact(&self, id: FactId) -> Option<&SignedResourceFact> {
+        self.facts.get(&id).map(|fact| &fact.fact)
+    }
+
+    pub(crate) fn validate(
+        &self,
+        fact: &SignedResourceFact,
+        authorization: &WriterAuthorization,
+    ) -> Result<ValidatedResourceFact, RuleError> {
+        let body = &fact.body;
+        if authorization.domain != body.domain
+            || authorization.policy != body.policy
+            || authorization.device != body.author
+        {
+            return Err(RuleError::WrongScope);
+        }
+        fact.verify_signature()?;
+        let genesis = if body.is_genesis() {
+            if matches!(&body.metadata, ResourceMetadata::File(file) if file.adopted_from.is_some())
+            {
+                return Err(RuleError::InvalidResourceMetadata);
+            }
+            fact.id()
+        } else {
+            let mut genesis = None;
+            for parent in body.parents.as_slice() {
+                let previous = self
+                    .facts
+                    .get(parent)
+                    .ok_or(RuleError::MissingFact(*parent))?;
+                let previous_body = &previous.fact.body;
+                if previous_body.domain != body.domain
+                    || previous_body.resource != body.resource
+                    || previous_body.profile != body.profile
+                    || previous_body.metadata.kind() != body.metadata.kind()
+                    || genesis.is_some_and(|id| id != previous.genesis)
+                {
+                    return Err(RuleError::InvalidResourceMetadata);
+                }
+                genesis = Some(previous.genesis);
+            }
+            genesis.unwrap()
+        };
+        let entry = self.validate_directory(fact)?;
+        Ok(ValidatedResourceFact {
+            fact: fact.clone(),
+            phase: authorization.phase,
+            genesis,
+            entry,
+        })
+    }
+
+    pub(crate) fn retain(&mut self, validated: ValidatedResourceFact) {
+        let id = validated.fact.id();
+        if self.facts.contains_key(&id) {
+            return;
+        }
+        let body = &validated.fact.body;
+        if body.is_genesis() {
+            self.genesis.entry(body.resource).or_default().insert(id);
+        }
+        self.resources
+            .entry((body.domain, body.resource))
+            .or_default()
+            .insert(id);
+        self.facts.insert(id, validated);
+    }
+
+    pub(super) fn causal_past(
+        &self,
+        parents: &CanonicalSet<FactId>,
+    ) -> Result<BTreeSet<FactId>, RuleError> {
+        let mut pending = parents.as_slice().to_vec();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
+            pending.extend(previous.body.parents.as_slice());
+        }
+        Ok(visited)
+    }
+
+    pub(crate) fn validate_current_ancestry(
+        &self,
+        fact: &SignedResourceFact,
+        basis: SealBasis<'_>,
+    ) -> Result<(), RuleError> {
+        if !basis.policies.contains(&fact.body.policy) {
+            return Err(RuleError::ClosedPhase);
+        }
+        let mut pending = fact.body.parents.as_slice().to_vec();
+        let mut visited = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !visited.insert(id) || basis.sealed.contains(&id) {
+                continue;
+            }
+            let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
+            if !basis.policies.contains(&previous.body.policy) {
+                return Err(RuleError::ClosedPhase);
+            }
+            pending.extend(previous.body.parents.as_slice());
+        }
+        Ok(())
+    }
+
+    /// Only additions and their indexed conflicts are visited. Existing seals
+    /// already attest the baseline; body objects need not be downloaded.
+    pub(crate) fn validate_seal(
+        &self,
+        basis: SealBasis<'_>,
+        additions: &CanonicalSet<FactId>,
+    ) -> Result<ValidatedSeal, RuleError> {
+        let added: BTreeSet<_> = additions.as_slice().iter().copied().collect();
+        let included = |id: &FactId| basis.sealed.contains(id) || added.contains(id);
+        for id in &added {
+            let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
+            let body = &candidate.fact.body;
+            if body.domain != basis.domain {
+                return Err(RuleError::WrongScope);
+            }
+            if !basis.sealed.contains(id)
+                && (candidate.phase != basis.phase || !basis.policies.contains(&body.policy))
+            {
+                return Err(RuleError::ClosedPhase);
+            }
+            if body
+                .parents
+                .as_slice()
+                .iter()
+                .any(|parent| !included(parent))
+            {
+                return Err(RuleError::NonClosedSeal);
+            }
+            if self.genesis[&body.resource]
+                .iter()
+                .any(|other| *other != candidate.genesis && included(other))
+            {
+                return Err(RuleError::InvalidResourceMetadata);
+            }
+        }
+        Ok(ValidatedSeal {
+            domain: basis.domain,
+            base: basis.policy,
+            additions: additions.clone(),
+        })
+    }
+}

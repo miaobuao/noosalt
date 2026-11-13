@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use resource_types::{FactId, ResourceId};
+use resource_types::{FactId, ResourceId, ResourceKind};
 
 use crate::RuleError;
 use crate::authority::SealBasis;
 
-use super::FileHistory;
+use super::ResourceHistory;
 
 /// A snapshot of eligible versions, oldest to current in deterministic causal
 /// order. Among versions whose parents are all emitted, the smallest raw
@@ -29,14 +29,25 @@ impl LinearFileHistory {
     }
 }
 
-impl FileHistory {
+impl ResourceHistory {
     pub(crate) fn linear_history(
         &self,
         resource: ResourceId,
         basis: SealBasis<'_>,
     ) -> Result<LinearFileHistory, RuleError> {
+        Ok(LinearFileHistory {
+            versions: self.ordered_history(resource, ResourceKind::File, basis)?,
+        })
+    }
+
+    pub(super) fn ordered_history(
+        &self,
+        resource: ResourceId,
+        kind: ResourceKind,
+        basis: SealBasis<'_>,
+    ) -> Result<Vec<FactId>, RuleError> {
         let Some(ids) = self.resources.get(&(basis.domain, resource)) else {
-            return Ok(LinearFileHistory::default());
+            return Ok(Vec::new());
         };
         let eligible = |id: &FactId| {
             let candidate = &self.facts[id];
@@ -64,8 +75,11 @@ impl FileHistory {
             return Err(RuleError::AmbiguousResource);
         }
         let Some(genesis) = bindings.first() else {
-            return Ok(LinearFileHistory::default());
+            return Ok(Vec::new());
         };
+        if self.facts[genesis].fact.body.metadata.kind() != kind {
+            return Err(RuleError::WrongResourceKind);
+        }
         let candidates: BTreeMap<_, _> = ids
             .iter()
             .filter(|id| eligible(id) && self.facts[id].genesis == *genesis)
@@ -102,6 +116,6 @@ impl FileHistory {
         // A current-policy candidate may depend on unsealed closed-phase work.
         // Its missing eligible predecessor keeps it and its descendants out;
         // retained history/work is left untouched for safe republication.
-        Ok(LinearFileHistory { versions })
+        Ok(versions)
     }
 }

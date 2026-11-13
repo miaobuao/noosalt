@@ -8,7 +8,9 @@ use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserCo
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::{ModelValue, next};
-use crate::files::{FileHistory, LinearFileHistory, SignedFileFact, ValidatedFileFact};
+use crate::files::{
+    DirectoryView, LinearFileHistory, ResourceHistory, SignedResourceFact, ValidatedResourceFact,
+};
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
@@ -47,8 +49,8 @@ pub struct ReadHandle {
 pub struct PreparedAdmission {
     caller: Subject,
     instance: [u8; 32],
-    validated: ValidatedFileFact,
-    fact: SignedFileFact,
+    validated: ValidatedResourceFact,
+    fact: SignedResourceFact,
     generations: Generations,
 }
 
@@ -57,7 +59,7 @@ pub enum WorkDisposition {
     Confirmed,
     ConfirmedBranch,
     Unconfirmed,
-    /// Publish a new whole-file version with current qualification and legal parents.
+    /// Publish new metadata with current qualification and legal parents.
     NeedsRepublication,
     LocalOnly,
     WaitingControl,
@@ -70,8 +72,8 @@ pub enum WorkDisposition {
 pub struct Kernel {
     identities: BTreeMap<UserId, Identity>,
     domains: BTreeMap<AccessDomainId, Authority>,
-    files: FileHistory,
-    work: BTreeMap<FactId, SignedFileFact>,
+    files: ResourceHistory,
+    work: BTreeMap<FactId, SignedResourceFact>,
     instance: [u8; 32],
     lock_generation: u64,
     locked: bool,
@@ -86,7 +88,7 @@ impl Kernel {
         Ok(Self {
             identities: BTreeMap::new(),
             domains: BTreeMap::new(),
-            files: FileHistory::default(),
+            files: ResourceHistory::default(),
             work: BTreeMap::new(),
             instance,
             lock_generation: 0,
@@ -261,7 +263,10 @@ impl Kernel {
 
     /// Preserves verified historical metadata without promoting it to the
     /// current shared state or checking the old author's current membership.
-    pub fn retain_history_candidate(&mut self, fact: &SignedFileFact) -> Result<FactId, RuleError> {
+    pub fn retain_history_candidate(
+        &mut self,
+        fact: &SignedResourceFact,
+    ) -> Result<FactId, RuleError> {
         let validated = self.validate_historical(fact)?;
         let id = fact.id();
         self.files.retain(validated);
@@ -273,7 +278,7 @@ impl Kernel {
     pub fn preserve_work(
         &mut self,
         caller: &Caller,
-        fact: &SignedFileFact,
+        fact: &SignedResourceFact,
     ) -> Result<FactId, RuleError> {
         self.check_caller_local(caller)?;
         if caller.subject.user != fact.body.author.subject.user {
@@ -289,7 +294,7 @@ impl Kernel {
         Ok(fact.id())
     }
 
-    pub fn work(&self, caller: &Caller, id: FactId) -> Result<&SignedFileFact, RuleError> {
+    pub fn work(&self, caller: &Caller, id: FactId) -> Result<&SignedResourceFact, RuleError> {
         self.check_caller_local(caller)?;
         let work = self.work.get(&id).ok_or(RuleError::MissingFact(id))?;
         if work.body.author.subject.user != caller.subject.user {
@@ -363,7 +368,7 @@ impl Kernel {
     pub fn prepare_admission(
         &self,
         caller: &Caller,
-        fact: &SignedFileFact,
+        fact: &SignedResourceFact,
     ) -> Result<PreparedAdmission, RuleError> {
         self.check_caller(caller)?;
         if fact.body.author.subject != caller.subject {
@@ -420,7 +425,11 @@ impl Kernel {
     }
 
     /// Each controlled output fragment must revalidate this handle.
-    pub fn read_fact(&self, handle: &ReadHandle, id: FactId) -> Result<&SignedFileFact, RuleError> {
+    pub fn read_fact(
+        &self,
+        handle: &ReadHandle,
+        id: FactId,
+    ) -> Result<&SignedResourceFact, RuleError> {
         self.check_read_handle(handle)?;
         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
         if fact.body.domain != handle.domain || fact.body.resource != handle.resource {
@@ -439,6 +448,16 @@ impl Kernel {
         )
     }
 
+    /// Lists one directory without following references or granting access to
+    /// its targets. Removed entries remain represented for explicit recovery.
+    pub fn directory_view(&self, handle: &ReadHandle) -> Result<DirectoryView, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        self.files.directory_view(
+            handle.resource,
+            authority.seal_basis(authority.current_control()?)?,
+        )
+    }
+
     fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
         self.check_generations(handle.instance, handle.domain, &handle.generations)?;
         self.current_subject(handle.caller)?;
@@ -447,7 +466,10 @@ impl Kernel {
         Ok(authority)
     }
 
-    fn validate_historical(&self, fact: &SignedFileFact) -> Result<ValidatedFileFact, RuleError> {
+    fn validate_historical(
+        &self,
+        fact: &SignedResourceFact,
+    ) -> Result<ValidatedResourceFact, RuleError> {
         let device = self
             .identity(fact.body.author.subject.user)?
             .historical_device(fact.body.author)?;

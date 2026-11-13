@@ -1,4 +1,4 @@
-//! Deterministic file-history, access-control and key-distribution model,
+//! Deterministic file/directory metadata, access-control and key-distribution model,
 //! without network or storage IO or application-content semantics.
 //!
 //! Model signing bytes describe in-memory transitions, not a frozen transport

@@ -1,5 +1,5 @@
 use resource_core::authority::{DomainChange, Role};
-use resource_core::files::SignedFileFact;
+use resource_core::files::{ResourceMetadata, SignedResourceFact};
 use resource_core::*;
 use resource_crypto::ManagementSigningKey;
 use resource_types::control::ControlScope;
@@ -78,7 +78,7 @@ fn resource_genesis_binding_is_confirmed_independently_of_candidate_arrival_orde
         let conflict = kernel.observe_domain(DOMAIN, &conflicting_seal).unwrap();
         assert_eq!(
             kernel.finish_domain(DOMAIN, conflict),
-            Err(RuleError::InvalidFileMetadata)
+            Err(RuleError::InvalidResourceMetadata)
         );
         assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(first.id()));
     }
@@ -141,7 +141,7 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
 
         // Choosing one payload replaces only the explicitly observed versions.
         let resolution = file(&kernel, &alice, vec![first.id(), second.id()], 2);
-        assert_eq!(resolution.body.root, first.body.root);
+        assert_eq!(file_version(&resolution).root, file_version(&first).root);
         assert_ne!(resolution.id(), first.id());
         let prepared = kernel.prepare_admission(&caller, &resolution).unwrap();
         kernel.commit_admission(prepared).unwrap();
@@ -255,8 +255,11 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
     );
     // Adoption republishes opaque file bytes on a legal base, preserving audit.
     let mut adopted = file(&kernel, &alice, vec![init.id()], 2).body;
-    adopted.adopted_from = Some(offline_bob.id());
-    let adopted = SignedFileFact::sign(adopted, &alice.device).unwrap();
+    let ResourceMetadata::File(version) = &mut adopted.metadata else {
+        unreachable!()
+    };
+    version.adopted_from = Some(offline_bob.id());
+    let adopted = SignedResourceFact::sign(adopted, &alice.device).unwrap();
     let prepared = kernel.prepare_admission(&alice_caller, &adopted).unwrap();
     kernel.commit_admission(prepared).unwrap();
     assert_ne!(adopted.id(), offline_bob.id());
@@ -373,9 +376,9 @@ fn administrator_signature_cannot_absolve_bad_authorship_causality_or_binding() 
             _ => invalid.author = bob.reference(&kernel),
         }
         let forged = if field == 2 {
-            SignedFileFact::sign(invalid, &bob.device).unwrap()
+            SignedResourceFact::sign(invalid, &bob.device).unwrap()
         } else {
-            SignedFileFact::sign(invalid, &alice.device).unwrap()
+            SignedResourceFact::sign(invalid, &alice.device).unwrap()
         };
         assert!(kernel.retain_history_candidate(&forged).is_err());
     }

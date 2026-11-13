@@ -2,6 +2,8 @@
 mod authority;
 #[path = "model/capabilities.rs"]
 mod capabilities;
+#[path = "model/directory.rs"]
+mod directory;
 #[path = "model/history.rs"]
 mod history;
 #[path = "model/identity.rs"]

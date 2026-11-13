@@ -1,5 +1,5 @@
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
-use resource_core::files::{FileFact, SignedFileFact};
+use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
 use resource_core::identity::{DeviceChanges, DeviceRegistration, Identity, UserGenesis};
 use resource_core::*;
 use resource_crypto::{
@@ -181,23 +181,47 @@ pub fn user_record(
     .unwrap()
 }
 
-pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedFileFact {
-    SignedFileFact::sign(
-        FileFact {
-            domain: DOMAIN,
-            resource: RESOURCE,
-            profile: PROFILE,
-            author: actor.reference(kernel),
-            policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
-            initialize: parents.is_empty(),
-            parents: CanonicalSet::new(parents),
+pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedResourceFact {
+    resource_fact(
+        kernel,
+        actor,
+        RESOURCE,
+        parents,
+        ResourceMetadata::File(FileVersion {
             root: ObjectId::from_bytes([root; 32]),
             length: u64::MAX,
             adopted_from: None,
+        }),
+    )
+}
+
+pub fn resource_fact(
+    kernel: &Kernel,
+    actor: &Actor,
+    resource: ResourceId,
+    parents: Vec<FactId>,
+    metadata: ResourceMetadata,
+) -> SignedResourceFact {
+    SignedResourceFact::sign(
+        ResourceFact {
+            domain: DOMAIN,
+            resource,
+            profile: PROFILE,
+            author: actor.reference(kernel),
+            policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
+            parents: CanonicalSet::new(parents),
+            metadata,
         },
         &actor.device,
     )
     .unwrap()
+}
+
+pub fn file_version(fact: &SignedResourceFact) -> &FileVersion {
+    let ResourceMetadata::File(version) = &fact.body.metadata else {
+        panic!("expected a file version")
+    };
+    version
 }
 
 pub fn recovery(

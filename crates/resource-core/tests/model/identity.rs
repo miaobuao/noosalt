@@ -267,7 +267,7 @@ fn recovery_equivocation_is_not_resolved_by_arrival_order_or_maximum_term() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership() {
-    use resource_core::files::SignedFileFact;
+    use resource_core::files::SignedResourceFact;
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut kernel, domain_manager) = setup(&[&alice, &bob]);
@@ -348,7 +348,7 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
         control: recovered,
     };
     attempted.policy = kernel.authority(DOMAIN).unwrap().current_control().unwrap();
-    let attempted = SignedFileFact::sign(attempted, &next_device).unwrap();
+    let attempted = SignedResourceFact::sign(attempted, &next_device).unwrap();
     assert!(matches!(
         kernel.prepare_admission(&caller, &attempted),
         Err(RuleError::NotAuthorized)

@@ -5,10 +5,12 @@ pub mod codec;
 pub mod control;
 pub mod envelope;
 mod ids;
+mod resource;
 mod set;
 mod signature;
 
 pub use ids::*;
+pub use resource::{EntryName, InvalidEntryName, ResourceKind, ResourceRef};
 pub use set::CanonicalSet;
 pub use signature::Ed25519Signature;
 

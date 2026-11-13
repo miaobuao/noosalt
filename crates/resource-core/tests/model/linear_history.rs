@@ -1,5 +1,5 @@
 use resource_core::authority::{DomainChange, DomainGenesis, Role};
-use resource_core::files::SignedFileFact;
+use resource_core::files::{ResourceMetadata, SignedResourceFact};
 use resource_core::*;
 use resource_crypto::ManagementSigningKey;
 use resource_types::control::ControlScope;
@@ -139,13 +139,16 @@ fn saves_and_restores_follow_the_current_version_without_rewriting_history() {
     assert_eq!(kernel.file_history(&reader).unwrap(), before_preview);
 
     let mut restored = file(&kernel, &alice, vec![edit.id()], 1).body;
-    restored.root = high.body.root;
-    restored.length = high.body.length;
-    restored.adopted_from = Some(high.id());
-    let restored = SignedFileFact::sign(restored, &alice.device).unwrap();
-    assert_eq!(restored.body.root, high.body.root);
+    let ResourceMetadata::File(version) = &mut restored.metadata else {
+        unreachable!()
+    };
+    version.root = file_version(high).root;
+    version.length = file_version(high).length;
+    version.adopted_from = Some(high.id());
+    let restored = SignedResourceFact::sign(restored, &alice.device).unwrap();
+    assert_eq!(file_version(&restored).root, file_version(high).root);
     assert_eq!(restored.body.parents.as_slice(), [edit.id()]);
-    assert_eq!(restored.body.adopted_from, Some(high.id()));
+    assert_eq!(file_version(&restored).adopted_from, Some(high.id()));
     assert_ne!(restored.id(), high.id());
     let prepared = kernel.prepare_admission(&caller, &restored).unwrap();
     kernel.commit_admission(prepared).unwrap();
@@ -171,7 +174,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     kernel.retain_history_candidate(&first).unwrap();
     let mut other = file(&kernel, &alice, vec![], 2).body;
     other.resource = ResourceId::from_bytes([0xb1; 32]);
-    let other = SignedFileFact::sign(other, &alice.device).unwrap();
+    let other = SignedResourceFact::sign(other, &alice.device).unwrap();
     kernel.retain_history_candidate(&other).unwrap();
 
     let private_domain = AccessDomainId::from_bytes([0xa1; 32]);
@@ -193,7 +196,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     let mut private = file(&kernel, &bob, vec![], 4).body;
     private.domain = private_domain;
     private.policy = private_genesis.id();
-    let private = SignedFileFact::sign(private, &bob.device).unwrap();
+    let private = SignedResourceFact::sign(private, &bob.device).unwrap();
     kernel.retain_history_candidate(&private).unwrap();
     let private_reader = kernel
         .open_read(&bob.caller(&kernel), private_domain, RESOURCE)
