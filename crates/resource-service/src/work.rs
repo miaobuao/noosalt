@@ -14,6 +14,7 @@ use resource_types::{
 };
 
 use crate::IntentError;
+use crate::editing::{EditBinding, EditIndex};
 use crate::import::{ImportBinding, ImportIndex};
 use crate::store::EncryptedStore;
 
@@ -284,9 +285,45 @@ pub(crate) struct WorkIndex {
     entries: BTreeMap<Subject, BTreeMap<ObjectWorkId, (WorkBinding, ObjectWorkPhase)>>,
     pending: BTreeMap<Subject, BTreeSet<ObjectWorkId>>,
     pub imports: ImportIndex,
+    pub edits: EditIndex,
 }
 
 impl WorkIndex {
+    pub fn validate_edit(&self, binding: &EditBinding) -> Result<(), IntentError> {
+        self.edits.validate(binding)?;
+        let status = binding.status;
+        let import = self
+            .imports
+            .get(binding.subject, status.id)
+            .ok_or(IntentError::InvalidFileEdit)?
+            .status;
+        if import.phase != crate::FileImportPhase::Constructed
+            || import.target != status.target
+            || import.origin != status.origin
+            || import.received != status.input_length
+            || import.root != Some(binding.input)
+        {
+            return Err(IntentError::InvalidFileEdit);
+        }
+        if let Some(previous) = self.edits.get(binding.subject, status.id)
+            && previous.status.pieces != status.pieces
+        {
+            let id = ObjectWorkId::for_file_edit(status.id, previous.status.pieces);
+            let (piece, phase) = self
+                .get(binding.subject, id)
+                .ok_or(IntentError::InvalidFileEdit)?;
+            let incorporated = status.incorporated - previous.status.incorporated;
+            if *phase != ObjectWorkPhase::Published
+                || piece.target != status.target
+                || piece.base != status.origin.base()
+                || (incorporated != 0 && piece.length != incorporated)
+            {
+                return Err(IntentError::InvalidFileEdit);
+            }
+        }
+        Ok(())
+    }
+
     pub fn update_import(&mut self, binding: &ImportBinding) -> Result<(), IntentError> {
         self.imports.validate(binding)?;
         let status = binding.status;

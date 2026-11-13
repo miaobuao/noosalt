@@ -11,6 +11,7 @@ use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 use zeroize::Zeroizing;
 
 use crate::IntentError;
+use crate::editing::EditBinding;
 use crate::import::ImportBinding;
 use crate::work::{WorkBinding, WorkIndex};
 
@@ -74,12 +75,14 @@ pub(crate) enum SessionEvent {
     StageObjectWork(WorkBinding),
     PublishObjectWork(WorkBinding),
     FileImport(ImportBinding),
+    FileEdit(EditBinding),
 }
 
 impl SessionEvent {
     pub fn has_retention_effect(&self) -> bool {
         matches!(self, Self::Retention(_) | Self::StageObjectWork(_))
             || matches!(self, Self::Admit(fact) if matches!(fact.body.metadata, ResourceMetadata::File(_)))
+            || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
     }
 
     pub fn protect_original(
@@ -129,6 +132,13 @@ impl SessionEvent {
                 work.complete(binding)?;
             }
             Self::FileImport(binding) => work.update_import(binding)?,
+            Self::FileEdit(binding) => {
+                work.validate_edit(binding)?;
+                if binding.status.revision == RecordRevision::FIRST {
+                    retention.protect(binding.protection())?;
+                }
+                work.edits.record(*binding);
+            }
         }
         Ok(())
     }
@@ -166,6 +176,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(6);
                 binding.encode(encoder);
             }
+            Self::FileEdit(binding) => {
+                encoder.unsigned(7);
+                binding.encode(encoder);
+            }
         }
     }
 
@@ -179,6 +193,7 @@ impl WireValue for SessionEvent {
             4 => Ok(Self::StageObjectWork(WorkBinding::decode(decoder)?)),
             5 => Ok(Self::PublishObjectWork(WorkBinding::decode(decoder)?)),
             6 => Ok(Self::FileImport(ImportBinding::decode(decoder)?)),
+            7 => Ok(Self::FileEdit(EditBinding::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

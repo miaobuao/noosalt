@@ -1,6 +1,6 @@
 use resource_types::codec::WireValue;
 use resource_types::local::LocalRecordPurpose;
-use resource_types::{FileImportId, ObjectWorkId};
+use resource_types::{DeviceId, FileImportId, ObjectWorkId, RetentionRootId, UserId};
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -26,6 +26,13 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             piece,
             ObjectWorkId::for_file_import(FileImportId::from_bytes([0x92; 32]), ordinal)
         );
+        let edit = ObjectWorkId::for_file_edit(import, ordinal);
+        assert_ne!(piece, edit);
+        assert_ne!(edit, ObjectWorkId::for_file_edit(import, ordinal ^ 1));
+        assert_ne!(
+            edit,
+            ObjectWorkId::for_file_edit(FileImportId::from_bytes([0x92; 32]), ordinal)
+        );
         assert_eq!(
             ObjectWorkId::from_canonical_bytes(&piece.to_canonical_bytes()),
             Ok(piece)
@@ -39,6 +46,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::ObjectWork,
         LocalRecordPurpose::FileImport,
         LocalRecordPurpose::FileReadCheckpoint,
+        LocalRecordPurpose::FileEdit,
     ]
     .into_iter()
     .enumerate()
@@ -49,7 +57,30 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             Ok(purpose)
         );
     }
-    for unknown in [7, 23, 0x20, 0xf6] {
+    for unknown in [8, 23, 0x20, 0xf6] {
         assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
     }
+    let user = UserId::from_bytes([1; 32]);
+    let device = DeviceId::from_bytes([2; 32]);
+    let root = RetentionRootId::for_file_edit(user, device, import);
+    assert_ne!(
+        root,
+        RetentionRootId::for_object_work(
+            user,
+            device,
+            ObjectWorkId::from_bytes(*import.as_bytes())
+        )
+    );
+    assert_ne!(
+        root,
+        RetentionRootId::for_file_edit(UserId::from_bytes([3; 32]), device, import)
+    );
+    assert_ne!(
+        root,
+        RetentionRootId::for_file_edit(user, DeviceId::from_bytes([3; 32]), import)
+    );
+    assert_ne!(
+        root,
+        RetentionRootId::for_file_edit(user, device, FileImportId::from_bytes([3; 32]))
+    );
 }

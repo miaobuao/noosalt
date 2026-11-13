@@ -52,7 +52,9 @@ impl FileRangeFragment {
         self
     }
 
-    pub(super) fn into_selected_bytes(self) -> Zeroizing<Vec<u8>> {
+    /// Move the selected plaintext into private work, discarding its typed
+    /// authentication marker and zeroizing excluded bytes without a full copy.
+    pub fn into_selected_bytes(self) -> Zeroizing<Vec<u8>> {
         let mut bytes = self.plaintext.into_zeroizing_bytes();
         let length = self.selection.len();
         bytes.copy_within(self.selection, 0);

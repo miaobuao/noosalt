@@ -134,6 +134,13 @@ impl EditBuildCheckpoint {
         self.data.input_eof
     }
 
+    pub fn root(&self) -> Option<&Arc<ManifestDescriptor>> {
+        match &self.step {
+            EditBuildStep::Complete { root, .. } => Some(root),
+            _ => None,
+        }
+    }
+
     fn check_checkpoint(&self) -> Result<(), DecodeError> {
         let invalid = DecodeError::InvalidValue;
         match &self.step {

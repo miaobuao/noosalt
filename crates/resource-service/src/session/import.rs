@@ -243,7 +243,7 @@ impl<R: Repository> ResourceSession<R> {
         })
     }
 
-    fn load_file_import(
+    pub(super) fn load_file_import(
         &self,
         handle: &LocalWorkHandle,
         id: FileImportId,

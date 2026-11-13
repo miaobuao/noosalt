@@ -1,6 +1,7 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
+mod editing;
 mod error;
 mod files;
 mod import;
@@ -12,6 +13,7 @@ mod session;
 mod store;
 mod work;
 
+pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
 pub use files::{FileCommitValidation, FileIntentService, FileOperationStage, FileOperationStatus};
 pub use import::{

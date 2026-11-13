@@ -89,6 +89,14 @@ impl ObjectWorkId {
         hasher.update(&ordinal.to_be_bytes());
         Self(*hasher.finalize().as_bytes())
     }
+
+    pub fn for_file_edit(import: FileImportId, ordinal: u64) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-edit-object-work-v1");
+        hasher.update(import.as_bytes());
+        hasher.update(&ordinal.to_be_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
 }
 
 impl RetentionRootId {
@@ -103,6 +111,15 @@ impl RetentionRootId {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-object-work-root-v1");
         for bytes in [user.as_bytes(), device.as_bytes(), work.as_bytes()] {
+            hasher.update(bytes);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_file_edit(user: UserId, device: DeviceId, import: FileImportId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-edit-input-root-v1");
+        for bytes in [user.as_bytes(), device.as_bytes(), import.as_bytes()] {
             hasher.update(bytes);
         }
         Self(*hasher.finalize().as_bytes())
