@@ -27,6 +27,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
     );
     apply_domain(&mut kernel, &grant);
     let alice_caller = alice.caller(&kernel);
+    let alice_caller_work = kernel.open_local_work(&alice_caller).unwrap();
     let bob_caller = bob.caller(&kernel);
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
@@ -37,7 +38,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         Some(init.id())
     );
     let missing = file(&kernel, &alice, vec![init.id()], 2);
-    kernel.preserve_work(&alice_caller, &missing).unwrap();
+    kernel.preserve_work(&alice_caller_work, &missing).unwrap();
     let prepared = kernel.prepare_admission(&alice_caller, &missing).unwrap();
     let remove = domain_record(
         &kernel,
@@ -78,7 +79,10 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         kernel.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
     );
-    assert_eq!(kernel.work(&alice_caller, missing.id()).unwrap(), &missing);
+    assert_eq!(
+        kernel.work(&alice_caller_work, missing.id()).unwrap(),
+        &missing
+    );
     kernel.retain_history_candidate(&missing).unwrap();
     kernel.finish_domain(DOMAIN, id).unwrap();
     assert_eq!(
@@ -134,8 +138,9 @@ fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
     for commit_first in [true, false] {
         let (mut kernel, _) = setup(&[&alice]);
         let caller = alice.caller(&kernel);
+        let caller_work = kernel.open_local_work(&caller).unwrap();
         let init = file(&kernel, &alice, vec![], 1);
-        kernel.preserve_work(&caller, &init).unwrap();
+        kernel.preserve_work(&caller_work, &init).unwrap();
         let prepared = kernel.prepare_admission(&caller, &init).unwrap();
         if commit_first {
             assert_eq!(kernel.commit_admission(prepared), Ok(init.id()));
@@ -162,7 +167,7 @@ fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
                 Err(RuleError::StaleGeneration)
             );
         }
-        assert_eq!(kernel.work(&caller, init.id()).unwrap(), &init);
+        assert_eq!(kernel.work(&caller_work, init.id()).unwrap(), &init);
     }
 }
 
@@ -218,8 +223,9 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         Err(RuleError::Crypto(CryptoError::InvalidSignature))
     ));
     let caller = alice.caller(&kernel);
+    let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
-    kernel.preserve_work(&caller, &init).unwrap();
+    kernel.preserve_work(&caller_work, &init).unwrap();
     kernel.retain_history_candidate(&init).unwrap();
     let handle = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     let wrong_resource = kernel
@@ -247,13 +253,18 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         other.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
     );
+    assert_eq!(
+        other.local_work_subject(&caller_work),
+        Err(RuleError::StaleGeneration)
+    );
 
     let prepared = kernel.prepare_admission(&caller, &init).unwrap();
     kernel.lock().unwrap();
     assert_eq!(kernel.read_fact(&handle, init.id()), Err(RuleError::Locked));
     assert_eq!(kernel.file_history(&handle), Err(RuleError::Locked));
-    assert_eq!(kernel.work(&caller, init.id()), Err(RuleError::Locked));
+    assert_eq!(kernel.work(&caller_work, init.id()), Err(RuleError::Locked));
     let unlocked = kernel.unlock(alice.subject(), &alice.device).unwrap();
+    let unlocked_work = kernel.open_local_work(&unlocked).unwrap();
     assert_eq!(
         kernel.read_fact(&handle, init.id()),
         Err(RuleError::StaleGeneration)
@@ -267,14 +278,97 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         Err(RuleError::StaleGeneration)
     );
     assert_eq!(
-        kernel.work(&caller, init.id()),
+        kernel.work(&caller_work, init.id()),
         Err(RuleError::StaleGeneration)
     );
-    assert_eq!(kernel.work(&unlocked, init.id()).unwrap(), &init);
+    assert_eq!(kernel.work(&unlocked_work, init.id()).unwrap(), &init);
     let fresh = kernel.open_read(&unlocked, DOMAIN, RESOURCE).unwrap();
     assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
     assert_eq!(
         kernel.file_history(&fresh).unwrap().current(),
         Some(init.id())
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn historical_signers_reopen_only_private_work_not_current_shared_authority() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, _) = setup(&[&alice, &bob]);
+    let reference = alice.reference(&kernel);
+    let caller = alice.caller(&kernel);
+    let own = kernel.open_local_work(&caller).unwrap();
+    let mine = file(&kernel, &alice, vec![], 1);
+    let others = file(&kernel, &bob, vec![], 2);
+    kernel.preserve_work(&own, &mine).unwrap();
+    let bob_work = kernel.open_local_work(&bob.caller(&kernel)).unwrap();
+    kernel.preserve_work(&bob_work, &others).unwrap();
+    let next_device = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
+    let next_subject = Subject {
+        user: alice.user,
+        device: next_device.device_id(),
+    };
+    let next_manager = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::User(alice.user),
+        &mut Entropy(71),
+    )
+    .unwrap();
+    let retire = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![registration(alice.user, &next_device, 72)],
+            retire: CanonicalSet::new(vec![alice.subject().device]),
+            next_manager: Some(Appointment::new(1, next_subject, &next_manager).unwrap()),
+        },
+        1,
+    );
+    kernel.observe_user(&retire).unwrap();
+    assert!(matches!(
+        kernel.authenticate(alice.subject(), &alice.device),
+        Err(RuleError::DeviceRetired)
+    ));
+    assert!(matches!(
+        kernel.open_read(&caller, DOMAIN, RESOURCE),
+        Err(RuleError::DeviceRetired)
+    ));
+    assert!(matches!(
+        kernel.authenticate_local_work(reference, &bob.device),
+        Err(RuleError::WrongSubject)
+    ));
+    let forged = DeviceRef {
+        subject: Subject {
+            user: bob.user,
+            device: reference.subject.device,
+        },
+        control: bob.genesis.id(),
+    };
+    assert!(matches!(
+        kernel.authenticate_local_work(forged, &alice.device),
+        Err(RuleError::NotAuthorized)
+    ));
+    let local = kernel
+        .authenticate_local_work(reference, &alice.device)
+        .unwrap();
+    assert_eq!(kernel.work(&local, mine.id()), Ok(&mine));
+    assert_eq!(
+        kernel.work(&local, others.id()),
+        Err(RuleError::NotAuthorized)
+    );
+    kernel.lock().unwrap();
+    assert!(matches!(
+        kernel.authenticate_local_work(reference, &alice.device),
+        Err(RuleError::Locked)
+    ));
+    assert_eq!(kernel.work(&local, mine.id()), Err(RuleError::Locked));
+    kernel.unlock(bob.subject(), &bob.device).unwrap();
+    assert_eq!(
+        kernel.work(&local, mine.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    let local = kernel
+        .authenticate_local_work(reference, &alice.device)
+        .unwrap();
+    assert_eq!(kernel.work(&local, mine.id()), Ok(&mine));
 }

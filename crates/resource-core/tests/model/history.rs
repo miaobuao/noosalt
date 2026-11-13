@@ -186,14 +186,20 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
     );
     apply_domain(&mut kernel, &add);
     let alice_caller = alice.caller(&kernel);
+    let alice_caller_work = kernel.open_local_work(&alice_caller).unwrap();
     let bob_caller = bob.caller(&kernel);
+    let bob_caller_work = kernel.open_local_work(&bob_caller).unwrap();
     let init = file(&kernel, &bob, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
-    kernel.preserve_work(&bob_caller, &init).unwrap();
+    kernel.preserve_work(&bob_caller_work, &init).unwrap();
     let offline_bob = file(&kernel, &bob, vec![init.id()], 2);
     let offline_alice = file(&kernel, &alice, vec![init.id()], 3);
-    kernel.preserve_work(&bob_caller, &offline_bob).unwrap();
-    kernel.preserve_work(&alice_caller, &offline_alice).unwrap();
+    kernel
+        .preserve_work(&bob_caller_work, &offline_bob)
+        .unwrap();
+    kernel
+        .preserve_work(&alice_caller_work, &offline_alice)
+        .unwrap();
     kernel.retain_history_candidate(&offline_bob).unwrap();
     let remove = domain_record(
         &kernel,
@@ -209,19 +215,19 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
     );
     apply_domain(&mut kernel, &remove);
     assert_eq!(
-        kernel.work_disposition(&bob_caller, init.id()),
+        kernel.work_disposition(&bob_caller_work, init.id()),
         Ok(WorkDisposition::Confirmed)
     );
     assert_eq!(
-        kernel.work_disposition(&bob_caller, offline_bob.id()),
+        kernel.work_disposition(&bob_caller_work, offline_bob.id()),
         Ok(WorkDisposition::LocalOnly)
     );
     assert_eq!(
-        kernel.work_disposition(&alice_caller, offline_alice.id()),
+        kernel.work_disposition(&alice_caller_work, offline_alice.id()),
         Ok(WorkDisposition::NeedsRepublication)
     );
     assert_eq!(
-        kernel.work(&bob_caller, offline_bob.id()).unwrap(),
+        kernel.work(&bob_caller_work, offline_bob.id()).unwrap(),
         &offline_bob
     );
     assert!(matches!(
@@ -264,7 +270,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
     kernel.commit_admission(prepared).unwrap();
     assert_ne!(adopted.id(), offline_bob.id());
     assert_eq!(
-        kernel.work(&bob_caller, offline_bob.id()).unwrap(),
+        kernel.work(&bob_caller_work, offline_bob.id()).unwrap(),
         &offline_bob
     );
 
@@ -291,6 +297,7 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
     let alice = Actor::new(10);
     let (mut kernel, manager) = setup(&[&alice]);
     let caller = alice.caller(&kernel);
+    let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
     let common = domain_record(
@@ -307,7 +314,7 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
     let second = file(&kernel, &alice, vec![init.id()], 3);
     for fact in [&first, &second] {
         kernel.retain_history_candidate(fact).unwrap();
-        kernel.preserve_work(&caller, fact).unwrap();
+        kernel.preserve_work(&caller_work, fact).unwrap();
     }
     let seal_first = domain_record(
         &kernel,
@@ -342,14 +349,14 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
         assert!(authority.is_confirmed(fact.id()));
     }
     assert_eq!(
-        kernel.work_disposition(&caller, first.id()),
+        kernel.work_disposition(&caller_work, first.id()),
         Ok(WorkDisposition::Confirmed)
     );
     assert_eq!(
-        kernel.work_disposition(&caller, second.id()),
+        kernel.work_disposition(&caller_work, second.id()),
         Ok(WorkDisposition::ConfirmedBranch)
     );
-    assert_eq!(kernel.work(&caller, second.id()).unwrap(), &second);
+    assert_eq!(kernel.work(&caller_work, second.id()).unwrap(), &second);
     let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
@@ -419,6 +426,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     );
     apply_domain(&mut kernel, &grant);
     let caller = alice.caller(&kernel);
+    let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
     let confirmed = domain_record(
@@ -432,7 +440,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     );
     let base = apply_domain(&mut kernel, &confirmed);
     let offline = file(&kernel, &alice, vec![init.id()], 2);
-    kernel.preserve_work(&caller, &offline).unwrap();
+    kernel.preserve_work(&caller_work, &offline).unwrap();
     let remove = domain_record(
         &kernel,
         &alice,
@@ -459,10 +467,10 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     assert!(authority.is_confirmed(init.id()));
     assert!(!authority.is_confirmed(offline.id()));
     assert_eq!(
-        kernel.work_disposition(&caller, offline.id()),
+        kernel.work_disposition(&caller_work, offline.id()),
         Ok(WorkDisposition::NeedsRepublication)
     );
-    assert_eq!(kernel.work(&caller, offline.id()).unwrap(), &offline);
+    assert_eq!(kernel.work(&caller_work, offline.id()).unwrap(), &offline);
     kernel.retain_history_candidate(&offline).unwrap();
     assert_eq!(
         kernel.finish_domain(DOMAIN, pending),

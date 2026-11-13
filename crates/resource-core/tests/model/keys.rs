@@ -252,7 +252,8 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         let (extra, old_key) = enroll(&mut kernel, &owner);
         let work = file(&kernel, &owner, vec![], 1);
         let caller = owner.caller(&kernel);
-        kernel.preserve_work(&caller, &work).unwrap();
+        let caller_work = kernel.open_local_work(&caller).unwrap();
+        kernel.preserve_work(&caller_work, &work).unwrap();
         let admission = kernel.prepare_admission(&caller, &work).unwrap();
         let prepared = prepare(&kernel, &owner, 30);
         let record = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
@@ -283,7 +284,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
             kernel.commit_admission(admission),
             Err(RuleError::StaleGeneration)
         );
-        assert_eq!(kernel.work(&caller, work.id()).unwrap(), &work);
+        assert_eq!(kernel.work(&caller_work, work.id()).unwrap(), &work);
         // Historical control stays confirmed, but cannot act as current completeness.
         assert_eq!(kernel.observe_domain(DOMAIN, &record), Ok(id));
         assert!(kernel.open_key_publication(&caller, &prepared).is_err());
@@ -404,7 +405,8 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
         .open_key_publication(&owner.caller(&kernel), &prepared)
         .unwrap();
     let work = file(&kernel, &owner, vec![], 1);
-    kernel.preserve_work(&owner.caller(&kernel), &work).unwrap();
+    let owner_work = kernel.open_local_work(&owner.caller(&kernel)).unwrap();
+    kernel.preserve_work(&owner_work, &work).unwrap();
     let remove = domain_record(
         &kernel,
         &owner,
@@ -456,10 +458,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
             .len(),
         1
     );
-    assert_eq!(
-        kernel.work(&owner.caller(&kernel), work.id()).unwrap(),
-        &work
-    );
+    assert_eq!(kernel.work(&owner_work, work.id()).unwrap(), &work);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -18,6 +18,8 @@ mod keys;
 pub use keys::{KeyPublication, PreparedKeyDistribution};
 mod files;
 pub use files::FileWritePlan;
+mod work;
+pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
 pub use control::{ControlCheckpoint, ControlTransition};
 
@@ -63,19 +65,6 @@ impl PreparedAdmission {
     pub fn fact(&self) -> &SignedResourceFact {
         &self.fact
     }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WorkDisposition {
-    Confirmed,
-    ConfirmedBranch,
-    Unconfirmed,
-    /// Publish new metadata with current qualification and legal parents.
-    NeedsRepublication,
-    LocalOnly,
-    WaitingControl,
-    NeedsDependencies,
-    NeedsReview,
 }
 
 /// The model has no persistence barrier and never reports a durable save,
@@ -297,98 +286,6 @@ impl Kernel {
         Ok(id)
     }
 
-    /// Retired/removed authors may still keep their own already-authored work.
-    /// In-memory retention is intentionally not called "saved successfully".
-    pub fn preserve_work(
-        &mut self,
-        caller: &Caller,
-        fact: &SignedResourceFact,
-    ) -> Result<FactId, RuleError> {
-        self.check_caller_local(caller)?;
-        if caller.subject.user != fact.body.author.subject.user {
-            return Err(RuleError::WrongSubject);
-        }
-        if caller.subject.device != fact.body.author.subject.device {
-            self.check_caller(caller)?;
-            self.identity(caller.subject.user)?
-                .historical_device(fact.body.author)?;
-        }
-        fact.verify_signature()?;
-        self.work.entry(fact.id()).or_insert_with(|| fact.clone());
-        Ok(fact.id())
-    }
-
-    pub fn work(&self, caller: &Caller, id: FactId) -> Result<&SignedResourceFact, RuleError> {
-        self.check_caller_local(caller)?;
-        let work = self.work.get(&id).ok_or(RuleError::MissingFact(id))?;
-        if work.body.author.subject.user != caller.subject.user {
-            return Err(RuleError::NotAuthorized);
-        }
-        if work.body.author.subject.device != caller.subject.device {
-            self.check_caller(caller)?;
-        }
-        Ok(work)
-    }
-
-    pub fn work_disposition(
-        &self,
-        caller: &Caller,
-        id: FactId,
-    ) -> Result<WorkDisposition, RuleError> {
-        let work = self.work(caller, id)?;
-        let authority = self.authority(work.body.domain)?;
-        let policy = match authority.current_control() {
-            Ok(policy) => policy,
-            Err(RuleError::ControlFork | RuleError::WaitingSeal) => {
-                return Ok(WorkDisposition::WaitingControl);
-            }
-            Err(error) => return Err(error),
-        };
-        let basis = authority.seal_basis(policy)?;
-        if basis.sealed.contains(&id) {
-            return Ok(WorkDisposition::Confirmed);
-        }
-        if authority.is_confirmed(id) {
-            return Ok(WorkDisposition::ConfirmedBranch);
-        }
-        match self
-            .identity(caller.subject.user)?
-            .current_device(caller.subject.device)
-        {
-            Ok(_) => {}
-            Err(RuleError::ControlFork) => return Ok(WorkDisposition::WaitingControl),
-            Err(RuleError::DeviceRetired | RuleError::NotAuthorized) => {
-                return Ok(WorkDisposition::LocalOnly);
-            }
-            Err(error) => return Err(error),
-        }
-        match authority.can_edit(caller.subject.user) {
-            Ok(()) => {}
-            Err(
-                RuleError::ManagementHostUnavailable
-                | RuleError::ControlFork
-                | RuleError::WaitingSeal,
-            ) => return Ok(WorkDisposition::WaitingControl),
-            Err(RuleError::NotAuthorized) => return Ok(WorkDisposition::LocalOnly),
-            Err(error) => return Err(error),
-        }
-        if work.body.author.subject.device != caller.subject.device {
-            return Ok(WorkDisposition::NeedsRepublication);
-        }
-        match self.files.validate_current_ancestry(work, basis) {
-            Ok(()) => {}
-            Err(RuleError::ClosedPhase) => return Ok(WorkDisposition::NeedsRepublication),
-            Err(RuleError::MissingFact(_)) => return Ok(WorkDisposition::NeedsDependencies),
-            Err(error) => return Err(error),
-        }
-        match self.validate_historical(work) {
-            Ok(_) => {}
-            Err(RuleError::MissingFact(_)) => return Ok(WorkDisposition::NeedsDependencies),
-            Err(_) => return Ok(WorkDisposition::NeedsReview),
-        }
-        Ok(WorkDisposition::Unconfirmed)
-    }
-
     pub fn prepare_admission(
         &self,
         caller: &Caller,
@@ -561,10 +458,14 @@ impl Kernel {
     }
 
     fn check_caller_local(&self, caller: &Caller) -> Result<(), RuleError> {
+        self.check_local_session(caller.instance, caller.lock)
+    }
+
+    fn check_local_session(&self, instance: [u8; 32], lock: u64) -> Result<(), RuleError> {
         if self.locked {
             return Err(RuleError::Locked);
         }
-        if caller.instance != self.instance || caller.lock != self.lock_generation {
+        if instance != self.instance || lock != self.lock_generation {
             return Err(RuleError::StaleGeneration);
         }
         Ok(())
@@ -613,6 +514,10 @@ impl Kernel {
         signer: &impl DeviceSigner,
     ) -> Result<(), RuleError> {
         self.current_subject(subject)?;
+        self.prove_signer(subject, signer)
+    }
+
+    fn prove_signer(&self, subject: Subject, signer: &impl DeviceSigner) -> Result<(), RuleError> {
         if signer.device_id() != subject.device {
             return Err(RuleError::WrongSubject);
         }

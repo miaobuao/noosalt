@@ -23,5 +23,5 @@ pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
     Caller, ControlCheckpoint, ControlTransition, FileWritePlan, Kernel, KeyPublication,
-    PreparedAdmission, PreparedKeyDistribution, ReadHandle, WorkDisposition,
+    LocalWorkHandle, PreparedAdmission, PreparedKeyDistribution, ReadHandle, WorkDisposition,
 };

@@ -285,11 +285,12 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
     );
     apply_domain(&mut kernel, &grant);
     let old_caller = bob.caller(&kernel);
+    let old_caller_work = kernel.open_local_work(&old_caller).unwrap();
     let old_ref = bob.reference(&kernel);
     let init = file(&kernel, &bob, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
     let offline = file(&kernel, &bob, vec![init.id()], 2);
-    kernel.preserve_work(&old_caller, &offline).unwrap();
+    kernel.preserve_work(&old_caller_work, &offline).unwrap();
     let next_device = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
     let next_manager =
         ManagementSigningKey::generate(ControlScope::User(bob.user), &mut Entropy(71)).unwrap();
@@ -311,9 +312,10 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
     .unwrap();
     let recovered = kernel.recover_user(&recovery).unwrap();
     let caller = kernel.authenticate(subject, &next_device).unwrap();
-    assert_eq!(kernel.work(&caller, offline.id()).unwrap(), &offline);
+    let caller_work = kernel.open_local_work(&caller).unwrap();
+    assert_eq!(kernel.work(&caller_work, offline.id()).unwrap(), &offline);
     assert_eq!(
-        kernel.work_disposition(&caller, offline.id()),
+        kernel.work_disposition(&caller_work, offline.id()),
         Ok(WorkDisposition::NeedsRepublication)
     );
     assert!(
@@ -354,10 +356,10 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
-        kernel.work_disposition(&caller, offline.id()),
+        kernel.work_disposition(&caller_work, offline.id()),
         Ok(WorkDisposition::LocalOnly)
     );
-    assert_eq!(kernel.work(&caller, offline.id()).unwrap(), &offline);
+    assert_eq!(kernel.work(&caller_work, offline.id()).unwrap(), &offline);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -367,8 +369,9 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
     let bob = Actor::new(30);
     let (mut kernel, domain_manager) = setup(&[&alice, &bob]);
     let old_caller = alice.caller(&kernel);
+    let old_caller_work = kernel.open_local_work(&old_caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
-    kernel.preserve_work(&old_caller, &init).unwrap();
+    kernel.preserve_work(&old_caller_work, &init).unwrap();
     let grant = domain_record(
         &kernel,
         &alice,
@@ -407,8 +410,9 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
     .unwrap();
     let user_control = kernel.recover_user(&user_recovery).unwrap();
     let caller = kernel.authenticate(subject, &device).unwrap();
+    let caller_work = kernel.open_local_work(&caller).unwrap();
     assert_eq!(
-        kernel.work_disposition(&caller, init.id()),
+        kernel.work_disposition(&caller_work, init.id()),
         Ok(WorkDisposition::WaitingControl)
     );
     kernel.retain_history_candidate(&init).unwrap();
@@ -441,8 +445,8 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
     kernel.recover_domain(&recovery).unwrap();
     assert_eq!(kernel.authority(DOMAIN).unwrap().can_read(bob.user), Ok(()));
     assert_eq!(
-        kernel.work_disposition(&caller, init.id()),
+        kernel.work_disposition(&caller_work, init.id()),
         Ok(WorkDisposition::Confirmed)
     );
-    assert_eq!(kernel.work(&caller, init.id()).unwrap(), &init);
+    assert_eq!(kernel.work(&caller_work, init.id()).unwrap(), &init);
 }

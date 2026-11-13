@@ -479,6 +479,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         admit(&mut kernel, &alice, fact);
     }
     let bob_caller = bob.caller(&kernel);
+    let bob_caller_work = kernel.open_local_work(&bob_caller).unwrap();
     let old_reader = kernel.open_read(&bob_caller, DOMAIN, DIRECTORY).unwrap();
     let early_competing = resource_fact(
         &kernel,
@@ -503,7 +504,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         vec![base.id()],
         rename(1, vec![base.id()], "offline"),
     );
-    kernel.preserve_work(&bob_caller, &offline).unwrap();
+    kernel.preserve_work(&bob_caller_work, &offline).unwrap();
     let prepared = kernel.prepare_admission(&bob_caller, &offline).unwrap();
     let missing = directory(
         &kernel,
@@ -551,10 +552,13 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
     // Historical validity does not grant current membership or reopen a phase.
     kernel.retain_history_candidate(&offline).unwrap();
     assert_eq!(
-        kernel.work_disposition(&bob_caller, offline.id()),
+        kernel.work_disposition(&bob_caller_work, offline.id()),
         Ok(WorkDisposition::LocalOnly)
     );
-    assert_eq!(kernel.work(&bob_caller, offline.id()).unwrap(), &offline);
+    assert_eq!(
+        kernel.work(&bob_caller_work, offline.id()).unwrap(),
+        &offline
+    );
     let descendant = directory(
         &kernel,
         &alice,
