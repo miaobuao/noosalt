@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
@@ -30,8 +31,14 @@ pub struct ValidatedSeal {
 #[derive(Default)]
 pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
-    pub(super) genesis: BTreeMap<ResourceId, BTreeSet<FactId>>,
+    pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+}
+
+pub(super) struct GenesisBindings {
+    pub ids: BTreeSet<FactId>,
+    /// Runtime invalidation only, not a winner or an authorization proof.
+    pub revision: Arc<()>,
 }
 
 impl ResourceHistory {
@@ -45,6 +52,16 @@ impl ResourceHistory {
 
     pub(crate) fn fact(&self, id: FactId) -> Option<&SignedResourceFact> {
         self.facts.get(&id).map(|fact| &fact.fact)
+    }
+
+    pub(crate) fn binding_revision(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+    ) -> Option<&Arc<()>> {
+        self.genesis
+            .get(&(domain, resource))
+            .map(|bindings| &bindings.revision)
     }
 
     pub(crate) fn validate(
@@ -106,7 +123,16 @@ impl ResourceHistory {
         }
         let body = &validated.fact.body;
         if body.is_genesis() {
-            self.genesis.entry(body.resource).or_default().insert(id);
+            self.genesis
+                .entry((body.domain, body.resource))
+                .and_modify(|bindings| {
+                    bindings.ids.insert(id);
+                    bindings.revision = Arc::new(());
+                })
+                .or_insert_with(|| GenesisBindings {
+                    ids: BTreeSet::from([id]),
+                    revision: Arc::new(()),
+                });
         }
         self.resources
             .entry((body.domain, body.resource))
@@ -182,7 +208,8 @@ impl ResourceHistory {
             {
                 return Err(RuleError::NonClosedSeal);
             }
-            if self.genesis[&body.resource]
+            if self.genesis[&(body.domain, body.resource)]
+                .ids
                 .iter()
                 .any(|other| *other != candidate.genesis && included(other))
             {

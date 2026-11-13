@@ -60,10 +60,12 @@ impl ResourceHistory {
         // binding. A seal fixes it; otherwise competing genesis needs evidence.
         let mut sealed = BTreeSet::new();
         let mut unsealed = BTreeSet::new();
-        for id in self.genesis.get(&resource).into_iter().flatten() {
-            if self.facts[id].fact.body.domain != basis.domain {
-                continue;
-            }
+        for id in self
+            .genesis
+            .get(&(basis.domain, resource))
+            .into_iter()
+            .flat_map(|bindings| &bindings.ids)
+        {
             if basis.sealed.contains(id) {
                 sealed.insert(*id);
             } else if eligible(id) {

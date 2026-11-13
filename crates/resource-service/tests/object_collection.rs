@@ -127,7 +127,7 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     let reader = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_file_read(&caller, target(), fact.id())
         .unwrap();
     let all = selected(vec![parent.id(), leaf.id()]);
     let stale = session.retention().unwrap().evaluate(&all).unwrap();
@@ -136,7 +136,7 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
         .unwrap()
         .evaluate(&selected(vec![unrelated.id()]))
         .unwrap();
-    let lease = session.acquire_file_lease(&reader, fact.id()).unwrap();
+    let lease = session.acquire_file_lease(&reader).unwrap();
     assert!(matches!(
         session.begin_collection(stale, &mut entropy),
         Err(IntentError::Retention(RetentionError::StalePlan))
@@ -160,20 +160,20 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     assert_eq!(objects.removals.get(), 1);
     session.lock().unwrap();
     assert!(matches!(
-        session.acquire_file_lease(&reader, fact.id()),
+        session.acquire_file_lease(&reader),
         Err(IntentError::Rule(RuleError::Locked))
     ));
     session.release_object_lease(lease).unwrap();
     session.unlock(alice.subject, &alice.device).unwrap();
     assert!(matches!(
-        session.acquire_file_lease(&reader, fact.id()),
+        session.acquire_file_lease(&reader),
         Err(IntentError::Rule(RuleError::StaleGeneration))
     ));
     let caller = alice.caller(session.kernel().unwrap());
     let reader = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_file_read(&caller, target(), fact.id())
         .unwrap();
     session
         .protect_objects(root(1, leaf.id()), &mut entropy)
@@ -191,7 +191,7 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
         .resume_deletion(parent.id())
         .unwrap();
     assert!(
-        matches!(session.acquire_file_lease(&reader, fact.id()), Err(IntentError::Retention(RetentionError::ObjectDeleting(id))) if id == parent.id())
+        matches!(session.acquire_file_lease(&reader), Err(IntentError::Retention(RetentionError::ObjectDeleting(id))) if id == parent.id())
     );
     let publications = objects.publications.get();
     for candidate in [&parent, &object(4, vec![parent.id()])] {
@@ -216,13 +216,12 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
         .evict_object(&mut objects, ticket, &mut entropy)
         .unwrap();
     assert_eq!(objects.read(leaf.id()), Ok(Some(leaf)));
+    let ResourceMetadata::File(expected) = &fact.body.metadata else {
+        unreachable!()
+    };
     assert_eq!(
-        session
-            .kernel()
-            .unwrap()
-            .read_fact(&reader, fact.id())
-            .unwrap(),
-        &fact
+        session.kernel().unwrap().read_file_version(&reader),
+        Ok(expected)
     );
     session
         .cache_object(&mut objects, &parent, &mut entropy)
@@ -234,14 +233,14 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     );
     assert_eq!(objects.removals.get(), removals);
     assert_eq!(objects.read(parent.id()), Ok(Some(parent)));
-    let lease = session.acquire_file_lease(&reader, fact.id()).unwrap();
+    let lease = session.acquire_file_lease(&reader).unwrap();
     session.recover(&mut entropy).unwrap();
     assert_eq!(
         session.release_object_lease(lease),
         Err(IntentError::Retention(RetentionError::StaleLease))
     );
     assert!(matches!(
-        session.acquire_file_lease(&reader, fact.id()),
+        session.acquire_file_lease(&reader),
         Err(IntentError::Rule(RuleError::StaleGeneration))
     ));
 }

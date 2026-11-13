@@ -14,12 +14,11 @@ use resource_service::{
     FileContentRef, FileIntentService, FileOperationStage, FileWriteIntent, IntentError,
     ResourceSession,
 };
-use resource_types::cipher::CipherObjectV1;
-use resource_types::{CanonicalSet, LocalStoreId, ObjectId, OperationId};
+use resource_types::{CanonicalSet, LocalStoreId, OperationId};
 
 mod support;
 use support::imports::{BYTES, index};
-use support::objects::TestObjects;
+use support::objects::CountObjects;
 use support::*;
 
 #[path = "file_commit/faults.rs"]
@@ -28,33 +27,6 @@ mod faults;
 mod guards;
 
 const OPERATION: OperationId = OperationId::from_bytes([0x87; 32]);
-
-#[derive(Default)]
-struct CountObjects {
-    inner: TestObjects,
-    reads: Cell<u64>,
-    recoveries: u64,
-}
-
-impl ObjectRepository for CountObjects {
-    fn store_id(&self) -> LocalStoreId {
-        self.inner.store_id()
-    }
-    fn recover(&mut self) -> Result<(), RepositoryError> {
-        self.recoveries += 1;
-        self.inner.recover()
-    }
-    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
-        self.reads.set(self.reads.get() + 1);
-        self.inner.read(id)
-    }
-    fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
-        self.inner.publish(object)
-    }
-    fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
-        self.inner.remove(id)
-    }
-}
 
 fn cache_body(
     session: &mut ResourceSession<impl Repository>,

@@ -4,6 +4,8 @@ mod authority;
 mod capabilities;
 #[path = "model/directory.rs"]
 mod directory;
+#[path = "model/file_reads.rs"]
+mod file_reads;
 #[path = "model/file_writes.rs"]
 mod file_writes;
 #[path = "model/history.rs"]

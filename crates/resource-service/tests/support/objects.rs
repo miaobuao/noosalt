@@ -17,6 +17,41 @@ pub struct TestObjects {
     pub namespace: Option<LocalStoreId>,
 }
 
+#[derive(Default)]
+pub struct CountObjects {
+    pub inner: TestObjects,
+    pub reads: Cell<u64>,
+    pub recoveries: u64,
+    pub read_error: Cell<Option<RepositoryError>>,
+}
+
+impl ObjectRepository for CountObjects {
+    fn store_id(&self) -> LocalStoreId {
+        self.inner.store_id()
+    }
+
+    fn recover(&mut self) -> Result<(), RepositoryError> {
+        self.recoveries += 1;
+        self.inner.recover()
+    }
+
+    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
+        self.reads.set(self.reads.get() + 1);
+        if let Some(error) = self.read_error.take() {
+            return Err(error);
+        }
+        self.inner.read(id)
+    }
+
+    fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
+        self.inner.publish(object)
+    }
+
+    fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
+        self.inner.remove(id)
+    }
+}
+
 impl ObjectRepository for TestObjects {
     fn store_id(&self) -> LocalStoreId {
         self.namespace.unwrap_or(super::STORE)

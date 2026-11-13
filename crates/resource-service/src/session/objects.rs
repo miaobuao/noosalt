@@ -1,13 +1,13 @@
 use resource_core::files::ResourceMetadata;
 use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
 use resource_core::retention::{
-    CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ProtectionRoot, Retention,
-    RetentionTransition,
+    CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ObjectState, ProtectionRoot,
+    Retention, RetentionError, RetentionTransition,
 };
-use resource_core::{PreparedAdmission, ReadHandle, RuleError};
+use resource_core::{FileReadHandle, PreparedAdmission, RuleError};
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
-use resource_types::{CanonicalSet, FactId, ObjectId, RetentionRootId};
+use resource_types::{CanonicalSet, ObjectId, RetentionRootId};
 
 use super::{IntentError, ResourceSession, SessionEvent};
 
@@ -20,6 +20,23 @@ impl<R: Repository> ResourceSession<R> {
             return Err(IntentError::InvalidStore);
         }
         Ok(())
+    }
+
+    /// No access is granted here. The host must check the exact capability and
+    /// live lease first; physical crash leftovers are not published objects.
+    pub(crate) fn read_indexed_object(
+        &self,
+        objects: &impl ObjectRepository,
+        id: ObjectId,
+    ) -> Result<CipherObjectV1, IntentError> {
+        self.check_ready()?;
+        self.check_object_repository(objects)?;
+        match self.retention.object_state(id) {
+            ObjectState::Missing => return Err(RetentionError::MissingObject(id).into()),
+            ObjectState::Deleting => return Err(RetentionError::ObjectDeleting(id).into()),
+            ObjectState::Present => {}
+        }
+        objects.read(id)?.ok_or(IntentError::MissingFileObject(id))
     }
 
     /// Host-only retention state, never a read capability or a backup receipt.
@@ -72,14 +89,10 @@ impl<R: Repository> ResourceSession<R> {
     /// requires its current kernel read handle; the lease grants no access.
     pub fn acquire_file_lease(
         &mut self,
-        handle: &ReadHandle,
-        version: FactId,
+        handle: &FileReadHandle,
     ) -> Result<ObjectLease, IntentError> {
         self.check_ready()?;
-        let fact = self.kernel.read_fact(handle, version)?;
-        let ResourceMetadata::File(file) = &fact.body.metadata else {
-            return Err(RuleError::WrongResourceKind.into());
-        };
+        let file = self.kernel.read_file_version(handle)?;
         Ok(self.retention.acquire(file.content.root_id())?)
     }
 

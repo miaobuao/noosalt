@@ -17,7 +17,7 @@ use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 mod keys;
 pub use keys::{KeyPublication, PreparedKeyDistribution};
 mod files;
-pub use files::FileWritePlan;
+pub use files::{FileReadHandle, FileWritePlan};
 mod work;
 pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;

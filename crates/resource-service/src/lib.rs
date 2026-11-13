@@ -7,6 +7,7 @@ mod import;
 mod intent;
 mod journal;
 mod operation;
+mod reading;
 mod session;
 mod store;
 mod work;
@@ -17,6 +18,7 @@ pub use import::{
     FileImportAppend, FileImportInput, FileImportPhase, FileImportResult, FileImportStatus,
 };
 pub use intent::FileWriteIntent;
+pub use reading::{FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
 pub use session::ResourceSession;
 pub use work::{

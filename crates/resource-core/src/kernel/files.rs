@@ -1,7 +1,12 @@
-use resource_crypto::DeviceSigner;
+use std::sync::Arc;
 
-use crate::files::{FileVersionProposal, ResourceFact, ResourceMetadata, SignedResourceFact};
-use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
+use resource_crypto::DeviceSigner;
+use resource_types::{FactId, ResourceRef};
+
+use crate::files::{
+    FileVersion, FileVersionProposal, ResourceFact, ResourceMetadata, SignedResourceFact,
+};
+use crate::{Caller, Kernel, PreparedAdmission, ReadHandle, RuleError, Subject};
 
 use super::Generations;
 
@@ -20,7 +25,85 @@ impl FileWritePlan {
     }
 }
 
+/// Current read qualification bound to one eligible immutable version. It is
+/// runtime-only and proves neither available bytes nor a collection lease.
+///
+/// ```compile_fail
+/// use resource_core::FileReadHandle;
+/// fn forge() -> FileReadHandle {
+///     FileReadHandle { read: todo!(), version: todo!(), binding: todo!() }
+/// }
+/// ```
+pub struct FileReadHandle {
+    read: ReadHandle,
+    version: FactId,
+    // Keeping the old allocation alive prevents address reuse from reviving it.
+    binding: Arc<()>,
+}
+
+impl FileReadHandle {
+    pub fn target(&self) -> ResourceRef {
+        ResourceRef {
+            domain: self.read.domain,
+            resource: self.read.resource,
+        }
+    }
+
+    pub fn version(&self) -> FactId {
+        self.version
+    }
+}
+
 impl Kernel {
+    /// Eligibility and causal closure are checked once. Ordinary new versions
+    /// cannot retarget this handle; a new genesis invalidates it conservatively.
+    pub fn open_file_read(
+        &self,
+        caller: &Caller,
+        target: ResourceRef,
+        version: FactId,
+    ) -> Result<FileReadHandle, RuleError> {
+        let read = self.open_read(caller, target.domain, target.resource)?;
+        let fact = self.read_fact(&read, version)?;
+        if !matches!(fact.body.metadata, ResourceMetadata::File(_)) {
+            return Err(RuleError::WrongResourceKind);
+        }
+        if !self.file_history(&read)?.versions().contains(&version) {
+            return Err(RuleError::ClosedPhase);
+        }
+        let binding = self
+            .files
+            .binding_revision(target.domain, target.resource)
+            .ok_or(RuleError::MissingFact(version))?
+            .clone();
+        Ok(FileReadHandle {
+            read,
+            version,
+            binding,
+        })
+    }
+
+    /// Each controlled fragment checks current qualification and the resource
+    /// binding marker, without scanning members or reordering file history.
+    pub fn read_file_version(&self, handle: &FileReadHandle) -> Result<&FileVersion, RuleError> {
+        self.check_read_handle(&handle.read)?;
+        if !self
+            .files
+            .binding_revision(handle.read.domain, handle.read.resource)
+            .is_some_and(|binding| Arc::ptr_eq(binding, &handle.binding))
+        {
+            return Err(RuleError::StaleGeneration);
+        }
+        let fact = self
+            .files
+            .fact(handle.version)
+            .ok_or(RuleError::MissingFact(handle.version))?;
+        let ResourceMetadata::File(version) = &fact.body.metadata else {
+            return Err(RuleError::WrongResourceKind);
+        };
+        Ok(version)
+    }
+
     /// Restored workflow data has no generations. Reauthorize the exact fixed
     /// candidate using current evidence, never by resolving user intent again.
     pub fn prepare_fixed_file_admission(

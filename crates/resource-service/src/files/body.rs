@@ -1,7 +1,7 @@
 use resource_core::files::ResourceMetadata;
 use resource_core::objects::FileBodyValidation;
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
+use resource_core::retention::ObjectLease;
 use resource_core::{Caller, PreparedAdmission, RuleError, Subject};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_types::{ObjectId, OperationId};
@@ -78,18 +78,7 @@ impl FileIntentService {
         let Some(binding) = validation.body.next_object() else {
             return Ok(None);
         };
-        match session.retention()?.object_state(binding.object_id) {
-            ObjectState::Missing => {
-                return Err(RetentionError::MissingObject(binding.object_id).into());
-            }
-            ObjectState::Deleting => {
-                return Err(RetentionError::ObjectDeleting(binding.object_id).into());
-            }
-            ObjectState::Present => {}
-        }
-        let object = objects
-            .read(binding.object_id)?
-            .ok_or(IntentError::MissingFileObject(binding.object_id))?;
+        let object = session.read_indexed_object(objects, binding.object_id)?;
         validation.body.supply(&object)?;
         Ok(Some(binding.object_id))
     }
