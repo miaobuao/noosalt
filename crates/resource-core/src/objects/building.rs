@@ -60,6 +60,14 @@ impl ManifestBuilder {
         self.length
     }
 
+    pub fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub fn is_input_finished(&self) -> bool {
+        self.finishing
+    }
+
     pub fn pending_manifest(&self) -> Option<&PendingManifest> {
         self.pending.as_ref()
     }

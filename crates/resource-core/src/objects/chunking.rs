@@ -134,6 +134,10 @@ impl FileChunker {
         self.state.domain
     }
 
+    pub fn matches_index(&self, index: &DomainIndexKey) -> bool {
+        self.state.domain == index.domain() && index.verify(&[], self.state.index)
+    }
+
     /// Accept only the returned prefix. The host retains any remainder and
     /// must process pending output before pushing more, including retries.
     pub fn push(&mut self, input: &[u8]) -> Result<usize, ObjectError> {
@@ -180,6 +184,14 @@ impl FileChunker {
     pub fn received_length(&self) -> u64 {
         // push() checked this sum before changing the window.
         self.state.processed + self.state.buffer.len() as u64
+    }
+
+    pub fn processed_length(&self) -> u64 {
+        self.state.processed
+    }
+
+    pub fn is_input_finished(&self) -> bool {
+        self.state.eof
     }
 
     pub fn is_complete(&self) -> bool {

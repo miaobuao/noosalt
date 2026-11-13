@@ -326,7 +326,7 @@ fn manifest_context_survives_uncertain_stage_and_compaction_without_rekeying() {
             let repository = TestRepository::default();
             let fault = Rc::new(Cell::new(None));
             let (mut session, _) = setup_repository(
-                FaultAt {
+                FaultAtRepository {
                     inner: repository.clone(),
                     remaining: fault.clone(),
                 },

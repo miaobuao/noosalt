@@ -18,6 +18,7 @@ use crate::store::EncryptedStore;
 use crate::work::WorkIndex;
 
 mod body_work;
+mod import;
 mod objects;
 mod work;
 

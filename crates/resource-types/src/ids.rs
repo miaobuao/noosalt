@@ -61,6 +61,8 @@ ids!(
     OperationId,
     /// One immutable piece of private local work, not a shared file version.
     ObjectWorkId,
+    /// One private sequential byte import, independent of a shared file fact.
+    FileImportId,
     IntentDigest,
     /// Host-bound namespace for one installation's encrypted repository.
     LocalStoreId,
@@ -75,6 +77,16 @@ impl ObjectId {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-object-v1");
         hasher.update(canonical_stored_object);
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+impl ObjectWorkId {
+    pub fn for_file_import(import: FileImportId, ordinal: u64) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-import-object-work-v1");
+        hasher.update(import.as_bytes());
+        hasher.update(&ordinal.to_be_bytes());
         Self(*hasher.finalize().as_bytes())
     }
 }

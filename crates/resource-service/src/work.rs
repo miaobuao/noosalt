@@ -14,6 +14,7 @@ use resource_types::{
 };
 
 use crate::IntentError;
+use crate::import::{ImportBinding, ImportIndex};
 use crate::store::EncryptedStore;
 
 mod body;
@@ -282,9 +283,38 @@ impl WireValue for ObjectWork {
 pub(crate) struct WorkIndex {
     entries: BTreeMap<Subject, BTreeMap<ObjectWorkId, (WorkBinding, ObjectWorkPhase)>>,
     pending: BTreeMap<Subject, BTreeSet<ObjectWorkId>>,
+    pub imports: ImportIndex,
 }
 
 impl WorkIndex {
+    pub fn update_import(&mut self, binding: &ImportBinding) -> Result<(), IntentError> {
+        self.imports.validate(binding)?;
+        let status = binding.status;
+        let previous = self
+            .imports
+            .get(binding.subject, status.id)
+            .map(|entry| entry.status);
+        if let Some(previous) = previous
+            && status.pieces > previous.pieces
+        {
+            let id = ObjectWorkId::for_file_import(status.id, previous.pieces);
+            let (piece, phase) = self
+                .get(binding.subject, id)
+                .ok_or(IntentError::InvalidFileImport)?;
+            let incorporated = status.incorporated - previous.incorporated;
+            if *phase != ObjectWorkPhase::Published
+                || piece.target != status.target
+                || piece.base != status.base
+                || (incorporated != 0 && piece.length != incorporated)
+                || status.root.is_some_and(|root| root != piece.object)
+            {
+                return Err(IntentError::InvalidFileImport);
+            }
+        }
+        self.imports.record(*binding);
+        Ok(())
+    }
+
     pub fn get(
         &self,
         subject: Subject,

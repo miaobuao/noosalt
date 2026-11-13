@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod durable;
+pub mod imports;
 pub mod objects;
 
 use std::cell::{Cell, RefCell};
@@ -346,6 +347,20 @@ pub fn work_key(subject: Subject, id: ObjectWorkId) -> LocalRecordId {
     )
 }
 
+pub fn import_key(subject: Subject, id: FileImportId) -> LocalRecordId {
+    use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+    let mut locator = Encoder::default();
+    locator.array(3);
+    SchemaVersion.encode(&mut locator);
+    subject.encode(&mut locator);
+    id.encode(&mut locator);
+    store_key().record_id(
+        STORE,
+        resource_types::local::LocalRecordPurpose::FileImport,
+        &locator.into_bytes(),
+    )
+}
+
 #[derive(Clone, Copy)]
 pub enum Fault {
     BeforeCommit,
@@ -356,6 +371,35 @@ pub enum Fault {
 pub struct FaultRepository {
     pub inner: TestRepository,
     pub fault: Rc<Cell<Option<Fault>>>,
+}
+
+pub struct FaultAtRepository {
+    pub inner: TestRepository,
+    pub remaining: Rc<Cell<Option<(u64, bool)>>>,
+}
+
+impl Repository for FaultAtRepository {
+    fn recover(&mut self) -> Result<(), RepositoryError> {
+        self.inner.recover()
+    }
+
+    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
+        self.inner.read(key)
+    }
+
+    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
+        if let Some((remaining, committed)) = self.remaining.get() {
+            if remaining == 1 {
+                self.remaining.set(None);
+                if committed {
+                    self.inner.commit(transaction)?;
+                }
+                return Err(RepositoryError::OutcomeUnknown);
+            }
+            self.remaining.set(Some((remaining - 1, committed)));
+        }
+        self.inner.commit(transaction)
+    }
 }
 
 impl Repository for FaultRepository {

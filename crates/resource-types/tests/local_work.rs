@@ -1,0 +1,54 @@
+use resource_types::codec::WireValue;
+use resource_types::local::LocalRecordPurpose;
+use resource_types::{FileImportId, ObjectWorkId};
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_closed() {
+    let import = FileImportId::from_bytes([0x91; 32]);
+    for (ordinal, expected) in [
+        (
+            0,
+            "10e840439ccd207e6a5925f7808cf985c37b8963ada67f2ae4a3f05f13f6085b",
+        ),
+        (
+            1,
+            "2a2ba5df771eb2e849af31d38337db048562c2e26440b7a7f63e18002beff29f",
+        ),
+        (
+            u64::MAX,
+            "1b6ffe3dcdd3058618261b5d10b74d4f575d6ef888cf75c3aa1939037c0bf02e",
+        ),
+    ] {
+        let piece = ObjectWorkId::for_file_import(import, ordinal);
+        assert_eq!(hex::encode(piece.as_bytes()), expected);
+        assert_ne!(
+            piece,
+            ObjectWorkId::for_file_import(FileImportId::from_bytes([0x92; 32]), ordinal)
+        );
+        assert_eq!(
+            ObjectWorkId::from_canonical_bytes(&piece.to_canonical_bytes()),
+            Ok(piece)
+        );
+    }
+    for (tag, purpose) in [
+        LocalRecordPurpose::StoreCheck,
+        LocalRecordPurpose::FileOperation,
+        LocalRecordPurpose::SessionFrontier,
+        LocalRecordPurpose::SessionEntry,
+        LocalRecordPurpose::ObjectWork,
+        LocalRecordPurpose::FileImport,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(purpose.to_canonical_bytes(), [tag as u8]);
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[tag as u8]),
+            Ok(purpose)
+        );
+    }
+    for unknown in [6, 23, 0x20, 0xf6] {
+        assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
+    }
+}

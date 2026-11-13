@@ -68,6 +68,9 @@ fn chunker_checkpoint_rejects_wrong_keys_bad_lengths_and_impossible_progress() {
     let key = index();
     let bytes = Zeroizing::new(FileChunker::new(&key).checkpoint().to_canonical_bytes());
     let wrong_key = DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]);
+    let chunker = FileChunker::new(&key);
+    assert!(chunker.matches_index(&key));
+    assert!(!chunker.matches_index(&wrong_key));
     assert!(matches!(
         FileChunker::resume(
             ChunkingCheckpoint::from_canonical_bytes(&bytes).unwrap(),
@@ -77,6 +80,7 @@ fn chunker_checkpoint_rejects_wrong_keys_bad_lengths_and_impossible_progress() {
     ));
     let foreign_key =
         DomainIndexKey::from_bytes(AccessDomainId::from_bytes([0x43; 32]), [0x31; 32]);
+    assert!(!chunker.matches_index(&foreign_key));
     assert!(matches!(
         FileChunker::resume(
             ChunkingCheckpoint::from_canonical_bytes(&bytes).unwrap(),

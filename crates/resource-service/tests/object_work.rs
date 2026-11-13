@@ -2,9 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use resource_core::identity::{DeviceChanges, DeviceRegistration};
-use resource_core::repository::{
-    ObjectRepository, Repository, RepositoryError, RepositoryTransaction, StoredRecord,
-};
+use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
 use resource_core::retention::{ObjectState, RetentionError};
 use resource_core::{Appointment, ControlTransition, LocalWorkHandle, RuleError, Subject};
 use resource_crypto::{
@@ -153,11 +151,6 @@ fn work_retries_keep_exact_bytes_keys_and_base_and_compact_only_after_publicatio
     assert_eq!(session.object_work_status(&owner, WORK), Ok(published));
 }
 
-struct FaultAt {
-    inner: TestRepository,
-    remaining: Rc<Cell<Option<(u64, bool)>>>,
-}
-
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn publication_witness_sees_durable_key_material_and_entropy_loss_preserves_the_pending_effect() {
@@ -288,28 +281,6 @@ fn publication_witness_sees_durable_key_material_and_entropy_loss_preserves_the_
         }
     }
 }
-impl Repository for FaultAt {
-    fn recover(&mut self) -> Result<(), RepositoryError> {
-        self.inner.recover()
-    }
-    fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
-        self.inner.read(key)
-    }
-    fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
-        if let Some((remaining, committed)) = self.remaining.get() {
-            if remaining == 1 {
-                self.remaining.set(None);
-                if committed {
-                    self.inner.commit(transaction)?;
-                }
-                return Err(RepositoryError::OutcomeUnknown);
-            }
-            self.remaining.set(Some((remaining - 1, committed)));
-        }
-        self.inner.commit(transaction)
-    }
-}
-
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_metadata_seam_recovers_the_original_ciphertext_and_never_loses_the_key_source() {
@@ -319,7 +290,7 @@ fn every_metadata_seam_recovers_the_original_ciphertext_and_never_loses_the_key_
             let repository = TestRepository::default();
             let fault = Rc::new(Cell::new(None));
             let (mut session, _) = setup_repository(
-                FaultAt {
+                FaultAtRepository {
                     inner: repository.clone(),
                     remaining: fault.clone(),
                 },

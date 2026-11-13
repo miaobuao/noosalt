@@ -10,6 +10,7 @@ use resource_types::local::RecordRevision;
 use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 
 use crate::IntentError;
+use crate::import::ImportBinding;
 use crate::work::{WorkBinding, WorkIndex};
 
 pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
@@ -71,6 +72,7 @@ pub(crate) enum SessionEvent {
     Retention(RetentionTransition),
     StageObjectWork(WorkBinding),
     PublishObjectWork(WorkBinding),
+    FileImport(ImportBinding),
 }
 
 impl SessionEvent {
@@ -125,6 +127,7 @@ impl SessionEvent {
                 }
                 work.complete(binding)?;
             }
+            Self::FileImport(binding) => work.update_import(binding)?,
         }
         Ok(())
     }
@@ -158,6 +161,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(5);
                 binding.encode(encoder);
             }
+            Self::FileImport(binding) => {
+                encoder.unsigned(6);
+                binding.encode(encoder);
+            }
         }
     }
 
@@ -170,6 +177,7 @@ impl WireValue for SessionEvent {
             3 => Ok(Self::Retention(RetentionTransition::decode(decoder)?)),
             4 => Ok(Self::StageObjectWork(WorkBinding::decode(decoder)?)),
             5 => Ok(Self::PublishObjectWork(WorkBinding::decode(decoder)?)),
+            6 => Ok(Self::FileImport(ImportBinding::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

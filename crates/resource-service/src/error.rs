@@ -28,6 +28,11 @@ pub enum IntentError {
     InvalidObjectWork,
     ObjectWorkConflict,
     MissingWorkObject,
+    UnknownFileImport,
+    InvalidFileImport,
+    FileImportConflict,
+    FileImportOffsetMismatch { expected: u64, actual: u64 },
+    IncompleteFileImport,
 }
 
 impl From<RuleError> for IntentError {
