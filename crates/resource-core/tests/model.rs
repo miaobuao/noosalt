@@ -8,5 +8,7 @@ mod history;
 mod identity;
 #[path = "model/keys.rs"]
 mod keys;
+#[path = "model/linear_history.rs"]
+mod linear_history;
 #[path = "model/support.rs"]
 mod support;

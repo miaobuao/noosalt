@@ -8,7 +8,7 @@ use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserCo
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::{ModelValue, next};
-use crate::files::{FileHistory, SignedFileFact, ValidatedFileFact};
+use crate::files::{FileHistory, LinearFileHistory, SignedFileFact, ValidatedFileFact};
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
@@ -421,15 +421,30 @@ impl Kernel {
 
     /// Each controlled output fragment must revalidate this handle.
     pub fn read_fact(&self, handle: &ReadHandle, id: FactId) -> Result<&SignedFileFact, RuleError> {
-        self.check_generations(handle.instance, handle.domain, &handle.generations)?;
-        self.current_subject(handle.caller)?;
-        self.authority(handle.domain)?
-            .can_read(handle.caller.user)?;
+        self.check_read_handle(handle)?;
         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
         if fact.body.domain != handle.domain || fact.body.resource != handle.resource {
             return Err(RuleError::WrongScope);
         }
         Ok(fact)
+    }
+
+    /// Returns a resource-scoped ordering under settled control. Read each
+    /// selected fact through the handle again; the snapshot is not a capability.
+    pub fn file_history(&self, handle: &ReadHandle) -> Result<LinearFileHistory, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        self.files.linear_history(
+            handle.resource,
+            authority.seal_basis(authority.current_control()?)?,
+        )
+    }
+
+    fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
+        self.check_generations(handle.instance, handle.domain, &handle.generations)?;
+        self.current_subject(handle.caller)?;
+        let authority = self.authority(handle.domain)?;
+        authority.can_read(handle.caller.user)?;
+        Ok(authority)
     }
 
     fn validate_historical(&self, fact: &SignedFileFact) -> Result<ValidatedFileFact, RuleError> {

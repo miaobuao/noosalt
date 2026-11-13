@@ -15,6 +15,9 @@ use crate::authority::{SealBasis, WriterAuthorization};
 use crate::control::ModelValue;
 use crate::{DeviceRef, RuleError};
 
+mod linear;
+pub use linear::LinearFileHistory;
+
 /// Opaque file-root metadata used by the model, never plaintext file bytes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileFact {
@@ -24,7 +27,8 @@ pub struct FileFact {
     pub author: DeviceRef,
     pub policy: DomainControlId,
     pub initialize: bool,
-    /// Observed file versions explicitly replaced by this version.
+    /// Observed legal versions used as causal bases. Automatic history ordering
+    /// never rewrites this set or creates dependencies between adjacent items.
     pub parents: CanonicalSet<FactId>,
     pub root: ObjectId,
     pub length: u64,
@@ -110,6 +114,7 @@ pub struct ValidatedSeal {
 pub struct FileHistory {
     facts: BTreeMap<FactId, ValidatedFileFact>,
     genesis: BTreeMap<ResourceId, BTreeSet<FactId>>,
+    resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
 }
 
 impl FileHistory {
@@ -179,6 +184,10 @@ impl FileHistory {
         if body.initialize {
             self.genesis.entry(body.resource).or_default().insert(id);
         }
+        self.resources
+            .entry((body.domain, body.resource))
+            .or_default()
+            .insert(id);
         self.facts.insert(id, validated);
     }
 

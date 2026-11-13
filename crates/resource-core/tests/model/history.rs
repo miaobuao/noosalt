@@ -59,6 +59,13 @@ fn resource_genesis_binding_is_confirmed_independently_of_candidate_arrival_orde
         assert_eq!(authority.current_control(), Ok(id));
         assert!(authority.is_confirmed(first.id()));
         assert!(!authority.is_confirmed(second.id()));
+        let reader = kernel
+            .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE)
+            .unwrap();
+        assert_eq!(
+            kernel.file_history(&reader).unwrap().versions(),
+            [first.id()]
+        );
         let conflicting_seal = domain_record(
             &kernel,
             &alice,
@@ -122,6 +129,15 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
             assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(version.id()));
             assert_eq!(kernel.retain_history_candidate(version), Ok(version.id()));
         }
+        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let mut concurrent = [first.id(), second.id()];
+        concurrent.sort_unstable();
+        let history = kernel.file_history(&reader).unwrap();
+        assert_eq!(
+            history.versions(),
+            [init.id(), concurrent[0], concurrent[1]]
+        );
+        assert_eq!(history.current(), Some(concurrent[1]));
 
         // Choosing one payload replaces only the explicitly observed versions.
         let resolution = file(&kernel, &alice, vec![first.id(), second.id()], 2);
@@ -140,6 +156,10 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
         );
         apply_domain(&mut kernel, &resolved);
         let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        assert_eq!(
+            kernel.file_history(&reader).unwrap().current(),
+            Some(resolution.id())
+        );
         for version in [&init, &first, &second, &resolution] {
             assert_eq!(kernel.read_fact(&reader, version.id()).unwrap(), version);
         }
@@ -221,6 +241,18 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         kernel.prepare_admission(&alice_caller, &smuggled),
         Err(RuleError::ClosedPhase)
     ));
+    kernel.retain_history_candidate(&smuggled).unwrap();
+    let descendant = file(&kernel, &alice, vec![smuggled.id()], 6);
+    kernel.retain_history_candidate(&descendant).unwrap();
+    let reader = kernel.open_read(&alice_caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(
+        kernel.file_history(&reader).unwrap().versions(),
+        [init.id(), valid_successor.id()]
+    );
+    assert_eq!(
+        kernel.read_fact(&reader, offline_bob.id()).unwrap(),
+        &offline_bob
+    );
     // Adoption republishes opaque file bytes on a legal base, preserving audit.
     let mut adopted = file(&kernel, &alice, vec![init.id()], 2).body;
     adopted.adopted_from = Some(offline_bob.id());
@@ -315,6 +347,12 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
         Ok(WorkDisposition::ConfirmedBranch)
     );
     assert_eq!(kernel.work(&caller, second.id()).unwrap(), &second);
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(
+        kernel.file_history(&reader).unwrap().versions(),
+        [init.id(), first.id()]
+    );
+    assert_eq!(kernel.read_fact(&reader, second.id()).unwrap(), &second);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

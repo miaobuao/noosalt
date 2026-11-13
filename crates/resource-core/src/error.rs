@@ -21,6 +21,7 @@ pub enum RuleError {
     StaleRecovery,
     OwnershipUnproven,
     InvalidFileMetadata,
+    AmbiguousResource,
     NonClosedSeal,
     ClosedPhase,
     StaleGeneration,

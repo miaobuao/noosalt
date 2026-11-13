@@ -32,6 +32,10 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
     kernel.retain_history_candidate(&init).unwrap();
     let reader = kernel.open_read(&bob_caller, DOMAIN, RESOURCE).unwrap();
     assert_eq!(kernel.read_fact(&reader, init.id()).unwrap(), &init);
+    assert_eq!(
+        kernel.file_history(&reader).unwrap().current(),
+        Some(init.id())
+    );
     let missing = file(&kernel, &alice, vec![init.id()], 2);
     kernel.preserve_work(&alice_caller, &missing).unwrap();
     let prepared = kernel.prepare_admission(&alice_caller, &missing).unwrap();
@@ -60,11 +64,16 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         kernel.read_fact(&reader, init.id()),
         Err(RuleError::StaleGeneration)
     );
+    assert_eq!(
+        kernel.file_history(&reader),
+        Err(RuleError::StaleGeneration)
+    );
     assert!(matches!(
         kernel.open_read(&bob_caller, DOMAIN, RESOURCE),
         Err(RuleError::NotAuthorized)
     ));
-    assert!(kernel.open_read(&alice_caller, DOMAIN, RESOURCE).is_ok());
+    let remaining = kernel.open_read(&alice_caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(kernel.file_history(&remaining), Err(RuleError::WaitingSeal));
     assert_eq!(
         kernel.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
@@ -77,6 +86,11 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         ControlStatus::Ready
     );
     assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(missing.id()));
+    let fresh = kernel.open_read(&alice_caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(
+        kernel.file_history(&fresh).unwrap().current(),
+        Some(missing.id())
+    );
 
     let next_missing = file(&kernel, &alice, vec![missing.id()], 3);
     let add = domain_record(
@@ -131,8 +145,16 @@ fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
                 kernel.read_fact(&reader, init.id()),
                 Err(RuleError::StaleGeneration)
             );
+            assert_eq!(
+                kernel.file_history(&reader),
+                Err(RuleError::StaleGeneration)
+            );
             let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
             assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
+            assert_eq!(
+                kernel.file_history(&fresh).unwrap().current(),
+                Some(init.id())
+            );
         } else {
             kernel.observe_user(&change).unwrap();
             assert_eq!(
@@ -167,6 +189,10 @@ fn unrelated_identity_changes_do_not_become_cross_space_watermarks() {
     );
     kernel.observe_user(&change).unwrap();
     assert_eq!(kernel.read_fact(&handle, init.id()).unwrap(), &init);
+    assert_eq!(
+        kernel.file_history(&handle).unwrap().current(),
+        Some(init.id())
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -203,6 +229,9 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         kernel.read_fact(&wrong_resource, init.id()),
         Err(RuleError::WrongScope)
     );
+    let absent = kernel.file_history(&wrong_resource).unwrap();
+    assert!(absent.versions().is_empty());
+    assert_eq!(absent.current(), None);
     let mut other = Kernel::new(&mut Entropy(0xf1)).unwrap();
     assert!(matches!(
         other.open_read(&caller, DOMAIN, RESOURCE),
@@ -212,6 +241,7 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         other.read_fact(&handle, init.id()),
         Err(RuleError::StaleGeneration)
     );
+    assert_eq!(other.file_history(&handle), Err(RuleError::StaleGeneration));
     let prepared = kernel.prepare_admission(&caller, &init).unwrap();
     assert_eq!(
         other.commit_admission(prepared),
@@ -221,10 +251,15 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
     let prepared = kernel.prepare_admission(&caller, &init).unwrap();
     kernel.lock().unwrap();
     assert_eq!(kernel.read_fact(&handle, init.id()), Err(RuleError::Locked));
+    assert_eq!(kernel.file_history(&handle), Err(RuleError::Locked));
     assert_eq!(kernel.work(&caller, init.id()), Err(RuleError::Locked));
     let unlocked = kernel.unlock(alice.subject(), &alice.device).unwrap();
     assert_eq!(
         kernel.read_fact(&handle, init.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(
+        kernel.file_history(&handle),
         Err(RuleError::StaleGeneration)
     );
     assert_eq!(
@@ -238,4 +273,8 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
     assert_eq!(kernel.work(&unlocked, init.id()).unwrap(), &init);
     let fresh = kernel.open_read(&unlocked, DOMAIN, RESOURCE).unwrap();
     assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
+    assert_eq!(
+        kernel.file_history(&fresh).unwrap().current(),
+        Some(init.id())
+    );
 }
