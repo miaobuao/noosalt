@@ -22,10 +22,12 @@ mod work;
 pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
 pub use control::{ControlCheckpoint, ControlTransition};
+mod scopes;
+use scopes::{IdentityRevision, ScopeDependencies};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Generations {
-    identities: BTreeMap<UserId, Option<u64>>,
+    identities: IdentityRevision,
     authority: u64,
     lock: u64,
 }
@@ -72,6 +74,7 @@ impl PreparedAdmission {
 pub struct Kernel {
     identities: BTreeMap<UserId, Identity>,
     domains: BTreeMap<AccessDomainId, Authority>,
+    scope_dependencies: ScopeDependencies,
     files: ResourceHistory,
     work: BTreeMap<FactId, SignedResourceFact>,
     instance: [u8; 32],
@@ -88,6 +91,7 @@ impl Kernel {
         Ok(Self {
             identities: BTreeMap::new(),
             domains: BTreeMap::new(),
+            scope_dependencies: ScopeDependencies::default(),
             files: ResourceHistory::default(),
             work: BTreeMap::new(),
             instance,
@@ -100,7 +104,10 @@ impl Kernel {
         if self.identities.contains_key(&identity.user()) {
             return Err(RuleError::InvalidChange);
         }
-        self.identities.insert(identity.user(), identity);
+        let user = identity.user();
+        self.identities.insert(user, identity);
+        self.scope_dependencies.invalidate(user);
+        self.refresh_management_barriers(user)?;
         Ok(())
     }
 
@@ -174,6 +181,7 @@ impl Kernel {
         let host = self.current_bound(genesis.host)?;
         let authority = Authority::initialize(genesis, &owner, &host)?;
         self.domains.insert(genesis.domain, authority);
+        self.refresh_scope_dependencies(genesis.domain);
         Ok(())
     }
 
@@ -182,21 +190,29 @@ impl Kernel {
         record: &ControlRecord<DeviceChanges>,
     ) -> Result<UserControlId, RuleError> {
         let user = record.request.body.requester.subject.user;
-        let id = self
+        let identity = self
             .identities
             .get_mut(&user)
-            .ok_or(RuleError::NotAuthorized)?
-            .observe(record)?;
+            .ok_or(RuleError::NotAuthorized)?;
+        let previous = identity.generation();
+        let id = identity.observe(record)?;
+        if previous != identity.generation() {
+            self.scope_dependencies.invalidate(user);
+        }
         self.refresh_management_barriers(user)?;
         Ok(id)
     }
 
     pub fn recover_user(&mut self, recovery: &UserRecovery) -> Result<UserControlId, RuleError> {
-        let id = self
+        let identity = self
             .identities
             .get_mut(&recovery.user)
-            .ok_or(RuleError::NotAuthorized)?
-            .recover(recovery)?;
+            .ok_or(RuleError::NotAuthorized)?;
+        let previous = identity.generation();
+        let id = identity.recover(recovery)?;
+        if previous != identity.generation() {
+            self.scope_dependencies.invalidate(recovery.user);
+        }
         self.refresh_management_barriers(recovery.user)?;
         Ok(id)
     }
@@ -230,10 +246,13 @@ impl Kernel {
         {
             self.validate_key_distribution(domain, distribution)?;
         }
-        self.domains
+        let id = self
+            .domains
             .get_mut(&domain)
             .ok_or(RuleError::NotAuthorized)?
-            .observe(record, &requester, &host, next_host.as_ref())
+            .observe(record, &requester, &host, next_host.as_ref())?;
+        self.refresh_scope_dependencies(domain);
+        Ok(id)
     }
 
     pub fn finish_domain(
@@ -260,7 +279,9 @@ impl Kernel {
             authority.seal_basis(base)?,
             &record.request.body.action.seal,
         )?;
-        self.domains.get_mut(&domain).unwrap().finish(id, &seal)
+        self.domains.get_mut(&domain).unwrap().finish(id, &seal)?;
+        self.refresh_scope_dependencies(domain);
+        Ok(())
     }
 
     pub fn recover_domain(
@@ -268,10 +289,13 @@ impl Kernel {
         recovery: &DomainRecovery,
     ) -> Result<DomainControlId, RuleError> {
         let host = self.current_bound(recovery.host)?;
-        self.domains
+        let id = self
+            .domains
             .get_mut(&recovery.domain)
             .ok_or(RuleError::NotAuthorized)?
-            .recover(recovery, &host)
+            .recover(recovery, &host)?;
+        self.refresh_scope_dependencies(recovery.domain);
+        Ok(id)
     }
 
     /// Preserves verified historical metadata without promoting it to the
@@ -429,19 +453,25 @@ impl Kernel {
         self.identity(subject.user)?.current_device(subject.device)
     }
 
+    fn refresh_scope_dependencies(&mut self, domain: AccessDomainId) {
+        // Pending parents and fork heads remain dependencies until the same
+        // authority rules stop considering them part of the live scope.
+        self.scope_dependencies
+            .bind(domain, self.domains[&domain].scope_users());
+    }
+
     fn refresh_management_barriers(&mut self, user: UserId) -> Result<(), RuleError> {
         let identity = self.identity(user)?;
-        let affected: Vec<_> = self
-            .domains
-            .iter()
-            .filter_map(|(domain, authority)| {
-                authority
-                    .management_hosts()
-                    .iter()
-                    .any(|host| host.user == user && identity.current_device(host.device).is_err())
-                    .then_some(*domain)
-            })
-            .collect();
+        let affected: Vec<_> =
+            self.scope_dependencies
+                .affected(user)
+                .filter(|domain| {
+                    // Every management host belongs to its branch's members.
+                    self.domains[domain].management_hosts().iter().any(|host| {
+                        host.user == user && identity.current_device(host.device).is_err()
+                    })
+                })
+                .collect();
         for domain in affected {
             self.domains
                 .get_mut(&domain)
@@ -479,13 +509,11 @@ impl Kernel {
 
     fn generations(&self, domain: AccessDomainId) -> Result<Generations, RuleError> {
         let authority = self.authority(domain)?;
-        // Pending barriers also invalidate existing handles, without requiring
-        // the missing seal to be resolved first.
-        let identities = authority
-            .scope_users()
-            .into_iter()
-            .map(|user| (user, self.identities.get(&user).map(Identity::generation)))
-            .collect();
+        let identities = self
+            .scope_dependencies
+            .revision(domain)
+            .ok_or(RuleError::NotAuthorized)?
+            .clone();
         Ok(Generations {
             identities,
             authority: authority.generation(),

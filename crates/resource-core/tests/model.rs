@@ -14,5 +14,7 @@ mod identity;
 mod keys;
 #[path = "model/linear_history.rs"]
 mod linear_history;
+#[path = "model/scopes.rs"]
+mod scopes;
 #[path = "model/support.rs"]
 mod support;
