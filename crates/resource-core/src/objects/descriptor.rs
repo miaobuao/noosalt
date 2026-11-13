@@ -125,7 +125,8 @@ impl ManifestDescriptor {
         self.content_length
     }
 
-    pub(super) fn validate_position(&self, position: ManifestPosition) -> Result<(), ObjectError> {
+    /// Expected shape only, not authentication or evidence of available nodes.
+    pub fn validate_position(&self, position: ManifestPosition) -> Result<(), ObjectError> {
         if position == ManifestPosition::Root && self.height == 0 {
             return Ok(());
         }

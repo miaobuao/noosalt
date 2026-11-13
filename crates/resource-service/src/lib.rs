@@ -12,4 +12,7 @@ mod work;
 pub use error::IntentError;
 pub use files::{FileIntentService, FileOperationStage, FileOperationStatus};
 pub use session::ResourceSession;
-pub use work::{ObjectWorkInput, ObjectWorkPhase, ObjectWorkStatus};
+pub use work::{
+    ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,
+    ObjectWorkPhase, ObjectWorkStatus,
+};

@@ -23,6 +23,15 @@ pub enum ManifestNode {
 }
 
 impl ManifestNode {
+    /// Local shape and spans only, not descendant validity or availability.
+    pub fn validate(
+        &self,
+        domain: AccessDomainId,
+        position: ManifestPosition,
+    ) -> Result<(), ObjectError> {
+        self.summary(domain, position).map(|_| ())
+    }
+
     pub fn storage_children(&self) -> CanonicalSet<ObjectId> {
         CanonicalSet::new(match self {
             Self::EmptyRoot => Vec::new(),

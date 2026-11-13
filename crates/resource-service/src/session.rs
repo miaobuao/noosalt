@@ -17,6 +17,7 @@ use crate::journal::{
 use crate::store::EncryptedStore;
 use crate::work::WorkIndex;
 
+mod body_work;
 mod objects;
 mod work;
 

@@ -20,6 +20,9 @@ mod support;
 use support::objects::TestObjects;
 use support::*;
 
+#[path = "object_work/body.rs"]
+mod body;
+
 const WORK: ObjectWorkId = ObjectWorkId::from_bytes([0x81; 32]);
 const BYTES: &[u8] = b"private original work\0\xff\x80, not an application format";
 

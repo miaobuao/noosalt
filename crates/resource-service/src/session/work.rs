@@ -1,4 +1,5 @@
 use resource_core::LocalWorkHandle;
+use resource_core::Subject;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::ObjectDescriptor;
 use resource_crypto::{AeadOpenedPlaintext, EntropySource, seal_object};
@@ -7,7 +8,7 @@ use resource_types::cipher::CipherObjectV1;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 
 use super::{IntentError, ResourceSession, SessionEvent};
-use crate::work::{ObjectWork, WorkBinding, WorkPayload};
+use crate::work::{ObjectWork, WorkContent, WorkPayload};
 use crate::{ObjectWorkInput, ObjectWorkPhase, ObjectWorkStatus};
 
 impl<R: Repository> ResourceSession<R> {
@@ -22,13 +23,11 @@ impl<R: Repository> ResourceSession<R> {
         input: &ObjectWorkInput<'_>,
         entropy: &mut impl EntropySource,
     ) -> Result<ObjectWorkStatus, IntentError> {
-        self.check_ready()?;
-        let subject = self.kernel.local_work_subject(handle)?;
-        self.check_object_repository(objects)?;
+        let subject = self.work_subject_for_stage(objects, handle)?;
         if self.work.get(subject, id).is_some() {
             let work = self.load_object_work(handle, id)?;
             let object = self.resolve_work_object(objects, &work)?;
-            if !work.matches(input, &object)? {
+            if work.content != WorkContent::Opaque || !work.matches(input, &object)? {
                 return Err(IntentError::ObjectWorkConflict);
             }
             return Ok(work.binding.status(work.payload.phase()));
@@ -40,22 +39,38 @@ impl<R: Repository> ResourceSession<R> {
             input.plaintext,
             entropy,
         )?;
+        self.stage_work_record(
+            ObjectWork::prepared(subject, id, input, sealed, WorkContent::Opaque),
+            entropy,
+        )
+    }
+
+    pub(super) fn work_subject_for_stage(
+        &self,
+        objects: &impl ObjectRepository,
+        handle: &LocalWorkHandle,
+    ) -> Result<Subject, IntentError> {
+        self.check_ready()?;
+        let subject = self.kernel.local_work_subject(handle)?;
+        self.check_object_repository(objects)?;
+        Ok(subject)
+    }
+
+    pub(super) fn stage_work_record(
+        &mut self,
+        work: ObjectWork,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ObjectWorkStatus, IntentError> {
+        if !work.consistent() {
+            return Err(IntentError::InvalidObjectWork);
+        }
+        let WorkPayload::Staged(object) = &work.payload else {
+            return Err(IntentError::InvalidObjectWork);
+        };
         self.retention
-            .check_publication(&ObjectDescriptor::of(&sealed.object)?)?;
-        let binding = WorkBinding {
-            subject,
-            id,
-            target: input.target,
-            base: input.base,
-            object: sealed.object.id(),
-            length: sealed.object.header.plaintext_length,
-        };
-        let key = ObjectWork::record_key(&self.store, subject, id)?;
-        let work = ObjectWork {
-            binding: binding.clone(),
-            payload: WorkPayload::Staged(sealed.object),
-            key: sealed.key,
-        };
+            .check_publication(&ObjectDescriptor::of(object)?)?;
+        let binding = work.binding.clone();
+        let key = ObjectWork::record_key(&self.store, binding.subject, binding.id)?;
         let write =
             self.store
                 .prepare_write(key, LocalRecordPurpose::ObjectWork, None, &work, entropy)?;
@@ -99,7 +114,8 @@ impl<R: Repository> ResourceSession<R> {
         let mut work = self.load_object_work(handle, id)?;
         let object = self.resolve_work_object(objects, &work)?;
         // Verify that the retained key really opens these bytes before losing
-        // the staged recovery source. This is not private-manifest validation.
+        // the staged recovery source. Opaque work still proves AEAD only;
+        // typed manifests additionally check their recorded structure.
         work.open(&object)?;
         self.publish_object(objects, &object, entropy)?;
         if work.payload.phase() == ObjectWorkPhase::Staged {
@@ -151,7 +167,7 @@ impl<R: Repository> ResourceSession<R> {
         work.open(&object)
     }
 
-    fn load_object_work(
+    pub(super) fn load_object_work(
         &self,
         handle: &LocalWorkHandle,
         id: ObjectWorkId,
@@ -176,7 +192,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(work)
     }
 
-    fn resolve_work_object(
+    pub(super) fn resolve_work_object(
         &self,
         objects: &mut impl ObjectRepository,
         work: &ObjectWork,

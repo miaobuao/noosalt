@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use resource_core::objects::seal_chunk;
 use resource_core::repository::ObjectRepository;
 use resource_core::retention::ObjectState;
-use resource_crypto::seal_object;
+use resource_crypto::DomainIndexKey;
 use resource_repository::{FileObjectRepository, SqliteRepository};
-use resource_service::{ObjectWorkInput, ObjectWorkPhase, ResourceSession};
-use resource_types::cipher::CipherKind;
+use resource_service::{ChunkWorkInput, ObjectWorkPhase, ResourceSession};
 use resource_types::*;
 
 mod support;
@@ -19,12 +19,11 @@ const WORK: ObjectWorkId = ObjectWorkId::from_bytes([0x81; 32]);
 const BYTES: &[u8] =
     b"private crash-preserved work\0\xff, the DEK must survive every acknowledged seam";
 
-fn input() -> ObjectWorkInput<'static> {
-    ObjectWorkInput {
+fn input(index: &DomainIndexKey) -> ChunkWorkInput<'_> {
+    ChunkWorkInput {
         target: target(),
         base: None,
-        kind: CipherKind::DataChunk,
-        storage_children: CanonicalSet::new(vec![]),
+        index,
         plaintext: BYTES,
     }
 }
@@ -33,14 +32,8 @@ fn input() -> ObjectWorkInput<'static> {
 fn abrupt_exit_at_every_work_seam_preserves_acknowledged_bytes_and_keys_without_plaintext_on_disk()
 {
     let alice = Actor::new(10);
-    let expected = seal_object(
-        DOMAIN,
-        CipherKind::DataChunk,
-        CanonicalSet::new(vec![]),
-        BYTES,
-        &mut Entropy(0x60),
-    )
-    .unwrap();
+    let key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
+    let expected = seal_chunk(&key, BYTES, &mut Entropy(0x60)).unwrap();
     let id = expected.object.id();
     // Before/after work commit, object publication, index commit and key-only
     // compaction. Abrupt exits exercise the real SQLite/file adapter seam.
@@ -91,6 +84,18 @@ fn abrupt_exit_at_every_work_seam_preserves_acknowledged_bytes_and_keys_without_
         );
         assert_eq!(session.retention().unwrap().is_protected(id), boundary != 0);
         if boundary != 0 {
+            let recovered = session
+                .read_chunk_work(&mut objects, &owner, WORK, &key)
+                .unwrap();
+            assert_eq!(
+                recovered.descriptor.binding(),
+                expected.descriptor.binding()
+            );
+            assert!(
+                recovered.descriptor.key().expose_secret()
+                    == expected.descriptor.key().expose_secret()
+            );
+            assert!(recovered.descriptor.fingerprint() == expected.descriptor.fingerprint());
             assert_eq!(
                 session.object_work_status(&owner, WORK).unwrap().phase,
                 if boundary == 7 {
@@ -112,6 +117,18 @@ fn abrupt_exit_at_every_work_seam_preserves_acknowledged_bytes_and_keys_without_
             .unwrap();
         assert_eq!(resumed.is_some(), (1..7).contains(&boundary));
         if boundary != 0 {
+            let recovered = session
+                .stage_chunk_work(&mut objects, &owner, WORK, &input(&key), &mut Entropy(0xa0))
+                .unwrap();
+            assert_eq!(
+                recovered.descriptor.binding(),
+                expected.descriptor.binding()
+            );
+            assert!(
+                recovered.descriptor.key().expose_secret()
+                    == expected.descriptor.key().expose_secret()
+            );
+            assert!(recovered.descriptor.fingerprint() == expected.descriptor.fingerprint());
             assert_eq!(
                 session.object_work_status(&owner, WORK).unwrap().phase,
                 ObjectWorkPhase::Published
@@ -134,7 +151,9 @@ fn abrupt_exit_at_every_work_seam_preserves_acknowledged_bytes_and_keys_without_
             &scratch.0,
             &[
                 BYTES,
-                expected.key.expose_secret(),
+                expected.descriptor.key().expose_secret(),
+                expected.descriptor.fingerprint().as_bytes(),
+                key.expose_secret(),
                 store_key().expose_secret(),
             ],
         );
@@ -173,8 +192,9 @@ fn work_crash_worker() {
     let alice = Actor::new(10);
     let kernel = session.kernel().unwrap();
     let owner = kernel.open_local_work(&alice.caller(kernel)).unwrap();
+    let key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
     session
-        .stage_object_work(&mut objects, &owner, WORK, &input(), &mut Entropy(0x60))
+        .stage_chunk_work(&mut objects, &owner, WORK, &input(&key), &mut Entropy(0x60))
         .unwrap();
     session
         .publish_object_work(&mut objects, &owner, WORK, &mut Entropy(0x70))

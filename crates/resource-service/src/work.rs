@@ -1,9 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use resource_core::Subject;
+use resource_core::objects::open_manifest;
 use resource_core::repository::Repository;
 use resource_core::retention::{ProtectionReason, ProtectionRoot};
-use resource_crypto::{AeadOpenedPlaintext, ObjectBinding, ObjectKey, open_object};
+use resource_crypto::{AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object};
 use resource_types::cipher::{CipherHeaderV1, CipherKind, CipherObjectV1};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
@@ -14,6 +15,10 @@ use resource_types::{
 
 use crate::IntentError;
 use crate::store::EncryptedStore;
+
+mod body;
+pub(crate) use body::WorkContent;
+pub use body::{ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece};
 
 /// Private ingestion, not a file-save intent or permission to read its base.
 /// Payload bytes stay opaque, including not-yet-validated manifest plaintext.
@@ -132,9 +137,41 @@ pub(crate) struct ObjectWork {
     pub binding: WorkBinding,
     pub payload: WorkPayload,
     pub key: ObjectKey,
+    pub content: WorkContent,
 }
 
 impl ObjectWork {
+    pub fn prepared(
+        subject: Subject,
+        id: ObjectWorkId,
+        input: &ObjectWorkInput<'_>,
+        sealed: SealedObject,
+        content: WorkContent,
+    ) -> Self {
+        Self {
+            binding: WorkBinding {
+                subject,
+                id,
+                target: input.target,
+                base: input.base,
+                object: sealed.object.id(),
+                length: sealed.object.header.plaintext_length,
+            },
+            payload: WorkPayload::Staged(sealed.object),
+            key: sealed.key,
+            content,
+        }
+    }
+
+    pub fn object_binding(&self) -> ObjectBinding {
+        ObjectBinding {
+            object_id: self.binding.object,
+            domain_id: self.binding.target.domain,
+            kind: self.payload.header().kind,
+            plaintext_length: self.binding.length,
+        }
+    }
+
     pub fn record_key(
         store: &EncryptedStore<impl Repository>,
         subject: Subject,
@@ -159,16 +196,15 @@ impl ObjectWork {
         if &object.header != self.payload.header() {
             return Err(IntentError::InvalidObjectWork);
         }
-        Ok(open_object(
-            object,
-            ObjectBinding {
-                object_id: self.binding.object,
-                domain_id: self.binding.target.domain,
-                kind: self.payload.header().kind,
-                plaintext_length: self.binding.length,
-            },
-            &self.key,
-        )?)
+        let plaintext = open_object(object, self.object_binding(), &self.key)?;
+        if matches!(self.content, WorkContent::Manifest { .. }) {
+            let (descriptor, position) = self.content.manifest_descriptor(
+                self.object_binding(),
+                ObjectKey::from_bytes(*self.key.expose_secret()),
+            )?;
+            open_manifest(object, &descriptor, position)?;
+        }
+        Ok(plaintext)
     }
 
     pub fn matches(
@@ -183,10 +219,11 @@ impl ObjectWork {
             && self.open(object)?.as_bytes() == input.plaintext)
     }
 
-    fn consistent(&self) -> bool {
+    pub(crate) fn consistent(&self) -> bool {
         let header = self.payload.header();
         header.domain_id == self.binding.target.domain
             && header.plaintext_length == self.binding.length
+            && self.content.consistent(self.object_binding(), &self.key)
             && match &self.payload {
                 WorkPayload::Staged(object) => object.id() == self.binding.object,
                 WorkPayload::Published(_) => true,
@@ -196,7 +233,7 @@ impl ObjectWork {
 
 impl WireValue for ObjectWork {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(6);
         SchemaVersion.encode(encoder);
         self.binding.encode(encoder);
         match &self.payload {
@@ -210,10 +247,11 @@ impl WireValue for ObjectWork {
             }
         }
         encoder.bytes(self.key.expose_secret());
+        self.content.encode(encoder);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
         let binding = WorkBinding::decode(decoder)?;
         let payload = match decoder.unsigned()? {
@@ -229,6 +267,7 @@ impl WireValue for ObjectWork {
             binding,
             payload,
             key: ObjectKey::from_bytes(decoder.fixed_bytes()?),
+            content: WorkContent::decode(decoder)?,
         };
         if !work.consistent() {
             return Err(DecodeError::InvalidValue);
@@ -341,6 +380,7 @@ mod tests {
             },
             payload: WorkPayload::Staged(sealed.object.clone()),
             key: sealed.key,
+            content: WorkContent::Opaque,
         };
         for published in [false, true] {
             if published {
