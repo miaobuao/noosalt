@@ -120,11 +120,9 @@ pub fn open_object(
     if header.kind != expected.kind || header.plaintext_length != expected.plaintext_length {
         return Err(CryptoError::ObjectMismatch);
     }
-    if header.plaintext_length.checked_add(16) != Some(object.ciphertext.len() as u64)
-        || (header.kind == CipherKind::DataChunk && !header.storage_children.as_slice().is_empty())
-    {
-        return Err(CryptoError::InvalidCipherObject);
-    }
+    object
+        .validate()
+        .map_err(|_| CryptoError::InvalidCipherObject)?;
     let (ciphertext, tag) = object.ciphertext.split_at(object.ciphertext.len() - 16);
     let mut plaintext = Zeroizing::new(ciphertext.to_vec());
     XChaCha20Poly1305::new(key.expose_secret().into())

@@ -5,3 +5,8 @@
 mod sqlite;
 #[cfg(unix)]
 pub use sqlite::SqliteRepository;
+
+#[cfg(target_os = "linux")]
+mod objects;
+#[cfg(target_os = "linux")]
+pub use objects::FileObjectRepository;

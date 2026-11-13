@@ -106,6 +106,17 @@ impl WireValue for CipherHeaderV1 {
     }
 }
 
+impl CipherHeaderV1 {
+    fn validate_ciphertext_length(&self, length: usize) -> Result<(), DecodeError> {
+        if self.plaintext_length.checked_add(16) != Some(length as u64)
+            || (self.kind == CipherKind::DataChunk && !self.storage_children.as_slice().is_empty())
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CipherObjectV1 {
     pub header: CipherHeaderV1,
@@ -114,6 +125,12 @@ pub struct CipherObjectV1 {
 }
 
 impl CipherObjectV1 {
+    /// Public structure only, not AEAD or private manifest verification.
+    pub fn validate(&self) -> Result<(), DecodeError> {
+        self.header
+            .validate_ciphertext_length(self.ciphertext.len())
+    }
+
     pub fn id(&self) -> ObjectId {
         ObjectId::for_stored_object(&self.to_canonical_bytes())
     }
@@ -130,9 +147,7 @@ impl WireValue for CipherObjectV1 {
         decoder.array(2)?;
         let header = CipherHeaderV1::decode(decoder)?;
         let ciphertext = decoder.bytes()?;
-        if header.plaintext_length.checked_add(16) != Some(ciphertext.len() as u64) {
-            return Err(DecodeError::InvalidValue);
-        }
+        header.validate_ciphertext_length(ciphertext.len())?;
         Ok(Self {
             header,
             ciphertext: ciphertext.to_vec(),

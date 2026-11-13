@@ -743,6 +743,7 @@ name = "resource-repository"
 version = "0.1.0"
 dependencies = [
  "resource-core",
+ "resource-crypto",
  "resource-types",
  "rusqlite",
 ]

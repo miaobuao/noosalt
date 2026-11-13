@@ -4,8 +4,9 @@
 use std::collections::BTreeSet;
 use std::fmt;
 
-use resource_types::LocalRecordId;
+use resource_types::cipher::CipherObjectV1;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
+use resource_types::{LocalRecordId, ObjectId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepositoryError {
@@ -86,4 +87,19 @@ pub trait Repository {
     /// the platform's durable commit barrier, including namespace durability.
     /// Err must never be interpreted as proof that no commit happened.
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError>;
+}
+
+/// A host-internal ciphertext port, never a peer's hash-download capability.
+/// Publication proves durable bytes, not decryption, file completeness or a
+/// recoverable backup. Retention decisions do not belong in this adapter.
+pub trait ObjectRepository {
+    fn recover(&mut self) -> Result<(), RepositoryError>;
+
+    /// Check the exact stored hash and public structure before returning bytes.
+    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError>;
+
+    /// Publish a complete immutable object without overwriting existing bytes.
+    /// Ok includes file and namespace barriers. Errors do not prove absence;
+    /// callers must preserve transaction roots and recover before retrying.
+    fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError>;
 }
