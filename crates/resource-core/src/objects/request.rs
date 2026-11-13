@@ -1,10 +1,51 @@
 use std::sync::Arc;
 
 use resource_crypto::ObjectBinding;
-use resource_types::codec::{Encoder, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use zeroize::Zeroizing;
 
-use super::{ChunkDescriptor, ManifestDescriptor};
+use super::{ChunkDescriptor, ManifestDescriptor, ManifestPosition};
+
+pub(super) enum ManifestInput {
+    Root(Arc<ManifestDescriptor>),
+    Child(ManifestDescriptor),
+}
+
+impl ManifestInput {
+    pub fn expected(&self) -> (&ManifestDescriptor, ManifestPosition) {
+        match self {
+            Self::Root(descriptor) => (descriptor, ManifestPosition::Root),
+            Self::Child(descriptor) => (descriptor, ManifestPosition::Child),
+        }
+    }
+
+    pub fn height(&self) -> u64 {
+        self.expected().0.height()
+    }
+}
+
+impl WireValue for ManifestInput {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        let (descriptor, position) = self.expected();
+        encoder.unsigned(u64::from(position == ManifestPosition::Child));
+        descriptor.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let position = decoder.unsigned()?;
+        if position > 1 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let descriptor = ManifestDescriptor::decode(decoder)?;
+        Ok(if position == 0 {
+            Self::Root(Arc::new(descriptor))
+        } else {
+            Self::Child(descriptor)
+        })
+    }
+}
 
 pub(super) enum ObjectRequest {
     Chunk(ChunkDescriptor),

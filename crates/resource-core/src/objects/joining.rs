@@ -5,30 +5,13 @@ use resource_crypto::ObjectBinding;
 use resource_types::AccessDomainId;
 use resource_types::cipher::CipherObjectV1;
 
+use super::request::ManifestInput as Input;
 use super::{
     MAX_MANIFEST_ENTRIES, ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError,
     PendingManifest, SealedManifest, open_manifest,
 };
 
 mod checkpoint;
-
-enum Input {
-    Root(Arc<ManifestDescriptor>),
-    Child(ManifestDescriptor),
-}
-
-impl Input {
-    fn expected(&self) -> (&ManifestDescriptor, ManifestPosition) {
-        match self {
-            Self::Root(descriptor) => (descriptor, ManifestPosition::Root),
-            Self::Child(descriptor) => (descriptor, ManifestPosition::Child),
-        }
-    }
-
-    fn height(&self) -> u64 {
-        self.expected().0.height()
-    }
-}
 
 enum Reading {
     IdentityEmpty {

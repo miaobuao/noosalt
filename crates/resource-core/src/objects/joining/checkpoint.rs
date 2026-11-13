@@ -11,25 +11,6 @@ fn position(decoder: &mut Decoder<'_>) -> Result<ManifestPosition, DecodeError> 
     }
 }
 
-impl WireValue for Input {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        let (descriptor, position) = self.expected();
-        encoder.unsigned(u64::from(position == ManifestPosition::Child));
-        descriptor.encode(encoder);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
-        let position = position(decoder)?;
-        let descriptor = ManifestDescriptor::decode(decoder)?;
-        Ok(match position {
-            ManifestPosition::Root => Self::Root(Arc::new(descriptor)),
-            ManifestPosition::Child => Self::Child(descriptor),
-        })
-    }
-}
-
 impl WireValue for Reading {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
