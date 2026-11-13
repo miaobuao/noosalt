@@ -1,0 +1,225 @@
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
+use resource_core::files::{FileFact, SignedFileFact};
+use resource_core::identity::{DeviceChanges, DeviceRegistration, Identity, UserGenesis};
+use resource_core::*;
+use resource_crypto::{
+    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey,
+    ManagementSigningKey,
+};
+use resource_identity::RecoveryPhrase;
+use resource_types::control::ControlScope;
+use resource_types::*;
+
+pub const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0xa0; 32]);
+pub const RESOURCE: ResourceId = ResourceId::from_bytes([0xb0; 32]);
+pub const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc0; 32]);
+pub const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
+
+pub struct Entropy(pub u8);
+impl EntropySource for Entropy {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        output.fill(self.0);
+        self.0 = self.0.wrapping_add(1);
+        Ok(())
+    }
+}
+
+pub struct Actor {
+    pub user: UserId,
+    pub root: RecoveryPhrase,
+    pub device: DeviceSigningKey,
+    pub receiving: HpkeReceivingKey,
+    pub manager: ManagementSigningKey,
+    pub genesis: UserGenesis,
+}
+
+impl Actor {
+    pub fn new(seed: u8) -> Self {
+        let mut entropy = Entropy(seed);
+        let root = RecoveryPhrase::generate(&mut entropy).unwrap();
+        let user = root.user_id();
+        let device = DeviceSigningKey::generate(&mut entropy).unwrap();
+        let manager =
+            ManagementSigningKey::generate(ControlScope::User(user), &mut entropy).unwrap();
+        let receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
+        let registration = DeviceRegistration::sign(
+            user,
+            EndpointId::from_bytes([seed; 32]),
+            receiving.public_key(),
+            &device,
+        )
+        .unwrap();
+        let appointment = Appointment::new(0, registration.subject, &manager).unwrap();
+        let genesis =
+            UserGenesis::sign(IDENTITY_PROFILE, registration, appointment, &root).unwrap();
+        Self {
+            user,
+            root,
+            device,
+            receiving,
+            manager,
+            genesis,
+        }
+    }
+    pub fn subject(&self) -> Subject {
+        Subject {
+            user: self.user,
+            device: self.device.device_id(),
+        }
+    }
+    pub fn reference(&self, kernel: &Kernel) -> DeviceRef {
+        kernel
+            .identity(self.user)
+            .unwrap()
+            .current_device(self.device.device_id())
+            .unwrap()
+            .reference()
+    }
+    pub fn caller(&self, kernel: &Kernel) -> Caller {
+        kernel.authenticate(self.subject(), &self.device).unwrap()
+    }
+    pub fn identity(&self) -> Identity {
+        Identity::initialize(&self.genesis, self.user, IDENTITY_PROFILE).unwrap()
+    }
+}
+
+pub fn registration(user: UserId, device: &impl DeviceSigner, seed: u8) -> DeviceRegistration {
+    DeviceRegistration::sign(
+        user,
+        EndpointId::from_bytes([seed; 32]),
+        [seed.wrapping_add(1); 32],
+        device,
+    )
+    .unwrap()
+}
+
+pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
+    let mut kernel = Kernel::new(&mut Entropy(0xf0)).unwrap();
+    for actor in actors {
+        kernel.add_identity(actor.identity()).unwrap();
+    }
+    let owner = actors[0];
+    let manager =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(0xe0)).unwrap();
+    let appointment = Appointment::new(0, owner.subject(), &manager).unwrap();
+    let genesis = DomainGenesis::sign(
+        DOMAIN,
+        owner.reference(&kernel),
+        appointment,
+        owner.reference(&kernel),
+        IntentNonce::from_bytes([0; 32]),
+        &owner.device,
+    )
+    .unwrap();
+    kernel
+        .create_domain(&owner.caller(&kernel), &genesis)
+        .unwrap();
+    (kernel, manager)
+}
+
+pub fn domain_record(
+    kernel: &Kernel,
+    requester: &Actor,
+    host: &Actor,
+    manager: &ManagementSigningKey,
+    change: DomainChange,
+    seal: Vec<FactId>,
+    nonce: u8,
+) -> ControlRecord<DomainProposal> {
+    let authority = kernel.authority(DOMAIN).unwrap();
+    let request = Request {
+        scope: ControlScope::Domain(DOMAIN),
+        predecessor: authority.current_control().unwrap(),
+        term: authority.manager().unwrap().term,
+        requester: requester.reference(kernel),
+        nonce: IntentNonce::from_bytes([nonce; 32]),
+        action: DomainProposal {
+            change,
+            seal: CanonicalSet::new(seal),
+        },
+    };
+    ControlRecord::sign(
+        SignedRequest::sign(request, &requester.device).unwrap(),
+        host.reference(kernel),
+        manager,
+    )
+    .unwrap()
+}
+
+pub fn apply_domain(
+    kernel: &mut Kernel,
+    record: &ControlRecord<DomainProposal>,
+) -> DomainControlId {
+    let id = kernel.observe_domain(DOMAIN, record).unwrap();
+    kernel.finish_domain(DOMAIN, id).unwrap();
+    id
+}
+
+pub fn user_record(
+    actor: &Actor,
+    predecessor: UserControlId,
+    changes: DeviceChanges,
+    nonce: u8,
+) -> ControlRecord<DeviceChanges> {
+    let reference = DeviceRef {
+        subject: actor.subject(),
+        control: predecessor,
+    };
+    let request = Request {
+        scope: ControlScope::User(actor.user),
+        predecessor,
+        term: 0,
+        requester: reference,
+        nonce: IntentNonce::from_bytes([nonce; 32]),
+        action: changes,
+    };
+    ControlRecord::sign(
+        SignedRequest::sign(request, &actor.device).unwrap(),
+        reference,
+        &actor.manager,
+    )
+    .unwrap()
+}
+
+pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedFileFact {
+    SignedFileFact::sign(
+        FileFact {
+            domain: DOMAIN,
+            resource: RESOURCE,
+            profile: PROFILE,
+            author: actor.reference(kernel),
+            policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
+            initialize: parents.is_empty(),
+            parents: CanonicalSet::new(parents),
+            root: ObjectId::from_bytes([root; 32]),
+            length: u64::MAX,
+            adopted_from: None,
+        },
+        &actor.device,
+    )
+    .unwrap()
+}
+
+pub fn recovery(
+    kernel: &Kernel,
+    owner: &Actor,
+    selected: DomainControlId,
+    manager: &ManagementSigningKey,
+    nonce: u8,
+) -> DomainRecovery {
+    let parents = kernel.authority(DOMAIN).unwrap().heads();
+    DomainRecovery::sign(
+        DomainRecovery {
+            domain: DOMAIN,
+            owner: owner.user,
+            parents,
+            selected,
+            manager: Appointment::new(10, owner.subject(), manager).unwrap(),
+            host: owner.reference(kernel),
+            nonce: IntentNonce::from_bytes([nonce; 32]),
+            signature: Ed25519Signature::from_bytes([0; 64]),
+        },
+        &owner.root,
+    )
+    .unwrap()
+}

@@ -1,0 +1,431 @@
+use resource_core::authority::{DomainChange, Role};
+use resource_core::files::SignedFileFact;
+use resource_core::*;
+use resource_crypto::ManagementSigningKey;
+use resource_types::control::ControlScope;
+use resource_types::*;
+
+use super::support::*;
+
+const DELIVERY_ORDERS: [[usize; 3]; 6] = [
+    [0, 1, 2],
+    [0, 2, 1],
+    [1, 0, 2],
+    [1, 2, 0],
+    [2, 0, 1],
+    [2, 1, 0],
+];
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn resource_genesis_binding_is_confirmed_independently_of_candidate_arrival_order() {
+    let alice = Actor::new(10);
+    let (template, manager) = setup(&[&alice]);
+    let first = file(&template, &alice, vec![], 1);
+    let second = file(&template, &alice, vec![], 2);
+    assert_ne!(first.id(), second.id());
+    let seal = domain_record(
+        &template,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![first.id()],
+        1,
+    );
+    for order in DELIVERY_ORDERS {
+        let (mut kernel, _) = setup(&[&alice]);
+        let id = DomainControlId::from_object_id(seal.object_id());
+        for event in order {
+            match event {
+                0 => {
+                    kernel.retain_history_candidate(&first).unwrap();
+                }
+                1 => {
+                    kernel.retain_history_candidate(&second).unwrap();
+                }
+                _ => {
+                    kernel.observe_domain(DOMAIN, &seal).unwrap();
+                }
+            }
+            if kernel.authority(DOMAIN).unwrap().has_control(id) {
+                match kernel.finish_domain(DOMAIN, id) {
+                    Ok(()) | Err(RuleError::MissingFact(_)) => {}
+                    Err(error) => panic!("order {order:?}: {error}"),
+                }
+            }
+        }
+        let authority = kernel.authority(DOMAIN).unwrap();
+        assert_eq!(authority.current_control(), Ok(id));
+        assert!(authority.is_confirmed(first.id()));
+        assert!(!authority.is_confirmed(second.id()));
+        let conflicting_seal = domain_record(
+            &kernel,
+            &alice,
+            &alice,
+            &manager,
+            DomainChange::Seal,
+            vec![second.id()],
+            2,
+        );
+        let conflict = kernel.observe_domain(DOMAIN, &conflicting_seal).unwrap();
+        assert_eq!(
+            kernel.finish_domain(DOMAIN, conflict),
+            Err(RuleError::InvalidFileMetadata)
+        );
+        assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(first.id()));
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders() {
+    let alice = Actor::new(10);
+    let (template, manager) = setup(&[&alice]);
+    let init = file(&template, &alice, vec![], 1);
+    let first = file(&template, &alice, vec![init.id()], 2);
+    let second = file(&template, &alice, vec![init.id()], 3);
+    assert_ne!(first.id(), second.id());
+    let seal = domain_record(
+        &template,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![init.id(), first.id(), second.id()],
+        1,
+    );
+    for order in DELIVERY_ORDERS {
+        let (mut kernel, _) = setup(&[&alice]);
+        let caller = alice.caller(&kernel);
+        kernel.retain_history_candidate(&init).unwrap();
+        let id = DomainControlId::from_object_id(seal.object_id());
+        for event in order {
+            match event {
+                0 | 1 => {
+                    let version = [&first, &second][event];
+                    kernel.retain_history_candidate(version).unwrap();
+                }
+                _ => {
+                    kernel.observe_domain(DOMAIN, &seal).unwrap();
+                }
+            }
+            if kernel.authority(DOMAIN).unwrap().has_control(id) {
+                match kernel.finish_domain(DOMAIN, id) {
+                    Ok(()) | Err(RuleError::MissingFact(_)) => {}
+                    Err(error) => panic!("order {order:?}: {error}"),
+                }
+            }
+        }
+        assert_eq!(kernel.authority(DOMAIN).unwrap().current_control(), Ok(id));
+        for version in [&first, &second] {
+            assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(version.id()));
+            assert_eq!(kernel.retain_history_candidate(version), Ok(version.id()));
+        }
+
+        // Choosing one payload replaces only the explicitly observed versions.
+        let resolution = file(&kernel, &alice, vec![first.id(), second.id()], 2);
+        assert_eq!(resolution.body.root, first.body.root);
+        assert_ne!(resolution.id(), first.id());
+        let prepared = kernel.prepare_admission(&caller, &resolution).unwrap();
+        kernel.commit_admission(prepared).unwrap();
+        let resolved = domain_record(
+            &kernel,
+            &alice,
+            &alice,
+            &manager,
+            DomainChange::Seal,
+            vec![resolution.id()],
+            2,
+        );
+        apply_domain(&mut kernel, &resolved);
+        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        for version in [&init, &first, &second, &resolution] {
+            assert_eq!(kernel.read_fact(&reader, version.id()).unwrap(), version);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, manager) = setup(&[&alice, &bob]);
+    let add = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &add);
+    let alice_caller = alice.caller(&kernel);
+    let bob_caller = bob.caller(&kernel);
+    let init = file(&kernel, &bob, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    kernel.preserve_work(&bob_caller, &init).unwrap();
+    let offline_bob = file(&kernel, &bob, vec![init.id()], 2);
+    let offline_alice = file(&kernel, &alice, vec![init.id()], 3);
+    kernel.preserve_work(&bob_caller, &offline_bob).unwrap();
+    kernel.preserve_work(&alice_caller, &offline_alice).unwrap();
+    kernel.retain_history_candidate(&offline_bob).unwrap();
+    let remove = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: None,
+        },
+        vec![init.id()],
+        2,
+    );
+    apply_domain(&mut kernel, &remove);
+    assert_eq!(
+        kernel.work_disposition(&bob_caller, init.id()),
+        Ok(WorkDisposition::Confirmed)
+    );
+    assert_eq!(
+        kernel.work_disposition(&bob_caller, offline_bob.id()),
+        Ok(WorkDisposition::LocalOnly)
+    );
+    assert_eq!(
+        kernel.work_disposition(&alice_caller, offline_alice.id()),
+        Ok(WorkDisposition::NeedsRepublication)
+    );
+    assert_eq!(
+        kernel.work(&bob_caller, offline_bob.id()).unwrap(),
+        &offline_bob
+    );
+    assert!(matches!(
+        kernel.open_read(&bob_caller, DOMAIN, RESOURCE),
+        Err(RuleError::NotAuthorized)
+    ));
+    assert_eq!(kernel.retain_history_candidate(&init), Ok(init.id()));
+
+    let valid_successor = file(&kernel, &alice, vec![init.id()], 4);
+    let prepared = kernel
+        .prepare_admission(&alice_caller, &valid_successor)
+        .unwrap();
+    kernel.commit_admission(prepared).unwrap();
+    // A closed-phase file version cannot be a parent of a current version.
+    let smuggled = file(&kernel, &alice, vec![offline_bob.id()], 5);
+    assert!(matches!(
+        kernel.prepare_admission(&alice_caller, &smuggled),
+        Err(RuleError::ClosedPhase)
+    ));
+    // Adoption republishes opaque file bytes on a legal base, preserving audit.
+    let mut adopted = file(&kernel, &alice, vec![init.id()], 2).body;
+    adopted.adopted_from = Some(offline_bob.id());
+    let adopted = SignedFileFact::sign(adopted, &alice.device).unwrap();
+    let prepared = kernel.prepare_admission(&alice_caller, &adopted).unwrap();
+    kernel.commit_admission(prepared).unwrap();
+    assert_ne!(adopted.id(), offline_bob.id());
+    assert_eq!(
+        kernel.work(&bob_caller, offline_bob.id()).unwrap(),
+        &offline_bob
+    );
+
+    let backfill = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![offline_bob.id()],
+        3,
+    );
+    let id = kernel.observe_domain(DOMAIN, &backfill).unwrap();
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, id),
+        Err(RuleError::ClosedPhase)
+    );
+    assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(init.id()));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
+    let alice = Actor::new(10);
+    let (mut kernel, manager) = setup(&[&alice]);
+    let caller = alice.caller(&kernel);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    let common = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![init.id()],
+        1,
+    );
+    apply_domain(&mut kernel, &common);
+    let first = file(&kernel, &alice, vec![init.id()], 2);
+    let second = file(&kernel, &alice, vec![init.id()], 3);
+    for fact in [&first, &second] {
+        kernel.retain_history_candidate(fact).unwrap();
+        kernel.preserve_work(&caller, fact).unwrap();
+    }
+    let seal_first = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![first.id()],
+        2,
+    );
+    let seal_second = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![second.id()],
+        3,
+    );
+    let selected = apply_domain(&mut kernel, &seal_first);
+    apply_domain(&mut kernel, &seal_second);
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().status(),
+        ControlStatus::Fork
+    );
+    let fresh =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(100)).unwrap();
+    let recovery = recovery(&kernel, &alice, selected, &fresh, 4);
+    kernel.recover_domain(&recovery).unwrap();
+    let authority = kernel.authority(DOMAIN).unwrap();
+    for fact in [&init, &first, &second] {
+        assert!(authority.is_confirmed(fact.id()));
+    }
+    assert_eq!(
+        kernel.work_disposition(&caller, first.id()),
+        Ok(WorkDisposition::Confirmed)
+    );
+    assert_eq!(
+        kernel.work_disposition(&caller, second.id()),
+        Ok(WorkDisposition::ConfirmedBranch)
+    );
+    assert_eq!(kernel.work(&caller, second.id()).unwrap(), &second);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn administrator_signature_cannot_absolve_bad_authorship_causality_or_binding() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, manager) = setup(&[&alice, &bob]);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    let version = file(&kernel, &alice, vec![init.id()], 2);
+    kernel.retain_history_candidate(&version).unwrap();
+    for field in 0..3 {
+        let mut invalid = version.body.clone();
+        match field {
+            0 => invalid.profile = ProtocolProfileId::from_bytes([1; 32]),
+            1 => invalid.resource = ResourceId::from_bytes([1; 32]),
+            _ => invalid.author = bob.reference(&kernel),
+        }
+        let forged = if field == 2 {
+            SignedFileFact::sign(invalid, &bob.device).unwrap()
+        } else {
+            SignedFileFact::sign(invalid, &alice.device).unwrap()
+        };
+        assert!(kernel.retain_history_candidate(&forged).is_err());
+    }
+    let no_closure = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![version.id()],
+        1,
+    );
+    let id = kernel.observe_domain(DOMAIN, &no_closure).unwrap();
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, id),
+        Err(RuleError::NonClosedSeal)
+    );
+    assert!(!kernel.authority(DOMAIN).unwrap().is_confirmed(version.id()));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, manager) = setup(&[&alice, &bob]);
+    let grant = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &grant);
+    let caller = alice.caller(&kernel);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    let confirmed = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![init.id()],
+        2,
+    );
+    let base = apply_domain(&mut kernel, &confirmed);
+    let offline = file(&kernel, &alice, vec![init.id()], 2);
+    kernel.preserve_work(&caller, &offline).unwrap();
+    let remove = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: None,
+        },
+        vec![offline.id()],
+        3,
+    );
+    let pending = kernel.observe_domain(DOMAIN, &remove).unwrap();
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, pending),
+        Err(RuleError::MissingFact(offline.id()))
+    );
+    let fresh =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(100)).unwrap();
+    let recovery = recovery(&kernel, &alice, base, &fresh, 4);
+    kernel.recover_domain(&recovery).unwrap();
+    let authority = kernel.authority(DOMAIN).unwrap();
+    assert_eq!(authority.can_read(bob.user), Err(RuleError::NotAuthorized));
+    assert!(authority.is_confirmed(init.id()));
+    assert!(!authority.is_confirmed(offline.id()));
+    assert_eq!(
+        kernel.work_disposition(&caller, offline.id()),
+        Ok(WorkDisposition::NeedsRepublication)
+    );
+    assert_eq!(kernel.work(&caller, offline.id()).unwrap(), &offline);
+    kernel.retain_history_candidate(&offline).unwrap();
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, pending),
+        Err(RuleError::ClosedPhase)
+    );
+    assert!(!kernel.authority(DOMAIN).unwrap().is_confirmed(offline.id()));
+}

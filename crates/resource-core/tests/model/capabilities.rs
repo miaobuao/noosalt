@@ -1,0 +1,241 @@
+use resource_core::authority::{DomainChange, Role};
+use resource_core::identity::DeviceChanges;
+use resource_core::*;
+use resource_crypto::{CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose};
+use resource_types::*;
+
+use super::support::*;
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let carol = Actor::new(50);
+    let (mut kernel, manager) = setup(&[&alice, &bob, &carol]);
+    let grant = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &grant);
+    let alice_caller = alice.caller(&kernel);
+    let bob_caller = bob.caller(&kernel);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    let reader = kernel.open_read(&bob_caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(kernel.read_fact(&reader, init.id()).unwrap(), &init);
+    let missing = file(&kernel, &alice, vec![init.id()], 2);
+    kernel.preserve_work(&alice_caller, &missing).unwrap();
+    let prepared = kernel.prepare_admission(&alice_caller, &missing).unwrap();
+    let remove = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: None,
+        },
+        vec![init.id(), missing.id()],
+        2,
+    );
+    let id = kernel.observe_domain(DOMAIN, &remove).unwrap();
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, id),
+        Err(RuleError::MissingFact(missing.id()))
+    );
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().status(),
+        ControlStatus::WaitingSeal
+    );
+    assert_eq!(
+        kernel.read_fact(&reader, init.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    assert!(matches!(
+        kernel.open_read(&bob_caller, DOMAIN, RESOURCE),
+        Err(RuleError::NotAuthorized)
+    ));
+    assert!(kernel.open_read(&alice_caller, DOMAIN, RESOURCE).is_ok());
+    assert_eq!(
+        kernel.commit_admission(prepared),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(kernel.work(&alice_caller, missing.id()).unwrap(), &missing);
+    kernel.retain_history_candidate(&missing).unwrap();
+    kernel.finish_domain(DOMAIN, id).unwrap();
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().status(),
+        ControlStatus::Ready
+    );
+    assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(missing.id()));
+
+    let next_missing = file(&kernel, &alice, vec![missing.id()], 3);
+    let add = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: carol.user,
+            role: Some(Role::Viewer),
+        },
+        vec![next_missing.id()],
+        3,
+    );
+    let id = kernel.observe_domain(DOMAIN, &add).unwrap();
+    assert!(matches!(
+        kernel.open_read(&carol.caller(&kernel), DOMAIN, RESOURCE),
+        Err(RuleError::NotAuthorized)
+    ));
+    assert_eq!(
+        kernel.finish_domain(DOMAIN, id),
+        Err(RuleError::MissingFact(next_missing.id()))
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
+    let alice = Actor::new(10);
+    let second = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
+    let change = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![registration(alice.user, &second, 71)],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        1,
+    );
+    for commit_first in [true, false] {
+        let (mut kernel, _) = setup(&[&alice]);
+        let caller = alice.caller(&kernel);
+        let init = file(&kernel, &alice, vec![], 1);
+        kernel.preserve_work(&caller, &init).unwrap();
+        let prepared = kernel.prepare_admission(&caller, &init).unwrap();
+        if commit_first {
+            assert_eq!(kernel.commit_admission(prepared), Ok(init.id()));
+            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+            kernel.observe_user(&change).unwrap();
+            assert_eq!(
+                kernel.read_fact(&reader, init.id()),
+                Err(RuleError::StaleGeneration)
+            );
+            let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+            assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
+        } else {
+            kernel.observe_user(&change).unwrap();
+            assert_eq!(
+                kernel.commit_admission(prepared),
+                Err(RuleError::StaleGeneration)
+            );
+        }
+        assert_eq!(kernel.work(&caller, init.id()).unwrap(), &init);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn unrelated_identity_changes_do_not_become_cross_space_watermarks() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, _) = setup(&[&alice, &bob]);
+    let caller = alice.caller(&kernel);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&init).unwrap();
+    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let second = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
+    let change = user_record(
+        &bob,
+        bob.genesis.id(),
+        DeviceChanges {
+            enroll: vec![registration(bob.user, &second, 71)],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        1,
+    );
+    kernel.observe_user(&change).unwrap();
+    assert_eq!(kernel.read_fact(&handle, init.id()).unwrap(), &init);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() {
+    struct Impostor(DeviceId);
+    impl DeviceSigner for Impostor {
+        fn device_id(&self) -> DeviceId {
+            self.0
+        }
+        fn sign_device(
+            &self,
+            _: DeviceSigningPurpose,
+            _: &[u8],
+        ) -> Result<Ed25519Signature, CryptoError> {
+            Ok(Ed25519Signature::from_bytes([0; 64]))
+        }
+    }
+    let alice = Actor::new(10);
+    let (mut kernel, _) = setup(&[&alice]);
+    assert!(matches!(
+        kernel.authenticate(alice.subject(), &Impostor(alice.subject().device)),
+        Err(RuleError::Crypto(CryptoError::InvalidSignature))
+    ));
+    let caller = alice.caller(&kernel);
+    let init = file(&kernel, &alice, vec![], 1);
+    kernel.preserve_work(&caller, &init).unwrap();
+    kernel.retain_history_candidate(&init).unwrap();
+    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let wrong_resource = kernel
+        .open_read(&caller, DOMAIN, ResourceId::from_bytes([1; 32]))
+        .unwrap();
+    assert_eq!(
+        kernel.read_fact(&wrong_resource, init.id()),
+        Err(RuleError::WrongScope)
+    );
+    let mut other = Kernel::new(&mut Entropy(0xf1)).unwrap();
+    assert!(matches!(
+        other.open_read(&caller, DOMAIN, RESOURCE),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert_eq!(
+        other.read_fact(&handle, init.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    let prepared = kernel.prepare_admission(&caller, &init).unwrap();
+    assert_eq!(
+        other.commit_admission(prepared),
+        Err(RuleError::StaleGeneration)
+    );
+
+    let prepared = kernel.prepare_admission(&caller, &init).unwrap();
+    kernel.lock().unwrap();
+    assert_eq!(kernel.read_fact(&handle, init.id()), Err(RuleError::Locked));
+    assert_eq!(kernel.work(&caller, init.id()), Err(RuleError::Locked));
+    let unlocked = kernel.unlock(alice.subject(), &alice.device).unwrap();
+    assert_eq!(
+        kernel.read_fact(&handle, init.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(
+        kernel.commit_admission(prepared),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(
+        kernel.work(&caller, init.id()),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(kernel.work(&unlocked, init.id()).unwrap(), &init);
+    let fresh = kernel.open_read(&unlocked, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
+}

@@ -1,0 +1,12 @@
+#[path = "model/authority.rs"]
+mod authority;
+#[path = "model/capabilities.rs"]
+mod capabilities;
+#[path = "model/history.rs"]
+mod history;
+#[path = "model/identity.rs"]
+mod identity;
+#[path = "model/keys.rs"]
+mod keys;
+#[path = "model/support.rs"]
+mod support;
