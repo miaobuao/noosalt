@@ -39,6 +39,8 @@ pub enum IntentError {
     InvalidFileEdit,
     IncompleteFileEdit,
     InvalidFileCommitCheckpoint,
+    ManagementConflict,
+    InvalidManagementResult,
     MissingFileObject(ObjectId),
 }
 

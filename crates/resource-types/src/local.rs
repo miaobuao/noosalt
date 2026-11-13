@@ -19,6 +19,8 @@ pub enum LocalRecordPurpose {
     FileEdit,
     /// Authenticated replayable body-commit progress, not a save receipt.
     FileCommitCheckpoint,
+    /// Exact local management result, committed with its control evidence.
+    ManagementResult,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -33,6 +35,7 @@ impl WireValue for LocalRecordPurpose {
             Self::FileReadCheckpoint => 6,
             Self::FileEdit => 7,
             Self::FileCommitCheckpoint => 8,
+            Self::ManagementResult => 9,
         });
     }
 
@@ -47,6 +50,7 @@ impl WireValue for LocalRecordPurpose {
             6 => Ok(Self::FileReadCheckpoint),
             7 => Ok(Self::FileEdit),
             8 => Ok(Self::FileCommitCheckpoint),
+            9 => Ok(Self::ManagementResult),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

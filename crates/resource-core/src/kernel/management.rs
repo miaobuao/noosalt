@@ -1,0 +1,132 @@
+use resource_crypto::ManagementSigner;
+use resource_types::control::ControlScope;
+use resource_types::{AccessDomainId, ObjectId};
+
+use super::{Caller, Kernel};
+use crate::authority::{DomainChange, DomainProposal};
+use crate::identity::{DeviceChanges, VerifiedDevice};
+use crate::{ControlRecord, DeviceRef, Request, RuleError, SignedRequest};
+
+pub(super) struct ControlDevices {
+    pub requester: VerifiedDevice,
+    pub host: VerifiedDevice,
+    pub next_host: Option<VerifiedDevice>,
+}
+
+impl Kernel {
+    /// Sign only at the current local management frontier. This is an isolated
+    /// candidate: ordinary control admission still validates the full action,
+    /// and a host must durably commit it before exposing its signature.
+    pub fn sign_user_control_candidate(
+        &self,
+        caller: &Caller,
+        request: SignedRequest<DeviceChanges>,
+        signer: &impl ManagementSigner,
+    ) -> Result<ControlRecord<DeviceChanges>, RuleError> {
+        let ControlScope::User(user) = request.body.scope else {
+            return Err(RuleError::WrongScope);
+        };
+        let host = self.management_host(
+            caller,
+            request.body.scope,
+            request.body.predecessor_id(),
+            request.body.term,
+            signer,
+        )?;
+        self.identity(user)?
+            .validate_control_request(&request, host)?;
+        ControlRecord::sign(request, host, signer)
+    }
+
+    /// Same preparation boundary as user control; this never completes a seal
+    /// or establishes durable key readiness for a domain transition.
+    pub fn sign_domain_control_candidate(
+        &self,
+        caller: &Caller,
+        request: SignedRequest<DomainProposal>,
+        signer: &impl ManagementSigner,
+    ) -> Result<ControlRecord<DomainProposal>, RuleError> {
+        let ControlScope::Domain(domain) = request.body.scope else {
+            return Err(RuleError::WrongScope);
+        };
+        let host = self.management_host(
+            caller,
+            request.body.scope,
+            request.body.predecessor_id(),
+            request.body.term,
+            signer,
+        )?;
+        let devices = self.domain_control_devices(domain, &request.body, host)?;
+        self.authority(domain)?.validate_control_request(
+            &request,
+            host,
+            &devices.requester,
+            &devices.host,
+            devices.next_host.as_ref(),
+        )?;
+        ControlRecord::sign(request, host, signer)
+    }
+
+    pub(super) fn domain_control_devices(
+        &self,
+        domain: AccessDomainId,
+        request: &Request<DomainProposal>,
+        host: DeviceRef,
+    ) -> Result<ControlDevices, RuleError> {
+        let requester = self.current_bound(request.requester)?;
+        let host = self
+            .current_bound(host)
+            .map_err(|_| RuleError::ManagementHostUnavailable)?;
+        let next_host = request
+            .action
+            .change
+            .next_host()
+            .map(|reference| self.current_bound(reference))
+            .transpose()?;
+        if let DomainChange::RotateSecret { distribution } = &request.action.change {
+            self.validate_key_distribution(domain, distribution)?;
+        }
+        Ok(ControlDevices {
+            requester,
+            host,
+            next_host,
+        })
+    }
+
+    fn management_host(
+        &self,
+        caller: &Caller,
+        scope: ControlScope,
+        predecessor: ObjectId,
+        term: u64,
+        signer: &impl ManagementSigner,
+    ) -> Result<DeviceRef, RuleError> {
+        self.check_caller(caller)?;
+        let (frontier, appointment) = match scope {
+            ControlScope::User(user) => {
+                let identity = self.identity(user)?;
+                (identity.current_control()?.object_id(), identity.manager()?)
+            }
+            ControlScope::Domain(domain) => {
+                let authority = self.authority(domain)?;
+                (
+                    authority.current_control()?.object_id(),
+                    authority.manager()?,
+                )
+            }
+        };
+        if predecessor != frontier {
+            return Err(RuleError::StaleGeneration);
+        }
+        if term != appointment.term {
+            return Err(RuleError::WrongTerm);
+        }
+        if appointment.host != caller.subject || appointment.public_key != signer.public_key() {
+            return Err(RuleError::NotAuthorized);
+        }
+        if signer.scope() != scope {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(self.current_subject(caller.subject)?.reference())
+    }
+}

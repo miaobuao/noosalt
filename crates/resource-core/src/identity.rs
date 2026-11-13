@@ -13,7 +13,10 @@ use resource_types::{
 
 use crate::control::{ControlAction, next};
 use crate::journal::Journal;
-use crate::{Appointment, ControlRecord, ControlStatus, DeviceRef, RuleError, Subject};
+use crate::{
+    Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
+    Subject,
+};
 
 /// This verifies the device's binding, not HPKE public-key suitability.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -390,6 +393,9 @@ impl Identity {
                 .collect(),
         )
     }
+    pub fn has_control(&self, id: UserControlId) -> bool {
+        self.journal.contains(id.object_id())
+    }
     pub fn current_control(&self) -> Result<UserControlId, RuleError> {
         Ok(UserControlId::from_object_id(self.journal.current()?.0))
     }
@@ -485,13 +491,7 @@ impl Identity {
         }
         let previous = &self.journal.get(request.predecessor_id())?.state;
         record.verify(&previous.manager)?;
-        for reference in [request.requester, record.host] {
-            if reference.control.object_id() != request.predecessor_id() {
-                return Err(RuleError::WrongScope);
-            }
-            self.historical_device(reference)?;
-        }
-        let state = self.apply(previous, &request.action)?;
+        let state = self.control_state(request, record.host)?;
         self.journal.insert(
             id,
             BTreeSet::from([request.predecessor_id()]),
@@ -501,6 +501,33 @@ impl Identity {
         )?;
         self.retired.extend(request.action.retire.as_slice());
         Ok(UserControlId::from_object_id(id))
+    }
+
+    pub(crate) fn validate_control_request(
+        &self,
+        request: &SignedRequest<DeviceChanges>,
+        host: DeviceRef,
+    ) -> Result<(), RuleError> {
+        request.verify()?;
+        self.control_state(&request.body, host).map(|_| ())
+    }
+
+    fn control_state(
+        &self,
+        request: &Request<DeviceChanges>,
+        host: DeviceRef,
+    ) -> Result<UserState, RuleError> {
+        if request.scope != ControlScope::User(self.user) {
+            return Err(RuleError::WrongScope);
+        }
+        let previous = &self.journal.get(request.predecessor_id())?.state;
+        for reference in [request.requester, host] {
+            if reference.control.object_id() != request.predecessor_id() {
+                return Err(RuleError::WrongScope);
+            }
+            self.historical_device(reference)?;
+        }
+        self.apply(previous, &request.action)
     }
 
     pub fn recover(&mut self, recovery: &UserRecovery) -> Result<UserControlId, RuleError> {

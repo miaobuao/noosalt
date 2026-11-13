@@ -7,6 +7,7 @@ mod files;
 mod import;
 mod intent;
 mod journal;
+mod management;
 mod operation;
 mod reading;
 mod session;

@@ -15,9 +15,12 @@ use resource_types::{
 use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
 use crate::identity::VerifiedDevice;
-use crate::journal::Journal;
+use crate::journal::{Entry, Journal};
 use crate::keys::KeyDistribution;
-use crate::{Appointment, ControlRecord, ControlStatus, DeviceRef, RuleError, Subject};
+use crate::{
+    Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
+    Subject,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role {
@@ -637,36 +640,10 @@ impl Authority {
         if self.journal.contains(id) {
             return Ok(DomainControlId::from_object_id(id));
         }
-        self.require_management()?;
         let request = &record.request.body;
-        if request.scope != ControlScope::Domain(self.domain) {
-            return Err(RuleError::WrongScope);
-        }
-        let previous = self.journal.get(request.predecessor_id())?;
-        if !previous.ready {
-            return if self.pending.contains_key(&request.predecessor_id()) {
-                Err(RuleError::WaitingSeal)
-            } else {
-                Err(RuleError::ClosedPhase)
-            };
-        }
+        let previous = self.control_predecessor(request)?;
         record.verify(&previous.state.manager)?;
-        if let DomainChange::RotateSecret { distribution } = &request.action.change
-            && (distribution.plan.base != request.predecessor
-                || distribution.plan.domain != self.domain
-                || distribution.plan.phase != next(previous.state.phase)?)
-        {
-            return Err(RuleError::WrongScope);
-        }
-        if requester.reference() != request.requester || host.reference() != record.host {
-            return Err(RuleError::WrongSubject);
-        }
-        let mut state = self.apply(
-            &previous.state,
-            request.requester.subject.user,
-            &request.action,
-            next_host,
-        )?;
+        let mut state = self.control_state(request, record.host, requester, host, next_host)?;
         if state.phase != previous.state.phase {
             state.phase_policies.clear();
         }
@@ -682,6 +659,65 @@ impl Authority {
         )?;
         self.pending.insert(id, record.clone());
         Ok(DomainControlId::from_object_id(id))
+    }
+
+    pub(crate) fn validate_control_request(
+        &self,
+        request: &SignedRequest<DomainProposal>,
+        reference: DeviceRef,
+        requester: &VerifiedDevice,
+        host: &VerifiedDevice,
+        next_host: Option<&VerifiedDevice>,
+    ) -> Result<(), RuleError> {
+        request.verify()?;
+        self.control_state(&request.body, reference, requester, host, next_host)
+            .map(|_| ())
+    }
+
+    fn control_state(
+        &self,
+        request: &Request<DomainProposal>,
+        reference: DeviceRef,
+        requester: &VerifiedDevice,
+        host: &VerifiedDevice,
+        next_host: Option<&VerifiedDevice>,
+    ) -> Result<DomainState, RuleError> {
+        let previous = self.control_predecessor(request)?;
+        if let DomainChange::RotateSecret { distribution } = &request.action.change
+            && (distribution.plan.base != request.predecessor
+                || distribution.plan.domain != self.domain
+                || distribution.plan.phase != next(previous.state.phase)?)
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if requester.reference() != request.requester || host.reference() != reference {
+            return Err(RuleError::WrongSubject);
+        }
+        self.apply(
+            &previous.state,
+            request.requester.subject.user,
+            &request.action,
+            next_host,
+        )
+    }
+
+    fn control_predecessor(
+        &self,
+        request: &Request<DomainProposal>,
+    ) -> Result<&Entry<DomainState>, RuleError> {
+        self.require_management()?;
+        if request.scope != ControlScope::Domain(self.domain) {
+            return Err(RuleError::WrongScope);
+        }
+        let previous = self.journal.get(request.predecessor_id())?;
+        if !previous.ready {
+            return if self.pending.contains_key(&request.predecessor_id()) {
+                Err(RuleError::WaitingSeal)
+            } else {
+                Err(RuleError::ClosedPhase)
+            };
+        }
+        Ok(previous)
     }
 
     pub fn pending(&self, id: DomainControlId) -> Option<&ControlRecord<DomainProposal>> {

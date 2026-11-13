@@ -40,6 +40,7 @@ struct PendingTransition {
     event: SessionEvent,
     checkpoint: SessionCheckpoint,
     writes: Vec<RecordWrite>,
+    management_result: bool,
 }
 
 impl<R: Repository> ResourceSession<R> {
@@ -121,19 +122,51 @@ impl<R: Repository> ResourceSession<R> {
         transition: ControlTransition,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
+        self.apply_control_with_result(transition, false, entropy)
+    }
+
+    pub(crate) fn apply_issued_control(
+        &mut self,
+        transition: ControlTransition,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.apply_control_with_result(transition, true, entropy)
+    }
+
+    fn apply_control_with_result(
+        &mut self,
+        transition: ControlTransition,
+        management_result: bool,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
         self.check_ready()?;
         if let Err(error) = self.kernel.apply_control(&transition) {
             self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
                 != self.frontier.checkpoint;
             return Err(error.into());
         }
-        self.persist_event(SessionEvent::Control(transition), Vec::new(), entropy)
+        self.persist_event_with_result(
+            SessionEvent::Control(transition),
+            Vec::new(),
+            management_result,
+            entropy,
+        )
     }
 
     fn persist_event(
         &mut self,
         event: SessionEvent,
         writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.persist_event_with_result(event, writes, false, entropy)
+    }
+
+    fn persist_event_with_result(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        management_result: bool,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
         // Resource-only commits reuse the already verified control digest;
@@ -152,13 +185,14 @@ impl<R: Repository> ResourceSession<R> {
                 retention,
             },
         };
-        if checkpoint == self.frontier.checkpoint && writes.is_empty() {
+        if checkpoint == self.frontier.checkpoint && writes.is_empty() && !management_result {
             return Ok(());
         }
         self.pending = Some(PendingTransition {
             event,
             checkpoint,
             writes,
+            management_result,
         });
         self.blocked = true;
         self.persist_pending(entropy)
@@ -175,6 +209,21 @@ impl<R: Repository> ResourceSession<R> {
     }
 
     fn persist_pending(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(IntentError::InvalidSessionState)?;
+        if pending.management_result {
+            let SessionEvent::Control(transition) = &pending.event else {
+                return Err(IntentError::InvalidManagementResult);
+            };
+            // Keep the deny barrier and exact signature even if the first
+            // encryption fails. Once sealed, retain the original ciphertext
+            // so uncertain commits can be identified without regenerating it.
+            let write = crate::management::prepare_result_write(&self.store, transition, entropy)?;
+            pending.writes.push(write);
+            pending.management_result = false;
+        }
         let pending = self
             .pending
             .as_ref()
@@ -271,12 +320,13 @@ impl<R: Repository> ResourceSession<R> {
         if let Some(pending) = &self.pending {
             let entry =
                 SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
-            if frontier.count
-                == self
-                    .frontier
-                    .count
-                    .checked_add(1)
-                    .ok_or(RepositoryError::CounterExhausted)?
+            if !pending.management_result
+                && frontier.count
+                    == self
+                        .frontier
+                        .count
+                        .checked_add(1)
+                        .ok_or(RepositoryError::CounterExhausted)?
                 && frontier.tail == Some(entry.id())
                 && frontier.checkpoint == pending.checkpoint
             {

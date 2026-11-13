@@ -22,6 +22,7 @@ mod work;
 pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
 pub use control::{ControlCheckpoint, ControlTransition};
+mod management;
 mod scopes;
 use scopes::{IdentityRevision, ScopeDependencies};
 
@@ -229,28 +230,17 @@ impl Kernel {
         if self.authority(domain)?.has_control(id) {
             return Ok(id);
         }
-        let requester = self.current_bound(record.request.body.requester)?;
-        let host = self
-            .current_bound(record.host)
-            .map_err(|_| RuleError::ManagementHostUnavailable)?;
-        let next_host = record
-            .request
-            .body
-            .action
-            .change
-            .next_host()
-            .map(|reference| self.current_bound(reference))
-            .transpose()?;
-        if let crate::authority::DomainChange::RotateSecret { distribution } =
-            &record.request.body.action.change
-        {
-            self.validate_key_distribution(domain, distribution)?;
-        }
+        let devices = self.domain_control_devices(domain, &record.request.body, record.host)?;
         let id = self
             .domains
             .get_mut(&domain)
             .ok_or(RuleError::NotAuthorized)?
-            .observe(record, &requester, &host, next_host.as_ref())?;
+            .observe(
+                record,
+                &devices.requester,
+                &devices.host,
+                devices.next_host.as_ref(),
+            )?;
         self.refresh_scope_dependencies(domain);
         Ok(id)
     }
