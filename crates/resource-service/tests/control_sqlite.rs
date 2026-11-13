@@ -8,9 +8,10 @@ use resource_core::authority::{DomainChange, Role};
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::{ControlStatus, ControlTransition, RuleError};
 use resource_repository::SqliteRepository;
-use resource_service::ResourceSession;
-use resource_types::LocalRecordId;
+use resource_service::{FileOperationStage, ResourceSession};
 use resource_types::codec::WireValue;
+use resource_types::intent::{FileContentRef, FileWriteIntent};
+use resource_types::{LocalRecordId, ObjectId, OperationId};
 
 mod support;
 use support::*;
@@ -45,6 +46,7 @@ impl Drop for Scratch {
 struct ExitRepository {
     inner: SqliteRepository,
     exit: Option<bool>,
+    expected_writes: usize,
 }
 
 impl Repository for ExitRepository {
@@ -58,7 +60,7 @@ impl Repository for ExitRepository {
 
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
         if let Some(after_commit) = self.exit {
-            assert_eq!(transaction.writes.len(), 2);
+            assert_eq!(transaction.writes.len(), self.expected_writes);
             if after_commit {
                 self.inner.commit(transaction).unwrap();
             }
@@ -88,7 +90,9 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
         1,
     );
     let first = file(session.kernel().unwrap(), &bob, vec![], 0x61);
-    session.retain_history_candidate(&first).unwrap();
+    session
+        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .unwrap();
     // Persist a real seal closure before the crash, not just empty memberships.
     let seal = domain_record(
         session.kernel().unwrap(),
@@ -200,6 +204,7 @@ fn control_crash_worker() {
     let repository = ExitRepository {
         inner: SqliteRepository::open(&path).unwrap(),
         exit: Some(committed),
+        expected_writes: 2,
     };
     let mut session =
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x80)).unwrap();
@@ -222,6 +227,144 @@ fn control_crash_worker() {
     session
         .apply_control(
             ControlTransition::ObserveDomain(Box::new(record)),
+            &mut Entropy(0x81),
+        )
+        .unwrap();
+    panic!("crash boundary was not reached");
+}
+
+const FILE_OPERATION: OperationId = OperationId::from_bytes([0x81; 32]);
+
+fn file_intent() -> FileWriteIntent {
+    FileWriteIntent::Create {
+        target: target(),
+        profile: PROFILE,
+        content: FileContentRef {
+            root: ObjectId::from_bytes([0x82; 32]),
+            length: u64::MAX,
+        },
+    }
+}
+
+#[test]
+fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result() {
+    let alice = Actor::new(10);
+    let scratch = Scratch::new();
+    let (mut session, _) = setup_repository(
+        SqliteRepository::create(&scratch.0).unwrap(),
+        &[&alice],
+        0xf0,
+    );
+    let caller = alice.caller(session.kernel().unwrap());
+    let mut service = service();
+    let mut entropy = Entropy(0x60);
+    service
+        .submit(
+            &mut session,
+            &caller,
+            FILE_OPERATION,
+            file_intent(),
+            &mut entropy,
+        )
+        .unwrap();
+    let fixed = service
+        .prepare(&mut session, &caller, FILE_OPERATION, &mut entropy)
+        .unwrap()
+        .fact()
+        .clone();
+    drop(session.into_repository());
+    for committed in [false, true] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "file_crash_worker", "--ignored", "--nocapture"])
+            .env("NOOSALT_TEST_FILE_DATABASE", &scratch.0)
+            .env(
+                "NOOSALT_TEST_FILE_COMMITTED",
+                if committed { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for entry in std::fs::read_dir(scratch.0.parent().unwrap()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            for private in [
+                fixed.to_canonical_bytes(),
+                file_intent().to_canonical_bytes(),
+                store_key().expose_secret().to_vec(),
+            ] {
+                assert!(!bytes.windows(private.len()).any(|window| window == private));
+            }
+        }
+        let session = ResourceSession::open(
+            SqliteRepository::open(&scratch.0).unwrap(),
+            STORE,
+            store_key(),
+            &mut entropy,
+        )
+        .unwrap();
+        let caller = alice.caller(session.kernel().unwrap());
+        let status = service.observe(&session, &caller, FILE_OPERATION).unwrap();
+        assert_eq!(
+            status.stage,
+            if committed {
+                FileOperationStage::MetadataCommitted
+            } else {
+                FileOperationStage::Planned
+            }
+        );
+        assert_eq!(
+            session.kernel().unwrap().retained_fact_count(),
+            u64::from(committed)
+        );
+        assert_eq!(
+            service
+                .fixed_fact(&session, &caller, FILE_OPERATION)
+                .unwrap(),
+            fixed
+        );
+        let reader = session
+            .kernel()
+            .unwrap()
+            .open_read(&caller, DOMAIN, RESOURCE)
+            .unwrap();
+        let history = session.kernel().unwrap().file_history(&reader).unwrap();
+        assert_eq!(history.current(), status.metadata);
+        assert_eq!(history.versions().len(), usize::from(committed));
+        drop(session.into_repository());
+    }
+}
+
+#[test]
+#[ignore = "subprocess helper exits without destructors"]
+fn file_crash_worker() {
+    let path = PathBuf::from(std::env::var_os("NOOSALT_TEST_FILE_DATABASE").unwrap());
+    let committed = std::env::var("NOOSALT_TEST_FILE_COMMITTED").unwrap() == "1";
+    let alice = Actor::new(10);
+    let mut session = ResourceSession::open(
+        ExitRepository {
+            inner: SqliteRepository::open(path).unwrap(),
+            exit: Some(committed),
+            expected_writes: 3,
+        },
+        STORE,
+        store_key(),
+        &mut Entropy(0x80),
+    )
+    .unwrap();
+    let caller = alice.caller(session.kernel().unwrap());
+    let service = service();
+    let prepared = service
+        .reauthorize(&session, &caller, FILE_OPERATION, &alice.device)
+        .unwrap();
+    service
+        .commit(
+            &mut session,
+            &caller,
+            FILE_OPERATION,
+            prepared,
             &mut Entropy(0x81),
         )
         .unwrap();

@@ -1,0 +1,238 @@
+use std::collections::BTreeMap;
+
+use resource_core::files::SignedResourceFact;
+use resource_core::repository::RecordWrite;
+use resource_core::{ControlCheckpoint, ControlTransition, Kernel};
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::local::RecordRevision;
+use resource_types::{LocalRecordId, ObjectId};
+
+use crate::IntentError;
+
+pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionCheckpoint {
+    pub control: ObjectId,
+    pub facts: u64,
+}
+
+impl Default for SessionCheckpoint {
+    fn default() -> Self {
+        Self {
+            control: ObjectId::for_stored_object(
+                &ControlCheckpoint::default().to_canonical_bytes(),
+            ),
+            facts: 0,
+        }
+    }
+}
+
+impl SessionCheckpoint {
+    pub fn of(kernel: &Kernel) -> Self {
+        Self {
+            control: ObjectId::for_stored_object(&kernel.control_checkpoint().to_canonical_bytes()),
+            facts: kernel.retained_fact_count(),
+        }
+    }
+}
+
+impl WireValue for SessionCheckpoint {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.control.encode(encoder);
+        encoder.unsigned(self.facts);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            control: ObjectId::decode(decoder)?,
+            facts: decoder.unsigned()?,
+        })
+    }
+}
+
+/// One local observation sequence for control and resource validation. It is
+/// neither a network ordering rule nor a second source of authorization.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum SessionEvent {
+    Control(ControlTransition),
+    Admit(SignedResourceFact),
+    RetainHistory(SignedResourceFact),
+}
+
+impl SessionEvent {
+    pub fn apply(&self, kernel: &mut Kernel) -> Result<(), IntentError> {
+        match self {
+            Self::Control(transition) => kernel.apply_control(transition)?,
+            Self::Admit(fact) => {
+                kernel.replay_admission(fact)?;
+            }
+            Self::RetainHistory(fact) => {
+                kernel.retain_history_candidate(fact)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl WireValue for SessionEvent {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        match self {
+            Self::Control(transition) => {
+                encoder.unsigned(0);
+                transition.encode(encoder);
+            }
+            Self::Admit(fact) => {
+                encoder.unsigned(1);
+                fact.encode(encoder);
+            }
+            Self::RetainHistory(fact) => {
+                encoder.unsigned(2);
+                fact.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Control(ControlTransition::decode(decoder)?)),
+            1 => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
+            2 => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct SessionFrontier {
+    pub count: u64,
+    pub tail: Option<ObjectId>,
+    pub checkpoint: SessionCheckpoint,
+}
+
+impl WireValue for SessionFrontier {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(self.count);
+        match self.tail {
+            Some(id) => id.encode(encoder),
+            None => encoder.null(),
+        }
+        self.checkpoint.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let value = Self {
+            count: decoder.unsigned()?,
+            tail: decoder.optional()?,
+            checkpoint: SessionCheckpoint::decode(decoder)?,
+        };
+        if (value.count == 0) != value.tail.is_none() {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionEntry {
+    pub previous: Option<ObjectId>,
+    pub event: SessionEvent,
+    pub effects: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+}
+
+impl SessionEntry {
+    pub fn new(
+        previous: Option<ObjectId>,
+        event: SessionEvent,
+        writes: &[RecordWrite],
+    ) -> Result<Self, IntentError> {
+        let mut effects = BTreeMap::new();
+        for write in writes {
+            if effects
+                .insert(
+                    write.key,
+                    (
+                        write.revision()?,
+                        ObjectId::for_stored_object(&write.value.to_canonical_bytes()),
+                    ),
+                )
+                .is_some()
+            {
+                return Err(IntentError::InvalidSessionState);
+            }
+        }
+        Ok(Self {
+            previous,
+            event,
+            effects,
+        })
+    }
+
+    pub fn id(&self) -> ObjectId {
+        ObjectId::for_stored_object(&self.to_canonical_bytes())
+    }
+}
+
+impl WireValue for SessionEntry {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        match self.previous {
+            Some(id) => id.encode(encoder),
+            None => encoder.null(),
+        }
+        self.event.encode(encoder);
+        encoder.array(self.effects.len() as u64);
+        for (key, (revision, fingerprint)) in &self.effects {
+            encoder.array(3);
+            key.encode(encoder);
+            revision.encode(encoder);
+            fingerprint.encode(encoder);
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let previous = decoder.optional()?;
+        let event = SessionEvent::decode(decoder)?;
+        let mut effects = BTreeMap::new();
+        for _ in 0..decoder.array_len()? {
+            decoder.array(3)?;
+            let key = LocalRecordId::decode(decoder)?;
+            if effects
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= key)
+            {
+                return Err(DecodeError::NonCanonical);
+            }
+            effects.insert(
+                key,
+                (RecordRevision::decode(decoder)?, ObjectId::decode(decoder)?),
+            );
+        }
+        Ok(Self {
+            previous,
+            event,
+            effects,
+        })
+    }
+}
+
+pub(crate) fn check_frontier(
+    kernel: &Kernel,
+    frontier: &SessionFrontier,
+) -> Result<(), IntentError> {
+    if SessionCheckpoint::of(kernel) != frontier.checkpoint {
+        return Err(IntentError::InvalidSessionState);
+    }
+    Ok(())
+}

@@ -192,6 +192,24 @@ impl<R: Repository> EncryptedStore<R> {
         })
     }
 
+    pub fn verify_effect(
+        &self,
+        key: LocalRecordId,
+        revision: RecordRevision,
+        fingerprint: ObjectId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        let record = self
+            .repository
+            .read(key)?
+            .ok_or(IntentError::InvalidSessionState)?;
+        let actual = Self::fingerprint(&record.value);
+        if record.revision != revision || actual != fingerprint {
+            return Err(IntentError::InvalidSessionState);
+        }
+        self.remember(key, revision, actual)
+    }
+
     pub fn commit(&mut self, writes: Vec<RecordWrite>) -> Result<(), IntentError> {
         self.check_ready()?;
         let observed: Vec<_> = writes

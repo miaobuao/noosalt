@@ -1,9 +1,9 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
-mod control;
 mod error;
 mod files;
+mod journal;
 mod operation;
 mod session;
 mod store;

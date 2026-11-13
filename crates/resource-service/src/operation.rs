@@ -1,5 +1,5 @@
 use resource_core::Subject;
-use resource_core::files::{ResourceFact, ResourceMetadata};
+use resource_core::files::{ResourceFact, ResourceMetadata, SignedResourceFact};
 use resource_core::repository::{Repository, StoredRecord};
 use resource_crypto::EntropySource;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
@@ -17,6 +17,7 @@ pub(crate) struct FileOperation {
     pub id: OperationId,
     pub intent: FileWriteIntent,
     pub fact: Option<ResourceFact>,
+    pub admitted: Option<SignedResourceFact>,
 }
 
 impl FileOperation {
@@ -69,8 +70,15 @@ impl FileOperation {
 
     fn consistent(&self) -> bool {
         let Some(fact) = &self.fact else {
-            return true;
+            return self.admitted.is_none();
         };
+        if self
+            .admitted
+            .as_ref()
+            .is_some_and(|signed| signed.body != *fact)
+        {
+            return false;
+        }
         let ResourceMetadata::File(version) = &fact.metadata else {
             return false;
         };
@@ -106,7 +114,7 @@ impl FileOperation {
 
 impl WireValue for FileOperation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(5);
+        encoder.array(6);
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
         self.id.encode(encoder);
@@ -115,16 +123,21 @@ impl WireValue for FileOperation {
             Some(fact) => fact.encode(encoder),
             None => encoder.null(),
         }
+        match &self.admitted {
+            Some(fact) => fact.encode(encoder),
+            None => encoder.null(),
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(5)?;
+        decoder.array(6)?;
         SchemaVersion::decode(decoder)?;
         let operation = Self {
             subject: Subject::decode(decoder)?,
             id: OperationId::decode(decoder)?,
             intent: FileWriteIntent::decode(decoder)?,
             fact: decoder.optional()?,
+            admitted: decoder.optional()?,
         };
         if !operation.consistent() {
             return Err(DecodeError::InvalidValue);
@@ -179,16 +192,22 @@ mod tests {
                     adopted_from: None,
                 }),
             }),
+            admitted: None,
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn workflow_codec_rejects_partial_unknown_or_request_inconsistent_records() {
-        for planned in [false, true] {
+        for stage in 0..3 {
             let mut operation = operation();
-            if !planned {
+            if stage == 0 {
                 operation.fact = None;
+            } else if stage == 2 {
+                operation.admitted = Some(SignedResourceFact {
+                    body: operation.fact.clone().unwrap(),
+                    signature: Ed25519Signature::from_bytes([0; 64]),
+                });
             }
             let bytes = operation.to_canonical_bytes();
             let decoded = FileOperation::from_canonical_bytes(&bytes).unwrap();
@@ -202,7 +221,7 @@ mod tests {
                 FileOperation::from_canonical_bytes(&unknown),
                 Err(DecodeError::UnsupportedProfile)
             ));
-            unknown[0] = 0x86;
+            unknown[0] = 0x87;
             assert!(FileOperation::from_canonical_bytes(&unknown).is_err());
             let mut trailing = bytes;
             trailing.push(0);

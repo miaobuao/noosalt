@@ -35,6 +35,10 @@ pub(crate) struct ResourceHistory {
 }
 
 impl ResourceHistory {
+    pub(crate) fn fact_count(&self) -> u64 {
+        self.facts.len() as u64
+    }
+
     pub(crate) fn contains_resource(&self, domain: AccessDomainId, resource: ResourceId) -> bool {
         self.resources.contains_key(&(domain, resource))
     }

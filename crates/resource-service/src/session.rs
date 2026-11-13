@@ -1,15 +1,18 @@
+use std::collections::BTreeMap;
+
 use resource_core::files::SignedResourceFact;
-use resource_core::repository::{Repository, RepositoryError};
-use resource_core::{
-    Caller, ControlCheckpoint, ControlTransition, Kernel, PreparedAdmission, Subject,
-};
+use resource_core::repository::{RecordWrite, Repository, RepositoryError};
+use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subject};
 use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use resource_types::codec::WireValue;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
 use crate::IntentError;
-use crate::control::{ControlEntry, ControlFrontier, FRONTIER_LOCATOR, check_frontier};
+use crate::journal::{
+    FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
+    check_frontier,
+};
 use crate::store::EncryptedStore;
 
 /// One unlocked host owns control, workflows and the repository writer. No
@@ -17,10 +20,16 @@ use crate::store::EncryptedStore;
 pub struct ResourceSession<R: Repository> {
     store: EncryptedStore<R>,
     kernel: Kernel,
-    frontier: ControlFrontier,
-    pending: Option<(ControlTransition, ControlCheckpoint)>,
+    frontier: SessionFrontier,
+    pending: Option<PendingTransition>,
     blocked: bool,
     locked: bool,
+}
+
+struct PendingTransition {
+    event: SessionEvent,
+    checkpoint: SessionCheckpoint,
+    writes: Vec<RecordWrite>,
 }
 
 impl<R: Repository> ResourceSession<R> {
@@ -31,13 +40,13 @@ impl<R: Repository> ResourceSession<R> {
         key: LocalStoreKey,
         entropy: &mut impl EntropySource,
     ) -> Result<Self, IntentError> {
-        let frontier = ControlFrontier::default().to_canonical_bytes();
+        let frontier = SessionFrontier::default().to_canonical_bytes();
         let store = EncryptedStore::create(
             repository,
             store,
             key,
             &[(
-                LocalRecordPurpose::ControlFrontier,
+                LocalRecordPurpose::SessionFrontier,
                 FRONTIER_LOCATOR,
                 &frontier,
             )],
@@ -62,7 +71,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut session = Self {
             store,
             kernel: Kernel::new(entropy)?,
-            frontier: ControlFrontier::default(),
+            frontier: SessionFrontier::default(),
             pending: None,
             blocked: true,
             locked: false,
@@ -101,12 +110,36 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
         self.check_ready()?;
-        self.kernel.apply_control(&transition)?;
-        let checkpoint = self.kernel.control_checkpoint();
-        if checkpoint == self.frontier.checkpoint {
+        if let Err(error) = self.kernel.apply_control(&transition) {
+            self.blocked = SessionCheckpoint::of(&self.kernel) != self.frontier.checkpoint;
+            return Err(error.into());
+        }
+        self.persist_event(SessionEvent::Control(transition), Vec::new(), entropy)
+    }
+
+    fn persist_event(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        // Resource-only commits reuse the already verified control digest;
+        // they neither scan nor serialize unrelated users and domains.
+        let checkpoint = match &event {
+            SessionEvent::Control(_) => SessionCheckpoint::of(&self.kernel),
+            _ => SessionCheckpoint {
+                control: self.frontier.checkpoint.control,
+                facts: self.kernel.retained_fact_count(),
+            },
+        };
+        if checkpoint == self.frontier.checkpoint && writes.is_empty() {
             return Ok(());
         }
-        self.pending = Some((transition, checkpoint));
+        self.pending = Some(PendingTransition {
+            event,
+            checkpoint,
+            writes,
+        });
         self.blocked = true;
         self.persist_pending(entropy)
     }
@@ -122,47 +155,45 @@ impl<R: Repository> ResourceSession<R> {
     }
 
     fn persist_pending(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
-        let (transition, checkpoint) = self
+        let pending = self
             .pending
             .as_ref()
-            .ok_or(IntentError::InvalidControlState)?;
-        let entry = ControlEntry {
-            previous: self.frontier.tail,
-            transition: transition.clone(),
-        };
+            .ok_or(IntentError::InvalidSessionState)?;
+        let entry = SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
         let count = self
             .frontier
             .count
             .checked_add(1)
             .ok_or(RepositoryError::CounterExhausted)?;
-        let frontier = ControlFrontier {
+        let frontier = SessionFrontier {
             count,
             tail: Some(entry.id()),
-            checkpoint: checkpoint.clone(),
+            checkpoint: pending.checkpoint.clone(),
         };
-        let revision = RecordRevision::from_u64(count).ok_or(IntentError::InvalidControlState)?;
+        let revision = RecordRevision::from_u64(count).ok_or(IntentError::InvalidSessionState)?;
         let entry_key = self
             .store
-            .record_key(LocalRecordPurpose::ControlTransition, &count.to_be_bytes())?;
+            .record_key(LocalRecordPurpose::SessionEntry, &count.to_be_bytes())?;
         let frontier_key = self
             .store
-            .record_key(LocalRecordPurpose::ControlFrontier, FRONTIER_LOCATOR)?;
-        let writes = vec![
+            .record_key(LocalRecordPurpose::SessionFrontier, FRONTIER_LOCATOR)?;
+        let mut writes = vec![
             self.store.prepare_write(
                 entry_key,
-                LocalRecordPurpose::ControlTransition,
+                LocalRecordPurpose::SessionEntry,
                 None,
                 &entry,
                 entropy,
             )?,
             self.store.prepare_write(
                 frontier_key,
-                LocalRecordPurpose::ControlFrontier,
+                LocalRecordPurpose::SessionFrontier,
                 Some(revision),
                 &frontier,
                 entropy,
             )?,
         ];
+        writes.extend(pending.writes.clone());
         self.store.commit(writes)?;
         self.frontier = frontier;
         self.pending = None;
@@ -178,40 +209,42 @@ impl<R: Repository> ResourceSession<R> {
         self.store.recover()?;
         let frontier_key = self
             .store
-            .record_key(LocalRecordPurpose::ControlFrontier, FRONTIER_LOCATOR)?;
+            .record_key(LocalRecordPurpose::SessionFrontier, FRONTIER_LOCATOR)?;
         let (frontier, stored) = self
             .store
-            .read::<ControlFrontier>(frontier_key, LocalRecordPurpose::ControlFrontier)?
-            .ok_or(IntentError::InvalidControlState)?;
+            .read::<SessionFrontier>(frontier_key, LocalRecordPurpose::SessionFrontier)?
+            .ok_or(IntentError::InvalidSessionState)?;
         if frontier.count.checked_add(1) != Some(stored.revision.get()) {
-            return Err(IntentError::InvalidControlState);
+            return Err(IntentError::InvalidSessionState);
         }
         let mut kernel = Kernel::new(entropy)?;
         let mut previous = None;
+        let mut effects = BTreeMap::new();
         for sequence in 1..=frontier.count {
-            let key = self.store.record_key(
-                LocalRecordPurpose::ControlTransition,
-                &sequence.to_be_bytes(),
-            )?;
+            let key = self
+                .store
+                .record_key(LocalRecordPurpose::SessionEntry, &sequence.to_be_bytes())?;
             let (entry, record) = self
                 .store
-                .read::<ControlEntry>(key, LocalRecordPurpose::ControlTransition)?
-                .ok_or(IntentError::InvalidControlState)?;
+                .read::<SessionEntry>(key, LocalRecordPurpose::SessionEntry)?
+                .ok_or(IntentError::InvalidSessionState)?;
             if record.revision != RecordRevision::FIRST || entry.previous != previous {
-                return Err(IntentError::InvalidControlState);
+                return Err(IntentError::InvalidSessionState);
             }
-            kernel.apply_control(&entry.transition)?;
+            entry.event.apply(&mut kernel)?;
             previous = Some(entry.id());
+            effects.extend(entry.effects);
         }
         if previous != frontier.tail {
-            return Err(IntentError::InvalidControlState);
+            return Err(IntentError::InvalidSessionState);
         }
         check_frontier(&kernel, &frontier)?;
-        if let Some((transition, checkpoint)) = &self.pending {
-            let entry = ControlEntry {
-                previous: self.frontier.tail,
-                transition: transition.clone(),
-            };
+        for (key, (revision, fingerprint)) in effects {
+            self.store.verify_effect(key, revision, fingerprint)?;
+        }
+        if let Some(pending) = &self.pending {
+            let entry =
+                SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
             if frontier.count
                 == self
                     .frontier
@@ -219,16 +252,16 @@ impl<R: Repository> ResourceSession<R> {
                     .checked_add(1)
                     .ok_or(RepositoryError::CounterExhausted)?
                 && frontier.tail == Some(entry.id())
-                && frontier.checkpoint == *checkpoint
+                && frontier.checkpoint == pending.checkpoint
             {
                 self.pending = None;
             } else if frontier == self.frontier {
-                kernel.apply_control(transition)?;
-                if kernel.control_checkpoint() != *checkpoint {
-                    return Err(IntentError::InvalidControlState);
+                pending.event.apply(&mut kernel)?;
+                if SessionCheckpoint::of(&kernel) != pending.checkpoint {
+                    return Err(IntentError::InvalidSessionState);
                 }
             } else {
-                return Err(IntentError::InvalidControlState);
+                return Err(IntentError::InvalidSessionState);
             }
         }
         if self.locked {
@@ -244,20 +277,44 @@ impl<R: Repository> ResourceSession<R> {
         }
     }
 
-    /// In-memory metadata only, not durable file publication. Seal completion
-    /// persists just its validation closure, not arbitrary local work.
+    /// Durably retain validated metadata, including closed-phase candidates.
+    /// Neither retention nor its receipt grants current service qualification.
     pub fn retain_history_candidate(
         &mut self,
         fact: &SignedResourceFact,
+        entropy: &mut impl EntropySource,
     ) -> Result<FactId, IntentError> {
         self.check_ready()?;
-        Ok(self.kernel.retain_history_candidate(fact)?)
+        let id = self.kernel.retain_history_candidate(fact)?;
+        self.persist_event(
+            SessionEvent::RetainHistory(fact.clone()),
+            Vec::new(),
+            entropy,
+        )?;
+        Ok(id)
     }
 
-    /// Admits metadata in memory; this never acknowledges a durable file save.
-    pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, IntentError> {
+    /// Publishes metadata only after its durable transaction. Body and recovery
+    /// closure availability are separate; this is never a file-save receipt.
+    pub fn commit_admission(
+        &mut self,
+        prepared: PreparedAdmission,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        self.commit_admission_with_writes(prepared, Vec::new(), entropy)
+    }
+
+    pub(crate) fn commit_admission_with_writes(
+        &mut self,
+        prepared: PreparedAdmission,
+        writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
         self.check_ready()?;
-        Ok(self.kernel.commit_admission(prepared)?)
+        let fact = prepared.fact().clone();
+        let id = self.kernel.commit_admission(prepared)?;
+        self.persist_event(SessionEvent::Admit(fact), writes, entropy)?;
+        Ok(id)
     }
 
     pub fn lock(&mut self) -> Result<(), IntentError> {

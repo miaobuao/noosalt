@@ -139,8 +139,12 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     let caller = alice.caller(kernel.kernel().unwrap());
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
-    kernel.retain_history_candidate(&first).unwrap();
-    kernel.retain_history_candidate(&second).unwrap();
+    kernel
+        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .unwrap();
+    kernel
+        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .unwrap();
     let mut service = service();
     let mut entropy = Entropy(0x60);
     service
@@ -167,13 +171,19 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     let repository = kernel.into_repository();
     let mut fresh_kernel =
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0xf1)).unwrap();
-    fresh_kernel.retain_history_candidate(&first).unwrap();
-    fresh_kernel.retain_history_candidate(&second).unwrap();
+    fresh_kernel
+        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .unwrap();
+    fresh_kernel
+        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .unwrap();
     let late = file(fresh_kernel.kernel().unwrap(), &alice, vec![second.id()], 3);
-    fresh_kernel.retain_history_candidate(&late).unwrap();
+    fresh_kernel
+        .retain_history_candidate(&late, &mut Entropy(0x50))
+        .unwrap();
     let caller = alice.caller(fresh_kernel.kernel().unwrap());
     assert_eq!(
-        fresh_kernel.commit_admission(old_admission),
+        fresh_kernel.commit_admission(old_admission, &mut Entropy(0x51)),
         Err(IntentError::Rule(RuleError::StaleGeneration))
     );
     let mut recovered = FileIntentService::new();
@@ -194,12 +204,16 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     assert_eq!(admission.fact().body.parents.as_slice(), [second.id()]);
     assert_eq!(admission.fact().body.to_canonical_bytes(), fixed);
     let result = admission.fact().clone();
-    fresh_kernel.commit_admission(admission).unwrap();
+    fresh_kernel
+        .commit_admission(admission, &mut Entropy(0x51))
+        .unwrap();
     let retry = recovered
         .reauthorize(&fresh_kernel, &caller, OPERATION, &alice.device)
         .unwrap();
     assert_eq!(retry.fact(), &result);
-    fresh_kernel.commit_admission(retry).unwrap();
+    fresh_kernel
+        .commit_admission(retry, &mut Entropy(0x51))
+        .unwrap();
     let reader = fresh_kernel
         .kernel()
         .unwrap()
@@ -226,7 +240,7 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     ));
     fresh_kernel.unlock(alice.subject, &alice.device).unwrap();
     assert_eq!(
-        fresh_kernel.commit_admission(prepared),
+        fresh_kernel.commit_admission(prepared, &mut Entropy(0x51)),
         Err(IntentError::Rule(RuleError::StaleGeneration))
     );
 }
@@ -459,7 +473,10 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
         .prepare_file_plan_admission(&caller, plan, &alice.device)
         .unwrap();
     let result = admitted.fact().clone();
-    kernel.commit_admission(admitted).unwrap();
+    let committed = service
+        .commit(&mut kernel, &caller, OPERATION, admitted, &mut entropy)
+        .unwrap();
+    assert_eq!(committed.stage, FileOperationStage::MetadataCommitted);
     for entry in std::fs::read_dir(&directory).unwrap() {
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
         for private in [
@@ -482,6 +499,7 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
     .unwrap();
     let service = FileIntentService::new();
     let caller = alice.caller(kernel.kernel().unwrap());
+    assert_eq!(service.observe(&kernel, &caller, OPERATION), Ok(committed));
     assert_eq!(
         service.fixed_fact(&kernel, &caller, OPERATION).unwrap(),
         fact
@@ -490,10 +508,13 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
         .reauthorize(&kernel, &caller, OPERATION, &alice.device)
         .unwrap();
     assert_eq!(prepared.fact(), &result);
-    assert_eq!(kernel.commit_admission(prepared), Ok(result.id()));
+    assert_eq!(
+        kernel.commit_admission(prepared, &mut Entropy(0x51)),
+        Ok(result.id())
+    );
     assert_eq!(
         service.observe(&kernel, &caller, OPERATION).unwrap().stage,
-        FileOperationStage::Planned
+        FileOperationStage::MetadataCommitted
     );
     drop(kernel.into_repository());
     std::fs::remove_dir_all(directory).unwrap();

@@ -398,8 +398,25 @@ impl Kernel {
         if fact.body.author.subject != caller.subject {
             return Err(RuleError::WrongSubject);
         }
+        let validated = self.validate_current_admission(fact)?;
+        Ok(PreparedAdmission {
+            caller: caller.subject,
+            instance: self.instance,
+            validated,
+            fact: fact.clone(),
+            generations: self.generations(fact.body.domain)?,
+        })
+    }
+
+    fn validate_current_admission(
+        &self,
+        fact: &SignedResourceFact,
+    ) -> Result<ValidatedResourceFact, RuleError> {
+        if self.locked {
+            return Err(RuleError::Locked);
+        }
         let authority = self.authority(fact.body.domain)?;
-        authority.can_edit(caller.subject.user)?;
+        authority.can_edit(fact.body.author.subject.user)?;
         let authorization = authority
             .historical_writer(fact.body.policy, &self.current_bound(fact.body.author)?)?;
         if authorization.phase != authority.current_phase()? {
@@ -408,13 +425,21 @@ impl Kernel {
         let validated = self.files.validate(fact, &authorization)?;
         self.files
             .validate_current_ancestry(fact, authority.seal_basis(authority.current_control()?)?)?;
-        Ok(PreparedAdmission {
-            caller: caller.subject,
-            instance: self.instance,
-            validated,
-            fact: fact.clone(),
-            generations: self.generations(fact.body.domain)?,
-        })
+        Ok(validated)
+    }
+
+    /// Reverify a locally committed admission in its authenticated journal
+    /// position, before subsequent control changes. This restores no caller or
+    /// capability and is not an unknown-history network import shortcut.
+    pub fn replay_admission(&mut self, fact: &SignedResourceFact) -> Result<FactId, RuleError> {
+        let validated = self.validate_current_admission(fact)?;
+        self.files.retain(validated);
+        Ok(fact.id())
+    }
+
+    /// An incremental recovery checkpoint, never proof of body availability.
+    pub fn retained_fact_count(&self) -> u64 {
+        self.files.fact_count()
     }
 
     pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, RuleError> {

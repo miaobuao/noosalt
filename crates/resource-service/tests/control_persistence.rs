@@ -163,8 +163,12 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
     );
     let first = file(session.kernel().unwrap(), &bob, vec![], 1);
     let second = file(session.kernel().unwrap(), &bob, vec![first.id()], 2);
-    session.retain_history_candidate(&first).unwrap();
-    session.retain_history_candidate(&second).unwrap();
+    session
+        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .unwrap();
+    session
+        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .unwrap();
     let removal = domain_record(
         session.kernel().unwrap(),
         &alice,
@@ -568,7 +572,7 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
         session.recover(&mut entropy).unwrap();
         assert_eq!(repository.records.borrow().len(), before + 1);
         assert_eq!(
-            session.commit_admission(old_admission),
+            session.commit_admission(old_admission, &mut Entropy(0x51)),
             Err(IntentError::Rule(RuleError::StaleGeneration))
         );
         assert!(matches!(
@@ -829,7 +833,7 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     session.recover(&mut Entropy(0x90)).unwrap();
     let entry_key = store_key().record_id(
         STORE,
-        LocalRecordPurpose::ControlTransition,
+        LocalRecordPurpose::SessionEntry,
         &1_u64.to_be_bytes(),
     );
     repository.records.borrow_mut().remove(&entry_key);
@@ -854,7 +858,7 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     repository.records.borrow_mut().remove(&entry_key);
     assert!(matches!(
         ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0xb0)),
-        Err(IntentError::InvalidControlState)
+        Err(IntentError::InvalidSessionState)
     ));
     *repository.records.borrow_mut() = current;
 
@@ -862,15 +866,15 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     // verified control state. Every counter and frontier must match rule replay.
     let key = store_key().record_id(
         STORE,
-        LocalRecordPurpose::ControlFrontier,
-        b"control-frontier-v1",
+        LocalRecordPurpose::SessionFrontier,
+        b"session-frontier-v1",
     );
     let stored = repository.records.borrow()[&key].clone();
     let binding = LocalRecordBinding {
         store: STORE,
         record: key,
         revision: stored.revision,
-        purpose: LocalRecordPurpose::ControlFrontier,
+        purpose: LocalRecordPurpose::SessionFrontier,
     };
     let plaintext =
         resource_crypto::open_local_record(&store_key(), binding, &stored.value).unwrap();
@@ -879,11 +883,13 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion::decode(&mut decoder).unwrap();
     let count = decoder.unsigned().unwrap();
     let tail = ObjectId::decode(&mut decoder).unwrap();
-    let checkpoint = ControlCheckpoint::decode(&mut decoder).unwrap();
+    decoder.array(2).unwrap();
+    let checkpoint = ObjectId::decode(&mut decoder).unwrap();
+    let facts = decoder.unsigned().unwrap();
     decoder.finish().unwrap();
     let last_key = store_key().record_id(
         STORE,
-        LocalRecordPurpose::ControlTransition,
+        LocalRecordPurpose::SessionEntry,
         &count.to_be_bytes(),
     );
     let last = repository.records.borrow()[&last_key].clone();
@@ -891,26 +897,29 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
         store: STORE,
         record: last_key,
         revision: last.revision,
-        purpose: LocalRecordPurpose::ControlTransition,
+        purpose: LocalRecordPurpose::SessionEntry,
     };
     let last_plaintext =
         resource_crypto::open_local_record(&store_key(), last_binding, &last.value).unwrap();
     let mut last_decoder = Decoder::new(last_plaintext.as_bytes());
-    last_decoder.array(3).unwrap();
+    last_decoder.array(4).unwrap();
     SchemaVersion::decode(&mut last_decoder).unwrap();
     let previous: Option<ObjectId> = last_decoder.optional().unwrap();
     let mut bad_genesis = alice.genesis.clone();
     bad_genesis.signature = Ed25519Signature::from_bytes([0; 64]);
     let mut entry = Encoder::default();
-    entry.array(3);
+    entry.array(4);
     SchemaVersion.encode(&mut entry);
     previous.unwrap().encode(&mut entry);
+    entry.array(2);
+    entry.unsigned(0);
     ControlTransition::InitializeUser {
         genesis: Box::new(bad_genesis),
         expected_user: alice.subject.user,
         expected_profile: IDENTITY_PROFILE,
     }
     .encode(&mut entry);
+    entry.array(0);
     let entry = entry.into_bytes();
     repository
         .records
@@ -925,7 +934,9 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion.encode(&mut head);
     head.unsigned(count);
     ObjectId::for_stored_object(&entry).encode(&mut head);
+    head.array(2);
     checkpoint.encode(&mut head);
+    head.unsigned(facts);
     repository.records.borrow_mut().get_mut(&key).unwrap().value =
         resource_crypto::seal_local_record(
             &store_key(),
@@ -947,7 +958,10 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     SchemaVersion.encode(&mut encoder);
     encoder.unsigned(count);
     tail.encode(&mut encoder);
-    ControlCheckpoint::default().encode(&mut encoder);
+    encoder.array(2);
+    ObjectId::for_stored_object(&ControlCheckpoint::default().to_canonical_bytes())
+        .encode(&mut encoder);
+    encoder.unsigned(facts);
     repository.records.borrow_mut().get_mut(&key).unwrap().value =
         resource_crypto::seal_local_record(
             &store_key(),
@@ -958,6 +972,6 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
         .unwrap();
     assert!(matches!(
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0xd0)),
-        Err(IntentError::InvalidControlState)
+        Err(IntentError::InvalidSessionState)
     ));
 }

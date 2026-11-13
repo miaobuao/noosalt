@@ -5,8 +5,8 @@ use resource_core::repository::{Repository, StoredRecord};
 use resource_core::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError};
 use resource_crypto::{DeviceSigner, EntropySource};
 use resource_types::intent::FileWriteIntent;
-use resource_types::local::RecordRevision;
-use resource_types::{CanonicalSet, IntentDigest, LocalRecordId, OperationId};
+use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::{CanonicalSet, FactId, IntentDigest, LocalRecordId, OperationId};
 
 use crate::operation::FileOperation;
 use crate::{IntentError, ResourceSession};
@@ -17,6 +17,8 @@ pub enum FileOperationStage {
     Submitted,
     /// A fixed metadata proposal, not readiness to publish or a saved file.
     Planned,
+    /// Signed metadata is durable. This proves no body/key availability.
+    MetadataCommitted,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -25,6 +27,7 @@ pub struct FileOperationStatus {
     pub request: IntentDigest,
     pub stage: FileOperationStage,
     pub revision: RecordRevision,
+    pub metadata: Option<FactId>,
 }
 
 impl FileOperation {
@@ -32,12 +35,15 @@ impl FileOperation {
         FileOperationStatus {
             id: self.id,
             request: self.intent.digest(),
-            stage: if self.fact.is_some() {
+            stage: if self.admitted.is_some() {
+                FileOperationStage::MetadataCommitted
+            } else if self.fact.is_some() {
                 FileOperationStage::Planned
             } else {
                 FileOperationStage::Submitted
             },
             revision,
+            metadata: self.admitted.as_ref().map(|fact| fact.id()),
         }
     }
 }
@@ -72,6 +78,7 @@ impl FileIntentService {
         let key = FileOperation::key(store, subject, id)?;
         if let Some((operation, record)) = FileOperation::load(store, key, subject, id)? {
             Self::check_access(kernel, caller, &operation.intent)?;
+            Self::check_result(kernel, caller, &operation)?;
             if operation.intent != intent {
                 return Err(IntentError::OperationConflict);
             }
@@ -83,6 +90,7 @@ impl FileIntentService {
             id,
             intent,
             fact: None,
+            admitted: None,
         };
         operation.persist(store, key, None, entropy)?;
         Ok(operation.status(RecordRevision::FIRST))
@@ -115,6 +123,7 @@ impl FileIntentService {
         let (mut operation, record) =
             FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)?;
         Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_result(kernel, caller, &operation)?;
         if operation.fact.is_none() {
             let proposal = Self::resolve(kernel, caller, &operation.intent)?;
             let plan = kernel.plan_file_version(caller, &proposal)?;
@@ -154,6 +163,44 @@ impl FileIntentService {
         Ok(kernel.prepare_fixed_file_admission(caller, &fact, signer)?)
     }
 
+    /// Atomically commit the exact fixed metadata and its operation result.
+    /// The caller must separately establish any promised body/save closure.
+    pub fn commit(
+        &self,
+        session: &mut ResourceSession<impl Repository>,
+        caller: &Caller,
+        id: OperationId,
+        prepared: PreparedAdmission,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileOperationStatus, IntentError> {
+        let (mut operation, record) = self.load(session, caller, id)?;
+        let (kernel, store) = session.parts()?;
+        Self::check_access(kernel, caller, &operation.intent)?;
+        if operation.fact.as_ref() != Some(&prepared.fact().body) {
+            return Err(IntentError::InvalidOperation);
+        }
+        if let Some(admitted) = &operation.admitted {
+            return if admitted == prepared.fact() {
+                Ok(operation.status(record.revision))
+            } else {
+                Err(IntentError::InvalidOperation)
+            };
+        }
+        let subject = kernel.caller_subject(caller)?;
+        let key = FileOperation::key(store, subject, id)?;
+        operation.admitted = Some(prepared.fact().clone());
+        let write = store.prepare_write(
+            key,
+            LocalRecordPurpose::FileOperation,
+            Some(record.revision),
+            &operation,
+            entropy,
+        )?;
+        let revision = write.revision()?;
+        session.commit_admission_with_writes(prepared, vec![write], entropy)?;
+        Ok(operation.status(revision))
+    }
+
     fn load(
         &self,
         session: &ResourceSession<impl Repository>,
@@ -163,7 +210,26 @@ impl FileIntentService {
         let (kernel, store) = session.parts()?;
         let subject = kernel.caller_subject(caller)?;
         let key = FileOperation::key(store, subject, id)?;
-        FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)
+        let (operation, record) =
+            FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)?;
+        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_result(kernel, caller, &operation)?;
+        Ok((operation, record))
+    }
+
+    fn check_result(
+        kernel: &Kernel,
+        caller: &Caller,
+        operation: &FileOperation,
+    ) -> Result<(), IntentError> {
+        if let Some(fact) = &operation.admitted {
+            let target = operation.intent.target();
+            let handle = kernel.open_read(caller, target.domain, target.resource)?;
+            if kernel.read_fact(&handle, fact.id())? != fact {
+                return Err(IntentError::InvalidOperation);
+            }
+        }
+        Ok(())
     }
 
     fn resolve(

@@ -33,6 +33,7 @@ pub struct StoredRecord {
     pub value: EncryptedLocalRecordV1,
 }
 
+#[derive(Clone)]
 pub struct RecordWrite {
     pub key: LocalRecordId,
     /// None means the record must not exist, not an unconditional overwrite.
