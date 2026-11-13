@@ -1,7 +1,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use resource_crypto::{AeadOpenedPlaintext, DomainIndexKey, ObjectBinding};
+use resource_crypto::{AeadOpenedPlaintext, ChunkFingerprint, DomainIndexKey, ObjectBinding};
 use resource_types::cipher::CipherObjectV1;
 
 use super::request::ObjectRequest;
@@ -9,6 +9,8 @@ use super::{
     ChunkBoundary, ManifestDescriptor, ManifestNode, ManifestPosition, ObjectError, open_chunk,
     open_manifest,
 };
+
+mod checkpoint;
 
 struct PendingRange {
     request: ObjectRequest,
@@ -50,13 +52,36 @@ impl FileRangeFragment {
     }
 }
 
+/// Private traversal data, not a capability or proof of available objects.
+/// Encode only in protected storage; caller qualification and leases are not
+/// serialized and must be reestablished independently after recovery.
+pub struct RangeReadCheckpoint {
+    source: Arc<ManifestDescriptor>,
+    index: ChunkFingerprint,
+    range: Range<u64>,
+    cursor: u64,
+    pending: Vec<PendingRange>,
+}
+
+impl RangeReadCheckpoint {
+    pub fn source(&self) -> &Arc<ManifestDescriptor> {
+        &self.source
+    }
+
+    pub fn range(&self) -> Range<u64> {
+        self.range.clone()
+    }
+
+    pub fn position(&self) -> u64 {
+        self.cursor
+    }
+}
+
 /// One actual object per supply, visiting only intersecting subtrees. This
 /// owns no IO or authority; a host must guard each fragment and bind a version.
 pub struct FileRangeReader<'a> {
     index: &'a DomainIndexKey,
-    range: Range<u64>,
-    cursor: u64,
-    pending: Vec<PendingRange>,
+    state: RangeReadCheckpoint,
 }
 
 impl<'a> FileRangeReader<'a> {
@@ -77,28 +102,56 @@ impl<'a> FileRangeReader<'a> {
             Vec::new()
         } else {
             vec![PendingRange {
-                request: ObjectRequest::Root(root),
+                request: ObjectRequest::Root(Arc::clone(&root)),
                 offset: 0,
             }]
         };
         Ok(Self {
             index,
-            cursor: range.start,
-            range,
-            pending,
+            state: RangeReadCheckpoint {
+                source: root,
+                index: index.fingerprint(&[]),
+                cursor: range.start,
+                range,
+                pending,
+            },
         })
     }
 
+    pub fn resume(
+        state: RangeReadCheckpoint,
+        index: &'a DomainIndexKey,
+    ) -> Result<Self, ObjectError> {
+        if state.source.binding().domain_id != index.domain() {
+            return Err(ObjectError::WrongDomain);
+        }
+        if !index.verify(&[], state.index) {
+            return Err(ObjectError::FingerprintMismatch);
+        }
+        Ok(Self { index, state })
+    }
+
+    pub fn checkpoint(&self) -> &RangeReadCheckpoint {
+        &self.state
+    }
+
+    pub fn into_checkpoint(self) -> RangeReadCheckpoint {
+        self.state
+    }
+
     pub fn range(&self) -> Range<u64> {
-        self.range.clone()
+        self.state.range.clone()
     }
 
     pub fn position(&self) -> u64 {
-        self.cursor
+        self.state.cursor
     }
 
     pub fn next_object(&self) -> Option<ObjectBinding> {
-        self.pending.last().map(|pending| pending.request.binding())
+        self.state
+            .pending
+            .last()
+            .map(|pending| pending.request.binding())
     }
 
     /// Failure changes no read state and exposes no plaintext. Whole-chunk
@@ -107,7 +160,11 @@ impl<'a> FileRangeReader<'a> {
         &mut self,
         object: &CipherObjectV1,
     ) -> Result<Option<FileRangeFragment>, ObjectError> {
-        let pending = self.pending.last().ok_or(ObjectError::ValidationComplete)?;
+        let pending = self
+            .state
+            .pending
+            .last()
+            .ok_or(ObjectError::ValidationComplete)?;
         let node = match &pending.request {
             ObjectRequest::Chunk(descriptor) => {
                 let plaintext = open_chunk(object, descriptor, self.index)?;
@@ -115,8 +172,9 @@ impl<'a> FileRangeReader<'a> {
                     .offset
                     .checked_add(descriptor.binding().plaintext_length)
                     .ok_or(ObjectError::LengthOverflow)?;
-                let selected = self.range.start.max(pending.offset)..self.range.end.min(end);
-                if selected.is_empty() || selected.start != self.cursor {
+                let selected =
+                    self.state.range.start.max(pending.offset)..self.state.range.end.min(end);
+                if selected.is_empty() || selected.start != self.state.cursor {
                     return Err(ObjectError::InvalidRange);
                 }
                 let selection = usize::try_from(selected.start - pending.offset)
@@ -131,8 +189,8 @@ impl<'a> FileRangeReader<'a> {
                     plaintext,
                     selection,
                 };
-                self.pending.pop();
-                self.cursor = selected.end;
+                self.state.pending.pop();
+                self.state.cursor = selected.end;
                 return Ok(Some(fragment));
             }
             ObjectRequest::Manifest(descriptor) => {
@@ -169,13 +227,13 @@ impl<'a> FileRangeReader<'a> {
                 }
             }
         }
-        self.pending.pop();
-        self.pending.extend(selected.into_iter().rev());
+        self.state.pending.pop();
+        self.state.pending.extend(selected.into_iter().rev());
         Ok(None)
     }
 
     pub fn finish(self) -> Result<(), ObjectError> {
-        if !self.pending.is_empty() || self.cursor != self.range.end {
+        if !self.state.pending.is_empty() || self.state.cursor != self.state.range.end {
             return Err(ObjectError::IncompleteRead);
         }
         Ok(())
@@ -191,7 +249,7 @@ impl<'a> FileRangeReader<'a> {
         let end = offset
             .checked_add(length)
             .ok_or(ObjectError::LengthOverflow)?;
-        if *offset < self.range.end && self.range.start < end {
+        if *offset < self.state.range.end && self.state.range.start < end {
             selected.push(PendingRange {
                 request,
                 offset: *offset,

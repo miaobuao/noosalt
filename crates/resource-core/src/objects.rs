@@ -22,7 +22,7 @@ mod validation;
 pub use validation::{FileBodyValidation, ValidatedFileBody};
 mod reading;
 mod request;
-pub use reading::{FileRangeFragment, FileRangeReader};
+pub use reading::{FileRangeFragment, FileRangeReader, RangeReadCheckpoint};
 mod chunking;
 pub use chunking::{ChunkBoundary, ChunkingCheckpoint, FileChunker};
 mod building;

@@ -4,7 +4,7 @@ use std::ops::Range;
 use resource_core::files::FileContentRef;
 use resource_core::objects::{
     ChunkDescriptor, FileRangeReader, ManifestDescriptor, ManifestNode, ManifestPosition,
-    ObjectError, seal_chunk, seal_manifest,
+    ObjectError, RangeReadCheckpoint, seal_chunk, seal_manifest,
 };
 use resource_crypto::{CryptoError, DomainIndexKey, EntropySource, EntropyUnavailable};
 use resource_types::cipher::CipherObjectV1;
@@ -67,7 +67,14 @@ fn read(fixture: &Fixture, range: Range<u64>) -> (Vec<u8>, Vec<ObjectId>) {
     assert_eq!(reader.range(), range);
     let mut bytes = Vec::new();
     let mut visited = Vec::new();
-    while let Some(binding) = reader.next_object() {
+    loop {
+        let encoded = Zeroizing::new(reader.checkpoint().to_canonical_bytes());
+        let recovered = RangeReadCheckpoint::from_canonical_bytes(&encoded).unwrap();
+        assert_eq!(*Zeroizing::new(recovered.to_canonical_bytes()), *encoded);
+        reader = FileRangeReader::resume(recovered, &fixture.index).unwrap();
+        let Some(binding) = reader.next_object() else {
+            break;
+        };
         visited.push(binding.object_id);
         if let Some(fragment) = reader.supply(&fixture.objects[&binding.object_id]).unwrap() {
             assert_eq!(fragment.offset(), range.start + bytes.len() as u64);
@@ -77,6 +84,73 @@ fn read(fixture: &Fixture, range: Range<u64>) -> (Vec<u8>, Vec<ObjectId>) {
     assert_eq!(reader.position(), range.end);
     reader.finish().unwrap();
     (bytes, visited)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn range_recovery_binds_the_exact_index_and_retries_failed_objects_without_reemitting_fragments() {
+    let fixture = fixture(&[b"ab", b"\0\xff", b"xyz"]);
+    let mut reader =
+        FileRangeReader::new(fixture.content.clone().into_root(), &fixture.index, 1..6).unwrap();
+    reader
+        .supply(&fixture.objects[&reader.next_object().unwrap().object_id])
+        .unwrap();
+    let initial = Zeroizing::new(reader.checkpoint().to_canonical_bytes());
+    for foreign in [false, true] {
+        let index = DomainIndexKey::from_bytes(
+            if foreign {
+                AccessDomainId::from_bytes([99; 32])
+            } else {
+                DOMAIN
+            },
+            [3; 32],
+        );
+        let state = RangeReadCheckpoint::from_canonical_bytes(&initial).unwrap();
+        assert!(
+            matches!(FileRangeReader::resume(state, &index), Err(error) if error == if foreign { ObjectError::WrongDomain } else { ObjectError::FingerprintMismatch })
+        );
+    }
+    let binding = reader.next_object().unwrap();
+    let mut damaged = fixture.objects[&binding.object_id].clone();
+    damaged.ciphertext[0] ^= 1;
+    assert!(reader.supply(&damaged).is_err());
+    assert_eq!(
+        *Zeroizing::new(reader.checkpoint().to_canonical_bytes()),
+        *initial
+    );
+    reader = FileRangeReader::resume(
+        RangeReadCheckpoint::from_canonical_bytes(&initial).unwrap(),
+        &fixture.index,
+    )
+    .unwrap();
+    let fragment = reader
+        .supply(&fixture.objects[&binding.object_id])
+        .unwrap()
+        .unwrap();
+    assert_eq!(fragment.as_bytes(), b"b");
+    assert_eq!(fragment.chunk_boundary().offset, 0);
+    assert_eq!(fragment.chunk_boundary().length, 2);
+    let state = reader.into_checkpoint();
+    assert_eq!(state.position(), 2);
+    assert_eq!(state.range(), 1..6);
+    assert_eq!(
+        *Zeroizing::new(state.source().to_canonical_bytes()),
+        *Zeroizing::new(fixture.content.root().to_canonical_bytes())
+    );
+    let mut reader = FileRangeReader::resume(copy_private(&state), &fixture.index).unwrap();
+    assert_eq!(reader.next_object().unwrap().object_id, fixture.chunks[1]);
+    let mut bytes = Vec::new();
+    while let Some(binding) = reader.next_object() {
+        if let Some(fragment) = reader.supply(&fixture.objects[&binding.object_id]).unwrap() {
+            bytes.extend_from_slice(fragment.as_bytes());
+        }
+    }
+    assert_eq!(bytes, b"\0\xffxy");
+    reader.finish().unwrap();
+}
+
+fn copy_private<T: WireValue>(value: &T) -> T {
+    T::from_canonical_bytes(&Zeroizing::new(value.to_canonical_bytes())).unwrap()
 }
 
 fn copy_chunk(descriptor: &ChunkDescriptor) -> ChunkDescriptor {
