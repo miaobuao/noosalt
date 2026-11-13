@@ -64,6 +64,8 @@ ids!(
     LocalStoreId,
     /// Opaque, purpose-separated address of a local repository record.
     LocalRecordId,
+    /// One local protection obligation, independent of a network resource ID.
+    RetentionRootId,
 );
 
 impl ObjectId {
