@@ -14,7 +14,7 @@ run = [
 ]
 
 [tasks.check]
-description = "Check protocol contracts, identity rules and bounded authority and seal models"
+description = "Check protocol contracts, identity rules and bounded kernel models"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
@@ -37,15 +37,17 @@ description = "Verify Linux key protection on an isolated real GNOME Keyring and
 run = "cargo test -p resource-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
 
 [tasks.check-formal]
-description = "Check bounded authority and seal safety, progress and Rust trace conformance"
+description = "Check bounded kernel safety, progress and Rust trace conformance"
 run = [
   "node verification/authority/check.mjs",
   "node verification/seal/check.mjs",
+  "node verification/device-session/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
-description = "Ensure authority and seal verification reject broken safety guards"
+description = "Ensure kernel verification rejects broken safety guards"
 run = [
   "node verification/authority/check.mjs --mutations",
   "node verification/seal/check.mjs --mutations",
+  "node verification/device-session/check.mjs --mutations",
 ]

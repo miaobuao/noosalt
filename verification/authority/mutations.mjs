@@ -1,11 +1,7 @@
-import assert from 'node:assert/strict';
 import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-
-export function replaceOnce(source, before, after) {
-  assert.equal(source.split(before).length, 2, `mutation anchor must occur exactly once: ${before}`);
-  return source.replace(before, after);
-}
+import { replaceOnce } from '../mutation.mjs';
+export { replaceOnce } from '../mutation.mjs';
 
 export const modelMutations = [
   {

@@ -36,6 +36,7 @@ fn private_signer_matches_independent_node_ed25519_and_libsodium_encrypted_vecto
         DeviceSigningKey::open_local(&wrapping, binding(), key.local_key_id(), &record).unwrap();
     for purpose in [
         DeviceSigningPurpose::LocalAuthentication,
+        DeviceSigningPurpose::SessionAuthentication,
         DeviceSigningPurpose::Registration,
         DeviceSigningPurpose::UserRequest,
         DeviceSigningPurpose::DomainRequest,

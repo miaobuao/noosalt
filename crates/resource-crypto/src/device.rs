@@ -9,6 +9,7 @@ use crate::{CryptoError, EntropySource, LocalStoreKey, ProtectablePrivateKey, Si
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceSigningPurpose {
     LocalAuthentication,
+    SessionAuthentication,
     Registration,
     UserRequest,
     DomainRequest,
@@ -19,6 +20,7 @@ impl DeviceSigningPurpose {
     pub const fn domain(self) -> SigningDomain {
         match self {
             Self::LocalAuthentication => SigningDomain::LocalAuthentication,
+            Self::SessionAuthentication => SigningDomain::SessionAuthentication,
             Self::Registration => SigningDomain::DeviceRegistration,
             Self::UserRequest => SigningDomain::UserRequest,
             Self::DomainRequest => SigningDomain::DomainRequest,

@@ -2,10 +2,56 @@ use resource_crypto::{
     CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, ManagementSigner,
     ManagementSigningKey, SigningDomain, verify_ed25519_signature,
 };
+use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
+use resource_types::replication::{DeviceSessionProof, SessionRole};
 use resource_types::{AccessDomainId, Ed25519Signature};
 
 use super::support::{FailingEntropy, TestEntropy};
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn session_signature_matches_independent_cbor_noble_blake3_and_node_ed25519_vector() {
+    let bytes = hex::decode(include_str!("../vectors/device_session.v1.hex").trim()).unwrap();
+    let proof = DeviceSessionProof::from_canonical_bytes(&bytes).unwrap();
+    assert_eq!(proof.to_canonical_bytes(), bytes);
+    assert_eq!(proof.role, SessionRole::Responder);
+    let device = DeviceSigningKey::generate(&mut TestEntropy(0x11)).unwrap();
+    assert_eq!(
+        proof.transcript.responder.subject.device,
+        device.device_id()
+    );
+    assert_eq!(
+        device
+            .sign_device(
+                DeviceSigningPurpose::SessionAuthentication,
+                &proof.body_bytes()
+            )
+            .unwrap(),
+        proof.signature,
+    );
+    verify_ed25519_signature(
+        device.device_id().as_bytes(),
+        SigningDomain::SessionAuthentication,
+        &proof.body_bytes(),
+        &proof.signature,
+    )
+    .unwrap();
+    let body = proof.body_bytes();
+    for index in 0..body.len() {
+        let mut changed = body.clone();
+        changed[index] ^= 1;
+        assert_eq!(
+            verify_ed25519_signature(
+                device.device_id().as_bytes(),
+                SigningDomain::SessionAuthentication,
+                &changed,
+                &proof.signature
+            ),
+            Err(CryptoError::InvalidSignature)
+        );
+    }
+}
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -17,6 +63,7 @@ fn device_signatures_bind_all_bytes_and_separate_purposes() {
     );
     let purposes = [
         DeviceSigningPurpose::LocalAuthentication,
+        DeviceSigningPurpose::SessionAuthentication,
         DeviceSigningPurpose::Registration,
         DeviceSigningPurpose::UserRequest,
         DeviceSigningPurpose::DomainRequest,

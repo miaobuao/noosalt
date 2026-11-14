@@ -14,6 +14,7 @@ mod journal;
 mod kernel;
 pub mod keys;
 pub mod objects;
+pub mod replication;
 pub mod repository;
 pub mod retention;
 
@@ -21,9 +22,10 @@ pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequ
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
-    Caller, ControlCheckpoint, ControlTransition, DomainIndexHandle, FileReadHandle,
-    FileReadRequest, FileWritePlan, HistoricalFactEvidence, HistoricalPhaseSecretHandle,
-    HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle, PhaseSecretHandle,
-    PreparedAdmission, PreparedKeyDistribution, ReadHandle, WorkDisposition,
+    Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionStart,
+    DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan, HistoricalFactEvidence,
+    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
+    PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
+    ReadHandle, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

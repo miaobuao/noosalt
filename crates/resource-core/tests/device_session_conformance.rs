@@ -1,0 +1,497 @@
+// Finite public-API conformance, not a transport/cryptographic proof or a
+// complete refinement of arbitrary Rust executions.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::cell::Cell;
+use std::io::{BufRead, BufReader};
+
+use resource_core::identity::DeviceChanges;
+use resource_core::replication::AuthenticatedConnection;
+use resource_core::*;
+use resource_crypto::{
+    CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, EntropySource,
+    EntropyUnavailable, ManagementSigningKey,
+};
+use resource_types::control::ControlScope;
+use resource_types::replication::{
+    DeviceSessionHello, DeviceSessionProof, SessionParty, SessionRole,
+};
+use resource_types::*;
+
+#[allow(dead_code)]
+#[path = "model/support.rs"]
+mod support;
+use support::*;
+
+const SCENARIOS: usize = 10;
+type Event = [i64; 4];
+type Observation = [i64; 11];
+
+fn kernel(actors: &[Actor; 3], seed: u8) -> Kernel {
+    let mut kernel = Kernel::new(&mut Entropy(seed)).unwrap();
+    for actor in actors {
+        kernel.add_identity(actor.identity()).unwrap();
+    }
+    kernel
+}
+
+fn connection(actors: &[Actor; 3], role: SessionRole) -> AuthenticatedConnection {
+    AuthenticatedConnection::new(
+        actors[0].genesis.device.endpoint,
+        actors[1].genesis.device.endpoint,
+        role,
+    )
+}
+
+struct Attempt {
+    hello: DeviceSessionHello,
+    proofs: [DeviceSessionProof; 6],
+}
+
+struct Fixtures {
+    attempts: [Vec<Attempt>; 2],
+    enrollments: [ControlRecord<DeviceChanges>; 3],
+    retirements: [ControlRecord<DeviceChanges>; 2],
+}
+
+impl Fixtures {
+    fn new(actors: &[Actor; 3]) -> Self {
+        let enrollments = std::array::from_fn(|index| {
+            let actor = &actors[index];
+            let key = DeviceSigningKey::generate(&mut Entropy(0x70 + index as u8)).unwrap();
+            user_record(
+                actor,
+                actor.genesis.id(),
+                DeviceChanges {
+                    enroll: vec![registration(actor.user, &key, 0x73 + index as u8)],
+                    retire: CanonicalSet::new(vec![]),
+                    next_manager: None,
+                },
+                0x76 + index as u8,
+            )
+        });
+        let retirements = std::array::from_fn(|index| {
+            let actor = &actors[index];
+            let key = DeviceSigningKey::generate(&mut Entropy(0x80 + index as u8)).unwrap();
+            let manager = ManagementSigningKey::generate(
+                ControlScope::User(actor.user),
+                &mut Entropy(0x82 + index as u8),
+            )
+            .unwrap();
+            user_record(
+                actor,
+                actor.genesis.id(),
+                DeviceChanges {
+                    enroll: vec![registration(actor.user, &key, 0x84 + index as u8)],
+                    retire: CanonicalSet::new(vec![actor.subject().device]),
+                    next_manager: Some(
+                        Appointment::new(
+                            1,
+                            Subject {
+                                user: actor.user,
+                                device: key.device_id(),
+                            },
+                            &manager,
+                        )
+                        .unwrap(),
+                    ),
+                },
+                0x86 + index as u8,
+            )
+        });
+        let initial = kernel(actors, 0xf0);
+        let attempts = std::array::from_fn(|role| {
+            let role = [SessionRole::Initiator, SessionRole::Responder][role];
+            let connection = connection(actors, role);
+            (0..2)
+                .map(|attempt| {
+                    let start = initial
+                        .begin_device_session(
+                            &actors[0].caller(&initial),
+                            &connection,
+                            PROFILE,
+                            actors[1].subject(),
+                            &mut Entropy(nonce(attempt)),
+                        )
+                        .unwrap();
+                    let hello = DeviceSessionHello {
+                        profile: PROFILE,
+                        role: role.peer(),
+                        party: SessionParty {
+                            subject: actors[1].subject(),
+                            endpoint: actors[1].genesis.device.endpoint,
+                            challenge: [nonce(attempt) + 1; 32],
+                        },
+                    };
+                    let local = initial
+                        .prove_device_session(start, &hello, &actors[0].device)
+                        .unwrap();
+                    let mut valid = local.proof().clone();
+                    valid.role = role.peer();
+                    let proofs = std::array::from_fn(|kind| {
+                        let mut proof = valid.clone();
+                        match kind {
+                            0 | 4 | 5 => {}
+                            1 => proof.role = role,
+                            2 => challenge(&mut proof, role)[0] ^= 1,
+                            3 => challenge(&mut proof, role.peer())[0] ^= 1,
+                            _ => unreachable!(),
+                        }
+                        let purpose = if kind == 4 {
+                            DeviceSigningPurpose::LocalAuthentication
+                        } else {
+                            DeviceSigningPurpose::SessionAuthentication
+                        };
+                        let signer = if kind == 5 {
+                            &actors[0].device
+                        } else {
+                            &actors[1].device
+                        };
+                        proof.signature = signer.sign_device(purpose, &proof.body_bytes()).unwrap();
+                        proof
+                    });
+                    Attempt { hello, proofs }
+                })
+                .collect()
+        });
+        Self {
+            attempts,
+            enrollments,
+            retirements,
+        }
+    }
+}
+
+fn nonce(attempt: usize) -> u8 {
+    0x90 + 2 * attempt as u8
+}
+
+fn challenge(proof: &mut DeviceSessionProof, role: SessionRole) -> &mut [u8; 32] {
+    &mut match role {
+        SessionRole::Initiator => &mut proof.transcript.initiator,
+        SessionRole::Responder => &mut proof.transcript.responder,
+    }
+    .challenge
+}
+
+struct CountingEntropy {
+    calls: usize,
+    nonce: u8,
+    fail: bool,
+}
+impl EntropySource for CountingEntropy {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        self.calls += 1;
+        assert_eq!(self.calls, 1);
+        output.fill(self.nonce);
+        if self.fail {
+            Err(EntropyUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct CountingSigner<'a> {
+    device: &'a DeviceSigningKey,
+    calls: Cell<i64>,
+    fail: bool,
+}
+impl DeviceSigner for CountingSigner<'_> {
+    fn device_id(&self) -> DeviceId {
+        self.device.device_id()
+    }
+    fn sign_device(
+        &self,
+        purpose: DeviceSigningPurpose,
+        body: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError> {
+        self.calls.set(self.calls.get() + 1);
+        if self.fail {
+            Err(CryptoError::EntropyUnavailable)
+        } else {
+            self.device.sign_device(purpose, body)
+        }
+    }
+}
+
+struct Replay {
+    kernel: Kernel,
+    caller: Caller,
+    connection: AuthenticatedConnection,
+    other: AuthenticatedConnection,
+    start: Option<DeviceSessionStart>,
+    pending: Option<PendingDeviceSession>,
+    session: Option<DeviceSession>,
+    attempts: usize,
+    change: i64,
+    stamp: i64,
+    session_stamp: i64,
+    sign_calls: i64,
+    scenario: usize,
+    result: i64,
+}
+
+impl Replay {
+    fn new(actors: &[Actor; 3], scenario: usize) -> Self {
+        let kernel = kernel(actors, 0xf0);
+        let role = if scenario == 1 {
+            SessionRole::Responder
+        } else {
+            SessionRole::Initiator
+        };
+        Self {
+            caller: actors[0].caller(&kernel),
+            kernel,
+            connection: connection(actors, role),
+            other: connection(actors, role),
+            start: None,
+            pending: None,
+            session: None,
+            attempts: 0,
+            change: 0,
+            stamp: -1,
+            session_stamp: -1,
+            sign_calls: 0,
+            scenario,
+            result: -1,
+        }
+    }
+
+    fn role(&self) -> usize {
+        usize::from(self.scenario == 1)
+    }
+    fn epoch(&self) -> i64 {
+        if [0, 1, 4, 9].contains(&self.scenario) {
+            0
+        } else {
+            self.change
+        }
+    }
+    fn stage(&self) -> i64 {
+        if self.start.is_some() {
+            1
+        } else if self.pending.is_some() {
+            2
+        } else {
+            0
+        }
+    }
+
+    fn apply(&mut self, actors: &[Actor; 3], fixtures: &Fixtures, event: Event) {
+        assert_eq!(event[2..], [0, 0], "unknown session payload");
+        self.result = match event[0] {
+            1 => {
+                assert_eq!(self.stage(), 0);
+                assert!(self.attempts < 2);
+                let kind = argument(event[1], 2);
+                let mut entropy = CountingEntropy {
+                    calls: 0,
+                    nonce: nonce(self.attempts),
+                    fail: kind == 1,
+                };
+                let result = self.kernel.begin_device_session(
+                    &self.caller,
+                    &self.connection,
+                    PROFILE,
+                    actors[1].subject(),
+                    &mut entropy,
+                );
+                let used_entropy = result.is_ok()
+                    || matches!(
+                        &result,
+                        Err(RuleError::Crypto(CryptoError::EntropyUnavailable))
+                    );
+                assert_eq!(entropy.calls, usize::from(used_entropy));
+                if let Ok(start) = result {
+                    self.start = Some(start);
+                    self.attempts += 1;
+                    self.stamp = self.epoch();
+                    1
+                } else {
+                    0
+                }
+            }
+            2 => {
+                let kind = argument(event[1], 5);
+                let start = self.start.take().expect("sign without a fresh start");
+                let attempt = &fixtures.attempts[self.role()][self.attempts - 1];
+                let mut hello = attempt.hello.clone();
+                match kind {
+                    0 | 4 => {}
+                    1 => hello.role = hello.role.peer(),
+                    2 => hello.party.endpoint = actors[0].genesis.device.endpoint,
+                    3 => hello.profile = ProtocolProfileId::from_bytes([0xff; 32]),
+                    _ => unreachable!(),
+                }
+                let signer = CountingSigner {
+                    device: &actors[0].device,
+                    calls: Cell::new(0),
+                    fail: kind == 4,
+                };
+                let result = self.kernel.prove_device_session(start, &hello, &signer);
+                self.sign_calls += signer.calls.get();
+                if let Ok(pending) = result {
+                    assert_eq!(pending.proof().transcript, attempt.proofs[0].transcript);
+                    self.pending = Some(pending);
+                    1
+                } else {
+                    self.stamp = -1;
+                    0
+                }
+            }
+            3 => {
+                let kind = argument(event[1], 6);
+                let pending = self.pending.take().expect("finish without a pending proof");
+                let proof = &fixtures.attempts[self.role()][self.attempts - 1].proofs[kind];
+                let result = self.kernel.finish_device_session(pending, proof);
+                let accepted = result.is_ok();
+                if let Ok(session) = result {
+                    assert_eq!(session.profile(), PROFILE);
+                    self.session = Some(session);
+                    self.session_stamp = self.stamp;
+                }
+                self.stamp = -1;
+                i64::from(accepted)
+            }
+            4 => {
+                let which = argument(event[1], 2);
+                let connection = if which == 0 {
+                    &self.connection
+                } else {
+                    &self.other
+                };
+                i64::from(self.session.as_ref().is_some_and(|session| {
+                    match self.kernel.check_device_session(session, connection) {
+                        Ok(peer) => {
+                            assert_eq!(peer, actors[1].subject());
+                            true
+                        }
+                        Err(_) => false,
+                    }
+                }))
+            }
+            5 => {
+                assert_eq!(event[1], 0);
+                assert_eq!(self.change, 0);
+                match self.scenario {
+                    2 => {
+                        self.kernel.observe_user(&fixtures.enrollments[0]).unwrap();
+                    }
+                    3 => {
+                        self.kernel.observe_user(&fixtures.enrollments[1]).unwrap();
+                    }
+                    4 => {
+                        self.kernel.observe_user(&fixtures.enrollments[2]).unwrap();
+                    }
+                    5 => {
+                        self.kernel.observe_user(&fixtures.retirements[1]).unwrap();
+                    }
+                    6 => {
+                        self.kernel.observe_user(&fixtures.retirements[0]).unwrap();
+                    }
+                    7 => {
+                        self.kernel.lock().unwrap();
+                    }
+                    8 => {
+                        self.kernel = kernel(actors, 0xf1);
+                        self.caller = actors[0].caller(&self.kernel);
+                    }
+                    9 => self.connection.close(),
+                    _ => panic!("unknown session disturbance"),
+                }
+                self.change = 1;
+                1
+            }
+            6 => {
+                assert_eq!(event[1], 0);
+                assert_eq!(self.scenario, 7);
+                assert_eq!(self.change, 1);
+                self.caller = self
+                    .kernel
+                    .unlock(actors[0].subject(), &actors[0].device)
+                    .unwrap();
+                self.change = 2;
+                1
+            }
+            _ => panic!("unknown session action"),
+        };
+    }
+
+    fn observation(&self, peer: Subject) -> Observation {
+        let usable = self.session.as_ref().is_some_and(|session| {
+            self.kernel.check_device_session(session, &self.connection) == Ok(peer)
+        });
+        [
+            self.stage(),
+            self.attempts as i64,
+            self.change,
+            i64::from(self.session.is_some()),
+            i64::from(usable),
+            self.stamp,
+            self.session_stamp,
+            self.sign_calls,
+            self.result,
+            self.role() as i64,
+            0,
+        ]
+    }
+}
+
+fn argument(value: i64, count: usize) -> usize {
+    let value = usize::try_from(value).expect("negative session argument");
+    assert!(value < count, "unknown session argument");
+    value
+}
+
+fn tuple<const N: usize>(text: &str) -> [i64; N] {
+    text.split(',')
+        .map(|value| value.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("invalid session tuple length")
+}
+
+#[test]
+#[ignore = "requires TLC device-session graph; run node verification/device-session/check.mjs through mise"]
+fn replays_tlc_device_session_graph() {
+    let path = std::env::var_os("NOOSALT_DEVICE_SESSION_TRACES")
+        .expect("missing TLC device-session trace artifact");
+    let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
+    let fixtures = Fixtures::new(&actors);
+    let mut replay = None;
+    let mut resets = 0;
+    let mut steps = 0;
+    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
+        .lines()
+        .enumerate()
+    {
+        let text = text.unwrap();
+        let (event, observation) = text
+            .split_once('\t')
+            .expect("invalid TLC session trace line");
+        let event = tuple::<4>(event);
+        if event[0] == 0 {
+            assert_eq!(event[2..], [0, 0], "unknown initial payload");
+            replay = Some(Replay::new(&actors, argument(event[1], SCENARIOS)));
+            resets += 1;
+        } else {
+            replay
+                .as_mut()
+                .expect("session trace without initial state")
+                .apply(&actors, &fixtures, event);
+            steps += 1;
+        }
+        assert_eq!(
+            replay.as_ref().unwrap().observation(actors[1].subject()),
+            tuple(observation),
+            "session observation mismatch at line {}",
+            line + 1
+        );
+    }
+    assert!(
+        resets > SCENARIOS && steps > 0,
+        "empty TLC device-session replay"
+    );
+    println!("Replayed {resets} TLC traces and {steps} device-session transitions");
+}

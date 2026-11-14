@@ -7,6 +7,7 @@ use crate::CryptoError;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SigningDomain {
     LocalAuthentication,
+    SessionAuthentication,
     DeviceRegistration,
     UserRequest,
     DomainRequest,
@@ -23,6 +24,7 @@ impl SigningDomain {
     pub fn message(self, canonical_body: &[u8]) -> Vec<u8> {
         let domain: &[u8] = match self {
             Self::LocalAuthentication => b"resource-local-authentication-v1",
+            Self::SessionAuthentication => b"resource-device-session-v1",
             Self::UserControl => b"resource-user-control-v1",
             Self::DeviceRegistration => b"resource-device-registration-v1",
             Self::UserRequest => b"resource-user-request-v1",

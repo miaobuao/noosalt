@@ -29,8 +29,10 @@ pub use metadata::HistoricalFactEvidence;
 mod management;
 pub use history::{HistoricalPhaseSecretHandle, HistoryKeyPublication};
 mod private_keys;
+mod replication;
 mod scopes;
 mod seals;
+pub use replication::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
 use scopes::{IdentityRevision, ScopeDependencies};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

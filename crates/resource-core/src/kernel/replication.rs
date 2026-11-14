@@ -1,0 +1,222 @@
+use std::sync::{Arc, Weak};
+
+use resource_crypto::{
+    DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
+};
+use resource_types::replication::{
+    DeviceSessionHello, DeviceSessionProof, DeviceSessionTranscript, SessionParty, SessionRole,
+};
+use resource_types::{Ed25519Signature, ProtocolProfileId};
+
+use crate::replication::{AuthenticatedConnection, ConnectionBinding};
+use crate::{Caller, Kernel, RuleError, Subject};
+
+struct SessionGuard {
+    instance: [u8; 32],
+    lock: u64,
+    local: Subject,
+    peer: Subject,
+    profile: ProtocolProfileId,
+    identities: [u64; 2],
+    connection: Weak<ConnectionBinding>,
+}
+
+/// One local fresh challenge, tied to a live connection and trusted identities.
+/// Consumed even if proof preparation fails; public hello bytes cannot rebuild it.
+pub struct DeviceSessionStart {
+    guard: SessionGuard,
+    hello: DeviceSessionHello,
+}
+
+impl DeviceSessionStart {
+    pub fn hello(&self) -> &DeviceSessionHello {
+        &self.hello
+    }
+}
+
+/// The local device has signed both challenges; peer possession is still unproven.
+/// Consumed on every completion attempt, including a rejected peer proof.
+pub struct PendingDeviceSession {
+    guard: SessionGuard,
+    proof: DeviceSessionProof,
+}
+
+impl PendingDeviceSession {
+    pub fn proof(&self) -> &DeviceSessionProof {
+        &self.proof
+    }
+}
+
+/// Runtime-only peer authentication, not a Caller, domain role or read capability.
+///
+/// ```compile_fail
+/// use resource_core::DeviceSession;
+/// fn copy(session: &DeviceSession) -> DeviceSession { session.clone() }
+/// ```
+pub struct DeviceSession {
+    guard: SessionGuard,
+}
+
+impl DeviceSession {
+    /// Bound claim metadata; use Kernel::check_device_session before use.
+    pub fn profile(&self) -> ProtocolProfileId {
+        self.guard.profile
+    }
+}
+
+impl Kernel {
+    /// The profile and expected peer come from trusted local configuration and
+    /// identity bootstrap, not an unqualified remote identity announcement.
+    pub fn begin_device_session(
+        &self,
+        caller: &Caller,
+        connection: &AuthenticatedConnection,
+        profile: ProtocolProfileId,
+        peer: Subject,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DeviceSessionStart, RuleError> {
+        self.check_caller_local(caller)?;
+        let binding = connection
+            .binding
+            .as_ref()
+            .ok_or(RuleError::StaleGeneration)?;
+        let local = self.current_subject(caller.subject)?;
+        let remote = self.current_subject(peer)?;
+        if caller.subject == peer || binding.local == binding.peer {
+            return Err(RuleError::WrongSubject);
+        }
+        if local.registration().endpoint != binding.local
+            || remote.registration().endpoint != binding.peer
+        {
+            return Err(RuleError::WrongScope);
+        }
+        let mut challenge = [0; 32];
+        entropy
+            .fill_256_bits(&mut challenge)
+            .map_err(|_| resource_crypto::CryptoError::EntropyUnavailable)?;
+        Ok(DeviceSessionStart {
+            guard: SessionGuard {
+                instance: self.instance,
+                lock: self.lock_generation,
+                local: caller.subject,
+                peer,
+                profile,
+                identities: self.session_identities(caller.subject, peer)?,
+                connection: Arc::downgrade(binding),
+            },
+            hello: DeviceSessionHello {
+                profile,
+                role: binding.role,
+                party: SessionParty {
+                    subject: caller.subject,
+                    endpoint: binding.local,
+                    challenge,
+                },
+            },
+        })
+    }
+
+    pub fn prove_device_session(
+        &self,
+        start: DeviceSessionStart,
+        peer: &DeviceSessionHello,
+        signer: &impl DeviceSigner,
+    ) -> Result<PendingDeviceSession, RuleError> {
+        let binding = self.check_session_guard(&start.guard)?;
+        if peer.party.subject != start.guard.peer || signer.device_id() != start.guard.local.device
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        if peer.profile != start.hello.profile
+            || peer.role != binding.role.peer()
+            || peer.party.endpoint != binding.peer
+        {
+            return Err(RuleError::WrongScope);
+        }
+        let (initiator, responder) = match binding.role {
+            SessionRole::Initiator => (start.hello.party, peer.party.clone()),
+            SessionRole::Responder => (peer.party.clone(), start.hello.party),
+        };
+        let mut proof = DeviceSessionProof {
+            transcript: DeviceSessionTranscript {
+                profile: start.hello.profile,
+                initiator,
+                responder,
+            },
+            role: binding.role,
+            signature: Ed25519Signature::from_bytes([0; 64]),
+        };
+        let body = proof.body_bytes();
+        proof.signature = signer.sign_device(DeviceSigningPurpose::SessionAuthentication, &body)?;
+        verify_ed25519_signature(
+            start.guard.local.device.as_bytes(),
+            SigningDomain::SessionAuthentication,
+            &body,
+            &proof.signature,
+        )?;
+        Ok(PendingDeviceSession {
+            guard: start.guard,
+            proof,
+        })
+    }
+
+    pub fn finish_device_session(
+        &self,
+        pending: PendingDeviceSession,
+        peer: &DeviceSessionProof,
+    ) -> Result<DeviceSession, RuleError> {
+        let binding = self.check_session_guard(&pending.guard)?;
+        if peer.role != binding.role.peer() || peer.transcript != pending.proof.transcript {
+            return Err(RuleError::WrongScope);
+        }
+        verify_ed25519_signature(
+            pending.guard.peer.device.as_bytes(),
+            SigningDomain::SessionAuthentication,
+            &peer.body_bytes(),
+            &peer.signature,
+        )?;
+        Ok(DeviceSession {
+            guard: pending.guard,
+        })
+    }
+
+    /// Recheck the exact connection, both participant revisions and local lock.
+    /// No domain membership, inventory, content or key permission is established.
+    pub fn check_device_session(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+    ) -> Result<Subject, RuleError> {
+        let binding = self.check_session_guard(&session.guard)?;
+        if !connection
+            .binding
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &binding))
+        {
+            return Err(RuleError::StaleGeneration);
+        }
+        Ok(session.guard.peer)
+    }
+
+    fn session_identities(&self, local: Subject, peer: Subject) -> Result<[u64; 2], RuleError> {
+        Ok([
+            self.identity(local.user)?.generation(),
+            self.identity(peer.user)?.generation(),
+        ])
+    }
+
+    fn check_session_guard(
+        &self,
+        guard: &SessionGuard,
+    ) -> Result<Arc<ConnectionBinding>, RuleError> {
+        self.check_local_session(guard.instance, guard.lock)?;
+        let binding = guard
+            .connection
+            .upgrade()
+            .ok_or(RuleError::StaleGeneration)?;
+        if self.session_identities(guard.local, guard.peer)? != guard.identities {
+            return Err(RuleError::StaleGeneration);
+        }
+        Ok(binding)
+    }
+}

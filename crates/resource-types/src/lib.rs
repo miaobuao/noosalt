@@ -9,6 +9,7 @@ mod identity;
 mod ids;
 pub mod local;
 pub mod recovery;
+pub mod replication;
 mod resource;
 pub mod seal;
 mod set;

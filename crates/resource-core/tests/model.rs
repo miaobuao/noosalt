@@ -27,5 +27,7 @@ mod linear_history;
 mod pending;
 #[path = "model/scopes.rs"]
 mod scopes;
+#[path = "model/sessions.rs"]
+mod sessions;
 #[path = "model/support.rs"]
 mod support;
