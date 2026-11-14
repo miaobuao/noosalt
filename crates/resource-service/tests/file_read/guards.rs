@@ -11,6 +11,60 @@ use resource_types::{EndpointId, LocalStoreId};
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
+    use resource_service::{HostError, HostLockState, ResourceHost};
+
+    let alice = Actor::new(10);
+    let (mut session, _) = setup(&[&alice]);
+    let mut objects = CountObjects::default();
+    let mut entropy = Entropy(0x60);
+    let key = index();
+    let body = body(&[b"first", b"second"], &mut entropy);
+    cache(&mut session, &mut objects, &body, &mut entropy);
+    let fact = retain(&mut session, &alice, vec![], body.content, &mut entropy);
+    let caller = alice.caller(session.kernel().unwrap());
+    let mut stream = session
+        .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..11)
+        .unwrap();
+    assert!(matches!(
+        session.read_file_range(&objects, &caller, &mut stream),
+        Ok(FileReadStep::Progress(_))
+    ));
+    let first = session
+        .read_file_range(&objects, &caller, &mut stream)
+        .unwrap();
+    assert!(matches!(&first, FileReadStep::Fragment(fragment) if fragment.as_bytes() == b"first"));
+    let reads = objects.reads.get();
+    let mut host = ResourceHost::from_session(session);
+    assert_eq!(host.lock(), Ok(HostLockState::Locked));
+    assert!(matches!(host.session(), Err(HostError::Locked)));
+    let attempt = host.begin_unlock(alice.subject).unwrap();
+    let current = host
+        .complete_unlock(attempt, store_key(), &alice.device, &mut entropy)
+        .unwrap();
+    let session = host.session_mut().unwrap();
+    for caller in [&caller, &current] {
+        assert!(matches!(
+            session.read_file_range(&objects, caller, &mut stream),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        ));
+    }
+    assert_eq!(objects.reads.get(), reads);
+    // Already delivered bytes and externally owned streams are not erased by
+    // dropping this host's session. They still cannot authorize new output.
+    assert!(matches!(&first, FileReadStep::Fragment(fragment) if fragment.as_bytes() == b"first"));
+    drop(stream);
+    let mut fresh = session
+        .open_file_range(&mut objects, &current, target(), fact.id(), &key, 5..11)
+        .unwrap();
+    assert_eq!(drain(session, &objects, &current, &mut fresh).0, b"second");
+    session
+        .finish_file_range(&objects, &current, fresh)
+        .unwrap();
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_protection() {
     let alice = Actor::new(10);
     for cleanup in 0..3 {

@@ -14,6 +14,38 @@ use crate::IntentError;
 
 const STORE_CHECK: LocalRecordId = LocalRecordId::from_bytes([0; 32]);
 
+/// No K_store or decrypted records. Preserve the writer and observations when
+/// dropping an unlocked session; a lock must not reset rollback detection.
+pub(crate) struct ClosedStore<R: Repository> {
+    repository: R,
+    store: LocalStoreId,
+    observed: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+}
+
+impl<R: Repository> ClosedStore<R> {
+    pub fn new(repository: R, store: LocalStoreId) -> Self {
+        Self {
+            repository,
+            store,
+            observed: BTreeMap::new(),
+        }
+    }
+
+    pub fn store_id(&self) -> LocalStoreId {
+        self.store
+    }
+
+    pub fn open(self, key: LocalStoreKey) -> EncryptedStore<R> {
+        EncryptedStore {
+            repository: self.repository,
+            store: self.store,
+            key,
+            recovery_required: true,
+            observed: RefCell::new(self.observed),
+        }
+    }
+}
+
 pub(crate) struct EncryptedStore<R: Repository> {
     repository: R,
     store: LocalStoreId,
@@ -77,12 +109,14 @@ impl<R: Repository> EncryptedStore<R> {
 
     /// Repository restores the storage barrier before any plaintext is read.
     pub fn open(repository: R, store: LocalStoreId, key: LocalStoreKey) -> Self {
-        Self {
-            repository,
-            store,
-            key,
-            recovery_required: true,
-            observed: RefCell::default(),
+        ClosedStore::new(repository, store).open(key)
+    }
+
+    pub fn close(self) -> ClosedStore<R> {
+        ClosedStore {
+            repository: self.repository,
+            store: self.store,
+            observed: self.observed.into_inner(),
         }
     }
 

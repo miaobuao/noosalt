@@ -14,7 +14,7 @@ use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
-use crate::store::EncryptedStore;
+use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
 
 mod body_work;
@@ -81,18 +81,43 @@ impl<R: Repository> ResourceSession<R> {
         store: EncryptedStore<R>,
         entropy: &mut impl EntropySource,
     ) -> Result<Self, IntentError> {
+        Self::restore_retaining_store(store, entropy).map_err(|failure| failure.1)
+    }
+
+    pub(crate) fn reopen(
+        store: ClosedStore<R>,
+        key: LocalStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, Box<(ClosedStore<R>, IntentError)>> {
+        Self::restore_retaining_store(store.open(key), entropy)
+    }
+
+    fn restore_retaining_store(
+        store: EncryptedStore<R>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, Box<(ClosedStore<R>, IntentError)>> {
+        let kernel = match Kernel::new(entropy) {
+            Ok(kernel) => kernel,
+            Err(error) => return Err(Box::new((store.close(), error.into()))),
+        };
+        let retention = match Retention::new(entropy) {
+            Ok(retention) => retention,
+            Err(error) => return Err(Box::new((store.close(), error.into()))),
+        };
         let mut session = Self {
             store,
-            kernel: Kernel::new(entropy)?,
-            retention: Retention::new(entropy)?,
+            kernel,
+            retention,
             work: WorkIndex::default(),
             frontier: SessionFrontier::default(),
             pending: None,
             blocked: true,
             locked: false,
         };
-        session.recover(entropy)?;
-        Ok(session)
+        match session.recover(entropy) {
+            Ok(()) => Ok(session),
+            Err(error) => Err(Box::new((session.store.close(), error))),
+        }
     }
 
     pub fn kernel(&self) -> Result<&Kernel, IntentError> {
@@ -413,6 +438,8 @@ impl<R: Repository> ResourceSession<R> {
         Ok(id)
     }
 
+    /// Logical output fence only. ResourceHost also drops settled session
+    /// secrets and coordinates failures with the original recovery path.
     pub fn lock(&mut self) -> Result<(), IntentError> {
         // Locking must remain possible while storage is uncertain. Recovery
         // may reopen IO barriers, never a session the host has since locked.
@@ -420,6 +447,25 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.kernel.lock()?)
     }
 
+    pub(crate) fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub(crate) fn can_close(&self) -> bool {
+        self.pending.is_none() && self.check_ready().is_ok()
+    }
+
+    pub(crate) fn store_id(&self) -> LocalStoreId {
+        self.store.store_id()
+    }
+
+    pub(crate) fn into_closed(self) -> ClosedStore<R> {
+        assert!(self.can_close(), "close only a settled session");
+        self.store.close()
+    }
+
+    /// Reauthenticate a retained low-level session, not a platform unseal.
+    /// ResourceHost never uses this to reopen a pending locked session.
     pub fn unlock(
         &mut self,
         subject: Subject,
@@ -431,6 +477,8 @@ impl<R: Repository> ResourceSession<R> {
         Ok(caller)
     }
 
+    /// Raw teardown, not a lock/reopen lifecycle: discards in-process pending
+    /// transitions and known frontiers. ResourceHost preserves both instead.
     pub fn into_repository(self) -> R {
         self.store.into_repository()
     }

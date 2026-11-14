@@ -5,6 +5,7 @@ mod domain_index;
 mod editing;
 mod error;
 mod files;
+mod host;
 mod import;
 mod intent;
 mod journal;
@@ -23,6 +24,7 @@ pub use files::{
     FileCommitCheckpoint, FileCommitValidation, FileEditSubmission, FileIntentService,
     FileOperationStage, FileOperationStatus,
 };
+pub use host::{HostError, HostLockState, ResourceHost, UnlockAttempt};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
     FileImportStatus,
