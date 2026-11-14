@@ -26,6 +26,9 @@ EXTENDS Integers, FiniteSets
  originals and issuing-session lifetimes are separate API regression scope.
  One locally cached file handle is modeled; failure does not replace it. Hot
  fragments check generations/instance/binding, not proofs or history walks.
+ Inventory observations also replay canonical snapshot pages and repeat their
+ position cursors through the public API. Cached snapshot lifetimes, concurrent
+ arrivals and cross-snapshot cursor substitution are separate API test scope.
 
  Commitment authentication, qualified signatures and valid original metadata
  are assumed. This bounded workload does not enumerate arbitrary identities,

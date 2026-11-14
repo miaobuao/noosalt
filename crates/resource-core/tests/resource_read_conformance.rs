@@ -3,6 +3,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::io::{BufRead, BufReader};
+use std::num::NonZeroUsize;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
 use resource_core::files::OpenedResourceFact;
@@ -678,19 +679,65 @@ impl Replay {
             &self.replica.as_ref().unwrap().0,
             ResourceKind::File,
         );
+        let snapshot = self.kernel.open_replica_inventory_snapshot(
+            replica.as_ref().unwrap(),
+            &self.replica.as_ref().unwrap().0,
+            ResourceKind::File,
+        );
         assert_eq!(
             history.is_ok(),
             inventory.is_ok(),
             "replica inventory gate at line {line}"
         );
+        assert_eq!(
+            history.is_ok(),
+            snapshot.is_ok(),
+            "replica inventory snapshot gate at line {line}"
+        );
         match history {
             Ok(history) => {
                 let ids = history.versions();
+                let canonical = CanonicalSet::new(ids.to_vec());
                 assert_eq!(
                     inventory.unwrap(),
-                    CanonicalSet::new(ids.to_vec()),
+                    canonical,
                     "replica inventory content at line {line}"
                 );
+                let snapshot = snapshot.unwrap();
+                let connection = &self.replica.as_ref().unwrap().0;
+                let mut cursor = snapshot.cursor();
+                let mut paged = Vec::new();
+                loop {
+                    let page = self
+                        .kernel
+                        .replica_inventory_page(&snapshot, connection, &cursor, NonZeroUsize::MIN)
+                        .unwrap();
+                    let retry = self
+                        .kernel
+                        .replica_inventory_page(&snapshot, connection, &cursor, NonZeroUsize::MIN)
+                        .unwrap();
+                    assert_eq!(
+                        page.facts, retry.facts,
+                        "inventory page replay at line {line}"
+                    );
+                    assert_eq!(page.complete, retry.complete);
+                    paged.extend_from_slice(page.facts);
+                    cursor = page.next;
+                    if page.complete {
+                        break;
+                    }
+                    assert_eq!(page.facts.len(), 1);
+                }
+                assert_eq!(
+                    paged,
+                    canonical.as_slice(),
+                    "paged inventory at line {line}"
+                );
+                let end = self
+                    .kernel
+                    .replica_inventory_page(&snapshot, connection, &cursor, NonZeroUsize::MAX)
+                    .unwrap();
+                assert!(end.complete && end.facts.is_empty());
                 assert!(
                     ids.iter()
                         .all(|id| case.facts.iter().any(|fact| fact.id() == *id))

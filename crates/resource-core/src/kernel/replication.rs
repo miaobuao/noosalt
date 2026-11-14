@@ -5,13 +5,15 @@ use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceKind, Resour
 
 use crate::files::SignedResourceFact;
 use crate::replication::AuthenticatedConnection;
-use crate::{Kernel, ReadHandle, RuleError};
+use crate::{Kernel, ReadHandle, RuleError, Subject};
 
 mod sessions;
 use sessions::SessionGuard;
 pub use sessions::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake};
+mod inventory;
+pub use inventory::{ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot};
 
 /// Current metadata output for one peer, resource and authenticated session.
 /// It neither grants source secrets nor authenticates arbitrary stored objects.
@@ -65,35 +67,47 @@ impl Kernel {
         connection: &AuthenticatedConnection,
         id: FactId,
     ) -> Result<&SignedResourceFact, RuleError> {
-        let _session = self.check_replica_view(view, connection)?;
+        self.check_replica_view(view, connection)?;
         self.read_fact(&view.read, id)
             .map(|fact| fact.original())
             .map_err(|_| RuleError::NotAuthorized)
     }
 
     /// Canonical local IDs from the same causally eligible, fully disclosed
-    /// history as a local read. No global scan or silently filtered inventory;
-    /// this is not a persistent Merkle index, snapshot cursor or watch stream.
+    /// history as a local read. No global scan or silently filtered inventory.
+    /// For paged output, pin a ReplicaInventorySnapshot instead; neither form
+    /// is a persistent Merkle index or a watch stream.
     pub fn replica_inventory(
         &self,
         view: &ReplicaView,
         connection: &AuthenticatedConnection,
         kind: ResourceKind,
     ) -> Result<CanonicalSet<FactId>, RuleError> {
-        let _session = self.check_replica_view(view, connection)?;
-        self.readable_history(&view.read, kind)
+        Ok(self.qualified_replica_inventory(view, connection, kind)?.1)
+    }
+
+    fn qualified_replica_inventory(
+        &self,
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+        kind: ResourceKind,
+    ) -> Result<(Subject, CanonicalSet<FactId>), RuleError> {
+        let peer = self.check_replica_view(view, connection)?;
+        let facts = self
+            .readable_history(&view.read, kind)
             .map(CanonicalSet::new)
-            .map_err(|_| RuleError::NotAuthorized)
+            .map_err(|_| RuleError::NotAuthorized)?;
+        Ok((peer, facts))
     }
 
     fn check_replica_view(
         &self,
         view: &ReplicaView,
         connection: &AuthenticatedConnection,
-    ) -> Result<Arc<SessionGuard>, RuleError> {
+    ) -> Result<Subject, RuleError> {
         let session = view.session.upgrade().ok_or(RuleError::StaleGeneration)?;
-        self.check_bound_device_session(&session, connection)?;
+        let peer = self.check_bound_device_session(&session, connection)?;
         self.check_read_handle(&view.read)?;
-        Ok(session)
+        Ok(peer)
     }
 }

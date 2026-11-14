@@ -11,6 +11,9 @@ use resource_types::*;
 
 use super::support::*;
 
+#[path = "replicas/inventory.rs"]
+mod inventory;
+
 const TARGET: ResourceRef = ResourceRef {
     domain: DOMAIN,
     resource: RESOURCE,
@@ -284,6 +287,14 @@ fn scope_proof_serves_one_resource_without_completing_the_domain() {
     let view = kernel
         .open_replica_view(&session, &connection, TARGET, &proofs)
         .unwrap();
+    let snapshot = kernel
+        .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
+        .unwrap();
+    let cursor = snapshot.cursor();
+    assert_eq!(
+        inventory::page(&kernel, &snapshot, &connection, &cursor),
+        Ok(vec![root.id()])
+    );
     let checkpoint = kernel.control_checkpoint();
     assert_eq!(
         kernel.replica_fact(&view, &connection, root.id()),
@@ -301,6 +312,10 @@ fn scope_proof_serves_one_resource_without_completing_the_domain() {
     kernel.retain_history_candidate(&missing).unwrap();
     kernel.finish_domain(DOMAIN, control, &index).unwrap();
     assert_closed(&kernel, &view, &connection, root.id());
+    assert_eq!(
+        inventory::page(&kernel, &snapshot, &connection, &cursor),
+        Err(RuleError::StaleGeneration)
+    );
     assert!(
         kernel
             .open_replica_view(&session, &connection, TARGET, &[])
@@ -348,6 +363,10 @@ fn old_source_disclosure_is_required_and_inventory_cannot_hide_unreadable_contri
         kernel.replica_inventory(&view, &connection, ResourceKind::File),
         Err(RuleError::NotAuthorized)
     );
+    assert!(matches!(
+        kernel.open_replica_inventory_snapshot(&view, &connection, ResourceKind::File),
+        Err(RuleError::NotAuthorized)
+    ));
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -571,6 +590,9 @@ fn a_current_member_can_forward_a_retired_authors_confirmed_original_without_res
     let old = kernel
         .open_replica_view(&session, &connection, TARGET, &[])
         .unwrap();
+    let snapshot = kernel
+        .open_replica_inventory_snapshot(&old, &connection, ResourceKind::File)
+        .unwrap();
     let next = DeviceSigningKey::generate(&mut Entropy(0x80)).unwrap();
     let next_manager =
         ManagementSigningKey::generate(ControlScope::User(bob.user), &mut Entropy(0x81)).unwrap();
@@ -596,6 +618,10 @@ fn a_current_member_can_forward_a_retired_authors_confirmed_original_without_res
     );
     kernel.observe_user(&retirement).unwrap();
     assert_closed(&kernel, &old, &connection, fact.id());
+    assert_eq!(
+        inventory::page(&kernel, &snapshot, &connection, &snapshot.cursor()),
+        Err(RuleError::StaleGeneration)
+    );
     assert_eq!(
         kernel.check_device_session(&session, &connection),
         Ok(carol.subject())
