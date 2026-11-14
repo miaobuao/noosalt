@@ -10,6 +10,7 @@ mod journal;
 mod management;
 mod operation;
 mod reading;
+mod secrets;
 mod session;
 mod store;
 mod work;
@@ -27,6 +28,7 @@ pub use import::{
 pub use intent::FileWriteIntent;
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
+pub use secrets::PhaseSecretStatus;
 pub use session::ResourceSession;
 pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,

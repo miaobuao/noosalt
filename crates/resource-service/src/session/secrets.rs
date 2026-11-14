@@ -1,0 +1,68 @@
+use resource_core::repository::Repository;
+use resource_core::{Caller, PhaseSecretHandle, RuleError};
+use resource_crypto::{EntropySource, HpkeReceivingKey, PhaseSecret};
+use resource_types::AccessDomainId;
+use resource_types::local::RecordRevision;
+
+use super::ResourceSession;
+use crate::journal::SessionEvent;
+use crate::secrets::{PURPOSE, PhaseSecretObservation, StoredPhaseSecret};
+use crate::{IntentError, PhaseSecretStatus};
+
+impl<R: Repository> ResourceSession<R> {
+    /// Open only this device's envelope in the current verified complete
+    /// distribution. Keep one immutable installation-encrypted material record
+    /// and its original observation/effect in the existing session transaction.
+    pub fn cache_current_phase_secret(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        receiving: &HpkeReceivingKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        let (kernel, store) = self.parts()?;
+        let handle = kernel.open_phase_secret_handle(caller, domain)?;
+        let binding = kernel.phase_secret_binding(&handle)?.clone();
+        let secret = kernel.decrypt_phase_secret(&handle, receiving)?;
+        let status = PhaseSecretStatus {
+            binding: binding.clone(),
+            revision: RecordRevision::FIRST,
+        };
+        if let Some(stored) = StoredPhaseSecret::load(store, &binding)? {
+            if !stored.secret.same_secret(&secret) {
+                return Err(IntentError::InvalidPhaseSecret);
+            }
+            return Ok(status);
+        }
+        let key = StoredPhaseSecret::key(store, &binding)?;
+        let record = StoredPhaseSecret { binding, secret };
+        let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
+        self.persist_event(
+            SessionEvent::CachePhaseSecret(PhaseSecretObservation {
+                subject: handle.subject(),
+                binding: record.binding,
+            }),
+            vec![write],
+            entropy,
+        )?;
+        Ok(status)
+    }
+
+    /// Recheck current caller and runtime qualification before touching the
+    /// material record. Returning a key does not authorize subsequent output;
+    /// its host must cancel users and drop secret values at its lock boundary.
+    pub fn load_phase_secret(
+        &self,
+        caller: &Caller,
+        handle: &PhaseSecretHandle,
+    ) -> Result<PhaseSecret, IntentError> {
+        let (kernel, store) = self.parts()?;
+        if kernel.caller_subject(caller)? != handle.subject() {
+            return Err(RuleError::WrongSubject.into());
+        }
+        let binding = kernel.phase_secret_binding(handle)?;
+        Ok(StoredPhaseSecret::load(store, binding)?
+            .ok_or(IntentError::UnknownPhaseSecret)?
+            .secret)
+    }
+}

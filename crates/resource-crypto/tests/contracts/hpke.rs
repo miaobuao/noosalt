@@ -26,6 +26,47 @@ fn recipient(key: &HpkeReceivingKey) -> EnvelopeRecipientV1 {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn phase_secret_commitment_matches_an_independent_context_bound_vector() {
+    let secret = PhaseSecret::from_bytes([0x44; 32]);
+    let context = context();
+    let commitment = secret.commitment(&context);
+    // Independently encoded context and noble-hashes keyed BLAKE3.
+    assert_eq!(
+        hex::encode(commitment.as_bytes()),
+        "e9876b0f107ad1088a3afb639136d828f54a43535e412502d90397abc0fad62a"
+    );
+    assert!(secret.verify_commitment(&context, commitment));
+    assert!(secret.same_secret(&PhaseSecret::from_bytes([0x44; 32])));
+    let other = PhaseSecret::from_bytes([0x45; 32]);
+    assert!(!secret.same_secret(&other));
+    assert!(!other.verify_commitment(&context, commitment));
+    for mode in 0..5 {
+        let mut changed = context.clone();
+        match mode {
+            0 => changed.profile = ProtocolProfileId::from_bytes([0; 32]),
+            1 => changed.domain = AccessDomainId::from_bytes([0; 32]),
+            2 => changed.phase -= 1,
+            3 => changed.plan = KeyContextId::from_bytes([0; 32]),
+            _ => changed.purpose = SecretPurpose::PersonalRecovery,
+        }
+        assert!(!secret.verify_commitment(&changed, commitment));
+    }
+    let encoded = commitment.to_canonical_bytes();
+    assert_eq!(&encoded[..2], &[0x58, 32]);
+    assert_eq!(
+        PhaseSecretCommitment::from_canonical_bytes(&encoded),
+        Ok(commitment)
+    );
+    for end in [0, 1, 2, encoded.len() - 1] {
+        assert!(PhaseSecretCommitment::from_canonical_bytes(&encoded[..end]).is_err());
+    }
+    let mut trailing = encoded;
+    trailing.push(0);
+    assert!(PhaseSecretCommitment::from_canonical_bytes(&trailing).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_context_recipient_and_ciphertext_field_is_authenticated() {
     let mut entropy = TestEntropy(10);
     let key = HpkeReceivingKey::generate(&mut entropy).unwrap();

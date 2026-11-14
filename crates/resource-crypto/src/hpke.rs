@@ -5,7 +5,9 @@ use hpke::kem::X25519HkdfSha256;
 use hpke::rand_core::SeedableRng;
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use resource_types::codec::{Encoder, WireValue};
-use resource_types::envelope::{EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1};
+use resource_types::envelope::{
+    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment,
+};
 use zeroize::Zeroizing;
 
 use crate::{CryptoError, EntropySource};
@@ -44,6 +46,33 @@ pub struct PhaseSecret(Zeroizing<[u8; 32]>);
 impl PhaseSecret {
     pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, CryptoError> {
         Ok(Self(random_seed(entropy)?))
+    }
+
+    /// Import only from authenticated protected storage, never a public packet.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    pub fn same_secret(&self, other: &Self) -> bool {
+        // Use the library's constant-time 32-byte equality, not array equality.
+        blake3::Hash::from_bytes(*self.expose_secret())
+            == blake3::Hash::from_bytes(*other.expose_secret())
+    }
+
+    pub fn commitment(&self, context: &EnvelopeContextV1) -> PhaseSecretCommitment {
+        let mut hasher = blake3::Hasher::new_keyed(self.expose_secret());
+        hasher.update(b"resource-phase-secret-commitment-v1");
+        hasher.update(&context.to_canonical_bytes());
+        PhaseSecretCommitment::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    pub fn verify_commitment(
+        &self,
+        context: &EnvelopeContextV1,
+        expected: PhaseSecretCommitment,
+    ) -> bool {
+        blake3::Hash::from_bytes(*self.commitment(context).as_bytes())
+            == blake3::Hash::from_bytes(*expected.as_bytes())
     }
 
     /// Only for protected persistence or purpose-separated content encryption.

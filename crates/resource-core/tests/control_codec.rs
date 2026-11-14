@@ -7,7 +7,7 @@ use resource_core::keys::{KeyDistribution, RecipientPlan};
 use resource_core::{Appointment, ControlRecord, DeviceRef, Request, SignedRequest, Subject};
 use resource_types::codec::{DecodeError, Encoder, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
+use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment};
 use resource_types::*;
 
 fn subject() -> Subject {
@@ -60,6 +60,7 @@ fn distribution() -> KeyDistribution {
             identities: BTreeMap::from([(subject().user, reference().control)]),
             recipients: vec![recipient.clone()],
         },
+        commitment: PhaseSecretCommitment::from_bytes([28; 32]),
         envelopes: vec![KeyEnvelopeV1 {
             recipient,
             encapsulated_key: [15; 32],
@@ -139,6 +140,10 @@ fn control_evidence_uses_one_exact_signed_encoding_with_full_width_terms() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
+    let mut legacy = distribution().to_canonical_bytes();
+    assert_eq!(legacy[0], 0x83);
+    legacy[0] = 0x82;
+    assert!(KeyDistribution::from_canonical_bytes(&legacy).is_err());
     for role in [
         Role::Owner,
         Role::Manager {

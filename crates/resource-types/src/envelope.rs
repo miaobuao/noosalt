@@ -1,6 +1,31 @@
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{AccessDomainId, DeviceId, KeyContextId, ProtocolProfileId, ReceivingKeyId, UserId};
 
+/// Commitment to a high-entropy phase secret in its exact envelope context.
+/// This is public data, not the secret, a password verifier or access authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PhaseSecretCommitment([u8; 32]);
+
+impl PhaseSecretCommitment {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl WireValue for PhaseSecretCommitment {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(decoder.fixed_bytes()?))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretPurpose {
     DomainPhase,

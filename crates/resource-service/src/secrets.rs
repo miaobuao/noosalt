@@ -1,0 +1,101 @@
+use resource_core::Subject;
+use resource_core::keys::PhaseSecretBinding;
+use resource_core::repository::Repository;
+use resource_crypto::PhaseSecret;
+use resource_types::LocalRecordId;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::local::{LocalRecordPurpose, RecordRevision};
+
+use crate::IntentError;
+use crate::store::EncryptedStore;
+
+pub(crate) const PURPOSE: LocalRecordPurpose = LocalRecordPurpose::DomainPhaseSecret;
+
+/// A durable local record, not current authority, complete CryptoReady, a
+/// platform-protected K_store, a file-save receipt or a recoverable backup.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PhaseSecretStatus {
+    pub binding: PhaseSecretBinding,
+    pub revision: RecordRevision,
+}
+
+pub(crate) struct StoredPhaseSecret {
+    pub binding: PhaseSecretBinding,
+    pub secret: PhaseSecret,
+}
+
+impl StoredPhaseSecret {
+    pub fn key(
+        store: &EncryptedStore<impl Repository>,
+        binding: &PhaseSecretBinding,
+    ) -> Result<LocalRecordId, IntentError> {
+        store.record_key(PURPOSE, &binding.to_canonical_bytes())
+    }
+
+    pub fn load(
+        store: &EncryptedStore<impl Repository>,
+        binding: &PhaseSecretBinding,
+    ) -> Result<Option<Self>, IntentError> {
+        let key = Self::key(store, binding)?;
+        let Some((record, stored)) = store.read::<Self>(key, PURPOSE)? else {
+            return Ok(None);
+        };
+        if record.binding != *binding || stored.revision != RecordRevision::FIRST {
+            return Err(IntentError::InvalidPhaseSecret);
+        }
+        Ok(Some(record))
+    }
+}
+
+impl WireValue for StoredPhaseSecret {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.binding.encode(encoder);
+        encoder.bytes(self.secret.expose_secret());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let record = Self {
+            binding: PhaseSecretBinding::decode(decoder)?,
+            secret: PhaseSecret::from_bytes(decoder.fixed_bytes()?),
+        };
+        if !record
+            .secret
+            .verify_commitment(&record.binding.context, record.binding.commitment)
+        {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(record)
+    }
+}
+
+/// Reverified at its original control frontier; contains no key or capability.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PhaseSecretObservation {
+    pub subject: Subject,
+    pub binding: PhaseSecretBinding,
+}
+
+impl WireValue for PhaseSecretObservation {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.binding.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            binding: PhaseSecretBinding::decode(decoder)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

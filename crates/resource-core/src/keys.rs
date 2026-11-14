@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::envelope::{
-    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, SecretPurpose,
+    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
 };
 use resource_types::{
-    AccessDomainId, DomainControlId, IntentNonce, KeyContextId, ProtocolProfileId, UserControlId,
-    UserId,
+    AccessDomainId, DomainControlId, IntentNonce, KeyContextId, ObjectId, ProtocolProfileId,
+    UserControlId, UserId,
 };
 
 /// Candidate evidence, not a verified capability. Every member's identity cut
@@ -96,17 +96,19 @@ impl WireValue for RecipientPlan {
     }
 }
 
-/// The enclosing scoped control signs both the plan and every envelope byte.
+/// The scoped control signs the plan, secret commitment and every envelope byte.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct KeyDistribution {
     pub plan: RecipientPlan,
+    pub commitment: PhaseSecretCommitment,
     pub envelopes: Vec<KeyEnvelopeV1>,
 }
 
 impl WireValue for KeyDistribution {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
+        encoder.array(3);
         self.plan.encode(encoder);
+        self.commitment.encode(encoder);
         encoder.array(self.envelopes.len() as u64);
         for envelope in &self.envelopes {
             envelope.encode(encoder);
@@ -114,12 +116,60 @@ impl WireValue for KeyDistribution {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        decoder.array(3)?;
         let plan = RecipientPlan::decode(decoder)?;
+        let commitment = PhaseSecretCommitment::decode(decoder)?;
         let mut envelopes = Vec::new();
         for _ in 0..decoder.array_len()? {
             envelopes.push(KeyEnvelopeV1::decode(decoder)?);
         }
-        Ok(Self { plan, envelopes })
+        Ok(Self {
+            plan,
+            commitment,
+            envelopes,
+        })
+    }
+}
+
+/// Exact public source of protected phase material, not a key or capability.
+/// The plan context alone does not commit to the complete envelope bytes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PhaseSecretBinding {
+    pub context: EnvelopeContextV1,
+    pub commitment: PhaseSecretCommitment,
+    pub distribution: ObjectId,
+}
+
+impl PhaseSecretBinding {
+    pub(crate) fn of(distribution: &KeyDistribution) -> Self {
+        Self {
+            context: distribution.plan.context(),
+            commitment: distribution.commitment,
+            distribution: ObjectId::for_stored_object(&distribution.to_canonical_bytes()),
+        }
+    }
+}
+
+impl WireValue for PhaseSecretBinding {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.context.encode(encoder);
+        self.commitment.encode(encoder);
+        self.distribution.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let binding = Self {
+            context: EnvelopeContextV1::decode(decoder)?,
+            commitment: PhaseSecretCommitment::decode(decoder)?,
+            distribution: ObjectId::decode(decoder)?,
+        };
+        if binding.context.purpose != SecretPurpose::DomainPhase {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(binding)
     }
 }

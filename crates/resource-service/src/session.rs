@@ -21,6 +21,7 @@ mod body_work;
 mod editing;
 mod import;
 mod objects;
+mod secrets;
 mod work;
 
 /// One unlocked host owns control, workflows and the repository writer. No

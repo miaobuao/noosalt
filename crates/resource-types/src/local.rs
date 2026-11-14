@@ -21,6 +21,8 @@ pub enum LocalRecordPurpose {
     FileCommitCheckpoint,
     /// Exact local management result, committed with its control evidence.
     ManagementResult,
+    /// Protected material for one exact verified domain-phase distribution.
+    DomainPhaseSecret,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -36,6 +38,7 @@ impl WireValue for LocalRecordPurpose {
             Self::FileEdit => 7,
             Self::FileCommitCheckpoint => 8,
             Self::ManagementResult => 9,
+            Self::DomainPhaseSecret => 10,
         });
     }
 
@@ -51,6 +54,7 @@ impl WireValue for LocalRecordPurpose {
             7 => Ok(Self::FileEdit),
             8 => Ok(Self::FileCommitCheckpoint),
             9 => Ok(Self::ManagementResult),
+            10 => Ok(Self::DomainPhaseSecret),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

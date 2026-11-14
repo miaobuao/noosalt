@@ -10,7 +10,7 @@ use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId, UserControl
 use super::{Caller, Generations, Kernel};
 use crate::control::next;
 use crate::identity::VerifiedDevice;
-use crate::keys::{KeyDistribution, RecipientPlan};
+use crate::keys::{KeyDistribution, PhaseSecretBinding, RecipientPlan};
 use crate::{RuleError, Subject};
 
 /// Isolated effects for a signed control, not durable CryptoReady. The host
@@ -44,6 +44,28 @@ pub struct KeyPublication {
     instance: [u8; 32],
     distribution: Arc<KeyDistribution>,
     generations: Generations,
+}
+
+/// Runtime qualification for one exact current phase, never serialized with
+/// protected material. Recheck it before each subsequent secret-store access.
+///
+/// ```compile_fail
+/// use resource_core::PhaseSecretHandle;
+/// fn forge() -> PhaseSecretHandle {
+///     PhaseSecretHandle { caller: todo!(), instance: todo!(), binding: todo!(), generations: todo!() }
+/// }
+/// ```
+pub struct PhaseSecretHandle {
+    caller: Subject,
+    instance: [u8; 32],
+    binding: PhaseSecretBinding,
+    generations: Generations,
+}
+
+impl PhaseSecretHandle {
+    pub fn subject(&self) -> Subject {
+        self.caller
+    }
 }
 
 impl Kernel {
@@ -84,7 +106,11 @@ impl Kernel {
         Ok(PreparedKeyDistribution {
             caller: caller.subject,
             instance: self.instance,
-            distribution: KeyDistribution { plan, envelopes },
+            distribution: KeyDistribution {
+                plan,
+                commitment: secret.commitment(&context),
+                envelopes,
+            },
             secret,
             generations: self.generations(domain)?,
         })
@@ -129,19 +155,80 @@ impl Kernel {
         domain: AccessDomainId,
         key: &HpkeReceivingKey,
     ) -> Result<PhaseSecret, RuleError> {
+        let handle = self.open_phase_secret_handle(caller, domain)?;
+        self.decrypt_phase_secret(&handle, key)
+    }
+
+    pub fn open_phase_secret_handle(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<PhaseSecretHandle, RuleError> {
         self.check_caller(caller)?;
+        let distribution = self.current_phase_distribution(caller.subject, domain)?;
+        Ok(PhaseSecretHandle {
+            caller: caller.subject,
+            instance: self.instance,
+            binding: PhaseSecretBinding::of(distribution),
+            generations: self.generations(domain)?,
+        })
+    }
+
+    /// Does not rescan recipients or rehash their complete distribution on the
+    /// hot path. Original control/identity changes invalidate the same marker.
+    pub fn phase_secret_binding<'a>(
+        &self,
+        handle: &'a PhaseSecretHandle,
+    ) -> Result<&'a PhaseSecretBinding, RuleError> {
+        let domain = handle.binding.context.domain;
+        self.check_generations(handle.instance, domain, &handle.generations)?;
+        self.current_subject(handle.caller)?;
+        self.authority(domain)?.can_read(handle.caller.user)?;
+        Ok(&handle.binding)
+    }
+
+    pub fn decrypt_phase_secret(
+        &self,
+        handle: &PhaseSecretHandle,
+        key: &HpkeReceivingKey,
+    ) -> Result<PhaseSecret, RuleError> {
+        let binding = self.phase_secret_binding(handle)?;
+        let distribution = self.authority(binding.context.domain)?.key_distribution()?;
+        let expected = recipient(&self.current_subject(handle.caller)?);
+        let envelope = envelope_for(distribution, handle.caller)?;
+        let secret = open_key_envelope(&binding.context, &expected, key, envelope)?;
+        if !secret.verify_commitment(&binding.context, binding.commitment) {
+            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        Ok(secret)
+    }
+
+    /// Reverify a protected local observation at its original replay frontier.
+    /// This checks data only: it returns neither a secret nor a live handle.
+    pub fn check_phase_secret_observation(
+        &self,
+        subject: Subject,
+        binding: &PhaseSecretBinding,
+    ) -> Result<(), RuleError> {
+        let distribution = self.current_phase_distribution(subject, binding.context.domain)?;
+        if PhaseSecretBinding::of(distribution) != *binding {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(())
+    }
+
+    fn current_phase_distribution(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+    ) -> Result<&Arc<KeyDistribution>, RuleError> {
+        self.current_subject(subject)?;
         let authority = self.authority(domain)?;
-        authority.can_read(caller.subject.user)?;
+        authority.can_read(subject.user)?;
         let distribution = authority.key_distribution()?;
         self.require_current_recipients(&distribution.plan)?;
-        let expected = recipient(&self.current_subject(caller.subject)?);
-        let envelope = envelope_for(distribution, caller.subject)?;
-        Ok(open_key_envelope(
-            &distribution.plan.context(),
-            &expected,
-            key,
-            envelope,
-        )?)
+        envelope_for(distribution, subject)?;
+        Ok(distribution)
     }
 
     /// Recheck immediately before every controlled fragment, including retries.

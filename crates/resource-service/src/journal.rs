@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::IntentError;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
+use crate::secrets::PhaseSecretObservation;
 use crate::work::{WorkBinding, WorkIndex};
 
 pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
@@ -76,6 +77,7 @@ pub(crate) enum SessionEvent {
     PublishObjectWork(WorkBinding),
     FileImport(ImportBinding),
     FileEdit(EditBinding),
+    CachePhaseSecret(PhaseSecretObservation),
 }
 
 impl SessionEvent {
@@ -139,6 +141,9 @@ impl SessionEvent {
                 }
                 work.edits.record(*binding);
             }
+            Self::CachePhaseSecret(observation) => {
+                kernel.check_phase_secret_observation(observation.subject, &observation.binding)?;
+            }
         }
         Ok(())
     }
@@ -180,6 +185,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(7);
                 binding.encode(encoder);
             }
+            Self::CachePhaseSecret(observation) => {
+                encoder.unsigned(8);
+                observation.encode(encoder);
+            }
         }
     }
 
@@ -194,6 +203,9 @@ impl WireValue for SessionEvent {
             5 => Ok(Self::PublishObjectWork(WorkBinding::decode(decoder)?)),
             6 => Ok(Self::FileImport(ImportBinding::decode(decoder)?)),
             7 => Ok(Self::FileEdit(EditBinding::decode(decoder)?)),
+            8 => Ok(Self::CachePhaseSecret(PhaseSecretObservation::decode(
+                decoder,
+            )?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

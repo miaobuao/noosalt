@@ -41,6 +41,8 @@ pub enum IntentError {
     InvalidFileCommitCheckpoint,
     ManagementConflict,
     InvalidManagementResult,
+    UnknownPhaseSecret,
+    InvalidPhaseSecret,
     MissingFileObject(ObjectId),
 }
 
