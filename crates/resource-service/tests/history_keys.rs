@@ -140,6 +140,10 @@ fn grant_request(
 }
 
 fn fixture(alice: &Actor, bob: &Actor) -> Fixture {
+    fixture_with_seal(alice, bob, false)
+}
+
+fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
     let (mut owner, manager) = setup(&[alice, bob]);
     let first = rotate(&mut owner, alice, &manager, 0x60);
     let policy = DomainControlId::from_object_id(first.object_id());
@@ -151,14 +155,19 @@ fn fixture(alice: &Actor, bob: &Actor) -> Fixture {
         .unwrap()
         .clone();
     let secret = phase_secret(owner.kernel().unwrap(), alice);
-    // Deliberately unconfirmed old work. Receiving its key lets the engine
-    // validate and retain it, never silently add it to the shared seal.
+    // Keep ordinary cases unconfirmed; bootstrap cases put this in the member
+    // seal to exercise the missing-historical-material cycle.
     let candidate = file(owner.kernel().unwrap(), alice, vec![], 0x53)
         .original()
         .clone();
     owner
         .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x63))
         .unwrap();
+    if sealed {
+        owner
+            .retain_history_candidate(&candidate, &mut Entropy(0x62))
+            .unwrap();
+    }
     let member = domain_record(
         owner.kernel().unwrap(),
         alice,
@@ -167,7 +176,7 @@ fn fixture(alice: &Actor, bob: &Actor) -> Fixture {
             user: bob.subject.user,
             role: Some(Role::Viewer),
         },
-        vec![],
+        if sealed { vec![candidate.id()] } else { vec![] },
         1,
     );
     owner
@@ -206,11 +215,16 @@ fn fixture(alice: &Actor, bob: &Actor) -> Fixture {
     let mut transitions = Vec::new();
     for record in [first, member, current, record.clone()] {
         let control = DomainControlId::from_object_id(record.object_id());
+        let facts = if record.request.body.action.seal.as_slice().is_empty() {
+            vec![]
+        } else {
+            vec![candidate.clone()]
+        };
         transitions.push(ControlTransition::ObserveDomain(Box::new(record)));
         transitions.push(ControlTransition::FinishDomain {
             domain: DOMAIN,
             control,
-            facts: vec![],
+            facts,
         });
     }
     Fixture {

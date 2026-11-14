@@ -20,6 +20,10 @@ pub struct LinearFileHistory {
 }
 
 impl LinearFileHistory {
+    pub(crate) fn new(versions: Vec<FactId>) -> Self {
+        Self { versions }
+    }
+
     pub fn versions(&self) -> &[FactId] {
         &self.versions
     }
@@ -35,12 +39,14 @@ impl ResourceHistory {
         resource: ResourceId,
         basis: SealBasis<'_>,
     ) -> Result<LinearFileHistory, RuleError> {
-        Ok(LinearFileHistory {
-            versions: self.ordered_history(resource, ResourceKind::File, basis)?,
-        })
+        Ok(LinearFileHistory::new(self.ordered_history(
+            resource,
+            ResourceKind::File,
+            basis,
+        )?))
     }
 
-    pub(super) fn ordered_history(
+    pub(crate) fn ordered_history(
         &self,
         resource: ResourceId,
         kind: ResourceKind,

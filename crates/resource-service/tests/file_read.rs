@@ -92,6 +92,48 @@ fn retain(
     fact
 }
 
+fn grant_history(
+    session: &mut ResourceSession<impl Repository>,
+    owner: &Actor,
+    manager: &resource_crypto::ManagementSigningKey,
+    recipient: &Actor,
+    policy: resource_types::DomainControlId,
+) {
+    let mut entropy = Entropy(0x90);
+    let kernel = session.kernel().unwrap();
+    let caller = owner.caller(kernel);
+    let plan = kernel
+        .plan_history_key_grant(
+            &caller,
+            DOMAIN,
+            policy,
+            &CanonicalSet::new(vec![recipient.subject.user]),
+            resource_types::IntentNonce::from_bytes([0x90; 32]),
+        )
+        .unwrap();
+    let grant = session
+        .prepare_history_key_grant_with_stored_secret(&caller, &plan, &mut entropy)
+        .unwrap();
+    let record = domain_record(
+        kernel,
+        owner,
+        manager,
+        resource_core::authority::DomainChange::GrantHistory {
+            grant: Box::new(grant),
+        },
+        vec![],
+        0x90,
+    );
+    let id = resource_types::DomainControlId::from_object_id(record.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveDomain(Box::new(record)),
+            &mut entropy,
+        )
+        .unwrap();
+    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+}
+
 fn selected(body: &Body) -> CanonicalSet<ObjectId> {
     CanonicalSet::new(
         std::iter::once(body.root.id())
@@ -446,6 +488,7 @@ fn sqlite_and_file_objects_reopen_private_version_ranges_for_another_authorized_
         vec![fact.id()],
         1,
     );
+    grant_history(&mut session, &alice, &manager, &bob, fact.body().policy);
     assert_no_secrets(
         &scratch.0,
         &[

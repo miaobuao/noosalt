@@ -7,6 +7,9 @@ use cases::test_cases;
 #[path = "pending/durable.rs"]
 mod durable;
 
+#[path = "pending/validation.rs"]
+mod validation;
+
 fn observations(fixture: &Fixture) -> impl Iterator<Item = &ControlTransition> {
     fixture.transitions.iter().step_by(2)
 }

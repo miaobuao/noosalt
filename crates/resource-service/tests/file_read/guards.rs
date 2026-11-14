@@ -384,6 +384,13 @@ fn unsealed_closed_phase_metadata_cannot_open_body_reads_or_acquire_a_version_le
     let caller = bob.caller(session.kernel().unwrap());
     let recoveries = objects.recoveries;
     assert!(matches!(
+        session.open_file_range(&mut objects, &caller, target(), first.id(), &key, 0..1),
+        Err(IntentError::Rule(RuleError::NotAuthorized))
+    ));
+    assert_eq!(objects.recoveries, recoveries);
+    assert_eq!(objects.reads.get(), 0);
+    grant_history(&mut session, &alice, &manager, &bob, first.body().policy);
+    assert!(matches!(
         session.open_file_range(&mut objects, &caller, target(), unsealed.id(), &key, 0..1),
         Err(IntentError::Rule(RuleError::ClosedPhase))
     ));

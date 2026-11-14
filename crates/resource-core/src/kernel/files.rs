@@ -90,8 +90,9 @@ impl Kernel {
         })
     }
 
-    /// Each controlled fragment checks current qualification and the resource
-    /// binding marker, without scanning members or reordering file history.
+    /// Source disclosure and ancestry were qualified at opening. Each fragment
+    /// checks the same control/identity generations and resource binding marker,
+    /// without scanning members, grants or reordering file history.
     pub fn read_file_version(&self, handle: &FileReadHandle) -> Result<&FileVersion, RuleError> {
         self.check_read_handle(&handle.read)?;
         if !self

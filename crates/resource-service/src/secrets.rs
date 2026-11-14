@@ -99,8 +99,8 @@ impl WireValue for PhaseSecretObservation {
     }
 }
 
-/// Original receipt authority is the completed explicit grant, not merely a
-/// historical source query or this installation's existing material cache.
+/// Original receipt evidence is the exact explicit grant, not merely a source
+/// query or existing material. Receipt alone grants no current output access.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct HistoricalPhaseSecretObservation {
     pub subject: Subject,

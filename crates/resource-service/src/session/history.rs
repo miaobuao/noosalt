@@ -138,11 +138,14 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<PhaseSecretStatus, IntentError> {
         self.kernel()?
-            .open_historical_phase_secret_handle(caller, domain, grant)?;
+            .history_material_evidence(caller, domain, grant)?;
         let receiving = self.local_receiving_key(caller)?;
         self.cache_historical_phase_secret(caller, domain, grant, &receiving, entropy)
     }
 
+    /// Receipt preserves one original signed source for metadata validation.
+    /// Pending seals may be completed later; cached bytes never grant reads,
+    /// secret loading or forwarding through the ordinary output capabilities.
     pub fn cache_historical_phase_secret(
         &mut self,
         caller: &Caller,
@@ -152,10 +155,10 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<PhaseSecretStatus, IntentError> {
         let kernel = self.kernel()?;
-        let handle = kernel.open_historical_phase_secret_handle(caller, domain, grant)?;
-        let binding = kernel.historical_phase_secret_binding(&handle)?.clone();
-        let secret = kernel.decrypt_historical_phase_secret(&handle, receiving)?;
-        self.cache_received_phase_secret(handle.subject(), binding, secret, Some(grant), entropy)
+        let evidence = kernel.history_material_evidence(caller, domain, grant)?;
+        let binding = evidence.binding.clone();
+        let secret = evidence.decrypt(receiving)?;
+        self.cache_received_phase_secret(caller.subject(), binding, secret, Some(grant), entropy)
     }
 
     /// The grant handle is fresh runtime qualification, not a decoded source.

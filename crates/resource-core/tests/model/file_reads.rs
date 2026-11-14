@@ -128,8 +128,12 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
             Err(RuleError::ClosedPhase)
         ));
     }
+    assert!(matches!(
+        kernel.open_file_read(&bob.caller(&kernel), target(), first.id()),
+        Err(RuleError::NotAuthorized)
+    ));
     let reader = kernel
-        .open_file_read(&bob.caller(&kernel), target(), first.id())
+        .open_file_read(&caller, target(), first.id())
         .unwrap();
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
     let missing = FactId::from_object_id(ObjectId::from_bytes([5; 32]));

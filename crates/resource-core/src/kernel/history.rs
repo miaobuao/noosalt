@@ -1,17 +1,15 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use resource_crypto::{
-    EntropySource, HpkeReceivingKey, PhaseSecret, open_history_key_envelope,
-    seal_history_key_envelope,
-};
+use resource_crypto::{EntropySource, HpkeReceivingKey, PhaseSecret, seal_history_key_envelope};
 use resource_types::envelope::KeyEnvelopeV1;
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, IntentNonce, UserId};
 
 use super::keys::{envelope_for, recipient};
 use super::{Caller, Generations, Kernel};
 use crate::keys::{
-    HistoryGrantPlan, HistoryGrantSource, HistoryKeyGrant, PhaseSecretBinding, RecipientPlan,
+    HistoryGrantPlan, HistoryGrantSource, HistoryKeyGrant, HistoryMaterialEvidence,
+    PhaseSecretBinding, RecipientPlan,
 };
 use crate::{RuleError, Subject};
 
@@ -190,13 +188,13 @@ impl Kernel {
     ) -> Result<PhaseSecret, RuleError> {
         let binding = self.historical_phase_secret_binding(handle)?;
         let source = &handle.publication.source;
-        let expected = recipient(&self.current_subject(handle.subject())?);
-        let envelope = envelope_for(&source.grant.envelopes, handle.subject())?;
-        let secret = open_history_key_envelope(source.context(), &expected, receiving, envelope)?;
-        if !secret.verify_commitment(&binding.context, binding.commitment) {
-            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        HistoryMaterialEvidence {
+            binding,
+            context: source.context(),
+            recipient: recipient(&self.current_subject(handle.subject())?),
+            envelope: envelope_for(&source.grant.envelopes, handle.subject())?,
         }
-        Ok(secret)
+        .decrypt(receiving)
     }
 
     pub fn check_historical_phase_secret_observation(
@@ -205,12 +203,42 @@ impl Kernel {
         grant: DomainControlId,
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
-        let source = self.current_history_grant(subject, binding.context.domain, grant)?;
-        envelope_for(&source.grant.envelopes, subject)?;
+        let source = self.history_material_source(subject, binding.context.domain, grant)?;
         if &source.grant.plan.source != binding {
             return Err(RuleError::WrongScope);
         }
         Ok(())
+    }
+
+    /// Receive this device's original encrypted material even when metadata
+    /// seals are missing. No member latch, read or publication is granted.
+    pub fn history_material_evidence(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        grant: DomainControlId,
+    ) -> Result<HistoryMaterialEvidence<'_>, RuleError> {
+        self.check_caller(caller)?;
+        let source = self.history_material_source(caller.subject, domain, grant)?;
+        Ok(HistoryMaterialEvidence {
+            binding: &source.grant.plan.source,
+            context: source.context(),
+            recipient: recipient(&self.current_subject(caller.subject)?),
+            envelope: envelope_for(&source.grant.envelopes, caller.subject)?,
+        })
+    }
+
+    fn history_material_source(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+        grant: DomainControlId,
+    ) -> Result<&Arc<HistoryGrantSource>, RuleError> {
+        self.current_subject(subject)?;
+        let source = self.authority(domain)?.history_material_source(grant)?;
+        self.require_current_recipients(&source.grant.plan.recipients)?;
+        envelope_for(&source.grant.envelopes, subject)?;
+        Ok(source)
     }
 
     fn current_history_grant(

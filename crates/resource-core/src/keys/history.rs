@@ -1,6 +1,30 @@
+use resource_crypto::{HpkeReceivingKey, PhaseSecret, open_history_key_envelope};
 use resource_types::KeyContextId;
 
+use crate::RuleError;
+
 use super::*;
+
+/// Original public recipient evidence, not a current-access credential. The
+/// recipient can already decrypt its signed HPKE bytes offline; installing the
+/// result does not complete controls or authorize output of retained metadata.
+pub struct HistoryMaterialEvidence<'a> {
+    pub binding: &'a PhaseSecretBinding,
+    pub context: &'a EnvelopeContextV1,
+    pub recipient: EnvelopeRecipientV1,
+    pub envelope: &'a KeyEnvelopeV1,
+}
+
+impl HistoryMaterialEvidence<'_> {
+    pub fn decrypt(&self, receiving: &HpkeReceivingKey) -> Result<PhaseSecret, RuleError> {
+        let secret =
+            open_history_key_envelope(self.context, &self.recipient, receiving, self.envelope)?;
+        if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
+            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        Ok(secret)
+    }
+}
 
 /// The recipients are an explicit subset at the grant's policy, not the old
 /// phase's recipients. The exact original source is part of the HPKE context.

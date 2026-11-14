@@ -1,12 +1,9 @@
 use std::collections::BTreeMap;
 
 use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
-use resource_types::{
-    CanonicalSet, EntryId, EntryName, FactId, ResourceId, ResourceKind, ResourceRef,
-};
+use resource_types::{CanonicalSet, EntryId, EntryName, FactId, ResourceRef};
 
 use crate::RuleError;
-use crate::authority::SealBasis;
 
 use super::{OpenedResourceFact, ResourceHistory, ResourceMetadata};
 
@@ -255,12 +252,7 @@ impl ResourceHistory {
         Ok(lineage)
     }
 
-    pub(crate) fn directory_view(
-        &self,
-        resource: ResourceId,
-        basis: SealBasis<'_>,
-    ) -> Result<DirectoryView, RuleError> {
-        let history = self.ordered_history(resource, ResourceKind::Directory, basis)?;
+    pub(crate) fn directory_view(&self, history: Vec<FactId>) -> DirectoryView {
         let mut entries: BTreeMap<_, DirectoryEntry> = BTreeMap::new();
         for id in history {
             let validated = &self.facts[&id];
@@ -286,8 +278,8 @@ impl ResourceHistory {
                 entry.versions.insert(id, name.clone());
             }
         }
-        Ok(DirectoryView {
+        DirectoryView {
             entries: entries.into_values().collect(),
-        })
+        }
     }
 }

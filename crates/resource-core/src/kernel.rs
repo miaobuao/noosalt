@@ -4,7 +4,9 @@ use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
 };
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
-use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserControlId, UserId};
+use resource_types::{
+    AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, UserControlId, UserId,
+};
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
@@ -403,32 +405,50 @@ impl Kernel {
         handle: &ReadHandle,
         id: FactId,
     ) -> Result<&OpenedResourceFact, RuleError> {
-        self.check_read_handle(handle)?;
+        let authority = self.check_read_handle(handle)?;
         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
         if fact.body().domain != handle.domain || fact.body().resource != handle.resource {
             return Err(RuleError::WrongScope);
         }
+        authority.can_read_source(handle.caller.user, fact.body().policy)?;
         Ok(fact)
     }
 
     /// Returns a resource-scoped ordering under settled control. Read each
     /// selected fact through the handle again; the snapshot is not a capability.
     pub fn file_history(&self, handle: &ReadHandle) -> Result<LinearFileHistory, RuleError> {
-        let authority = self.check_read_handle(handle)?;
-        self.files.linear_history(
-            handle.resource,
-            authority.seal_basis(authority.current_control()?)?,
-        )
+        Ok(LinearFileHistory::new(
+            self.readable_history(handle, ResourceKind::File)?,
+        ))
     }
 
     /// Lists one directory without following references or granting access to
     /// its targets. Removed entries remain represented for explicit recovery.
     pub fn directory_view(&self, handle: &ReadHandle) -> Result<DirectoryView, RuleError> {
+        let history = self.readable_history(handle, ResourceKind::Directory)?;
+        Ok(self.files.directory_view(history))
+    }
+
+    fn readable_history(
+        &self,
+        handle: &ReadHandle,
+        kind: ResourceKind,
+    ) -> Result<Vec<FactId>, RuleError> {
         let authority = self.check_read_handle(handle)?;
-        self.files.directory_view(
+        let history = self.files.ordered_history(
             handle.resource,
+            kind,
             authority.seal_basis(authority.current_control()?)?,
-        )
+        )?;
+        // Check every contributing fact, including directory removals. Hiding
+        // an unreadable operation would fabricate a different resource state.
+        for id in &history {
+            authority.can_read_source(
+                handle.caller.user,
+                self.files.fact(*id).unwrap().body().policy,
+            )?;
+        }
+        Ok(history)
     }
 
     fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {

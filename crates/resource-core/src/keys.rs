@@ -245,4 +245,4 @@ impl WireValue for PhaseSecretBinding {
 
 mod history;
 pub(crate) use history::HistoryGrantSource;
-pub use history::{HistoryGrantPlan, HistoryKeyGrant};
+pub use history::{HistoryGrantPlan, HistoryKeyGrant, HistoryMaterialEvidence};

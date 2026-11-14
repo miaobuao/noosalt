@@ -67,6 +67,70 @@ impl SelectedHistory {
 }
 
 impl Authority {
+    /// Current service and disclosure of this exact source are independent.
+    /// Original readers keep their history; joining a later phase does not
+    /// silently grant private metadata retained for seal validation.
+    pub(crate) fn can_read_source(
+        &self,
+        user: UserId,
+        policy: DomainControlId,
+    ) -> Result<(), RuleError> {
+        self.can_read(user)?;
+        let entry = self.journal.get(policy.object_id())?;
+        if !entry.ready {
+            return Err(RuleError::WaitingSeal);
+        }
+        let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
+        if source.distribution.plan.identities.contains_key(&user)
+            || self
+                .history_readers
+                .contains(&(source.binding().distribution, user))
+        {
+            Ok(())
+        } else {
+            Err(RuleError::NotAuthorized)
+        }
+    }
+
+    pub(super) fn index_completed_history_grant(&mut self, control: DomainControlId) {
+        let Some(source) = self.history_grants.get(&control) else {
+            return;
+        };
+        if !self.journal.get(control.object_id()).unwrap().ready
+            || self.status() == ControlStatus::Fork
+            || !self.selected_history.contains(
+                DomainControlId::from_object_id(*self.journal.heads().first().unwrap()),
+                control,
+            )
+        {
+            return;
+        }
+        self.history_readers.extend(
+            source
+                .grant
+                .plan
+                .recipients
+                .identities
+                .keys()
+                .map(|user| (source.grant.plan.source.distribution, *user)),
+        );
+    }
+
+    /// Recovery may select a different branch. Rebuild only at that boundary;
+    /// ordinary completion is incremental and output never walks grant history.
+    pub(super) fn rebuild_history_readers(&mut self) {
+        self.history_readers.clear();
+        let completed: Vec<_> = self
+            .history_grants
+            .keys()
+            .filter(|id| self.journal.get(id.object_id()).unwrap().ready)
+            .copied()
+            .collect();
+        for control in completed {
+            self.index_completed_history_grant(control);
+        }
+    }
+
     pub(crate) fn check_history_grant_requester(
         &self,
         requester: UserId,
@@ -126,10 +190,43 @@ impl Authority {
         if !entry.ready {
             return Err(RuleError::WaitingSeal);
         }
-        if !self
-            .selected_history
-            .contains(DomainControlId::from_object_id(current), control)
+        self.selected_history_grant_source(DomainControlId::from_object_id(current), control)
+    }
+
+    /// Receiving one's signed material is not completion of its metadata seal
+    /// or membership. Only selected, still-live public control evidence is used.
+    pub(crate) fn history_material_source(
+        &self,
+        control: DomainControlId,
+    ) -> Result<&Arc<HistoryGrantSource>, RuleError> {
+        self.require_management()?;
+        if self.status() == ControlStatus::Fork {
+            return Err(RuleError::ControlFork);
+        }
+        let current = *self.journal.heads().first().unwrap();
+        let source =
+            self.selected_history_grant_source(DomainControlId::from_object_id(current), control)?;
+        let state = &self.journal.get(current)?.state;
+        if source
+            .grant
+            .plan
+            .recipients
+            .identities
+            .keys()
+            .any(|user| !state.members.contains_key(user))
         {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(source)
+    }
+
+    fn selected_history_grant_source(
+        &self,
+        current: DomainControlId,
+        control: DomainControlId,
+    ) -> Result<&Arc<HistoryGrantSource>, RuleError> {
+        self.control_entry(control.object_id())?;
+        if !self.selected_history.contains(current, control) {
             return Err(RuleError::NotAuthorized);
         }
         self.history_grants

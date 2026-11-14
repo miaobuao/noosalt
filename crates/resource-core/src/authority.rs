@@ -438,6 +438,9 @@ pub struct Authority {
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
     selected_history: history::SelectedHistory,
     history_grants: BTreeMap<DomainControlId, Arc<HistoryGrantSource>>,
+    // Derived from completed grants on the selected branch, never persisted or
+    // accepted independently of their original signed control evidence.
+    history_readers: BTreeSet<(ObjectId, UserId)>,
     confirmations: BTreeMap<FactId, BTreeSet<DomainControlId>>,
     management_suspended: bool,
 }
@@ -490,6 +493,7 @@ impl Authority {
             pending: BTreeMap::new(),
             selected_history: history::SelectedHistory::new(genesis.id()),
             history_grants: BTreeMap::new(),
+            history_readers: BTreeSet::new(),
             confirmations: BTreeMap::new(),
             management_suspended: false,
         })
@@ -838,6 +842,7 @@ impl Authority {
             self.confirmations.entry(*fact).or_default().insert(id);
         }
         self.pending.remove(&id.object_id());
+        self.index_completed_history_grant(id);
         Ok(())
     }
 
@@ -924,6 +929,7 @@ impl Authority {
             self.pending.remove(parent);
         }
         self.management_suspended = false;
+        self.rebuild_history_readers();
         Ok(id)
     }
 

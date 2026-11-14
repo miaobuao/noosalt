@@ -11,6 +11,9 @@ use resource_types::*;
 
 use super::support::*;
 
+#[path = "history_keys/output.rs"]
+mod output;
+
 fn set_member(
     kernel: &mut Kernel,
     owner: &Actor,
