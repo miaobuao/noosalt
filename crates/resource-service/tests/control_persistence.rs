@@ -249,6 +249,7 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([1; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut entropy,
         )
         .unwrap();

@@ -14,6 +14,7 @@ pub enum CryptoError {
     InvalidReceivingKey,
     EnvelopeMismatch,
     SecretCommitmentMismatch,
+    IndexCommitmentMismatch,
 }
 
 impl fmt::Display for CryptoError {
@@ -31,6 +32,7 @@ impl fmt::Display for CryptoError {
             Self::InvalidReceivingKey => "invalid HPKE receiving key",
             Self::EnvelopeMismatch => "key envelope does not match the expected recipient",
             Self::SecretCommitmentMismatch => "phase secret does not match the signed commitment",
+            Self::IndexCommitmentMismatch => "index key does not match the signed domain genesis",
         })
     }
 }

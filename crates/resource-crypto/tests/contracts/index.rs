@@ -49,3 +49,21 @@ fn private_fingerprints_match_independent_vectors_and_bind_key_domain_and_bytes(
     assert_eq!(generated.domain(), domain);
     assert_eq!(generated.expose_secret(), key.expose_secret());
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn stable_index_commitment_matches_independent_vector_and_is_domain_and_key_bound() {
+    let domain = AccessDomainId::from_bytes([0x42; 32]);
+    let key = DomainIndexKey::from_bytes(domain, [0x31; 32]);
+    // Independently computed using noble-hashes keyed BLAKE3.
+    assert_eq!(
+        hex::encode(key.commitment().as_bytes()),
+        "1c559d5007cc21aa1528285259317c8fd53fb7927cc0ec696106a3427c75ce39"
+    );
+    assert!(key.verify_commitment(key.commitment()));
+    assert!(!DomainIndexKey::from_bytes(domain, [0x32; 32]).verify_commitment(key.commitment()));
+    assert!(
+        !DomainIndexKey::from_bytes(AccessDomainId::from_bytes([0x43; 32]), [0x31; 32])
+            .verify_commitment(key.commitment())
+    );
+}

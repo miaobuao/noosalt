@@ -110,6 +110,7 @@ pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
         owner.reference(&kernel),
         appointment,
         owner.reference(&kernel),
+        resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([0; 32]),
         &owner.device,
     )

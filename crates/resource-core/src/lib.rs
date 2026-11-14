@@ -23,7 +23,7 @@ pub use control::{
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
-    Caller, ControlCheckpoint, ControlTransition, FileReadHandle, FileWritePlan, Kernel,
-    KeyPublication, LocalWorkHandle, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
-    ReadHandle, WorkDisposition,
+    Caller, ControlCheckpoint, ControlTransition, DomainIndexHandle, FileReadHandle, FileWritePlan,
+    Kernel, KeyPublication, LocalWorkHandle, PhaseSecretHandle, PreparedAdmission,
+    PreparedKeyDistribution, ReadHandle, WorkDisposition,
 };

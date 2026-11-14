@@ -199,6 +199,7 @@ pub fn bootstrap<R: Repository>(
         owner.reference(kernel),
         Appointment::new(0, owner.subject, &manager).unwrap(),
         owner.reference(kernel),
+        resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([0; 32]),
         &owner.device,
     )

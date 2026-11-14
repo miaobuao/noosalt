@@ -228,3 +228,59 @@ fn rfc9180_base_mode_known_answer_uses_the_selected_suite() {
     .unwrap();
     assert_eq!(opened, vector["pt"]);
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn index_envelopes_use_one_primitive_but_cannot_be_opened_as_phase_or_other_domain_material() {
+    let mut entropy = TestEntropy(10);
+    let receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let recipient = recipient(&receiving);
+    let index = DomainIndexKey::generate(context().domain, &mut entropy).unwrap();
+    let context = EnvelopeContextV1 {
+        purpose: SecretPurpose::DomainIndex,
+        ..context()
+    };
+    let envelope = seal_index_envelope(&context, &recipient, &index, &mut entropy).unwrap();
+    let opened = open_index_envelope(&context, &recipient, &receiving, &envelope).unwrap();
+    assert_eq!(opened.domain(), index.domain());
+    assert!(opened.verify_commitment(index.commitment()));
+    assert!(matches!(
+        open_key_envelope(&context, &recipient, &receiving, &envelope),
+        Err(CryptoError::EnvelopeMismatch)
+    ));
+    for mode in 0..5 {
+        let mut changed = context.clone();
+        match mode {
+            0 => changed.domain = AccessDomainId::from_bytes([0; 32]),
+            1 => changed.profile = ProtocolProfileId::from_bytes([0; 32]),
+            2 => changed.phase -= 1,
+            3 => changed.plan = KeyContextId::from_bytes([0; 32]),
+            _ => changed.purpose = SecretPurpose::DomainPhase,
+        }
+        assert!(open_index_envelope(&changed, &recipient, &receiving, &envelope).is_err());
+    }
+    let phase = PhaseSecret::from_bytes(*index.expose_secret());
+    assert_eq!(
+        seal_key_envelope(&context, &recipient, &phase, &mut FailingEntropy(1)),
+        Err(CryptoError::EnvelopeMismatch)
+    );
+    let foreign =
+        DomainIndexKey::from_bytes(AccessDomainId::from_bytes([9; 32]), *index.expose_secret());
+    assert_eq!(
+        seal_index_envelope(&context, &recipient, &foreign, &mut FailingEntropy(1)),
+        Err(CryptoError::EnvelopeMismatch)
+    );
+    assert_eq!(
+        seal_index_envelope(&context, &recipient, &index, &mut FailingEntropy(1)),
+        Err(CryptoError::EntropyUnavailable)
+    );
+    for byte in 0..80 {
+        let mut bad = envelope.clone();
+        if byte < 32 {
+            bad.encapsulated_key[byte] ^= 1;
+        } else {
+            bad.ciphertext[byte - 32] ^= 1;
+        }
+        assert!(open_index_envelope(&context, &recipient, &receiving, &bad).is_err());
+    }
+}

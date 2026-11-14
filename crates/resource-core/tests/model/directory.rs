@@ -634,6 +634,7 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         bob.reference(&kernel),
         Appointment::new(0, bob.subject(), &private_manager).unwrap(),
         bob.reference(&kernel),
+        resource_crypto::DomainIndexKey::from_bytes(private_domain, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([0; 32]),
         &bob.device,
     )

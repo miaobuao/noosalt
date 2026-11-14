@@ -3,7 +3,8 @@ use resource_core::identity::{DeviceChanges, DeviceRegistration, UserRecovery};
 use resource_core::keys::KeyDistribution;
 use resource_core::*;
 use resource_crypto::{
-    DeviceSigner, DeviceSigningKey, HpkeReceivingKey, ManagementSigningKey, open_key_envelope,
+    DeviceSigner, DeviceSigningKey, DomainIndexKey, HpkeReceivingKey, ManagementSigningKey,
+    open_index_envelope, open_key_envelope, seal_index_envelope,
 };
 use resource_types::control::ControlScope;
 use resource_types::*;
@@ -17,6 +18,7 @@ fn prepare(kernel: &Kernel, owner: &Actor, seed: u8) -> PreparedKeyDistribution 
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([seed; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut Entropy(seed),
         )
         .unwrap()
@@ -146,6 +148,24 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
         )
         .unwrap();
         assert_eq!(opened.expose_secret(), prepared.secret().expose_secret());
+        let envelope = kernel.index_key_envelope(&publication, subject).unwrap();
+        let opened = open_index_envelope(
+            &prepared.distribution().plan.index_context(),
+            &envelope.recipient,
+            key,
+            envelope,
+        )
+        .unwrap();
+        assert!(
+            opened.verify_commitment(
+                kernel
+                    .authority(DOMAIN)
+                    .unwrap()
+                    .domain_index_binding()
+                    .commitment
+            )
+        );
+        assert_eq!(opened.expose_secret(), &[0x31; 32]);
     }
     assert!(matches!(
         kernel.key_envelope(
@@ -168,7 +188,7 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
     let prepared = prepare(&kernel, &owner, 30);
     let original = prepared.distribution();
     let heads = kernel.authority(DOMAIN).unwrap().heads();
-    for mutation in 0..7 {
+    for mutation in 0..11 {
         let mut distribution = original.clone();
         match mutation {
             0 => {
@@ -186,12 +206,20 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
                 distribution.plan.identities.clear();
             }
             5 => distribution.plan.recipients[0].public_key[0] ^= 1,
-            _ => {
+            6 => {
                 distribution
                     .plan
                     .identities
                     .insert(UserId::from_bytes([9; 32]), owner.genesis.id());
             }
+            7 => {
+                distribution.index_envelopes.pop();
+            }
+            8 => distribution
+                .index_envelopes
+                .push(distribution.index_envelopes[0].clone()),
+            9 => distribution.index_envelopes.reverse(),
+            _ => distribution.index_envelopes[0].recipient.public_key[0] ^= 1,
         }
         let record = rotate(&kernel, &owner, &manager, distribution);
         assert_eq!(
@@ -272,9 +300,16 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         if cut == 3 {
             let publication = publication.unwrap();
             kernel.key_envelope(&publication, owner.subject()).unwrap();
+            kernel
+                .index_key_envelope(&publication, owner.subject())
+                .unwrap();
             retire(&mut kernel, &owner, extra.device_id());
             assert!(matches!(
                 kernel.key_envelope(&publication, owner.subject()),
+                Err(RuleError::StaleGeneration)
+            ));
+            assert!(matches!(
+                kernel.index_key_envelope(&publication, owner.subject()),
                 Err(RuleError::StaleGeneration)
             ));
         } else {
@@ -373,6 +408,7 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([60; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut Entropy(60)
         ),
         Err(RuleError::NotAuthorized)
@@ -439,6 +475,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([50; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut Entropy(50)
         ),
         Err(RuleError::WaitingSeal)
@@ -466,6 +503,11 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
 fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
     let owner = Actor::new(1);
     let (mut kernel, manager) = setup(&[&owner]);
+    let original_index = kernel
+        .authority(DOMAIN)
+        .unwrap()
+        .domain_index_binding()
+        .clone();
     let left = prepare(&kernel, &owner, 30);
     let right = prepare(&kernel, &owner, 40);
     let left_record = rotate(&kernel, &owner, &manager, left.distribution().clone());
@@ -484,6 +526,10 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(70)).unwrap();
     let recovery = recovery(&kernel, &owner, selected, &manager, 1);
     kernel.recover_domain(&recovery).unwrap();
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().domain_index_binding(),
+        &original_index
+    );
     assert!(matches!(
         kernel.open_key_publication(&owner.caller(&kernel), &left),
         Err(RuleError::WaitingKeys)
@@ -491,6 +537,15 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
     let fresh = prepare(&kernel, &owner, 50);
     let record = rotate(&kernel, &owner, &manager, fresh.distribution().clone());
     apply_domain(&mut kernel, &record);
+    let handle = kernel
+        .open_domain_index_handle(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    assert!(
+        kernel
+            .decrypt_domain_index_key(&handle, &owner.receiving)
+            .unwrap()
+            .verify_commitment(original_index.commitment)
+    );
     let publication = kernel
         .open_key_publication(&owner.caller(&kernel), &fresh)
         .unwrap();
@@ -508,6 +563,101 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
         kernel.open_key_publication(&caller, &fresh),
         Err(RuleError::StaleGeneration)
     ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn genesis_commitment_blocks_replacement_even_on_first_receipt_and_valid_hpke() {
+    let owner = Actor::new(1);
+    let reader = Actor::new(20);
+    for mode in 0..3 {
+        let (mut kernel, manager) = setup(&[&owner, &reader]);
+        let add = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::SetMember {
+                user: reader.user,
+                role: Some(Role::Viewer),
+            },
+            vec![],
+            1,
+        );
+        apply_domain(&mut kernel, &add);
+        let initial = prepare(&kernel, &owner, 30);
+        let initial_record = rotate(&kernel, &owner, &manager, initial.distribution().clone());
+        apply_domain(&mut kernel, &initial_record);
+        let prepared = prepare(&kernel, &owner, 40);
+        let mut distribution = prepared.distribution().clone();
+        let position = distribution
+            .index_envelopes
+            .iter()
+            .position(|e| e.recipient.user == reader.user)
+            .unwrap();
+        match mode {
+            0 => {
+                distribution.index_envelopes[position] = seal_index_envelope(
+                    &distribution.plan.index_context(),
+                    &distribution.plan.recipients[position],
+                    &DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]),
+                    &mut Entropy(60),
+                )
+                .unwrap()
+            }
+            1 => distribution.index_envelopes[position] = distribution.envelopes[position].clone(),
+            _ => {
+                distribution.index_envelopes[position] =
+                    initial.distribution().index_envelopes[position].clone()
+            }
+        }
+        // Exact recipients and signatures cannot publicly prove another
+        // device's decryptability. Each recipient checks its own material.
+        let record = rotate(&kernel, &owner, &manager, distribution);
+        apply_domain(&mut kernel, &record);
+        let handle = kernel
+            .open_domain_index_handle(&reader.caller(&kernel), DOMAIN)
+            .unwrap();
+        let error = kernel.decrypt_domain_index_key(&handle, &reader.receiving);
+        assert!(
+            matches!(error, Err(RuleError::Crypto(error)) if error == if mode == 0 { resource_crypto::CryptoError::IndexCommitmentMismatch } else { resource_crypto::CryptoError::AuthenticationFailed })
+        );
+        let handle = kernel
+            .open_domain_index_handle(&owner.caller(&kernel), DOMAIN)
+            .unwrap();
+        assert!(
+            kernel
+                .decrypt_domain_index_key(&handle, &owner.receiving)
+                .unwrap()
+                .verify_commitment(kernel.domain_index_binding(&handle).unwrap().commitment)
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn wrong_domain_or_replacement_index_is_rejected_before_generating_any_distribution_material() {
+    let owner = Actor::new(1);
+    let (kernel, _) = setup(&[&owner]);
+    for key in [
+        DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]),
+        DomainIndexKey::from_bytes(AccessDomainId::from_bytes([4; 32]), [0x31; 32]),
+    ] {
+        let mut entropy = Entropy(60);
+        assert!(
+            kernel
+                .prepare_key_distribution(
+                    &owner.caller(&kernel),
+                    DOMAIN,
+                    PROFILE,
+                    IntentNonce::from_bytes([1; 32]),
+                    &key,
+                    &mut entropy
+                )
+                .is_err()
+        );
+        assert_eq!(entropy.0, 60);
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

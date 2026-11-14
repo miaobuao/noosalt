@@ -1,0 +1,99 @@
+use resource_core::Subject;
+use resource_core::keys::{DomainIndexBinding, PhaseSecretBinding};
+use resource_core::repository::Repository;
+use resource_crypto::DomainIndexKey;
+use resource_types::LocalRecordId;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::local::{LocalRecordPurpose, RecordRevision};
+
+use crate::IntentError;
+use crate::store::EncryptedStore;
+
+pub(crate) const PURPOSE: LocalRecordPurpose = LocalRecordPurpose::DomainIndexKey;
+
+/// One durable material record, not current authority, complete CryptoReady,
+/// recoverable backup or a successful file save.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainIndexStatus {
+    pub binding: DomainIndexBinding,
+    pub revision: RecordRevision,
+}
+
+pub(crate) struct StoredDomainIndexKey {
+    pub binding: DomainIndexBinding,
+    pub key: DomainIndexKey,
+}
+
+impl StoredDomainIndexKey {
+    pub fn key(
+        store: &EncryptedStore<impl Repository>,
+        binding: &DomainIndexBinding,
+    ) -> Result<LocalRecordId, IntentError> {
+        store.record_key(PURPOSE, &binding.to_canonical_bytes())
+    }
+
+    pub fn load(
+        store: &EncryptedStore<impl Repository>,
+        binding: &DomainIndexBinding,
+    ) -> Result<Option<Self>, IntentError> {
+        let key = Self::key(store, binding)?;
+        let Some((record, stored)) = store.read::<Self>(key, PURPOSE)? else {
+            return Ok(None);
+        };
+        if record.binding != *binding || stored.revision != RecordRevision::FIRST {
+            return Err(IntentError::InvalidDomainIndexKey);
+        }
+        Ok(Some(record))
+    }
+}
+
+impl WireValue for StoredDomainIndexKey {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.binding.encode(encoder);
+        encoder.bytes(self.key.expose_secret());
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let binding = DomainIndexBinding::decode(decoder)?;
+        let key = DomainIndexKey::from_bytes(binding.domain, decoder.fixed_bytes()?);
+        if !key.verify_commitment(binding.commitment) {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self { binding, key })
+    }
+}
+
+/// Exact receipt source for original observation-order replay, not a handle.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DomainIndexObservation {
+    pub subject: Subject,
+    pub binding: DomainIndexBinding,
+    pub source: PhaseSecretBinding,
+}
+
+impl WireValue for DomainIndexObservation {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.binding.encode(encoder);
+        self.source.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            binding: DomainIndexBinding::decode(decoder)?,
+            source: PhaseSecretBinding::decode(decoder)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests;

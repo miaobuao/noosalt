@@ -11,6 +11,7 @@ use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 use zeroize::Zeroizing;
 
 use crate::IntentError;
+use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
 use crate::secrets::PhaseSecretObservation;
@@ -78,6 +79,7 @@ pub(crate) enum SessionEvent {
     FileImport(ImportBinding),
     FileEdit(EditBinding),
     CachePhaseSecret(PhaseSecretObservation),
+    CacheDomainIndex(DomainIndexObservation),
 }
 
 impl SessionEvent {
@@ -144,6 +146,13 @@ impl SessionEvent {
             Self::CachePhaseSecret(observation) => {
                 kernel.check_phase_secret_observation(observation.subject, &observation.binding)?;
             }
+            Self::CacheDomainIndex(observation) => {
+                kernel.check_domain_index_observation(
+                    observation.subject,
+                    &observation.binding,
+                    &observation.source,
+                )?;
+            }
         }
         Ok(())
     }
@@ -189,6 +198,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(8);
                 observation.encode(encoder);
             }
+            Self::CacheDomainIndex(observation) => {
+                encoder.unsigned(9);
+                observation.encode(encoder);
+            }
         }
     }
 
@@ -204,6 +217,9 @@ impl WireValue for SessionEvent {
             6 => Ok(Self::FileImport(ImportBinding::decode(decoder)?)),
             7 => Ok(Self::FileEdit(EditBinding::decode(decoder)?)),
             8 => Ok(Self::CachePhaseSecret(PhaseSecretObservation::decode(
+                decoder,
+            )?)),
+            9 => Ok(Self::CacheDomainIndex(DomainIndexObservation::decode(
                 decoder,
             )?)),
             _ => Err(DecodeError::UnsupportedProfile),

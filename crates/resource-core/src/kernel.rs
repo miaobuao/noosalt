@@ -15,7 +15,7 @@ use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
 mod keys;
-pub use keys::{KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
+pub use keys::{DomainIndexHandle, KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
 mod files;
 pub use files::{FileReadHandle, FileWritePlan};
 mod work;

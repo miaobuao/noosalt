@@ -107,6 +107,7 @@ fn rotate(
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([seed; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut Entropy(seed),
         )
         .unwrap();
@@ -441,6 +442,7 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
             DOMAIN,
             PROFILE,
             IntentNonce::from_bytes([0x60; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
             &mut Entropy(0x60),
         )
         .unwrap();

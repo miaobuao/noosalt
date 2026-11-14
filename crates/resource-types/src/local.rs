@@ -23,6 +23,8 @@ pub enum LocalRecordPurpose {
     ManagementResult,
     /// Protected material for one exact verified domain-phase distribution.
     DomainPhaseSecret,
+    /// Stable material bound to the owner's exact signed domain genesis.
+    DomainIndexKey,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -39,6 +41,7 @@ impl WireValue for LocalRecordPurpose {
             Self::FileCommitCheckpoint => 8,
             Self::ManagementResult => 9,
             Self::DomainPhaseSecret => 10,
+            Self::DomainIndexKey => 11,
         });
     }
 
@@ -55,6 +58,7 @@ impl WireValue for LocalRecordPurpose {
             8 => Ok(Self::FileCommitCheckpoint),
             9 => Ok(Self::ManagementResult),
             10 => Ok(Self::DomainPhaseSecret),
+            11 => Ok(Self::DomainIndexKey),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

@@ -6,11 +6,11 @@ use hpke::rand_core::SeedableRng;
 use hpke::{Deserializable, Kem, OpModeR, OpModeS, Serializable};
 use resource_types::codec::{Encoder, WireValue};
 use resource_types::envelope::{
-    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment,
+    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
 };
 use zeroize::Zeroizing;
 
-use crate::{CryptoError, EntropySource};
+use crate::{CryptoError, DomainIndexKey, EntropySource};
 
 type SuiteKem = X25519HkdfSha256;
 type SuiteAead = ChaCha20Poly1305;
@@ -89,25 +89,48 @@ pub fn seal_key_envelope(
     secret: &PhaseSecret,
     entropy: &mut impl EntropySource,
 ) -> Result<KeyEnvelopeV1, CryptoError> {
+    if context.purpose == SecretPurpose::DomainIndex {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    seal_secret(context, recipient, secret.expose_secret(), entropy)
+}
+
+/// Same RFC 9180 primitive, but never interpret index material as a phase key.
+pub fn seal_index_envelope(
+    context: &EnvelopeContextV1,
+    recipient: &EnvelopeRecipientV1,
+    key: &DomainIndexKey,
+    entropy: &mut impl EntropySource,
+) -> Result<KeyEnvelopeV1, CryptoError> {
+    if context.purpose != SecretPurpose::DomainIndex || context.domain != key.domain() {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    seal_secret(context, recipient, key.expose_secret(), entropy)
+}
+
+fn seal_secret(
+    context: &EnvelopeContextV1,
+    recipient: &EnvelopeRecipientV1,
+    secret: &[u8; 32],
+    entropy: &mut impl EntropySource,
+) -> Result<KeyEnvelopeV1, CryptoError> {
     let public_key = <SuiteKem as Kem>::PublicKey::from_bytes(&recipient.public_key)
         .map_err(|_| CryptoError::InvalidReceivingKey)?;
     // Acquire fallible host entropy before entering the infallible RNG API.
     let seed = random_seed(entropy)?;
     let mut rng = ChaCha20Rng::from_seed(*seed);
     let (info, aad) = binding(context, recipient);
-    let (encapsulated, ciphertext) =
-        hpke::single_shot_seal_with_rng::<SuiteAead, HkdfSha256, SuiteKem>(
-            &OpModeS::Base,
-            &public_key,
-            &info,
-            secret.expose_secret(),
-            &aad,
-            &mut rng,
-        )
-        .map_err(|error| match error {
-            hpke::HpkeError::EncapError => CryptoError::InvalidReceivingKey,
-            _ => CryptoError::EncryptionFailed,
-        })?;
+    let (encapsulated, ciphertext) = hpke::single_shot_seal_with_rng::<
+        SuiteAead,
+        HkdfSha256,
+        SuiteKem,
+    >(
+        &OpModeS::Base, &public_key, &info, secret, &aad, &mut rng
+    )
+    .map_err(|error| match error {
+        hpke::HpkeError::EncapError => CryptoError::InvalidReceivingKey,
+        _ => CryptoError::EncryptionFailed,
+    })?;
     Ok(KeyEnvelopeV1 {
         recipient: recipient.clone(),
         encapsulated_key: encapsulated.to_bytes().into(),
@@ -125,6 +148,31 @@ pub fn open_key_envelope(
     key: &HpkeReceivingKey,
     envelope: &KeyEnvelopeV1,
 ) -> Result<PhaseSecret, CryptoError> {
+    if context.purpose == SecretPurpose::DomainIndex {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    Ok(PhaseSecret(open_secret(context, expected, key, envelope)?))
+}
+
+pub fn open_index_envelope(
+    context: &EnvelopeContextV1,
+    expected: &EnvelopeRecipientV1,
+    key: &HpkeReceivingKey,
+    envelope: &KeyEnvelopeV1,
+) -> Result<DomainIndexKey, CryptoError> {
+    if context.purpose != SecretPurpose::DomainIndex {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    let secret = open_secret(context, expected, key, envelope)?;
+    Ok(DomainIndexKey::from_bytes(context.domain, *secret))
+}
+
+fn open_secret(
+    context: &EnvelopeContextV1,
+    expected: &EnvelopeRecipientV1,
+    key: &HpkeReceivingKey,
+    envelope: &KeyEnvelopeV1,
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
     if &envelope.recipient != expected || key.public_key() != expected.public_key {
         return Err(CryptoError::EnvelopeMismatch);
     }
@@ -145,7 +193,7 @@ pub fn open_key_envelope(
         &tag,
     )
     .map_err(|_| CryptoError::AuthenticationFailed)?;
-    Ok(PhaseSecret(plaintext))
+    Ok(plaintext)
 }
 
 fn random_seed(entropy: &mut impl EntropySource) -> Result<Zeroizing<[u8; 32]>, CryptoError> {

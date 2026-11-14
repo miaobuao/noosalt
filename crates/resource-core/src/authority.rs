@@ -7,6 +7,7 @@ use resource_crypto::{
 };
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
+use resource_types::envelope::DomainIndexCommitment;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
     ManagementKeyId, ObjectId, UserId,
@@ -16,7 +17,7 @@ use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
 use crate::identity::VerifiedDevice;
 use crate::journal::{Entry, Journal};
-use crate::keys::KeyDistribution;
+use crate::keys::{DomainIndexBinding, KeyDistribution};
 use crate::{
     Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
     Subject,
@@ -228,6 +229,7 @@ pub struct DomainGenesis {
     pub owner: DeviceRef,
     pub manager: Appointment,
     pub host: DeviceRef,
+    pub index_commitment: DomainIndexCommitment,
     pub nonce: IntentNonce,
     pub signature: Ed25519Signature,
 }
@@ -238,6 +240,7 @@ impl DomainGenesis {
         owner: DeviceRef,
         manager: Appointment,
         host: DeviceRef,
+        index_commitment: DomainIndexCommitment,
         nonce: IntentNonce,
         signer: &impl DeviceSigner,
     ) -> Result<Self, RuleError> {
@@ -249,6 +252,7 @@ impl DomainGenesis {
             owner,
             manager,
             host,
+            index_commitment,
             nonce,
             signature: Ed25519Signature::from_bytes([0; 64]),
         };
@@ -259,12 +263,13 @@ impl DomainGenesis {
 
     fn body_bytes(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
-        encoder.array(6);
+        encoder.array(7);
         SchemaVersion.encode(&mut encoder);
         self.domain.encode(&mut encoder);
         self.owner.encode(&mut encoder);
         self.manager.encode(&mut encoder);
         self.host.encode(&mut encoder);
+        self.index_commitment.encode(&mut encoder);
         self.nonce.encode(&mut encoder);
         encoder.into_bytes()
     }
@@ -284,13 +289,14 @@ impl WireValue for DomainGenesis {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         let mut body = Decoder::new(decoder.bytes()?);
-        body.array(6)?;
+        body.array(7)?;
         SchemaVersion::decode(&mut body)?;
         let value = Self {
             domain: AccessDomainId::decode(&mut body)?,
             owner: DeviceRef::decode(&mut body)?,
             manager: Appointment::decode(&mut body)?,
             host: DeviceRef::decode(&mut body)?,
+            index_commitment: DomainIndexCommitment::decode(&mut body)?,
             nonce: IntentNonce::decode(&mut body)?,
             signature: Ed25519Signature::decode(decoder)?,
         };
@@ -396,6 +402,7 @@ pub struct SealBasis<'a> {
 
 pub struct Authority {
     domain: AccessDomainId,
+    index: DomainIndexBinding,
     journal: Journal<DomainState>,
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
     confirmations: BTreeMap<FactId, BTreeSet<DomainControlId>>,
@@ -435,6 +442,11 @@ impl Authority {
         };
         Ok(Self {
             domain: genesis.domain,
+            index: DomainIndexBinding {
+                domain: genesis.domain,
+                genesis: genesis.id(),
+                commitment: genesis.index_commitment,
+            },
             journal: Journal::new(genesis.id().object_id(), state),
             pending: BTreeMap::new(),
             confirmations: BTreeMap::new(),
@@ -444,6 +456,9 @@ impl Authority {
 
     pub fn domain(&self) -> AccessDomainId {
         self.domain
+    }
+    pub fn domain_index_binding(&self) -> &DomainIndexBinding {
+        &self.index
     }
     pub fn generation(&self) -> u64 {
         self.journal.generation()

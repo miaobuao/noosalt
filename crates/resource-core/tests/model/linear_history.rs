@@ -195,6 +195,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
         bob.reference(&kernel),
         Appointment::new(0, bob.subject(), &private_manager).unwrap(),
         bob.reference(&kernel),
+        resource_crypto::DomainIndexKey::from_bytes(private_domain, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([0; 32]),
         &bob.device,
     )

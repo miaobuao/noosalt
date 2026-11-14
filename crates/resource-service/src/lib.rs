@@ -1,6 +1,7 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
+mod domain_index;
 mod editing;
 mod error;
 mod files;
@@ -15,6 +16,7 @@ mod session;
 mod store;
 mod work;
 
+pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
 pub use files::{

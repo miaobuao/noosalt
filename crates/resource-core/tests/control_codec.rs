@@ -7,7 +7,9 @@ use resource_core::keys::{KeyDistribution, RecipientPlan};
 use resource_core::{Appointment, ControlRecord, DeviceRef, Request, SignedRequest, Subject};
 use resource_types::codec::{DecodeError, Encoder, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment};
+use resource_types::envelope::{
+    DomainIndexCommitment, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment,
+};
 use resource_types::*;
 
 fn subject() -> Subject {
@@ -61,11 +63,28 @@ fn distribution() -> KeyDistribution {
             recipients: vec![recipient.clone()],
         },
         commitment: PhaseSecretCommitment::from_bytes([28; 32]),
+        index_envelopes: vec![KeyEnvelopeV1 {
+            recipient: recipient.clone(),
+            encapsulated_key: [29; 32],
+            ciphertext: [30; 48],
+        }],
         envelopes: vec![KeyEnvelopeV1 {
             recipient,
             encapsulated_key: [15; 32],
             ciphertext: [16; 48],
         }],
+    }
+}
+
+fn genesis() -> DomainGenesis {
+    DomainGenesis {
+        domain: distribution().plan.domain,
+        owner: reference(),
+        manager: appointment(),
+        host: reference(),
+        index_commitment: DomainIndexCommitment::from_bytes([31; 32]),
+        nonce: distribution().plan.nonce,
+        signature: Ed25519Signature::from_bytes([27; 64]),
     }
 }
 
@@ -139,11 +158,38 @@ fn control_evidence_uses_one_exact_signed_encoding_with_full_width_terms() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn domain_genesis_pins_index_commitment_in_one_strict_independently_encoded_body() {
+    let value = genesis();
+    let bytes = hex::decode(include_str!("vectors/domain_genesis.v1.hex").trim()).unwrap();
+    assert_eq!(value.to_canonical_bytes(), bytes);
+    assert_eq!(
+        DomainGenesis::from_canonical_bytes(&bytes),
+        Ok(value.clone())
+    );
+    for end in 0..bytes.len() {
+        assert!(DomainGenesis::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    let mut decoder = resource_types::codec::Decoder::new(&bytes);
+    decoder.array(2).unwrap();
+    let mut body = decoder.bytes().unwrap().to_vec();
+    assert_eq!(body[0], 0x87);
+    body[0] = 0x86;
+    let mut old = Encoder::default();
+    old.array(2);
+    old.bytes(&body);
+    value.signature.encode(&mut old);
+    assert!(DomainGenesis::from_canonical_bytes(&old.into_bytes()).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
     let mut legacy = distribution().to_canonical_bytes();
-    assert_eq!(legacy[0], 0x83);
-    legacy[0] = 0x82;
-    assert!(KeyDistribution::from_canonical_bytes(&legacy).is_err());
+    assert_eq!(legacy[0], 0x84);
+    for old_shape in [0x82, 0x83] {
+        legacy[0] = old_shape;
+        assert!(KeyDistribution::from_canonical_bytes(&legacy).is_err());
+    }
     for role in [
         Role::Owner,
         Role::Manager {
@@ -212,14 +258,7 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         nonce: IntentNonce::from_bytes([25; 32]),
         signature: Ed25519Signature::from_bytes([26; 64]),
     });
-    roundtrip(DomainGenesis {
-        domain: distribution().plan.domain,
-        owner: reference(),
-        manager: appointment(),
-        host: reference(),
-        nonce: distribution().plan.nonce,
-        signature: Ed25519Signature::from_bytes([27; 64]),
-    });
+    roundtrip(genesis());
     roundtrip(DomainRecovery {
         domain: distribution().plan.domain,
         owner: subject().user,

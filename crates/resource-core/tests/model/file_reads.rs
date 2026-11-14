@@ -48,6 +48,7 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
         alice.reference(&kernel),
         Appointment::new(0, alice.subject(), &manager).unwrap(),
         alice.reference(&kernel),
+        resource_crypto::DomainIndexKey::from_bytes(domain, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([5; 32]),
         &alice.device,
     )

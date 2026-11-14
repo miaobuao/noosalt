@@ -26,10 +26,36 @@ impl WireValue for PhaseSecretCommitment {
     }
 }
 
+/// Immutable domain K_index commitment, fixed by the owner's signed genesis.
+/// It neither hides low-entropy keys nor grants current access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DomainIndexCommitment([u8; 32]);
+
+impl DomainIndexCommitment {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl WireValue for DomainIndexCommitment {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.bytes(&self.0);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Self(decoder.fixed_bytes()?))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretPurpose {
     DomainPhase,
     PersonalRecovery,
+    DomainIndex,
 }
 
 impl WireValue for SecretPurpose {
@@ -37,6 +63,7 @@ impl WireValue for SecretPurpose {
         encoder.unsigned(match self {
             Self::DomainPhase => 0,
             Self::PersonalRecovery => 1,
+            Self::DomainIndex => 2,
         });
     }
 
@@ -44,6 +71,7 @@ impl WireValue for SecretPurpose {
         match decoder.unsigned()? {
             0 => Ok(Self::DomainPhase),
             1 => Ok(Self::PersonalRecovery),
+            2 => Ok(Self::DomainIndex),
             _ => Err(DecodeError::InvalidValue),
         }
     }

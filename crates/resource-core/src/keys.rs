@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::envelope::{
-    EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
+    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1,
+    PhaseSecretCommitment, SecretPurpose,
 };
 use resource_types::{
     AccessDomainId, DomainControlId, IntentNonce, KeyContextId, ObjectId, ProtocolProfileId,
@@ -30,6 +31,13 @@ impl RecipientPlan {
             phase: self.phase,
             plan: KeyContextId::for_recipient_plan(&self.to_canonical_bytes()),
             purpose: SecretPurpose::DomainPhase,
+        }
+    }
+
+    pub fn index_context(&self) -> EnvelopeContextV1 {
+        EnvelopeContextV1 {
+            purpose: SecretPurpose::DomainIndex,
+            ..self.context()
         }
     }
 }
@@ -102,31 +110,69 @@ pub struct KeyDistribution {
     pub plan: RecipientPlan,
     pub commitment: PhaseSecretCommitment,
     pub envelopes: Vec<KeyEnvelopeV1>,
+    pub index_envelopes: Vec<KeyEnvelopeV1>,
 }
 
 impl WireValue for KeyDistribution {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
+        encoder.array(4);
         self.plan.encode(encoder);
         self.commitment.encode(encoder);
         encoder.array(self.envelopes.len() as u64);
         for envelope in &self.envelopes {
             envelope.encode(encoder);
         }
+        encoder.array(self.index_envelopes.len() as u64);
+        for envelope in &self.index_envelopes {
+            envelope.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
+        decoder.array(4)?;
         let plan = RecipientPlan::decode(decoder)?;
         let commitment = PhaseSecretCommitment::decode(decoder)?;
         let mut envelopes = Vec::new();
         for _ in 0..decoder.array_len()? {
             envelopes.push(KeyEnvelopeV1::decode(decoder)?);
         }
+        let mut index_envelopes = Vec::new();
+        for _ in 0..decoder.array_len()? {
+            index_envelopes.push(KeyEnvelopeV1::decode(decoder)?);
+        }
         Ok(Self {
             plan,
             commitment,
             envelopes,
+            index_envelopes,
+        })
+    }
+}
+
+/// Stable, signed origin of K_index. A decoded binding is never authority.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainIndexBinding {
+    pub domain: AccessDomainId,
+    pub genesis: DomainControlId,
+    pub commitment: DomainIndexCommitment,
+}
+
+impl WireValue for DomainIndexBinding {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.domain.encode(encoder);
+        self.genesis.encode(encoder);
+        self.commitment.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            domain: AccessDomainId::decode(decoder)?,
+            genesis: DomainControlId::decode(decoder)?,
+            commitment: DomainIndexCommitment::decode(decoder)?,
         })
     }
 }

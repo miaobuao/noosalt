@@ -2,7 +2,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use resource_crypto::{
-    EntropySource, HpkeReceivingKey, PhaseSecret, open_key_envelope, seal_key_envelope,
+    DomainIndexKey, EntropySource, HpkeReceivingKey, PhaseSecret, open_index_envelope,
+    open_key_envelope, seal_index_envelope, seal_key_envelope,
 };
 use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
 use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId, UserControlId, UserId};
@@ -10,7 +11,7 @@ use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId, UserControl
 use super::{Caller, Generations, Kernel};
 use crate::control::next;
 use crate::identity::VerifiedDevice;
-use crate::keys::{KeyDistribution, PhaseSecretBinding, RecipientPlan};
+use crate::keys::{DomainIndexBinding, KeyDistribution, PhaseSecretBinding, RecipientPlan};
 use crate::{RuleError, Subject};
 
 /// Isolated effects for a signed control, not durable CryptoReady. The host
@@ -68,6 +69,28 @@ impl PhaseSecretHandle {
     }
 }
 
+/// Current access to stable domain material, not a serializable credential.
+/// It does not require the next phase's distribution to have completed.
+///
+/// ```compile_fail
+/// use resource_core::DomainIndexHandle;
+/// fn forge() -> DomainIndexHandle {
+///     DomainIndexHandle { caller: todo!(), instance: todo!(), binding: todo!(), generations: todo!() }
+/// }
+/// ```
+pub struct DomainIndexHandle {
+    caller: Subject,
+    instance: [u8; 32],
+    binding: DomainIndexBinding,
+    generations: Generations,
+}
+
+impl DomainIndexHandle {
+    pub fn subject(&self) -> Subject {
+        self.caller
+    }
+}
+
 impl Kernel {
     pub fn prepare_key_distribution(
         &self,
@@ -75,12 +98,19 @@ impl Kernel {
         domain: AccessDomainId,
         profile: ProtocolProfileId,
         nonce: IntentNonce,
+        index: &DomainIndexKey,
         entropy: &mut impl EntropySource,
     ) -> Result<PreparedKeyDistribution, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(domain)?;
         if authority.manager()?.host != caller.subject {
             return Err(RuleError::NotAuthorized);
+        }
+        if index.domain() != domain {
+            return Err(resource_crypto::CryptoError::DomainMismatch.into());
+        }
+        if !index.verify_commitment(authority.domain_index_binding().commitment) {
+            return Err(resource_crypto::CryptoError::IndexCommitmentMismatch.into());
         }
         let mut identities = BTreeMap::new();
         for user in authority.members()? {
@@ -103,6 +133,12 @@ impl Kernel {
             .iter()
             .map(|recipient| seal_key_envelope(&context, recipient, &secret, entropy))
             .collect::<Result<_, _>>()?;
+        let index_context = plan.index_context();
+        let index_envelopes = plan
+            .recipients
+            .iter()
+            .map(|recipient| seal_index_envelope(&index_context, recipient, index, entropy))
+            .collect::<Result<_, _>>()?;
         Ok(PreparedKeyDistribution {
             caller: caller.subject,
             instance: self.instance,
@@ -110,6 +146,7 @@ impl Kernel {
                 plan,
                 commitment: secret.commitment(&context),
                 envelopes,
+                index_envelopes,
             },
             secret,
             generations: self.generations(domain)?,
@@ -195,12 +232,75 @@ impl Kernel {
         let binding = self.phase_secret_binding(handle)?;
         let distribution = self.authority(binding.context.domain)?.key_distribution()?;
         let expected = recipient(&self.current_subject(handle.caller)?);
-        let envelope = envelope_for(distribution, handle.caller)?;
+        let envelope = envelope_for(&distribution.envelopes, handle.caller)?;
         let secret = open_key_envelope(&binding.context, &expected, key, envelope)?;
         if !secret.verify_commitment(&binding.context, binding.commitment) {
             return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
         }
         Ok(secret)
+    }
+
+    pub fn open_domain_index_handle(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<DomainIndexHandle, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        authority.can_read(caller.subject.user)?;
+        Ok(DomainIndexHandle {
+            caller: caller.subject,
+            instance: self.instance,
+            binding: authority.domain_index_binding().clone(),
+            generations: self.generations(domain)?,
+        })
+    }
+
+    pub fn domain_index_binding<'a>(
+        &self,
+        handle: &'a DomainIndexHandle,
+    ) -> Result<&'a DomainIndexBinding, RuleError> {
+        self.check_generations(handle.instance, handle.binding.domain, &handle.generations)?;
+        self.current_subject(handle.caller)?;
+        self.authority(handle.binding.domain)?
+            .can_read(handle.caller.user)?;
+        Ok(&handle.binding)
+    }
+
+    /// First receipt must come from this device's own current complete signed
+    /// plan and match the immutable genesis, even if its AEAD is valid.
+    pub fn decrypt_domain_index_key(
+        &self,
+        handle: &DomainIndexHandle,
+        key: &HpkeReceivingKey,
+    ) -> Result<DomainIndexKey, RuleError> {
+        let binding = self.domain_index_binding(handle)?;
+        let distribution = self.current_phase_distribution(handle.caller, binding.domain)?;
+        let expected = recipient(&self.current_subject(handle.caller)?);
+        let envelope = envelope_for(&distribution.index_envelopes, handle.caller)?;
+        let index =
+            open_index_envelope(&distribution.plan.index_context(), &expected, key, envelope)?;
+        if !index.verify_commitment(binding.commitment) {
+            return Err(resource_crypto::CryptoError::IndexCommitmentMismatch.into());
+        }
+        Ok(index)
+    }
+
+    pub fn check_domain_index_observation(
+        &self,
+        subject: Subject,
+        binding: &DomainIndexBinding,
+        source: &PhaseSecretBinding,
+    ) -> Result<(), RuleError> {
+        self.check_phase_secret_observation(subject, source)?;
+        if self
+            .authority(source.context.domain)?
+            .domain_index_binding()
+            != binding
+        {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(())
     }
 
     /// Reverify a protected local observation at its original replay frontier.
@@ -227,7 +327,8 @@ impl Kernel {
         authority.can_read(subject.user)?;
         let distribution = authority.key_distribution()?;
         self.require_current_recipients(&distribution.plan)?;
-        envelope_for(distribution, subject)?;
+        envelope_for(&distribution.envelopes, subject)?;
+        envelope_for(&distribution.index_envelopes, subject)?;
         Ok(distribution)
     }
 
@@ -241,7 +342,17 @@ impl Kernel {
         self.check_generations(publication.instance, domain, &publication.generations)?;
         self.current_subject(publication.caller)?;
         self.authority(domain)?.can_read(publication.caller.user)?;
-        envelope_for(&publication.distribution, recipient)
+        envelope_for(&publication.distribution.envelopes, recipient)
+    }
+
+    pub fn index_key_envelope<'a>(
+        &self,
+        publication: &'a KeyPublication,
+        recipient: Subject,
+    ) -> Result<&'a KeyEnvelopeV1, RuleError> {
+        // The same barrier guards both purpose-separated output lists.
+        self.key_envelope(publication, recipient)?;
+        envelope_for(&publication.distribution.index_envelopes, recipient)
     }
 
     pub(super) fn validate_key_distribution(
@@ -258,6 +369,10 @@ impl Kernel {
                 .recipients
                 .iter()
                 .eq(distribution.envelopes.iter().map(|e| &e.recipient))
+            || !plan
+                .recipients
+                .iter()
+                .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
         {
             return Err(RuleError::RecipientsMismatch);
         }
@@ -308,14 +423,13 @@ fn recipient(device: &VerifiedDevice) -> EnvelopeRecipientV1 {
 }
 
 fn envelope_for(
-    distribution: &KeyDistribution,
+    envelopes: &[KeyEnvelopeV1],
     subject: Subject,
 ) -> Result<&KeyEnvelopeV1, RuleError> {
-    let index = distribution
-        .envelopes
+    let index = envelopes
         .binary_search_by_key(&(subject.user, subject.device), |envelope| {
             (envelope.recipient.user, envelope.recipient.device)
         })
         .map_err(|_| RuleError::NotAuthorized)?;
-    Ok(&distribution.envelopes[index])
+    Ok(&envelopes[index])
 }

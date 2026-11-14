@@ -1,5 +1,6 @@
 use resource_types::AccessDomainId;
 use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
+use resource_types::envelope::DomainIndexCommitment;
 use zeroize::Zeroizing;
 
 use crate::{CryptoError, EntropySource};
@@ -61,6 +62,18 @@ impl DomainIndexKey {
 
     pub fn expose_secret(&self) -> &[u8; 32] {
         &self.key
+    }
+
+    pub fn commitment(&self) -> DomainIndexCommitment {
+        let mut hasher = blake3::Hasher::new_keyed(&self.key);
+        hasher.update(b"resource-domain-index-commitment-v1");
+        hasher.update(self.domain.as_bytes());
+        DomainIndexCommitment::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    pub fn verify_commitment(&self, expected: DomainIndexCommitment) -> bool {
+        blake3::Hash::from_bytes(*self.commitment().as_bytes())
+            == blake3::Hash::from_bytes(*expected.as_bytes())
     }
 
     pub fn fingerprint(&self, plaintext: &[u8]) -> ChunkFingerprint {

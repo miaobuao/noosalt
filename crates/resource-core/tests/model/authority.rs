@@ -117,6 +117,7 @@ fn signed_requests_and_management_signatures_do_not_create_transitive_authority(
         alice.reference(&kernel),
         Appointment::new(0, alice.subject(), &private_key).unwrap(),
         alice.reference(&kernel),
+        resource_crypto::DomainIndexKey::from_bytes(private_domain, [0x31; 32]).commitment(),
         IntentNonce::from_bytes([6; 32]),
         &alice.device,
     )
