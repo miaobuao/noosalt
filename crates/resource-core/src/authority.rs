@@ -1065,7 +1065,7 @@ fn owner_of(state: &DomainState) -> UserId {
 
 mod history;
 mod seals;
-pub(crate) use seals::DomainSealBasis;
 pub use seals::SealBasis;
 #[cfg(test)]
 pub(crate) use seals::TestSealBasis;
+pub(crate) use seals::{DomainSealBasis, ResourceSealValidationPath, ResourceSealValidationScope};

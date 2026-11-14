@@ -1,5 +1,6 @@
 use super::history::SelectedHistory;
 use super::*;
+use resource_types::seal::ResourceSealProof;
 
 struct Confirmation {
     resource: ResourceId,
@@ -84,6 +85,44 @@ pub struct SealBasis<'a> {
     history: &'a SelectedHistory,
 }
 
+/// Metadata validation context only; a pending policy is not a SealBasis.
+pub(crate) struct ResourceSealValidationScope<'a> {
+    pub(crate) domain: AccessDomainId,
+    pub(crate) resource: ResourceId,
+    pub(crate) phase: u64,
+    pub(crate) policies: &'a BTreeSet<DomainControlId>,
+}
+
+pub(crate) struct ResourceSealValidationPath<'authority, 'proof> {
+    anchor: SealBasis<'authority>,
+    scopes: Vec<ResourceSealValidationScope<'authority>>,
+    proofs: &'proof [(DomainControlId, ResourceSealProof)],
+}
+
+impl<'authority, 'proof> ResourceSealValidationPath<'authority, 'proof> {
+    pub(crate) fn anchor(&self) -> &SealBasis<'authority> {
+        &self.anchor
+    }
+
+    pub(crate) fn leaves(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            &ResourceSealValidationScope<'authority>,
+            &CanonicalSet<FactId>,
+        ),
+    > {
+        self.scopes
+            .iter()
+            .zip(self.proofs)
+            .map(|(scope, (_, proof))| (scope, &proof.facts))
+    }
+
+    pub(crate) fn proofs(&self) -> &'proof [(DomainControlId, ResourceSealProof)] {
+        self.proofs
+    }
+}
+
 impl<'a> DomainSealBasis<'a> {
     pub(crate) fn for_resource(&self, resource: ResourceId) -> SealBasis<'a> {
         SealBasis {
@@ -98,7 +137,16 @@ impl<'a> DomainSealBasis<'a> {
     }
 }
 
-impl SealBasis<'_> {
+impl<'a> SealBasis<'a> {
+    pub(crate) fn validation_scope(&self) -> ResourceSealValidationScope<'a> {
+        ResourceSealValidationScope {
+            domain: self.domain,
+            resource: self.resource,
+            phase: self.phase,
+            policies: self.policies,
+        }
+    }
+
     pub(crate) fn is_confirmed(&self, id: &FactId) -> bool {
         self.confirmations.facts.get(id).is_some_and(|known| {
             known.resource == self.resource
@@ -111,6 +159,56 @@ impl SealBasis<'_> {
 }
 
 impl Authority {
+    pub(crate) fn resource_seal_predecessor(
+        &self,
+        control: DomainControlId,
+        resource: ResourceId,
+        proof: &ResourceSealProof,
+    ) -> Result<DomainControlId, RuleError> {
+        self.journal.get(control.object_id())?;
+        let record = self.pending(control).ok_or(RuleError::ClosedPhase)?;
+        if proof.resource != resource {
+            return Err(RuleError::WrongScope);
+        }
+        proof
+            .verify(self.domain, record.request.body.action.seal)
+            .map_err(|_| RuleError::NonClosedSeal)?;
+        Ok(record.request.body.predecessor)
+    }
+
+    pub(crate) fn resource_seal_validation_path<'authority, 'proof>(
+        &'authority self,
+        resource: ResourceId,
+        proofs: &'proof [(DomainControlId, ResourceSealProof)],
+    ) -> Result<ResourceSealValidationPath<'authority, 'proof>, RuleError> {
+        let mut anchor = None;
+        let mut previous = None;
+        let mut scopes = Vec::with_capacity(proofs.len());
+        for (control, proof) in proofs {
+            let predecessor = self.resource_seal_predecessor(*control, resource, proof)?;
+            if let Some(expected) = previous {
+                if predecessor != expected {
+                    return Err(RuleError::NonClosedSeal);
+                }
+            } else {
+                anchor = Some(self.seal_basis(predecessor, resource)?);
+            }
+            let state = &self.control_entry(predecessor.object_id())?.state;
+            scopes.push(ResourceSealValidationScope {
+                domain: self.domain,
+                resource,
+                phase: state.phase,
+                policies: &state.phase_policies,
+            });
+            previous = Some(*control);
+        }
+        Ok(ResourceSealValidationPath {
+            anchor: anchor.ok_or(RuleError::NonClosedSeal)?,
+            scopes,
+            proofs,
+        })
+    }
+
     pub(crate) fn domain_seal_basis(
         &self,
         policy: DomainControlId,

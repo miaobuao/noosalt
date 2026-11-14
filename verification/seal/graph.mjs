@@ -1,61 +1,19 @@
 import assert from 'node:assert/strict';
-import { parseGraph as parseAuthorityGraph, encodeTraces } from '../authority/graph.mjs';
+import { edgeCoveringTraces, parseActionGraph } from './trace-graph.mjs';
 
-export { encodeTraces };
+export { encodeTraces } from './trace-graph.mjs';
 export const scenarioCount = 7;
 
 export function parseGraph(text) {
-  const actions = new Map(['Observe', 'Prove', 'Authenticate', 'Retain', 'Plan', 'Finish',
-    'ValidateResource', 'CheckResourceEvidence']
-    .map((name, index) => [name, index + 1]));
-  const labels = [];
-  // Reuse the strict pinned DOT parser; only this model's named action labels
-  // differ. Check each label against the emitted action tuple as well.
-  const normalized = text.split('\n').map((line) => {
-    const edge = line.trim().match(/^(-?\d+) -> (-?\d+) \[label="([A-Za-z]+)",color="black",fontcolor="black"\];$/);
-    if (!edge) return line;
-    assert(actions.has(edge[3]), `unknown seal action label: ${edge[3]}`);
-    labels.push([edge[2], actions.get(edge[3])]);
-    return line.replace(`label="${edge[3]}"`, 'label="Next"');
-  }).join('\n');
-  const graph = parseAuthorityGraph(normalized);
-  for (const [to, action] of labels) {
-    assert.equal(graph.nodes.get(to).event[0], action, 'seal label/action mismatch');
-  }
-  return graph;
+  return parseActionGraph(text, ['Observe', 'Prove', 'Authenticate', 'Retain', 'Plan', 'Finish',
+    'ValidateResource', 'CheckResourceEvidence'], 'seal');
 }
 
-export function replayTraces({ nodes, edges }) {
-  const outgoing = new Map([...nodes.keys()].map((id) => [id, []]));
-  for (const [from, to] of edges) outgoing.get(from).push(to);
-  const roots = [...nodes].filter(([, node]) => node.initial).map(([id]) => id);
-  assert.deepEqual(roots.map((id) => nodes.get(id).event).sort((a, b) => a[1] - b[1]),
-    Array.from({ length: scenarioCount }, (_, scenario) => [0, scenario, 0, 0]));
-  for (const node of nodes.values()) {
-    assert(node.event[0] >= 0 && node.event[0] <= 8, 'unknown seal action');
-    assert.deepEqual(node.event.slice(2), [0, 0], 'unknown seal action payload');
-    assert.equal(node.initial, node.event[0] === 0, 'invalid initial action');
-  }
-  const previous = new Map(roots.map((id) => [id, null]));
-  const queue = [...roots];
-  for (let index = 0; index < queue.length; index += 1) {
-    const from = queue[index];
-    for (const to of outgoing.get(from)) {
-      if (!previous.has(to)) {
-        previous.set(to, from);
-        queue.push(to);
-      }
-    }
-  }
-  assert.equal(previous.size, nodes.size, 'unreachable dumped seal states');
-  function path(id) {
-    const result = [];
-    for (let cursor = id; cursor !== null; cursor = previous.get(cursor)) {
-      result.push(nodes.get(cursor));
-    }
-    return result.reverse();
-  }
-  return [...roots.map(path), ...edges.map(([from, to]) => [...path(from), nodes.get(to)])];
+export function replayTraces(graph) {
+  return edgeCoveringTraces(graph, scenarioCount, (event) => {
+    assert(event[0] >= 0 && event[0] <= 8, 'unknown seal action');
+    assert.deepEqual(event.slice(2), [0, 0], 'unknown seal action payload');
+  }, 'seal');
 }
 
 export function checkCoverage(traces) {

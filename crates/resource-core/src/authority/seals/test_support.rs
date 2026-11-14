@@ -55,4 +55,19 @@ impl TestSealBasis {
         }
         .for_resource(self.resource)
     }
+
+    pub fn path<'authority, 'proof>(
+        &'authority self,
+        proofs: &'proof [(DomainControlId, ResourceSealProof)],
+    ) -> ResourceSealValidationPath<'authority, 'proof> {
+        assert!(!proofs.is_empty());
+        ResourceSealValidationPath {
+            anchor: self.basis(),
+            scopes: proofs
+                .iter()
+                .map(|_| self.basis().validation_scope())
+                .collect(),
+            proofs,
+        }
+    }
 }

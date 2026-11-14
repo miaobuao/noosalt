@@ -15,6 +15,6 @@ pub use fact::{
     FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata, SignedResourceFact,
 };
 pub(crate) use history::{ResourceHistory, ValidatedResourceFact};
-pub use history::{ValidatedResourceSeal, ValidatedSeal};
+pub use history::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
 pub use linear::LinearFileHistory;
 pub use proposal::FileVersionProposal;

@@ -5,7 +5,7 @@ use resource_types::{AccessDomainId, DomainControlId, ResourceId};
 
 use super::Kernel;
 use crate::RuleError;
-use crate::files::{SignedResourceFact, ValidatedResourceSeal};
+use crate::files::{SignedResourceFact, ValidatedResourceSeal, ValidatedResourceSealChain};
 
 impl Kernel {
     /// Authenticate exact public originals for one signed resource leaf before
@@ -19,7 +19,8 @@ impl Kernel {
         proof: &ResourceSealProof,
         originals: &[SignedResourceFact],
     ) -> Result<(), RuleError> {
-        self.resource_seal_base(domain, control, resource, proof)?;
+        self.authority(domain)?
+            .resource_seal_predecessor(control, resource, proof)?;
         if originals.len() != proof.facts.as_slice().len() {
             return Err(RuleError::NonClosedSeal);
         }
@@ -47,29 +48,25 @@ impl Kernel {
         resource: ResourceId,
         proof: &'a ResourceSealProof,
     ) -> Result<ValidatedResourceSeal<'a>, RuleError> {
-        let base = self.resource_seal_base(domain, control, resource, proof)?;
+        let base = self
+            .authority(domain)?
+            .resource_seal_predecessor(control, resource, proof)?;
         let basis = self.authority(domain)?.seal_basis(base, resource)?;
         self.files.validate_resource_seal(basis, &proof.facts)
     }
 
-    fn resource_seal_base(
+    /// Validate a continuous resource path from a completed anchor, including
+    /// absence at every intervening control. The result is metadata evidence
+    /// only: it never completes controls or grants service or secret access.
+    pub fn validate_resource_seal_chain<'proof>(
         &self,
         domain: AccessDomainId,
-        control: DomainControlId,
         resource: ResourceId,
-        proof: &ResourceSealProof,
-    ) -> Result<DomainControlId, RuleError> {
-        let authority = self.authority(domain)?;
-        if !authority.has_control(control) {
-            return Err(RuleError::MissingControl(control.object_id()));
-        }
-        let record = authority.pending(control).ok_or(RuleError::ClosedPhase)?;
-        if proof.resource != resource {
-            return Err(RuleError::WrongScope);
-        }
-        proof
-            .verify(domain, record.request.body.action.seal)
-            .map_err(|_| RuleError::NonClosedSeal)?;
-        Ok(record.request.body.predecessor)
+        proofs: &'proof [(DomainControlId, ResourceSealProof)],
+    ) -> Result<ValidatedResourceSealChain<'proof>, RuleError> {
+        let path = self
+            .authority(domain)?
+            .resource_seal_validation_path(resource, proofs)?;
+        self.files.validate_resource_seal_chain(path)
     }
 }

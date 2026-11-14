@@ -12,6 +12,8 @@ use super::support::*;
 mod commitment;
 #[path = "history/resource_basis.rs"]
 mod resource_basis;
+#[path = "history/resource_chains.rs"]
+mod resource_chains;
 #[path = "history/resource_seals.rs"]
 mod resource_seals;
 

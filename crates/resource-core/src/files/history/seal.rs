@@ -1,11 +1,13 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use resource_types::seal::{HistorySeal, HistorySealIndex};
+use resource_types::seal::{HistorySeal, HistorySealIndex, ResourceSealProof};
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
 use super::ResourceHistory;
 use crate::RuleError;
-use crate::authority::{DomainSealBasis, SealBasis};
+use crate::authority::{
+    DomainSealBasis, ResourceSealValidationPath, ResourceSealValidationScope, SealBasis,
+};
 
 /// Only resource-metadata validation can create this proof, not an administrator signature.
 ///
@@ -89,6 +91,48 @@ impl ValidatedResourceSeal<'_> {
     }
 }
 
+/// Exact metadata validation across consecutive pending controls, not a
+/// confirmation, a reusable SealBasis, or a capability. The completed anchor
+/// and each signed step remain distinct; other resources are not validated.
+///
+/// ```compile_fail
+/// use resource_core::files::ValidatedResourceSealChain;
+/// fn forge() -> ValidatedResourceSealChain<'static> {
+///     ValidatedResourceSealChain {
+///         domain: todo!(), resource: todo!(), base: todo!(), proofs: todo!()
+///     }
+/// }
+/// ```
+#[derive(Debug)]
+pub struct ValidatedResourceSealChain<'a> {
+    domain: AccessDomainId,
+    resource: ResourceId,
+    base: DomainControlId,
+    proofs: &'a [(DomainControlId, ResourceSealProof)],
+}
+
+impl ValidatedResourceSealChain<'_> {
+    pub fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub fn resource(&self) -> ResourceId {
+        self.resource
+    }
+
+    pub fn base(&self) -> DomainControlId {
+        self.base
+    }
+
+    pub fn through(&self) -> DomainControlId {
+        self.proofs.last().unwrap().0
+    }
+
+    pub fn proofs(&self) -> &[(DomainControlId, ResourceSealProof)] {
+        self.proofs
+    }
+}
+
 impl ResourceHistory {
     /// Only additions and their indexed resource conflicts are visited. The
     /// trusted baseline already attests prior metadata, never body availability.
@@ -97,18 +141,56 @@ impl ResourceHistory {
         basis: SealBasis<'_>,
         additions: &'a CanonicalSet<FactId>,
     ) -> Result<ValidatedResourceSeal<'a>, RuleError> {
-        let included =
-            |id: &FactId| basis.is_confirmed(id) || additions.as_slice().binary_search(id).is_ok();
+        self.validate_leaf(&basis.validation_scope(), additions, |id| {
+            basis.is_confirmed(id)
+        })?;
+        Ok(ValidatedResourceSeal {
+            domain: basis.domain,
+            resource: basis.resource,
+            base: basis.policy,
+            additions,
+        })
+    }
+
+    pub(crate) fn validate_resource_seal_chain<'a>(
+        &self,
+        path: ResourceSealValidationPath<'_, 'a>,
+    ) -> Result<ValidatedResourceSealChain<'a>, RuleError> {
+        let mut prefix = BTreeSet::new();
+        for (scope, additions) in path.leaves() {
+            self.validate_leaf(scope, additions, |id| {
+                path.anchor().is_confirmed(id) || prefix.contains(id)
+            })?;
+            // Never make a partially checked leaf the next step's baseline.
+            prefix.extend(additions.as_slice().iter().copied());
+        }
+        Ok(ValidatedResourceSealChain {
+            domain: path.anchor().domain,
+            resource: path.anchor().resource,
+            base: path.anchor().policy,
+            proofs: path.proofs(),
+        })
+    }
+
+    fn validate_leaf(
+        &self,
+        scope: &ResourceSealValidationScope<'_>,
+        additions: &CanonicalSet<FactId>,
+        previously_validated: impl Fn(&FactId) -> bool,
+    ) -> Result<(), RuleError> {
+        let included = |id: &FactId| {
+            previously_validated(id) || additions.as_slice().binary_search(id).is_ok()
+        };
         for id in additions.as_slice() {
             #[cfg(test)]
             self.seal_visits.set(self.seal_visits.get() + 1);
             let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
             let body = candidate.fact.body();
-            if body.domain != basis.domain || body.resource != basis.resource {
+            if body.domain != scope.domain || body.resource != scope.resource {
                 return Err(RuleError::WrongScope);
             }
-            if !basis.is_confirmed(id)
-                && (candidate.phase != basis.phase || !basis.policies.contains(&body.policy))
+            if !previously_validated(id)
+                && (candidate.phase != scope.phase || !scope.policies.contains(&body.policy))
             {
                 return Err(RuleError::ClosedPhase);
             }
@@ -128,12 +210,7 @@ impl ResourceHistory {
                 return Err(RuleError::InvalidResourceMetadata);
             }
         }
-        Ok(ValidatedResourceSeal {
-            domain: basis.domain,
-            resource: basis.resource,
-            base: basis.policy,
-            additions,
-        })
+        Ok(())
     }
 
     pub(crate) fn validate_seal(

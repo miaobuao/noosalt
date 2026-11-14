@@ -46,4 +46,46 @@ fn resource_seal_validation_visits_only_additions_not_unrelated_resources() {
             .is_ok()
     );
     assert_eq!(history.seal_visits.get(), 100);
+
+    // Synthetic authenticated scopes isolate metadata work from tree hashing.
+    // A longer path adds only its own facts, not the unrelated resource index.
+    let mut parent = next;
+    let mut proofs = vec![];
+    for ordinal in 0..128 {
+        if ordinal != 0 {
+            parent = retain(
+                &mut history,
+                &template,
+                20_000 + ordinal,
+                0,
+                &[parent],
+                Some(root),
+            );
+        }
+        proofs.push((
+            policy(u8::try_from(ordinal).unwrap()),
+            ResourceSealProof {
+                resource: template.resource,
+                facts: CanonicalSet::new(vec![parent]),
+                siblings: vec![],
+            },
+        ));
+    }
+    proofs.insert(
+        64,
+        (
+            policy(128),
+            ResourceSealProof {
+                resource: template.resource,
+                facts: CanonicalSet::new(vec![]),
+                siblings: vec![],
+            },
+        ),
+    );
+    history.seal_visits.set(0);
+    let receipt = history
+        .validate_resource_seal_chain(evidence.path(&proofs))
+        .unwrap();
+    assert_eq!(receipt.proofs().len(), 129);
+    assert_eq!(history.seal_visits.get(), 128);
 }

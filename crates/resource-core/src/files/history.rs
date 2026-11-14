@@ -10,7 +10,7 @@ use super::directory::EntryLineage;
 use super::{OpenedResourceFact, ResourceMetadata};
 
 mod seal;
-pub use seal::{ValidatedResourceSeal, ValidatedSeal};
+pub use seal::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
 
 #[cfg(test)]
 pub(super) mod test_support;
