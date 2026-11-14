@@ -18,6 +18,9 @@ use resource_types::*;
 mod support;
 use support::*;
 
+#[path = "history_keys/work.rs"]
+mod work;
+
 #[cfg(target_os = "linux")]
 #[path = "history_keys/durable.rs"]
 mod durable;

@@ -1,14 +1,118 @@
+use resource_core::authority::DomainProposal;
 use resource_core::keys::{HistoryGrantPlan, HistoryKeyGrant};
 use resource_core::repository::Repository;
-use resource_core::{Caller, HistoricalPhaseSecretHandle, RuleError};
-use resource_crypto::{EntropySource, HpkeReceivingKey, PhaseSecret};
-use resource_types::{AccessDomainId, DomainControlId};
+use resource_core::{
+    Caller, ControlRecord, HistoricalPhaseSecretHandle, HistoryKeyPublication, RuleError,
+};
+use resource_crypto::{
+    DeviceSigner, EntropySource, HpkeReceivingKey, ManagementSigner, PhaseSecret,
+};
+use resource_types::{AccessDomainId, DomainControlId, OperationId};
 
 use super::ResourceSession;
+use crate::control_work::{DomainControlWorkIntent, DomainControlWorkKind};
 use crate::secrets::StoredPhaseSecret;
-use crate::{IntentError, PhaseSecretStatus};
+use crate::{HistoryKeyGrantIntent, HistoryKeyGrantStatus, IntentError, PhaseSecretStatus};
 
 impl<R: Repository> ResourceSession<R> {
+    /// Persist only the exact signed request and its original envelopes. The
+    /// existing source material is neither copied nor replaced by this work.
+    pub fn prepare_history_key_grant(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        intent: HistoryKeyGrantIntent,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<HistoryKeyGrantStatus, IntentError> {
+        Ok(self
+            .prepare_domain_control_work(
+                caller,
+                id,
+                DomainControlWorkIntent::HistoryGrant(Box::new(intent)),
+                signer,
+                entropy,
+            )?
+            .into())
+    }
+
+    pub fn prepare_history_key_grant_with_stored_keys(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        intent: HistoryKeyGrantIntent,
+        entropy: &mut impl EntropySource,
+    ) -> Result<HistoryKeyGrantStatus, IntentError> {
+        Ok(self
+            .prepare_domain_control_work_with_stored_key(
+                caller,
+                id,
+                DomainControlWorkIntent::HistoryGrant(Box::new(intent)),
+                entropy,
+            )?
+            .into())
+    }
+
+    pub fn history_key_grant_status(
+        &self,
+        caller: &Caller,
+        id: OperationId,
+    ) -> Result<HistoryKeyGrantStatus, IntentError> {
+        Ok(self
+            .prepared_domain_control(caller, id, DomainControlWorkKind::HistoryGrant)?
+            .status
+            .into())
+    }
+
+    pub fn issue_prepared_history_key_grant(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        signer: &impl ManagementSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<DomainProposal>, IntentError> {
+        self.issue_prepared_domain_control(
+            caller,
+            id,
+            DomainControlWorkKind::HistoryGrant,
+            signer,
+            entropy,
+        )
+    }
+
+    pub fn issue_prepared_history_key_grant_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<DomainProposal>, IntentError> {
+        self.issue_prepared_domain_control_with_stored_key(
+            caller,
+            id,
+            DomainControlWorkKind::HistoryGrant,
+            entropy,
+        )
+    }
+
+    /// Complete only this original grant and reopen current forwarding
+    /// qualification. This is not evidence of remote delivery or receipt.
+    pub fn advance_history_key_grant_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<HistoryKeyPublication, IntentError> {
+        let (domain, control) = self.complete_prepared_domain_control_with_stored_key(
+            caller,
+            id,
+            DomainControlWorkKind::HistoryGrant,
+            entropy,
+        )?;
+        Ok(self
+            .kernel()?
+            .open_history_key_publication(caller, domain, control)?)
+    }
+
     /// Verify selected history and the current management/target scope before
     /// reading the original confirmed secret. No replacement key generation or
     /// grant issuance is implied by this isolated envelope preparation.

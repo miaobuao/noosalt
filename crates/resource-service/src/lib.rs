@@ -1,12 +1,14 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
+mod control_work;
 mod crypto_ready;
 mod domain_index;
 mod editing;
 mod error;
 mod facts;
 mod files;
+mod history_grant;
 mod host;
 mod import;
 mod intent;
@@ -33,6 +35,7 @@ pub use files::{
     FileCommitCheckpoint, FileCommitValidation, FileEditSubmission, FileIntentService,
     FileOperationStage, FileOperationStatus,
 };
+pub use history_grant::{HistoryKeyGrantIntent, HistoryKeyGrantStatus};
 pub use host::{HostError, HostLockState, ResourceHost, UnlockAttempt, UserSetupUnlockAttempt};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
