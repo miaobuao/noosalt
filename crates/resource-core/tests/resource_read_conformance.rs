@@ -7,6 +7,7 @@ use std::io::{BufRead, BufReader};
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
 use resource_core::files::OpenedResourceFact;
 use resource_core::identity::DeviceChanges;
+use resource_core::replication::AuthenticatedConnection;
 use resource_core::*;
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, DomainIndexKey, ManagementSigningKey, PhaseSecret,
@@ -362,6 +363,8 @@ struct Replay {
     generation: u64,
     result: i64,
     history: i64,
+    replica: Option<(AuthenticatedConnection, DeviceSession)>,
+    session_entropy: Entropy,
 }
 
 impl Replay {
@@ -380,6 +383,8 @@ impl Replay {
             generation,
             result: -1,
             history: -1,
+            replica: None,
+            session_entropy: Entropy(0x90),
         }
     }
 
@@ -428,7 +433,7 @@ impl Replay {
                     Err(error) => rejected(error, line),
                 }
             }
-            6..=8 => self.read(case, event, line),
+            6..=8 => self.read(case, actors, event, line),
             9 => {
                 assert!(self.handle.is_some());
                 i64::from(self.fragment_ok())
@@ -471,11 +476,23 @@ impl Replay {
         }
     }
 
-    fn read(&mut self, case: &Case, event: Event, line: usize) -> i64 {
+    fn read(&mut self, case: &Case, actors: &[Actor; 3], event: Event, line: usize) -> i64 {
         let proofs = case.proofs(self, argument(event[1], 5));
         let fact = &case.facts[version(self.scenario)];
+        // The transport/session model checks authentication independently.
+        // Here an authenticated peer must get exactly the existing read gates,
+        // without making a remote Caller or filtering a different history.
+        let replica = self.replica_view(actors, &proofs);
+        let replica_fact = replica.as_ref().ok().and_then(|view| {
+            self.kernel
+                .replica_fact(view, &self.replica.as_ref().unwrap().0, fact.id())
+                .ok()
+        });
+        if let Some(original) = replica_fact {
+            assert_eq!(original, fact.original());
+        }
         if event[0] == 6 {
-            return match self.kernel.open_file_read(
+            let result = self.kernel.open_file_read(
                 &self.caller,
                 FileReadRequest {
                     target: ResourceRef {
@@ -485,7 +502,13 @@ impl Replay {
                     version: fact.id(),
                     proofs: &proofs,
                 },
-            ) {
+            );
+            assert_eq!(
+                result.is_ok(),
+                replica_fact.is_some(),
+                "replica file gate at line {line}"
+            );
+            return match result {
                 Ok(handle) => {
                     assert_eq!(
                         self.kernel.read_file_version(&handle),
@@ -497,15 +520,26 @@ impl Replay {
                 Err(error) => rejected(error, line),
             };
         }
-        let scope = match self
+        let scope = self
             .kernel
-            .open_read(&self.caller, DOMAIN, RESOURCE, &proofs)
-        {
+            .open_read(&self.caller, DOMAIN, RESOURCE, &proofs);
+        assert_eq!(
+            scope.is_ok(),
+            replica.is_ok(),
+            "replica scope gate at line {line}"
+        );
+        let scope = match scope {
             Ok(scope) => scope,
             Err(error) => return rejected(error, line),
         };
         if event[0] == 7 {
-            return 2 + match self.kernel.read_fact(&scope, fact.id()) {
+            let result = self.kernel.read_fact(&scope, fact.id());
+            assert_eq!(
+                result.is_ok(),
+                replica_fact.is_some(),
+                "replica exact fact gate at line {line}"
+            );
+            return 2 + match result {
                 Ok(actual) => {
                     assert_eq!(actual, fact);
                     1
@@ -513,9 +547,25 @@ impl Replay {
                 Err(error) => rejected(error, line),
             };
         }
-        match self.kernel.file_history(&scope) {
+        let history = self.kernel.file_history(&scope);
+        let inventory = self.kernel.replica_inventory(
+            replica.as_ref().unwrap(),
+            &self.replica.as_ref().unwrap().0,
+            ResourceKind::File,
+        );
+        assert_eq!(
+            history.is_ok(),
+            inventory.is_ok(),
+            "replica inventory gate at line {line}"
+        );
+        match history {
             Ok(history) => {
                 let ids = history.versions();
+                assert_eq!(
+                    inventory.unwrap(),
+                    CanonicalSet::new(ids.to_vec()),
+                    "replica inventory content at line {line}"
+                );
                 assert!(
                     ids.iter()
                         .all(|id| case.facts.iter().any(|fact| fact.id() == *id))
@@ -525,6 +575,37 @@ impl Replay {
             }
             Err(error) => rejected(error, line),
         }
+    }
+
+    fn replica_view(
+        &mut self,
+        actors: &[Actor; 3],
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReplicaView, RuleError> {
+        if self.replica.as_ref().is_none_or(|(connection, session)| {
+            self.kernel
+                .check_device_session(session, connection)
+                .is_err()
+        }) {
+            let peer = actor(self.scenario);
+            let local = usize::from(peer == 0);
+            self.replica = Some(device_session(
+                &self.kernel,
+                &actors[local],
+                &actors[peer],
+                &mut self.session_entropy,
+            )?);
+        }
+        let (connection, session) = self.replica.as_ref().unwrap();
+        self.kernel.open_replica_view(
+            session,
+            connection,
+            ResourceRef {
+                domain: DOMAIN,
+                resource: RESOURCE,
+            },
+            proofs,
+        )
     }
 
     fn disturb(&mut self, case: &Case, actors: &[Actor; 3]) {

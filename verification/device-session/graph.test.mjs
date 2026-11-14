@@ -20,8 +20,8 @@ test('device-session graph retains every edge including rejected retries', () =>
 });
 
 test('device-session graph fails closed on labels, payloads, missing scenarios and vacuity', () => {
-  for (const event of ['1, 2, 0, 0', '2, 5, 0, 0', '3, 6, 0, 0', '4, 0, 1, 0']) {
-    const action = ['Initial', 'Begin', 'Sign', 'Finish', 'Check'][Number(event[0])];
+  for (const event of ['1, 2, 0, 0', '2, 5, 0, 0', '3, 6, 0, 0', '4, 0, 1, 0', '7, 1, 0, 0']) {
+    const action = ['Initial', 'Begin', 'Sign', 'Finish', 'Check', 'Disturb', 'Unlock', 'CloseSession'][Number(event[0])];
     assert.throws(() => replayTraces(parseGraph(dot([...roots(), node('1', event),
       edge('100', '1', action)]))), /argument|payload/);
   }

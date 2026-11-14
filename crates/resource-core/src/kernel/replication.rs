@@ -1,226 +1,97 @@
 use std::sync::{Arc, Weak};
 
-use resource_crypto::{
-    DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
-};
-use resource_types::replication::{
-    DeviceSessionHello, DeviceSessionProof, DeviceSessionTranscript, SessionParty, SessionRole,
-};
-use resource_types::{Ed25519Signature, ProtocolProfileId};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceKind, ResourceRef};
 
-use crate::replication::{AuthenticatedConnection, ConnectionBinding};
-use crate::{Caller, Kernel, RuleError, Subject};
+use crate::files::SignedResourceFact;
+use crate::replication::AuthenticatedConnection;
+use crate::{Kernel, ReadHandle, RuleError};
 
-struct SessionGuard {
-    instance: [u8; 32],
-    lock: u64,
-    local: Subject,
-    peer: Subject,
-    profile: ProtocolProfileId,
-    identities: [u64; 2],
-    connection: Weak<ConnectionBinding>,
-}
+mod sessions;
+use sessions::SessionGuard;
+pub use sessions::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
 
-/// One local fresh challenge, tied to a live connection and trusted identities.
-/// Consumed even if proof preparation fails; public hello bytes cannot rebuild it.
-pub struct DeviceSessionStart {
-    guard: SessionGuard,
-    hello: DeviceSessionHello,
-}
-
-impl DeviceSessionStart {
-    pub fn hello(&self) -> &DeviceSessionHello {
-        &self.hello
-    }
-}
-
-/// The local device has signed both challenges; peer possession is still unproven.
-/// Consumed on every completion attempt, including a rejected peer proof.
-pub struct PendingDeviceSession {
-    guard: SessionGuard,
-    proof: DeviceSessionProof,
-}
-
-impl PendingDeviceSession {
-    pub fn proof(&self) -> &DeviceSessionProof {
-        &self.proof
-    }
-}
-
-/// Runtime-only peer authentication, not a Caller, domain role or read capability.
+/// Current metadata output for one peer, resource and authenticated session.
+/// It neither grants source secrets nor authenticates arbitrary stored objects.
+/// Closing or dropping the issuing session invalidates this view too.
 ///
 /// ```compile_fail
-/// use resource_core::DeviceSession;
-/// fn copy(session: &DeviceSession) -> DeviceSession { session.clone() }
+/// use resource_core::ReplicaView;
+/// fn copy(view: &ReplicaView) -> ReplicaView { view.clone() }
 /// ```
-pub struct DeviceSession {
-    guard: SessionGuard,
+pub struct ReplicaView {
+    session: Weak<SessionGuard>,
+    read: ReadHandle,
 }
 
-impl DeviceSession {
-    /// Bound claim metadata; use Kernel::check_device_session before use.
-    pub fn profile(&self) -> ProtocolProfileId {
-        self.guard.profile
+impl ReplicaView {
+    /// Scope metadata only; each output rechecks the view's qualification.
+    pub fn target(&self) -> ResourceRef {
+        self.read.target()
     }
 }
 
 impl Kernel {
-    /// The profile and expected peer come from trusted local configuration and
-    /// identity bootstrap, not an unqualified remote identity announcement.
-    pub fn begin_device_session(
-        &self,
-        caller: &Caller,
-        connection: &AuthenticatedConnection,
-        profile: ProtocolProfileId,
-        peer: Subject,
-        entropy: &mut impl EntropySource,
-    ) -> Result<DeviceSessionStart, RuleError> {
-        self.check_caller_local(caller)?;
-        let binding = connection
-            .binding
-            .as_ref()
-            .ok_or(RuleError::StaleGeneration)?;
-        let local = self.current_subject(caller.subject)?;
-        let remote = self.current_subject(peer)?;
-        if caller.subject == peer || binding.local == binding.peer {
-            return Err(RuleError::WrongSubject);
-        }
-        if local.registration().endpoint != binding.local
-            || remote.registration().endpoint != binding.peer
-        {
-            return Err(RuleError::WrongScope);
-        }
-        let mut challenge = [0; 32];
-        entropy
-            .fill_256_bits(&mut challenge)
-            .map_err(|_| resource_crypto::CryptoError::EntropyUnavailable)?;
-        Ok(DeviceSessionStart {
-            guard: SessionGuard {
-                instance: self.instance,
-                lock: self.lock_generation,
-                local: caller.subject,
-                peer,
-                profile,
-                identities: self.session_identities(caller.subject, peer)?,
-                connection: Arc::downgrade(binding),
-            },
-            hello: DeviceSessionHello {
-                profile,
-                role: binding.role,
-                party: SessionParty {
-                    subject: caller.subject,
-                    endpoint: binding.local,
-                    challenge,
-                },
-            },
-        })
-    }
-
-    pub fn prove_device_session(
-        &self,
-        start: DeviceSessionStart,
-        peer: &DeviceSessionHello,
-        signer: &impl DeviceSigner,
-    ) -> Result<PendingDeviceSession, RuleError> {
-        let binding = self.check_session_guard(&start.guard)?;
-        if peer.party.subject != start.guard.peer || signer.device_id() != start.guard.local.device
-        {
-            return Err(RuleError::WrongSubject);
-        }
-        if peer.profile != start.hello.profile
-            || peer.role != binding.role.peer()
-            || peer.party.endpoint != binding.peer
-        {
-            return Err(RuleError::WrongScope);
-        }
-        let (initiator, responder) = match binding.role {
-            SessionRole::Initiator => (start.hello.party, peer.party.clone()),
-            SessionRole::Responder => (peer.party.clone(), start.hello.party),
-        };
-        let mut proof = DeviceSessionProof {
-            transcript: DeviceSessionTranscript {
-                profile: start.hello.profile,
-                initiator,
-                responder,
-            },
-            role: binding.role,
-            signature: Ed25519Signature::from_bytes([0; 64]),
-        };
-        let body = proof.body_bytes();
-        proof.signature = signer.sign_device(DeviceSigningPurpose::SessionAuthentication, &body)?;
-        verify_ed25519_signature(
-            start.guard.local.device.as_bytes(),
-            SigningDomain::SessionAuthentication,
-            &body,
-            &proof.signature,
-        )?;
-        // Signing may call an external key host while the connection closes.
-        self.check_session_guard(&start.guard)?;
-        Ok(PendingDeviceSession {
-            guard: start.guard,
-            proof,
-        })
-    }
-
-    pub fn finish_device_session(
-        &self,
-        pending: PendingDeviceSession,
-        peer: &DeviceSessionProof,
-    ) -> Result<DeviceSession, RuleError> {
-        let binding = self.check_session_guard(&pending.guard)?;
-        if peer.role != binding.role.peer() || peer.transcript != pending.proof.transcript {
-            return Err(RuleError::WrongScope);
-        }
-        verify_ed25519_signature(
-            pending.guard.peer.device.as_bytes(),
-            SigningDomain::SessionAuthentication,
-            &peer.body_bytes(),
-            &peer.signature,
-        )?;
-        Ok(DeviceSession {
-            guard: pending.guard,
-        })
-    }
-
-    /// Recheck the exact connection, both participant revisions and local lock.
-    /// No domain membership, inventory, content or key permission is established.
-    pub fn check_device_session(
+    /// Ordinary member-to-member metadata replication, not a custodian grant.
+    /// Both endpoints must remain admitted readers. Only the peer's own source
+    /// disclosure rights may authorize each outgoing fact or complete inventory.
+    pub fn open_replica_view(
         &self,
         session: &DeviceSession,
         connection: &AuthenticatedConnection,
-    ) -> Result<Subject, RuleError> {
-        let binding = self.check_session_guard(&session.guard)?;
-        if !connection
-            .binding
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &binding))
-        {
-            return Err(RuleError::StaleGeneration);
-        }
-        Ok(session.guard.peer)
+        target: ResourceRef,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReplicaView, RuleError> {
+        let peer = self.check_device_session(session, connection)?;
+        self.authority(target.domain)?
+            .can_read(session.local_subject().user)?;
+        let read = self.open_subject_read(peer, target.domain, target.resource, proofs)?;
+        Ok(ReplicaView {
+            session: Arc::downgrade(&session.guard),
+            read,
+        })
     }
 
-    fn session_identities(&self, local: Subject, peer: Subject) -> Result<[u64; 2], RuleError> {
-        Ok([
-            self.identity(local.user)?.generation(),
-            self.identity(peer.user)?.generation(),
-        ])
-    }
-
-    fn check_session_guard(
+    /// Exact original signed ciphertext, never private decoded metadata. A
+    /// known hash grants no lookup outside the view or its source disclosure.
+    /// Object-specific rejections deliberately share one error, not a presence
+    /// oracle for other resources, domains or locally retained private work.
+    /// Returned bytes are data, not a reusable permission for later publication.
+    pub fn replica_fact(
         &self,
-        guard: &SessionGuard,
-    ) -> Result<Arc<ConnectionBinding>, RuleError> {
-        self.check_local_session(guard.instance, guard.lock)?;
-        let binding = guard
-            .connection
-            .upgrade()
-            .ok_or(RuleError::StaleGeneration)?;
-        if !binding.is_open()
-            || self.session_identities(guard.local, guard.peer)? != guard.identities
-        {
-            return Err(RuleError::StaleGeneration);
-        }
-        Ok(binding)
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+        id: FactId,
+    ) -> Result<&SignedResourceFact, RuleError> {
+        let _session = self.check_replica_view(view, connection)?;
+        self.read_fact(&view.read, id)
+            .map(|fact| fact.original())
+            .map_err(|_| RuleError::NotAuthorized)
+    }
+
+    /// Canonical local IDs from the same causally eligible, fully disclosed
+    /// history as a local read. No global scan or silently filtered inventory;
+    /// this is not a persistent Merkle index, snapshot cursor or watch stream.
+    pub fn replica_inventory(
+        &self,
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+        kind: ResourceKind,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let _session = self.check_replica_view(view, connection)?;
+        self.readable_history(&view.read, kind)
+            .map(CanonicalSet::new)
+            .map_err(|_| RuleError::NotAuthorized)
+    }
+
+    fn check_replica_view(
+        &self,
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+    ) -> Result<Arc<SessionGuard>, RuleError> {
+        let session = view.session.upgrade().ok_or(RuleError::StaleGeneration)?;
+        self.check_bound_device_session(&session, connection)?;
+        self.check_read_handle(&view.read)?;
+        Ok(session)
     }
 }

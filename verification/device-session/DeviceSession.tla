@@ -13,6 +13,9 @@ EXTENDS Integers, FiniteSets
  Scenarios 2..9 allow malformed messages and one disturbance at any stage:
  local identity update, peer update, unrelated update, peer retirement,
  local retirement, lock/unlock, foreign kernel, or connection closure.
+ Established sessions can also close independently of their transport; a new
+ successful handshake replaces the modeled credential slot. Resource-view
+ lifetimes are checked separately by API tests, not enumerated in this model.
  Sign kinds: valid, wrong role, wrong endpoint, wrong profile, signer failure.
  Finish kinds: valid, peer-signed wrong role, old local challenge, substituted
  peer challenge, wrong signing purpose, wrong signing key. Independent byte-
@@ -20,9 +23,9 @@ EXTENDS Integers, FiniteSets
  Only the finite workload limits attempts; the implementation has no such cap.
 **************************************************************************)
 
-VARIABLES scenario, stage, attempts, change, stamp, haveSession, sessionStamp,
+VARIABLES scenario, stage, attempts, change, stamp, haveSession, sessionOpen, sessionStamp,
           signCalls, event, result, expected, observation
-vars == <<scenario, stage, attempts, change, stamp, haveSession, sessionStamp,
+vars == <<scenario, stage, attempts, change, stamp, haveSession, sessionOpen, sessionStamp,
           signCalls, event, result, expected, observation>>
 
 Scenarios == 0..9
@@ -45,7 +48,7 @@ ChallengeOK(kind) == kind # 2 /\ kind # 3
 SignatureOK(kind) == kind # 4 /\ kind # 5
 CanFinish(kind) == TokenOK(stamp) /\ PeerRoleOK(kind)
     /\ ChallengeOK(kind) /\ SignatureOK(kind)
-CanCheck(kind) == haveSession /\ TokenOK(sessionStamp) /\ kind = 0
+CanCheck(kind) == haveSession /\ sessionOpen /\ TokenOK(sessionStamp) /\ kind = 0
 
 \* Independent finite oracle spells out the scenario outcomes, rather than
 \* treating a signed transcript, cached identity, or matching endpoint as live.
@@ -55,14 +58,14 @@ ExpectedToken(epoch) == CASE scenario \in {0, 1, 4} -> epoch = 0
     [] scenario = 9 -> change = 0 /\ epoch = 0
     [] scenario = 7 -> change # 1 /\ epoch = change
     [] OTHER -> epoch = change
-ExpectedCheck(kind) == haveSession /\ kind = 0 /\ ExpectedToken(sessionStamp)
+ExpectedCheck(kind) == haveSession /\ sessionOpen /\ kind = 0 /\ ExpectedToken(sessionStamp)
 
 Bit(value) == IF value THEN 1 ELSE 0
 Projection == <<stage, attempts, change, Bit(haveSession), Bit(CanCheck(0)),
-    stamp, sessionStamp, signCalls, result, Role, 0>>
+    stamp, sessionStamp, signCalls, result, Role, Bit(sessionOpen)>>
 
 Init == /\ scenario \in Scenarios /\ stage = 0 /\ attempts = 0 /\ change = 0
-    /\ stamp = -1 /\ haveSession = FALSE /\ sessionStamp = -1 /\ signCalls = 0
+    /\ stamp = -1 /\ haveSession = FALSE /\ sessionOpen = FALSE /\ sessionStamp = -1 /\ signCalls = 0
     /\ event = <<0, scenario, 0, 0>> /\ result = -1 /\ expected = -1
     /\ observation = Projection
 
@@ -73,7 +76,7 @@ Begin(kind) == /\ stage = 0 /\ attempts < 2 /\ kind \in {0, 1}
           /\ stamp' = (IF ok THEN Epoch ELSE -1)
           /\ result' = Bit(ok)
     /\ expected' = Bit(ExpectedBegin /\ kind = 0)
-    /\ UNCHANGED <<scenario, change, haveSession, sessionStamp, signCalls>>
+    /\ UNCHANGED <<scenario, change, haveSession, sessionOpen, sessionStamp, signCalls>>
     /\ event' = <<1, kind, 0, 0>> /\ observation' = Projection'
 Sign(kind) == /\ stage = 1 /\ kind \in (IF Healthy THEN {0} ELSE 0..4)
     /\ stage' = (IF CanSign(kind) THEN 2 ELSE 0)
@@ -81,10 +84,11 @@ Sign(kind) == /\ stage = 1 /\ kind \in (IF Healthy THEN {0} ELSE 0..4)
     /\ signCalls' = signCalls + Bit(TokenOK(stamp) /\ kind \in {0, 4})
     /\ result' = Bit(CanSign(kind))
     /\ expected' = Bit(ExpectedToken(stamp) /\ kind = 0)
-    /\ UNCHANGED <<scenario, attempts, change, haveSession, sessionStamp>>
+    /\ UNCHANGED <<scenario, attempts, change, haveSession, sessionOpen, sessionStamp>>
     /\ event' = <<2, kind, 0, 0>> /\ observation' = Projection'
 Finish(kind) == /\ stage = 2 /\ kind \in (IF Healthy THEN {0} ELSE 0..5)
     /\ haveSession' = (haveSession \/ CanFinish(kind))
+    /\ sessionOpen' = (sessionOpen \/ CanFinish(kind))
     /\ sessionStamp' = (IF CanFinish(kind) THEN stamp ELSE sessionStamp)
     /\ result' = Bit(CanFinish(kind))
     /\ expected' = Bit(ExpectedToken(stamp) /\ kind = 0)
@@ -93,23 +97,27 @@ Finish(kind) == /\ stage = 2 /\ kind \in (IF Healthy THEN {0} ELSE 0..5)
     /\ event' = <<3, kind, 0, 0>> /\ observation' = Projection'
 Check(kind) == /\ kind \in {0, 1}
     /\ result' = Bit(CanCheck(kind)) /\ expected' = Bit(ExpectedCheck(kind))
-    /\ UNCHANGED <<scenario, stage, attempts, change, stamp, haveSession, sessionStamp, signCalls>>
+    /\ UNCHANGED <<scenario, stage, attempts, change, stamp, haveSession, sessionOpen, sessionStamp, signCalls>>
     /\ event' = <<4, kind, 0, 0>> /\ observation' = Projection'
 Disturb == /\ ~Healthy /\ change = 0 /\ change' = 1
-    /\ UNCHANGED <<scenario, stage, attempts, stamp, haveSession, sessionStamp, signCalls>>
+    /\ UNCHANGED <<scenario, stage, attempts, stamp, haveSession, sessionOpen, sessionStamp, signCalls>>
     /\ event' = <<5, 0, 0, 0>> /\ result' = 1 /\ expected' = 1 /\ observation' = Projection'
 Unlock == /\ scenario = 7 /\ change = 1 /\ change' = 2
-    /\ UNCHANGED <<scenario, stage, attempts, stamp, haveSession, sessionStamp, signCalls>>
+    /\ UNCHANGED <<scenario, stage, attempts, stamp, haveSession, sessionOpen, sessionStamp, signCalls>>
     /\ event' = <<6, 0, 0, 0>> /\ result' = 1 /\ expected' = 1 /\ observation' = Projection'
+CloseSession == /\ haveSession /\ sessionOpen /\ sessionOpen' = FALSE
+    /\ UNCHANGED <<scenario, stage, attempts, change, stamp, haveSession, sessionStamp, signCalls>>
+    /\ event' = <<7, 0, 0, 0>> /\ result' = 1 /\ expected' = 1 /\ observation' = Projection'
 
 Next == (\E kind \in {0, 1} : Begin(kind) \/ Check(kind))
     \/ (\E kind \in 0..4 : Sign(kind)) \/ (\E kind \in 0..5 : Finish(kind))
-    \/ Disturb \/ Unlock
+    \/ Disturb \/ Unlock \/ CloseSession
 Spec == Init /\ [][Next]_vars /\ WF_vars(Begin(0)) /\ WF_vars(Sign(0)) /\ WF_vars(Finish(0))
 
 TypeOK == /\ scenario \in Scenarios /\ stage \in 0..2 /\ attempts \in 0..2
     /\ change \in 0..2 /\ stamp \in -1..2 /\ sessionStamp \in -1..2
-    /\ haveSession \in BOOLEAN /\ signCalls \in 0..2 /\ result \in {-1, 0, 1}
+    /\ haveSession \in BOOLEAN /\ sessionOpen \in BOOLEAN /\ (sessionOpen => haveSession)
+    /\ signCalls \in 0..2 /\ result \in {-1, 0, 1}
     /\ (stage = 0 <=> stamp = -1) /\ (haveSession <=> sessionStamp # -1)
     /\ observation = Projection
 LastResultMatchesOracle == result = expected

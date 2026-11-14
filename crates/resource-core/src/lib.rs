@@ -26,6 +26,6 @@ pub use kernel::{
     DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan, HistoricalFactEvidence,
     HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
     PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
-    ReadHandle, WorkDisposition,
+    ReadHandle, ReplicaView, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

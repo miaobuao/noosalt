@@ -103,6 +103,50 @@ pub fn registration(user: UserId, device: &impl DeviceSigner, seed: u8) -> Devic
     .unwrap()
 }
 
+pub fn device_session(
+    kernel: &Kernel,
+    local: &Actor,
+    peer: &Actor,
+    entropy: &mut impl EntropySource,
+) -> Result<
+    (
+        resource_core::replication::AuthenticatedConnection,
+        DeviceSession,
+    ),
+    RuleError,
+> {
+    use resource_core::replication::AuthenticatedConnection;
+    use resource_types::replication::SessionRole;
+
+    let local_caller = kernel.authenticate(local.subject(), &local.device)?;
+    let peer_caller = kernel.authenticate(peer.subject(), &peer.device)?;
+    let connection = AuthenticatedConnection::new(
+        local.genesis.device.endpoint,
+        peer.genesis.device.endpoint,
+        SessionRole::Initiator,
+    );
+    let reverse = AuthenticatedConnection::new(
+        peer.genesis.device.endpoint,
+        local.genesis.device.endpoint,
+        SessionRole::Responder,
+    );
+    let local_start = kernel.begin_device_session(
+        &local_caller,
+        &connection,
+        PROFILE,
+        peer.subject(),
+        entropy,
+    )?;
+    let peer_start =
+        kernel.begin_device_session(&peer_caller, &reverse, PROFILE, local.subject(), entropy)?;
+    let hello = local_start.hello().clone();
+    let local_pending =
+        kernel.prove_device_session(local_start, peer_start.hello(), &local.device)?;
+    let peer_pending = kernel.prove_device_session(peer_start, &hello, &peer.device)?;
+    let session = kernel.finish_device_session(local_pending, peer_pending.proof())?;
+    Ok((connection, session))
+}
+
 pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
     let mut kernel = Kernel::new(&mut Entropy(0xf0)).unwrap();
     for actor in actors {

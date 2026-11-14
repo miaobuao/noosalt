@@ -1,5 +1,7 @@
 use resource_types::seal::ResourceSealProof;
-use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind};
+use resource_types::{
+    AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
+};
 
 use super::{Caller, Generations, Kernel};
 use crate::authority::Authority;
@@ -30,6 +32,13 @@ pub struct ReadHandle {
 }
 
 impl ReadHandle {
+    pub(super) fn target(&self) -> ResourceRef {
+        ResourceRef {
+            domain: self.qualification.domain,
+            resource: self.qualification.resource,
+        }
+    }
+
     pub(super) fn into_qualification(self) -> ReadQualification {
         self.qualification
     }
@@ -73,9 +82,22 @@ impl Kernel {
         resource: ResourceId,
         proofs: &[(DomainControlId, ResourceSealProof)],
     ) -> Result<ReadHandle, RuleError> {
-        self.check_caller(caller)?;
+        self.check_caller_local(caller)?;
+        self.open_subject_read(caller.subject, domain, resource, proofs)
+    }
+
+    /// Shared eligibility and disclosure basis after local caller or remote
+    /// session authentication. Public reads still require one of those credentials.
+    pub(super) fn open_subject_read(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReadHandle, RuleError> {
+        self.current_subject(subject)?;
         let authority = self.authority(domain)?;
-        authority.can_read(caller.subject.user)?;
+        authority.can_read(subject.user)?;
         let history = if let Some((tip, _)) = proofs.last() {
             if *tip != authority.qualified_head()?.control() {
                 return Err(RuleError::StaleGeneration);
@@ -87,7 +109,7 @@ impl Kernel {
         };
         Ok(ReadHandle {
             qualification: ReadQualification {
-                caller: caller.subject,
+                caller: subject,
                 instance: self.instance,
                 domain,
                 resource,
@@ -126,7 +148,7 @@ impl Kernel {
         Ok(self.files.directory_view(history))
     }
 
-    fn readable_history(
+    pub(super) fn readable_history(
         &self,
         handle: &ReadHandle,
         kind: ResourceKind,
@@ -148,7 +170,7 @@ impl Kernel {
         Ok(history)
     }
 
-    fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
+    pub(super) fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
         self.check_read_qualification(&handle.qualification)
     }
 

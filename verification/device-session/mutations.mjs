@@ -12,7 +12,8 @@ export const modelMutations = [
   { name: 'session-ignore-closed-connection', before: 'CanBegin == ~Locked /\\ ~Closed /\\ ~Retired', after: 'CanBegin == ~Locked /\\ ~Retired', violation: gates },
   { name: 'session-ignore-lock', before: 'CanBegin == ~Locked /\\ ~Closed /\\ ~Retired', after: 'CanBegin == ~Closed /\\ ~Retired', violation: gates },
   { name: 'session-ignore-current-device', before: 'CanBegin == ~Locked /\\ ~Closed /\\ ~Retired', after: 'CanBegin == ~Locked /\\ ~Closed', violation: gates },
-  { name: 'session-use-other-connection', before: 'CanCheck(kind) == haveSession /\\ TokenOK(sessionStamp) /\\ kind = 0', after: 'CanCheck(kind) == haveSession /\\ TokenOK(sessionStamp)', violation: gates },
+  { name: 'session-use-other-connection', before: 'CanCheck(kind) == haveSession /\\ sessionOpen /\\ TokenOK(sessionStamp) /\\ kind = 0', after: 'CanCheck(kind) == haveSession /\\ sessionOpen /\\ TokenOK(sessionStamp)', violation: gates },
+  { name: 'session-use-closed-session', before: 'CanCheck(kind) == haveSession /\\ sessionOpen /\\ TokenOK(sessionStamp) /\\ kind = 0', after: 'CanCheck(kind) == haveSession /\\ TokenOK(sessionStamp) /\\ kind = 0', violation: gates },
   { name: 'session-never-authenticates', before: 'Finish(kind) == /\\ stage = 2', after: 'Finish(kind) == /\\ FALSE /\\ stage = 2', violation: /Temporal properties were violated\./ },
   { name: 'session-reuse-pending-proof', before: "/\\ stage' = 0 /\\ stamp' = -1\n    /\\ UNCHANGED <<scenario, attempts, change, signCalls>>", after: "/\\ UNCHANGED <<stage, stamp>>\n    /\\ UNCHANGED <<scenario, attempts, change, signCalls>>", violation: /Action property OneShotStateTransitions is violated\./ },
 ];

@@ -223,6 +223,7 @@ struct Replay {
     start: Option<DeviceSessionStart>,
     pending: Option<PendingDeviceSession>,
     session: Option<DeviceSession>,
+    session_open: bool,
     attempts: usize,
     change: i64,
     stamp: i64,
@@ -248,6 +249,7 @@ impl Replay {
             start: None,
             pending: None,
             session: None,
+            session_open: false,
             attempts: 0,
             change: 0,
             stamp: -1,
@@ -349,6 +351,7 @@ impl Replay {
                 if let Ok(session) = result {
                     assert_eq!(session.profile(), PROFILE);
                     self.session = Some(session);
+                    self.session_open = true;
                     self.session_stamp = self.stamp;
                 }
                 self.stamp = -1;
@@ -414,6 +417,13 @@ impl Replay {
                 self.change = 2;
                 1
             }
+            7 => {
+                assert_eq!(event[1], 0);
+                assert!(self.session_open);
+                self.session.as_mut().unwrap().close();
+                self.session_open = false;
+                1
+            }
             _ => panic!("unknown session action"),
         };
     }
@@ -433,7 +443,7 @@ impl Replay {
             self.sign_calls,
             self.result,
             self.role() as i64,
-            0,
+            i64::from(self.session_open),
         ]
     }
 }

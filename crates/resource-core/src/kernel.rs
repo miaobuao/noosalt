@@ -32,7 +32,7 @@ mod private_keys;
 mod replication;
 mod scopes;
 mod seals;
-pub use replication::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
+pub use replication::{DeviceSession, DeviceSessionStart, PendingDeviceSession, ReplicaView};
 use scopes::{IdentityRevision, ScopeDependencies};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
