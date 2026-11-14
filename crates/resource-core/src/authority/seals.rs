@@ -85,6 +85,37 @@ pub struct SealBasis<'a> {
     history: &'a SelectedHistory,
 }
 
+/// Derived proof-request boundaries for an explicit observed control, not a
+/// metadata basis or current-service credential. Every resource needs a proof
+/// (including absence) at each listed control. Plans may become stale; consumers
+/// must still authenticate raw proofs and validate metadata at the point of use.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SealBoundaryPlan {
+    domain: AccessDomainId,
+    base: DomainControlId,
+    through: DomainControlId,
+    controls: Vec<DomainControlId>,
+}
+
+impl SealBoundaryPlan {
+    pub fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub fn base(&self) -> DomainControlId {
+        self.base
+    }
+
+    pub fn through(&self) -> DomainControlId {
+        self.through
+    }
+
+    /// Consecutive pending controls, ordered from the completed base onward.
+    pub fn controls(&self) -> &[DomainControlId] {
+        &self.controls
+    }
+}
+
 /// Metadata validation context only; a pending policy is not a SealBasis.
 pub(crate) struct ResourceSealValidationScope<'a> {
     pub(crate) domain: AccessDomainId,
@@ -159,6 +190,34 @@ impl<'a> SealBasis<'a> {
 }
 
 impl Authority {
+    /// Walk only the requested pending suffix to its nearest completed anchor.
+    /// An explicit fork branch is allowed for metadata discovery, never chosen
+    /// as a winner or granted output qualification. Ready controls (including
+    /// recoveries) stop the walk; closed pending controls are rejected.
+    pub fn seal_boundary_plan(
+        &self,
+        through: DomainControlId,
+    ) -> Result<SealBoundaryPlan, RuleError> {
+        let mut base = through;
+        let mut controls = Vec::new();
+        while !self.control_entry(base.object_id())?.ready {
+            controls.push(base);
+            base = self
+                .pending(base)
+                .ok_or(RuleError::ClosedPhase)?
+                .request
+                .body
+                .predecessor;
+        }
+        controls.reverse();
+        Ok(SealBoundaryPlan {
+            domain: self.domain,
+            base,
+            through,
+            controls,
+        })
+    }
+
     pub(crate) fn resource_seal_predecessor(
         &self,
         control: DomainControlId,

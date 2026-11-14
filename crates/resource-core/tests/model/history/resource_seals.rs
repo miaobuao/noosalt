@@ -101,6 +101,15 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     let control = local.observe_domain(DOMAIN, &next_record).unwrap();
     let proof = next_index.prove(RESOURCE);
     let checkpoint = local.control_checkpoint();
+    let boundaries = local
+        .authority(DOMAIN)
+        .unwrap()
+        .seal_boundary_plan(control)
+        .unwrap();
+    assert_eq!(boundaries.domain(), DOMAIN);
+    assert_eq!(boundaries.base(), ready_base);
+    assert_eq!(boundaries.through(), control);
+    assert_eq!(boundaries.controls(), &[first_control, control]);
     assert_eq!(
         local.missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
         Ok(CanonicalSet::new(vec![next.id()]))
@@ -137,6 +146,13 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     local
         .finish_domain(DOMAIN, first_control, &first_index)
         .unwrap();
+    let boundaries = local
+        .authority(DOMAIN)
+        .unwrap()
+        .seal_boundary_plan(control)
+        .unwrap();
+    assert_eq!(boundaries.base(), first_control);
+    assert_eq!(boundaries.controls(), &[control]);
     let checkpoint = local.control_checkpoint();
     assert!(
         local
@@ -151,6 +167,18 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     let restore = recovery(&local, &alice, first_control, &fresh, 3);
     local.recover_domain(&restore).unwrap();
     let checkpoint = local.control_checkpoint();
+    assert_eq!(
+        local.authority(DOMAIN).unwrap().seal_boundary_plan(control),
+        Err(RuleError::ClosedPhase)
+    );
+    let boundaries = local
+        .authority(DOMAIN)
+        .unwrap()
+        .seal_boundary_plan(restore.id())
+        .unwrap();
+    assert_eq!(boundaries.base(), restore.id());
+    assert_eq!(boundaries.through(), restore.id());
+    assert!(boundaries.controls().is_empty());
     assert_eq!(
         local.missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
         Err(RuleError::ClosedPhase)

@@ -357,6 +357,17 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
             )
             .unwrap();
     }
+    let boundaries = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .seal_boundary_plan(controls[2])
+        .unwrap();
+    assert_eq!(boundaries.domain(), DOMAIN);
+    assert_eq!(boundaries.base(), anchor);
+    assert_eq!(boundaries.through(), controls[2]);
+    assert_eq!(boundaries.controls(), controls.as_slice());
     assert_chain_preflight_rejections(
         &mut session,
         &proofs,
@@ -431,6 +442,15 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
         }
         let mut entropy = NoEntropy::default();
         let before_io = (reads.get(), commits.get());
+        assert_eq!(
+            session
+                .kernel()
+                .unwrap()
+                .authority(DOMAIN)
+                .unwrap()
+                .seal_boundary_plan(controls[2]),
+            Ok(boundaries.clone())
+        );
         assert_eq!(
             session
                 .kernel()

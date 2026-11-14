@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 
-use resource_core::authority::{DomainChange, DomainProposal, DomainRecovery, Role};
+use resource_core::authority::{Authority, DomainChange, DomainProposal, DomainRecovery, Role};
 use resource_core::files::OpenedResourceFact;
 use resource_core::*;
 use resource_crypto::{DomainIndexKey, ManagementSigningKey};
@@ -29,6 +29,7 @@ const SCENARIOS: usize = 9;
 struct Case {
     facts: [OpenedResourceFact; 4],
     records: [ControlRecord<DomainProposal>; 2],
+    controls: [DomainControlId; 2],
     indexes: [HistorySealIndex; 2],
     fork: Option<ControlRecord<DomainProposal>>,
     paths: Vec<Path>,
@@ -221,6 +222,7 @@ impl Case {
         let mut case = Self {
             facts,
             records: [first, second],
+            controls: [first_id, second_id],
             indexes: [first_index, second_index],
             fork,
             paths,
@@ -270,7 +272,7 @@ impl Case {
     }
 
     fn control(&self, index: usize) -> DomainControlId {
-        DomainControlId::from_object_id(self.records[index].object_id())
+        self.controls[index]
     }
 }
 
@@ -509,6 +511,58 @@ impl Replay {
         ]
     }
 
+    fn check_boundaries(&self, case: &Case, expected: Observation, line: usize) {
+        let authority = self.kernel.authority(DOMAIN).unwrap();
+        let observed = expected[0] != 0;
+        let recovered = expected[3] != 0;
+        let base = if expected[2] == 0 {
+            case.records[0].request.body.predecessor
+        } else {
+            case.control(0)
+        };
+        if !observed {
+            assert_eq!(
+                authority.seal_boundary_plan(case.control(1)),
+                Err(RuleError::MissingControl(case.control(1).object_id()))
+            );
+        } else if recovered {
+            assert_eq!(
+                authority.seal_boundary_plan(case.control(1)),
+                Err(RuleError::ClosedPhase)
+            );
+        } else {
+            let controls = if expected[2] == 0 {
+                vec![case.control(0), case.control(1)]
+            } else {
+                vec![case.control(1)]
+            };
+            assert_boundary_plan(authority, case.control(1), base, &controls, line);
+        }
+        if let Some(record) = &case.fork {
+            let control = case.paths[5][0].0;
+            if observed && !recovered {
+                assert_boundary_plan(
+                    authority,
+                    control,
+                    record.request.body.predecessor,
+                    &[control],
+                    line,
+                );
+            } else if recovered {
+                assert_eq!(
+                    authority.seal_boundary_plan(control),
+                    Err(RuleError::ClosedPhase)
+                );
+            }
+        }
+        let anchor = if recovered {
+            case.closing_recovery.as_ref().unwrap()[usize::try_from(expected[2]).unwrap()].id()
+        } else {
+            base
+        };
+        assert_boundary_plan(authority, anchor, anchor, &[], line);
+    }
+
     fn check(&self, case: &Case, member: &Actor, expected: Observation, line: usize) {
         let checkpoint = self.kernel.control_checkpoint();
         let can_validate = self
@@ -520,10 +574,11 @@ impl Replay {
                 .kernel
                 .validate_resource_seal_chain(DOMAIN, RESOURCE, &case.paths[0])
                 .is_ok();
+        self.check_boundaries(case, expected, line);
         assert_eq!(
             self.kernel.control_checkpoint(),
             checkpoint,
-            "validation probe changed the journal at trace line {line}"
+            "validation/boundary probes changed the journal at trace line {line}"
         );
         // Observe the projection after the probe as well, so a probe cannot
         // silently open admission or confirmations on a final trace node.
@@ -564,6 +619,21 @@ impl Replay {
             self.scenario
         );
     }
+}
+
+fn assert_boundary_plan(
+    authority: &Authority,
+    through: DomainControlId,
+    base: DomainControlId,
+    controls: &[DomainControlId],
+    line: usize,
+) {
+    let plan = authority.seal_boundary_plan(through).unwrap();
+    assert_eq!(
+        (plan.domain(), plan.base(), plan.through(), plan.controls()),
+        (DOMAIN, base, through, controls),
+        "boundary mismatch at trace line {line}"
+    );
 }
 
 fn rejected(error: RuleError, line: usize) -> i64 {
