@@ -4,12 +4,15 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
-use resource_types::LocalRecordId;
 use resource_types::codec::WireValue;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
+use resource_types::{LocalRecordId, LocalStoreId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::writer::WriterLock;
+
+mod installation;
+use installation::InstallationMetadata;
 
 const APPLICATION_ID: u32 = 0x4e534c54;
 
@@ -19,6 +22,7 @@ pub struct SqliteRepository {
     connection: Connection,
     directory: File,
     _writer: WriterLock,
+    installation: InstallationMetadata,
     recovery_required: bool,
 }
 
@@ -31,7 +35,25 @@ pub struct SqliteCreateReservation {
 }
 
 impl SqliteCreateReservation {
+    /// Read and finish the public identity's durability barrier before platform
+    /// provisioning. None is not proof that an installation never existed.
+    pub fn installation_id(&mut self) -> Result<Option<LocalStoreId>, RepositoryError> {
+        self.access.installation.read(&self.access.directory)
+    }
+
+    /// Bind before asking a platform to protect K_store. Reuse an existing
+    /// identity; never replace it, infer a bootstrap phase or create a database.
+    pub fn bind_installation(&mut self, store: LocalStoreId) -> Result<(), RepositoryError> {
+        match std::fs::symlink_metadata(&self.access.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(RepositoryError::Conflict),
+            Err(_) => return Err(RepositoryError::Unavailable),
+        }
+        self.access.installation.bind(store, &self.access.directory)
+    }
+
     pub fn create(self) -> Result<SqliteRepository, RepositoryError> {
+        self.access.installation.check(&self.access.directory)?;
         SqliteRepository::connect(self.access, true)
     }
 }
@@ -40,6 +62,7 @@ struct RepositoryAccess {
     path: PathBuf,
     directory: File,
     writer: WriterLock,
+    installation: InstallationMetadata,
 }
 
 impl RepositoryAccess {
@@ -49,10 +72,12 @@ impl RepositoryAccess {
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".writer-lock");
         let writer = WriterLock::acquire(lock_path)?;
+        let installation = InstallationMetadata::new(&path);
         Ok(Self {
             path,
             directory,
             writer,
+            installation,
         })
     }
 }
@@ -83,11 +108,18 @@ impl SqliteRepository {
         Self::connect(RepositoryAccess::acquire(path.as_ref(), false)?, false)
     }
 
+    /// A public platform-key locator, never authority or an initialization
+    /// receipt. Existing installations must not generate a key when absent.
+    pub fn installation_id(&mut self) -> Result<Option<LocalStoreId>, RepositoryError> {
+        self.installation.read(&self.directory)
+    }
+
     fn connect(access: RepositoryAccess, create: bool) -> Result<Self, RepositoryError> {
         let RepositoryAccess {
             path,
             directory,
             writer,
+            installation,
         } = access;
         if create {
             OpenOptions::new()
@@ -162,6 +194,7 @@ impl SqliteRepository {
             connection,
             directory,
             _writer: writer,
+            installation,
             recovery_required: true,
         };
         repository.recover()?;

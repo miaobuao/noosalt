@@ -1,9 +1,36 @@
-//! Local encrypted records, not resource facts or relay objects.
+//! Local installation bindings and encrypted records, not resource facts.
 
 use crate::cipher::ObjectNonce;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::control::ControlScope;
 use crate::{DeviceId, LocalRecordId, LocalStoreId, ManagementKeyId};
+
+/// Public immutable installation locator, not an authenticated credential,
+/// bootstrap phase, platform protection result or completed-install receipt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalInstallationV1 {
+    pub store: LocalStoreId,
+}
+
+impl WireValue for LocalInstallationV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.bytes(b"resource-local-installation-v1");
+        self.store.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        if decoder.bytes()? != b"resource-local-installation-v1" {
+            return Err(DecodeError::UnsupportedProfile);
+        }
+        Ok(Self {
+            store: LocalStoreId::decode(decoder)?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalRecordPurpose {

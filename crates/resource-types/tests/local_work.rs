@@ -1,6 +1,41 @@
 use resource_types::codec::WireValue;
-use resource_types::local::{LocalPrivateKeyId, LocalRecordPurpose};
-use resource_types::{DeviceId, FileImportId, ObjectWorkId, OperationId, RetentionRootId, UserId};
+use resource_types::local::{LocalInstallationV1, LocalPrivateKeyId, LocalRecordPurpose};
+use resource_types::{
+    DeviceId, FileImportId, LocalStoreId, ObjectWorkId, OperationId, RetentionRootId, UserId,
+};
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn installation_locator_has_one_purpose_bound_schema_one_encoding() {
+    let value = LocalInstallationV1 {
+        store: LocalStoreId::from_bytes([0x41; 32]),
+    };
+    let expected = hex::decode(concat!(
+        "8301581e7265736f757263652d6c6f63616c2d696e7374616c6c6174696f6e2d7631",
+        "58204141414141414141414141414141414141414141414141414141414141414141"
+    ))
+    .unwrap();
+    assert_eq!(value.to_canonical_bytes(), expected);
+    assert_eq!(
+        LocalInstallationV1::from_canonical_bytes(&expected),
+        Ok(value)
+    );
+    for end in 0..expected.len() {
+        assert!(LocalInstallationV1::from_canonical_bytes(&expected[..end]).is_err());
+    }
+    for fault in 0..6 {
+        let mut bytes = expected.clone();
+        match fault {
+            0 => bytes[0] = 0x84,
+            1 => bytes[1] = 2,
+            2 => bytes[4] ^= 1,
+            3 => bytes.push(0),
+            4 => bytes.insert(1, 0x18),
+            _ => bytes[35] = 31,
+        }
+        assert!(LocalInstallationV1::from_canonical_bytes(&bytes).is_err());
+    }
+}
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]

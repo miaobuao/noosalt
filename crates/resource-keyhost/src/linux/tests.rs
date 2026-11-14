@@ -127,7 +127,10 @@ fn isolated_provider_worker() {
     let password = password();
     let provider = Provider::start(&connection, &root, &password, 0);
     let database = root.join("repository.sqlite");
-    let reservation = SqliteRepository::reserve_create(&database).unwrap();
+    let mut reservation = SqliteRepository::reserve_create(&database).unwrap();
+    assert_eq!(reservation.installation_id(), Ok(None));
+    reservation.bind_installation(STORE).unwrap();
+    assert_eq!(reservation.installation_id(), Ok(Some(STORE)));
     let output = Command::new("dbus-run-session")
         .arg("--")
         .arg(std::env::current_exe().unwrap())
@@ -369,10 +372,11 @@ fn isolated_provider_worker() {
         ],
     );
     let provider = Provider::start(&connection, &root, &password, 1);
-    let protected = host
-        .provision(STORE, NONINTERACTIVE, &mut NeverEntropy)
-        .unwrap();
-    let mut resource = ResourceHost::new(SqliteRepository::open(&database).unwrap(), STORE);
+    let mut repository = SqliteRepository::open(&database).unwrap();
+    let store = repository.installation_id().unwrap().unwrap();
+    assert_eq!(store, STORE);
+    let protected = host.unseal(store, NONINTERACTIVE).unwrap();
+    let mut resource = ResourceHost::new(repository, store);
     let attempt = resource.begin_unlock(subject).unwrap();
     resource
         .complete_protected_local_unlock(attempt, protected, &mut Entropy(0xc0))
