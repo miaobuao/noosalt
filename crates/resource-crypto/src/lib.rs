@@ -23,7 +23,10 @@ pub use hpke::{
 };
 pub use index::{ChunkFingerprint, DomainIndexKey};
 pub use local::{LocalStoreKey, open_local_record, seal_local_record};
-pub use metadata::{open_fact_metadata, seal_fact_metadata};
+pub use metadata::{
+    open_fact_metadata, open_signed_fact_metadata, seal_fact_metadata, sign_fact_envelope,
+    verify_fact_envelope,
+};
 pub use object::{
     AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object, seal_object,
 };

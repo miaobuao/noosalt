@@ -3,8 +3,8 @@
 use crate::cipher::{CipherProfile, ObjectNonce};
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{
-    AccessDomainId, CanonicalSet, DeviceRef, DomainControlId, FactId, ProtocolProfileId,
-    ResourceId, ResourceKind,
+    AccessDomainId, CanonicalSet, DeviceRef, DomainControlId, Ed25519Signature, FactId,
+    ProtocolProfileId, ResourceId, ResourceKind,
 };
 
 /// Determined before encryption; neither a plaintext ID nor a final fact ID.
@@ -115,6 +115,30 @@ impl WireValue for EncryptedFactMetadataV1 {
         Ok(Self {
             header,
             ciphertext: ciphertext.to_vec(),
+        })
+    }
+}
+
+/// Original author envelope. Canonical decoding verifies only structure, not
+/// signature, phase material, private metadata or resource qualification.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SignedFactEnvelopeV1 {
+    pub encrypted: EncryptedFactMetadataV1,
+    pub signature: Ed25519Signature,
+}
+
+impl WireValue for SignedFactEnvelopeV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.encrypted.encode(encoder);
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            encrypted: EncryptedFactMetadataV1::decode(decoder)?,
+            signature: Ed25519Signature::decode(decoder)?,
         })
     }
 }

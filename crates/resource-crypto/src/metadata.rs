@@ -3,11 +3,16 @@ use chacha20poly1305::{Tag, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use resource_types::cipher::{CipherProfile, ObjectNonce};
 use resource_types::codec::WireValue;
-use resource_types::fact::{EncryptedFactMetadataV1, FactCipherHeaderV1, FactContextV1};
+use resource_types::fact::{
+    EncryptedFactMetadataV1, FactCipherHeaderV1, FactContextV1, SignedFactEnvelopeV1,
+};
 use sha2::Sha256;
 use zeroize::Zeroizing;
 
-use crate::{AeadOpenedPlaintext, CryptoError, EntropySource, PhaseSecret};
+use crate::{
+    AeadOpenedPlaintext, CryptoError, DeviceSigner, DeviceSigningPurpose, EntropySource,
+    PhaseSecret, SigningDomain, verify_ed25519_signature,
+};
 
 fn metadata_key(secret: &PhaseSecret, context: &FactContextV1) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0; 32]);
@@ -76,4 +81,57 @@ pub fn open_fact_metadata(
         )
         .map_err(|_| CryptoError::AuthenticationFailed)?;
     Ok(AeadOpenedPlaintext(plaintext))
+}
+
+/// Bind the original author to the complete canonical header and ciphertext.
+/// A signature establishes neither identity registration nor write authority.
+/// Existing signed originals must be forwarded and retried without this call.
+pub fn sign_fact_envelope(
+    encrypted: EncryptedFactMetadataV1,
+    signer: &impl DeviceSigner,
+) -> Result<SignedFactEnvelopeV1, CryptoError> {
+    if encrypted.header.context.author.subject.device != signer.device_id() {
+        return Err(CryptoError::SigningKeyMismatch);
+    }
+    encrypted
+        .validate()
+        .map_err(|_| CryptoError::InvalidCipherObject)?;
+    let signature = signer.sign_device(
+        DeviceSigningPurpose::ContentFact,
+        &encrypted.to_canonical_bytes(),
+    )?;
+    Ok(SignedFactEnvelopeV1 {
+        encrypted,
+        signature,
+    })
+}
+
+/// Verify public original bytes before decrypting or interpreting the payload.
+/// The kernel must still qualify this claimed key and historical identity cut.
+pub fn verify_fact_envelope(envelope: &SignedFactEnvelopeV1) -> Result<(), CryptoError> {
+    envelope
+        .encrypted
+        .validate()
+        .map_err(|_| CryptoError::InvalidCipherObject)?;
+    verify_ed25519_signature(
+        envelope
+            .encrypted
+            .header
+            .context
+            .author
+            .subject
+            .device
+            .as_bytes(),
+        SigningDomain::ContentFact,
+        &envelope.encrypted.to_canonical_bytes(),
+        &envelope.signature,
+    )
+}
+
+pub fn open_signed_fact_metadata(
+    secret: &PhaseSecret,
+    envelope: &SignedFactEnvelopeV1,
+) -> Result<AeadOpenedPlaintext, CryptoError> {
+    verify_fact_envelope(envelope)?;
+    open_fact_metadata(secret, &envelope.encrypted)
 }
