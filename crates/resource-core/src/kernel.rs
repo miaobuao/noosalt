@@ -9,7 +9,9 @@ use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserCo
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
-use crate::files::{OpenedResourceFact, ResourceHistory, ValidatedResourceFact};
+use crate::files::{
+    OpenedResourceFact, ResourceHistory, ResourceHistoryBasis, ValidatedResourceFact,
+};
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
@@ -359,9 +361,13 @@ impl Kernel {
             return Err(RuleError::ClosedPhase);
         }
         let validated = self.files.validate(fact, &authorization)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
         self.files.validate_current_ancestry(
             fact,
-            authority.seal_basis(authority.current_control()?, fact.body().resource)?,
+            ResourceHistoryBasis::settled(
+                authority.seal_basis(authority.current_control()?, fact.body().resource)?,
+                &current_author,
+            ),
         )?;
         Ok(validated)
     }

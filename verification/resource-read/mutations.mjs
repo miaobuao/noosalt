@@ -1,6 +1,12 @@
 const gates = /Invariant (ThreeIndependentEvidenceGates|HotFragmentRequiresOriginalLease|LastReadMatchesOracle) is violated(?:\.| by the initial state:)/;
 
 export const modelMutations = [
+  { name: 'read-ignore-unconfirmed-author',
+    before: 'Eligible(fact) == Trusted(fact) \\/ (FactPhase(fact) = ReadPhase /\\ AuthorActive(fact))',
+    after: 'Eligible(fact) == Trusted(fact) \\/ FactPhase(fact) = ReadPhase', violation: gates },
+  { name: 'read-revoke-verified-author-history',
+    before: 'Eligible(fact) == Trusted(fact) \\/ (FactPhase(fact) = ReadPhase /\\ AuthorActive(fact))',
+    after: 'Eligible(fact) == (Trusted(fact) \\/ FactPhase(fact) = ReadPhase) /\\ AuthorActive(fact)', violation: gates },
   { name: 'intake-requires-completed-seal', before: 'IntakeScopeOK == ServiceOK',
     after: 'IntakeScopeOK == ServiceOK /\\ ReadyNow', violation: gates },
   { name: 'intake-ignores-source', before: 'IntakeFactOK == IntakeScopeOK /\\ Disclosed(Version)',

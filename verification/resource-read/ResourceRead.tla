@@ -14,6 +14,9 @@ EXTENDS Integers, FiniteSets
  Scenarios 5..13 hold Alice/1 (Bob/1 for 8/12) across one finite disturbance:
  new tip, fork, recovery, management freeze, identity change, lock/unlock,
  competing genesis binding, removal/rejoin, and a foreign Kernel instance.
+ Scenarios 14/15 retire a nonparticipant author while reading respectively
+ unconfirmed/explicitly resource-proven fact 3 in phase 3. Historical retention
+ and proof validation survive; only unconfirmed current eligibility is revoked.
 
  Proof kinds: exact current suffix, empty, first-only, wrong resource, second-
  only. Completion changes the valid suffix. Reads never complete anything.
@@ -37,11 +40,11 @@ vars == <<scenario, stage, haveB, firstReady, secondReady, material, change,
           haveHandle, handleGeneration, handleBinding, handleInstance, event, result, history,
           observation>>
 
-Scenarios == 0..13
+Scenarios == 0..15
 Kinds == 0..4
 Main == scenario <= 4
 Actor == CASE scenario \in {1, 4, 8, 12} -> 1 [] scenario = 2 -> 2 [] OTHER -> 0
-Version == CASE scenario <= 2 -> 0 [] scenario = 3 -> 3 [] OTHER -> 1
+Version == CASE scenario <= 2 -> 0 [] scenario \in {3, 14, 15} -> 3 [] OTHER -> 1
 Changed == change > 0
 Recovery == scenario = 7 /\ Changed
 Locked == scenario = 10 /\ change = 1
@@ -67,14 +70,15 @@ ScopeOK(kind) == ServiceOK /\ ProofScoped(kind) /\ TipCovered(kind) /\ PathShape
 FinalPhase == IF Recovery THEN 5 ELSE IF stage = 1 THEN 3 ELSE 4
 ReadPhase == FinalPhase
 FactPhase(fact) == IF fact = 0 THEN 1 ELSE 3
-Trusted(fact) == fact = 0 \/ (fact = 1 /\ ~Recovery)
-Eligible(fact) == Trusted(fact) \/ FactPhase(fact) = ReadPhase
+Trusted(fact) == fact = 0 \/ (fact = 1 /\ ~Recovery) \/ (fact = 3 /\ scenario = 15)
+AuthorActive(fact) == ~(scenario \in {14, 15} /\ Changed /\ fact = 3)
+Eligible(fact) == Trusted(fact) \/ (FactPhase(fact) = ReadPhase /\ AuthorActive(fact))
 OriginalReaders(fact) == IF fact = 0 THEN {0} ELSE {0, 1}
 Disclosed(fact) == Actor \in OriginalReaders(fact) \/ (Actor = 1 /\ firstReady)
 FileOK(kind) == ScopeOK(kind) /\ Eligible(Version) /\ Disclosed(Version)
 IntakeScopeOK == ServiceOK
 IntakeFactOK == IntakeScopeOK /\ Disclosed(Version)
-HistoryFacts == {fact \in (IF scenario = 3 THEN {0, 1, 3} ELSE {0, 1}) : Eligible(fact)}
+HistoryFacts == {fact \in (IF scenario \in {3, 14, 15} THEN {0, 1, 3} ELSE {0, 1}) : Eligible(fact)}
 HistoryOK(kind) == ScopeOK(kind) /\ (\A fact \in HistoryFacts : Disclosed(fact))
 SecretOK == ServiceOK /\ ReadyNow /\ ~Recovery /\ stage = 1 /\ Actor \in {0, 1}
 
@@ -98,13 +102,14 @@ ExpectedScope(kind) == ExpectedService /\ ~(scenario = 5 /\ change > 0) /\
       [] OTHER -> FALSE
 ExpectedFile(kind) == ExpectedScope(kind)
     /\ (CASE Version = 0 -> TRUE [] Version = 1 -> ~(scenario = 7 /\ change > 0)
-            [] OTHER -> stage = 1)
+            [] OTHER -> stage = 1 /\ ~(scenario = 14 /\ Changed))
     /\ (Actor = 0 \/ (Actor = 1 /\ (Version # 0 \/ firstReady)))
 ExpectedHistory(kind) == ExpectedScope(kind) /\ (Actor = 0 \/ (Actor = 1 /\ firstReady))
 ExpectedIntakeFact == ExpectedService
     /\ (Actor = 0 \/ (Actor = 1 /\ (Version # 0 \/ firstReady)))
 ExpectedHistoryFacts == IF scenario = 7 /\ change > 0 THEN {0}
-    ELSE IF scenario = 3 /\ stage = 1 THEN {0, 1, 3} ELSE {0, 1}
+    ELSE IF scenario \in {3, 14, 15} /\ stage = 1 /\ ~(scenario = 14 /\ Changed)
+        THEN {0, 1, 3} ELSE {0, 1}
 ExpectedFragment == haveHandle /\ ExpectedService
     /\ handleInstance = (IF scenario = 13 /\ change > 0 THEN 1 ELSE 0)
     /\ handleGeneration = <<stage, firstReady, secondReady,
@@ -119,7 +124,7 @@ Mask(facts) == IF facts = {} THEN 0 ELSE
             IN 2^f + Sum(s \ {f})
     IN Sum(facts)
 Retained == {0, 1} \cup (IF haveB THEN {2} ELSE {})
-    \cup (IF scenario = 3 THEN {3} ELSE {})
+    \cup (IF scenario \in {3, 14, 15} THEN {3} ELSE {})
     \cup (IF scenario = 11 /\ Changed THEN {4} ELSE {})
 AuthorityDelta == Bit(firstReady) + Bit(secondReady)
     + (IF scenario = 3 /\ stage = 2 THEN 1 ELSE 0)
@@ -129,7 +134,7 @@ Projection == <<stage, Mask(Retained), Bit(firstReady) + 2 * Bit(secondReady),
     Bit(material), change, Bit(~Frozen /\ ~Forked /\ CurrentMember), Bit(haveHandle), Bit(FragmentOK),
     result, history, AuthorityDelta>>
 
-Init == /\ scenario \in Scenarios /\ stage = (IF scenario = 3 THEN 1 ELSE 2)
+Init == /\ scenario \in Scenarios /\ stage = (IF scenario \in {3, 14, 15} THEN 1 ELSE 2)
     /\ haveB = FALSE /\ firstReady = FALSE /\ secondReady = FALSE
     /\ material = FALSE /\ change = 0 /\ haveHandle = FALSE
     /\ handleGeneration = <<0, FALSE, FALSE, 0>> /\ handleBinding = 0 /\ handleInstance = 0
@@ -164,13 +169,13 @@ Open(kind) == /\ kind \in (IF Main THEN Kinds ELSE {0})
     /\ UNCHANGED <<scenario, stage, haveB, firstReady, secondReady, material, change>>
     /\ event' = <<6, kind, 0, 0>> /\ result' = Bit(FileOK(kind))
     /\ history' = -1 /\ observation' = Projection'
-Fact(kind) == /\ Main /\ kind \in Kinds
+Fact(kind) == /\ (Main \/ scenario \in {14, 15}) /\ kind \in (IF Main THEN Kinds ELSE {0})
     /\ UNCHANGED <<scenario, stage, haveB, firstReady, secondReady, material,
         change, haveHandle, handleGeneration, handleBinding, handleInstance>>
     /\ event' = <<7, kind, 0, 0>>
     /\ result' = 2 * Bit(ScopeOK(kind)) + Bit(FileOK(kind))
     /\ history' = -1 /\ observation' = Projection'
-History(kind) == /\ Main /\ kind \in Kinds
+History(kind) == /\ (Main \/ scenario \in {14, 15}) /\ kind \in (IF Main THEN Kinds ELSE {0})
     /\ UNCHANGED <<scenario, stage, haveB, firstReady, secondReady, material,
         change, haveHandle, handleGeneration, handleBinding, handleInstance>>
     /\ event' = <<8, kind, 0, 0>> /\ result' = Bit(HistoryOK(kind))

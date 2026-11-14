@@ -4,10 +4,10 @@ use std::sync::Arc;
 use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId};
 
 use crate::RuleError;
-use crate::authority::{SealBasis, WriterAuthorization};
+use crate::authority::WriterAuthorization;
 
 use super::directory::EntryLineage;
-use super::{OpenedResourceFact, ResourceMetadata};
+use super::{OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
 
 mod seal;
 pub(crate) use seal::ValidatedResourcePath;
@@ -164,7 +164,7 @@ impl ResourceHistory {
     pub(crate) fn validate_current_ancestry(
         &self,
         fact: &OpenedResourceFact,
-        basis: SealBasis<'_>,
+        basis: ResourceHistoryBasis<'_>,
     ) -> Result<(), RuleError> {
         if fact.body().domain != basis.domain || fact.body().resource != basis.resource {
             return Err(RuleError::WrongScope);
@@ -175,11 +175,11 @@ impl ResourceHistory {
         let mut pending = fact.body().parents.as_slice().to_vec();
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) || basis.is_confirmed(&id) {
+            if !visited.insert(id) || basis.is_verified(&id) {
                 continue;
             }
             let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
-            if !basis.policies.contains(&previous.body().policy) {
+            if !self.eligible(&id, &basis) {
                 return Err(RuleError::ClosedPhase);
             }
             pending.extend(previous.body().parents.as_slice());

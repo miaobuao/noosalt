@@ -2,6 +2,10 @@ use super::*;
 use crate::authority::TestSealBasis;
 use crate::files::history::test_support::{policy, retain, template};
 
+fn all_current(_: crate::Subject) -> bool {
+    true
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versions() {
@@ -23,7 +27,12 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         policies,
         sealed,
     );
-    let basis = evidence.basis().into();
+    let author_visits = std::cell::Cell::new(0);
+    let current_author = |_| {
+        author_visits.set(author_visits.get() + 1);
+        true
+    };
+    let basis = ResourceHistoryBasis::settled(evidence.basis(), &current_author);
     history.eligibility_visits.set(0);
     for _ in 0..100 {
         assert_eq!(
@@ -32,6 +41,7 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         );
     }
     assert_eq!(history.eligibility_visits.get(), 200);
+    assert_eq!(author_visits.get(), 100);
 
     let sealed = BTreeSet::from([root, selected]);
     let evidence = TestSealBasis::new(
@@ -42,13 +52,15 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         BTreeSet::from([policy(0)]),
         sealed,
     );
-    let basis = evidence.basis().into();
+    let basis = ResourceHistoryBasis::settled(evidence.basis(), &current_author);
     history.eligibility_visits.set(0);
+    author_visits.set(0);
     assert_eq!(
         history.qualify_resource_fact(selected, &basis).map(|_| ()),
         Ok(())
     );
     assert_eq!(history.eligibility_visits.get(), 1);
+    assert_eq!(author_visits.get(), 0);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -72,7 +84,7 @@ fn exact_qualification_and_ordering_share_phase_genesis_and_causal_closure_rules
         policies,
         sealed,
     );
-    let basis = || evidence.basis().into();
+    let basis = || ResourceHistoryBasis::settled(evidence.basis(), &all_current);
     let ordered = history.linear_history(template.resource, basis()).unwrap();
     assert_eq!(ordered.versions(), [root, legal]);
     for id in [root, excluded, legal, smuggled, descendant, competitor] {
@@ -102,20 +114,33 @@ fn a_verified_resource_basis_cannot_qualify_another_resource_in_the_same_phase()
     );
     assert_eq!(
         history
-            .qualify_resource_fact(first_root, &evidence.basis().into())
+            .qualify_resource_fact(
+                first_root,
+                &ResourceHistoryBasis::settled(evidence.basis(), &all_current)
+            )
             .map(|_| ()),
         Ok(())
     );
     assert_eq!(
-        history.qualify_resource_fact(second_root, &evidence.basis().into()),
+        history.qualify_resource_fact(
+            second_root,
+            &ResourceHistoryBasis::settled(evidence.basis(), &all_current)
+        ),
         Err(RuleError::WrongScope)
     );
     assert_eq!(
-        history.ordered_history(second.resource, ResourceKind::File, evidence.basis().into()),
+        history.ordered_history(
+            second.resource,
+            ResourceKind::File,
+            ResourceHistoryBasis::settled(evidence.basis(), &all_current)
+        ),
         Err(RuleError::WrongScope)
     );
     assert_eq!(
-        history.validate_current_ancestry(history.fact(second_root).unwrap(), evidence.basis()),
+        history.validate_current_ancestry(
+            history.fact(second_root).unwrap(),
+            ResourceHistoryBasis::settled(evidence.basis(), &all_current)
+        ),
         Err(RuleError::WrongScope)
     );
 }

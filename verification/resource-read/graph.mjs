@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 
 export { encodeTraces } from '../seal/trace-graph.mjs';
-export const scenarioCount = 14;
+export const scenarioCount = 16;
 export const actions = ['initial', 'retain-b', 'advance', 'cache-material', 'finish-first',
   'finish-second', 'open', 'fact', 'history', 'fragment', 'disturb', 'unlock', 'secret', 'intake'];
 
@@ -64,6 +64,12 @@ export function checkCoverage(traces) {
     intakeCanPreserveClosedCandidate: outcome(3, 13, 0, 3, (o) => o[0] === 2),
     completedSourceGrantAuthorizesIntake: outcome(1, 13, 0, 3, (o) => o[2] === 1),
     intakeCannotReuseRemovedAdmission: outcome(12, 13, 0, 0, (o) => o[4] === 1),
+    currentUnconfirmedAuthorReads: outcome(14, 7, 0, 3, (o) => o[4] === 0),
+    retiredUnconfirmedAuthorCannotReopen: outcome(14, 7, 0, 2, (o) => o[4] === 1),
+    retiredCandidateRemainsRetained: outcome(14, 13, 0, 3, (o) => o[4] === 1 && o[1] === 11),
+    retiredCandidateExcludedFromHistory: outcome(14, 8, 0, 1, (o, to) => o[4] === 1 && to[9] === 3),
+    verifiedRetiredAuthorStillReads: outcome(15, 7, 0, 3, (o) => o[4] === 1),
+    verifiedRetiredAuthorStillContributesToHistory: outcome(15, 8, 0, 1, (o, to) => o[4] === 1 && to[9] === 11),
     everyDisturbanceInvalidatesOldFragments: Array.from({ length: 9 }, (_, i) => i + 5)
       .every((scenario) => outcome(scenario, 9, 0, 0, (o) => o[4] === 1 && o[6] === 1)),
     oldProofsDoNotFollowNewTip: outcome(5, 6, 0, 0, (o) => o[4] === 1),

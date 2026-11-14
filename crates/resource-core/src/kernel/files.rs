@@ -6,7 +6,8 @@ use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FactId, ResourceKind, ResourceRef};
 
 use crate::files::{
-    FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceMetadata,
+    FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceHistoryBasis,
+    ResourceMetadata,
 };
 use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
 
@@ -199,6 +200,7 @@ impl Kernel {
             return Err(RuleError::WrongResourceKind);
         };
         let authority = self.authority(fixed.domain)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
         // An exact self-admitted genesis is an idempotent retry, not a second
         // creation. Other genesis candidates must still pass the normal gate.
         if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
@@ -212,7 +214,10 @@ impl Kernel {
                     parents: fixed.parents.clone(),
                     version: version.clone(),
                 },
-                authority.seal_basis(authority.current_control()?, fixed.resource)?,
+                ResourceHistoryBasis::settled(
+                    authority.seal_basis(authority.current_control()?, fixed.resource)?,
+                    &current_author,
+                ),
             )?;
         }
         Ok(())
@@ -230,8 +235,14 @@ impl Kernel {
         authority.can_edit(caller.subject.user)?;
         let policy = authority.current_control()?;
         let author = self.current_subject(caller.subject)?.reference();
-        self.files
-            .validate_file_proposal(proposal, authority.seal_basis(policy, target.resource)?)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        self.files.validate_file_proposal(
+            proposal,
+            ResourceHistoryBasis::settled(
+                authority.seal_basis(policy, target.resource)?,
+                &current_author,
+            ),
+        )?;
         Ok(FileWritePlan {
             fact: ResourceFact {
                 domain: target.domain,

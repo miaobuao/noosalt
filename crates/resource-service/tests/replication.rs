@@ -737,8 +737,12 @@ fn a_current_forwarder_delivers_a_confirmed_retired_authors_original_to_a_partia
     let mut receiver =
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0xf2)).unwrap();
     let fact = file(sender.kernel().unwrap(), &bob, vec![], 1);
+    let unconfirmed = file(sender.kernel().unwrap(), &bob, vec![fact.id()], 2);
     sender
         .retain_history_candidate(fact.original(), &mut Entropy(0x70))
+        .unwrap();
+    sender
+        .retain_history_candidate(unconfirmed.original(), &mut Entropy(0x70))
         .unwrap();
     let index = seal_index(sender.kernel().unwrap(), vec![fact.id()]);
     let record = domain_record(
@@ -833,8 +837,38 @@ fn a_current_forwarder_delivers_a_confirmed_retired_authors_original_to_a_partia
         .unwrap();
     assert_eq!(original, fact.original());
     assert_eq!(
+        sender
+            .kernel()
+            .unwrap()
+            .replica_fact(&view, &out.0, unconfirmed.id()),
+        Err(RuleError::NotAuthorized)
+    );
+    assert_eq!(
         receive(&mut receiver, &intake, &incoming, original),
         Ok(fact.id())
+    );
+    // Even if a forwarding peer ignores its own output gate, retaining an
+    // original cannot promote its retired, unconfirmed author to current state.
+    receive(&mut receiver, &intake, &incoming, unconfirmed.original()).unwrap();
+    let proofs = [(control, index.prove(RESOURCE))];
+    let partial = receiver
+        .kernel()
+        .unwrap()
+        .open_replica_view(&incoming.1, &incoming.0, target(), &proofs)
+        .unwrap();
+    assert_eq!(
+        receiver
+            .kernel()
+            .unwrap()
+            .replica_fact(&partial, &incoming.0, fact.id()),
+        Ok(fact.original())
+    );
+    assert_eq!(
+        receiver
+            .kernel()
+            .unwrap()
+            .replica_inventory(&partial, &incoming.0, ResourceKind::File),
+        Ok(CanonicalSet::new(vec![fact.id()]))
     );
     receiver
         .finish_domain(DOMAIN, control, &index, &mut Entropy(0x74))
@@ -846,5 +880,39 @@ fn a_current_forwarder_delivers_a_confirmed_retired_authors_original_to_a_partia
             .authority(DOMAIN)
             .unwrap()
             .is_confirmed(fact.id())
+    );
+    let recovered = ResourceSession::open(
+        receiver.into_repository(),
+        STORE,
+        store_key(),
+        &mut Entropy(0xf3),
+    )
+    .unwrap();
+    assert_eq!(recovered.kernel().unwrap().retained_fact_count(), 2);
+    let reader = recovered
+        .kernel()
+        .unwrap()
+        .open_read(
+            &carol.caller(recovered.kernel().unwrap()),
+            DOMAIN,
+            RESOURCE,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        recovered
+            .kernel()
+            .unwrap()
+            .file_history(&reader)
+            .unwrap()
+            .versions(),
+        &[fact.id()]
+    );
+    assert_eq!(
+        recovered
+            .kernel()
+            .unwrap()
+            .read_fact(&reader, unconfirmed.id()),
+        Err(RuleError::ClosedPhase)
     );
 }

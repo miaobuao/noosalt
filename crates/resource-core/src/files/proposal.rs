@@ -1,10 +1,10 @@
 use resource_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceRef};
 
 use crate::RuleError;
-use crate::authority::SealBasis;
 
 use super::{
-    FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceMetadata,
+    FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceHistoryBasis,
+    ResourceMetadata,
 };
 
 /// A product service resolves user intent into explicit metadata. This proposal
@@ -21,7 +21,7 @@ impl ResourceHistory {
     pub(crate) fn validate_file_proposal(
         &self,
         proposal: &FileVersionProposal,
-        basis: SealBasis<'_>,
+        basis: ResourceHistoryBasis<'_>,
     ) -> Result<(), RuleError> {
         if proposal.target.domain != basis.domain || proposal.target.resource != basis.resource {
             return Err(RuleError::WrongScope);
@@ -39,7 +39,7 @@ impl ResourceHistory {
                 Err(RuleError::InvalidResourceMetadata)
             };
         }
-        let history = self.linear_history(proposal.target.resource, basis.into())?;
+        let history = self.linear_history(proposal.target.resource, basis)?;
         for parent in proposal.parents.as_slice() {
             let previous = self.proposal_source(proposal.target, *parent, &history)?;
             if previous.body().profile != proposal.profile {

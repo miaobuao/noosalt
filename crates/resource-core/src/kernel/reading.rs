@@ -46,15 +46,17 @@ impl ReadHandle {
     fn basis<'a>(
         &'a self,
         authority: &'a Authority,
+        current_author: &'a dyn Fn(Subject) -> bool,
     ) -> Result<ResourceHistoryBasis<'a>, RuleError> {
         match &self.history {
             ReadBasis::Settled(policy) => {
                 if authority.current_control()? != *policy {
                     return Err(RuleError::StaleGeneration);
                 }
-                Ok(authority
-                    .seal_basis(*policy, self.qualification.resource)?
-                    .into())
+                Ok(ResourceHistoryBasis::settled(
+                    authority.seal_basis(*policy, self.qualification.resource)?,
+                    current_author,
+                ))
             }
             ReadBasis::Path(path) => {
                 let head = authority.qualified_head()?;
@@ -65,6 +67,7 @@ impl ReadHandle {
                     authority.seal_basis(path.base(), self.qualification.resource)?,
                     head.resource_scope(self.qualification.resource),
                     path,
+                    current_author,
                 )
             }
         }
@@ -137,9 +140,10 @@ impl Kernel {
         id: FactId,
     ) -> Result<&OpenedResourceFact, RuleError> {
         let authority = self.check_read_handle(handle)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
         let fact = self
             .files
-            .qualify_resource_fact(id, &handle.basis(authority)?)?;
+            .qualify_resource_fact(id, &handle.basis(authority, &current_author)?)?;
         authority.can_disclose_source(handle.qualification.caller.user, fact.body().policy)?;
         Ok(fact)
     }
@@ -164,10 +168,11 @@ impl Kernel {
         kind: ResourceKind,
     ) -> Result<Vec<FactId>, RuleError> {
         let authority = self.check_read_handle(handle)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
         let history = self.files.ordered_history(
             handle.qualification.resource,
             kind,
-            handle.basis(authority)?,
+            handle.basis(authority, &current_author)?,
         )?;
         // Filtering an unreadable operation (including a removal) would
         // fabricate a different resource state. Every contributor must pass.

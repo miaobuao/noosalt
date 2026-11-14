@@ -612,3 +612,141 @@ fn a_current_member_can_forward_a_retired_authors_confirmed_original_without_res
         Ok(CanonicalSet::new(vec![fact.id()]))
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn retirement_preserves_unconfirmed_originals_but_never_reopens_them_as_current_history() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let carol = Actor::new(50);
+    for arrive_before_retirement in [false, true] {
+        let (mut kernel, manager) = setup_ready(&[&alice, &bob, &carol]);
+        for (actor, role, nonce) in [(&bob, Role::Editor, 0x60), (&carol, Role::Viewer, 0x61)] {
+            let record = domain_record(
+                &kernel,
+                &alice,
+                &alice,
+                &manager,
+                DomainChange::SetMember {
+                    user: actor.user,
+                    role: Some(role),
+                },
+                vec![],
+                nonce,
+            );
+            apply_domain(&mut kernel, &record);
+        }
+        make_ready(&mut kernel, &alice, &manager, vec![]);
+        let root = file(&kernel, &alice, vec![], 1);
+        kernel.retain_history_candidate(&root).unwrap();
+        let index = seal_facts(&[&root]);
+        let seal = domain_record_with_seal(
+            &kernel,
+            &alice,
+            &alice,
+            &manager,
+            DomainChange::Seal,
+            &index,
+            0x62,
+        );
+        apply_sealed_domain(&mut kernel, &seal, &index);
+        let offline = file(&kernel, &bob, vec![root.id()], 2);
+        let descendant = file(&kernel, &alice, vec![offline.id()], 3);
+        let concurrent = file(&kernel, &alice, vec![root.id()], 4);
+        let local = kernel.open_local_work(&bob.caller(&kernel)).unwrap();
+        kernel.preserve_work(&local, &offline).unwrap();
+        let alice_work = kernel.open_local_work(&alice.caller(&kernel)).unwrap();
+        kernel.preserve_work(&alice_work, &descendant).unwrap();
+        if arrive_before_retirement {
+            kernel.retain_history_candidate(&offline).unwrap();
+            kernel.retain_history_candidate(&descendant).unwrap();
+        }
+        let next = DeviceSigningKey::generate(&mut Entropy(0x80)).unwrap();
+        let next_manager =
+            ManagementSigningKey::generate(ControlScope::User(bob.user), &mut Entropy(0x81))
+                .unwrap();
+        let retirement = user_record(
+            &bob,
+            bob.genesis.id(),
+            DeviceChanges {
+                enroll: vec![registration(bob.user, &next, 0x82)],
+                retire: CanonicalSet::new(vec![bob.subject().device]),
+                next_manager: Some(
+                    Appointment::new(
+                        1,
+                        Subject {
+                            user: bob.user,
+                            device: next.device_id(),
+                        },
+                        &next_manager,
+                    )
+                    .unwrap(),
+                ),
+            },
+            0x83,
+        );
+        kernel.observe_user(&retirement).unwrap();
+        for fact in [&offline, &descendant, &concurrent] {
+            kernel.retain_history_candidate(fact).unwrap();
+        }
+        assert_eq!(kernel.work(&local, offline.id()), Ok(&offline));
+        assert_eq!(
+            kernel.work_disposition(&local, offline.id()),
+            Ok(WorkDisposition::LocalOnly)
+        );
+        assert_eq!(kernel.work(&alice_work, descendant.id()), Ok(&descendant));
+        assert_eq!(
+            kernel.work_disposition(&alice_work, descendant.id()),
+            Ok(WorkDisposition::NeedsRepublication)
+        );
+        assert!(matches!(
+            kernel.plan_file_version(
+                &alice.caller(&kernel),
+                &resource_core::files::FileVersionProposal {
+                    target: TARGET,
+                    profile: PROFILE,
+                    parents: CanonicalSet::new(vec![offline.id()]),
+                    version: file_version(&concurrent).clone(),
+                }
+            ),
+            Err(RuleError::ClosedPhase)
+        ));
+        let reader = kernel
+            .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE, &[])
+            .unwrap();
+        assert_eq!(
+            kernel.file_history(&reader).unwrap().versions(),
+            &[root.id(), concurrent.id()]
+        );
+        let (connection, session) =
+            device_session(&kernel, &alice, &carol, &mut Entropy(0x90)).unwrap();
+        let view = kernel
+            .open_replica_view(&session, &connection, TARGET, &[])
+            .unwrap();
+        for fact in [&offline, &descendant] {
+            assert_eq!(
+                kernel.read_fact(&reader, fact.id()),
+                Err(RuleError::ClosedPhase)
+            );
+            assert_eq!(
+                kernel.replica_fact(&view, &connection, fact.id()),
+                Err(RuleError::NotAuthorized)
+            );
+            assert!(matches!(
+                kernel.open_file_read(
+                    &alice.caller(&kernel),
+                    FileReadRequest {
+                        target: TARGET,
+                        version: fact.id(),
+                        proofs: &[],
+                    }
+                ),
+                Err(RuleError::ClosedPhase)
+            ));
+        }
+        assert_eq!(
+            kernel.replica_inventory(&view, &connection, ResourceKind::File),
+            Ok(CanonicalSet::new(vec![root.id(), concurrent.id()]))
+        );
+    }
+}

@@ -22,10 +22,17 @@ mod support;
 use support::*;
 
 const OTHER: ResourceId = ResourceId::from_bytes([0xb1; 32]);
-const SCENARIOS: usize = 14;
+const SCENARIOS: usize = 16;
 type Event = [i64; 4];
 type Observation = [i64; 11];
 type SealedControl = (ControlRecord<DomainProposal>, HistorySealIndex);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AuthorCase {
+    Original,
+    Unconfirmed,
+    Proven,
+}
 
 struct Case {
     genesis: DomainGenesis,
@@ -40,16 +47,45 @@ struct Case {
     freeze: ControlRecord<DeviceChanges>,
     enrollment: ControlRecord<DeviceChanges>,
     rejoin: [ControlRecord<DomainProposal>; 2],
+    author_enrollment: Option<ControlRecord<DeviceChanges>>,
+    author_retirement: Option<ControlRecord<DeviceChanges>>,
 }
 
 impl Case {
-    fn new(actors: &[Actor; 3]) -> Self {
+    fn new(actors: &[Actor; 3], author_case: AuthorCase) -> Self {
         let [owner, member, newcomer] = actors;
         let manager = fresh_manager(0xe0);
         let mut remote = Kernel::new(&mut Entropy(0xf0)).unwrap();
         for actor in actors {
             remote.add_identity(actor.identity()).unwrap();
         }
+        let extra = DeviceSigningKey::generate(&mut Entropy(0x88)).unwrap();
+        let author_enrollment = (author_case != AuthorCase::Original).then(|| {
+            let enrollment = user_record(
+                member,
+                member.genesis.id(),
+                DeviceChanges {
+                    enroll: vec![registration(member.user, &extra, 0x89)],
+                    retire: CanonicalSet::new(vec![]),
+                    next_manager: None,
+                },
+                0x8a,
+            );
+            remote.observe_user(&enrollment).unwrap();
+            enrollment
+        });
+        let author_retirement = author_enrollment.as_ref().map(|enrollment| {
+            user_record(
+                member,
+                UserControlId::from_object_id(enrollment.object_id()),
+                DeviceChanges {
+                    enroll: vec![],
+                    retire: CanonicalSet::new(vec![extra.device_id()]),
+                    next_manager: None,
+                },
+                0x8b,
+            )
+        });
         let genesis = DomainGenesis::sign(
             DOMAIN,
             owner.reference(&remote),
@@ -76,7 +112,11 @@ impl Case {
             &manager,
             DomainChange::SetMember {
                 user: member.user,
-                role: Some(Role::Viewer),
+                role: Some(if author_case == AuthorCase::Original {
+                    Role::Viewer
+                } else {
+                    Role::Editor
+                }),
             },
             &member_index,
             0x41,
@@ -85,7 +125,17 @@ impl Case {
         let current = rotation(&mut remote, owner, &manager);
         assert_eq!(remote.authority(DOMAIN).unwrap().current_phase(), Ok(3));
         let next = file(&remote, owner, vec![root.id()], 2);
-        let unsealed = file(&remote, owner, vec![root.id()], 3);
+        let mut unsealed = file(&remote, owner, vec![root.id()], 3);
+        if author_case != AuthorCase::Original {
+            let mut body = unsealed.body().clone();
+            body.author = remote
+                .identity(member.user)
+                .unwrap()
+                .current_device(extra.device_id())
+                .unwrap()
+                .reference();
+            unsealed = seal_fact(&remote, owner, body, &extra);
+        }
         let other = resource_fact(&remote, owner, OTHER, vec![], root.body().metadata.clone());
         let competitor = file(&remote, owner, vec![], 4);
         let grant = remote
@@ -105,7 +155,11 @@ impl Case {
                 &mut Entropy(0x43),
             )
             .unwrap();
-        let first_index = seal_facts(&[&next, &other]);
+        let first_index = if author_case == AuthorCase::Proven {
+            seal_facts(&[&next, &other, &unsealed])
+        } else {
+            seal_facts(&[&next, &other])
+        };
         let first = domain_record_with_seal(
             &remote,
             owner,
@@ -117,7 +171,7 @@ impl Case {
             &first_index,
             0x44,
         );
-        for fact in [&next, &other] {
+        for fact in [&next, &other, &unsealed] {
             remote.retain_history_candidate(fact).unwrap();
         }
         apply_sealed_domain(&mut remote, &first, &first_index);
@@ -222,6 +276,8 @@ impl Case {
             freeze,
             enrollment,
             rejoin: [removal, readd],
+            author_enrollment,
+            author_retirement,
         };
         let pending = case.base_kernel(actors, 0, 0xf0);
         case.recovery = Some(recovery(
@@ -239,6 +295,9 @@ impl Case {
         for actor in actors {
             kernel.add_identity(actor.identity()).unwrap();
         }
+        if let Some(enrollment) = &self.author_enrollment {
+            kernel.observe_user(enrollment).unwrap();
+        }
         kernel
             .create_domain(&actors[0].caller(&kernel), &self.genesis)
             .unwrap();
@@ -248,11 +307,11 @@ impl Case {
             apply_sealed_domain(&mut kernel, record, index);
         }
         kernel.retain_history_candidate(&self.facts[1]).unwrap();
-        if scenario == 3 {
+        if matches!(scenario, 3 | 14 | 15) {
             kernel.retain_history_candidate(&self.facts[3]).unwrap();
         }
         kernel.observe_domain(DOMAIN, &self.records[0]).unwrap();
-        if scenario != 3 {
+        if !matches!(scenario, 3 | 14 | 15) {
             kernel.observe_domain(DOMAIN, &self.records[1]).unwrap();
         }
         kernel
@@ -377,7 +436,11 @@ impl Replay {
             kernel,
             caller,
             scenario,
-            stage: if scenario == 3 { 1 } else { 2 },
+            stage: if matches!(scenario, 3 | 14 | 15) {
+                1
+            } else {
+                2
+            },
             change: 0,
             material: false,
             handle: None,
@@ -706,6 +769,11 @@ impl Replay {
                 self.kernel = case.base_kernel(actors, self.scenario, 0xef);
                 self.caller = actors[0].caller(&self.kernel);
             }
+            14 | 15 => {
+                self.kernel
+                    .observe_user(case.author_retirement.as_ref().unwrap())
+                    .unwrap();
+            }
             _ => unreachable!("no disturbance"),
         }
     }
@@ -801,7 +869,7 @@ fn actor(scenario: usize) -> usize {
 fn version(scenario: usize) -> usize {
     match scenario {
         0..=2 => 0,
-        3 => 3,
+        3 | 14 | 15 => 3,
         _ => 1,
     }
 }
@@ -849,7 +917,13 @@ fn replays_tlc_resource_read_graph() {
     let path = std::env::var_os("NOOSALT_RESOURCE_READ_TRACES")
         .expect("missing TLC resource-read artifact");
     let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
-    let case = Case::new(&actors);
+    let cases = [
+        AuthorCase::Original,
+        AuthorCase::Unconfirmed,
+        AuthorCase::Proven,
+    ]
+    .map(|author_case| Case::new(&actors, author_case));
+    let mut case = &cases[0];
     let mut replay = None;
     let mut resets = 0;
     let mut steps = 0;
@@ -864,19 +938,21 @@ fn replays_tlc_resource_read_graph() {
         let event = tuple::<4>(event);
         if event[0] == 0 {
             assert_eq!(event[2..], [0, 0], "unknown initial read payload");
-            replay = Some(Replay::new(&case, &actors, argument(event[1], SCENARIOS)));
+            let scenario = argument(event[1], SCENARIOS);
+            case = &cases[if scenario >= 14 { scenario - 13 } else { 0 }];
+            replay = Some(Replay::new(case, &actors, scenario));
             resets += 1;
         } else {
             replay
                 .as_mut()
                 .expect("resource-read trace without initial state")
-                .apply(&case, &actors, event, line + 1);
+                .apply(case, &actors, event, line + 1);
             steps += 1;
         }
         replay
             .as_ref()
             .unwrap()
-            .check(&case, &actors, tuple(observation), line + 1);
+            .check(case, &actors, tuple(observation), line + 1);
     }
     assert!(
         resets > SCENARIOS && steps > 0,

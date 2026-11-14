@@ -11,11 +11,14 @@ impl ResourceHistory {
         self.eligibility_visits
             .set(self.eligibility_visits.get() + 1);
         let candidate = &self.facts[id];
+        // A historical signature cannot establish that unconfirmed work
+        // predates a known retirement. Explicitly verified history is stable.
         (candidate.fact.body().domain == basis.domain
             && candidate.fact.body().resource == basis.resource)
             && (basis.is_verified(id)
                 || (candidate.phase == basis.phase
-                    && basis.policies.contains(&candidate.fact.body().policy)))
+                    && basis.policies.contains(&candidate.fact.body().policy)
+                    && basis.author_is_current(candidate.fact.body().author.subject)))
     }
 
     /// Ordering never chooses a security binding. A verified genesis wins;

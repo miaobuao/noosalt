@@ -150,7 +150,11 @@ impl Kernel {
         if work.body().author.subject.device != handle.subject.device {
             return Ok(WorkDisposition::NeedsRepublication);
         }
-        match self.files.validate_current_ancestry(work, basis) {
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        match self.files.validate_current_ancestry(
+            work,
+            crate::files::ResourceHistoryBasis::settled(basis, &current_author),
+        ) {
             Ok(()) => {}
             Err(RuleError::ClosedPhase) => return Ok(WorkDisposition::NeedsRepublication),
             Err(RuleError::MissingFact(_)) => return Ok(WorkDisposition::NeedsDependencies),
