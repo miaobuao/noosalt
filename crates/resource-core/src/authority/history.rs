@@ -74,11 +74,16 @@ impl Authority {
     ) -> Result<(), RuleError> {
         self.require_management()?;
         let recipients = &plan.recipients;
-        let previous = self.journal.get(recipients.base.object_id())?;
-        if !previous.ready {
-            return Err(RuleError::WaitingSeal);
-        }
-        let source = self.historical_phase_secret_source(plan.policy)?;
+        let previous = self.control_entry(recipients.base.object_id())?;
+        // Check the signed public binding even while its metadata seal is
+        // pending. Material and publication APIs still require completion.
+        let source = self
+            .control_entry(plan.policy.object_id())?
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)?
+            .binding();
         if recipients.domain != self.domain
             || source != &plan.source
             || recipients.phase != source.context.phase
@@ -92,6 +97,7 @@ impl Authority {
             .state
             .members
             .get(&requester)
+            .map(|member| member.role)
             .ok_or(RuleError::NotAuthorized)?;
         if recipients.identities.is_empty() {
             return Err(RuleError::InvalidChange);
@@ -101,8 +107,9 @@ impl Authority {
                 .state
                 .members
                 .get(user)
+                .map(|member| member.role)
                 .ok_or(RuleError::NotAuthorized)?;
-            if !role.can_manage(*target) {
+            if !role.can_manage(target) {
                 return Err(RuleError::NotAuthorized);
             }
         }

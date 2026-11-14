@@ -20,6 +20,8 @@ mod identity;
 mod keys;
 #[path = "model/linear_history.rs"]
 mod linear_history;
+#[path = "model/pending.rs"]
+mod pending;
 #[path = "model/scopes.rs"]
 mod scopes;
 #[path = "model/support.rs"]

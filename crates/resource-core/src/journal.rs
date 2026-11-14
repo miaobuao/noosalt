@@ -139,6 +139,26 @@ impl<S> Journal<S> {
         self.verify_recovery_cut(parents, selected, true)
     }
 
+    /// The unresolved paths plus their first completed boundaries. A recovery
+    /// cannot use an older completed ancestor to roll back a trusted policy.
+    pub fn pending_cut(
+        &self,
+        parents: &BTreeSet<ObjectId>,
+    ) -> Result<BTreeSet<ObjectId>, RuleError> {
+        let mut cut = BTreeSet::new();
+        let mut waiting: Vec<_> = parents.iter().copied().collect();
+        while let Some(id) = waiting.pop() {
+            if !cut.insert(id) {
+                continue;
+            }
+            let entry = self.get(id)?;
+            if !entry.ready {
+                waiting.extend(&entry.parents);
+            }
+        }
+        Ok(cut)
+    }
+
     fn verify_recovery_cut(
         &self,
         parents: &BTreeSet<ObjectId>,
@@ -148,18 +168,19 @@ impl<S> Journal<S> {
         if parents.is_empty() || !self.get(selected)?.ready {
             return Err(RuleError::StaleRecovery);
         }
-        let mut valid_base = parents.contains(&selected);
-        for parent in parents {
-            let entry = self.get(*parent)?;
-            if !entry.ready {
-                if !allow_pending {
+        if allow_pending {
+            if !self.pending_cut(parents)?.contains(&selected) {
+                return Err(RuleError::StaleRecovery);
+            }
+        } else {
+            for parent in parents {
+                if !self.get(*parent)?.ready {
                     return Err(RuleError::WaitingSeal);
                 }
-                valid_base |= entry.parents.contains(&selected);
             }
-        }
-        if !valid_base {
-            return Err(RuleError::StaleRecovery);
+            if !parents.contains(&selected) {
+                return Err(RuleError::StaleRecovery);
+            }
         }
         // The cut must be exact: adding an ancestor cannot select an older
         // policy. Concurrent recoveries at the same cut instead expose a fork.
@@ -179,5 +200,78 @@ impl<S> Journal<S> {
             return Err(RuleError::StaleRecovery);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(value: u64) -> ObjectId {
+        let mut bytes = [0; 32];
+        bytes[..8].copy_from_slice(&value.to_be_bytes());
+        ObjectId::from_bytes(bytes)
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn deep_pending_recovery_stops_at_the_first_completed_boundary_and_keeps_an_exact_cut() {
+        let mut journal = Journal::new(id(0), ());
+        for sequence in 1..=4096 {
+            journal
+                .insert(
+                    id(sequence),
+                    BTreeSet::from([id(sequence - 1)]),
+                    (),
+                    false,
+                    false,
+                )
+                .unwrap();
+        }
+        let parents = BTreeSet::from([id(4096)]);
+        assert_eq!(journal.pending_cut(&parents).unwrap().len(), 4097);
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(0)),
+            Ok(())
+        );
+        assert_eq!(
+            journal.verify_recovery(&parents, id(0)),
+            Err(RuleError::WaitingSeal)
+        );
+        for sequence in 1..=2048 {
+            journal.mark_ready(id(sequence)).unwrap();
+        }
+        assert_eq!(journal.pending_cut(&parents).unwrap().len(), 2049);
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(2048)),
+            Ok(())
+        );
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(2047)),
+            Err(RuleError::StaleRecovery)
+        );
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(2049)),
+            Err(RuleError::StaleRecovery)
+        );
+        assert_eq!(
+            journal.verify_recovery_with_pending(&BTreeSet::from([id(2047), id(4096)]), id(2047)),
+            Err(RuleError::StaleRecovery)
+        );
+        journal
+            .insert(id(5000), parents.clone(), (), true, true)
+            .unwrap();
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(2048)),
+            Ok(())
+        );
+        journal
+            .insert(id(5001), parents.clone(), (), true, true)
+            .unwrap();
+        assert_eq!(journal.status(), ControlStatus::Fork);
+        assert_eq!(
+            journal.verify_recovery_with_pending(&parents, id(2048)),
+            Ok(())
+        );
     }
 }

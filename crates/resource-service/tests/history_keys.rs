@@ -18,6 +18,12 @@ use resource_types::*;
 mod support;
 use support::*;
 
+#[path = "support/cases.rs"]
+mod cases;
+
+#[path = "history_keys/pending.rs"]
+mod pending;
+
 #[path = "history_keys/work.rs"]
 mod work;
 

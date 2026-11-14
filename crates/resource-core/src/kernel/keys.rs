@@ -384,7 +384,7 @@ impl Kernel {
         distribution: &KeyDistribution,
     ) -> Result<(), RuleError> {
         let plan = &distribution.plan;
-        let members = self.authority(domain)?.members_at(plan.base)?;
+        let members = self.authority(domain)?.control_members_at(plan.base)?;
         if plan.domain != domain
             || members != plan.identities.keys().copied().collect::<Vec<_>>()
             || self.recipients_at(&plan.identities)? != plan.recipients

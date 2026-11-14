@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, RecoverySigner, RecoverySigningPurpose, SigningDomain,
@@ -397,8 +397,16 @@ impl WireValue for DomainRecovery {
 }
 
 #[derive(Clone)]
+struct DomainMember {
+    role: Role,
+    // Shared only across uninterrupted membership. The introducing control's
+    // validated seal opens this latch; removal and re-addition create a new one.
+    admitted: Arc<OnceLock<()>>,
+}
+
+#[derive(Clone)]
 struct DomainState {
-    members: BTreeMap<UserId, Role>,
+    members: BTreeMap<UserId, DomainMember>,
     manager: Appointment,
     management_keys: BTreeSet<ManagementKeyId>,
     phase: u64,
@@ -457,7 +465,13 @@ impl Authority {
             &genesis.signature,
         )?;
         let state = DomainState {
-            members: BTreeMap::from([(genesis.owner.subject.user, Role::Owner)]),
+            members: BTreeMap::from([(
+                genesis.owner.subject.user,
+                DomainMember {
+                    role: Role::Owner,
+                    admitted: Arc::new(OnceLock::from(())),
+                },
+            )]),
             manager: genesis.manager.clone(),
             management_keys: BTreeSet::from([genesis.manager.public_key]),
             phase: 0,
@@ -508,11 +522,18 @@ impl Authority {
         for head in self.journal.heads() {
             let entry = self.journal.get(*head).unwrap();
             hosts.insert(entry.state.manager.host);
-            if !entry.ready {
-                for parent in &entry.parents {
-                    hosts.insert(self.journal.get(*parent).unwrap().state.manager.host);
-                }
-            }
+        }
+        for record in self.pending.values() {
+            hosts.insert(record.host.subject);
+            hosts.extend(
+                record
+                    .request
+                    .body
+                    .action
+                    .change
+                    .next_host()
+                    .map(|h| h.subject),
+            );
         }
         hosts
     }
@@ -535,10 +556,13 @@ impl Authority {
         for head in self.journal.heads() {
             let entry = self.journal.get(*head).unwrap();
             users.extend(entry.state.members.keys());
-            if !entry.ready {
-                for parent in &entry.parents {
-                    users.extend(self.journal.get(*parent).unwrap().state.members.keys());
-                }
+        }
+        // Only removal drops a branch member. Its pending record retains that
+        // dependency without rescanning every predecessor's complete member map.
+        for record in self.pending.values() {
+            if let DomainChange::SetMember { user, role: None } = &record.request.body.action.change
+            {
+                users.insert(*user);
             }
         }
         users
@@ -569,28 +593,16 @@ impl Authority {
 
     pub fn can_read(&self, user: UserId) -> Result<(), RuleError> {
         self.require_management()?;
-        match self.status() {
-            ControlStatus::Fork => Err(RuleError::ControlFork),
-            ControlStatus::Ready => self
-                .journal
-                .current()?
-                .1
-                .members
-                .get(&user)
-                .map(|_| ())
-                .ok_or(RuleError::NotAuthorized),
-            ControlStatus::WaitingSeal => {
-                let pending = self.journal.get(*self.journal.heads().first().unwrap())?;
-                let previous = self.journal.get(*pending.parents.first().unwrap())?;
-                if previous.state.members.contains_key(&user)
-                    && pending.state.members.contains_key(&user)
-                {
-                    Ok(())
-                } else {
-                    Err(RuleError::NotAuthorized)
-                }
-            }
+        if self.status() == ControlStatus::Fork {
+            return Err(RuleError::ControlFork);
         }
+        let head = self.journal.get(*self.journal.heads().first().unwrap())?;
+        head.state
+            .members
+            .get(&user)
+            .filter(|member| member.admitted.get().is_some())
+            .map(|_| ())
+            .ok_or(RuleError::NotAuthorized)
     }
 
     pub fn can_edit(&self, user: UserId) -> Result<(), RuleError> {
@@ -601,7 +613,7 @@ impl Authority {
             .1
             .members
             .get(&user)
-            .is_some_and(|role| role.can_edit())
+            .is_some_and(|member| member.role.can_edit())
         {
             Ok(())
         } else {
@@ -613,11 +625,10 @@ impl Authority {
         Ok(self.journal.current()?.1.members.keys().copied().collect())
     }
 
-    pub(crate) fn members_at(&self, id: DomainControlId) -> Result<Vec<UserId>, RuleError> {
-        let entry = self.journal.get(id.object_id())?;
-        if !entry.ready {
-            return Err(RuleError::WaitingSeal);
-        }
+    /// Public control projection for checking signed recipient evidence only.
+    /// It does not establish membership, a seal basis or secret access.
+    pub(crate) fn control_members_at(&self, id: DomainControlId) -> Result<Vec<UserId>, RuleError> {
+        let entry = self.control_entry(id.object_id())?;
         Ok(entry.state.members.keys().copied().collect())
     }
 
@@ -660,7 +671,7 @@ impl Authority {
             .state
             .members
             .get(&device.reference().subject.user)
-            .is_some_and(|role| role.can_edit())
+            .is_some_and(|member| member.role.can_edit())
         {
             return Err(RuleError::NotAuthorized);
         }
@@ -780,15 +791,16 @@ impl Authority {
         if request.scope != ControlScope::Domain(self.domain) {
             return Err(RuleError::WrongScope);
         }
-        let previous = self.journal.get(request.predecessor_id())?;
-        if !previous.ready {
-            return if self.pending.contains_key(&request.predecessor_id()) {
-                Err(RuleError::WaitingSeal)
-            } else {
-                Err(RuleError::ClosedPhase)
-            };
+        self.control_entry(request.predecessor_id())
+    }
+
+    fn control_entry(&self, id: ObjectId) -> Result<&Entry<DomainState>, RuleError> {
+        let entry = self.journal.get(id)?;
+        if entry.ready || self.pending.contains_key(&id) {
+            Ok(entry)
+        } else {
+            Err(RuleError::ClosedPhase)
         }
-        Ok(previous)
     }
 
     pub fn pending(&self, id: DomainControlId) -> Option<&ControlRecord<DomainProposal>> {
@@ -814,6 +826,14 @@ impl Authority {
             return Err(RuleError::NonClosedSeal);
         }
         self.journal.mark_ready(id.object_id())?;
+        if let DomainChange::SetMember {
+            user,
+            role: Some(_),
+        } = &record.request.body.action.change
+        {
+            let member = &self.journal.get(id.object_id())?.state.members[user];
+            member.admitted.get_or_init(|| ());
+        }
         for fact in record.request.body.action.seal.as_slice() {
             self.confirmations.entry(*fact).or_default().insert(id);
         }
@@ -847,8 +867,9 @@ impl Authority {
             .collect();
         self.journal
             .verify_recovery_with_pending(&parents, recovery.selected.object_id())?;
+        let cut = self.journal.pending_cut(&parents)?;
         // A previous owner cannot revive authority using an old backup/frontier.
-        for point in self.journal.heads().iter().chain(parents.iter()) {
+        for point in self.journal.heads().iter().chain(cut.iter()) {
             if owner_of(&self.journal.get(*point)?.state) != recovery.owner {
                 return Err(RuleError::OwnershipUnproven);
             }
@@ -862,7 +883,7 @@ impl Authority {
             return Err(RuleError::OwnershipUnproven);
         }
         let mut phase = state.phase;
-        for parent in &parents {
+        for parent in &cut {
             let parent_state = &self.journal.get(*parent)?.state;
             if recovery.manager.term <= parent_state.manager.term {
                 return Err(RuleError::WrongTerm);
@@ -872,9 +893,9 @@ impl Authority {
             // Recovery appoints a writer, not a hidden permission expansion.
             // Preserve every known narrowing, including uncompleted controls;
             // unverified seal additions never enter the selected trusted base.
-            state.members.retain(|user, role| {
+            state.members.retain(|user, member| {
                 if let Some(other) = parent_state.members.get(user) {
-                    *role = role.intersect(*other);
+                    member.role = member.role.intersect(other.role);
                     true
                 } else {
                     false
@@ -899,7 +920,7 @@ impl Authority {
         self.journal
             .insert(id.object_id(), parents.clone(), state, true, true)?;
         self.selected_history.insert(id, selected);
-        for parent in &parents {
+        for parent in &cut {
             self.pending.remove(parent);
         }
         self.management_suspended = false;
@@ -916,7 +937,7 @@ impl Authority {
         let role = previous
             .members
             .get(&requester)
-            .copied()
+            .map(|member| member.role)
             .ok_or(RuleError::NotAuthorized)?;
         let mut state = previous.clone();
         match &proposal.change {
@@ -937,7 +958,7 @@ impl Authority {
                 user,
                 role: next_role,
             } => {
-                let old = previous.members.get(user).copied();
+                let old = previous.members.get(user).map(|member| member.role);
                 if old == Some(Role::Owner) || *next_role == Some(Role::Owner) || old == *next_role
                 {
                     return Err(RuleError::InvalidChange);
@@ -949,7 +970,14 @@ impl Authority {
                 }
                 match next_role {
                     Some(role) => {
-                        state.members.insert(*user, *role);
+                        state
+                            .members
+                            .entry(*user)
+                            .and_modify(|member| member.role = *role)
+                            .or_insert_with(|| DomainMember {
+                                role: *role,
+                                admitted: Arc::new(OnceLock::new()),
+                            });
                     }
                     None => {
                         state.members.remove(user);
@@ -982,8 +1010,8 @@ impl Authority {
                 {
                     return Err(RuleError::NotAuthorized);
                 }
-                state.members.insert(requester, Role::Editor);
-                state.members.insert(*to, Role::Owner);
+                state.members.get_mut(&requester).unwrap().role = Role::Editor;
+                state.members.get_mut(to).unwrap().role = Role::Owner;
                 self.verify_host(
                     &state,
                     manager,
@@ -1003,7 +1031,7 @@ impl Authority {
         if !state
             .members
             .get(&state.manager.host.user)
-            .is_some_and(|role| role.can_host())
+            .is_some_and(|member| member.role.can_host())
         {
             return Err(RuleError::ManagementHostUnavailable);
         }
@@ -1028,7 +1056,7 @@ impl Authority {
         if !state
             .members
             .get(&reference.subject.user)
-            .is_some_and(|role| role.can_host())
+            .is_some_and(|member| member.role.can_host())
         {
             return Err(RuleError::ManagementHostUnavailable);
         }
@@ -1040,7 +1068,7 @@ fn owner_of(state: &DomainState) -> UserId {
     *state
         .members
         .iter()
-        .find(|(_, role)| **role == Role::Owner)
+        .find(|(_, member)| member.role == Role::Owner)
         .unwrap()
         .0
 }
