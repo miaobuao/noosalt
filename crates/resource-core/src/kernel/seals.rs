@@ -1,16 +1,17 @@
 use std::collections::BTreeSet;
 
 use resource_types::seal::ResourceSealProof;
-use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId};
+use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
 use super::Kernel;
 use crate::RuleError;
 use crate::files::{SignedResourceFact, ValidatedResourceSeal, ValidatedResourceSealChain};
 
 impl Kernel {
-    /// Authenticate exact public originals for one signed resource leaf before
-    /// material IO. This checks claims, not metadata or completion. The control
-    /// must still be pending; its predecessor need not yet be complete.
+    /// Authenticate one signed leaf and its public originals before material
+    /// IO. Already retained metadata may be omitted, but every other claimed
+    /// original is required, without duplicates or extras. This checks claims,
+    /// not completion. The pending control's predecessor need not be complete.
     pub fn check_resource_seal_evidence(
         &self,
         domain: AccessDomainId,
@@ -21,19 +22,18 @@ impl Kernel {
     ) -> Result<(), RuleError> {
         self.authority(domain)?
             .resource_seal_predecessor(control, resource, proof)?;
-        check_originals(
+        self.check_seal_originals(
             domain,
             resource,
-            proof.facts.as_slice().len(),
-            |id| proof.facts.as_slice().binary_search(id).is_ok(),
+            proof.facts.as_slice().iter().copied().collect(),
             originals,
         )
     }
 
-    /// Authenticate the entire path and its exact union of public originals
-    /// before material IO. Repeated facts across leaves need one original;
-    /// duplicate originals, omitted leaves and extra ancestry are rejected.
-    /// This produces no metadata credential, confirmation or read capability.
+    /// Authenticate the path before material IO. Supplied originals plus
+    /// already retained metadata must cover the exact unique union of leaves;
+    /// duplicate originals, omitted boundaries and extra ancestry are rejected.
+    /// This produces no confirmation, metadata credential or read capability.
     pub fn check_resource_seal_chain_evidence(
         &self,
         domain: AccessDomainId,
@@ -41,19 +41,27 @@ impl Kernel {
         proofs: &[(DomainControlId, ResourceSealProof)],
         originals: &[SignedResourceFact],
     ) -> Result<(), RuleError> {
-        self.authority(domain)?
-            .resource_seal_validation_path(resource, proofs)?;
-        let ids: BTreeSet<_> = proofs
-            .iter()
-            .flat_map(|(_, proof)| proof.facts.as_slice().iter().copied())
-            .collect();
-        check_originals(
-            domain,
-            resource,
-            ids.len(),
-            |id| ids.contains(id),
-            originals,
-        )
+        let ids = self.resource_seal_chain_facts(domain, resource, proofs)?;
+        self.check_seal_originals(domain, resource, ids, originals)
+    }
+
+    /// Plan missing metadata only after authenticating every boundary and
+    /// proof. Retained originals must have the claimed resource mapping, but
+    /// are not made eligible by this query. The result is a local fetch hint,
+    /// not an authorization to acquire or disclose any fact or body.
+    pub fn missing_resource_seal_chain_facts(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let mut missing = Vec::new();
+        for id in self.resource_seal_chain_facts(domain, resource, proofs)? {
+            if !self.has_resource_seal_fact(domain, resource, id)? {
+                missing.push(id);
+            }
+        }
+        Ok(CanonicalSet::new(missing))
     }
 
     /// Validate only this leaf's retained metadata against its completed
@@ -87,28 +95,63 @@ impl Kernel {
             .resource_seal_validation_path(resource, proofs)?;
         self.files.validate_resource_seal_chain(path)
     }
-}
 
-fn check_originals(
-    domain: AccessDomainId,
-    resource: ResourceId,
-    expected_len: usize,
-    includes: impl Fn(&FactId) -> bool,
-    originals: &[SignedResourceFact],
-) -> Result<(), RuleError> {
-    if originals.len() != expected_len {
-        return Err(RuleError::NonClosedSeal);
+    fn resource_seal_chain_facts(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<BTreeSet<FactId>, RuleError> {
+        self.authority(domain)?
+            .resource_seal_validation_path(resource, proofs)?;
+        Ok(proofs
+            .iter()
+            .flat_map(|(_, proof)| proof.facts.as_slice().iter().copied())
+            .collect())
     }
-    let mut seen = BTreeSet::new();
-    for original in originals {
-        let context = &original.encrypted.header.context;
-        if context.domain != domain || context.resource != resource {
-            return Err(RuleError::WrongScope);
-        }
-        let id = original.id();
-        if !seen.insert(id) || !includes(&id) {
+
+    fn check_seal_originals(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        mut expected: BTreeSet<FactId>,
+        originals: &[SignedResourceFact],
+    ) -> Result<(), RuleError> {
+        if originals.len() > expected.len() {
             return Err(RuleError::NonClosedSeal);
         }
+        for original in originals {
+            let context = &original.encrypted.header.context;
+            if context.domain != domain || context.resource != resource {
+                return Err(RuleError::WrongScope);
+            }
+            if !expected.remove(&original.id()) {
+                return Err(RuleError::NonClosedSeal);
+            }
+        }
+        // Only exact claimed IDs can reuse retained metadata. Other local
+        // candidates cannot fill a gap or become part of the trusted prefix.
+        for id in expected {
+            if !self.has_resource_seal_fact(domain, resource, id)? {
+                return Err(RuleError::NonClosedSeal);
+            }
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn has_resource_seal_fact(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        id: FactId,
+    ) -> Result<bool, RuleError> {
+        let Some(fact) = self.files.fact(id) else {
+            return Ok(false);
+        };
+        let body = fact.body();
+        if body.domain != domain || body.resource != resource {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(true)
+    }
 }

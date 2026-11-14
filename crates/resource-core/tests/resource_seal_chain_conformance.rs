@@ -325,11 +325,32 @@ impl Replay {
                 let originals: Vec<_> = case
                     .facts
                     .iter()
-                    .filter(|fact| ids.contains(&fact.id()))
-                    .map(|fact| fact.original().clone())
+                    .enumerate()
+                    .filter(|(index, fact)| {
+                        ids.contains(&fact.id()) && state[0] & (1_i64 << *index) == 0
+                    })
+                    .map(|(_, fact)| fact.original().clone())
                     .collect();
-                // The same graph edge probes public evidence before metadata
-                // validation. No retained originals are needed for this check.
+                let missing = self
+                    .kernel
+                    .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, path);
+                assert_eq!(
+                    missing.is_ok(),
+                    expected_evidence,
+                    "missing-fact plan mismatch at trace line {line}: {missing:?}"
+                );
+                match missing {
+                    Ok(ids) => assert_eq!(
+                        ids,
+                        CanonicalSet::new(originals.iter().map(|original| original.id()).collect())
+                    ),
+                    Err(error) => {
+                        rejected(error, line);
+                    }
+                }
+                // Missing-fact planning and incremental evidence checks are
+                // read-only probes on the same graph edge. Supplied originals
+                // never become retained metadata or a trusted validation prefix.
                 let evidence = self
                     .kernel
                     .check_resource_seal_chain_evidence(DOMAIN, RESOURCE, path, &originals);

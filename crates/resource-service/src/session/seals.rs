@@ -8,10 +8,11 @@ use super::ResourceSession;
 use crate::IntentError;
 
 impl<R: Repository> ResourceSession<R> {
-    /// Authenticate one exact leaf before material IO, then retain originals in
-    /// causal order through the normal candidate journal. Each original has its
-    /// own transaction: failure preserves committed candidates, not a partial
-    /// confirmation. Neither this proof nor the receipt is stored as authority.
+    /// Authenticate one exact leaf before material IO, then retain supplied
+    /// originals in causal order through the normal candidate journal. Already
+    /// retained originals may be omitted. Each new original has its own
+    /// transaction: failure preserves candidates, not partial confirmation.
+    /// Neither this proof nor the receipt is stored as authority.
     pub fn retain_resource_seal<'a>(
         &mut self,
         domain: AccessDomainId,
@@ -30,10 +31,11 @@ impl<R: Repository> ResourceSession<R> {
             .validate_resource_seal(domain, control, resource, proof)?)
     }
 
-    /// Authenticate all boundaries and the exact unique originals before any
-    /// material IO, then reuse the ordinary per-original candidate journal.
-    /// Originals are supplied in causal order; a failure preserves committed
-    /// prefixes, never a partial confirmation or a reusable validation prefix.
+    /// Authenticate all boundaries and the union of supplied and already
+    /// retained originals before material IO. New originals use the ordinary
+    /// candidate journal in causal order; failure preserves committed candidates,
+    /// never a partial confirmation or a reusable validation prefix. An empty
+    /// retry after all originals are retained needs no material IO or entropy.
     pub fn retain_resource_seal_chain<'a>(
         &mut self,
         domain: AccessDomainId,

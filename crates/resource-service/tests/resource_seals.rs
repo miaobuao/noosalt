@@ -151,13 +151,16 @@ fn one_resource_retention_and_cold_revalidation_never_complete_the_signed_domain
         &additions,
     );
     let checkpoint = session.kernel().unwrap().control_checkpoint();
+    session
+        .retain_history_candidate(first.original(), &mut Entropy(0x6f))
+        .unwrap();
     let receipt = session
         .retain_resource_seal(
             DOMAIN,
             control,
             RESOURCE,
             &proof,
-            &originals,
+            &[next.original().clone()],
             &mut Entropy(0x70),
         )
         .unwrap();
@@ -228,6 +231,9 @@ fn one_resource_retention_and_cold_revalidation_never_complete_the_signed_domain
     );
 
     let mut entropy = NoEntropy::default();
+    session
+        .retain_resource_seal(DOMAIN, control, RESOURCE, &proof, &[], &mut entropy)
+        .unwrap();
     session
         .retain_resource_seal(DOMAIN, control, RESOURCE, &proof, &originals, &mut entropy)
         .unwrap();
@@ -388,6 +394,84 @@ fn resource_evidence_rejection_precedes_all_repository_io_and_entropy() {
     assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
     assert_unconfirmed(&session, control, &[first.id(), next.id(), other.id()]);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn retained_metadata_cannot_fill_a_signed_but_incorrect_resource_partition() {
+    let alice = Actor::new(10);
+    let reads = Rc::new(Cell::new(0));
+    let commits = Rc::new(Cell::new(0));
+    let (mut session, manager) = setup_repository_ready(
+        CountRepository {
+            inner: TestRepository::default(),
+            reads: reads.clone(),
+            commits: commits.clone(),
+        },
+        &[&alice],
+        0xf0,
+    );
+    let mut body = file(session.kernel().unwrap(), &alice, vec![], 1)
+        .body()
+        .clone();
+    body.resource = OTHER_RESOURCE;
+    let other = seal_fact(session.kernel().unwrap(), &alice, body);
+    session
+        .retain_history_candidate(other.original(), &mut Entropy(0x60))
+        .unwrap();
+    let additions = HistorySealIndex::new(
+        DOMAIN,
+        BTreeMap::from([(RESOURCE, CanonicalSet::new(vec![other.id()]))]),
+    )
+    .unwrap();
+    let proof = additions.prove(RESOURCE);
+    let (control, _) = observe(
+        &mut session,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        &additions,
+    );
+    assert_eq!(proof.verify(DOMAIN, additions.commitment()), Ok(()));
+    let path = [(control, proof.clone())];
+    let before_io = (reads.get(), commits.get());
+    let checkpoint = session.kernel().unwrap().control_checkpoint();
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &path),
+        Err(RuleError::WrongScope)
+    );
+    assert_eq!(
+        session.kernel().unwrap().check_resource_seal_evidence(
+            DOMAIN,
+            control,
+            RESOURCE,
+            &proof,
+            &[]
+        ),
+        Err(RuleError::WrongScope)
+    );
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .check_resource_seal_chain_evidence(DOMAIN, RESOURCE, &path, &[]),
+        Err(RuleError::WrongScope)
+    );
+    let mut entropy = NoEntropy::default();
+    assert_eq!(
+        session
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &path, &[], &mut entropy)
+            .unwrap_err(),
+        IntentError::Rule(RuleError::WrongScope)
+    );
+    assert_eq!((reads.get(), commits.get()), before_io);
+    assert_eq!(entropy.calls, 0);
+    assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
+    assert_unconfirmed(&session, control, &[other.id()]);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

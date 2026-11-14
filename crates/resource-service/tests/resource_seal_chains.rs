@@ -231,6 +231,18 @@ fn assert_chain_preflight_rejections(
     for (name, path, originals, expected) in cases {
         assert_eq!(
             session
+                .kernel()
+                .unwrap()
+                .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &path),
+            if path.as_slice() == proofs.as_slice() {
+                Ok(CanonicalSet::new(vec![first.id(), next.id()]))
+            } else {
+                Err(expected.clone())
+            },
+            "{name}"
+        );
+        assert_eq!(
+            session
                 .retain_resource_seal_chain(DOMAIN, RESOURCE, &path, &originals, &mut entropy)
                 .unwrap_err(),
             IntentError::Rule(expected),
@@ -362,6 +374,13 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
     ];
     let mut entropy = NoEntropy::default();
     let before_io = (reads.get(), commits.get());
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_chain_facts(DOMAIN, absent, &absence_path),
+        Ok(CanonicalSet::new(vec![]))
+    );
     let receipt = session
         .retain_resource_seal_chain(DOMAIN, absent, &absence_path, &[], &mut entropy)
         .unwrap();
@@ -370,9 +389,33 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
     assert_eq!(entropy.calls, 0);
     assert_eq!((reads.get(), commits.get()), before_io);
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
-    let originals = [first.original().clone(), next.original().clone()];
     session
-        .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut Entropy(0x71))
+        .retain_history_candidate(first.original(), &mut Entropy(0x71))
+        .unwrap();
+    let before_io = (reads.get(), commits.get());
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &proofs),
+        Ok(CanonicalSet::new(vec![next.id()]))
+    );
+    assert_eq!(
+        session
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &[], &mut entropy)
+            .unwrap_err(),
+        IntentError::Rule(RuleError::NonClosedSeal)
+    );
+    assert_eq!((reads.get(), commits.get()), before_io);
+    assert_eq!(entropy.calls, 0);
+    session
+        .retain_resource_seal_chain(
+            DOMAIN,
+            RESOURCE,
+            &proofs,
+            &[next.original().clone()],
+            &mut Entropy(0x72),
+        )
         .unwrap();
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let records = repository.records.borrow().clone();
@@ -387,13 +430,33 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
             .unwrap();
         }
         let mut entropy = NoEntropy::default();
+        let before_io = (reads.get(), commits.get());
+        assert_eq!(
+            session
+                .kernel()
+                .unwrap()
+                .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &proofs),
+            Ok(CanonicalSet::new(vec![]))
+        );
         let receipt = session
-            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut entropy)
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &[], &mut entropy)
             .unwrap();
         assert_eq!(receipt.proofs(), proofs.as_slice());
+        assert_eq!(
+            session
+                .retain_resource_seal_chain(
+                    DOMAIN,
+                    RESOURCE,
+                    &proofs,
+                    &[first.original().clone(), first.original().clone()],
+                    &mut entropy
+                )
+                .unwrap_err(),
+            IntentError::Rule(RuleError::NonClosedSeal)
+        );
         assert_eq!(entropy.calls, 0);
+        assert_eq!((reads.get(), commits.get()), before_io);
         assert_eq!(*repository.records.borrow(), records);
-        let before_io = (reads.get(), commits.get());
         let kernel = session.kernel().unwrap();
         let receipt = kernel
             .validate_resource_seal_chain(DOMAIN, RESOURCE, &proofs)
@@ -699,6 +762,16 @@ fn interrupted_chain_retention_recovers_candidates_without_persisting_a_trusted_
             1 + u64::from(committed)
         );
         assert_eq!(cold.kernel().unwrap().control_checkpoint(), checkpoint);
+        assert_eq!(
+            cold.kernel()
+                .unwrap()
+                .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &proofs),
+            Ok(CanonicalSet::new(if committed {
+                vec![]
+            } else {
+                vec![next.id()]
+            }))
+        );
         if committed {
             cold.kernel()
                 .unwrap()
@@ -721,7 +794,7 @@ fn interrupted_chain_retention_recovers_candidates_without_persisting_a_trusted_
         let records = repository.records.borrow().clone();
         let mut entropy = NoEntropy::default();
         session
-            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut entropy)
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &[], &mut entropy)
             .unwrap();
         assert_eq!(
             session.finish_domain(DOMAIN, controls[0], &first_index, &mut entropy),

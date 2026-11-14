@@ -382,13 +382,40 @@ impl Replay {
             }
             8 => {
                 let resource = argument(event[1], RESOURCES.len());
-                match self.kernel.check_resource_seal_evidence(
+                let originals = &case.resource_originals[resource];
+                let incremental: Vec<_> = originals
+                    .iter()
+                    .filter(|original| {
+                        match self
+                            .kernel
+                            .history_seal_index(DOMAIN, &CanonicalSet::new(vec![original.id()]))
+                        {
+                            Ok(_) => false,
+                            Err(RuleError::MissingFact(id)) if id == original.id() => true,
+                            other => panic!("unexpected retained-original probe: {other:?}"),
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let exact = self.kernel.check_resource_seal_evidence(
                     DOMAIN,
                     case.control,
                     RESOURCES[resource],
                     &case.resource_proofs[resource],
-                    &case.resource_originals[resource],
-                ) {
+                    originals,
+                );
+                assert_eq!(
+                    self.kernel.check_resource_seal_evidence(
+                        DOMAIN,
+                        case.control,
+                        RESOURCES[resource],
+                        &case.resource_proofs[resource],
+                        &incremental
+                    ),
+                    exact,
+                    "incremental leaf evidence mismatch at trace line {line}"
+                );
+                match exact {
                     Ok(()) => 1,
                     Err(RuleError::ClosedPhase) if ready => 0,
                     Err(RuleError::WrongScope) => 0,
