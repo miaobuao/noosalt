@@ -2,7 +2,6 @@
 // evidence. This is neither a cryptographic proof nor full Rust refinement.
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::io::{BufRead, BufReader};
 use std::num::NonZeroUsize;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
@@ -950,60 +949,44 @@ fn argument(value: i64, count: usize) -> usize {
     value
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid resource-read tuple length")
-}
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 #[test]
 #[ignore = "requires TLC resource-read graph; run node verification/seal/check.mjs through mise"]
 fn replays_tlc_resource_read_graph() {
     let path = std::env::var_os("NOOSALT_RESOURCE_READ_TRACES")
         .expect("missing TLC resource-read artifact");
-    let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
-    let cases = [
-        AuthorCase::Original,
-        AuthorCase::Unconfirmed,
-        AuthorCase::Proven,
-    ]
-    .map(|author_case| Case::new(&actors, author_case));
-    let mut case = &cases[0];
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text
-            .split_once('\t')
-            .expect("invalid TLC resource-read trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            assert_eq!(event[2..], [0, 0], "unknown initial read payload");
-            let scenario = argument(event[1], SCENARIOS);
-            case = &cases[if scenario >= 14 { scenario - 13 } else { 0 }];
-            replay = Some(Replay::new(case, &actors, scenario));
-            resets += 1;
-        } else {
-            replay
-                .as_mut()
-                .expect("resource-read trace without initial state")
-                .apply(case, &actors, event, line + 1);
-            steps += 1;
-        }
-        replay
-            .as_ref()
-            .unwrap()
-            .check(case, &actors, tuple(observation), line + 1);
-    }
+    let counts = trace_replay::replay(
+        path,
+        || {
+            let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
+            let cases = [
+                AuthorCase::Original,
+                AuthorCase::Unconfirmed,
+                AuthorCase::Proven,
+            ]
+            .map(|author_case| Case::new(&actors, author_case));
+            (actors, cases)
+        },
+        |(actors, cases), trace| {
+            let scenario = argument(trace[0].event[1], SCENARIOS);
+            let case = &cases[if scenario >= 14 { scenario - 13 } else { 0 }];
+            let mut replay = Replay::new(case, actors, scenario);
+            for (index, step) in trace.iter().enumerate() {
+                if index > 0 {
+                    replay.apply(case, actors, step.event, step.line);
+                }
+                replay.check(case, actors, step.observation, step.line);
+            }
+        },
+    );
     assert!(
-        resets > SCENARIOS && steps > 0,
+        counts.traces > SCENARIOS && counts.transitions > 0,
         "empty TLC resource-read replay"
     );
-    println!("Replayed {resets} TLC traces and {steps} resource-read transitions");
+    println!(
+        "Replayed {} TLC traces and {} resource-read transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }

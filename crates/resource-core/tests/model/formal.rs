@@ -1,7 +1,6 @@
 // Edge-covering public API replay is a conformance check, not an exhaustive
 // enumeration of Rust histories or a proof of implementation refinement.
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader};
 
 use resource_core::authority::{DomainChange, DomainProposal, DomainRecovery, Role};
 use resource_core::*;
@@ -10,6 +9,9 @@ use resource_types::control::ControlScope;
 use resource_types::*;
 
 use super::support::*;
+
+#[path = "../../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 type Event = [i64; 4];
 type Observation = [i64; 11];
@@ -332,14 +334,6 @@ fn indices(mask: i64, count: usize) -> Vec<usize> {
         .collect()
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse::<i64>().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid trace tuple length")
-}
-
 #[test]
 #[ignore = "requires TLC state graph; run mise run check-formal"]
 fn replays_tlc_authority_graph() {
@@ -348,29 +342,25 @@ fn replays_tlc_authority_graph() {
         .expect("missing TLC model bound")
         .parse()
         .unwrap();
-    let mut fixtures = Fixtures::new(controls);
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text.split_once('\t').expect("invalid TLC trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            replay = Some(fixtures.reset(event[1]));
-            resets += 1;
-        } else {
-            fixtures.apply(replay.as_mut().expect("trace without initial state"), event);
-            steps += 1;
-        }
-        replay
-            .as_mut()
-            .unwrap()
-            .check(&mut fixtures, tuple(observation), line + 1);
-    }
-    assert!(resets > 2 && steps > 0, "empty TLC replay");
-    println!("Replayed {resets} TLC traces and {steps} authority transitions");
+    let counts = trace_replay::replay(
+        path,
+        || Fixtures::new(controls),
+        |fixtures, trace| {
+            let mut replay = fixtures.reset(trace[0].event[1]);
+            for (index, step) in trace.iter().enumerate() {
+                if index > 0 {
+                    fixtures.apply(&mut replay, step.event);
+                }
+                replay.check(fixtures, step.observation, step.line);
+            }
+        },
+    );
+    assert!(
+        counts.traces > 2 && counts.transitions > 0,
+        "empty TLC replay"
+    );
+    println!(
+        "Replayed {} TLC traces and {} authority transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }

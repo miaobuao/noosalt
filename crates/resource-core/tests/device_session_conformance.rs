@@ -3,7 +3,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::Cell;
-use std::io::{BufRead, BufReader};
 
 use resource_core::identity::DeviceChanges;
 use resource_core::replication::AuthenticatedConnection;
@@ -454,54 +453,42 @@ fn argument(value: i64, count: usize) -> usize {
     value
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid session tuple length")
-}
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 #[test]
 #[ignore = "requires TLC device-session graph; run node verification/device-session/check.mjs through mise"]
 fn replays_tlc_device_session_graph() {
     let path = std::env::var_os("NOOSALT_DEVICE_SESSION_TRACES")
         .expect("missing TLC device-session trace artifact");
-    let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
-    let fixtures = Fixtures::new(&actors);
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text
-            .split_once('\t')
-            .expect("invalid TLC session trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            assert_eq!(event[2..], [0, 0], "unknown initial payload");
-            replay = Some(Replay::new(&actors, argument(event[1], SCENARIOS)));
-            resets += 1;
-        } else {
-            replay
-                .as_mut()
-                .expect("session trace without initial state")
-                .apply(&actors, &fixtures, event);
-            steps += 1;
-        }
-        assert_eq!(
-            replay.as_ref().unwrap().observation(actors[1].subject()),
-            tuple(observation),
-            "session observation mismatch at line {}",
-            line + 1
-        );
-    }
+    let counts = trace_replay::replay(
+        path,
+        || {
+            let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
+            let fixtures = Fixtures::new(&actors);
+            (actors, fixtures)
+        },
+        |(actors, fixtures), trace| {
+            let mut replay = Replay::new(actors, argument(trace[0].event[1], SCENARIOS));
+            for (index, step) in trace.iter().enumerate() {
+                if index > 0 {
+                    replay.apply(actors, fixtures, step.event);
+                }
+                assert_eq!(
+                    replay.observation(actors[1].subject()),
+                    step.observation,
+                    "session observation mismatch at line {}",
+                    step.line
+                );
+            }
+        },
+    );
     assert!(
-        resets > SCENARIOS && steps > 0,
+        counts.traces > SCENARIOS && counts.transitions > 0,
         "empty TLC device-session replay"
     );
-    println!("Replayed {resets} TLC traces and {steps} device-session transitions");
+    println!(
+        "Replayed {} TLC traces and {} device-session transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }

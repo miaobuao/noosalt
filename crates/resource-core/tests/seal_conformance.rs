@@ -3,7 +3,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, BufReader};
 
 use resource_core::authority::{DomainChange, DomainProposal, Role};
 use resource_core::files::{OpenedResourceFact, SignedResourceFact};
@@ -16,6 +15,9 @@ use resource_types::*;
 #[path = "model/support.rs"]
 mod support;
 use support::*;
+
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 type Event = [i64; 4];
 type Observation = [i64; 11];
@@ -558,45 +560,25 @@ fn mask(values: impl Iterator<Item = bool>) -> i64 {
         .fold(0, |mask, (index, value)| mask | (i64::from(value) << index))
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse::<i64>().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid seal trace tuple length")
-}
-
 #[test]
 #[ignore = "requires TLC seal graph; run node verification/seal/check.mjs through mise"]
 fn replays_tlc_seal_graph() {
     let path = std::env::var_os("NOOSALT_SEAL_TRACES").expect("missing TLC seal trace artifact");
-    let fixtures = Fixtures::new();
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text.split_once('\t').expect("invalid TLC seal trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            assert_eq!(event[2..], [0, 0], "unknown initial payload");
-            replay = Some(fixtures.reset(argument(event[1], SCENARIOS)));
-            resets += 1;
-        } else {
-            replay
-                .as_mut()
-                .expect("seal trace without initial state")
-                .apply(&fixtures, event, line + 1);
-            steps += 1;
+    let counts = trace_replay::replay(path, Fixtures::new, |fixtures, trace| {
+        let mut replay = fixtures.reset(argument(trace[0].event[1], SCENARIOS));
+        for (index, step) in trace.iter().enumerate() {
+            if index > 0 {
+                replay.apply(fixtures, step.event, step.line);
+            }
+            replay.check(fixtures, step.observation, step.line);
         }
-        replay
-            .as_ref()
-            .unwrap()
-            .check(&fixtures, tuple(observation), line + 1);
-    }
-    assert!(resets > SCENARIOS && steps > 0, "empty TLC seal replay");
-    println!("Replayed {resets} TLC traces and {steps} seal transitions");
+    });
+    assert!(
+        counts.traces > SCENARIOS && counts.transitions > 0,
+        "empty TLC seal replay"
+    );
+    println!(
+        "Replayed {} TLC traces and {} seal transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }

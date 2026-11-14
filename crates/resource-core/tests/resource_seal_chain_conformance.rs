@@ -3,7 +3,6 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
 
 use resource_core::authority::{Authority, DomainChange, DomainProposal, DomainRecovery, Role};
 use resource_core::files::OpenedResourceFact;
@@ -660,62 +659,49 @@ fn mask(values: impl Iterator<Item = bool>) -> i64 {
         .fold(0, |mask, (index, value)| mask | (i64::from(value) << index))
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse::<i64>().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid chain tuple length")
-}
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 #[test]
 #[ignore = "requires TLC resource-chain graph; run node verification/seal/check.mjs through mise"]
 fn replays_tlc_resource_chain_graph() {
     let path = std::env::var_os("NOOSALT_RESOURCE_CHAIN_TRACES")
         .expect("missing TLC resource-chain trace artifact");
-    let owner = Actor::new(10);
-    let member = Actor::new(30);
-    let cases: Vec<_> = (0..SCENARIOS)
-        .map(|scenario| Case::new(&owner, &member, scenario))
-        .collect();
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text.split_once('\t').expect("invalid TLC chain trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            assert_eq!(event[2..], [0, 0], "unknown initial payload");
-            let scenario = argument(event[1], SCENARIOS);
-            let kernel = cases[scenario].base_kernel(&owner, &member);
+    let counts = trace_replay::replay(
+        path,
+        || {
+            let owner = Actor::new(10);
+            let member = Actor::new(30);
+            let cases: Vec<_> = (0..SCENARIOS)
+                .map(|scenario| Case::new(&owner, &member, scenario))
+                .collect();
+            (owner, member, cases)
+        },
+        |(owner, member, cases), trace| {
+            let scenario = argument(trace[0].event[1], SCENARIOS);
+            let case = &cases[scenario];
+            let kernel = case.base_kernel(owner, member);
             let generation = kernel.authority(DOMAIN).unwrap().generation();
-            replay = Some(Replay {
+            let mut replay = Replay {
                 kernel,
                 scenario,
                 generation,
                 result: -1,
-            });
-            resets += 1;
-        } else {
-            let replay = replay.as_mut().expect("chain trace without initial state");
-            replay.apply(&cases[replay.scenario], &owner, &member, event, line + 1);
-            steps += 1;
-        }
-        let replay = replay.as_ref().unwrap();
-        replay.check(
-            &cases[replay.scenario],
-            &member,
-            tuple(observation),
-            line + 1,
-        );
-    }
+            };
+            for (index, step) in trace.iter().enumerate() {
+                if index > 0 {
+                    replay.apply(case, owner, member, step.event, step.line);
+                }
+                replay.check(case, member, step.observation, step.line);
+            }
+        },
+    );
     assert!(
-        resets > SCENARIOS && steps > 0,
+        counts.traces > SCENARIOS && counts.transitions > 0,
         "empty TLC resource-chain replay"
     );
-    println!("Replayed {resets} TLC traces and {steps} resource-chain transitions");
+    println!(
+        "Replayed {} TLC traces and {} resource-chain transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }

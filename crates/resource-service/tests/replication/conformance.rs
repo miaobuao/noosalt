@@ -1,11 +1,13 @@
 // Bounded public service API replay. Qualified control, source material and
 // three valid originals are fixtures, not a network/cryptographic proof.
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader};
 
 use resource_service::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep};
 
 use super::*;
+
+#[path = "../../../../verification/trace-replay.rs"]
+mod trace_replay;
 
 const SCENARIOS: usize = 7;
 type Event = [i64; 4];
@@ -447,48 +449,31 @@ fn argument(value: i64, count: usize) -> usize {
     value
 }
 
-fn tuple<const N: usize>(text: &str) -> [i64; N] {
-    text.split(',')
-        .map(|value| value.parse().unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("invalid metadata tuple length")
-}
-
 #[test]
 #[ignore = "requires TLC replica-metadata graph; run node verification/replica-metadata/check.mjs through mise"]
 fn replays_tlc_replica_metadata_graph() {
     let path = std::env::var_os("NOOSALT_REPLICA_METADATA_TRACES")
         .expect("missing TLC replica-metadata trace artifact");
-    let fixtures = Fixtures::new();
-    let mut replay = None;
-    let mut resets = 0;
-    let mut steps = 0;
-    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
-        .lines()
-        .enumerate()
-    {
-        let text = text.unwrap();
-        let (event, observation) = text.split_once('\t').expect("invalid metadata trace line");
-        let event = tuple::<4>(event);
-        if event[0] == 0 {
-            assert_eq!(event[2..], [0, 0]);
-            replay = Some(Replay::new(&fixtures, argument(event[1], SCENARIOS)));
-            resets += 1;
-        } else {
-            replay
-                .as_mut()
-                .expect("metadata trace without initial state")
-                .apply(&fixtures, event);
-            steps += 1;
+    let counts = trace_replay::replay(path, Fixtures::new, |fixtures, trace| {
+        let mut replay = Replay::new(fixtures, argument(trace[0].event[1], SCENARIOS));
+        for (index, step) in trace.iter().enumerate() {
+            if index > 0 {
+                replay.apply(fixtures, step.event);
+            }
+            assert_eq!(
+                replay.observation(fixtures),
+                step.observation,
+                "metadata observation mismatch at line {}",
+                step.line
+            );
         }
-        assert_eq!(
-            replay.as_ref().unwrap().observation(&fixtures),
-            tuple(observation),
-            "metadata observation mismatch at line {}",
-            line + 1
-        );
-    }
-    assert!(resets > SCENARIOS && steps > 0, "empty metadata replay");
-    println!("Replayed {resets} TLC traces and {steps} replica-metadata transitions");
+    });
+    assert!(
+        counts.traces > SCENARIOS && counts.transitions > 0,
+        "empty metadata replay"
+    );
+    println!(
+        "Replayed {} TLC traces and {} replica-metadata transitions on {} workers",
+        counts.traces, counts.transitions, counts.workers
+    );
 }
