@@ -2,13 +2,21 @@
 rust = "1.99.1"
 node = "24.21.0"
 "cargo:wasm-bindgen-cli" = "0.2.130"
+"cargo:cargo-nextest" = "0.9.151"
+
+[tasks.test]
+description = "Run native workspace tests and doctests"
+run = [
+  "cargo nextest run --workspace --locked",
+  "cargo test --workspace --doc --locked",
+]
 
 [tasks.check]
 description = "Check protocol contracts and identity rules"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
-  "cargo test --workspace --locked",
+  "mise run test",
 ]
 
 [tasks.check-wasm]

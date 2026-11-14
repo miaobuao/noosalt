@@ -13,7 +13,10 @@ use resource_service::{
 };
 use resource_types::{CanonicalSet, FactId, FileVersionId, LocalStoreId, ObjectWorkId};
 
+#[path = "support/cases.rs"]
+mod cases;
 mod support;
+use cases::test_cases;
 use support::imports::{IMPORT, handle, index};
 use support::objects::CountObjects;
 use support::*;
@@ -169,103 +172,108 @@ fn bytes(objects: &impl ObjectRepository, result: &FileEditResult) -> Vec<u8> {
     bytes
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
-#[cfg_attr(not(target_arch = "wasm32"), test)]
-fn edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from_saving() {
-    let alice = Actor::new(10);
-    for (original, range, replacement, expected) in [
-        (&b"abcdef"[..], 2..4, &b"\0\xff"[..], &b"ab\0\xffef"[..]),
-        (b"", 0..0, b"new", b"new"),
-        (b"abcdef", 0..6, b"", b""),
-        (b"abcdef", 6..6, b"tail", b"abcdeftail"),
-    ] {
-        let repository = TestRepository::default();
-        let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
-        let mut objects = CountObjects::default();
-        let fact = baseline(&mut session, &mut objects, &alice, original);
-        let owner = handle(&session, &alice);
-        preserve(
-            &mut session,
-            &mut objects,
-            &owner,
-            fact.id(),
-            range,
-            replacement,
-        );
-        let caller = alice.caller(session.kernel().unwrap());
-        let assembly = session
-            .open_file_edit(&mut objects, &caller, &owner, IMPORT, &mut Entropy(0x60))
-            .unwrap();
-        assert_eq!(assembly.id(), IMPORT);
-        assert_eq!(
-            session.file_edit_ids(&owner).unwrap().collect::<Vec<_>>(),
-            vec![IMPORT]
-        );
-        let mut assembly = assembly;
-        let mut caller = caller;
-        let mut owner = owner;
-        loop {
-            let recoveries = objects.recoveries;
-            let before = session.file_edit_status(&owner, IMPORT).unwrap();
-            let advanced = session
-                .advance_file_edit(&mut objects, &caller, &owner, &assembly, &mut Entropy(0x70))
-                .unwrap();
-            let after = session.file_edit_status(&owner, IMPORT).unwrap();
-            if before.pieces == after.pieces {
-                assert_eq!(objects.recoveries, recoveries);
-            }
-            if advanced.is_none() {
-                break;
-            }
-            assert_eq!(after.revision.get(), before.revision.get() + 1);
-            session.cancel_file_edit(assembly).unwrap();
-            session = ResourceSession::open(
-                session.into_repository(),
-                STORE,
-                store_key(),
-                &mut Entropy(0x90),
-            )
-            .unwrap();
-            caller = alice.caller(session.kernel().unwrap());
-            owner = handle(&session, &alice);
-            assert_eq!(session.file_edit_status(&owner, IMPORT).unwrap(), after);
-            let records = repository.records.borrow().clone();
-            assembly = session
-                .open_file_edit(&mut objects, &caller, &owner, IMPORT, &mut NoEntropy)
-                .unwrap();
-            assert_eq!(*repository.records.borrow(), records);
-        }
-        let result = session
-            .finish_file_edit(&objects, &caller, &owner, assembly)
-            .unwrap();
-        assert_eq!(bytes(&objects, &result), expected);
-        assert_eq!(result.status.input_length, replacement.len() as u64);
-        assert_eq!(result.status.consumed_input, replacement.len() as u64);
-        assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
-        support::imports::assert_body(&session, &mut objects, &owner, replacement);
-        let root = match &fact.body().metadata {
-            ResourceMetadata::File(v) => v.content.root_id(),
-            _ => unreachable!(),
-        };
-        assert!(session.retention().unwrap().is_protected(root));
-        assert!(
-            session
-                .retention()
-                .unwrap()
-                .is_protected(result.root.binding().object_id)
-        );
-        let all = CanonicalSet::new(objects.inner.bytes.borrow().keys().copied().collect());
-        assert_eq!(
-            session
-                .retention()
-                .unwrap()
-                .evaluate(&all)
-                .unwrap()
-                .objects()
-                .len(),
-            0
-        );
+test_cases! {
+    edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from_saving {
+        binary_replacement: (b"abcdef", 2..4, b"\0\xff", b"ab\0\xffef"),
+        empty_base: (b"", 0..0, b"new", b"new"),
+        full_deletion: (b"abcdef", 0..6, b"", b""),
+        append_at_eof: (b"abcdef", 6..6, b"tail", b"abcdeftail"),
     }
+}
+
+fn edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from_saving(
+    original: &[u8],
+    range: Range<u64>,
+    replacement: &[u8],
+    expected: &[u8],
+) {
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
+    let mut objects = CountObjects::default();
+    let fact = baseline(&mut session, &mut objects, &alice, original);
+    let owner = handle(&session, &alice);
+    preserve(
+        &mut session,
+        &mut objects,
+        &owner,
+        fact.id(),
+        range,
+        replacement,
+    );
+    let caller = alice.caller(session.kernel().unwrap());
+    let assembly = session
+        .open_file_edit(&mut objects, &caller, &owner, IMPORT, &mut Entropy(0x60))
+        .unwrap();
+    assert_eq!(assembly.id(), IMPORT);
+    assert_eq!(
+        session.file_edit_ids(&owner).unwrap().collect::<Vec<_>>(),
+        vec![IMPORT]
+    );
+    let mut assembly = assembly;
+    let mut caller = caller;
+    let mut owner = owner;
+    loop {
+        let recoveries = objects.recoveries;
+        let before = session.file_edit_status(&owner, IMPORT).unwrap();
+        let advanced = session
+            .advance_file_edit(&mut objects, &caller, &owner, &assembly, &mut Entropy(0x70))
+            .unwrap();
+        let after = session.file_edit_status(&owner, IMPORT).unwrap();
+        if before.pieces == after.pieces {
+            assert_eq!(objects.recoveries, recoveries);
+        }
+        if advanced.is_none() {
+            break;
+        }
+        assert_eq!(after.revision.get(), before.revision.get() + 1);
+        session.cancel_file_edit(assembly).unwrap();
+        session = ResourceSession::open(
+            session.into_repository(),
+            STORE,
+            store_key(),
+            &mut Entropy(0x90),
+        )
+        .unwrap();
+        caller = alice.caller(session.kernel().unwrap());
+        owner = handle(&session, &alice);
+        assert_eq!(session.file_edit_status(&owner, IMPORT).unwrap(), after);
+        let records = repository.records.borrow().clone();
+        assembly = session
+            .open_file_edit(&mut objects, &caller, &owner, IMPORT, &mut NoEntropy)
+            .unwrap();
+        assert_eq!(*repository.records.borrow(), records);
+    }
+    let result = session
+        .finish_file_edit(&objects, &caller, &owner, assembly)
+        .unwrap();
+    assert_eq!(bytes(&objects, &result), expected);
+    assert_eq!(result.status.input_length, replacement.len() as u64);
+    assert_eq!(result.status.consumed_input, replacement.len() as u64);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
+    support::imports::assert_body(&session, &mut objects, &owner, replacement);
+    let root = match &fact.body().metadata {
+        ResourceMetadata::File(v) => v.content.root_id(),
+        _ => unreachable!(),
+    };
+    assert!(session.retention().unwrap().is_protected(root));
+    assert!(
+        session
+            .retention()
+            .unwrap()
+            .is_protected(result.root.binding().object_id)
+    );
+    let all = CanonicalSet::new(objects.inner.bytes.borrow().keys().copied().collect());
+    assert_eq!(
+        session
+            .retention()
+            .unwrap()
+            .evaluate(&all)
+            .unwrap()
+            .objects()
+            .len(),
+        0
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

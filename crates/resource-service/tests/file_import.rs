@@ -11,7 +11,10 @@ use resource_service::{
 };
 use resource_types::*;
 
+#[path = "support/cases.rs"]
+mod cases;
 mod support;
+use cases::test_cases;
 use support::imports::*;
 use support::objects::TestObjects;
 use support::*;
