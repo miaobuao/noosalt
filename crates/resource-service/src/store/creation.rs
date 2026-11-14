@@ -2,13 +2,18 @@ use std::fmt;
 
 use resource_core::repository::{RecordWrite, Repository, RepositoryError, RepositoryTransaction};
 use resource_crypto::{EntropySource, LocalStoreKey, seal_local_record};
-use resource_types::LocalStoreId;
 use resource_types::codec::WireValue;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::{LocalRecordId, LocalStoreId};
 
 use super::{EncryptedStore, STORE_CHECK};
 use crate::journal::{FRONTIER_LOCATOR, SessionFrontier};
 use crate::{IntentError, ResourceSession};
+
+mod plan;
+pub use plan::SessionCreationPlan;
+
+type InitialRecord = (LocalRecordId, LocalRecordPurpose, Vec<u8>);
 
 /// Initial installation ownership, not an unlocked session or save receipt.
 /// No service is available until finish verifies the original empty frontier.
@@ -114,30 +119,7 @@ impl<R: Repository> SessionCreation<R> {
         if let CreationState::Rejected(error) = &self.state {
             return Err(error.clone());
         }
-        if self.transaction.writes.is_empty() {
-            self.prepare(
-                STORE_CHECK,
-                LocalRecordPurpose::StoreCheck,
-                &EncryptedStore::<R>::store_check(self.store.store),
-                entropy,
-            )?;
-        }
-        if self.transaction.writes.len() == 1 {
-            let key = self.store.key.record_id(
-                self.store.store,
-                LocalRecordPurpose::SessionFrontier,
-                FRONTIER_LOCATOR,
-            );
-            if key == STORE_CHECK {
-                return Err(IntentError::InvalidStore);
-            }
-            self.prepare(
-                key,
-                LocalRecordPurpose::SessionFrontier,
-                &SessionFrontier::default().to_canonical_bytes(),
-                entropy,
-            )?;
-        }
+        self.prepare_transaction(entropy)?;
         if !matches!(self.state, CreationState::Preparing) {
             self.reconcile()?;
         }
@@ -154,6 +136,40 @@ impl<R: Repository> SessionCreation<R> {
                     EncryptedStore::<R>::fingerprint(&write.value),
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    fn initial_records(&self) -> Result<[InitialRecord; 2], IntentError> {
+        let frontier = self.store.key.record_id(
+            self.store.store,
+            LocalRecordPurpose::SessionFrontier,
+            FRONTIER_LOCATOR,
+        );
+        if frontier == STORE_CHECK {
+            return Err(IntentError::InvalidStore);
+        }
+        Ok([
+            (
+                STORE_CHECK,
+                LocalRecordPurpose::StoreCheck,
+                EncryptedStore::<R>::store_check(self.store.store),
+            ),
+            (
+                frontier,
+                LocalRecordPurpose::SessionFrontier,
+                SessionFrontier::default().to_canonical_bytes(),
+            ),
+        ])
+    }
+
+    fn prepare_transaction(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
+        for (key, purpose, plaintext) in self
+            .initial_records()?
+            .into_iter()
+            .skip(self.transaction.writes.len())
+        {
+            self.prepare(key, purpose, &plaintext, entropy)?;
         }
         Ok(())
     }

@@ -1,7 +1,12 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use resource_repository::SqliteRepository;
+use resource_service::SessionCreationPlan;
+use resource_types::codec::WireValue;
 
 use super::*;
 use support::durable::{ExitRepository, Scratch, assert_no_secrets};
@@ -97,7 +102,7 @@ fn sqlite_creation_keeps_its_writer_and_exact_effects_through_uncertainty_and_re
 }
 
 #[test]
-fn abrupt_initial_commit_exit_preserves_atomic_records_and_never_implies_an_initialized_session() {
+fn abrupt_initial_commit_exit_resumes_only_the_original_durably_staged_plan() {
     let expected = TestRepository::default();
     drop(
         ResourceSession::create(expected.clone(), STORE, store_key(), &mut Entropy(0x60)).unwrap(),
@@ -133,34 +138,45 @@ fn abrupt_initial_commit_exit_preserves_atomic_records_and_never_implies_an_init
             );
         }
         let opened = ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x80));
-        let session = if committed {
-            opened.unwrap()
+        if committed {
+            drop(opened.unwrap());
         } else {
             assert!(matches!(opened, Err(IntentError::InvalidStore)));
-            // Only this fixture knows that this database belongs to an
-            // unfinished first creation. Ordinary open must never reset it.
-            let creation = ResourceSession::prepare_creation(
-                SqliteRepository::open(&database).unwrap(),
-                STORE,
-                store_key(),
-            );
-            let failure = creation
-                .finish(&mut FailAfter {
-                    remaining: 0,
-                    entropy: Entropy(0x60),
-                })
-                .err()
-                .unwrap();
-            assert_writer_owned(&database);
-            drop(failure);
-            let repository = SqliteRepository::open(&database).unwrap();
-            for key in expected.records.borrow().keys() {
-                assert!(repository.read(*key).unwrap().is_none());
-            }
-            ResourceSession::prepare_creation(repository, STORE, store_key())
-                .finish(&mut Entropy(0x60))
-                .unwrap()
-        };
+        }
+        // This fixture owns an unfinished bootstrap, not just an empty file.
+        // A plan is replayable data; production startup still needs that intent.
+        let saved = std::fs::read(scratch.0.join("creation.plan")).unwrap();
+        let mut wrong = saved.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let failure = ResourceSession::resume_protected_creation(
+            SqliteRepository::open(&database).unwrap(),
+            ProtectedStoreKey::system_software(STORE, store_key()),
+            SessionCreationPlan::from_canonical_bytes(&wrong).unwrap(),
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(failure.error(), IntentError::Crypto(_)));
+        assert_writer_owned(&database);
+        drop(failure);
+        let creation = ResourceSession::resume_protected_creation(
+            SqliteRepository::open(&database).unwrap(),
+            ProtectedStoreKey::system_software(STORE, store_key()),
+            SessionCreationPlan::from_canonical_bytes(&saved).unwrap(),
+        )
+        .unwrap();
+        let failure = creation
+            .finish(&mut FailAfter {
+                remaining: 0,
+                entropy: Entropy(0x90),
+            })
+            .err()
+            .unwrap();
+        assert_eq!(
+            failure.error(),
+            &IntentError::Rule(RuleError::Crypto(CryptoError::EntropyUnavailable))
+        );
+        assert_writer_owned(&database);
+        let session = failure.into_creation().finish(&mut Entropy(0xa0)).unwrap();
         session.kernel().unwrap();
         assert_no_secrets(&scratch.0, &[store_key().expose_secret()]);
         drop(session);
@@ -177,14 +193,25 @@ fn session_creation_exit_worker() {
     let database = PathBuf::from(std::env::var_os("NOOSALT_TEST_CREATION_DATABASE").unwrap());
     let committed = std::env::var("NOOSALT_TEST_CREATION_COMMITTED").unwrap() == "1";
     let repository = ExitRepository {
-        inner: SqliteRepository::reserve_create(database)
+        inner: SqliteRepository::reserve_create(&database)
             .unwrap()
             .create()
             .unwrap(),
         commits: 0,
         exit: Some((1, committed)),
     };
-    let _ = ResourceSession::prepare_creation(repository, STORE, store_key())
-        .finish(&mut Entropy(0x60));
+    let mut creation = ResourceSession::prepare_creation(repository, STORE, store_key());
+    let plan = creation.prepare_plan(&mut Entropy(0x60)).unwrap();
+    let parent = database.parent().unwrap();
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(parent.join("creation.plan"))
+        .unwrap();
+    file.write_all(&plan.to_canonical_bytes()).unwrap();
+    file.sync_all().unwrap();
+    std::fs::File::open(parent).unwrap().sync_all().unwrap();
+    let _ = creation.finish(&mut NeverEntropy);
     panic!("expected abrupt exit at the original initial session transaction")
 }

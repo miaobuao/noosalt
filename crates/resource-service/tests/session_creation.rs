@@ -13,6 +13,9 @@ use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
 mod support;
 use support::*;
 
+#[path = "session_creation/plan.rs"]
+mod plan;
+
 #[cfg(target_os = "linux")]
 #[path = "session_creation/durable.rs"]
 mod durable;

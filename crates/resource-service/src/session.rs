@@ -88,6 +88,27 @@ impl<R: Repository> ResourceSession<R> {
         Self::prepare_creation(repository, key.store_id(), key.into_key())
     }
 
+    /// Trusted unfinished-bootstrap recovery, not ordinary installation open.
+    /// The host must independently establish that creation is still authorized.
+    /// Authenticate the exact plan before repository IO or entropy, then reuse
+    /// original creation reconciliation. Failure retains writer and key.
+    pub fn resume_creation(
+        repository: R,
+        store: LocalStoreId,
+        key: LocalStoreKey,
+        plan: crate::SessionCreationPlan,
+    ) -> Result<SessionCreation<R>, Box<crate::SessionCreationFailure<R>>> {
+        SessionCreation::resume(repository, store, key, plan)
+    }
+
+    pub fn resume_protected_creation(
+        repository: R,
+        key: ProtectedStoreKey,
+        plan: crate::SessionCreationPlan,
+    ) -> Result<SessionCreation<R>, Box<crate::SessionCreationFailure<R>>> {
+        Self::resume_creation(repository, key.store_id(), key.into_key(), plan)
+    }
+
     pub fn open(
         repository: R,
         store: LocalStoreId,

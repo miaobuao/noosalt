@@ -40,7 +40,7 @@ pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
 pub use secrets::PhaseSecretStatus;
 pub use session::{LocalUserKeys, ResourceSession};
-pub use store::{SessionCreation, SessionCreationFailure};
+pub use store::{SessionCreation, SessionCreationFailure, SessionCreationPlan};
 pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,
     ObjectWorkPhase, ObjectWorkStatus,

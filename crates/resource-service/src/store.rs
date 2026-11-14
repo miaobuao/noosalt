@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 use crate::IntentError;
 
 mod creation;
-pub use creation::{SessionCreation, SessionCreationFailure};
+pub use creation::{SessionCreation, SessionCreationFailure, SessionCreationPlan};
 
 const STORE_CHECK: LocalRecordId = LocalRecordId::from_bytes([0; 32]);
 
