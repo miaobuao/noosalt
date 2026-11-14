@@ -154,10 +154,11 @@ fn nfkd_normalization_and_whitespace_do_not_change_the_user() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn generated_256_bit_phrase_recovers_public_only_envelopes_after_the_root_is_dropped() {
     use resource_crypto::{
-        RecoveryBundleKey, open_recovery_key_envelope, seal_recovery_key_envelope,
+        RecoveryBundleKey, RecoveryMaterialBinding, RecoveryMaterialCheck,
+        open_recovery_key_envelope, seal_recovery_key_envelope,
     };
     use resource_types::recovery::RecoveryEnvelopeContextV1;
-    use resource_types::{BackupId, ProtocolProfileId};
+    use resource_types::{BackupId, IdentityProfileId, ProtocolProfileId};
     struct TestEntropy;
     impl EntropySource for TestEntropy {
         fn fill_256_bits(
@@ -183,9 +184,19 @@ fn generated_256_bit_phrase_recovers_public_only_envelopes_after_the_root_is_dro
     };
     let secret = RecoveryBundleKey::generate(&mut TestEntropy).unwrap();
     let envelope = seal_recovery_key_envelope(&context, public, &secret, &mut TestEntropy).unwrap();
+    let binding = RecoveryMaterialBinding {
+        user,
+        profile: IdentityProfileId::from_bytes([0x42; 32]),
+        public_key: public,
+    };
+    let check = RecoveryMaterialCheck::new(binding, &mut TestEntropy).unwrap();
     let imported = RecoveryPhrase::import(exposed.as_str(), "").unwrap();
     assert_eq!(imported.verify_user(user), Ok(()));
     assert_eq!(imported.recovery_public_key(), public);
+    assert_eq!(
+        imported.verify_recovery_material(&check).unwrap().binding(),
+        binding
+    );
     let opened = open_recovery_key_envelope(
         &context,
         public,
@@ -197,8 +208,24 @@ fn generated_256_bit_phrase_recovers_public_only_envelopes_after_the_root_is_dro
     let wrong = RecoveryPhrase::import(&phrase("abandon", "art"), "").unwrap();
     assert_eq!(wrong.verify_user(user), Err(IdentityError::UserMismatch));
     assert!(matches!(
+        wrong.verify_recovery_material(&check),
+        Err(IdentityError::UserMismatch)
+    ));
+    assert!(matches!(
         open_recovery_key_envelope(&context, public, &wrong.recovery_receiving_key(), &envelope),
         Err(CryptoError::EnvelopeMismatch)
+    ));
+    let incorrect = RecoveryMaterialCheck::new(
+        RecoveryMaterialBinding {
+            public_key: wrong.recovery_public_key(),
+            ..binding
+        },
+        &mut TestEntropy,
+    )
+    .unwrap();
+    assert!(matches!(
+        imported.verify_recovery_material(&incorrect),
+        Err(IdentityError::Crypto(CryptoError::EnvelopeMismatch))
     ));
 }
 

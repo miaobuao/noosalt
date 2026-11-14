@@ -8,6 +8,9 @@ use zeroize::Zeroizing;
 use super::{PrivateKey, SuiteKem, open_secret_bytes, random_seed, seal_secret_bytes};
 use crate::{CryptoError, EntropySource};
 
+mod check;
+pub use check::{RecoveryMaterialBinding, RecoveryMaterialCheck, VerifiedRecoveryMaterial};
+
 /// Derived only during a recovery ceremony from purpose-separated root IKM.
 /// Not a daily device key, protected local key record, or access credential.
 ///

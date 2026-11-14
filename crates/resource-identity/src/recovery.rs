@@ -3,7 +3,10 @@ use std::fmt;
 use bip39::{Language, Mnemonic};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use resource_crypto::{CryptoError, RecoveryReceivingKey, RecoverySigner, RecoverySigningPurpose};
+use resource_crypto::{
+    CryptoError, RecoveryMaterialCheck, RecoveryReceivingKey, RecoverySigner,
+    RecoverySigningPurpose, VerifiedRecoveryMaterial,
+};
 use resource_types::recovery::RecoveryPublicKey;
 use resource_types::{Ed25519Signature, UserId};
 use sha2::Sha256;
@@ -23,6 +26,7 @@ pub enum IdentityError {
     InvalidWordCount,
     InvalidMnemonic,
     UserMismatch,
+    Crypto(CryptoError),
 }
 
 impl fmt::Display for IdentityError {
@@ -33,6 +37,7 @@ impl fmt::Display for IdentityError {
             Self::InvalidWordCount => "exactly 24 English words required",
             Self::InvalidMnemonic => "invalid English mnemonic or checksum",
             Self::UserMismatch => "identity does not match the expected user",
+            Self::Crypto(error) => return fmt::Display::fmt(error, f),
         })
     }
 }
@@ -106,6 +111,19 @@ impl RecoveryPhrase {
     /// Daily backup construction uses the genesis-bound public key instead.
     pub fn recovery_receiving_key(&self) -> RecoveryReceivingKey {
         RecoveryReceivingKey::derive(&self.derive_key(RECOVERY_HPKE_INFO))
+    }
+
+    /// Check explicitly imported material against the expected signing identity
+    /// and a fresh recovery-only decryption challenge. This does not certify
+    /// where the material was imported from or independently stored.
+    pub fn verify_recovery_material(
+        &self,
+        check: &RecoveryMaterialCheck,
+    ) -> Result<VerifiedRecoveryMaterial, IdentityError> {
+        self.verify_user(check.binding().user)?;
+        check
+            .verify(&self.recovery_receiving_key())
+            .map_err(IdentityError::Crypto)
     }
 
     /// A syntactically valid phrase for another user is not successful recovery.

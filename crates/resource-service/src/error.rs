@@ -48,6 +48,7 @@ pub enum IntentError {
     InvalidDomainIndexKey,
     UnknownPrivateKey,
     InvalidPrivateKey,
+    InvalidRecoveryMaterial,
     MissingFileObject(ObjectId),
 }
 

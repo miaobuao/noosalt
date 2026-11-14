@@ -18,7 +18,8 @@ pub use device::{
 };
 pub use error::CryptoError;
 pub use hpke::{
-    HpkeReceivingKey, PhaseSecret, RecoveryBundleKey, RecoveryReceivingKey, open_index_envelope,
+    HpkeReceivingKey, PhaseSecret, RecoveryBundleKey, RecoveryMaterialBinding,
+    RecoveryMaterialCheck, RecoveryReceivingKey, VerifiedRecoveryMaterial, open_index_envelope,
     open_key_envelope, open_recovery_key_envelope, seal_index_envelope, seal_key_envelope,
     seal_recovery_key_envelope,
 };

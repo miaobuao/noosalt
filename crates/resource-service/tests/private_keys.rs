@@ -8,7 +8,8 @@ use resource_core::repository::{Repository, RepositoryError, RepositoryTransacti
 use resource_core::{Appointment, Request, RuleError, SignedRequest};
 use resource_crypto::{
     DeviceSigningKey, EntropySource, EntropyUnavailable, ManagementSigner, ManagementSigningKey,
-    ProtectablePrivateKey,
+    ProtectablePrivateKey, RecoveryMaterialBinding, RecoveryMaterialCheck,
+    VerifiedRecoveryMaterial,
 };
 use resource_service::{
     FileContentRef, FileIntentService, FileReadStep, FileWriteIntent, HostError, HostLockState,
@@ -36,6 +37,19 @@ fn user_keys(actor: &Actor) -> LocalUserKeys<'_> {
     }
 }
 
+fn recovery_proof(actor: &Actor) -> VerifiedRecoveryMaterial {
+    let check = RecoveryMaterialCheck::new(
+        RecoveryMaterialBinding {
+            user: actor.genesis.user,
+            profile: actor.genesis.profile,
+            public_key: actor.genesis.recovery_public_key,
+        },
+        &mut Entropy(0x20),
+    )
+    .unwrap();
+    actor.root.verify_recovery_material(&check).unwrap()
+}
+
 fn initialize<R: Repository>(
     session: &mut ResourceSession<R>,
     actor: &Actor,
@@ -47,6 +61,7 @@ fn initialize<R: Repository>(
             actor.subject.user,
             IDENTITY_PROFILE,
             user_keys(actor),
+            &recovery_proof(actor),
             entropy,
         )
         .unwrap();
@@ -366,6 +381,7 @@ fn exact_initialization_and_key_retries_do_not_reencrypt_or_append_an_observatio
             alice.subject.user,
             IDENTITY_PROFILE,
             user_keys(&alice),
+            &recovery_proof(&alice),
             &mut no_entropy(),
         )
         .unwrap();
@@ -390,6 +406,81 @@ fn exact_initialization_and_key_retries_do_not_reencrypt_or_append_an_observatio
         host.complete_local_unlock(stale, store_key(), &mut no_entropy()),
         Err(HostError::StaleUnlock)
     ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn local_initialization_requires_matching_recovery_material_before_storage_or_entropy() {
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let reads = Rc::new(Cell::new(0));
+    let mut session = ResourceSession::create(
+        CountRepository {
+            inner: repository.clone(),
+            reads: reads.clone(),
+        },
+        STORE,
+        store_key(),
+        &mut Entropy(0xf0),
+    )
+    .unwrap();
+    let correct = recovery_proof(&alice);
+    let key = alice.root.recovery_receiving_key();
+    let other = resource_crypto::RecoveryReceivingKey::derive(&[0x91; 32]);
+    let mut proofs = Vec::new();
+    for field in 0..3 {
+        let mut binding = correct.binding();
+        match field {
+            0 => binding.user = UserId::from_bytes([0; 32]),
+            1 => binding.profile = IdentityProfileId::from_bytes([0; 32]),
+            _ => binding.public_key = other.public_key(),
+        }
+        let check = RecoveryMaterialCheck::new(binding, &mut Entropy(0x30 + field)).unwrap();
+        proofs.push(
+            check
+                .verify(if field == 2 { &other } else { &key })
+                .unwrap(),
+        );
+    }
+    for initialized in [false, true] {
+        if initialized {
+            session
+                .initialize_user_with_keys(
+                    &alice.genesis,
+                    alice.subject.user,
+                    IDENTITY_PROFILE,
+                    user_keys(&alice),
+                    &correct,
+                    &mut Entropy(0x60),
+                )
+                .unwrap();
+        }
+        let before_reads = reads.get();
+        let before_records = repository.records.borrow().clone();
+        for proof in &proofs {
+            assert_eq!(
+                session.initialize_user_with_keys(
+                    &alice.genesis,
+                    alice.subject.user,
+                    IDENTITY_PROFILE,
+                    user_keys(&alice),
+                    proof,
+                    &mut no_entropy()
+                ),
+                Err(IntentError::InvalidRecoveryMaterial)
+            );
+            assert_eq!(reads.get(), before_reads);
+            assert_eq!(*repository.records.borrow(), before_records);
+        }
+        assert_eq!(
+            session
+                .kernel()
+                .unwrap()
+                .identity(alice.subject.user)
+                .is_ok(),
+            initialized
+        );
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -519,6 +610,7 @@ fn key_observation_and_receipt_authorization_fail_before_private_repository_read
             alice.subject.user,
             IDENTITY_PROFILE,
             user_keys(&alice),
+            &recovery_proof(&alice),
             &mut no_entropy()
         ),
         Err(IntentError::Rule(RuleError::Locked))

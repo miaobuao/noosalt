@@ -54,6 +54,7 @@ fn valid_orphan_private_keys_cannot_be_acknowledged_by_initialization_cache_retr
                 alice.subject.user,
                 IDENTITY_PROFILE,
                 user_keys(&alice),
+                &recovery_proof(&alice),
                 &mut no_entropy(),
             ),
             Err(IntentError::InvalidSessionState)
@@ -111,6 +112,7 @@ fn initialization_keys_control_and_effects_recover_atomically_at_every_encryptio
                     alice.subject.user,
                     IDENTITY_PROFILE,
                     user_keys(&alice),
+                    &recovery_proof(&alice),
                     &mut FailAfter {
                         remaining: failure,
                         entropy: Entropy(0x50),
@@ -129,6 +131,7 @@ fn initialization_keys_control_and_effects_recover_atomically_at_every_encryptio
                     alice.subject.user,
                     IDENTITY_PROFILE,
                     user_keys(&alice),
+                    &recovery_proof(&alice),
                     &mut Entropy(0x50),
                 )
                 .unwrap_err()

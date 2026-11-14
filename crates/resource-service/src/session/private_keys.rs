@@ -3,7 +3,7 @@ use resource_core::repository::Repository;
 use resource_core::{Caller, ControlTransition, DeviceRef, RuleError, Subject};
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, HpkeReceivingKey, ManagementSigner,
-    ManagementSigningKey, ProtectablePrivateKey,
+    ManagementSigningKey, ProtectablePrivateKey, RecoveryMaterialBinding, VerifiedRecoveryMaterial,
 };
 use resource_types::local::LocalPrivateKeyId;
 use resource_types::{IdentityProfileId, UserId};
@@ -14,17 +14,28 @@ use crate::{IntentError, PrivateKeyBinding, PrivateKeyStatus};
 
 impl<R: Repository> ResourceSession<R> {
     /// Persist generated local keys and the approved genesis in one original
-    /// session transaction. Observing a remote genesis never invents keys.
+    /// session transaction after a matching material round trip. That proof is
+    /// not independent custody or backup. Remote observation never invents keys.
     pub fn initialize_user_with_keys(
         &mut self,
         genesis: &UserGenesis,
         expected_user: UserId,
         expected_profile: IdentityProfileId,
         keys: LocalUserKeys<'_>,
+        recovery: &VerifiedRecoveryMaterial,
         entropy: &mut impl EntropySource,
     ) -> Result<[PrivateKeyStatus; 3], IntentError> {
         if self.locked {
             return Err(RuleError::Locked.into());
+        }
+        if recovery.binding()
+            != (RecoveryMaterialBinding {
+                user: genesis.user,
+                profile: genesis.profile,
+                public_key: genesis.recovery_public_key,
+            })
+        {
+            return Err(IntentError::InvalidRecoveryMaterial);
         }
         let (kernel, store) = self.parts()?;
         let subject = genesis.device.subject;

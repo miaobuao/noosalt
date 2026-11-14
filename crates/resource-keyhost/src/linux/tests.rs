@@ -6,7 +6,7 @@ use resource_core::repository::RepositoryError;
 use resource_core::{Appointment, Request, RuleError, SignedRequest, Subject};
 use resource_crypto::{
     CryptoError, DeviceSigningKey, DomainIndexKey, EntropyUnavailable, HpkeReceivingKey,
-    ManagementSigningKey, ProtectablePrivateKey,
+    ManagementSigningKey, ProtectablePrivateKey, RecoveryMaterialBinding, RecoveryMaterialCheck,
 };
 use resource_identity::RecoveryPhrase;
 use resource_repository::{FileObjectRepository, SqliteRepository};
@@ -250,6 +250,20 @@ fn isolated_provider_worker() {
         &root_key,
     )
     .unwrap();
+    let check = RecoveryMaterialCheck::new(
+        RecoveryMaterialBinding {
+            user: genesis.user,
+            profile: genesis.profile,
+            public_key: genesis.recovery_public_key,
+        },
+        &mut Entropy(0x16),
+    )
+    .unwrap();
+    let words = root_key.expose_words();
+    drop(root_key);
+    let imported = RecoveryPhrase::import(words.as_str(), "").unwrap();
+    let recovery = imported.verify_recovery_material(&check).unwrap();
+    drop((imported, check));
     session
         .initialize_user_with_keys(
             &genesis,
@@ -260,6 +274,7 @@ fn isolated_provider_worker() {
                 receiving: &receiving,
                 management: &management,
             },
+            &recovery,
             &mut Entropy(0x90),
         )
         .unwrap();
@@ -302,14 +317,7 @@ fn isolated_provider_worker() {
         private_seed(&domain_manager),
         Zeroizing::new(*index.expose_secret()),
     ];
-    drop((
-        root_key,
-        signing,
-        receiving,
-        management,
-        domain_manager,
-        index,
-    ));
+    drop((signing, receiving, management, domain_manager, index));
     assert_eq!(resource.lock(), Ok(HostLockState::Locked));
     // A resource lock must not lock a system collection shared by other apps.
     {
@@ -496,6 +504,7 @@ fn isolated_provider_worker() {
             &*file.secrets[0],
             &*file.secrets[1],
             files::CONTENT,
+            words.as_str().as_bytes(),
             &password,
         ],
     );
@@ -613,6 +622,7 @@ fn isolated_provider_worker() {
             &*file.secrets[0],
             &*file.secrets[1],
             files::CONTENT,
+            words.as_str().as_bytes(),
             &password,
         ],
     );

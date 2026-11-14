@@ -19,7 +19,8 @@ type PrivateKey = <SuiteKem as Kem>::PrivateKey;
 
 mod recovery;
 pub use recovery::{
-    RecoveryBundleKey, RecoveryReceivingKey, open_recovery_key_envelope, seal_recovery_key_envelope,
+    RecoveryBundleKey, RecoveryMaterialBinding, RecoveryMaterialCheck, RecoveryReceivingKey,
+    VerifiedRecoveryMaterial, open_recovery_key_envelope, seal_recovery_key_envelope,
 };
 
 /// Fresh device receiving key, independent of device signing and transport.
