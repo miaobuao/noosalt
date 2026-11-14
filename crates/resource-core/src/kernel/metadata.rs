@@ -1,0 +1,73 @@
+use resource_types::FactId;
+use resource_types::fact::FactContextV1;
+
+use super::Kernel;
+use crate::RuleError;
+use crate::authority::WriterAuthorization;
+use crate::files::{OpenedResourceFact, ValidatedResourceFact};
+use crate::keys::PhaseSecretBinding;
+
+/// Historical author and source evidence for validating private metadata, not
+/// current service access, a verified seal, or a secret-store handle.
+///
+/// ```compile_fail
+/// use resource_core::HistoricalFactEvidence;
+/// fn forge() -> HistoricalFactEvidence<'static> {
+///     HistoricalFactEvidence { writer: todo!(), source: todo!() }
+/// }
+/// ```
+pub struct HistoricalFactEvidence<'a> {
+    writer: WriterAuthorization,
+    source: &'a PhaseSecretBinding,
+}
+
+impl HistoricalFactEvidence<'_> {
+    /// Original signed public binding only. Material must already have been
+    /// received and confirmed through its independently authorized path.
+    pub fn source(&self) -> &PhaseSecretBinding {
+        self.source
+    }
+}
+
+impl Kernel {
+    /// A verified control projection can establish past authorship while its
+    /// resource metadata is missing. No completion or member latch is opened.
+    pub fn historical_fact_evidence(
+        &self,
+        context: &FactContextV1,
+    ) -> Result<HistoricalFactEvidence<'_>, RuleError> {
+        let authority = self.authority(context.domain)?;
+        let device = self
+            .identity(context.author.subject.user)?
+            .historical_device(context.author)?;
+        let writer = authority.historical_writer(context.policy, &device)?;
+        let source = authority.control_phase_secret_source(context.policy)?;
+        if source.context.profile != context.profile {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(HistoricalFactEvidence { writer, source })
+    }
+
+    /// Preserve verified metadata without promoting it to shared state or
+    /// checking whether its historical author still has current membership.
+    pub fn retain_history_candidate(
+        &mut self,
+        fact: &OpenedResourceFact,
+    ) -> Result<FactId, RuleError> {
+        let validated = self.validate_historical(fact)?;
+        let id = fact.id();
+        self.files.retain(validated);
+        Ok(id)
+    }
+
+    pub(super) fn validate_historical(
+        &self,
+        fact: &OpenedResourceFact,
+    ) -> Result<ValidatedResourceFact, RuleError> {
+        let evidence = self.historical_fact_evidence(&fact.original().encrypted.header.context)?;
+        if fact.source() != evidence.source {
+            return Err(RuleError::WrongScope);
+        }
+        self.files.validate(fact, &evidence.writer)
+    }
+}

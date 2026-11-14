@@ -15,8 +15,8 @@ pub(crate) fn load_fact_secret(
     store: &EncryptedStore<impl Repository>,
     context: &FactContextV1,
 ) -> Result<PhaseSecret, IntentError> {
-    let source = kernel.historical_phase_secret_source(context.domain, context.policy)?;
-    Ok(StoredPhaseSecret::load(store, source)?
+    let evidence = kernel.historical_fact_evidence(context)?;
+    Ok(StoredPhaseSecret::load(store, evidence.source())?
         .ok_or(IntentError::UnknownPhaseSecret)?
         .secret)
 }
@@ -27,7 +27,8 @@ pub(crate) fn open_original(
     original: &SignedResourceFact,
 ) -> Result<OpenedResourceFact, IntentError> {
     let context = &original.encrypted.header.context;
-    let source = kernel.historical_phase_secret_source(context.domain, context.policy)?;
+    let evidence = kernel.historical_fact_evidence(context)?;
+    let source = evidence.source();
     let secret = StoredPhaseSecret::load(store, source)?
         .ok_or(IntentError::UnknownPhaseSecret)?
         .secret;

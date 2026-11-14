@@ -152,6 +152,146 @@ fn explicit_validation_receipt_breaks_the_old_secret_cycle_without_opening_curre
     ));
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn historical_metadata_replays_before_its_policy_seal_without_opening_any_output() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let fixture = fixture_with_seal(&alice, &bob, true);
+    let (mut session, _) = uncompleted(TestRepository::default(), &alice, &bob, &fixture);
+    let checkpoint = session.kernel().unwrap().control_checkpoint();
+    cache(&mut session, &bob, &fixture, &mut Entropy(0x82)).unwrap();
+    session
+        .retain_history_candidate(&fixture.candidate, &mut Entropy(0x83))
+        .unwrap();
+    assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+    let mut session = reopen(session);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
+    assert_closed(&mut session, &bob, &fixture);
+    let kernel = session.kernel().unwrap();
+    let caller = alice.caller(kernel);
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    assert_eq!(
+        kernel.read_fact(&reader, fixture.candidate.id()),
+        Err(RuleError::WaitingSeal)
+    );
+    assert!(matches!(
+        kernel.file_history(&reader),
+        Err(RuleError::WaitingSeal)
+    ));
+    assert!(matches!(
+        kernel.open_key_publication(&caller, DOMAIN),
+        Err(RuleError::WaitingSeal)
+    ));
+    assert!(matches!(
+        session.open_crypto_ready(&caller, DOMAIN),
+        Err(IntentError::Rule(RuleError::WaitingSeal))
+    ));
+    assert_eq!(kernel.control_checkpoint(), checkpoint);
+    complete(&mut session, &fixture);
+    let session = reopen(session);
+    let kernel = session.kernel().unwrap();
+    let reader = kernel
+        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE)
+        .unwrap();
+    assert_eq!(
+        kernel
+            .read_fact(&reader, fixture.candidate.id())
+            .unwrap()
+            .original(),
+        &fixture.candidate
+    );
+    assert_eq!(kernel.retained_fact_count(), 1);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn pending_metadata_author_and_source_are_checked_before_secret_store_io() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let fixture = fixture_with_seal(&alice, &bob, true);
+    let reads = Rc::new(Cell::new(0));
+    let (mut session, _) = uncompleted(
+        CountRepository {
+            inner: TestRepository::default(),
+            reads: reads.clone(),
+        },
+        &alice,
+        &bob,
+        &fixture,
+    );
+    cache(&mut session, &bob, &fixture, &mut Entropy(0x82)).unwrap();
+    let before = reads.get();
+    let mut wrong_author = fixture.candidate.clone();
+    wrong_author.encrypted.header.context.author = bob.reference(session.kernel().unwrap());
+    assert_eq!(
+        session.retain_history_candidate(&wrong_author, &mut FailAfter(0, Entropy(0x83))),
+        Err(IntentError::Rule(RuleError::NotAuthorized))
+    );
+    let mut wrong_profile = fixture.candidate.clone();
+    wrong_profile.encrypted.header.context.profile = ProtocolProfileId::from_bytes([0xff; 32]);
+    assert_eq!(
+        session.retain_history_candidate(&wrong_profile, &mut FailAfter(0, Entropy(0x83))),
+        Err(IntentError::Rule(RuleError::WrongScope))
+    );
+    assert_eq!(reads.get(), before);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    assert_closed(&mut session, &bob, &fixture);
+}
+
+test_cases! {
+    pending_metadata_retention_recovers_only_original_observations {
+        encryption_log: (0),
+        encryption_frontier: (1),
+        transaction_before: (2),
+        transaction_after: (3),
+    }
+}
+
+fn pending_metadata_retention_recovers_only_original_observations(mode: usize) {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let fixture = fixture_with_seal(&alice, &bob, true);
+    let fault = Rc::new(Cell::new(None));
+    let repository = TestRepository::default();
+    let (mut session, _) = uncompleted(
+        FaultRepository {
+            inner: repository.clone(),
+            fault: fault.clone(),
+        },
+        &alice,
+        &bob,
+        &fixture,
+    );
+    cache(&mut session, &bob, &fixture, &mut Entropy(0x82)).unwrap();
+    let failed = if mode < 2 {
+        session.retain_history_candidate(&fixture.candidate, &mut FailAfter(mode, Entropy(0x83)))
+    } else {
+        fault.set(Some(if mode == 2 {
+            Fault::BeforeCommit
+        } else {
+            Fault::AfterCommit
+        }));
+        session.retain_history_candidate(&fixture.candidate, &mut Entropy(0x83))
+    };
+    assert!(failed.is_err());
+    assert!(matches!(
+        session.kernel(),
+        Err(IntentError::RecoveryRequired)
+    ));
+    session.recover(&mut Entropy(0x90)).unwrap();
+    let mut session = reopen(session);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
+    assert_closed(&mut session, &bob, &fixture);
+    let records = repository.records.borrow().clone();
+    session
+        .retain_history_candidate(&fixture.candidate, &mut FailAfter(0, Entropy(0x84)))
+        .unwrap();
+    assert_eq!(*repository.records.borrow(), records);
+    complete(&mut session, &fixture);
+    assert_eq!(reopen(session).kernel().unwrap().retained_fact_count(), 1);
+}
+
 test_cases! {
     validation_receipt_recovers_exact_material_with_pending_seals {
         encryption_first: (0),

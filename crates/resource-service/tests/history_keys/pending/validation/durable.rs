@@ -7,6 +7,86 @@ use super::*;
 use support::durable::{ExitRepository, Scratch, assert_no_secrets};
 
 test_cases! {
+    sqlite_pending_metadata_replays_only_a_committed_original_without_destructors {
+        before: (false),
+        after: (true),
+    }
+}
+
+fn sqlite_pending_metadata_replays_only_a_committed_original_without_destructors(committed: bool) {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let fixture = fixture_with_seal(&alice, &bob, true);
+    let scratch = Scratch::new("pending-historical-metadata");
+    let database = scratch.0.join("repository.sqlite");
+    let (mut session, _) = uncompleted(
+        SqliteRepository::create(&database).unwrap(),
+        &alice,
+        &bob,
+        &fixture,
+    );
+    cache(&mut session, &bob, &fixture, &mut Entropy(0x82)).unwrap();
+    drop(session.into_repository());
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pending::validation::durable::validation_receipt_crash_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("NOOSALT_TEST_VALIDATION_DATABASE", &database)
+        .env("NOOSALT_TEST_VALIDATION_COMPLETION", "0")
+        .env("NOOSALT_TEST_VALIDATION_RETAIN", "1")
+        .env(
+            "NOOSALT_TEST_VALIDATION_COMMITTED",
+            if committed { "1" } else { "0" },
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut session = ResourceSession::open(
+        SqliteRepository::open(&database).unwrap(),
+        STORE,
+        store_key(),
+        &mut Entropy(0x90),
+    )
+    .unwrap();
+    assert_eq!(
+        session.kernel().unwrap().retained_fact_count(),
+        u64::from(committed)
+    );
+    assert_closed(&mut session, &bob, &fixture);
+    session
+        .retain_history_candidate(&fixture.candidate, &mut Entropy(0x83))
+        .unwrap();
+    let mut session = reopen(session);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
+    assert_closed(&mut session, &bob, &fixture);
+    complete(&mut session, &fixture);
+    let session = reopen(session);
+    let kernel = session.kernel().unwrap();
+    let reader = kernel
+        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE)
+        .unwrap();
+    assert_eq!(
+        kernel
+            .read_fact(&reader, fixture.candidate.id())
+            .unwrap()
+            .original(),
+        &fixture.candidate
+    );
+    drop(session.into_repository());
+    assert_no_secrets(
+        &scratch.0,
+        &[fixture.secret.expose_secret(), store_key().expose_secret()],
+    );
+}
+
+test_cases! {
     sqlite_material_and_disclosure_replay_only_their_own_committed_transactions {
         receipt_before: (false, false),
         receipt_after: (false, true),
@@ -152,7 +232,11 @@ fn validation_receipt_crash_worker() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let fixture = fixture_with_seal(&alice, &bob, true);
-    if completion {
+    if std::env::var("NOOSALT_TEST_VALIDATION_RETAIN").is_ok() {
+        session
+            .retain_history_candidate(&fixture.candidate, &mut Entropy(0x83))
+            .unwrap();
+    } else if completion {
         session
             .apply_control(fixture.transitions[7].clone(), &mut Entropy(0x84))
             .unwrap();

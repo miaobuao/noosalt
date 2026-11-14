@@ -139,15 +139,9 @@ impl Authority {
         self.require_management()?;
         let recipients = &plan.recipients;
         let previous = self.control_entry(recipients.base.object_id())?;
-        // Check the signed public binding even while its metadata seal is
-        // pending. Material and publication APIs still require completion.
-        let source = self
-            .control_entry(plan.policy.object_id())?
-            .state
-            .keys
-            .as_ref()
-            .ok_or(RuleError::WaitingKeys)?
-            .binding();
+        // Check public evidence even while its metadata seal is pending.
+        // Receipt and publication establish their own independent conditions.
+        let source = self.control_phase_secret_source(plan.policy)?;
         if recipients.domain != self.domain
             || source != &plan.source
             || recipients.phase != source.context.phase

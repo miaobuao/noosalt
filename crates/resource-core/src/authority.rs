@@ -644,6 +644,14 @@ impl Authority {
         if !entry.ready {
             return Err(RuleError::WaitingSeal);
         }
+        self.control_phase_secret_source(policy)
+    }
+
+    pub(crate) fn control_phase_secret_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<&PhaseSecretBinding, RuleError> {
+        let entry = self.control_entry(policy.object_id())?;
         Ok(entry
             .state
             .keys
@@ -652,15 +660,14 @@ impl Authority {
             .binding())
     }
 
+    /// Past author qualification from signed control evidence, not admission
+    /// of that policy's metadata or current membership of the author.
     pub fn historical_writer(
         &self,
         policy: DomainControlId,
         device: &VerifiedDevice,
     ) -> Result<WriterAuthorization, RuleError> {
-        let entry = self.journal.get(policy.object_id())?;
-        if !entry.ready {
-            return Err(RuleError::WaitingSeal);
-        }
+        let entry = self.control_entry(policy.object_id())?;
         if !entry
             .state
             .members

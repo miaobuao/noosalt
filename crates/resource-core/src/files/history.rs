@@ -26,7 +26,9 @@ impl ValidatedResourceFact {
 ///
 /// ```compile_fail
 /// use resource_core::files::ValidatedSeal;
-/// fn forge() -> ValidatedSeal { ValidatedSeal { domain: todo!(), base: todo!(), additions: todo!() } }
+/// fn forge() -> ValidatedSeal {
+///     ValidatedSeal { domain: todo!(), base: todo!(), additions: todo!(), resources: todo!() }
+/// }
 /// ```
 pub struct ValidatedSeal {
     domain: AccessDomainId,

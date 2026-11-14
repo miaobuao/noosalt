@@ -25,6 +25,8 @@ pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
 pub use control::{ControlCheckpoint, ControlTransition};
 mod history;
+mod metadata;
+pub use metadata::HistoricalFactEvidence;
 mod management;
 pub use history::{HistoricalPhaseSecretHandle, HistoryKeyPublication};
 mod private_keys;
@@ -292,18 +294,6 @@ impl Kernel {
         Ok(id)
     }
 
-    /// Preserves verified historical metadata without promoting it to the
-    /// current shared state or checking the old author's current membership.
-    pub fn retain_history_candidate(
-        &mut self,
-        fact: &OpenedResourceFact,
-    ) -> Result<FactId, RuleError> {
-        let validated = self.validate_historical(fact)?;
-        let id = fact.id();
-        self.files.retain(validated);
-        Ok(id)
-    }
-
     pub fn prepare_admission(
         &self,
         caller: &Caller,
@@ -459,24 +449,6 @@ impl Kernel {
         let authority = self.authority(handle.domain)?;
         authority.can_read(handle.caller.user)?;
         Ok(authority)
-    }
-
-    fn validate_historical(
-        &self,
-        fact: &OpenedResourceFact,
-    ) -> Result<ValidatedResourceFact, RuleError> {
-        if self.historical_phase_secret_source(fact.body().domain, fact.body().policy)?
-            != fact.source()
-        {
-            return Err(RuleError::WrongScope);
-        }
-        let device = self
-            .identity(fact.body().author.subject.user)?
-            .historical_device(fact.body().author)?;
-        let authorization = self
-            .authority(fact.body().domain)?
-            .historical_writer(fact.body().policy, &device)?;
-        self.files.validate(fact, &authorization)
     }
 
     fn current_subject(&self, subject: Subject) -> Result<VerifiedDevice, RuleError> {

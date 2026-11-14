@@ -7,6 +7,9 @@ use resource_types::*;
 
 use super::support::*;
 
+#[path = "pending/metadata.rs"]
+mod metadata;
+
 fn append(
     kernel: &mut Kernel,
     owner: &Actor,
