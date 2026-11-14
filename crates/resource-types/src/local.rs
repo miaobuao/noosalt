@@ -2,7 +2,8 @@
 
 use crate::cipher::ObjectNonce;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use crate::{LocalRecordId, LocalStoreId};
+use crate::control::ControlScope;
+use crate::{DeviceId, LocalRecordId, LocalStoreId, ManagementKeyId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalRecordPurpose {
@@ -25,6 +26,8 @@ pub enum LocalRecordPurpose {
     DomainPhaseSecret,
     /// Stable material bound to the owner's exact signed domain genesis.
     DomainIndexKey,
+    /// Installation-only software private keys, never recovery backups.
+    SoftwarePrivateKey,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -42,6 +45,7 @@ impl WireValue for LocalRecordPurpose {
             Self::ManagementResult => 9,
             Self::DomainPhaseSecret => 10,
             Self::DomainIndexKey => 11,
+            Self::SoftwarePrivateKey => 12,
         });
     }
 
@@ -59,6 +63,54 @@ impl WireValue for LocalRecordPurpose {
             9 => Ok(Self::ManagementResult),
             10 => Ok(Self::DomainPhaseSecret),
             11 => Ok(Self::DomainIndexKey),
+            12 => Ok(Self::SoftwarePrivateKey),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+/// Public material identity, not a credential, appointment or key-protection
+/// claim. Receiving material is identified by its actual HPKE public key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LocalPrivateKeyId {
+    DeviceSigning(DeviceId),
+    Receiving([u8; 32]),
+    Management {
+        scope: ControlScope,
+        key: ManagementKeyId,
+    },
+}
+
+impl WireValue for LocalPrivateKeyId {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::DeviceSigning(device) => {
+                encoder.array(2);
+                encoder.unsigned(0);
+                device.encode(encoder);
+            }
+            Self::Receiving(public) => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                encoder.bytes(public);
+            }
+            Self::Management { scope, key } => {
+                encoder.array(3);
+                encoder.unsigned(2);
+                scope.encode(encoder);
+                key.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match (decoder.array_len()?, decoder.unsigned()?) {
+            (2, 0) => Ok(Self::DeviceSigning(DeviceId::decode(decoder)?)),
+            (2, 1) => Ok(Self::Receiving(decoder.fixed_bytes()?)),
+            (3, 2) => Ok(Self::Management {
+                scope: ControlScope::decode(decoder)?,
+                key: ManagementKeyId::decode(decoder)?,
+            }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

@@ -6,6 +6,8 @@ mod index;
 mod local;
 #[path = "contracts/object.rs"]
 mod object;
+#[path = "contracts/private_keys.rs"]
+mod private_keys;
 #[path = "contracts/signatures.rs"]
 mod signatures;
 #[path = "contracts/support.rs"]

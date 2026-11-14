@@ -1,9 +1,10 @@
 use ed25519_dalek::{Signer, SigningKey};
 use resource_types::control::ControlScope;
+use resource_types::local::{EncryptedLocalRecordV1, LocalPrivateKeyId, LocalRecordBinding};
 use resource_types::{DeviceId, Ed25519Signature, ManagementKeyId, UserId};
 use zeroize::Zeroizing;
 
-use crate::{CryptoError, EntropySource, SigningDomain};
+use crate::{CryptoError, EntropySource, LocalStoreKey, ProtectablePrivateKey, SigningDomain};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeviceSigningPurpose {
@@ -38,7 +39,7 @@ pub trait DeviceSigner {
     ) -> Result<Ed25519Signature, CryptoError>;
 }
 
-/// Independent device secret; no cloning, logging, seed import or key export.
+/// Independent device secret; no cloning, logging or naked seed import/export.
 ///
 /// ```compile_fail
 /// use resource_crypto::DeviceSigningKey;
@@ -63,6 +64,39 @@ impl DeviceSigner for DeviceSigningKey {
         canonical_body: &[u8],
     ) -> Result<Ed25519Signature, CryptoError> {
         Ok(sign(&self.0, purpose.domain(), canonical_body))
+    }
+}
+
+impl ProtectablePrivateKey for DeviceSigningKey {
+    fn local_key_id(&self) -> LocalPrivateKeyId {
+        LocalPrivateKeyId::DeviceSigning(self.device_id())
+    }
+
+    fn seal_local(
+        &self,
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedLocalRecordV1, CryptoError> {
+        let seed = Zeroizing::new(self.0.to_bytes());
+        crate::private_keys::seal(wrapping, binding, self.local_key_id(), &seed, entropy)
+    }
+
+    fn open_local(
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        expected: LocalPrivateKeyId,
+        record: &EncryptedLocalRecordV1,
+    ) -> Result<Self, CryptoError> {
+        if !matches!(expected, LocalPrivateKeyId::DeviceSigning(_)) {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let seed = crate::private_keys::open(wrapping, binding, expected, record)?;
+        let key = Self(SigningKey::from_bytes(&seed));
+        if key.local_key_id() != expected {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        Ok(key)
     }
 }
 
@@ -120,6 +154,45 @@ impl ManagementSigner for ManagementSigningKey {
             SigningDomain::ManagementPossession,
             canonical_appointment,
         ))
+    }
+}
+
+impl ProtectablePrivateKey for ManagementSigningKey {
+    fn local_key_id(&self) -> LocalPrivateKeyId {
+        LocalPrivateKeyId::Management {
+            scope: self.scope,
+            key: self.public_key(),
+        }
+    }
+
+    fn seal_local(
+        &self,
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedLocalRecordV1, CryptoError> {
+        let seed = Zeroizing::new(self.key.to_bytes());
+        crate::private_keys::seal(wrapping, binding, self.local_key_id(), &seed, entropy)
+    }
+
+    fn open_local(
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        expected: LocalPrivateKeyId,
+        record: &EncryptedLocalRecordV1,
+    ) -> Result<Self, CryptoError> {
+        let LocalPrivateKeyId::Management { scope, .. } = expected else {
+            return Err(CryptoError::InvalidPrivateKey);
+        };
+        let seed = crate::private_keys::open(wrapping, binding, expected, record)?;
+        let key = Self {
+            scope,
+            key: SigningKey::from_bytes(&seed),
+        };
+        if key.local_key_id() != expected {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        Ok(key)
     }
 }
 

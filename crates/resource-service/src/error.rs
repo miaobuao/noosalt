@@ -45,6 +45,8 @@ pub enum IntentError {
     InvalidPhaseSecret,
     UnknownDomainIndexKey,
     InvalidDomainIndexKey,
+    UnknownPrivateKey,
+    InvalidPrivateKey,
     MissingFileObject(ObjectId),
 }
 

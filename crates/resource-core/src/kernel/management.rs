@@ -1,6 +1,6 @@
 use resource_crypto::ManagementSigner;
 use resource_types::control::ControlScope;
-use resource_types::{AccessDomainId, ObjectId};
+use resource_types::{AccessDomainId, ManagementKeyId, ObjectId};
 
 use super::{Caller, Kernel};
 use crate::authority::{DomainChange, DomainProposal};
@@ -101,6 +101,25 @@ impl Kernel {
         term: u64,
         signer: &impl ManagementSigner,
     ) -> Result<DeviceRef, RuleError> {
+        let expected = self.management_key_for_request(caller, scope, predecessor, term)?;
+        if expected != signer.public_key() {
+            return Err(RuleError::NotAuthorized);
+        }
+        if signer.scope() != scope {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(self.current_subject(caller.subject)?.reference())
+    }
+
+    /// Select only this current host's exact key before private-key storage
+    /// access. This is not permission to sign an unchecked request or publish.
+    pub fn management_key_for_request(
+        &self,
+        caller: &Caller,
+        scope: ControlScope,
+        predecessor: ObjectId,
+        term: u64,
+    ) -> Result<ManagementKeyId, RuleError> {
         self.check_caller(caller)?;
         let (frontier, appointment) = match scope {
             ControlScope::User(user) => {
@@ -121,12 +140,9 @@ impl Kernel {
         if term != appointment.term {
             return Err(RuleError::WrongTerm);
         }
-        if appointment.host != caller.subject || appointment.public_key != signer.public_key() {
+        if appointment.host != caller.subject {
             return Err(RuleError::NotAuthorized);
         }
-        if signer.scope() != scope {
-            return Err(RuleError::WrongScope);
-        }
-        Ok(self.current_subject(caller.subject)?.reference())
+        Ok(appointment.public_key)
     }
 }

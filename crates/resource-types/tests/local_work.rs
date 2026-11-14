@@ -1,5 +1,5 @@
 use resource_types::codec::WireValue;
-use resource_types::local::LocalRecordPurpose;
+use resource_types::local::{LocalPrivateKeyId, LocalRecordPurpose};
 use resource_types::{DeviceId, FileImportId, ObjectWorkId, OperationId, RetentionRootId, UserId};
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -51,6 +51,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::ManagementResult,
         LocalRecordPurpose::DomainPhaseSecret,
         LocalRecordPurpose::DomainIndexKey,
+        LocalRecordPurpose::SoftwarePrivateKey,
     ]
     .into_iter()
     .enumerate()
@@ -61,7 +62,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             Ok(purpose)
         );
     }
-    for unknown in [12, 23, 0x20, 0xf6] {
+    for unknown in [13, 23, 0x20, 0xf6] {
         assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
     }
     let user = UserId::from_bytes([1; 32]);
@@ -115,4 +116,36 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         OperationId::from_canonical_bytes(&operation.to_canonical_bytes()),
         Ok(operation)
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn private_material_identifiers_are_typed_closed_and_never_normalize_wrong_shapes() {
+    use resource_types::ManagementKeyId;
+    use resource_types::control::ControlScope;
+
+    let user = UserId::from_bytes([1; 32]);
+    for id in [
+        LocalPrivateKeyId::DeviceSigning(DeviceId::from_bytes([2; 32])),
+        LocalPrivateKeyId::Receiving([3; 32]),
+        LocalPrivateKeyId::Management {
+            scope: ControlScope::User(user),
+            key: ManagementKeyId::from_bytes([4; 32]),
+        },
+    ] {
+        let encoded = id.to_canonical_bytes();
+        assert_eq!(LocalPrivateKeyId::from_canonical_bytes(&encoded), Ok(id));
+        for end in [0, 1, 2, encoded.len() - 1] {
+            assert!(LocalPrivateKeyId::from_canonical_bytes(&encoded[..end]).is_err());
+        }
+        for fault in 0..3 {
+            let mut encoded = encoded.clone();
+            match fault {
+                0 => encoded[0] = 0x84,
+                1 => encoded[1] = 3,
+                _ => encoded.push(0),
+            }
+            assert!(LocalPrivateKeyId::from_canonical_bytes(&encoded).is_err());
+        }
+    }
 }

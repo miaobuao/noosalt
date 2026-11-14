@@ -23,6 +23,7 @@ pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
 pub use control::{ControlCheckpoint, ControlTransition};
 mod management;
+mod private_keys;
 mod scopes;
 use scopes::{IdentityRevision, ScopeDependencies};
 

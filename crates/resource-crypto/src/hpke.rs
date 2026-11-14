@@ -8,9 +8,10 @@ use resource_types::codec::{Encoder, WireValue};
 use resource_types::envelope::{
     EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
 };
+use resource_types::local::{EncryptedLocalRecordV1, LocalPrivateKeyId, LocalRecordBinding};
 use zeroize::Zeroizing;
 
-use crate::{CryptoError, DomainIndexKey, EntropySource};
+use crate::{CryptoError, DomainIndexKey, EntropySource, LocalStoreKey, ProtectablePrivateKey};
 
 type SuiteKem = X25519HkdfSha256;
 type SuiteAead = ChaCha20Poly1305;
@@ -32,6 +33,47 @@ impl HpkeReceivingKey {
 
     pub fn public_key(&self) -> [u8; 32] {
         SuiteKem::sk_to_pk(&self.0).to_bytes().into()
+    }
+}
+
+impl ProtectablePrivateKey for HpkeReceivingKey {
+    fn local_key_id(&self) -> LocalPrivateKeyId {
+        LocalPrivateKeyId::Receiving(self.public_key())
+    }
+
+    fn seal_local(
+        &self,
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedLocalRecordV1, CryptoError> {
+        let mut secret = Zeroizing::new([0; 32]);
+        self.0.write_exact(&mut secret[..]);
+        crate::private_keys::seal(wrapping, binding, self.local_key_id(), &secret, entropy)
+    }
+
+    fn open_local(
+        wrapping: &LocalStoreKey,
+        binding: LocalRecordBinding,
+        expected: LocalPrivateKeyId,
+        record: &EncryptedLocalRecordV1,
+    ) -> Result<Self, CryptoError> {
+        if !matches!(expected, LocalPrivateKeyId::Receiving(_)) {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let secret = crate::private_keys::open(wrapping, binding, expected, record)?;
+        // RFC 9180 deserialization clamps; do not silently repair a different
+        // private encoding. These are canonicality bits, not secret equality.
+        if secret[0] & 7 != 0 || secret[31] & 0xc0 != 0x40 {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        let private =
+            PrivateKey::from_bytes(&secret[..]).map_err(|_| CryptoError::InvalidPrivateKey)?;
+        let key = Self(private);
+        if key.local_key_id() != expected {
+            return Err(CryptoError::InvalidPrivateKey);
+        }
+        Ok(key)
     }
 }
 

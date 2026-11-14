@@ -1,0 +1,68 @@
+use resource_core::Subject;
+use resource_core::repository::Repository;
+use resource_crypto::ProtectablePrivateKey;
+use resource_types::LocalRecordId;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::local::{LocalPrivateKeyId, LocalRecordPurpose, RecordRevision};
+
+use crate::IntentError;
+use crate::store::EncryptedStore;
+
+/// Public record locator data, never a signer handle or current qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateKeyBinding {
+    pub subject: Subject,
+    pub key: LocalPrivateKeyId,
+}
+
+impl WireValue for PrivateKeyBinding {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.key.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            key: LocalPrivateKeyId::decode(decoder)?,
+        })
+    }
+}
+
+impl PrivateKeyBinding {
+    pub(crate) fn record_key(
+        &self,
+        store: &EncryptedStore<impl Repository>,
+    ) -> Result<LocalRecordId, IntentError> {
+        store.record_key(
+            LocalRecordPurpose::SoftwarePrivateKey,
+            &self.to_canonical_bytes(),
+        )
+    }
+
+    pub(crate) fn load<K: ProtectablePrivateKey>(
+        &self,
+        store: &EncryptedStore<impl Repository>,
+    ) -> Result<Option<K>, IntentError> {
+        store.read_private_key(self.record_key(store)?, self.key)
+    }
+
+    pub(crate) fn status(self) -> PrivateKeyStatus {
+        PrivateKeyStatus {
+            binding: self,
+            revision: RecordRevision::FIRST,
+        }
+    }
+}
+
+/// Exactly one immutable installation material record. Neither an appointment
+/// nor platform protection, hardware non-exportability or backup coverage.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PrivateKeyStatus {
+    pub binding: PrivateKeyBinding,
+    pub revision: RecordRevision,
+}

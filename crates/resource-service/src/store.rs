@@ -2,10 +2,13 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use resource_core::repository::{RecordWrite, Repository, RepositoryTransaction, StoredRecord};
-use resource_crypto::{EntropySource, LocalStoreKey, open_local_record, seal_local_record};
+use resource_crypto::{
+    EntropySource, LocalStoreKey, ProtectablePrivateKey, open_local_record, seal_local_record,
+};
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
 use resource_types::local::{
-    EncryptedLocalRecordV1, LocalRecordBinding, LocalRecordPurpose, RecordRevision,
+    EncryptedLocalRecordV1, LocalPrivateKeyId, LocalRecordBinding, LocalRecordPurpose,
+    RecordRevision,
 };
 use resource_types::{LocalRecordId, LocalStoreId, ObjectId};
 use zeroize::Zeroizing;
@@ -185,16 +188,70 @@ impl<R: Repository> EncryptedStore<R> {
         key: LocalRecordId,
         purpose: LocalRecordPurpose,
     ) -> Result<Option<(T, StoredRecord)>, IntentError> {
-        self.check_ready()?;
-        let Some(record) = self.repository.read(key)? else {
-            if self.observed.borrow().contains_key(&key) {
-                return Err(resource_core::repository::RepositoryError::Corrupt.into());
-            }
+        let Some(record) = self.read_record(key)? else {
             return Ok(None);
         };
         let value = self.open_value(key, purpose, record.revision, &record.value)?;
         self.remember(key, record.revision, Self::fingerprint(&record.value))?;
         Ok(Some((value, record)))
+    }
+
+    fn read_record(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, IntentError> {
+        self.check_ready()?;
+        let record = self.repository.read(key)?;
+        if record.is_none() && self.observed.borrow().contains_key(&key) {
+            return Err(resource_core::repository::RepositoryError::Corrupt.into());
+        }
+        Ok(record)
+    }
+
+    pub fn read_private_key<K: ProtectablePrivateKey>(
+        &self,
+        key: LocalRecordId,
+        expected: LocalPrivateKeyId,
+    ) -> Result<Option<K>, IntentError> {
+        let Some(record) = self.read_record(key)? else {
+            return Ok(None);
+        };
+        if record.revision != RecordRevision::FIRST {
+            return Err(IntentError::InvalidPrivateKey);
+        }
+        let value = K::open_local(
+            &self.key,
+            Self::binding(
+                self.store,
+                key,
+                record.revision,
+                LocalRecordPurpose::SoftwarePrivateKey,
+            ),
+            expected,
+            &record.value,
+        )?;
+        self.remember(key, record.revision, Self::fingerprint(&record.value))?;
+        Ok(Some(value))
+    }
+
+    pub fn prepare_private_key<K: ProtectablePrivateKey>(
+        &self,
+        key: LocalRecordId,
+        value: &K,
+        entropy: &mut impl EntropySource,
+    ) -> Result<RecordWrite, IntentError> {
+        self.check_ready()?;
+        Ok(RecordWrite {
+            key,
+            expected: None,
+            value: value.seal_local(
+                &self.key,
+                Self::binding(
+                    self.store,
+                    key,
+                    RecordRevision::FIRST,
+                    LocalRecordPurpose::SoftwarePrivateKey,
+                ),
+                entropy,
+            )?,
+        })
     }
 
     /// Authenticated private data without a database commit or monotonic

@@ -10,6 +10,17 @@ use crate::secrets::{PURPOSE, PhaseSecretObservation, StoredPhaseSecret};
 use crate::{IntentError, PhaseSecretStatus};
 
 impl<R: Repository> ResourceSession<R> {
+    pub fn cache_current_phase_secret_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        self.kernel()?.open_phase_secret_handle(caller, domain)?;
+        let receiving = self.local_receiving_key(caller)?;
+        self.cache_current_phase_secret(caller, domain, &receiving, entropy)
+    }
+
     /// Open only this device's envelope in the current verified complete
     /// distribution. Keep one immutable installation-encrypted material record
     /// and its original observation/effect in the existing session transaction.

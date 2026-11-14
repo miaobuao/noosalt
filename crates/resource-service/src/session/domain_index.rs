@@ -11,6 +11,17 @@ use crate::journal::SessionEvent;
 use crate::{DomainIndexStatus, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    pub fn cache_current_domain_index_key_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainIndexStatus, IntentError> {
+        self.kernel()?.open_phase_secret_handle(caller, domain)?;
+        let receiving = self.local_receiving_key(caller)?;
+        self.cache_current_domain_index_key(caller, domain, &receiving, entropy)
+    }
+
     /// Persist original random material and its signed genesis together before
     /// acknowledging local creation. Observing someone else's genesis remains
     /// the ordinary control path and does not invent a missing index key.

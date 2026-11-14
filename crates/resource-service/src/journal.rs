@@ -11,6 +11,7 @@ use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
 use zeroize::Zeroizing;
 
 use crate::IntentError;
+use crate::PrivateKeyBinding;
 use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
@@ -80,6 +81,7 @@ pub(crate) enum SessionEvent {
     FileEdit(EditBinding),
     CachePhaseSecret(PhaseSecretObservation),
     CacheDomainIndex(DomainIndexObservation),
+    CachePrivateKey(PrivateKeyBinding),
 }
 
 impl SessionEvent {
@@ -153,6 +155,9 @@ impl SessionEvent {
                     &observation.source,
                 )?;
             }
+            Self::CachePrivateKey(binding) => {
+                kernel.check_private_key_observation(binding.subject, binding.key)?
+            }
         }
         Ok(())
     }
@@ -202,6 +207,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(9);
                 observation.encode(encoder);
             }
+            Self::CachePrivateKey(binding) => {
+                encoder.unsigned(10);
+                binding.encode(encoder);
+            }
         }
     }
 
@@ -222,6 +231,7 @@ impl WireValue for SessionEvent {
             9 => Ok(Self::CacheDomainIndex(DomainIndexObservation::decode(
                 decoder,
             )?)),
+            10 => Ok(Self::CachePrivateKey(PrivateKeyBinding::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

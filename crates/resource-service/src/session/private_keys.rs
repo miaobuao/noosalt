@@ -1,0 +1,159 @@
+use resource_core::identity::UserGenesis;
+use resource_core::repository::Repository;
+use resource_core::{Caller, ControlTransition, DeviceRef, RuleError, Subject};
+use resource_crypto::{
+    DeviceSigner, DeviceSigningKey, EntropySource, HpkeReceivingKey, ManagementSigner,
+    ManagementSigningKey, ProtectablePrivateKey,
+};
+use resource_types::local::LocalPrivateKeyId;
+use resource_types::{IdentityProfileId, UserId};
+
+use super::ResourceSession;
+use crate::journal::SessionEvent;
+use crate::{IntentError, PrivateKeyBinding, PrivateKeyStatus};
+
+impl<R: Repository> ResourceSession<R> {
+    /// Persist generated local keys and the approved genesis in one original
+    /// session transaction. Observing a remote genesis never invents keys.
+    pub fn initialize_user_with_keys(
+        &mut self,
+        genesis: &UserGenesis,
+        expected_user: UserId,
+        expected_profile: IdentityProfileId,
+        keys: LocalUserKeys<'_>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<[PrivateKeyStatus; 3], IntentError> {
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let (kernel, store) = self.parts()?;
+        let subject = genesis.device.subject;
+        if subject.device != keys.signing.device_id()
+            || genesis.device.receiving_public_key != keys.receiving.public_key()
+            || genesis.manager.host != subject
+            || genesis.manager.scope != keys.management.scope()
+            || genesis.manager.public_key != keys.management.public_key()
+            || genesis.user != expected_user
+            || genesis.profile != expected_profile
+        {
+            return Err(IntentError::InvalidPrivateKey);
+        }
+        let binding = |key| PrivateKeyBinding { subject, key };
+        let signing = binding(keys.signing.local_key_id());
+        let receiving = binding(keys.receiving.local_key_id());
+        let management = binding(keys.management.local_key_id());
+        let status = [signing.status(), receiving.status(), management.status()];
+        if let Ok(identity) = kernel.identity(genesis.user) {
+            if !identity.has_control(genesis.id()) {
+                return Err(RuleError::InvalidChange.into());
+            }
+            kernel.authenticate(subject, keys.signing)?;
+            signing
+                .load::<DeviceSigningKey>(store)?
+                .ok_or(IntentError::UnknownPrivateKey)?;
+            receiving
+                .load::<HpkeReceivingKey>(store)?
+                .ok_or(IntentError::UnknownPrivateKey)?;
+            management
+                .load::<ManagementSigningKey>(store)?
+                .ok_or(IntentError::UnknownPrivateKey)?;
+            return Ok(status);
+        }
+        let writes = vec![
+            store.prepare_private_key(signing.record_key(store)?, keys.signing, entropy)?,
+            store.prepare_private_key(receiving.record_key(store)?, keys.receiving, entropy)?,
+            store.prepare_private_key(management.record_key(store)?, keys.management, entropy)?,
+        ];
+        let transition = ControlTransition::InitializeUser {
+            genesis: Box::new(genesis.clone()),
+            expected_user,
+            expected_profile,
+        };
+        self.kernel.apply_control(&transition)?;
+        self.persist_event(SessionEvent::Control(transition), writes, entropy)?;
+        Ok(status)
+    }
+
+    /// Prepare material, including a future management key before its signed
+    /// appointment. The record grants no signing/receiving qualification.
+    pub fn cache_local_private_key<K: ProtectablePrivateKey>(
+        &mut self,
+        caller: &Caller,
+        key: &K,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PrivateKeyStatus, IntentError> {
+        let (kernel, store) = self.parts()?;
+        let subject = kernel.caller_subject(caller)?;
+        let binding = PrivateKeyBinding {
+            subject,
+            key: key.local_key_id(),
+        };
+        kernel.check_private_key_observation(subject, binding.key)?;
+        if binding.load::<K>(store)?.is_some() {
+            return Ok(binding.status());
+        }
+        let write = store.prepare_private_key(binding.record_key(store)?, key, entropy)?;
+        self.persist_event(SessionEvent::CachePrivateKey(binding), vec![write], entropy)?;
+        Ok(binding.status())
+    }
+
+    pub(crate) fn local_device_key(
+        &self,
+        subject: Subject,
+    ) -> Result<DeviceSigningKey, IntentError> {
+        let (kernel, _) = self.parts()?;
+        kernel.check_private_key_observation(
+            subject,
+            LocalPrivateKeyId::DeviceSigning(subject.device),
+        )?;
+        self.load_device_key(subject)
+    }
+
+    pub(crate) fn local_work_device_key(
+        &self,
+        reference: DeviceRef,
+    ) -> Result<DeviceSigningKey, IntentError> {
+        let (kernel, _) = self.parts()?;
+        kernel
+            .identity(reference.subject.user)?
+            .historical_device(reference)?;
+        self.load_device_key(reference.subject)
+    }
+
+    fn load_device_key(&self, subject: Subject) -> Result<DeviceSigningKey, IntentError> {
+        let (_, store) = self.parts()?;
+        PrivateKeyBinding {
+            subject,
+            key: LocalPrivateKeyId::DeviceSigning(subject.device),
+        }
+        .load(store)?
+        .ok_or(IntentError::UnknownPrivateKey)
+    }
+
+    pub(crate) fn local_receiving_key(
+        &self,
+        caller: &Caller,
+    ) -> Result<HpkeReceivingKey, IntentError> {
+        let (kernel, store) = self.parts()?;
+        let subject = kernel.caller_subject(caller)?;
+        let public = kernel
+            .identity(subject.user)?
+            .current_device(subject.device)?
+            .registration()
+            .receiving_public_key;
+        PrivateKeyBinding {
+            subject,
+            key: LocalPrivateKeyId::Receiving(public),
+        }
+        .load(store)?
+        .ok_or(IntentError::UnknownPrivateKey)
+    }
+}
+
+/// Generated keys stay borrowed until the original transaction is acknowledged.
+/// This does not persist recovery-root or transport secrets.
+pub struct LocalUserKeys<'a> {
+    pub signing: &'a DeviceSigningKey,
+    pub receiving: &'a HpkeReceivingKey,
+    pub management: &'a ManagementSigningKey,
+}

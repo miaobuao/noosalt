@@ -2,8 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use resource_core::repository::Repository;
-use resource_core::{Caller, Subject};
-use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
+use resource_core::{Caller, DeviceRef, LocalWorkHandle, RuleError, Subject};
+use resource_crypto::{DeviceSigner, DeviceSigningKey, EntropySource, LocalStoreKey};
 use resource_types::LocalStoreId;
 
 use crate::store::ClosedStore;
@@ -28,6 +28,7 @@ pub enum HostError {
     NotLocked,
     CleanupRequired,
     StaleUnlock,
+    NoLocalDeviceKey,
     Session(IntentError),
 }
 
@@ -83,15 +84,22 @@ enum HostStorage<R: Repository> {
     Closed(ClosedStore<R>),
 }
 
+struct HostDevice {
+    reference: DeviceRef,
+    signing: DeviceSigningKey,
+}
+
 /// Single-writer lifecycle coordinator, not a platform KeyHost or permission
 /// engine. Platform protection/unsealing and purpose-limited signers stay in
-/// trusted adapters. Cancel/drop their tasks and externally held secrets too;
-/// closing this host cannot revoke copies already returned to those owners.
+/// trusted adapters; installation-encrypted software keys can be restored here.
+/// Cancel/drop external tasks and secrets too; closing this host cannot revoke
+/// copies already returned to those owners.
 pub struct ResourceHost<R: Repository> {
     // Taken only during synchronous ownership transfers and restored on every
     // returned error. No asynchronous platform call runs inside a transfer.
     storage: Option<HostStorage<R>>,
     attempt: Option<Arc<()>>,
+    local_device: Option<Box<HostDevice>>,
 }
 
 impl<R: Repository> ResourceHost<R> {
@@ -100,6 +108,7 @@ impl<R: Repository> ResourceHost<R> {
         Self {
             storage: Some(HostStorage::Closed(ClosedStore::new(repository, store))),
             attempt: None,
+            local_device: None,
         }
     }
 
@@ -109,6 +118,7 @@ impl<R: Repository> ResourceHost<R> {
         Self {
             storage: Some(HostStorage::Live(Box::new(session))),
             attempt: None,
+            local_device: None,
         }
     }
 
@@ -146,6 +156,7 @@ impl<R: Repository> ResourceHost<R> {
     /// logically locked until its original transaction can be recovered.
     pub fn lock(&mut self) -> Result<HostLockState, HostError> {
         self.attempt = None;
+        self.local_device = None;
         if let Some(HostStorage::Live(session)) = &mut self.storage
             && !session.is_locked()
         {
@@ -165,6 +176,7 @@ impl<R: Repository> ResourceHost<R> {
             if !session.is_locked() {
                 return Err(HostError::NotLocked);
             }
+            self.local_device = None;
             if !session.can_close() {
                 session.recover(entropy)?;
             }
@@ -205,6 +217,122 @@ impl<R: Repository> ResourceHost<R> {
         signer: &impl DeviceSigner,
         entropy: &mut impl EntropySource,
     ) -> Result<Caller, HostError> {
+        self.complete_unlock_with(attempt, key, entropy, |session, subject| {
+            let caller = session.kernel()?.authenticate(subject, signer)?;
+            Ok((caller, None))
+        })
+    }
+
+    /// Restore this installation's encrypted software signer. No fixture or
+    /// external copy of its private seed is needed; K_store must still come
+    /// from an actually verified platform unlock. Same attempt/replay path as
+    /// platform signers, and the host owns/drops this key at the lock boundary.
+    pub fn complete_local_unlock(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: LocalStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Caller, HostError> {
+        self.complete_unlock_with(attempt, key, entropy, |session, subject| {
+            let signing = session.local_device_key(subject)?;
+            let kernel = session.kernel()?;
+            let caller = kernel.authenticate(subject, &signing)?;
+            let reference = kernel
+                .identity(subject.user)?
+                .current_device(subject.device)?
+                .reference();
+            Ok((caller, Some(HostDevice { reference, signing })))
+        })
+    }
+
+    /// Recover only this historical author's own private work, including after
+    /// retirement. The normal current-device unlock remains closed. Both use
+    /// the same attempt, storage replay and fresh signer proof; the returned
+    /// LocalWorkHandle cannot be passed to shared-resource service methods.
+    pub fn complete_local_work_unlock(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: LocalStoreKey,
+        reference: DeviceRef,
+        entropy: &mut impl EntropySource,
+    ) -> Result<LocalWorkHandle, HostError> {
+        self.complete_unlock_with(attempt, key, entropy, |session, subject| {
+            if subject != reference.subject {
+                return Err(RuleError::WrongSubject.into());
+            }
+            let signing = session.local_work_device_key(reference)?;
+            let work = session
+                .kernel()?
+                .authenticate_local_work(reference, &signing)?;
+            Ok((work, Some(HostDevice { reference, signing })))
+        })
+    }
+
+    /// No shared Caller or raw signing key escapes this private-work entry.
+    pub fn with_local_work<T>(
+        &mut self,
+        work: impl FnOnce(&mut ResourceSession<R>, &LocalWorkHandle) -> Result<T, IntentError>,
+    ) -> Result<T, HostError> {
+        let Some(HostStorage::Live(session)) = &mut self.storage else {
+            return Err(HostError::Locked);
+        };
+        if session.is_locked() {
+            return Err(HostError::Locked);
+        }
+        let device = self
+            .local_device
+            .as_ref()
+            .ok_or(HostError::NoLocalDeviceKey)?;
+        let handle = session
+            .kernel()?
+            .authenticate_local_work(device.reference, &device.signing)
+            .map_err(IntentError::from)?;
+        Ok(work(session, &handle)?)
+    }
+
+    /// Trusted assembly only. The scoped borrow cannot export an owned key or
+    /// outlive a lock; every use first rechecks current device qualification.
+    ///
+    /// ```compile_fail
+    /// use resource_core::repository::Repository;
+    /// use resource_service::ResourceHost;
+    /// fn escape<R: Repository>(host: &mut ResourceHost<R>) {
+    ///     let key = host.with_local_device(|_, _, key| Ok(key)).unwrap();
+    ///     host.lock().unwrap();
+    ///     drop(key);
+    /// }
+    /// ```
+    pub fn with_local_device<T>(
+        &mut self,
+        work: impl FnOnce(&mut ResourceSession<R>, &Caller, &DeviceSigningKey) -> Result<T, IntentError>,
+    ) -> Result<T, HostError> {
+        let Some(HostStorage::Live(session)) = &mut self.storage else {
+            return Err(HostError::Locked);
+        };
+        if session.is_locked() {
+            return Err(HostError::Locked);
+        }
+        let device = self
+            .local_device
+            .as_ref()
+            .ok_or(HostError::NoLocalDeviceKey)?;
+        let caller = session
+            .kernel()?
+            .authenticate(device.reference.subject, &device.signing)
+            .map_err(IntentError::from)?;
+        Ok(work(session, &caller, &device.signing)?)
+    }
+
+    fn complete_unlock_with<T>(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: LocalStoreKey,
+        entropy: &mut impl EntropySource,
+        authenticate: impl FnOnce(
+            &ResourceSession<R>,
+            Subject,
+        ) -> Result<(T, Option<HostDevice>), IntentError>,
+    ) -> Result<T, HostError> {
         self.check_attempt(&attempt)?;
         self.attempt = None;
         let HostStorage::Closed(store) = self.storage.take().expect("host ownership restored")
@@ -213,13 +341,12 @@ impl<R: Repository> ResourceHost<R> {
         };
         match ResourceSession::reopen(store, key, entropy) {
             Ok(session) => {
-                let result = session
-                    .kernel()
-                    .and_then(|kernel| Ok(kernel.authenticate(attempt.subject, signer)?));
+                let result = authenticate(&session, attempt.subject);
                 match result {
-                    Ok(caller) => {
+                    Ok((result, device)) => {
+                        self.local_device = device.map(Box::new);
                         self.storage = Some(HostStorage::Live(Box::new(session)));
-                        Ok(caller)
+                        Ok(result)
                     }
                     Err(error) => {
                         self.storage = Some(HostStorage::Closed(session.into_closed()));

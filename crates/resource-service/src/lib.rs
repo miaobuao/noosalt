@@ -11,6 +11,7 @@ mod intent;
 mod journal;
 mod management;
 mod operation;
+mod private_keys;
 mod reading;
 mod secrets;
 mod session;
@@ -30,10 +31,11 @@ pub use import::{
     FileImportStatus,
 };
 pub use intent::FileWriteIntent;
+pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
 pub use secrets::PhaseSecretStatus;
-pub use session::ResourceSession;
+pub use session::{LocalUserKeys, ResourceSession};
 pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,
     ObjectWorkPhase, ObjectWorkStatus,

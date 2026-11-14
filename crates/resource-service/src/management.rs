@@ -4,13 +4,13 @@ use resource_core::repository::{RecordWrite, Repository};
 use resource_core::{
     Caller, ControlAction, ControlRecord, ControlTransition, Kernel, RuleError, SignedRequest,
 };
-use resource_crypto::{EntropySource, ManagementSigner};
+use resource_crypto::{EntropySource, ManagementSigner, ManagementSigningKey};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::local::LocalRecordPurpose;
+use resource_types::local::{LocalPrivateKeyId, LocalRecordPurpose};
 
 use crate::store::EncryptedStore;
-use crate::{IntentError, ResourceSession};
+use crate::{IntentError, PrivateKeyBinding, ResourceSession};
 
 const PURPOSE: LocalRecordPurpose = LocalRecordPurpose::ManagementResult;
 
@@ -41,8 +41,8 @@ impl<R: Repository> ResourceSession<R> {
     /// Return the exact original signed result only after its evidence and
     /// retry record are durable together. A handoff closes the old local term
     /// before output; a retry neither signs again nor changes the request.
-    /// This does not persist the management private key or prevent rollback of
-    /// the entire installation to an otherwise valid old image.
+    /// This entry borrows its signer; the result is not private-key persistence
+    /// or rollback detection for an otherwise valid old installation image.
     pub fn issue_user_control(
         &mut self,
         caller: &Caller,
@@ -66,12 +66,75 @@ impl<R: Repository> ResourceSession<R> {
         self.issue_management_control(caller, request, signer, entropy)
     }
 
+    /// Load only the exact current appointment's local software key, then use
+    /// the same validation, result slot and durable issuance as platform keys.
+    pub fn issue_user_control_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        request: SignedRequest<DeviceChanges>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<DeviceChanges>, IntentError> {
+        self.issue_stored_management_control(caller, request, entropy)
+    }
+
+    /// Exact retries return the original result before selecting/loading any
+    /// key. A completed handoff must not require the old appointment to be live.
+    pub fn issue_domain_control_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        request: SignedRequest<DomainProposal>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<DomainProposal>, IntentError> {
+        self.issue_stored_management_control(caller, request, entropy)
+    }
+
+    fn issue_stored_management_control<A: ManagedAction>(
+        &mut self,
+        caller: &Caller,
+        request: SignedRequest<A>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<A>, IntentError> {
+        self.issue_management_control_with(caller, request, entropy, |kernel, store, request| {
+            let scope = request.body.scope;
+            let key = kernel.management_key_for_request(
+                caller,
+                scope,
+                A::predecessor_object_id(request.body.predecessor),
+                request.body.term,
+            )?;
+            let binding = PrivateKeyBinding {
+                subject: kernel.caller_subject(caller)?,
+                key: LocalPrivateKeyId::Management { scope, key },
+            };
+            let signer = binding
+                .load::<ManagementSigningKey>(store)?
+                .ok_or(IntentError::UnknownPrivateKey)?;
+            Ok(A::sign_candidate(kernel, caller, request, &signer)?)
+        })
+    }
+
     fn issue_management_control<A: ManagedAction>(
         &mut self,
         caller: &Caller,
         request: SignedRequest<A>,
         signer: &impl ManagementSigner,
         entropy: &mut impl EntropySource,
+    ) -> Result<ControlRecord<A>, IntentError> {
+        self.issue_management_control_with(caller, request, entropy, |kernel, _, request| {
+            Ok(A::sign_candidate(kernel, caller, request, signer)?)
+        })
+    }
+
+    fn issue_management_control_with<A: ManagedAction>(
+        &mut self,
+        caller: &Caller,
+        request: SignedRequest<A>,
+        entropy: &mut impl EntropySource,
+        sign: impl FnOnce(
+            &Kernel,
+            &EncryptedStore<R>,
+            SignedRequest<A>,
+        ) -> Result<ControlRecord<A>, IntentError>,
     ) -> Result<ControlRecord<A>, IntentError> {
         let (kernel, store) = self.parts()?;
         let subject = kernel.caller_subject(caller)?;
@@ -102,7 +165,7 @@ impl<R: Repository> ResourceSession<R> {
             }
             return Ok(record);
         }
-        let record = A::sign_candidate(kernel, caller, request, signer)?;
+        let record = sign(kernel, store, request)?;
         self.apply_issued_control(A::transition(record.clone()), entropy)?;
         Ok(record)
     }

@@ -22,6 +22,8 @@ mod domain_index;
 mod editing;
 mod import;
 mod objects;
+mod private_keys;
+pub use private_keys::LocalUserKeys;
 mod secrets;
 mod work;
 

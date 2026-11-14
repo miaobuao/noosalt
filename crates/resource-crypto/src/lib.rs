@@ -8,6 +8,7 @@ mod index;
 mod local;
 mod object;
 mod ports;
+mod private_keys;
 mod signature;
 
 pub use device::{
@@ -25,4 +26,5 @@ pub use object::{
     AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object, seal_object,
 };
 pub use ports::{EntropySource, EntropyUnavailable};
+pub use private_keys::ProtectablePrivateKey;
 pub use signature::{SigningDomain, verify_ed25519_signature};
