@@ -7,7 +7,7 @@ use resource_crypto::{DeviceSigner, DeviceSigningKey, EntropySource, LocalStoreK
 use resource_types::LocalStoreId;
 
 use crate::store::ClosedStore;
-use crate::{IntentError, ResourceSession};
+use crate::{IntentError, KeyHostError, ProtectedStoreKey, ResourceSession};
 
 /// Describes only the resources owned by this host. It does not certify
 /// cancellation of external tasks, platform key protection or memory erasure.
@@ -29,6 +29,7 @@ pub enum HostError {
     CleanupRequired,
     StaleUnlock,
     NoLocalDeviceKey,
+    KeyHost(KeyHostError),
     Session(IntentError),
 }
 
@@ -206,8 +207,8 @@ impl<R: Repository> ResourceHost<R> {
         Ok(())
     }
 
-    /// Call only from the trusted platform completion, after actual key
-    /// protection/user verification. A stale result is dropped before entropy,
+    /// Call only from trusted platform completion, after key unsealing under
+    /// the approved platform policy. A stale result is dropped before entropy,
     /// signing or repository IO. Every accepted attempt is consumed even when
     /// replay, entropy, key authentication or subject authentication fails.
     pub fn complete_unlock(
@@ -243,6 +244,45 @@ impl<R: Repository> ResourceHost<R> {
                 .reference();
             Ok((caller, Some(HostDevice { reference, signing })))
         })
+    }
+
+    /// Accept an installation-bound platform result through the same one-shot
+    /// replay and authentication path. Unsealing is not current membership or
+    /// evidence that the OS performed fresh user verification.
+    pub fn complete_protected_unlock(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: ProtectedStoreKey,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Caller, HostError> {
+        let key = self.check_protected_key(&attempt, key)?;
+        self.complete_unlock(attempt, key, signer, entropy)
+    }
+
+    /// Restore an installation-encrypted software signer instead of borrowing
+    /// a separately protected platform signer. K_store protection is independent.
+    pub fn complete_protected_local_unlock(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: ProtectedStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Caller, HostError> {
+        let key = self.check_protected_key(&attempt, key)?;
+        self.complete_local_unlock(attempt, key, entropy)
+    }
+
+    /// The same platform binding, but only for the historical author's private
+    /// work. This does not turn a retired device into a current shared Caller.
+    pub fn complete_protected_local_work_unlock(
+        &mut self,
+        attempt: UnlockAttempt,
+        key: ProtectedStoreKey,
+        reference: DeviceRef,
+        entropy: &mut impl EntropySource,
+    ) -> Result<LocalWorkHandle, HostError> {
+        let key = self.check_protected_key(&attempt, key)?;
+        self.complete_local_work_unlock(attempt, key, reference, entropy)
     }
 
     /// Recover only this historical author's own private work, including after
@@ -360,6 +400,19 @@ impl<R: Repository> ResourceHost<R> {
                 Err(error.into())
             }
         }
+    }
+
+    fn check_protected_key(
+        &mut self,
+        attempt: &UnlockAttempt,
+        key: ProtectedStoreKey,
+    ) -> Result<LocalStoreKey, HostError> {
+        self.check_attempt(attempt)?;
+        if key.store_id() != attempt.store_id() {
+            self.attempt = None;
+            return Err(HostError::KeyHost(KeyHostError::WrongStore));
+        }
+        Ok(key.into_key())
     }
 
     fn check_attempt(&self, attempt: &UnlockAttempt) -> Result<(), HostError> {

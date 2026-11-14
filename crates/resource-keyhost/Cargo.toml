@@ -1,0 +1,29 @@
+[package]
+name = "resource-keyhost"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+resource-service.workspace = true
+resource-crypto.workspace = true
+resource-types.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+secret-service.workspace = true
+zbus.workspace = true
+hex.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+resource-core.workspace = true
+resource-identity.workspace = true
+resource-repository.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

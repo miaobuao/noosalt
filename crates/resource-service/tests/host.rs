@@ -7,7 +7,9 @@ use resource_crypto::{
     CryptoError, DeviceSigner, DeviceSigningPurpose, EntropySource, EntropyUnavailable,
     LocalStoreKey,
 };
-use resource_service::{HostError, HostLockState, IntentError, ResourceHost};
+use resource_service::{
+    HostError, HostLockState, IntentError, KeyHostError, ProtectedStoreKey, ResourceHost,
+};
 use resource_types::{DeviceId, Ed25519Signature, LocalRecordId, LocalStoreId};
 
 mod support;
@@ -97,8 +99,85 @@ impl DeviceSigner for SignProbe<'_> {
 
 fn unlock<R: Repository>(host: &mut ResourceHost<R>, actor: &Actor, seed: u8) -> Caller {
     let attempt = host.begin_unlock(actor.subject).unwrap();
-    host.complete_unlock(attempt, store_key(), &actor.device, &mut Entropy(seed))
-        .unwrap()
+    host.complete_protected_unlock(
+        attempt,
+        ProtectedStoreKey::system_software(STORE, store_key()),
+        &actor.device,
+        &mut Entropy(seed),
+    )
+    .unwrap()
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn platform_binding_and_stale_attempts_are_rejected_before_any_repository_io_or_entropy() {
+    let alice = Actor::new(10);
+    let accesses = Rc::new(Accesses::default());
+    let (session, _) = setup_repository(
+        CountRepository {
+            inner: TestRepository::default(),
+            accesses: accesses.clone(),
+        },
+        &[&alice],
+        0xf0,
+    );
+    let reference = alice.reference(session.kernel().unwrap());
+    let mut host = ResourceHost::from_session(session);
+    host.lock().unwrap();
+    let before = accesses.snapshot();
+    let mut entropy = FailAfter {
+        remaining: 0,
+        entropy: Entropy(0x80),
+    };
+    let other = LocalStoreId::from_bytes([0x43; 32]);
+    let signing = SignProbe {
+        key: &alice.device,
+        calls: Cell::new(0),
+        enabled: false,
+    };
+    for kind in 0..3 {
+        let old = host.begin_unlock(alice.subject).unwrap();
+        let attempt = host.begin_unlock(alice.subject).unwrap();
+        let key = ProtectedStoreKey::system_software(other, store_key());
+        let result = match kind {
+            0 => host
+                .complete_protected_unlock(attempt, key, &signing, &mut entropy)
+                .map(|_| ()),
+            1 => host
+                .complete_protected_local_unlock(attempt, key, &mut entropy)
+                .map(|_| ()),
+            _ => host
+                .complete_protected_local_work_unlock(attempt, key, reference, &mut entropy)
+                .map(|_| ()),
+        };
+        assert_eq!(result, Err(HostError::KeyHost(KeyHostError::WrongStore)));
+        assert!(matches!(
+            host.complete_protected_local_unlock(
+                old,
+                ProtectedStoreKey::system_software(other, store_key()),
+                &mut entropy
+            ),
+            Err(HostError::StaleUnlock)
+        ));
+        let attempt = host.begin_unlock(alice.subject).unwrap();
+        host.cancel_unlock(&attempt).unwrap();
+        let key = ProtectedStoreKey::system_software(STORE, store_key());
+        let result = match kind {
+            0 => host
+                .complete_protected_unlock(attempt, key, &signing, &mut entropy)
+                .map(|_| ()),
+            1 => host
+                .complete_protected_local_unlock(attempt, key, &mut entropy)
+                .map(|_| ()),
+            _ => host
+                .complete_protected_local_work_unlock(attempt, key, reference, &mut entropy)
+                .map(|_| ()),
+        };
+        assert_eq!(result, Err(HostError::StaleUnlock));
+        assert_eq!(host.lock_state(), HostLockState::Locked);
+        assert_eq!(accesses.snapshot(), before);
+        assert_eq!(signing.calls.get(), 0);
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -9,13 +9,13 @@ use resource_types::codec::WireValue;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
-use crate::IntentError;
 use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
+use crate::{IntentError, ProtectedStoreKey};
 
 mod body_work;
 mod domain_index;
@@ -48,6 +48,16 @@ struct PendingTransition {
 }
 
 impl<R: Repository> ResourceSession<R> {
+    /// Consume the installation-bound platform result through original session
+    /// creation. Provider acceptance is not a file-save or backup receipt.
+    pub fn create_protected(
+        repository: R,
+        key: ProtectedStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, IntentError> {
+        Self::create(repository, key.store_id(), key.into_key(), entropy)
+    }
+
     /// K_store must already be protected by the platform host.
     pub fn create(
         repository: R,

@@ -9,6 +9,7 @@ mod host;
 mod import;
 mod intent;
 mod journal;
+mod keyhost;
 mod management;
 mod operation;
 mod private_keys;
@@ -31,6 +32,9 @@ pub use import::{
     FileImportStatus,
 };
 pub use intent::FileWriteIntent;
+pub use keyhost::{
+    KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
+};
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;

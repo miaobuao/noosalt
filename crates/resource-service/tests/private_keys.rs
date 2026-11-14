@@ -10,8 +10,8 @@ use resource_crypto::{
     ProtectablePrivateKey,
 };
 use resource_service::{
-    HostError, HostLockState, IntentError, LocalUserKeys, PrivateKeyBinding, ResourceHost,
-    ResourceSession,
+    HostError, HostLockState, IntentError, LocalUserKeys, PrivateKeyBinding, ProtectedStoreKey,
+    ResourceHost, ResourceSession,
 };
 use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
@@ -137,8 +137,12 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
     drop(alice);
     let mut host = ResourceHost::new(repository, STORE);
     let attempt = host.begin_unlock(subject).unwrap();
-    host.complete_local_unlock(attempt, store_key(), &mut Entropy(0x80))
-        .unwrap();
+    host.complete_protected_local_unlock(
+        attempt,
+        ProtectedStoreKey::system_software(STORE, store_key()),
+        &mut Entropy(0x80),
+    )
+    .unwrap();
     host.with_local_device(|session, caller, signing| {
         let identity = session.kernel()?.identity(subject.user)?;
         let next = DeviceSigningKey::generate(&mut Entropy(0x81))?;
@@ -504,7 +508,12 @@ fn retired_local_signer_cannot_serve_shared_work_but_can_recover_its_original_pr
     ));
     let attempt = host.begin_unlock(alice.subject).unwrap();
     let local = host
-        .complete_local_work_unlock(attempt, store_key(), original, &mut Entropy(0xa0))
+        .complete_protected_local_work_unlock(
+            attempt,
+            ProtectedStoreKey::system_software(STORE, store_key()),
+            original,
+            &mut Entropy(0xa0),
+        )
         .unwrap();
     assert_eq!(
         host.session().unwrap().file_import_status(&owner, IMPORT),

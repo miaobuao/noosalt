@@ -20,3 +20,7 @@ run = [
 
 [tasks.check-wasm.env]
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
+
+[tasks.check-keyhost-linux]
+description = "Verify Linux key protection on an isolated real GNOME Keyring and private D-Bus"
+run = "cargo test -p resource-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
