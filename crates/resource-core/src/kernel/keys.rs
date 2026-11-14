@@ -95,6 +95,20 @@ impl DomainIndexHandle {
 }
 
 impl Kernel {
+    /// Preflight before protected-material IO. This grants no credential;
+    /// preparation and later control signing recheck their own full rules.
+    pub fn check_key_distribution_authority(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<(), RuleError> {
+        self.check_caller(caller)?;
+        if self.authority(domain)?.manager()?.host != caller.subject {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
     pub fn prepare_key_distribution(
         &self,
         caller: &Caller,
@@ -104,11 +118,8 @@ impl Kernel {
         index: &DomainIndexKey,
         entropy: &mut impl EntropySource,
     ) -> Result<PreparedKeyDistribution, RuleError> {
-        self.check_caller(caller)?;
+        self.check_key_distribution_authority(caller, domain)?;
         let authority = self.authority(domain)?;
-        if authority.manager()?.host != caller.subject {
-            return Err(RuleError::NotAuthorized);
-        }
         self.check_domain_index_key(domain, index)?;
         let mut identities = BTreeMap::new();
         for user in authority.members()? {
@@ -387,7 +398,7 @@ impl Kernel {
         Ok(recipients)
     }
 
-    fn require_current_recipients(&self, plan: &RecipientPlan) -> Result<(), RuleError> {
+    pub(super) fn require_current_recipients(&self, plan: &RecipientPlan) -> Result<(), RuleError> {
         let mut recipients = Vec::new();
         for (user, frontier) in &plan.identities {
             let identity = self.identity(*user)?;

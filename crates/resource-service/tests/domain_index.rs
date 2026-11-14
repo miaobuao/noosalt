@@ -784,3 +784,124 @@ fn equal_members_do_not_share_domain_keys_and_genesis_cannot_be_changed_after_si
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn next_distribution_requires_original_material_and_current_management_before_key_io() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    for missing in [false, true] {
+        let repository = TestRepository::default();
+        let reads = Rc::new(Cell::new(0));
+        let mut session = initialize(
+            CountRepository {
+                inner: repository.clone(),
+                reads: reads.clone(),
+            },
+            &[&alice, &bob],
+        );
+        let index = DomainIndexKey::generate(DOMAIN, &mut Entropy(0x31)).unwrap();
+        let (genesis, manager) = genesis(&session, &alice, &index);
+        let caller = alice.caller(session.kernel().unwrap());
+        if missing {
+            session
+                .apply_control(
+                    ControlTransition::CreateDomain(Box::new(genesis)),
+                    &mut Entropy(0x50),
+                )
+                .unwrap();
+        } else {
+            session
+                .create_domain_with_index(&caller, &genesis, &index, &mut Entropy(0x50))
+                .unwrap();
+        }
+        drop(index);
+        set_member(
+            &mut session,
+            &alice,
+            &manager,
+            bob.subject.user,
+            Some(Role::Viewer),
+            vec![],
+            1,
+        );
+        let mut session = ResourceSession::open(
+            session.into_repository(),
+            STORE,
+            store_key(),
+            &mut Entropy(0x90),
+        )
+        .unwrap();
+        let records = repository.records.borrow().clone();
+        let before = reads.get();
+        assert!(matches!(
+            session.prepare_key_distribution_with_stored_index(
+                &caller,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &mut FailAfter(0, Entropy(0x60)),
+            ),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        ));
+        let viewer = bob.caller(session.kernel().unwrap());
+        assert!(matches!(
+            session.prepare_key_distribution_with_stored_index(
+                &viewer,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &mut FailAfter(0, Entropy(0x60)),
+            ),
+            Err(IntentError::Rule(RuleError::NotAuthorized))
+        ));
+        assert_eq!(reads.get(), before);
+        let owner = alice.caller(session.kernel().unwrap());
+        let result = session.prepare_key_distribution_with_stored_index(
+            &owner,
+            DOMAIN,
+            PROFILE,
+            IntentNonce::from_bytes([2; 32]),
+            &mut FailAfter(0, Entropy(0x60)),
+        );
+        if missing {
+            assert!(matches!(result, Err(IntentError::UnknownDomainIndexKey)));
+        } else {
+            assert!(matches!(
+                result,
+                Err(IntentError::Rule(RuleError::Crypto(
+                    CryptoError::EntropyUnavailable
+                )))
+            ));
+            let prepared = session
+                .prepare_key_distribution_with_stored_index(
+                    &owner,
+                    DOMAIN,
+                    PROFILE,
+                    IntentNonce::from_bytes([2; 32]),
+                    &mut Entropy(0x60),
+                )
+                .unwrap();
+            assert_eq!(prepared.distribution().plan.recipients.len(), 2);
+            assert_eq!(prepared.distribution().plan.domain, DOMAIN);
+        }
+        assert!(matches!(
+            session.open_crypto_ready(&owner, DOMAIN),
+            Err(IntentError::Rule(RuleError::WaitingKeys))
+        ));
+        assert_eq!(*repository.records.borrow(), records);
+        session.lock().unwrap();
+        let before = reads.get();
+        assert!(matches!(
+            session.prepare_key_distribution_with_stored_index(
+                &owner,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &mut FailAfter(0, Entropy(0x60)),
+            ),
+            Err(IntentError::Rule(RuleError::Locked))
+        ));
+        assert_eq!(reads.get(), before);
+    }
+}

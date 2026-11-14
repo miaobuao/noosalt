@@ -140,6 +140,159 @@ fn domain_request(
     .unwrap()
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn new_key_signatures_recheck_identity_cuts_without_rejecting_original_historical_evidence() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    for retirement in [false, true] {
+        let repository = TestRepository::default();
+        let (mut session, manager) = setup_repository(repository.clone(), &[&alice, &bob], 0xf0);
+        set_member(
+            &mut session,
+            &alice,
+            &manager,
+            bob.subject.user,
+            Some(Role::Viewer),
+            vec![],
+            1,
+        );
+        let caller = alice.caller(session.kernel().unwrap());
+        session
+            .cache_local_private_key(&caller, &manager, &mut Entropy(0x50))
+            .unwrap();
+        let extra = enrollment(&bob, 0x60);
+        let extra_device = extra.enroll[0].subject.device;
+        if retirement {
+            let record = user_record(&bob, bob.genesis.id(), extra, 1);
+            session
+                .apply_control(
+                    resource_core::ControlTransition::ObserveUser(Box::new(record)),
+                    &mut Entropy(0x61),
+                )
+                .unwrap();
+        }
+        let prepared = session
+            .kernel()
+            .unwrap()
+            .prepare_key_distribution(
+                &caller,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
+                &mut Entropy(0x62),
+            )
+            .unwrap();
+        let request = domain_request(
+            &session,
+            &alice,
+            DomainChange::RotateSecret {
+                distribution: Box::new(prepared.distribution().clone()),
+            },
+            vec![],
+            2,
+        );
+        let historical = ControlRecord::sign(
+            request.clone(),
+            alice.reference(session.kernel().unwrap()),
+            &manager,
+        )
+        .unwrap();
+        let changes = if retirement {
+            DeviceChanges {
+                enroll: vec![],
+                retire: CanonicalSet::new(vec![extra_device]),
+                next_manager: None,
+            }
+        } else {
+            enrollment(&bob, 0x64)
+        };
+        let record = user_record(
+            &bob,
+            bob.reference(session.kernel().unwrap()).control,
+            changes,
+            3,
+        );
+        session
+            .apply_control(
+                resource_core::ControlTransition::ObserveUser(Box::new(record)),
+                &mut Entropy(0x65),
+            )
+            .unwrap();
+        let before = repository.records.borrow().clone();
+        let checkpoint = session.kernel().unwrap().control_checkpoint();
+        let signer = CountSigner::new(&manager);
+        let mut entropy = FailAfter {
+            remaining: 0,
+            entropy: Entropy(0x66),
+        };
+        assert_eq!(
+            session.issue_domain_control(&caller, request.clone(), &signer, &mut entropy),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        );
+        assert_eq!(signer.calls.get(), 0);
+        assert_eq!(
+            session.issue_domain_control_with_stored_key(&caller, request, &mut entropy),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        );
+        assert_eq!(*repository.records.borrow(), before);
+        assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+
+        let id = DomainControlId::from_object_id(historical.object_id());
+        session
+            .apply_control(
+                resource_core::ControlTransition::ObserveDomain(Box::new(historical)),
+                &mut Entropy(0x68),
+            )
+            .unwrap();
+        session
+            .finish_domain(DOMAIN, id, &mut Entropy(0x69))
+            .unwrap();
+        assert!(matches!(
+            session.open_crypto_ready(&caller, DOMAIN),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        ));
+        let fresh = session
+            .kernel()
+            .unwrap()
+            .prepare_key_distribution(
+                &caller,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([4; 32]),
+                &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
+                &mut Entropy(0x70),
+            )
+            .unwrap();
+        let request = domain_request(
+            &session,
+            &alice,
+            DomainChange::RotateSecret {
+                distribution: Box::new(fresh.distribution().clone()),
+            },
+            vec![],
+            4,
+        );
+        let signed = session
+            .issue_domain_control(&caller, request, &signer, &mut Entropy(0x78))
+            .unwrap();
+        assert_eq!(signer.calls.get(), 1);
+        session
+            .finish_domain(
+                DOMAIN,
+                DomainControlId::from_object_id(signed.object_id()),
+                &mut Entropy(0x79),
+            )
+            .unwrap();
+        session
+            .kernel()
+            .unwrap()
+            .open_key_publication(&caller, DOMAIN)
+            .unwrap();
+    }
+}
+
 fn result_key<A: resource_core::ControlAction>(request: &SignedRequest<A>) -> LocalRecordId {
     let mut locator = Encoder::default();
     locator.array(4);

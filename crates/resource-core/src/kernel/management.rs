@@ -64,6 +64,11 @@ impl Kernel {
             &devices.host,
             devices.next_host.as_ref(),
         )?;
+        if let DomainChange::RotateSecret { distribution } = &request.body.action.change {
+            // Historical admission preserves original evidence, but a new
+            // local signature must use every recipient frontier known now.
+            self.require_current_recipients(&distribution.plan)?;
+        }
         ControlRecord::sign(request, host, signer)
     }
 

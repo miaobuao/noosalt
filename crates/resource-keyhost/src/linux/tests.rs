@@ -1,11 +1,12 @@
 use super::*;
 
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal};
 use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis};
 use resource_core::repository::RepositoryError;
 use resource_core::{Appointment, Request, RuleError, SignedRequest, Subject};
 use resource_crypto::{
-    CryptoError, DeviceSigningKey, EntropyUnavailable, HpkeReceivingKey, ManagementSigningKey,
-    ProtectablePrivateKey,
+    CryptoError, DeviceSigningKey, DomainIndexKey, EntropyUnavailable, HpkeReceivingKey,
+    ManagementSigningKey, ProtectablePrivateKey,
 };
 use resource_identity::RecoveryPhrase;
 use resource_repository::SqliteRepository;
@@ -18,7 +19,10 @@ use resource_types::control::ControlScope;
 use resource_types::local::{
     LocalPrivateKeyId, LocalRecordBinding, LocalRecordPurpose, RecordRevision,
 };
-use resource_types::{CanonicalSet, EndpointId, IdentityProfileId, IntentNonce, LocalRecordId};
+use resource_types::{
+    AccessDomainId, CanonicalSet, DomainControlId, EndpointId, IdentityProfileId, IntentNonce,
+    LocalRecordId, ProtocolProfileId,
+};
 use std::process::Command;
 use zbus::blocking::{Proxy, fdo::DBusProxy};
 
@@ -29,6 +33,8 @@ use provider::{
 
 const STORE: LocalStoreId = LocalStoreId::from_bytes([0x41; 32]);
 const OTHER: LocalStoreId = LocalStoreId::from_bytes([0x43; 32]);
+const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0x60; 32]);
+const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0x61; 32]);
 const NONINTERACTIVE: KeyHostInteraction = KeyHostInteraction::NonInteractive;
 
 struct Entropy(u8);
@@ -268,12 +274,40 @@ fn isolated_provider_worker() {
         .current_device(subject.device)
         .unwrap()
         .reference();
+    let domain_manager =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(14)).unwrap();
+    let index = DomainIndexKey::generate(DOMAIN, &mut Entropy(15)).unwrap();
+    let domain = DomainGenesis::sign(
+        DOMAIN,
+        reference,
+        Appointment::new(0, subject, &domain_manager).unwrap(),
+        reference,
+        index.commitment(),
+        IntentNonce::from_bytes([0; 32]),
+        &signing,
+    )
+    .unwrap();
+    session
+        .create_domain_with_index(&caller, &domain, &index, &mut Entropy(0x96))
+        .unwrap();
+    session
+        .cache_local_private_key(&caller, &domain_manager, &mut Entropy(0x99))
+        .unwrap();
     let secrets = [
         private_seed(&signing),
         private_seed(&receiving),
         private_seed(&management),
+        private_seed(&domain_manager),
+        Zeroizing::new(*index.expose_secret()),
     ];
-    drop((root_key, signing, receiving, management));
+    drop((
+        root_key,
+        signing,
+        receiving,
+        management,
+        domain_manager,
+        index,
+    ));
     assert_eq!(resource.lock(), Ok(HostLockState::Locked));
     // A resource lock must not lock a system collection shared by other apps.
     {
@@ -295,7 +329,7 @@ fn isolated_provider_worker() {
             &mut Entropy(0xa0),
         )
         .unwrap();
-    resource
+    let (ready, crypto_binding, phase_secret, envelopes) = resource
         .with_local_device(|session, caller, signing| {
             let kernel = session.kernel()?;
             let identity = kernel.identity(subject.user)?;
@@ -321,7 +355,63 @@ fn isolated_provider_worker() {
                 signing,
             )?;
             session.issue_user_control_with_stored_key(caller, request, &mut Entropy(0xb0))?;
-            Ok(())
+            let prepared = session.prepare_key_distribution_with_stored_index(
+                caller,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &mut Entropy(0xb1),
+            )?;
+            let authority = session.kernel()?.authority(DOMAIN)?;
+            let request = SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(DOMAIN),
+                    predecessor: authority.current_control()?,
+                    term: authority.manager()?.term,
+                    requester: session
+                        .kernel()?
+                        .identity(subject.user)?
+                        .current_device(subject.device)?
+                        .reference(),
+                    nonce: IntentNonce::from_bytes([3; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::RotateSecret {
+                            distribution: Box::new(prepared.distribution().clone()),
+                        },
+                        seal: CanonicalSet::new(vec![]),
+                    },
+                },
+                signing,
+            )?;
+            let control = session.issue_domain_control_with_stored_key(
+                caller,
+                request,
+                &mut Entropy(0xb6),
+            )?;
+            session.finish_domain(
+                DOMAIN,
+                DomainControlId::from_object_id(control.object_id()),
+                &mut Entropy(0xb9),
+            )?;
+            session.cache_current_phase_secret_with_stored_key(
+                caller,
+                DOMAIN,
+                &mut Entropy(0xbc),
+            )?;
+            session.cache_current_domain_index_key_with_stored_key(
+                caller,
+                DOMAIN,
+                &mut NeverEntropy,
+            )?;
+            let phase_secret = Zeroizing::new(*prepared.secret().expose_secret());
+            drop(prepared);
+            let ready = session.open_crypto_ready(caller, DOMAIN)?;
+            let binding = session.crypto_ready_binding(&ready)?.clone();
+            let envelopes = (
+                session.key_envelope(&ready, subject)?.clone(),
+                session.index_key_envelope(&ready, subject)?.clone(),
+            );
+            Ok((ready, binding, phase_secret, envelopes))
         })
         .unwrap();
     let checkpoint = resource
@@ -393,6 +483,9 @@ fn isolated_provider_worker() {
             &*secrets[0],
             &*secrets[1],
             &*secrets[2],
+            &*secrets[3],
+            &*secrets[4],
+            &*phase_secret,
             &password,
         ],
     );
@@ -449,6 +542,22 @@ fn isolated_provider_worker() {
             .caller_subject(&caller),
         Err(RuleError::StaleGeneration)
     );
+    resource
+        .with_local_device(|session, caller, _| {
+            assert!(matches!(
+                session.key_envelope(&ready, subject),
+                Err(IntentError::Rule(RuleError::StaleGeneration))
+            ));
+            let reopened = session.open_crypto_ready(caller, DOMAIN)?;
+            assert_eq!(session.crypto_ready_binding(&reopened)?, &crypto_binding);
+            assert_eq!(session.key_envelope(&reopened, subject)?, &envelopes.0);
+            assert_eq!(
+                session.index_key_envelope(&reopened, subject)?,
+                &envelopes.1
+            );
+            Ok(())
+        })
+        .unwrap();
     resource.lock().unwrap();
     let attempt = resource.begin_unlock(subject).unwrap();
     let local = resource
@@ -479,6 +588,9 @@ fn isolated_provider_worker() {
             &*secrets[0],
             &*secrets[1],
             &*secrets[2],
+            &*secrets[3],
+            &*secrets[4],
+            &*phase_secret,
             &password,
         ],
     );

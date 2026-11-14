@@ -1,9 +1,11 @@
 use resource_core::authority::DomainGenesis;
 use resource_core::repository::Repository;
-use resource_core::{Caller, ControlTransition, DomainIndexHandle, RuleError};
+use resource_core::{
+    Caller, ControlTransition, DomainIndexHandle, PreparedKeyDistribution, RuleError,
+};
 use resource_crypto::{CryptoError, DomainIndexKey, EntropySource, HpkeReceivingKey};
-use resource_types::AccessDomainId;
 use resource_types::local::RecordRevision;
+use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId};
 
 use super::ResourceSession;
 use crate::domain_index::{DomainIndexObservation, PURPOSE, StoredDomainIndexKey};
@@ -11,6 +13,24 @@ use crate::journal::SessionEvent;
 use crate::{DomainIndexStatus, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    /// Use only confirmed original index material, even while the next phase
+    /// is waiting for keys. No missing-key generation, signing, persistence or
+    /// CryptoReady is implied by this isolated preparation.
+    pub fn prepare_key_distribution_with_stored_index(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        profile: ProtocolProfileId,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PreparedKeyDistribution, IntentError> {
+        let kernel = self.kernel()?;
+        kernel.check_key_distribution_authority(caller, domain)?;
+        let handle = kernel.open_domain_index_handle(caller, domain)?;
+        let index = self.load_domain_index_key(caller, &handle)?;
+        Ok(kernel.prepare_key_distribution(caller, domain, profile, nonce, &index, entropy)?)
+    }
+
     pub fn cache_current_domain_index_key_with_stored_key(
         &mut self,
         caller: &Caller,

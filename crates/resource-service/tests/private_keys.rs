@@ -143,92 +143,103 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
         &mut Entropy(0x80),
     )
     .unwrap();
-    host.with_local_device(|session, caller, signing| {
-        let identity = session.kernel()?.identity(subject.user)?;
-        let next = DeviceSigningKey::generate(&mut Entropy(0x81))?;
-        let request = SignedRequest::sign(
-            Request {
-                scope: ControlScope::User(subject.user),
-                predecessor: identity.current_control()?,
-                term: identity.manager()?.term,
-                requester: identity.current_device(subject.device)?.reference(),
-                nonce: IntentNonce::from_bytes([1; 32]),
-                action: DeviceChanges {
-                    enroll: vec![resource_core::identity::DeviceRegistration::sign(
-                        subject.user,
-                        EndpointId::from_bytes([0x82; 32]),
-                        [0x83; 32],
-                        &next,
-                    )?],
-                    retire: CanonicalSet::new(vec![]),
-                    next_manager: None,
-                },
-            },
-            signing,
-        )?;
-        session.issue_user_control_with_stored_key(caller, request, &mut Entropy(0x84))?;
-        let index_handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
-        let index = session.load_domain_index_key(caller, &index_handle)?;
-        let distribution = session.kernel()?.prepare_key_distribution(
-            caller,
-            DOMAIN,
-            PROFILE,
-            IntentNonce::from_bytes([2; 32]),
-            &index,
-            &mut Entropy(0x85),
-        )?;
-        let authority = session.kernel()?.authority(DOMAIN)?;
-        let request = SignedRequest::sign(
-            Request {
-                scope: ControlScope::Domain(DOMAIN),
-                predecessor: authority.current_control()?,
-                term: authority.manager()?.term,
-                requester: session
-                    .kernel()?
-                    .identity(subject.user)?
-                    .current_device(subject.device)?
-                    .reference(),
-                nonce: IntentNonce::from_bytes([3; 32]),
-                action: DomainProposal {
-                    change: DomainChange::RotateSecret {
-                        distribution: Box::new(distribution.distribution().clone()),
+    let (ready, binding) = host
+        .with_local_device(|session, caller, signing| {
+            let identity = session.kernel()?.identity(subject.user)?;
+            let next = DeviceSigningKey::generate(&mut Entropy(0x81))?;
+            let request = SignedRequest::sign(
+                Request {
+                    scope: ControlScope::User(subject.user),
+                    predecessor: identity.current_control()?,
+                    term: identity.manager()?.term,
+                    requester: identity.current_device(subject.device)?.reference(),
+                    nonce: IntentNonce::from_bytes([1; 32]),
+                    action: DeviceChanges {
+                        enroll: vec![resource_core::identity::DeviceRegistration::sign(
+                            subject.user,
+                            EndpointId::from_bytes([0x82; 32]),
+                            [0x83; 32],
+                            &next,
+                        )?],
+                        retire: CanonicalSet::new(vec![]),
+                        next_manager: None,
                     },
-                    seal: CanonicalSet::new(vec![]),
                 },
-            },
-            signing,
-        )?;
-        let record =
-            session.issue_domain_control_with_stored_key(caller, request, &mut Entropy(0x86))?;
-        session.finish_domain(
-            DOMAIN,
-            DomainControlId::from_object_id(record.object_id()),
-            &mut Entropy(0x87),
-        )?;
-        session.cache_current_phase_secret_with_stored_key(caller, DOMAIN, &mut Entropy(0x88))?;
-        session.cache_current_domain_index_key_with_stored_key(
-            caller,
-            DOMAIN,
-            &mut Entropy(0x89),
-        )?;
-        let handle = session.kernel()?.open_phase_secret_handle(caller, DOMAIN)?;
-        let secret = session.load_phase_secret(caller, &handle)?;
-        assert!(secret.same_secret(distribution.secret()));
-        let chunk = resource_core::objects::seal_chunk(
-            &index,
-            b"recovered receiving key",
-            &mut Entropy(0x8a),
-        )?;
-        let handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
-        let recovered = session.load_domain_index_key(caller, &handle)?;
-        assert_eq!(
-            resource_core::objects::open_chunk(&chunk.object, &chunk.descriptor, &recovered)?
-                .as_bytes(),
-            b"recovered receiving key"
-        );
-        Ok(())
-    })
-    .unwrap();
+                signing,
+            )?;
+            session.issue_user_control_with_stored_key(caller, request, &mut Entropy(0x84))?;
+            let distribution = session.prepare_key_distribution_with_stored_index(
+                caller,
+                DOMAIN,
+                PROFILE,
+                IntentNonce::from_bytes([2; 32]),
+                &mut Entropy(0x85),
+            )?;
+            let authority = session.kernel()?.authority(DOMAIN)?;
+            let request = SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(DOMAIN),
+                    predecessor: authority.current_control()?,
+                    term: authority.manager()?.term,
+                    requester: session
+                        .kernel()?
+                        .identity(subject.user)?
+                        .current_device(subject.device)?
+                        .reference(),
+                    nonce: IntentNonce::from_bytes([3; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::RotateSecret {
+                            distribution: Box::new(distribution.distribution().clone()),
+                        },
+                        seal: CanonicalSet::new(vec![]),
+                    },
+                },
+                signing,
+            )?;
+            let record = session.issue_domain_control_with_stored_key(
+                caller,
+                request,
+                &mut Entropy(0x86),
+            )?;
+            session.finish_domain(
+                DOMAIN,
+                DomainControlId::from_object_id(record.object_id()),
+                &mut Entropy(0x87),
+            )?;
+            session.cache_current_phase_secret_with_stored_key(
+                caller,
+                DOMAIN,
+                &mut Entropy(0x88),
+            )?;
+            session.cache_current_domain_index_key_with_stored_key(
+                caller,
+                DOMAIN,
+                &mut Entropy(0x89),
+            )?;
+            let handle = session.kernel()?.open_phase_secret_handle(caller, DOMAIN)?;
+            let secret = session.load_phase_secret(caller, &handle)?;
+            assert!(secret.same_secret(distribution.secret()));
+            let index_handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
+            let index = session.load_domain_index_key(caller, &index_handle)?;
+            let chunk = resource_core::objects::seal_chunk(
+                &index,
+                b"recovered receiving key",
+                &mut Entropy(0x8a),
+            )?;
+            let handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
+            let recovered = session.load_domain_index_key(caller, &handle)?;
+            assert_eq!(
+                resource_core::objects::open_chunk(&chunk.object, &chunk.descriptor, &recovered)?
+                    .as_bytes(),
+                b"recovered receiving key"
+            );
+            let ready = session.open_crypto_ready(caller, DOMAIN)?;
+            let binding = session.crypto_ready_binding(&ready)?.clone();
+            session.key_envelope(&ready, subject)?;
+            session.index_key_envelope(&ready, subject)?;
+            Ok((ready, binding))
+        })
+        .unwrap();
     host.lock().unwrap();
     let mut called = false;
     assert_eq!(
@@ -245,6 +256,12 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
     host.with_local_device(|session, caller, _| {
         let handle = session.kernel()?.open_phase_secret_handle(caller, DOMAIN)?;
         session.load_phase_secret(caller, &handle)?;
+        assert!(matches!(
+            session.key_envelope(&ready, subject),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        ));
+        let reopened = session.open_crypto_ready(caller, DOMAIN)?;
+        assert_eq!(session.crypto_ready_binding(&reopened)?, &binding);
         Ok(())
     })
     .unwrap();
