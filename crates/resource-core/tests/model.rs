@@ -10,6 +10,9 @@ mod facts;
 mod file_reads;
 #[path = "model/file_writes.rs"]
 mod file_writes;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "model/formal.rs"]
+mod formal;
 #[path = "model/history.rs"]
 mod history;
 #[path = "model/history_keys.rs"]

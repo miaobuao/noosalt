@@ -1,6 +1,8 @@
 [tools]
 rust = "1.99.1"
 node = "24.21.0"
+java = "temurin-21.0.13+9.0.LTS"
+"http:tlaplus" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", format = "raw", bin = "tla2tools.jar" }
 "cargo:wasm-bindgen-cli" = "0.2.130"
 "cargo:cargo-nextest" = "0.9.151"
 
@@ -12,11 +14,12 @@ run = [
 ]
 
 [tasks.check]
-description = "Check protocol contracts and identity rules"
+description = "Check protocol contracts, identity rules and bounded authority model"
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "mise run test",
+  "mise run check-formal",
 ]
 
 [tasks.check-wasm]
@@ -32,3 +35,11 @@ CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
 [tasks.check-keyhost-linux]
 description = "Verify Linux key protection on an isolated real GNOME Keyring and private D-Bus"
 run = "cargo test -p resource-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
+
+[tasks.check-formal]
+description = "Check bounded authority safety, progress and Rust trace conformance"
+run = "node verification/authority/check.mjs"
+
+[tasks.check-formal-mutations]
+description = "Ensure authority model and Rust conformance reject broken safety guards"
+run = "node verification/authority/check.mjs --mutations"
