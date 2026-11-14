@@ -8,7 +8,7 @@ use resource_crypto::{
     ProtectablePrivateKey,
 };
 use resource_identity::RecoveryPhrase;
-use resource_repository::SqliteRepository;
+use resource_repository::{SqliteInstallation, SqliteRepository};
 use resource_service::{
     HostLockState, IntentError, LocalUserKeys, ResourceHost, ResourceSession, StoreKeyProtection,
 };
@@ -127,7 +127,11 @@ fn isolated_provider_worker() {
     let password = password();
     let provider = Provider::start(&connection, &root, &password, 0);
     let database = root.join("repository.sqlite");
-    let mut reservation = SqliteRepository::reserve_create(&database).unwrap();
+    let SqliteInstallation::Unformatted(mut reservation) =
+        SqliteRepository::discover(&database).unwrap()
+    else {
+        panic!("explicit first creation requires an unformatted namespace")
+    };
     assert_eq!(reservation.installation_id(), Ok(None));
     reservation.bind_installation(STORE).unwrap();
     assert_eq!(reservation.installation_id(), Ok(Some(STORE)));
@@ -177,7 +181,7 @@ fn isolated_provider_worker() {
 
     assert!(!database.try_exists().unwrap());
     let failure =
-        ResourceSession::prepare_protected_creation(reservation.create().unwrap(), protected)
+        ResourceSession::prepare_protected_creation(reservation.finish().unwrap(), protected)
             .finish(&mut InitialCiphertexts {
                 remaining: 2,
                 entropy: Entropy(0x80),
@@ -372,10 +376,14 @@ fn isolated_provider_worker() {
         ],
     );
     let provider = Provider::start(&connection, &root, &password, 1);
-    let mut repository = SqliteRepository::open(&database).unwrap();
-    let store = repository.installation_id().unwrap().unwrap();
+    let SqliteInstallation::Existing(mut opening) = SqliteRepository::discover(&database).unwrap()
+    else {
+        panic!("an existing installation must never be reinitialized")
+    };
+    let store = opening.installation_id().unwrap().unwrap();
     assert_eq!(store, STORE);
     let protected = host.unseal(store, NONINTERACTIVE).unwrap();
+    let repository = opening.finish().unwrap();
     let mut resource = ResourceHost::new(repository, store);
     let attempt = resource.begin_unlock(subject).unwrap();
     resource

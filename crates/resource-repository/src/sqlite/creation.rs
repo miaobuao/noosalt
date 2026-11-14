@@ -1,6 +1,6 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -8,7 +8,10 @@ use resource_core::repository::RepositoryError;
 use resource_types::LocalStoreId;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
-use super::{APPLICATION_ID, RepositoryAccess, SqliteRepository, map_error, recover_connection};
+use super::{
+    APPLICATION_ID, RepositoryAccess, SqliteRepository, check_file, map_error, recover_connection,
+    same_file,
+};
 
 /// Owns the physical writer before platform protection and across format
 /// creation failures. Dropping releases ownership, never deletes local data.
@@ -286,28 +289,6 @@ fn suffixed(path: &Path, suffix: &str) -> PathBuf {
     let mut path = path.as_os_str().to_os_string();
     path.push(suffix);
     path.into()
-}
-
-fn check_file(file: &File, path: &Path) -> Result<(), RepositoryError> {
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => RepositoryError::Corrupt,
-            _ => RepositoryError::Unavailable,
-        })?;
-    if same_file(file, &metadata)? {
-        Ok(())
-    } else {
-        Err(RepositoryError::Corrupt)
-    }
-}
-
-fn same_file(file: &File, metadata: &std::fs::Metadata) -> Result<bool, RepositoryError> {
-    let expected = file.metadata().map_err(|_| RepositoryError::Unavailable)?;
-    Ok(metadata.is_file()
-        && metadata.nlink() == 1
-        && expected.dev() == metadata.dev()
-        && expected.ino() == metadata.ino())
 }
 
 fn rename_noreplace(directory: &File, from: &Path, to: &Path) -> Result<(), RepositoryError> {

@@ -11,6 +11,9 @@ use resource_types::cipher::ObjectNonce;
 use resource_types::codec::WireValue;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
 
+#[path = "sqlite/discovery.rs"]
+mod discovery;
+
 struct Scratch(PathBuf);
 
 impl Scratch {

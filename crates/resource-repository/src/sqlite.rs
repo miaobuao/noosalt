@@ -17,7 +17,20 @@ use installation::InstallationMetadata;
 mod creation;
 pub use creation::{SqliteCreateFailure, SqliteCreateReservation};
 
+mod opening;
+pub use opening::{SqliteOpenFailure, SqliteOpenReservation};
+
 const APPLICATION_ID: u32 = 0x4e534c54;
+
+/// A physical namespace observed under its single writer, not permission to
+/// provision a key, initialize an encrypted session or replace missing data.
+pub enum SqliteInstallation {
+    /// No main database or final SQLite sidecars. Other installation evidence
+    /// may still exist; this is not proof that the installation is new.
+    Unformatted(SqliteCreateReservation),
+    /// An existing physical file, not yet a validated or decrypted database.
+    Existing(SqliteOpenReservation),
+}
 
 /// Single-host writer on Unix. WAL/FULL, fullfsync where supported, and parent
 /// directory barriers are required; another process fails rather than waits.
@@ -51,6 +64,25 @@ impl RepositoryAccess {
             installation,
         })
     }
+
+    fn database_file(&self) -> Result<File, RepositoryError> {
+        let file = rustix::fs::openat(
+            &self.directory,
+            self.path.file_name().ok_or(RepositoryError::Unavailable)?,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|error| match error {
+            rustix::io::Errno::NOENT | rustix::io::Errno::LOOP => RepositoryError::Corrupt,
+            _ => RepositoryError::Unavailable,
+        })?;
+        let file = File::from(file);
+        check_file(&file, &self.path)?;
+        Ok(file)
+    }
 }
 
 impl SqliteRepository {
@@ -70,12 +102,45 @@ impl SqliteRepository {
         Ok(SqliteCreateReservation::new(access))
     }
 
+    /// Discover without a release/reacquire gap before platform interaction.
+    /// An existing or unknown file can never become an unformatted result on
+    /// this call. Missing metadata never authorizes a new installation.
+    pub fn discover(path: impl AsRef<Path>) -> Result<SqliteInstallation, RepositoryError> {
+        let path = path.as_ref();
+        let existing = match path.symlink_metadata() {
+            Ok(_) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => return Err(RepositoryError::Unavailable),
+        };
+        let access = RepositoryAccess::acquire(path, !existing)?;
+        if existing {
+            return SqliteOpenReservation::new(access).map(SqliteInstallation::Existing);
+        }
+        match access.path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {
+                SqliteOpenReservation::new(access).map(SqliteInstallation::Existing)
+            }
+            Ok(_) => Err(RepositoryError::Conflict),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                creation::check_vacant(&access.path)?;
+                Ok(SqliteInstallation::Unformatted(
+                    SqliteCreateReservation::new(access),
+                ))
+            }
+            Err(_) => Err(RepositoryError::Unavailable),
+        }
+    }
+
+    pub fn reserve_open(path: impl AsRef<Path>) -> Result<SqliteOpenReservation, RepositoryError> {
+        SqliteOpenReservation::new(RepositoryAccess::acquire(path.as_ref(), false)?)
+    }
+
+    /// One-shot convenience. Retain reserve_open().finish() failures when the
+    /// startup workflow must preserve its writer and installation observations.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        let access = RepositoryAccess::acquire(path.as_ref(), false)?;
-        let connection = Self::open_connection(&access.path)?;
-        let mut repository = Self::from_connection(connection, access);
-        repository.recover()?;
-        Ok(repository)
+        Self::reserve_open(path)?
+            .finish()
+            .map_err(|failure| failure.into_error())
     }
 
     /// A public platform-key locator, never authority or an initialization
@@ -247,6 +312,28 @@ fn recover_connection(connection: &Connection, directory: &File) -> Result<(), R
     directory
         .sync_all()
         .map_err(|_| RepositoryError::OutcomeUnknown)
+}
+
+fn check_file(file: &File, path: &Path) -> Result<(), RepositoryError> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => RepositoryError::Corrupt,
+            _ => RepositoryError::Unavailable,
+        })?;
+    if same_file(file, &metadata)? {
+        Ok(())
+    } else {
+        Err(RepositoryError::Corrupt)
+    }
+}
+
+fn same_file(file: &File, metadata: &std::fs::Metadata) -> Result<bool, RepositoryError> {
+    let expected = file.metadata().map_err(|_| RepositoryError::Unavailable)?;
+    Ok(metadata.is_file()
+        && metadata.nlink() == 1
+        && expected.dev() == metadata.dev()
+        && expected.ino() == metadata.ino())
 }
 
 fn absolute_path(path: &Path, create: bool) -> Result<(PathBuf, PathBuf), RepositoryError> {
