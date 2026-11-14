@@ -76,7 +76,7 @@ impl Kernel {
         let authority = self.authority(target.domain)?;
         self.files.qualify_file_version(
             version,
-            &authority.seal_basis(authority.current_control()?)?,
+            &authority.seal_basis(authority.current_control()?, target.resource)?,
         )?;
         let binding = self
             .files
@@ -200,7 +200,7 @@ impl Kernel {
                     parents: fixed.parents.clone(),
                     version: version.clone(),
                 },
-                authority.seal_basis(authority.current_control()?)?,
+                authority.seal_basis(authority.current_control()?, fixed.resource)?,
             )?;
         }
         Ok(())
@@ -219,7 +219,7 @@ impl Kernel {
         let policy = authority.current_control()?;
         let author = self.current_subject(caller.subject)?.reference();
         self.files
-            .validate_file_proposal(proposal, authority.seal_basis(policy)?)?;
+            .validate_file_proposal(proposal, authority.seal_basis(policy, target.resource)?)?;
         Ok(FileWritePlan {
             fact: ResourceFact {
                 domain: target.domain,

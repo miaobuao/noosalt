@@ -281,8 +281,10 @@ impl Kernel {
         let mut facts = Vec::new();
         if let Some(record) = authority.pending(control) {
             let seal = &record.request.body.action.seal;
-            self.files
-                .validate_seal(authority.seal_basis(record.request.body.predecessor)?, seal)?;
+            self.files.validate_seal(
+                authority.domain_seal_basis(record.request.body.predecessor)?,
+                seal,
+            )?;
             let mut visited = BTreeSet::new();
             for id in seal.as_slice() {
                 let mut pending = vec![(*id, false)];

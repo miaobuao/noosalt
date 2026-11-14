@@ -6,6 +6,7 @@ use resource_types::{
 };
 
 use super::*;
+use crate::authority::TestSealBasis;
 use crate::files::history::ValidatedResourceFact;
 use crate::files::{FileContentRef, FileVersion, ResourceFact, ResourceMetadata};
 use crate::objects::ManifestDescriptor;
@@ -88,13 +89,15 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
     assert_eq!(history.fact_count(), 10_001);
     let sealed = BTreeSet::from([root]);
     let policies = BTreeSet::from([policy(0)]);
-    let basis = SealBasis {
-        domain: template.domain,
-        policy: policy(0),
-        phase: 0,
-        sealed: &sealed,
-        policies: &policies,
-    };
+    let evidence = TestSealBasis::new(
+        template.domain,
+        template.resource,
+        policy(0),
+        0,
+        policies,
+        sealed,
+    );
+    let basis = evidence.basis();
     history.eligibility_visits.set(0);
     for _ in 0..100 {
         assert_eq!(history.qualify_file_version(selected, &basis), Ok(()));
@@ -102,10 +105,15 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
     assert_eq!(history.eligibility_visits.get(), 200);
 
     let sealed = BTreeSet::from([root, selected]);
-    let basis = SealBasis {
-        sealed: &sealed,
-        ..basis
-    };
+    let evidence = TestSealBasis::new(
+        template.domain,
+        template.resource,
+        policy(0),
+        0,
+        BTreeSet::from([policy(0)]),
+        sealed,
+    );
+    let basis = evidence.basis();
     history.eligibility_visits.set(0);
     assert_eq!(history.qualify_file_version(selected, &basis), Ok(()));
     assert_eq!(history.eligibility_visits.get(), 1);
@@ -124,13 +132,15 @@ fn exact_qualification_and_ordering_share_phase_genesis_and_causal_closure_rules
     let competitor = retain(&mut history, &template, 5, 1, &[], None);
     let sealed = BTreeSet::from([root]);
     let policies = BTreeSet::from([policy(1)]);
-    let basis = || SealBasis {
-        domain: template.domain,
-        policy: policy(1),
-        phase: 1,
-        sealed: &sealed,
-        policies: &policies,
-    };
+    let evidence = TestSealBasis::new(
+        template.domain,
+        template.resource,
+        policy(1),
+        1,
+        policies,
+        sealed,
+    );
+    let basis = || evidence.basis();
     let ordered = history.linear_history(template.resource, basis()).unwrap();
     assert_eq!(ordered.versions(), [root, legal]);
     for id in [root, excluded, legal, smuggled, descendant, competitor] {
@@ -139,4 +149,39 @@ fn exact_qualification_and_ordering_share_phase_genesis_and_causal_closure_rules
             ordered.versions().contains(&id)
         );
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_verified_resource_basis_cannot_qualify_another_resource_in_the_same_phase() {
+    let mut history = ResourceHistory::default();
+    let first = template();
+    let mut second = first.clone();
+    second.resource = ResourceId::from_bytes([9; 32]);
+    let first_root = retain(&mut history, &first, 0, 0, &[], None);
+    let second_root = retain(&mut history, &second, 1, 0, &[], None);
+    let evidence = TestSealBasis::new(
+        first.domain,
+        first.resource,
+        policy(0),
+        0,
+        BTreeSet::from([policy(0)]),
+        BTreeSet::from([first_root]),
+    );
+    assert_eq!(
+        history.qualify_file_version(first_root, &evidence.basis()),
+        Ok(())
+    );
+    assert_eq!(
+        history.qualify_file_version(second_root, &evidence.basis()),
+        Err(RuleError::WrongScope)
+    );
+    assert_eq!(
+        history.ordered_history(second.resource, ResourceKind::File, evidence.basis()),
+        Err(RuleError::WrongScope)
+    );
+    assert_eq!(
+        history.validate_current_ancestry(history.fact(second_root).unwrap(), evidence.basis()),
+        Err(RuleError::WrongScope)
+    );
 }

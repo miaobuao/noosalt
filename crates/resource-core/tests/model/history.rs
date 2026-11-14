@@ -8,6 +8,9 @@ use resource_types::*;
 use super::support::setup_ready as setup;
 use super::support::*;
 
+#[path = "history/resource_basis.rs"]
+mod resource_basis;
+
 const DELIVERY_ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [0, 2, 1],

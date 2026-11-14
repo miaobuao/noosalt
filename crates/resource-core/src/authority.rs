@@ -10,7 +10,7 @@ use resource_types::control::ControlScope;
 use resource_types::envelope::DomainIndexCommitment;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
-    ManagementKeyId, ObjectId, UserId,
+    ManagementKeyId, ObjectId, ResourceId, UserId,
 };
 
 use crate::control::{ControlAction, next};
@@ -410,7 +410,6 @@ struct DomainState {
     manager: Appointment,
     management_keys: BTreeSet<ManagementKeyId>,
     phase: u64,
-    sealed: BTreeSet<FactId>,
     phase_policies: BTreeSet<DomainControlId>,
     keys: Option<Arc<PhaseKeySource>>,
 }
@@ -423,14 +422,6 @@ pub struct WriterAuthorization {
     pub(crate) device: DeviceRef,
 }
 
-pub struct SealBasis<'a> {
-    pub(crate) domain: AccessDomainId,
-    pub(crate) policy: DomainControlId,
-    pub(crate) phase: u64,
-    pub(crate) sealed: &'a BTreeSet<FactId>,
-    pub(crate) policies: &'a BTreeSet<DomainControlId>,
-}
-
 pub struct Authority {
     domain: AccessDomainId,
     index: DomainIndexBinding,
@@ -441,7 +432,7 @@ pub struct Authority {
     // Derived from completed grants on the selected branch, never persisted or
     // accepted independently of their original signed control evidence.
     history_readers: BTreeSet<(ObjectId, UserId)>,
-    confirmations: BTreeMap<FactId, BTreeSet<DomainControlId>>,
+    confirmations: seals::Confirmations,
     management_suspended: bool,
 }
 
@@ -478,7 +469,6 @@ impl Authority {
             manager: genesis.manager.clone(),
             management_keys: BTreeSet::from([genesis.manager.public_key]),
             phase: 0,
-            sealed: BTreeSet::new(),
             phase_policies: BTreeSet::from([genesis.id()]),
             keys: None,
         };
@@ -494,7 +484,7 @@ impl Authority {
             selected_history: history::SelectedHistory::new(genesis.id()),
             history_grants: BTreeMap::new(),
             history_readers: BTreeSet::new(),
-            confirmations: BTreeMap::new(),
+            confirmations: seals::Confirmations::default(),
             management_suspended: false,
         })
     }
@@ -519,7 +509,7 @@ impl Authority {
     }
     /// Includes retained fork branches; not necessarily the current seal basis.
     pub fn is_confirmed(&self, id: FactId) -> bool {
-        self.confirmations.contains_key(&id)
+        self.confirmations.contains(id)
     }
     pub(crate) fn management_hosts(&self) -> BTreeSet<Subject> {
         let mut hosts = BTreeSet::new();
@@ -687,20 +677,6 @@ impl Authority {
         })
     }
 
-    pub fn seal_basis(&self, policy: DomainControlId) -> Result<SealBasis<'_>, RuleError> {
-        let entry = self.journal.get(policy.object_id())?;
-        if !entry.ready {
-            return Err(RuleError::WaitingSeal);
-        }
-        Ok(SealBasis {
-            domain: self.domain,
-            policy,
-            phase: entry.state.phase,
-            sealed: &entry.state.sealed,
-            policies: &entry.state.phase_policies,
-        })
-    }
-
     /// Validate policy and install its deny barrier before content is available.
     pub fn observe(
         &mut self,
@@ -823,12 +799,14 @@ impl Authority {
                 Err(RuleError::WaitingSeal)
             };
         };
-        if validated.domain != self.domain
-            || validated.base.object_id() != record.request.body.predecessor_id()
-            || validated.additions != record.request.body.action.seal
-        {
+        if !validated.matches(
+            self.domain,
+            record.request.body.predecessor,
+            &record.request.body.action.seal,
+        ) {
             return Err(RuleError::NonClosedSeal);
         }
+        self.confirmations.check(validated)?;
         self.journal.mark_ready(id.object_id())?;
         if let DomainChange::SetMember {
             user,
@@ -838,9 +816,8 @@ impl Authority {
             let member = &self.journal.get(id.object_id())?.state.members[user];
             member.admitted.get_or_init(|| ());
         }
-        for fact in record.request.body.action.seal.as_slice() {
-            self.confirmations.entry(*fact).or_default().insert(id);
-        }
+        self.confirmations
+            .record(id, validated, &self.selected_history);
         self.pending.remove(&id.object_id());
         self.index_completed_history_grant(id);
         Ok(())
@@ -1041,7 +1018,6 @@ impl Authority {
         {
             return Err(RuleError::ManagementHostUnavailable);
         }
-        state.sealed.extend(proposal.seal.as_slice());
         Ok(state)
     }
 
@@ -1080,3 +1056,8 @@ fn owner_of(state: &DomainState) -> UserId {
 }
 
 mod history;
+mod seals;
+pub(crate) use seals::DomainSealBasis;
+pub use seals::SealBasis;
+#[cfg(test)]
+pub(crate) use seals::TestSealBasis;

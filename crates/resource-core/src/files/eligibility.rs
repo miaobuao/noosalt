@@ -13,9 +13,11 @@ impl ResourceHistory {
         self.eligibility_visits
             .set(self.eligibility_visits.get() + 1);
         let candidate = &self.facts[id];
-        basis.sealed.contains(id)
-            || (candidate.phase == basis.phase
-                && basis.policies.contains(&candidate.fact.body().policy))
+        (candidate.fact.body().domain == basis.domain
+            && candidate.fact.body().resource == basis.resource)
+            && (basis.is_confirmed(id)
+                || (candidate.phase == basis.phase
+                    && basis.policies.contains(&candidate.fact.body().policy)))
     }
 
     /// Ordering never chooses a security binding. A confirmed genesis wins;
@@ -26,6 +28,9 @@ impl ResourceHistory {
         kind: ResourceKind,
         basis: &SealBasis<'_>,
     ) -> Result<Option<FactId>, RuleError> {
+        if resource != basis.resource {
+            return Err(RuleError::WrongScope);
+        }
         let mut sealed = BTreeSet::new();
         let mut unsealed = BTreeSet::new();
         for id in self
@@ -34,7 +39,7 @@ impl ResourceHistory {
             .into_iter()
             .flat_map(|bindings| &bindings.ids)
         {
-            if basis.sealed.contains(id) {
+            if basis.is_confirmed(id) {
                 sealed.insert(*id);
             } else if self.eligible(id, basis) {
                 unsealed.insert(*id);
@@ -66,7 +71,9 @@ impl ResourceHistory {
             .facts
             .get(&version)
             .ok_or(RuleError::MissingFact(version))?;
-        if candidate.fact.body().domain != basis.domain {
+        if candidate.fact.body().domain != basis.domain
+            || candidate.fact.body().resource != basis.resource
+        {
             return Err(RuleError::WrongScope);
         }
         if candidate.fact.body().metadata.kind() != ResourceKind::File {
@@ -85,7 +92,7 @@ impl ResourceHistory {
             if candidate.genesis != genesis || !self.eligible(&id, basis) {
                 return Err(RuleError::ClosedPhase);
             }
-            if !basis.sealed.contains(&id) {
+            if !basis.is_confirmed(&id) {
                 pending.extend(candidate.fact.body().parents.as_slice());
             }
         }

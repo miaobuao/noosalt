@@ -270,7 +270,7 @@ impl Kernel {
         // independent management-retirement barrier remains in force.
         let base = record.request.body.predecessor;
         let seal = self.files.validate_seal(
-            authority.seal_basis(base)?,
+            authority.domain_seal_basis(base)?,
             &record.request.body.action.seal,
         )?;
         self.domains.get_mut(&domain).unwrap().finish(id, &seal)?;
@@ -343,8 +343,10 @@ impl Kernel {
             return Err(RuleError::ClosedPhase);
         }
         let validated = self.files.validate(fact, &authorization)?;
-        self.files
-            .validate_current_ancestry(fact, authority.seal_basis(authority.current_control()?)?)?;
+        self.files.validate_current_ancestry(
+            fact,
+            authority.seal_basis(authority.current_control()?, fact.body().resource)?,
+        )?;
         Ok(validated)
     }
 
@@ -438,7 +440,7 @@ impl Kernel {
         let history = self.files.ordered_history(
             handle.resource,
             kind,
-            authority.seal_basis(authority.current_control()?)?,
+            authority.seal_basis(authority.current_control()?, handle.resource)?,
         )?;
         // Check every contributing fact, including directory removals. Hiding
         // an unreadable operation would fabricate a different resource state.

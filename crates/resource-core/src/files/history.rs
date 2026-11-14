@@ -4,7 +4,7 @@ use std::sync::Arc;
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
 use crate::RuleError;
-use crate::authority::{SealBasis, WriterAuthorization};
+use crate::authority::{DomainSealBasis, SealBasis, WriterAuthorization};
 
 use super::directory::EntryLineage;
 use super::{OpenedResourceFact, ResourceMetadata};
@@ -29,9 +29,39 @@ impl ValidatedResourceFact {
 /// fn forge() -> ValidatedSeal { ValidatedSeal { domain: todo!(), base: todo!(), additions: todo!() } }
 /// ```
 pub struct ValidatedSeal {
-    pub(crate) domain: AccessDomainId,
-    pub(crate) base: DomainControlId,
-    pub(crate) additions: CanonicalSet<FactId>,
+    domain: AccessDomainId,
+    base: DomainControlId,
+    additions: CanonicalSet<FactId>,
+    resources: BTreeMap<FactId, ResourceId>,
+}
+
+impl ValidatedSeal {
+    pub(crate) fn matches(
+        &self,
+        domain: AccessDomainId,
+        base: DomainControlId,
+        additions: &CanonicalSet<FactId>,
+    ) -> bool {
+        self.domain == domain && self.base == base && &self.additions == additions
+    }
+
+    pub(crate) fn resources(&self) -> &BTreeMap<FactId, ResourceId> {
+        &self.resources
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic(
+        domain: AccessDomainId,
+        base: DomainControlId,
+        resources: BTreeMap<FactId, ResourceId>,
+    ) -> Self {
+        Self {
+            domain,
+            base,
+            additions: CanonicalSet::new(resources.keys().copied().collect()),
+            resources,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -169,13 +199,16 @@ impl ResourceHistory {
         fact: &OpenedResourceFact,
         basis: SealBasis<'_>,
     ) -> Result<(), RuleError> {
+        if fact.body().domain != basis.domain || fact.body().resource != basis.resource {
+            return Err(RuleError::WrongScope);
+        }
         if !basis.policies.contains(&fact.body().policy) {
             return Err(RuleError::ClosedPhase);
         }
         let mut pending = fact.body().parents.as_slice().to_vec();
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) || basis.sealed.contains(&id) {
+            if !visited.insert(id) || basis.is_confirmed(&id) {
                 continue;
             }
             let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
@@ -191,18 +224,20 @@ impl ResourceHistory {
     /// already attest the baseline; body objects need not be downloaded.
     pub(crate) fn validate_seal(
         &self,
-        basis: SealBasis<'_>,
+        basis: DomainSealBasis<'_>,
         additions: &CanonicalSet<FactId>,
     ) -> Result<ValidatedSeal, RuleError> {
         let added: BTreeSet<_> = additions.as_slice().iter().copied().collect();
-        let included = |id: &FactId| basis.sealed.contains(id) || added.contains(id);
+        let mut resources = BTreeMap::new();
         for id in &added {
             let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
             let body = candidate.fact.body();
             if body.domain != basis.domain {
                 return Err(RuleError::WrongScope);
             }
-            if !basis.sealed.contains(id)
+            let resource_basis = basis.for_resource(body.resource);
+            let included = |id: &FactId| resource_basis.is_confirmed(id) || added.contains(id);
+            if !resource_basis.is_confirmed(id)
                 && (candidate.phase != basis.phase || !basis.policies.contains(&body.policy))
             {
                 return Err(RuleError::ClosedPhase);
@@ -222,11 +257,13 @@ impl ResourceHistory {
             {
                 return Err(RuleError::InvalidResourceMetadata);
             }
+            resources.insert(*id, body.resource);
         }
         Ok(ValidatedSeal {
             domain: basis.domain,
             base: basis.policy,
             additions: additions.clone(),
+            resources,
         })
     }
 }

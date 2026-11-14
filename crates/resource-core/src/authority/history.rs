@@ -49,7 +49,7 @@ impl SelectedHistory {
         self.entries.insert(id, entry);
     }
 
-    fn contains(&self, mut base: DomainControlId, policy: DomainControlId) -> bool {
+    pub(super) fn contains(&self, mut base: DomainControlId, policy: DomainControlId) -> bool {
         let (Some(current), Some(target)) = (self.entries.get(&base), self.entries.get(&policy))
         else {
             return false;

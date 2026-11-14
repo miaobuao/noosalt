@@ -52,6 +52,9 @@ impl ResourceHistory {
         kind: ResourceKind,
         basis: SealBasis<'_>,
     ) -> Result<Vec<FactId>, RuleError> {
+        if resource != basis.resource {
+            return Err(RuleError::WrongScope);
+        }
         let Some(ids) = self.resources.get(&(basis.domain, resource)) else {
             return Ok(Vec::new());
         };

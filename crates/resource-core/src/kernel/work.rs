@@ -119,8 +119,8 @@ impl Kernel {
             }
             Err(error) => return Err(error),
         };
-        let basis = authority.seal_basis(policy)?;
-        if basis.sealed.contains(&id) {
+        let basis = authority.seal_basis(policy, work.body().resource)?;
+        if basis.is_confirmed(&id) {
             return Ok(WorkDisposition::Confirmed);
         }
         if authority.is_confirmed(id) {

@@ -23,7 +23,7 @@ impl ResourceHistory {
         proposal: &FileVersionProposal,
         basis: SealBasis<'_>,
     ) -> Result<(), RuleError> {
-        if proposal.target.domain != basis.domain {
+        if proposal.target.domain != basis.domain || proposal.target.resource != basis.resource {
             return Err(RuleError::WrongScope);
         }
         if proposal.version.content.domain() != proposal.target.domain {
