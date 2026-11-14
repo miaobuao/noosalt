@@ -1,18 +1,13 @@
+use std::fs::File;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::SqliteRepository;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub(super) enum Boundary {
-    Written,
-    FileSynced,
-    Linked,
-    Published,
-    Cleaned,
-}
+use crate::sqlite::immutable::Boundary;
 
 const BOUNDARIES: [Boundary; 5] = [
     Boundary::Written,
@@ -23,19 +18,6 @@ const BOUNDARIES: [Boundary; 5] = [
 ];
 const STORE: LocalStoreId = LocalStoreId::from_bytes([0x41; 32]);
 const OTHER: LocalStoreId = LocalStoreId::from_bytes([0x43; 32]);
-
-impl InstallationMetadata {
-    pub(super) fn inject(&mut self, boundary: Boundary) -> Result<(), RepositoryError> {
-        if self.fault.is_some_and(|(expected, _)| expected == boundary) {
-            let (_, exit) = self.fault.take().unwrap();
-            if exit {
-                std::process::exit(0);
-            }
-            return Err(RepositoryError::OutcomeUnknown);
-        }
-        Ok(())
-    }
-}
 
 struct Scratch(PathBuf);
 
@@ -77,7 +59,7 @@ fn identity_retries_every_publication_boundary_under_the_original_physical_write
         let scratch = Scratch::new();
         let mut reservation = SqliteRepository::reserve_create(scratch.database()).unwrap();
         assert_eq!(reservation.installation_id(), Ok(None));
-        reservation.access.installation.fault = Some((boundary, false));
+        reservation.access.installation.file.fault = Some((boundary, false));
         assert_eq!(
             reservation.bind_installation(STORE),
             Err(RepositoryError::OutcomeUnknown)
@@ -291,7 +273,7 @@ fn identity_exit_worker() {
         .parse()
         .unwrap();
     let mut reservation = SqliteRepository::reserve_create(database).unwrap();
-    reservation.access.installation.fault = Some((BOUNDARIES[boundary], true));
+    reservation.access.installation.file.fault = Some((BOUNDARIES[boundary], true));
     reservation.bind_installation(STORE).unwrap();
     panic!("expected abrupt exit at the identity publication boundary")
 }

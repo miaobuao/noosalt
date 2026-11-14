@@ -11,7 +11,7 @@ use super::{RepositoryAccess, SqliteRepository, check_file, recover_connection};
 /// SQLite recovery. No key, schema initialization or session authority lives here.
 #[must_use = "retain through installation discovery and database opening"]
 pub struct SqliteOpenReservation {
-    access: RepositoryAccess,
+    pub(super) access: RepositoryAccess,
     file: File,
     rejected: Option<RepositoryError>,
 }
@@ -71,7 +71,8 @@ impl SqliteOpenReservation {
         self.remember_error(&result);
         match result {
             Ok(connection) => {
-                let mut repository = SqliteRepository::from_connection(connection, self.access);
+                let mut repository =
+                    SqliteRepository::from_connection(connection, self.access, self.file);
                 repository.recovery_required = false;
                 Ok(repository)
             }
@@ -85,6 +86,7 @@ impl SqliteOpenReservation {
     fn finish_connection(&mut self) -> Result<Connection, RepositoryError> {
         self.check_file()?;
         self.access.installation.check(&self.access.directory)?;
+        self.access.bootstrap.check(&self.access.directory)?;
         let connection = SqliteRepository::open_connection(&self.access.path)?;
         recover_connection(&connection, &self.access.directory)?;
         self.check_file()?;

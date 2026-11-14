@@ -68,9 +68,20 @@ ids!(
     LocalStoreId,
     /// Opaque, purpose-separated address of a local repository record.
     LocalRecordId,
+    /// Exact opaque first-session plan, independent of shared objects or facts.
+    LocalBootstrapPlanId,
     /// One local protection obligation, independent of a network resource ID.
     RetentionRootId,
 );
+
+impl LocalBootstrapPlanId {
+    pub fn for_plan(canonical_plan: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-local-bootstrap-plan-v1");
+        hasher.update(canonical_plan);
+        Self(*hasher.finalize().as_bytes())
+    }
+}
 
 impl ObjectId {
     pub fn for_stored_object(canonical_stored_object: &[u8]) -> Self {

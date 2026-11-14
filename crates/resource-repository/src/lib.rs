@@ -7,8 +7,8 @@ mod sqlite;
 mod writer;
 #[cfg(unix)]
 pub use sqlite::{
-    SqliteCreateFailure, SqliteCreateReservation, SqliteInstallation, SqliteOpenFailure,
-    SqliteOpenReservation, SqliteRepository,
+    SqliteCreateFailure, SqliteCreateReservation, SqliteInstallation, SqliteInstallationRepository,
+    SqliteOpenFailure, SqliteOpenReservation, SqliteRepository,
 };
 
 #[cfg(target_os = "linux")]

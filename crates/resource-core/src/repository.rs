@@ -8,6 +8,9 @@ use resource_types::cipher::CipherObjectV1;
 use resource_types::local::{EncryptedLocalRecordV1, RecordRevision};
 use resource_types::{LocalRecordId, LocalStoreId, ObjectId};
 
+mod installation;
+pub use installation::{BootstrapSnapshot, InstallationDatabaseState, InstallationRepository};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RepositoryError {
     Busy,

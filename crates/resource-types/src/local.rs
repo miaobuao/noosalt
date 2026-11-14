@@ -5,6 +5,9 @@ use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::control::ControlScope;
 use crate::{DeviceId, LocalRecordId, LocalStoreId, ManagementKeyId};
 
+mod bootstrap;
+pub use bootstrap::{LocalBootstrapCompletionV1, LocalBootstrapIntentV1};
+
 /// Public immutable installation locator, not an authenticated credential,
 /// bootstrap phase, platform protection result or completed-install receipt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -94,7 +94,11 @@ impl SqliteCreateReservation {
         let result = self.finish_connection();
         match result {
             Ok(connection) => {
-                let mut repository = SqliteRepository::from_connection(connection, self.access);
+                let CreationState::Published(file) = self.state else {
+                    unreachable!()
+                };
+                let mut repository =
+                    SqliteRepository::from_connection(connection, self.access, file);
                 repository.recovery_required = false;
                 Ok(repository)
             }
@@ -115,6 +119,7 @@ impl SqliteCreateReservation {
             return Err(error);
         }
         self.access.installation.check(&self.access.directory)?;
+        self.access.bootstrap.check(&self.access.directory)?;
         if matches!(self.state, CreationState::Vacant) {
             self.prepare()?;
         }

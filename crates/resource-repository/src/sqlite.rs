@@ -13,6 +13,12 @@ use crate::writer::WriterLock;
 
 mod installation;
 use installation::InstallationMetadata;
+mod bootstrap;
+mod immutable;
+use bootstrap::BootstrapMetadata;
+
+mod lifecycle;
+pub use lifecycle::SqliteInstallationRepository;
 
 mod creation;
 pub use creation::{SqliteCreateFailure, SqliteCreateReservation};
@@ -36,10 +42,14 @@ pub enum SqliteInstallation {
 /// directory barriers are required; another process fails rather than waits.
 pub struct SqliteRepository {
     connection: Connection,
+    path: PathBuf,
+    file: File,
     directory: File,
     _writer: WriterLock,
     installation: InstallationMetadata,
+    bootstrap: BootstrapMetadata,
     recovery_required: bool,
+    rejected: bool,
 }
 
 struct RepositoryAccess {
@@ -47,6 +57,7 @@ struct RepositoryAccess {
     directory: File,
     writer: WriterLock,
     installation: InstallationMetadata,
+    bootstrap: BootstrapMetadata,
 }
 
 impl RepositoryAccess {
@@ -57,11 +68,13 @@ impl RepositoryAccess {
         lock_path.push(".writer-lock");
         let writer = WriterLock::acquire(lock_path)?;
         let installation = InstallationMetadata::new(&path);
+        let bootstrap = BootstrapMetadata::new(&path);
         Ok(Self {
             path,
             directory,
             writer,
             installation,
+            bootstrap,
         })
     }
 
@@ -149,19 +162,24 @@ impl SqliteRepository {
         self.installation.read(&self.directory)
     }
 
-    fn from_connection(connection: Connection, access: RepositoryAccess) -> Self {
+    fn from_connection(connection: Connection, access: RepositoryAccess, file: File) -> Self {
         let RepositoryAccess {
             directory,
             writer,
             installation,
-            ..
+            bootstrap,
+            path,
         } = access;
         Self {
             connection,
+            path,
+            file,
             directory,
             _writer: writer,
             installation,
+            bootstrap,
             recovery_required: true,
+            rejected: false,
         }
     }
 
@@ -207,6 +225,9 @@ impl SqliteRepository {
 impl Repository for SqliteRepository {
     fn recover(&mut self) -> Result<(), RepositoryError> {
         self.recovery_required = true;
+        self.check_physical_file()?;
+        self.installation.check(&self.directory)?;
+        self.bootstrap.check(&self.directory)?;
         recover_connection(&self.connection, &self.directory)?;
         self.recovery_required = false;
         Ok(())
@@ -255,6 +276,7 @@ impl Repository for SqliteRepository {
 impl SqliteRepository {
     fn write(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
         transaction.validate()?;
+        self.check_physical_file()?;
         let pending = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -296,7 +318,19 @@ impl SqliteRepository {
         // can acknowledge its commit, even when SQLite has synced its contents.
         self.directory
             .sync_all()
-            .map_err(|_| RepositoryError::OutcomeUnknown)
+            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        self.check_physical_file()
+    }
+
+    fn check_physical_file(&mut self) -> Result<(), RepositoryError> {
+        if self.rejected {
+            return Err(RepositoryError::Corrupt);
+        }
+        let result = check_file(&self.file, &self.path);
+        if result == Err(RepositoryError::Corrupt) {
+            self.rejected = true;
+        }
+        result
     }
 }
 
