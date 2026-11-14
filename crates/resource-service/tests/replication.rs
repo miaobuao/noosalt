@@ -19,6 +19,12 @@ use resource_types::*;
 mod support;
 use support::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "replication/conformance.rs"]
+mod conformance;
+#[path = "replication/rounds.rs"]
+mod rounds;
+
 type Session = ResourceSession<TestRepository>;
 type Link = (AuthenticatedConnection, DeviceSession);
 type ReadCallback = Rc<RefCell<Option<Box<dyn FnOnce()>>>>;
@@ -30,12 +36,12 @@ struct Audit {
     on_read: ReadCallback,
 }
 
-struct AuditedRepository {
-    inner: TestRepository,
+struct AuditedRepository<R = TestRepository> {
+    inner: R,
     audit: Audit,
 }
 
-impl Repository for AuditedRepository {
+impl<R: Repository> Repository for AuditedRepository<R> {
     fn recover(&mut self) -> Result<(), RepositoryError> {
         self.inner.recover()
     }

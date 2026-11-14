@@ -20,6 +20,7 @@ mod operation;
 mod private_keys;
 mod reading;
 mod recovery_target;
+mod replication;
 mod rotation;
 mod secrets;
 mod session;
@@ -54,6 +55,7 @@ pub use recovery_target::{
     RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
     RecoverySetupRequest,
 };
+pub use replication::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep};
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;

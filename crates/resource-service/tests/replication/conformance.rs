@@ -1,0 +1,494 @@
+// Bounded public service API replay. Qualified control, source material and
+// three valid originals are fixtures, not a network/cryptographic proof.
+use std::collections::BTreeSet;
+use std::io::{BufRead, BufReader};
+
+use resource_service::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep};
+
+use super::*;
+
+const SCENARIOS: usize = 7;
+type Event = [i64; 4];
+type Observation = [i64; 11];
+
+struct MeasuredEntropy {
+    inner: Entropy,
+    calls: usize,
+}
+
+impl EntropySource for MeasuredEntropy {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        self.calls += 1;
+        self.inner.fill_256_bits(output)
+    }
+}
+
+fn copy_repository(repository: &TestRepository) -> TestRepository {
+    TestRepository {
+        records: Rc::new(RefCell::new(repository.records.borrow().clone())),
+    }
+}
+
+struct Fixtures {
+    actors: [Actor; 2],
+    sender: Session,
+    facts: [SignedResourceFact; 3],
+    bases: [TestRepository; 2],
+}
+
+impl Fixtures {
+    fn new() -> Self {
+        let actors = [Actor::new(10), Actor::new(30)];
+        let (sender, receiver, base, _) = sessions(&actors[0], &actors[1], |inner| inner);
+        drop(receiver);
+        let root = file(sender.kernel().unwrap(), &actors[0], vec![], 1);
+        let middle = file(sender.kernel().unwrap(), &actors[0], vec![root.id()], 2);
+        let head = file(sender.kernel().unwrap(), &actors[0], vec![middle.id()], 3);
+        let facts = [root, middle, head].map(|fact| fact.original().clone());
+        let mut rooted = ResourceSession::open(
+            copy_repository(&base),
+            STORE,
+            store_key(),
+            &mut Entropy(0xf3),
+        )
+        .unwrap();
+        rooted
+            .retain_history_candidate(&facts[0], &mut Entropy(0xa0))
+            .unwrap();
+        Self {
+            actors,
+            sender,
+            facts,
+            bases: [base, rooted.into_repository()],
+        }
+    }
+
+    fn fact_index(&self, id: FactId) -> usize {
+        self.facts
+            .iter()
+            .position(|fact| fact.id() == id)
+            .expect("unexpected replay fact")
+    }
+
+    fn present(&self, kernel: &Kernel, caller: &resource_core::Caller) -> i64 {
+        let read = kernel.open_read(caller, DOMAIN, RESOURCE, &[]).unwrap();
+        let history = kernel.file_history(&read).unwrap();
+        assert_eq!(
+            kernel.retained_fact_count(),
+            history.versions().len() as u64
+        );
+        history
+            .versions()
+            .iter()
+            .map(|id| 1 << self.fact_index(*id))
+            .sum()
+    }
+}
+
+struct Replay {
+    receiver: ResourceSession<AuditedRepository<FaultRepository>>,
+    repository: TestRepository,
+    audit: Audit,
+    fault: Rc<Cell<Option<Fault>>>,
+    link: Link,
+    observer: ReplicaIntake,
+    round: ReplicaMetadataRound,
+    old: Option<(ReplicaMetadataRound, Link)>,
+    caller: resource_core::Caller,
+    asked: BTreeSet<usize>,
+    waiting: BTreeSet<usize>,
+    acknowledged: i64,
+    change: i64,
+    completed: bool,
+    session_open: bool,
+    scenario: usize,
+    result: i64,
+    value: i64,
+}
+
+impl Replay {
+    fn new(fixtures: &Fixtures, scenario: usize) -> Self {
+        let repository = copy_repository(&fixtures.bases[usize::from(scenario == 5)]);
+        let audit = Audit::default();
+        let fault = Rc::new(Cell::new(None));
+        let receiver = ResourceSession::open(
+            AuditedRepository {
+                inner: FaultRepository {
+                    inner: repository.clone(),
+                    fault: fault.clone(),
+                },
+                audit: audit.clone(),
+            },
+            STORE,
+            store_key(),
+            &mut Entropy(0xf4),
+        )
+        .unwrap();
+        let (_, link) = connect(
+            fixtures.sender.kernel().unwrap(),
+            &fixtures.actors[0],
+            receiver.kernel().unwrap(),
+            &fixtures.actors[1],
+        );
+        let intake = || {
+            receiver
+                .kernel()
+                .unwrap()
+                .open_replica_intake(&link.1, &link.0, target())
+                .unwrap()
+        };
+        let observer = intake();
+        let round = receiver
+            .begin_replica_metadata(
+                intake(),
+                &link.0,
+                &CanonicalSet::new(vec![fixtures.facts[2].id()]),
+            )
+            .unwrap();
+        let caller = fixtures.actors[1].caller(receiver.kernel().unwrap());
+        audit.reads.set(0);
+        audit.commits.set(0);
+        Self {
+            receiver,
+            repository,
+            audit,
+            fault,
+            link,
+            observer,
+            round,
+            old: None,
+            caller,
+            asked: BTreeSet::new(),
+            waiting: BTreeSet::new(),
+            acknowledged: 0,
+            change: 0,
+            completed: false,
+            session_open: true,
+            scenario,
+            result: -1,
+            value: -1,
+        }
+    }
+
+    fn arm_fault(&mut self) {
+        assert!(matches!(self.scenario, 2 | 3));
+        assert_eq!(self.change, 0);
+        assert!(self.fault.get().is_none());
+        self.fault.set(Some(if self.scenario == 2 {
+            Fault::BeforeCommit
+        } else {
+            Fault::AfterCommit
+        }));
+        self.change = 1;
+    }
+
+    fn reject(error: IntentError) -> i64 {
+        match error {
+            IntentError::Rule(RuleError::WrongScope) => 0,
+            IntentError::RecoveryRequired => 6,
+            IntentError::Rule(RuleError::StaleGeneration) => 7,
+            IntentError::Repository(RepositoryError::Unavailable) => 8,
+            IntentError::Repository(RepositoryError::OutcomeUnknown) => 9,
+            other => panic!("unexpected replica-metadata rejection: {other:?}"),
+        }
+    }
+
+    fn apply(&mut self, fixtures: &Fixtures, event: Event) {
+        assert_eq!(event[3], 0, "unknown metadata event payload");
+        if event[0] != 2 {
+            assert_eq!(event[2], 0, "unknown metadata fact payload");
+        }
+        let before = (self.audit.reads.get(), self.audit.commits.get());
+        let control = self.receiver.kernel().ok().map(Kernel::control_checkpoint);
+        let present = self
+            .receiver
+            .kernel()
+            .map_or(0, |kernel| fixtures.present(kernel, &self.caller));
+        let mut entropy = MeasuredEntropy {
+            inner: Entropy(0xb0),
+            calls: 0,
+        };
+        self.value = -1;
+        let mut no_io = false;
+        self.result = match event[0] {
+            1 => {
+                if argument(event[1], 2) == 1 {
+                    self.arm_fault();
+                }
+                match self.receiver.advance_replica_metadata(
+                    &mut self.round,
+                    &self.link.0,
+                    &mut entropy,
+                ) {
+                    Ok(ReplicaMetadataStep::Fetch(id)) => {
+                        let fact = fixtures.fact_index(id);
+                        self.asked.insert(fact);
+                        self.value = fact as i64;
+                        no_io = true;
+                        1
+                    }
+                    Ok(ReplicaMetadataStep::Retained(id)) => {
+                        let fact = fixtures.fact_index(id);
+                        self.acknowledged |= 1 << fact;
+                        self.waiting.remove(&fact);
+                        self.value = fact as i64;
+                        no_io = present & (1 << fact) != 0;
+                        2
+                    }
+                    Ok(ReplicaMetadataStep::Complete) => {
+                        self.completed = true;
+                        no_io = true;
+                        4
+                    }
+                    Err(error) => Self::reject(error),
+                }
+            }
+            2 => {
+                let kind = argument(event[1], 3);
+                let fact = argument(event[2], 3);
+                if kind == 2 {
+                    self.arm_fault();
+                }
+                let was_retained = present & (1 << fact) != 0;
+                no_io = kind == 1
+                    || !self.asked.contains(&fact)
+                    || self.waiting.contains(&fact)
+                    || was_retained;
+                let original = &fixtures.facts[if kind == 1 { (fact + 1) % 3 } else { fact }];
+                match self.receiver.supply_replica_metadata(
+                    &mut self.round,
+                    &self.link.0,
+                    fixtures.facts[fact].id(),
+                    original,
+                    &mut entropy,
+                ) {
+                    Ok(ReplicaMetadataInput::Retained) => {
+                        self.acknowledged |= 1 << fact;
+                        self.waiting.remove(&fact);
+                        self.value = fact as i64;
+                        2
+                    }
+                    Ok(ReplicaMetadataInput::WaitingDependencies) => {
+                        self.waiting.insert(fact);
+                        3
+                    }
+                    Err(error) => Self::reject(error),
+                }
+            }
+            3 => {
+                assert_eq!(event[1], 0);
+                assert_eq!((self.scenario, self.change), (1, 0));
+                self.link.1.close();
+                self.session_open = false;
+                self.change = 1;
+                no_io = true;
+                5
+            }
+            4 => {
+                assert_eq!(event[1], 0);
+                let cold = ResourceSession::open(
+                    self.repository.clone(),
+                    STORE,
+                    store_key(),
+                    &mut Entropy(0xf5),
+                )
+                .unwrap();
+                let kernel = cold.kernel().unwrap();
+                self.value = fixtures.present(kernel, &fixtures.actors[1].caller(kernel));
+                no_io = true;
+                5
+            }
+            5 => {
+                assert_eq!(event[1], 0);
+                assert!(matches!(
+                    self.receiver.kernel(),
+                    Err(IntentError::RecoveryRequired)
+                ));
+                self.receiver.recover(&mut Entropy(0xf6)).unwrap();
+                self.caller = fixtures.actors[1].caller(self.receiver.kernel().unwrap());
+                5
+            }
+            6 => {
+                assert_eq!(event[1], 0);
+                assert_eq!((self.scenario, self.change), (4, 0));
+                self.receiver = ResourceSession::open(
+                    AuditedRepository {
+                        inner: FaultRepository {
+                            inner: self.repository.clone(),
+                            fault: self.fault.clone(),
+                        },
+                        audit: self.audit.clone(),
+                    },
+                    STORE,
+                    store_key(),
+                    &mut Entropy(0xf7),
+                )
+                .unwrap();
+                self.caller = fixtures.actors[1].caller(self.receiver.kernel().unwrap());
+                self.change = 1;
+                5
+            }
+            7 => {
+                assert_eq!(event[1], 0);
+                assert_eq!(self.change, 1);
+                assert!(self.old.is_none());
+                let (_, link) = connect(
+                    fixtures.sender.kernel().unwrap(),
+                    &fixtures.actors[0],
+                    self.receiver.kernel().unwrap(),
+                    &fixtures.actors[1],
+                );
+                let intake = || {
+                    self.receiver
+                        .kernel()
+                        .unwrap()
+                        .open_replica_intake(&link.1, &link.0, target())
+                        .unwrap()
+                };
+                let observer = intake();
+                let round = self
+                    .receiver
+                    .begin_replica_metadata(
+                        intake(),
+                        &link.0,
+                        &CanonicalSet::new(vec![fixtures.facts[2].id()]),
+                    )
+                    .unwrap();
+                self.old = Some((
+                    std::mem::replace(&mut self.round, round),
+                    std::mem::replace(&mut self.link, link),
+                ));
+                self.observer = observer;
+                self.asked.clear();
+                self.waiting.clear();
+                self.completed = false;
+                self.session_open = true;
+                no_io = true;
+                5
+            }
+            8 => {
+                let (round, link) = self.old.as_mut().expect("missing old metadata round");
+                let error = if argument(event[1], 2) == 0 {
+                    self.receiver
+                        .advance_replica_metadata(round, &link.0, &mut NoEntropy)
+                        .unwrap_err()
+                } else {
+                    self.receiver
+                        .supply_replica_metadata(
+                            round,
+                            &link.0,
+                            fixtures.facts[2].id(),
+                            &fixtures.facts[2],
+                            &mut NoEntropy,
+                        )
+                        .unwrap_err()
+                };
+                no_io = true;
+                Self::reject(error)
+            }
+            9 => {
+                assert_eq!(event[1], 0);
+                assert_eq!(self.scenario, 6);
+                self.receiver
+                    .retain_history_candidate(&fixtures.facts[0], &mut entropy)
+                    .unwrap();
+                5
+            }
+            _ => panic!("unknown metadata action"),
+        };
+        if matches!(self.result, 0 | 6 | 7) {
+            no_io = true;
+        }
+        if no_io {
+            assert_eq!((self.audit.reads.get(), self.audit.commits.get()), before);
+            assert_eq!(entropy.calls, 0);
+        }
+        if matches!(event[0], 1 | 2 | 9) {
+            assert_eq!(entropy.calls, 2 * (self.audit.commits.get() - before.1));
+            if let (Some(before), Ok(kernel)) = (control, self.receiver.kernel()) {
+                assert_eq!(kernel.control_checkpoint(), before);
+            }
+        }
+        assert!(
+            self.fault.get().is_none(),
+            "injected fault was not exercised"
+        );
+    }
+
+    fn observation(&self, fixtures: &Fixtures) -> Observation {
+        let (present, live, blocked) = match self.receiver.kernel() {
+            Ok(kernel) => (
+                fixtures.present(kernel, &self.caller),
+                kernel.check_replica_intake(&self.observer, &self.link.0) == Ok(()),
+                false,
+            ),
+            Err(IntentError::RecoveryRequired) => (-1, false, true),
+            Err(other) => panic!("unexpected replica session status: {other:?}"),
+        };
+        [
+            present,
+            self.acknowledged,
+            i64::from(blocked),
+            i64::from(live),
+            self.change,
+            i64::from(self.old.is_some()),
+            i64::from(self.completed),
+            i64::from(self.session_open),
+            self.result,
+            self.value,
+            self.audit.commits.get() as i64,
+        ]
+    }
+}
+
+fn argument(value: i64, count: usize) -> usize {
+    let value = usize::try_from(value).expect("negative metadata argument");
+    assert!(value < count, "unknown metadata argument");
+    value
+}
+
+fn tuple<const N: usize>(text: &str) -> [i64; N] {
+    text.split(',')
+        .map(|value| value.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("invalid metadata tuple length")
+}
+
+#[test]
+#[ignore = "requires TLC replica-metadata graph; run node verification/replica-metadata/check.mjs through mise"]
+fn replays_tlc_replica_metadata_graph() {
+    let path = std::env::var_os("NOOSALT_REPLICA_METADATA_TRACES")
+        .expect("missing TLC replica-metadata trace artifact");
+    let fixtures = Fixtures::new();
+    let mut replay = None;
+    let mut resets = 0;
+    let mut steps = 0;
+    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
+        .lines()
+        .enumerate()
+    {
+        let text = text.unwrap();
+        let (event, observation) = text.split_once('\t').expect("invalid metadata trace line");
+        let event = tuple::<4>(event);
+        if event[0] == 0 {
+            assert_eq!(event[2..], [0, 0]);
+            replay = Some(Replay::new(&fixtures, argument(event[1], SCENARIOS)));
+            resets += 1;
+        } else {
+            replay
+                .as_mut()
+                .expect("metadata trace without initial state")
+                .apply(&fixtures, event);
+            steps += 1;
+        }
+        assert_eq!(
+            replay.as_ref().unwrap().observation(&fixtures),
+            tuple(observation),
+            "metadata observation mismatch at line {}",
+            line + 1
+        );
+    }
+    assert!(resets > SCENARIOS && steps > 0, "empty metadata replay");
+    println!("Replayed {resets} TLC traces and {steps} replica-metadata transitions");
+}

@@ -1,0 +1,26 @@
+const gates = /Invariant (LastResultMatchesOracle|DurableMetadataIsCausallyClosed|AcknowledgementRequiresDurability|CompletionRequiresSeed) is violated\./;
+
+export const modelMutations = [
+  { name: 'metadata-accept-wrong-original', before: 'ResponseOK(kind, fact) == kind # 1 /\\ fact \\in asked',
+    after: 'ResponseOK(kind, fact) == fact \\in asked', violation: gates },
+  { name: 'metadata-accept-unsolicited', before: 'ResponseOK(kind, fact) == kind # 1 /\\ fact \\in asked',
+    after: 'ResponseOK(kind, fact) == kind # 1', violation: gates },
+  { name: 'metadata-skip-causal-dependency', before: 'ParentsPresent(fact) == fact = 0 \\/ fact - 1 \\in durable',
+    after: 'ParentsPresent(fact) == TRUE', violation: gates },
+  { name: 'metadata-ack-buffered-ciphertext', before: "acknowledged' = (IF answer = 2 THEN acknowledged \\cup {fact} ELSE acknowledged)",
+    after: "acknowledged' = (IF answer \\in {2, 3} THEN acknowledged \\cup {fact} ELSE acknowledged)", violation: gates },
+  { name: 'metadata-ignore-runtime-replacement', before: 'RoundLive == sessionOpen /\\ (change = 0 \\/ fresh)',
+    after: 'RoundLive == sessionOpen', violation: gates },
+  { name: 'metadata-premature-completion', before: 'ELSE IF 2 \\in durable THEN -1 ELSE 2',
+    after: 'ELSE -1', violation: gates },
+  { name: 'metadata-cold-probe-promotes-buffer', before: "value' = Mask(durable) /\\ expected' = 5",
+    after: "value' = Mask(durable \\cup {pending[i] : i \\in 1..Len(pending)}) /\\ expected' = 5", violation: gates },
+  { name: 'metadata-revive-old-round', before: "result' = 7 /\\ value' = -1 /\\ expected' = 7",
+    after: "result' = 5 /\\ value' = -1 /\\ expected' = 7", violation: gates },
+  { name: 'metadata-forget-uncertain-original', before: "durable' = durable \\cup {uncertain} /\\ blocked' = FALSE",
+    after: "durable' = durable /\\ blocked' = FALSE", violation: /Action property RecoveryReconcilesOriginal is violated\./ },
+  { name: 'metadata-await-already-retained-request', before: 'RequestArrived == requested # -1 /\\ requested \\in durable',
+    after: 'RequestArrived == FALSE', violation: gates },
+  { name: 'metadata-never-finishes', before: 'Advance(kind) == /\\ kind \\in {0, 1}',
+    after: 'Advance(kind) == /\\ Wanted # -1 /\\ kind \\in {0, 1}', violation: /Temporal properties were violated\./ },
+];

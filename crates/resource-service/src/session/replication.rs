@@ -34,8 +34,7 @@ impl<R: Repository> ResourceSession<R> {
         let opened = crate::facts::open_original(&self.kernel, &self.store, original)?;
         // Material IO is an external callback; a connection or issuing session
         // may have closed while it ran. Recheck before mutating the candidate DAG.
-        self.kernel
-            .check_replica_candidate(intake, connection, expected, original)?;
+        self.kernel.check_replica_intake(intake, connection)?;
         self.retain_opened_history_candidate(&opened, entropy)
     }
 }

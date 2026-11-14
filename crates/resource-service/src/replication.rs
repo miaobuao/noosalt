@@ -1,0 +1,212 @@
+use std::collections::BTreeSet;
+
+use resource_core::files::SignedResourceFact;
+use resource_core::replication::AuthenticatedConnection;
+use resource_core::repository::Repository;
+use resource_core::{ReplicaCandidateStatus, ReplicaIntake, RuleError};
+use resource_crypto::EntropySource;
+use resource_types::{CanonicalSet, FactId, ResourceRef};
+
+use crate::{IntentError, ResourceSession};
+
+/// A bounded-step fetch of explicitly requested metadata and its dependencies.
+/// Pending originals are ciphertext in memory, not accepted metadata. Durable
+/// candidates remain solely in the ordinary session journal. A fresh round
+/// rederives missing work after reconnect/restart; this state restores no right.
+pub struct ReplicaMetadataRound {
+    intake: ReplicaIntake,
+    remaining: Vec<FactId>,
+    pending: Vec<PendingOriginal>,
+    pending_ids: BTreeSet<FactId>,
+    requested: Option<FactId>,
+    requested_ids: BTreeSet<FactId>,
+}
+
+struct PendingOriginal {
+    id: FactId,
+    original: SignedResourceFact,
+    dependencies: Vec<FactId>,
+}
+
+impl ReplicaMetadataRound {
+    pub fn target(&self) -> ResourceRef {
+        self.intake.target()
+    }
+}
+
+/// Fetches require the sender's independent output qualification. Retained and
+/// Complete describe only durable metadata for this round, not current shared
+/// eligibility, full inventory discovery, bodies, keys, saving or protection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ReplicaMetadataStep {
+    Fetch(FactId),
+    Retained(FactId),
+    Complete,
+}
+
+/// WaitingDependencies is not a durable acknowledgement: dropping the round
+/// loses that buffered original. Its sender must retain it until acknowledged.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ReplicaMetadataInput {
+    Retained,
+    WaitingDependencies,
+}
+
+impl<R: Repository> ResourceSession<R> {
+    /// Seeds are untrusted fetch hints, not a complete inventory certificate.
+    /// Planning uses retained metadata only, without material IO or entropy.
+    pub fn begin_replica_metadata(
+        &self,
+        intake: ReplicaIntake,
+        connection: &AuthenticatedConnection,
+        seeds: &CanonicalSet<FactId>,
+    ) -> Result<ReplicaMetadataRound, IntentError> {
+        let missing = self
+            .kernel()?
+            .missing_replica_facts(&intake, connection, seeds)?;
+        Ok(ReplicaMetadataRound {
+            intake,
+            remaining: missing.as_slice().iter().rev().copied().collect(),
+            pending: Vec::new(),
+            pending_ids: BTreeSet::new(),
+            requested: None,
+            requested_ids: BTreeSet::new(),
+        })
+    }
+
+    /// One scheduler step retains at most one buffered original. Missing
+    /// parents are fetched depth-first; repeated calls without a response
+    /// repeat the same request unless another intake has durably retained it.
+    /// Even empty/completed rounds recheck the original live qualification.
+    pub fn advance_replica_metadata(
+        &mut self,
+        round: &mut ReplicaMetadataRound,
+        connection: &AuthenticatedConnection,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaMetadataStep, IntentError> {
+        self.kernel()?
+            .check_replica_intake(&round.intake, connection)?;
+        if let Some(id) = round.requested {
+            // Another live intake may have retained this original while the
+            // network response was in flight. Do not await redundant bytes.
+            if self
+                .kernel()?
+                .missing_replica_facts(&round.intake, connection, &CanonicalSet::new(vec![id]))?
+                .as_slice()
+                .is_empty()
+            {
+                round.requested = None;
+                return Ok(ReplicaMetadataStep::Retained(id));
+            }
+            return Ok(ReplicaMetadataStep::Fetch(id));
+        }
+        loop {
+            let next = if let Some(pending) = round.pending.last_mut() {
+                pending.dependencies.pop()
+            } else {
+                round.remaining.pop()
+            };
+            if let Some(id) = next {
+                if self
+                    .kernel()?
+                    .missing_replica_facts(&round.intake, connection, &CanonicalSet::new(vec![id]))?
+                    .as_slice()
+                    .is_empty()
+                {
+                    continue;
+                }
+                round.requested = Some(id);
+                round.requested_ids.insert(id);
+                return Ok(ReplicaMetadataStep::Fetch(id));
+            }
+            let Some(pending) = round.pending.last() else {
+                return Ok(ReplicaMetadataStep::Complete);
+            };
+            let id = pending.id;
+            match self.receive_replica_candidate(
+                &round.intake,
+                connection,
+                id,
+                &pending.original,
+                entropy,
+            ) {
+                Ok(id) => {
+                    round.pending.pop();
+                    round.pending_ids.remove(&id);
+                    return Ok(ReplicaMetadataStep::Retained(id));
+                }
+                Err(IntentError::Rule(RuleError::MissingFact(id))) => {
+                    round.pending.last_mut().unwrap().dependencies.push(id);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Feed only a requested exact original through the existing receiver.
+    /// Only a validated missing-dependency result buffers an original; invalid
+    /// metadata is not staged as a candidate. Duplicate retained or buffered
+    /// responses do no material IO, write no journal and consume no entropy.
+    pub fn supply_replica_metadata(
+        &mut self,
+        round: &mut ReplicaMetadataRound,
+        connection: &AuthenticatedConnection,
+        expected: FactId,
+        original: &SignedResourceFact,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaMetadataInput, IntentError> {
+        self.kernel()?
+            .check_replica_intake(&round.intake, connection)?;
+        if !round.requested_ids.contains(&expected) {
+            return Err(RuleError::WrongScope.into());
+        }
+        if round.requested != Some(expected) {
+            let status = self.kernel()?.check_replica_candidate(
+                &round.intake,
+                connection,
+                expected,
+                original,
+            )?;
+            return if status == ReplicaCandidateStatus::Retained {
+                Ok(ReplicaMetadataInput::Retained)
+            } else if round.pending_ids.contains(&expected) {
+                Ok(ReplicaMetadataInput::WaitingDependencies)
+            } else {
+                Err(RuleError::WrongScope.into())
+            };
+        }
+        match self.receive_replica_candidate(&round.intake, connection, expected, original, entropy)
+        {
+            Ok(_) => {
+                round.requested = None;
+                Ok(ReplicaMetadataInput::Retained)
+            }
+            Err(IntentError::Rule(RuleError::MissingFact(id))) => {
+                let mut dependencies = self
+                    .kernel()?
+                    .missing_replica_facts(
+                        &round.intake,
+                        connection,
+                        &original.encrypted.header.context.parents,
+                    )?
+                    .as_slice()
+                    .to_vec();
+                if !dependencies.contains(&id) {
+                    dependencies.push(id);
+                }
+                dependencies.sort_unstable_by(|a, b| b.cmp(a));
+                round.pending.push(PendingOriginal {
+                    id: expected,
+                    original: original.clone(),
+                    dependencies,
+                });
+                round.pending_ids.insert(expected);
+                round.requested = None;
+                Ok(ReplicaMetadataInput::WaitingDependencies)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}

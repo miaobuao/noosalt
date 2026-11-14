@@ -67,7 +67,7 @@ impl Kernel {
         connection: &AuthenticatedConnection,
         inventory: &CanonicalSet<FactId>,
     ) -> Result<CanonicalSet<FactId>, RuleError> {
-        let _session = self.check_replica_intake(intake, connection)?;
+        self.check_replica_intake(intake, connection)?;
         let target = intake.target();
         self.missing_resource_facts(
             target.domain,
@@ -87,7 +87,7 @@ impl Kernel {
         expected: FactId,
         original: &SignedResourceFact,
     ) -> Result<ReplicaCandidateStatus, RuleError> {
-        let _session = self.check_replica_intake(intake, connection)?;
+        self.check_replica_intake(intake, connection)?;
         let target = intake.target();
         let context = &original.encrypted.header.context;
         if context.domain != target.domain
@@ -107,16 +107,18 @@ impl Kernel {
         )
     }
 
-    fn check_replica_intake(
+    /// Recheck runtime membership and binding only, even for an empty or
+    /// completed fetch round. This grants neither a source nor output access.
+    pub fn check_replica_intake(
         &self,
         intake: &ReplicaIntake,
         connection: &AuthenticatedConnection,
-    ) -> Result<Arc<SessionGuard>, RuleError> {
+    ) -> Result<(), RuleError> {
         let session = intake.session.upgrade().ok_or(RuleError::StaleGeneration)?;
         let peer = self.check_bound_device_session(&session, connection)?;
         self.check_read_qualification(&intake.qualification)?;
         self.authority(intake.qualification.domain)?
             .can_read(peer.user)?;
-        Ok(session)
+        Ok(())
     }
 }
