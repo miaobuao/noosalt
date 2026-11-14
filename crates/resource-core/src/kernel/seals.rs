@@ -45,6 +45,22 @@ impl Kernel {
         self.check_seal_originals(domain, resource, ids, originals)
     }
 
+    /// Plan one pending leaf without requiring its predecessor's metadata to
+    /// be complete. Unknown facts have only their signed resource claim; their
+    /// originals still need author, scope, metadata and closure validation.
+    /// Like the chain query, this grants no acquisition or output capability.
+    pub fn missing_resource_seal_facts(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+        resource: ResourceId,
+        proof: &ResourceSealProof,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        self.authority(domain)?
+            .resource_seal_predecessor(control, resource, proof)?;
+        self.missing_seal_facts(domain, resource, proof.facts.as_slice().iter().copied())
+    }
+
     /// Plan missing metadata only after authenticating every boundary and
     /// proof. Retained originals must have the claimed resource mapping, but
     /// are not made eligible by this query. The result is a local fetch hint,
@@ -55,13 +71,8 @@ impl Kernel {
         resource: ResourceId,
         proofs: &[(DomainControlId, ResourceSealProof)],
     ) -> Result<CanonicalSet<FactId>, RuleError> {
-        let mut missing = Vec::new();
-        for id in self.resource_seal_chain_facts(domain, resource, proofs)? {
-            if !self.has_resource_seal_fact(domain, resource, id)? {
-                missing.push(id);
-            }
-        }
-        Ok(CanonicalSet::new(missing))
+        let ids = self.resource_seal_chain_facts(domain, resource, proofs)?;
+        self.missing_seal_facts(domain, resource, ids)
     }
 
     /// Validate only this leaf's retained metadata against its completed
@@ -153,5 +164,20 @@ impl Kernel {
             return Err(RuleError::WrongScope);
         }
         Ok(true)
+    }
+
+    fn missing_seal_facts(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        ids: impl IntoIterator<Item = FactId>,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let mut missing = Vec::new();
+        for id in ids {
+            if !self.has_resource_seal_fact(domain, resource, id)? {
+                missing.push(id);
+            }
+        }
+        Ok(CanonicalSet::new(missing))
     }
 }

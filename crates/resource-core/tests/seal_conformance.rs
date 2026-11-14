@@ -383,20 +383,42 @@ impl Replay {
             8 => {
                 let resource = argument(event[1], RESOURCES.len());
                 let originals = &case.resource_originals[resource];
-                let incremental: Vec<_> = originals
-                    .iter()
-                    .filter(|original| {
-                        match self
-                            .kernel
-                            .history_seal_index(DOMAIN, &CanonicalSet::new(vec![original.id()]))
-                        {
-                            Ok(_) => false,
-                            Err(RuleError::MissingFact(id)) if id == original.id() => true,
-                            other => panic!("unexpected retained-original probe: {other:?}"),
+                let mut incremental = Vec::new();
+                let mut wrong_retained_scope = false;
+                for original in originals {
+                    match self
+                        .kernel
+                        .history_seal_index(DOMAIN, &CanonicalSet::new(vec![original.id()]))
+                    {
+                        Ok(_) => {
+                            let context = &original.encrypted.header.context;
+                            wrong_retained_scope |=
+                                context.domain != DOMAIN || context.resource != RESOURCES[resource];
                         }
-                    })
-                    .cloned()
-                    .collect();
+                        Err(RuleError::MissingFact(id)) if id == original.id() => {
+                            incremental.push(original.clone())
+                        }
+                        other => panic!("unexpected retained-original probe: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    self.kernel.missing_resource_seal_facts(
+                        DOMAIN,
+                        case.control,
+                        RESOURCES[resource],
+                        &case.resource_proofs[resource]
+                    ),
+                    if ready {
+                        Err(RuleError::ClosedPhase)
+                    } else if wrong_retained_scope {
+                        Err(RuleError::WrongScope)
+                    } else {
+                        Ok(CanonicalSet::new(
+                            incremental.iter().map(|original| original.id()).collect(),
+                        ))
+                    },
+                    "single-leaf missing-fact plan mismatch at trace line {line}"
+                );
                 let exact = self.kernel.check_resource_seal_evidence(
                     DOMAIN,
                     case.control,

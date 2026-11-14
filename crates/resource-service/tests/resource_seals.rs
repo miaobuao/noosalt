@@ -416,9 +416,6 @@ fn retained_metadata_cannot_fill_a_signed_but_incorrect_resource_partition() {
         .clone();
     body.resource = OTHER_RESOURCE;
     let other = seal_fact(session.kernel().unwrap(), &alice, body);
-    session
-        .retain_history_candidate(other.original(), &mut Entropy(0x60))
-        .unwrap();
     let additions = HistorySealIndex::new(
         DOMAIN,
         BTreeMap::from([(RESOURCE, CanonicalSet::new(vec![other.id()]))]),
@@ -435,7 +432,51 @@ fn retained_metadata_cannot_fill_a_signed_but_incorrect_resource_partition() {
     assert_eq!(proof.verify(DOMAIN, additions.commitment()), Ok(()));
     let path = [(control, proof.clone())];
     let before_io = (reads.get(), commits.get());
+    let mut entropy = NoEntropy::default();
+    // Before the original arrives, both queries know only the signed claim.
+    // The actual public header must still pass the independent evidence check.
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
+        Ok(CanonicalSet::new(vec![other.id()]))
+    );
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &path),
+        Ok(CanonicalSet::new(vec![other.id()]))
+    );
+    assert_eq!(
+        session
+            .retain_resource_seal(
+                DOMAIN,
+                control,
+                RESOURCE,
+                &proof,
+                &[other.original().clone()],
+                &mut entropy
+            )
+            .unwrap_err(),
+        IntentError::Rule(RuleError::WrongScope)
+    );
+    assert_eq!((reads.get(), commits.get()), before_io);
+    assert_eq!(entropy.calls, 0);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    session
+        .retain_history_candidate(other.original(), &mut Entropy(0x60))
+        .unwrap();
+    let before_io = (reads.get(), commits.get());
     let checkpoint = session.kernel().unwrap().control_checkpoint();
+    assert_eq!(
+        session
+            .kernel()
+            .unwrap()
+            .missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
+        Err(RuleError::WrongScope)
+    );
     assert_eq!(
         session
             .kernel()
@@ -460,7 +501,6 @@ fn retained_metadata_cannot_fill_a_signed_but_incorrect_resource_partition() {
             .check_resource_seal_chain_evidence(DOMAIN, RESOURCE, &path, &[]),
         Err(RuleError::WrongScope)
     );
-    let mut entropy = NoEntropy::default();
     assert_eq!(
         session
             .retain_resource_seal_chain(DOMAIN, RESOURCE, &path, &[], &mut entropy)

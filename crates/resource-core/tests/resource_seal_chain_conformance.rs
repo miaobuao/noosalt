@@ -331,6 +331,22 @@ impl Replay {
                     })
                     .map(|(_, fact)| fact.original().clone())
                     .collect();
+                if kind == 1 {
+                    // A single signed leaf is discoverable before its pending
+                    // predecessor completes, but cannot become a chain anchor.
+                    assert_eq!(
+                        self.kernel
+                            .missing_resource_seal_facts(DOMAIN, path[0].0, RESOURCE, &path[0].1),
+                        if second_live {
+                            Ok(CanonicalSet::new(
+                                originals.iter().map(|original| original.id()).collect(),
+                            ))
+                        } else {
+                            Err(RuleError::ClosedPhase)
+                        },
+                        "leaf discovery used the chain's completion latch at trace line {line}"
+                    );
+                }
                 let missing = self
                     .kernel
                     .missing_resource_seal_chain_facts(DOMAIN, RESOURCE, path);

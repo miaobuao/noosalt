@@ -100,6 +100,17 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     local.observe_domain(DOMAIN, &first_record).unwrap();
     let control = local.observe_domain(DOMAIN, &next_record).unwrap();
     let proof = next_index.prove(RESOURCE);
+    let checkpoint = local.control_checkpoint();
+    assert_eq!(
+        local.missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
+        Ok(CanonicalSet::new(vec![next.id()]))
+    );
+    assert_eq!(
+        local.missing_resource_seal_chain_facts(DOMAIN, RESOURCE, &[(control, proof.clone())]),
+        Err(RuleError::WaitingSeal)
+    );
+    assert_eq!(local.retained_fact_count(), 0);
+    assert_eq!(local.control_checkpoint(), checkpoint);
     assert_eq!(
         local.check_resource_seal_evidence(
             DOMAIN,
@@ -113,6 +124,10 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     for fact in [&first, &next] {
         local.retain_history_candidate(fact).unwrap();
     }
+    assert_eq!(
+        local.missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
+        Ok(CanonicalSet::new(vec![]))
+    );
     assert_eq!(
         local
             .validate_resource_seal(DOMAIN, control, RESOURCE, &proof)
@@ -136,6 +151,10 @@ fn resource_validation_waits_for_its_trusted_base_and_closed_controls_cannot_ree
     let restore = recovery(&local, &alice, first_control, &fresh, 3);
     local.recover_domain(&restore).unwrap();
     let checkpoint = local.control_checkpoint();
+    assert_eq!(
+        local.missing_resource_seal_facts(DOMAIN, control, RESOURCE, &proof),
+        Err(RuleError::ClosedPhase)
+    );
     assert_eq!(
         local.check_resource_seal_evidence(
             DOMAIN,
