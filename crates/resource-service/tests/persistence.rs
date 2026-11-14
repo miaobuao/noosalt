@@ -14,6 +14,9 @@ use resource_types::*;
 mod support;
 use support::*;
 
+#[path = "persistence/candidates.rs"]
+mod candidates;
+
 const OPERATION: OperationId = OperationId::from_bytes([0x81; 32]);
 
 fn create() -> FileWriteIntent {
@@ -196,7 +199,13 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
         fixed
     );
     let admission = recovered
-        .reauthorize(&fresh_kernel, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut fresh_kernel,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     assert_eq!(admission.fact().body.parents.as_slice(), [second.id()]);
     assert_eq!(admission.fact().body.to_canonical_bytes(), fixed);
@@ -205,7 +214,7 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
         .commit_admission(admission, &mut Entropy(0x51))
         .unwrap();
     let retry = recovered
-        .reauthorize(&fresh_kernel, &caller, OPERATION, &alice.device)
+        .reauthorize(&fresh_kernel, &caller, OPERATION)
         .unwrap();
     assert_eq!(retry.fact(), &result);
     fresh_kernel
@@ -227,12 +236,12 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
         4
     );
     let prepared = recovered
-        .reauthorize(&fresh_kernel, &caller, OPERATION, &alice.device)
+        .reauthorize(&fresh_kernel, &caller, OPERATION)
         .unwrap();
     fresh_kernel.lock().unwrap();
     fresh_kernel.recover(&mut entropy).unwrap();
     assert!(matches!(
-        recovered.reauthorize(&fresh_kernel, &caller, OPERATION, &alice.device),
+        recovered.reauthorize(&fresh_kernel, &caller, OPERATION),
         Err(IntentError::Rule(RuleError::Locked))
     ));
     fresh_kernel.unlock(alice.subject, &alice.device).unwrap();
@@ -294,7 +303,13 @@ fn recovered_requests_keep_subject_isolation_and_never_reauthorize_a_closed_phas
         2,
     );
     assert!(matches!(
-        service.reauthorize(&kernel, &alice_caller, OPERATION, &alice.device),
+        service.prepare_admission(
+            &mut kernel,
+            &alice_caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91)
+        ),
         Err(IntentError::Rule(RuleError::ClosedPhase))
     ));
     assert_eq!(
@@ -478,10 +493,8 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     let fact = plan.fact().clone();
-    let admitted = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, plan, &alice.device)
+    let admitted = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
         .unwrap();
     let result = admitted.fact().clone();
     let committed = service
@@ -515,9 +528,7 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
         service.fixed_fact(&kernel, &caller, OPERATION).unwrap(),
         fact
     );
-    let prepared = service
-        .reauthorize(&kernel, &caller, OPERATION, &alice.device)
-        .unwrap();
+    let prepared = service.reauthorize(&kernel, &caller, OPERATION).unwrap();
     assert_eq!(prepared.fact(), &result);
     assert_eq!(
         kernel.commit_admission(prepared, &mut Entropy(0x51)),

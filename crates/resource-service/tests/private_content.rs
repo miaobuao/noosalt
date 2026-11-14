@@ -66,7 +66,13 @@ fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_
         .prepare(&mut session, &caller, OPERATION, &mut entropy)
         .unwrap();
     let prepared = service
-        .reauthorize(&session, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     let status = service
         .commit(&mut session, &caller, OPERATION, prepared, &mut entropy)

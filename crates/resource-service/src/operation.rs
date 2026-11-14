@@ -16,7 +16,8 @@ pub(crate) struct FileOperation {
     pub id: OperationId,
     pub intent: FileWriteIntent,
     pub fact: Option<ResourceFact>,
-    pub admitted: Option<SignedResourceFact>,
+    pub candidate: Option<SignedResourceFact>,
+    pub committed: bool,
 }
 
 impl FileOperation {
@@ -47,6 +48,9 @@ impl FileOperation {
         if operation.subject != subject || operation.id != id {
             return Err(IntentError::InvalidOperation);
         }
+        if operation.candidate.is_some() {
+            store.check_committed_effect(key, record.revision)?;
+        }
         Ok(Some((operation, record)))
     }
 
@@ -72,10 +76,13 @@ impl FileOperation {
             return false;
         }
         let Some(fact) = &self.fact else {
-            return self.admitted.is_none();
+            return self.candidate.is_none() && !self.committed;
         };
+        if self.committed && self.candidate.is_none() {
+            return false;
+        }
         if self
-            .admitted
+            .candidate
             .as_ref()
             .is_some_and(|signed| signed.body != *fact)
         {
@@ -115,7 +122,7 @@ impl FileOperation {
 
 impl WireValue for FileOperation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(6);
+        encoder.array(7);
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
         self.id.encode(encoder);
@@ -124,21 +131,23 @@ impl WireValue for FileOperation {
             Some(fact) => fact.encode(encoder),
             None => encoder.null(),
         }
-        match &self.admitted {
+        match &self.candidate {
             Some(fact) => fact.encode(encoder),
             None => encoder.null(),
         }
+        encoder.boolean(self.committed);
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(6)?;
+        decoder.array(7)?;
         SchemaVersion::decode(decoder)?;
         let operation = Self {
             subject: Subject::decode(decoder)?,
             id: OperationId::decode(decoder)?,
             intent: FileWriteIntent::decode(decoder)?,
             fact: decoder.optional()?,
-            admitted: decoder.optional()?,
+            candidate: decoder.optional()?,
+            committed: decoder.boolean()?,
         };
         if !operation.consistent() {
             return Err(DecodeError::InvalidValue);
@@ -206,22 +215,24 @@ mod tests {
                     adopted_from: None,
                 }),
             }),
-            admitted: None,
+            candidate: None,
+            committed: false,
         }
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn workflow_codec_rejects_partial_unknown_or_request_inconsistent_records() {
-        for stage in 0..3 {
+        for stage in 0..4 {
             let mut operation = operation();
             if stage == 0 {
                 operation.fact = None;
-            } else if stage == 2 {
-                operation.admitted = Some(SignedResourceFact {
+            } else if stage >= 2 {
+                operation.candidate = Some(SignedResourceFact {
                     body: operation.fact.clone().unwrap(),
                     signature: Ed25519Signature::from_bytes([0; 64]),
                 });
+                operation.committed = stage == 3;
             }
             let bytes = Zeroizing::new(operation.to_canonical_bytes());
             let decoded = FileOperation::from_canonical_bytes(&bytes).unwrap();
@@ -235,7 +246,7 @@ mod tests {
                 FileOperation::from_canonical_bytes(&unknown),
                 Err(DecodeError::UnsupportedProfile)
             ));
-            unknown[0] = 0x87;
+            unknown[0] = 0x88;
             assert!(FileOperation::from_canonical_bytes(&unknown).is_err());
             let mut trailing = bytes;
             trailing.push(0);
@@ -244,7 +255,7 @@ mod tests {
                 Err(DecodeError::TrailingData)
             ));
         }
-        for field in 0..4 {
+        for field in 0..6 {
             let mut operation = operation();
             let fact = operation.fact.as_mut().unwrap();
             match field {
@@ -255,7 +266,7 @@ mod tests {
                         ObjectId::from_bytes([10; 32]),
                     )])
                 }
-                _ => {
+                3 => {
                     let ResourceMetadata::File(version) = &mut fact.metadata else {
                         unreachable!()
                     };
@@ -270,6 +281,15 @@ mod tests {
                         .unwrap(),
                     )
                     .unwrap();
+                }
+                4 => operation.committed = true,
+                _ => {
+                    let mut body = fact.clone();
+                    body.resource = ResourceId::from_bytes([10; 32]);
+                    operation.candidate = Some(SignedResourceFact {
+                        body,
+                        signature: Ed25519Signature::from_bytes([0; 64]),
+                    });
                 }
             }
             assert!(matches!(

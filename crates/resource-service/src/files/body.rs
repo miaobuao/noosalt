@@ -49,7 +49,9 @@ impl FileIntentService {
         let kernel = session.kernel()?;
         let subject = kernel.caller_subject(caller)?;
         kernel.check_prepared_admission(&prepared)?;
-        if fixed.fact.as_ref() != Some(&prepared.fact().body) {
+        if fixed.fact.as_ref() != Some(&prepared.fact().body)
+            || fixed.candidate.as_ref() != Some(prepared.fact())
+        {
             return Err(IntentError::InvalidOperation);
         }
         let ResourceMetadata::File(version) = &prepared.fact().body.metadata else {

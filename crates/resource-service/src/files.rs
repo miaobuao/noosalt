@@ -39,7 +39,7 @@ impl FileOperation {
         FileOperationStatus {
             id: self.id,
             request: self.intent.digest(),
-            stage: if self.admitted.is_some() {
+            stage: if self.committed {
                 FileOperationStage::MetadataCommitted
             } else if self.fact.is_some() {
                 FileOperationStage::Planned
@@ -47,7 +47,11 @@ impl FileOperation {
                 FileOperationStage::Submitted
             },
             revision,
-            metadata: self.admitted.as_ref().map(|fact| fact.id()),
+            metadata: self
+                .candidate
+                .as_ref()
+                .filter(|_| self.committed)
+                .map(|fact| fact.id()),
         }
     }
 }
@@ -94,7 +98,8 @@ impl FileIntentService {
             id,
             intent,
             fact: None,
-            admitted: None,
+            candidate: None,
+            committed: false,
         };
         operation.persist(store, key, None, entropy)?;
         Ok(operation.status(RecordRevision::FIRST))
@@ -153,18 +158,49 @@ impl FileIntentService {
         operation.fact.ok_or(IntentError::UnplannedOperation)
     }
 
-    /// A host recovery step, not a user prompt. Rechecks current qualification
-    /// and legal ancestry without changing any fixed fact byte or policy.
+    /// Retain the original signed candidate before returning a preparation.
+    /// Later attempts requalify it without another signer call. Uncertain
+    /// preparation uses the original session transition and exact effects.
+    pub fn prepare_admission(
+        &self,
+        session: &mut ResourceSession<impl Repository>,
+        caller: &Caller,
+        id: OperationId,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PreparedAdmission, IntentError> {
+        let (mut operation, record) = self.load(session, caller, id)?;
+        let (kernel, store) = session.parts()?;
+        if let Some(candidate) = &operation.candidate {
+            return Ok(kernel.prepare_signed_file_admission(caller, candidate)?);
+        }
+        let fixed = operation
+            .fact
+            .as_ref()
+            .ok_or(IntentError::UnplannedOperation)?;
+        let prepared = kernel.prepare_fixed_file_admission(caller, fixed, signer)?;
+        let key = FileOperation::key(store, operation.subject, id)?;
+        operation.candidate = Some(prepared.fact().clone());
+        session.persist_file_candidate(key, record.revision, operation, entropy)?;
+        Ok(prepared)
+    }
+
+    /// Rechecks the stored original candidate without signing, entropy or
+    /// writes. Decoded workflow data never restores a runtime capability.
     pub fn reauthorize(
         &self,
         session: &ResourceSession<impl Repository>,
         caller: &Caller,
         id: OperationId,
-        signer: &impl DeviceSigner,
     ) -> Result<PreparedAdmission, IntentError> {
-        let (kernel, _) = session.parts()?;
-        let fact = self.fixed_fact(session, caller, id)?;
-        Ok(kernel.prepare_fixed_file_admission(caller, &fact, signer)?)
+        let (operation, _) = self.load(session, caller, id)?;
+        let candidate = operation
+            .candidate
+            .as_ref()
+            .ok_or(IntentError::UnpreparedOperation)?;
+        Ok(session
+            .kernel()?
+            .prepare_signed_file_admission(caller, candidate)?)
     }
 
     /// Atomically commit the exact fixed metadata and its operation result.
@@ -183,16 +219,19 @@ impl FileIntentService {
         if operation.fact.as_ref() != Some(&prepared.fact().body) {
             return Err(IntentError::InvalidOperation);
         }
-        if let Some(admitted) = &operation.admitted {
-            return if admitted == prepared.fact() {
-                Ok(operation.status(record.revision))
-            } else {
-                Err(IntentError::InvalidOperation)
-            };
+        let candidate = operation
+            .candidate
+            .as_ref()
+            .ok_or(IntentError::UnpreparedOperation)?;
+        if candidate != prepared.fact() {
+            return Err(IntentError::InvalidOperation);
+        }
+        if operation.committed {
+            return Ok(operation.status(record.revision));
         }
         let subject = kernel.caller_subject(caller)?;
         let key = FileOperation::key(store, subject, id)?;
-        operation.admitted = Some(prepared.fact().clone());
+        operation.committed = true;
         let write = store.prepare_write(
             key,
             LocalRecordPurpose::FileOperation,
@@ -226,7 +265,11 @@ impl FileIntentService {
         caller: &Caller,
         operation: &FileOperation,
     ) -> Result<(), IntentError> {
-        if let Some(fact) = &operation.admitted {
+        if operation.committed {
+            let fact = operation
+                .candidate
+                .as_ref()
+                .ok_or(IntentError::InvalidOperation)?;
             let target = operation.intent.target();
             let handle = kernel.open_read(caller, target.domain, target.resource)?;
             if kernel.read_fact(&handle, fact.id())? != fact {

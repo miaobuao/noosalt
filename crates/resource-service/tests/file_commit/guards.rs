@@ -68,7 +68,13 @@ fn cancellation_and_incomplete_commit_release_leases_without_admitting_metadata_
             ObjectState::Deleting
         );
         let prepared = service
-            .reauthorize(&session, &caller, OPERATION, &alice.device)
+            .prepare_admission(
+                &mut session,
+                &caller,
+                OPERATION,
+                &alice.device,
+                &mut Entropy(0x91),
+            )
             .unwrap();
         assert!(
             matches!(service.begin_file_commit(&mut session, &mut objects, &caller, OPERATION, prepared, &key), Err(IntentError::Retention(RetentionError::ObjectDeleting(id))) if id == root)

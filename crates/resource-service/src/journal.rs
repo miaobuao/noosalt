@@ -82,6 +82,7 @@ pub(crate) enum SessionEvent {
     CachePhaseSecret(PhaseSecretObservation),
     CacheDomainIndex(DomainIndexObservation),
     CachePrivateKey(PrivateKeyBinding),
+    PrepareFileCandidate(SignedResourceFact),
 }
 
 impl SessionEvent {
@@ -158,6 +159,7 @@ impl SessionEvent {
             Self::CachePrivateKey(binding) => {
                 kernel.check_private_key_observation(binding.subject, binding.key)?
             }
+            Self::PrepareFileCandidate(fact) => kernel.replay_file_preparation(fact)?,
         }
         Ok(())
     }
@@ -211,6 +213,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(10);
                 binding.encode(encoder);
             }
+            Self::PrepareFileCandidate(fact) => {
+                encoder.unsigned(11);
+                fact.encode(encoder);
+            }
         }
     }
 
@@ -232,6 +238,9 @@ impl WireValue for SessionEvent {
                 decoder,
             )?)),
             10 => Ok(Self::CachePrivateKey(PrivateKeyBinding::decode(decoder)?)),
+            11 => Ok(Self::PrepareFileCandidate(SignedResourceFact::decode(
+                decoder,
+            )?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

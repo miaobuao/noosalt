@@ -69,7 +69,13 @@ fn missing_corrupt_and_wrong_index_contexts_do_not_advance_validation_or_admit_a
         .unwrap();
     let wrong = DomainIndexKey::from_bytes(DOMAIN, [0xff; 32]);
     let prepared = service
-        .reauthorize(&session, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     let reads = objects.reads.get();
     let recoveries = objects.recoveries;

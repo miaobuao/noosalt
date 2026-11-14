@@ -92,20 +92,12 @@ fn suspended_body_checks_survive_restart_without_rechecking_objects_or_losing_du
                 &caller,
                 restore(&encoded),
                 &key,
-                &alice.device
             ),
             Err(IntentError::Rule(RuleError::StaleGeneration))
         ));
         caller = alice.caller(session.kernel().unwrap());
         validation = service
-            .resume_file_commit(
-                &mut session,
-                &mut objects,
-                &caller,
-                restore(&encoded),
-                &key,
-                &alice.device,
-            )
+            .resume_file_commit(&mut session, &mut objects, &caller, restore(&encoded), &key)
             .unwrap();
         assert_eq!(objects.reads.get(), reads);
         assert_eq!(*repository.records.borrow(), records);
@@ -140,7 +132,6 @@ fn suspended_body_checks_survive_restart_without_rechecking_objects_or_losing_du
             &caller,
             restore(&completed),
             &key,
-            &alice.device,
         )
         .unwrap();
     assert_eq!(
@@ -192,14 +183,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     let recoveries = objects.recoveries;
     let other = bob.caller(session.kernel().unwrap());
     assert!(matches!(
-        service.resume_file_commit(
-            &mut session,
-            &mut objects,
-            &other,
-            restore(&encoded),
-            &key,
-            &bob.device
-        ),
+        service.resume_file_commit(&mut session, &mut objects, &other, restore(&encoded), &key,),
         Err(IntentError::Rule(RuleError::WrongSubject))
     ));
     for foreign in [false, true] {
@@ -217,9 +201,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
                 &mut objects,
                 &caller,
                 restore(&encoded),
-                &wrong,
-                &alice.device
-            ),
+                &wrong,),
             Err(IntentError::Rule(RuleError::Crypto(error))) if error == if foreign { CryptoError::DomainMismatch } else { CryptoError::IndexCommitmentMismatch }
         ));
     }
@@ -233,7 +215,6 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
                 &caller,
                 restore(&changed),
                 &key,
-                &alice.device
             ),
             Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
         ));
@@ -245,31 +226,12 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     ));
     objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));
     assert!(matches!(
-        service.resume_file_commit(
-            &mut session,
-            &mut objects,
-            &caller,
-            restore(&encoded),
-            &key,
-            &alice.device
-        ),
+        service.resume_file_commit(&mut session, &mut objects, &caller, restore(&encoded), &key,),
         Err(IntentError::InvalidStore)
     ));
     objects.inner.namespace = None;
     assert_eq!(objects.reads.get(), reads);
     assert_eq!(objects.recoveries, recoveries);
-    assert!(
-        service
-            .resume_file_commit(
-                &mut session,
-                &mut objects,
-                &caller,
-                restore(&encoded),
-                &key,
-                &bob.device
-            )
-            .is_err()
-    );
     let mut foreign = ResourceSession::create(
         TestRepository::default(),
         LocalStoreId::from_bytes([0xfe; 32]),
@@ -280,14 +242,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     bootstrap(&mut foreign, &[&alice], &mut entropy);
     let fresh = alice.caller(foreign.kernel().unwrap());
     assert!(matches!(
-        service.resume_file_commit(
-            &mut foreign,
-            &mut objects,
-            &fresh,
-            restore(&encoded),
-            &key,
-            &alice.device
-        ),
+        service.resume_file_commit(&mut foreign, &mut objects, &fresh, restore(&encoded), &key,),
         Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
     ));
     // Complete progress is not allowed to sign/commit across later control.
@@ -302,14 +257,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     );
     assert!(
         service
-            .resume_file_commit(
-                &mut session,
-                &mut objects,
-                &caller,
-                restore(&encoded),
-                &key,
-                &alice.device
-            )
+            .resume_file_commit(&mut session, &mut objects, &caller, restore(&encoded), &key,)
             .is_err()
     );
     assert_eq!(objects.reads.get(), reads);
@@ -398,7 +346,6 @@ fn completed_commit_snapshots_do_not_restore_a_locked_retired_or_pre_recovery_ca
                 &caller,
                 restore(&encoded),
                 &key,
-                &alice.device
             ),
             Err(IntentError::Rule(
                 RuleError::Locked | RuleError::StaleGeneration | RuleError::DeviceRetired
@@ -409,14 +356,7 @@ fn completed_commit_snapshots_do_not_restore_a_locked_retired_or_pre_recovery_ca
         if mode == 1 {
             let fresh = alice.caller(session.kernel().unwrap());
             let validation = service
-                .resume_file_commit(
-                    &mut session,
-                    &mut objects,
-                    &fresh,
-                    restore(&encoded),
-                    &key,
-                    &alice.device,
-                )
+                .resume_file_commit(&mut session, &mut objects, &fresh, restore(&encoded), &key)
                 .unwrap();
             service
                 .cancel_file_commit(&mut session, validation)
@@ -492,14 +432,7 @@ fn sqlite_reopens_a_host_saved_commit_snapshot_and_its_protected_body_without_re
     let caller = alice.caller(session.kernel().unwrap());
     let checkpoint = restore(&std::fs::read(&snapshot).unwrap());
     let mut validation = service
-        .resume_file_commit(
-            &mut session,
-            &mut objects,
-            &caller,
-            checkpoint,
-            &key,
-            &alice.device,
-        )
+        .resume_file_commit(&mut session, &mut objects, &caller, checkpoint, &key)
         .unwrap();
     let child = objects
         .read(root.root_id())
@@ -597,14 +530,7 @@ fn uncertain_protection_or_failed_snapshot_sealing_never_releases_work_or_return
                     .suspend_file_commit(&mut session, &objects, &caller, validation, &mut entropy)
                     .unwrap();
                 let validation = service
-                    .resume_file_commit(
-                        &mut session,
-                        &mut objects,
-                        &caller,
-                        checkpoint,
-                        &key,
-                        &alice.device,
-                    )
+                    .resume_file_commit(&mut session, &mut objects, &caller, checkpoint, &key)
                     .unwrap();
                 service.suspend_file_commit(
                     &mut session,
@@ -631,7 +557,13 @@ fn uncertain_protection_or_failed_snapshot_sealing_never_releases_work_or_return
         );
         assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
         let prepared = service
-            .reauthorize(&session, &caller, OPERATION, &alice.device)
+            .prepare_admission(
+                &mut session,
+                &caller,
+                OPERATION,
+                &alice.device,
+                &mut Entropy(0x91),
+            )
             .unwrap();
         let mut validation = service
             .begin_file_commit(

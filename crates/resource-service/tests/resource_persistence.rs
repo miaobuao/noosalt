@@ -48,7 +48,13 @@ fn admission_and_operation_result_are_atomic_across_lost_acks_and_process_recove
             .prepare(&mut session, &caller, OPERATION, &mut entropy)
             .unwrap();
         let prepared = service
-            .reauthorize(&session, &caller, OPERATION, &alice.device)
+            .prepare_admission(
+                &mut session,
+                &caller,
+                OPERATION,
+                &alice.device,
+                &mut Entropy(0x91),
+            )
             .unwrap();
         let fact = prepared.fact().clone();
         fault.set(Some(if committed {
@@ -115,12 +121,10 @@ fn admission_and_operation_result_are_atomic_across_lost_acks_and_process_recove
         let caller = alice.caller(session.kernel().unwrap());
         let status = service.observe(&session, &caller, OPERATION).unwrap();
         assert_eq!(status.stage, FileOperationStage::MetadataCommitted);
-        assert_eq!(status.revision.get(), 3);
+        assert_eq!(status.revision.get(), 4);
         assert_eq!(status.metadata, Some(fact.id()));
         let before = repository.records.borrow().clone();
-        let retry = service
-            .reauthorize(&session, &caller, OPERATION, &alice.device)
-            .unwrap();
+        let retry = service.reauthorize(&session, &caller, OPERATION).unwrap();
         assert_eq!(
             service.commit(&mut session, &caller, OPERATION, retry, &mut entropy),
             Ok(status)
@@ -299,7 +303,13 @@ fn recovery_checks_the_exact_committed_operation_effect_not_just_the_metadata_fr
     let key = operation_key(alice.subject, OPERATION);
     let planned = repository.records.borrow()[&key].clone();
     let prepared = service
-        .reauthorize(&session, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     service
         .commit(&mut session, &caller, OPERATION, prepared, &mut entropy)
@@ -364,7 +374,13 @@ fn operation_commit_rejects_substitution_and_stale_generations_without_recording
     assert_eq!(*repository.records.borrow(), before);
 
     let prepared = service
-        .reauthorize(&session, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     let seal = domain_record(
         session.kernel().unwrap(),
@@ -396,7 +412,13 @@ fn operation_commit_rejects_substitution_and_stale_generations_without_recording
     );
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
     let prepared = service
-        .reauthorize(&session, &caller, OPERATION, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            OPERATION,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     session.lock().unwrap();
     assert_eq!(

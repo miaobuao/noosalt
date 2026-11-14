@@ -1,7 +1,6 @@
 use resource_core::files::{ResourceMetadata, SignedResourceFact};
 use resource_core::objects::BodyValidationCheckpoint;
 use resource_core::retention::{ProtectionReason, ProtectionRoot, Retention};
-use resource_crypto::DeviceSigner;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{EncryptedLocalRecordV1, LocalRecordPurpose};
 use resource_types::{CanonicalSet, RetentionRootId};
@@ -157,7 +156,6 @@ impl FileIntentService {
         caller: &Caller,
         checkpoint: FileCommitCheckpoint,
         index: &'a DomainIndexKey,
-        signer: &impl DeviceSigner,
     ) -> Result<FileCommitValidation<'a>, IntentError> {
         let (kernel, store) = session.parts()?;
         let subject = kernel.caller_subject(caller)?;
@@ -169,7 +167,7 @@ impl FileIntentService {
         if progress.subject != subject {
             return Err(RuleError::WrongSubject.into());
         }
-        let prepared = self.reauthorize(session, caller, progress.operation, signer)?;
+        let prepared = self.reauthorize(session, caller, progress.operation)?;
         if prepared.fact() != &progress.fact {
             return Err(IntentError::InvalidFileCommitCheckpoint);
         }

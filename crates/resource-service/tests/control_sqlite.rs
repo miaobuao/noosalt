@@ -270,6 +270,17 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
         .unwrap()
         .fact()
         .clone();
+    let original = service
+        .prepare_admission(
+            &mut session,
+            &caller,
+            FILE_OPERATION,
+            &alice.device,
+            &mut entropy,
+        )
+        .unwrap()
+        .fact()
+        .clone();
     drop(session.into_repository());
     for committed in [false, true] {
         let output = Command::new(std::env::current_exe().unwrap())
@@ -290,6 +301,7 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             for private in [
                 fixed.to_canonical_bytes(),
+                original.to_canonical_bytes(),
                 file_intent().to_canonical_bytes(),
                 vec![0x55; 32],
                 store_key().expose_secret().to_vec(),
@@ -306,6 +318,13 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
         .unwrap();
         let caller = alice.caller(session.kernel().unwrap());
         let status = service.observe(&session, &caller, FILE_OPERATION).unwrap();
+        assert_eq!(
+            service
+                .reauthorize(&session, &caller, FILE_OPERATION)
+                .unwrap()
+                .fact(),
+            &original
+        );
         assert_eq!(
             status.stage,
             if committed {
@@ -356,7 +375,7 @@ fn file_crash_worker() {
     let caller = alice.caller(session.kernel().unwrap());
     let service = service();
     let prepared = service
-        .reauthorize(&session, &caller, FILE_OPERATION, &alice.device)
+        .reauthorize(&session, &caller, FILE_OPERATION)
         .unwrap();
     service
         .commit(

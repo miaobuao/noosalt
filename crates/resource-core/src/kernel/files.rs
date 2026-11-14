@@ -125,10 +125,38 @@ impl Kernel {
         let authority = self.authority(fixed.domain)?;
         authority.can_read(caller.subject.user)?;
         authority.can_edit(caller.subject.user)?;
+        if !matches!(&fixed.metadata, ResourceMetadata::File(_)) {
+            return Err(RuleError::WrongResourceKind);
+        }
+        let fact = SignedResourceFact::sign(fixed.clone(), signer)?;
+        self.prepare_signed_file_admission(caller, &fact)
+    }
+
+    /// Requalify an original signed candidate without invoking a signer or
+    /// resolving the user's intent again. No runtime credential is restored.
+    pub fn prepare_signed_file_admission(
+        &self,
+        caller: &Caller,
+        fact: &SignedResourceFact,
+    ) -> Result<PreparedAdmission, RuleError> {
+        let prepared = self.prepare_admission(caller, fact)?;
+        self.validate_fixed_file_candidate(fact)?;
+        Ok(prepared)
+    }
+
+    /// Validate a private preparation at its original journal position, without
+    /// admitting metadata, retaining history or producing a live capability.
+    pub fn replay_file_preparation(&self, fact: &SignedResourceFact) -> Result<(), RuleError> {
+        self.validate_current_admission(fact)?;
+        self.validate_fixed_file_candidate(fact)
+    }
+
+    fn validate_fixed_file_candidate(&self, fact: &SignedResourceFact) -> Result<(), RuleError> {
+        let fixed = &fact.body;
         let ResourceMetadata::File(version) = &fixed.metadata else {
             return Err(RuleError::WrongResourceKind);
         };
-        let fact = SignedResourceFact::sign(fixed.clone(), signer)?;
+        let authority = self.authority(fixed.domain)?;
         // An exact self-admitted genesis is an idempotent retry, not a second
         // creation. Other genesis candidates must still pass the normal gate.
         if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
@@ -145,7 +173,7 @@ impl Kernel {
                 authority.seal_basis(authority.current_control()?)?,
             )?;
         }
-        self.prepare_admission(caller, &fact)
+        Ok(())
     }
 
     pub fn plan_file_version(

@@ -73,7 +73,13 @@ fn plan(
         .prepare(session, &caller, OPERATION, entropy)
         .unwrap();
     let prepared = service
-        .reauthorize(session, &caller, OPERATION, &actor.device)
+        .prepare_admission(
+            session,
+            &caller,
+            OPERATION,
+            &actor.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     (service, caller, prepared)
 }

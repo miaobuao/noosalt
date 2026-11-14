@@ -106,7 +106,13 @@ fn edit_submission_recovers_the_same_operation_and_never_rebases_on_an_ordinary_
     };
     assert_eq!(Some(version.content.root_id()), status.root);
     let prepared = service
-        .reauthorize(&session, &caller, operation, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            operation,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     let mut validation = service
         .begin_file_commit(
@@ -239,7 +245,13 @@ fn constructing_and_submitting_an_edit_does_not_complete_guarded_commit_with_mis
         .prepare(&mut session, &caller, operation, &mut Entropy(0x80))
         .unwrap();
     let prepared = service
-        .reauthorize(&session, &caller, operation, &alice.device)
+        .prepare_admission(
+            &mut session,
+            &caller,
+            operation,
+            &alice.device,
+            &mut Entropy(0x91),
+        )
         .unwrap();
     let mut validation = service
         .begin_file_commit(

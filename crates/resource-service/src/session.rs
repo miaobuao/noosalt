@@ -12,6 +12,7 @@ use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
+use crate::operation::FileOperation;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
@@ -43,7 +44,16 @@ struct PendingTransition {
     event: SessionEvent,
     checkpoint: SessionCheckpoint,
     writes: Vec<RecordWrite>,
-    management_result: bool,
+    deferred: Option<DeferredWrite>,
+}
+
+enum DeferredWrite {
+    ManagementResult,
+    FileCandidate {
+        key: resource_types::LocalRecordId,
+        revision: RecordRevision,
+        operation: Box<FileOperation>,
+    },
 }
 
 impl<R: Repository> ResourceSession<R> {
@@ -216,10 +226,10 @@ impl<R: Repository> ResourceSession<R> {
                 != self.frontier.checkpoint;
             return Err(error.into());
         }
-        self.persist_event_with_result(
+        self.persist_event_with_deferred(
             SessionEvent::Control(transition),
             Vec::new(),
-            management_result,
+            management_result.then_some(DeferredWrite::ManagementResult),
             entropy,
         )
     }
@@ -230,14 +240,39 @@ impl<R: Repository> ResourceSession<R> {
         writes: Vec<RecordWrite>,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
-        self.persist_event_with_result(event, writes, false, entropy)
+        self.persist_event_with_deferred(event, writes, None, entropy)
     }
 
-    fn persist_event_with_result(
+    pub(crate) fn persist_file_candidate(
+        &mut self,
+        key: resource_types::LocalRecordId,
+        revision: RecordRevision,
+        operation: FileOperation,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        let fact = operation
+            .candidate
+            .as_ref()
+            .ok_or(IntentError::UnpreparedOperation)?
+            .clone();
+        self.persist_event_with_deferred(
+            SessionEvent::PrepareFileCandidate(fact),
+            Vec::new(),
+            Some(DeferredWrite::FileCandidate {
+                key,
+                revision,
+                operation: Box::new(operation),
+            }),
+            entropy,
+        )
+    }
+
+    fn persist_event_with_deferred(
         &mut self,
         event: SessionEvent,
         writes: Vec<RecordWrite>,
-        management_result: bool,
+        deferred: Option<DeferredWrite>,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
         // Resource-only commits reuse the already verified control digest;
@@ -256,14 +291,14 @@ impl<R: Repository> ResourceSession<R> {
                 retention,
             },
         };
-        if checkpoint == self.frontier.checkpoint && writes.is_empty() && !management_result {
+        if checkpoint == self.frontier.checkpoint && writes.is_empty() && deferred.is_none() {
             return Ok(());
         }
         self.pending = Some(PendingTransition {
             event,
             checkpoint,
             writes,
-            management_result,
+            deferred,
         });
         self.blocked = true;
         self.persist_pending(entropy)
@@ -284,16 +319,30 @@ impl<R: Repository> ResourceSession<R> {
             .pending
             .as_mut()
             .ok_or(IntentError::InvalidSessionState)?;
-        if pending.management_result {
-            let SessionEvent::Control(transition) = &pending.event else {
-                return Err(IntentError::InvalidManagementResult);
+        if let Some(deferred) = &pending.deferred {
+            // Retain issued originals even if their first encryption fails.
+            // Once sealed, reconcile the exact write without regenerating it.
+            let write = match deferred {
+                DeferredWrite::ManagementResult => {
+                    let SessionEvent::Control(transition) = &pending.event else {
+                        return Err(IntentError::InvalidManagementResult);
+                    };
+                    crate::management::prepare_result_write(&self.store, transition, entropy)?
+                }
+                DeferredWrite::FileCandidate {
+                    key,
+                    revision,
+                    operation,
+                } => self.store.prepare_write(
+                    *key,
+                    LocalRecordPurpose::FileOperation,
+                    Some(*revision),
+                    operation.as_ref(),
+                    entropy,
+                )?,
             };
-            // Keep the deny barrier and exact signature even if the first
-            // encryption fails. Once sealed, retain the original ciphertext
-            // so uncertain commits can be identified without regenerating it.
-            let write = crate::management::prepare_result_write(&self.store, transition, entropy)?;
             pending.writes.push(write);
-            pending.management_result = false;
+            pending.deferred = None;
         }
         let pending = self
             .pending
@@ -391,7 +440,7 @@ impl<R: Repository> ResourceSession<R> {
         if let Some(pending) = &self.pending {
             let entry =
                 SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
-            if !pending.management_result
+            if pending.deferred.is_none()
                 && frontier.count
                     == self
                         .frontier

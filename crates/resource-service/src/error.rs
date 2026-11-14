@@ -20,6 +20,7 @@ pub enum IntentError {
     OperationConflict,
     UnknownOperation,
     UnplannedOperation,
+    UnpreparedOperation,
     NeedsReauthorization,
     RecoveryRequired,
     InvalidOperation,
