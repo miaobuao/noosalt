@@ -22,9 +22,9 @@ test('resource-read replay preserves retries and binds labels to real events', (
 test('resource-read graph fails closed on missing scenarios, unknown events and vacuity', () => {
   assert.throws(() => replayTraces(parseGraph(dot([node('100', '0, 0, 0, 0', true),
     node('1', '6, 0, 0, 0'), edge('100', '1', 'Open')]))));
-  for (const event of ['6, 5, 0, 0', '9, 1, 0, 0', '6, 0, 1, 0']) {
+  for (const event of ['6, 5, 0, 0', '9, 1, 0, 0', '6, 0, 1, 0', '13, 1, 0, 0']) {
     assert.throws(() => replayTraces(parseGraph(dot([...roots(), node('1', event),
-      edge('100', '1', event.startsWith('9') ? 'Fragment' : 'Open')]))), /argument|payload/);
+      edge('100', '1', event.startsWith('13') ? 'Intake' : event.startsWith('9') ? 'Fragment' : 'Open')]))), /argument|payload/);
   }
   assert.throws(() => parseGraph(dot([...roots(), node('1', '6, 0, 0, 0'),
     edge('100', '1', 'History')])), /label\/action mismatch/);

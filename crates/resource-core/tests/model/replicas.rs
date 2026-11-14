@@ -248,6 +248,10 @@ fn authenticated_nonmembers_cannot_fetch_as_either_replication_participant() {
             kernel.open_replica_view(&session, &connection, TARGET, &[]),
             Err(RuleError::NotAuthorized)
         ));
+        assert!(matches!(
+            kernel.open_replica_intake(&session, &connection, TARGET),
+            Err(RuleError::NotAuthorized)
+        ));
     }
 }
 
@@ -358,6 +362,8 @@ fn pending_removal_stops_output_for_both_participants_before_full_seal_completio
     let b = device_session(&kernel, &bob, &alice, &mut Entropy(0x92)).unwrap();
     let a_view = kernel.open_replica_view(&a.1, &a.0, TARGET, &[]).unwrap();
     let b_view = kernel.open_replica_view(&b.1, &b.0, TARGET, &[]).unwrap();
+    let a_intake = kernel.open_replica_intake(&a.1, &a.0, TARGET).unwrap();
+    let b_intake = kernel.open_replica_intake(&b.1, &b.0, TARGET).unwrap();
     let missing = file(&kernel, &alice, vec![root.id()], 2);
     let index = seal_facts(&[&root, &missing]);
     let removal = domain_record_with_seal(
@@ -381,10 +387,91 @@ fn pending_removal_stops_output_for_both_participants_before_full_seal_completio
             kernel.open_replica_view(session, connection, TARGET, &proofs),
             Err(RuleError::NotAuthorized)
         ));
+        assert!(matches!(
+            kernel.open_replica_intake(session, connection, TARGET),
+            Err(RuleError::NotAuthorized)
+        ));
+    }
+    for (intake, connection) in [(&a_intake, &a.0), (&b_intake, &b.0)] {
+        assert_eq!(
+            kernel.missing_replica_facts(intake, connection, &CanonicalSet::new(vec![])),
+            Err(RuleError::StaleGeneration)
+        );
     }
     assert_eq!(
         kernel.finish_domain(DOMAIN, id, &index),
         Err(RuleError::MissingFact(missing.id()))
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn incoming_metadata_scope_has_the_same_session_connection_lock_and_instance_barriers() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, _) = setup_members(&alice, &bob);
+    let inventory = CanonicalSet::new(vec![]);
+    for close in 0..4 {
+        let (mut connection, mut session) =
+            device_session(&kernel, &alice, &bob, &mut Entropy(0x90 + close * 2)).unwrap();
+        let intake = kernel
+            .open_replica_intake(&session, &connection, TARGET)
+            .unwrap();
+        assert_eq!(
+            kernel.missing_replica_facts(&intake, &connection, &inventory),
+            Ok(inventory.clone())
+        );
+        let stale = |connection: &AuthenticatedConnection| {
+            assert_eq!(
+                kernel.missing_replica_facts(&intake, connection, &inventory),
+                Err(RuleError::StaleGeneration)
+            );
+        };
+        match close {
+            0 => {
+                session.close();
+                stale(&connection);
+            }
+            1 => {
+                drop(session);
+                stale(&connection);
+            }
+            2 => {
+                connection.close();
+                stale(&connection);
+            }
+            _ => drop(connection),
+        }
+        let (fresh_connection, fresh_session) =
+            device_session(&kernel, &alice, &bob, &mut Entropy(0xa0 + close * 2)).unwrap();
+        assert_eq!(
+            kernel.missing_replica_facts(&intake, &fresh_connection, &inventory),
+            Err(RuleError::StaleGeneration)
+        );
+        assert!(
+            kernel
+                .open_replica_intake(&fresh_session, &fresh_connection, TARGET)
+                .is_ok()
+        );
+    }
+    let (connection, session) = device_session(&kernel, &alice, &bob, &mut Entropy(0xb0)).unwrap();
+    let intake = kernel
+        .open_replica_intake(&session, &connection, TARGET)
+        .unwrap();
+    let foreign = Kernel::new(&mut Entropy(0xf1)).unwrap();
+    assert_eq!(
+        foreign.missing_replica_facts(&intake, &connection, &inventory),
+        Err(RuleError::StaleGeneration)
+    );
+    kernel.lock().unwrap();
+    assert_eq!(
+        kernel.missing_replica_facts(&intake, &connection, &inventory),
+        Err(RuleError::Locked)
+    );
+    kernel.unlock(alice.subject(), &alice.device).unwrap();
+    assert_eq!(
+        kernel.missing_replica_facts(&intake, &connection, &inventory),
+        Err(RuleError::StaleGeneration)
     );
 }
 

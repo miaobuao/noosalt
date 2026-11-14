@@ -70,8 +70,9 @@ impl Authority {
     /// Current service and disclosure of this exact source are independent.
     /// Original readers keep their history; joining a later phase does not
     /// silently grant private metadata retained for seal validation.
-    /// Only a resource-qualified read may use this disclosure check. A pending
-    /// policy can inherit an old source, but its pending grant authorizes none.
+    /// Resource reads and incoming replica preflight check their own runtime
+    /// scope separately. A pending policy can inherit an old source, but its
+    /// pending grant authorizes none.
     pub(crate) fn can_disclose_source(
         &self,
         user: UserId,

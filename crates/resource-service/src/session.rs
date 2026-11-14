@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use resource_core::files::SignedResourceFact;
+use resource_core::files::{OpenedResourceFact, SignedResourceFact};
 use resource_core::repository::{RecordWrite, Repository, RepositoryError};
 use resource_core::retention::Retention;
 use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subject};
@@ -31,6 +31,7 @@ mod objects;
 mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
+mod replication;
 mod rotation;
 mod seals;
 mod secrets;
@@ -542,9 +543,17 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<FactId, IntentError> {
         self.check_ready()?;
         let opened = crate::facts::open_original(&self.kernel, &self.store, fact)?;
-        let id = self.kernel.retain_history_candidate(&opened)?;
+        self.retain_opened_history_candidate(&opened, entropy)
+    }
+
+    fn retain_opened_history_candidate(
+        &mut self,
+        fact: &OpenedResourceFact,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        let id = self.kernel.retain_history_candidate(fact)?;
         self.persist_event(
-            SessionEvent::RetainHistory(fact.clone()),
+            SessionEvent::RetainHistory(fact.original().clone()),
             Vec::new(),
             entropy,
         )?;

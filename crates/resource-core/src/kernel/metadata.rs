@@ -1,5 +1,5 @@
-use resource_types::FactId;
 use resource_types::fact::FactContextV1;
+use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId};
 
 use super::Kernel;
 use crate::RuleError;
@@ -58,6 +58,37 @@ impl Kernel {
         let id = fact.id();
         self.files.retain(validated);
         Ok(id)
+    }
+
+    pub(super) fn has_resource_fact(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        id: FactId,
+    ) -> Result<bool, RuleError> {
+        let Some(fact) = self.files.fact(id) else {
+            return Ok(false);
+        };
+        let body = fact.body();
+        if body.domain != domain || body.resource != resource {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(true)
+    }
+
+    pub(super) fn missing_resource_facts(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        ids: impl IntoIterator<Item = FactId>,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let mut missing = Vec::new();
+        for id in ids {
+            if !self.has_resource_fact(domain, resource, id)? {
+                missing.push(id);
+            }
+        }
+        Ok(CanonicalSet::new(missing))
     }
 
     pub(super) fn validate_historical(

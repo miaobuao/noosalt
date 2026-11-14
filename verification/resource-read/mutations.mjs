@@ -1,6 +1,12 @@
 const gates = /Invariant (ThreeIndependentEvidenceGates|HotFragmentRequiresOriginalLease|LastReadMatchesOracle) is violated(?:\.| by the initial state:)/;
 
 export const modelMutations = [
+  { name: 'intake-requires-completed-seal', before: 'IntakeScopeOK == ServiceOK',
+    after: 'IntakeScopeOK == ServiceOK /\\ ReadyNow', violation: gates },
+  { name: 'intake-ignores-source', before: 'IntakeFactOK == IntakeScopeOK /\\ Disclosed(Version)',
+    after: 'IntakeFactOK == IntakeScopeOK', violation: gates },
+  { name: 'intake-cannot-preserve-closed-work', before: 'IntakeFactOK == IntakeScopeOK /\\ Disclosed(Version)',
+    after: 'IntakeFactOK == IntakeScopeOK /\\ Disclosed(Version) /\\ Eligible(Version)', violation: gates },
   { name: 'read-ignore-current-tip', before: 'TipCovered(kind) == ~NewTip /\\ (kind # 2 \\/ stage = 1)',
     after: 'TipCovered(kind) == TRUE', violation: gates },
   { name: 'read-cache-is-disclosure',

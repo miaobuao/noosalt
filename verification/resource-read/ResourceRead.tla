@@ -17,6 +17,10 @@ EXTENDS Integers, FiniteSets
 
  Proof kinds: exact current suffix, empty, first-only, wrong resource, second-
  only. Completion changes the valid suffix. Reads never complete anything.
+ Incoming metadata preflight requires current participants and exact source
+ disclosure, not a completed seal or current-version eligibility. It checks
+ retained candidates and missing hints only; service transactions, malformed
+ originals and issuing-session lifetimes are separate API regression scope.
  One locally cached file handle is modeled; failure does not replace it. Hot
  fragments check generations/instance/binding, not proofs or history walks.
 
@@ -68,6 +72,8 @@ Eligible(fact) == Trusted(fact) \/ FactPhase(fact) = ReadPhase
 OriginalReaders(fact) == IF fact = 0 THEN {0} ELSE {0, 1}
 Disclosed(fact) == Actor \in OriginalReaders(fact) \/ (Actor = 1 /\ firstReady)
 FileOK(kind) == ScopeOK(kind) /\ Eligible(Version) /\ Disclosed(Version)
+IntakeScopeOK == ServiceOK
+IntakeFactOK == IntakeScopeOK /\ Disclosed(Version)
 HistoryFacts == {fact \in (IF scenario = 3 THEN {0, 1, 3} ELSE {0, 1}) : Eligible(fact)}
 HistoryOK(kind) == ScopeOK(kind) /\ (\A fact \in HistoryFacts : Disclosed(fact))
 SecretOK == ServiceOK /\ ReadyNow /\ ~Recovery /\ stage = 1 /\ Actor \in {0, 1}
@@ -95,6 +101,8 @@ ExpectedFile(kind) == ExpectedScope(kind)
             [] OTHER -> stage = 1)
     /\ (Actor = 0 \/ (Actor = 1 /\ (Version # 0 \/ firstReady)))
 ExpectedHistory(kind) == ExpectedScope(kind) /\ (Actor = 0 \/ (Actor = 1 /\ firstReady))
+ExpectedIntakeFact == ExpectedService
+    /\ (Actor = 0 \/ (Actor = 1 /\ (Version # 0 \/ firstReady)))
 ExpectedHistoryFacts == IF scenario = 7 /\ change > 0 THEN {0}
     ELSE IF scenario = 3 /\ stage = 1 THEN {0, 1, 3} ELSE {0, 1}
 ExpectedFragment == haveHandle /\ ExpectedService
@@ -186,10 +194,16 @@ Secret ==
         change, haveHandle, handleGeneration, handleBinding, handleInstance>>
     /\ event' = <<12, 0, 0, 0>> /\ result' = Bit(SecretOK)
     /\ history' = -1 /\ observation' = Projection'
+Intake ==
+    /\ UNCHANGED <<scenario, stage, haveB, firstReady, secondReady, material,
+        change, haveHandle, handleGeneration, handleBinding, handleInstance>>
+    /\ event' = <<13, 0, 0, 0>>
+    /\ result' = 2 * Bit(IntakeScopeOK) + Bit(IntakeFactOK)
+    /\ history' = -1 /\ observation' = Projection'
 
 Next == RetainB \/ Advance \/ CacheMaterial \/ FinishFirst \/ FinishSecond
     \/ (\E kind \in Kinds : Open(kind) \/ Fact(kind) \/ History(kind))
-    \/ Fragment \/ Disturb \/ Unlock \/ Secret
+    \/ Fragment \/ Disturb \/ Unlock \/ Secret \/ Intake
 Spec == Init /\ [][Next]_vars /\ WF_vars(RetainB) /\ WF_vars(Advance)
     /\ WF_vars(FinishFirst) /\ WF_vars(FinishSecond)
 
@@ -212,8 +226,9 @@ LastReadMatchesOracle ==
     /\ (event[1] = 8 => /\ result = Bit(ExpectedHistory(event[2]))
         /\ history = (IF ExpectedHistory(event[2]) THEN Mask(ExpectedHistoryFacts) ELSE -1))
     /\ (event[1] = 9 => result = Bit(ExpectedFragment))
+    /\ (event[1] = 13 => result = 2 * Bit(ExpectedService) + Bit(ExpectedIntakeFact))
 NoSecretPromotion == (event[1] = 12 /\ result = 1) => ReadyNow
-ReadsDoNotMutateAuthority == [][(event'[1] \in {6, 7, 8, 9, 12}) =>
+ReadsDoNotMutateAuthority == [][(event'[1] \in {6, 7, 8, 9, 12, 13}) =>
     UNCHANGED <<stage, haveB, firstReady, secondReady, material, change>>]_vars
 FullCompletionRemainsPossible == Main => <>secondReady
 =============================================================================

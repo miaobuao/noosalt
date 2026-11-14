@@ -364,6 +364,7 @@ struct Replay {
     result: i64,
     history: i64,
     replica: Option<(AuthenticatedConnection, DeviceSession)>,
+    incoming: Option<(AuthenticatedConnection, DeviceSession)>,
     session_entropy: Entropy,
 }
 
@@ -384,6 +385,7 @@ impl Replay {
             result: -1,
             history: -1,
             replica: None,
+            incoming: None,
             session_entropy: Entropy(0x90),
         }
     }
@@ -457,12 +459,13 @@ impl Replay {
                 Ok(_) => 1,
                 Err(error) => rejected(error, line),
             },
+            13 => self.intake(case, actors, line),
             _ => panic!("unknown resource-read event {event:?}"),
         };
         if ![6, 7, 8].contains(&event[0]) {
             assert_eq!(event[1], 0, "unknown read argument");
         }
-        if [6, 7, 8, 9, 12].contains(&event[0]) || self.result == 0 {
+        if [6, 7, 8, 9, 12, 13].contains(&event[0]) || self.result == 0 {
             assert_eq!(
                 self.kernel.control_checkpoint(),
                 checkpoint,
@@ -473,6 +476,65 @@ impl Replay {
                 before,
                 "read/rejection changed retained evidence at trace line {line}"
             );
+        }
+    }
+
+    fn intake(&mut self, case: &Case, actors: &[Actor; 3], line: usize) -> i64 {
+        if self.incoming.as_ref().is_none_or(|(connection, session)| {
+            self.kernel
+                .check_device_session(session, connection)
+                .is_err()
+        }) {
+            let local = actor(self.scenario);
+            let peer = usize::from(local == 0);
+            match device_session(
+                &self.kernel,
+                &actors[local],
+                &actors[peer],
+                &mut self.session_entropy,
+            ) {
+                Ok(link) => self.incoming = Some(link),
+                Err(RuleError::DeviceRetired) => {
+                    assert_eq!((self.scenario, self.change), (8, 1));
+                    return 0;
+                }
+                Err(error) => return rejected(error, line),
+            }
+        }
+        let (connection, session) = self.incoming.as_ref().unwrap();
+        let intake = match self.kernel.open_replica_intake(
+            session,
+            connection,
+            ResourceRef {
+                domain: DOMAIN,
+                resource: RESOURCE,
+            },
+        ) {
+            Ok(intake) => intake,
+            Err(error) => return rejected(error, line),
+        };
+        let unknown = FactId::from_object_id(ObjectId::from_bytes([0xff; 32]));
+        assert_eq!(
+            self.kernel.missing_replica_facts(
+                &intake,
+                connection,
+                &CanonicalSet::new(vec![case.facts[0].id(), case.facts[1].id(), unknown]),
+            ),
+            Ok(CanonicalSet::new(vec![unknown])),
+            "replica incoming diff at line {line}",
+        );
+        let fact = &case.facts[version(self.scenario)];
+        2 + match self.kernel.check_replica_candidate(
+            &intake,
+            connection,
+            fact.id(),
+            fact.original(),
+        ) {
+            Ok(status) => {
+                assert_eq!(status, ReplicaCandidateStatus::Retained);
+                1
+            }
+            Err(error) => rejected(error, line),
         }
     }
 

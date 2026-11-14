@@ -58,7 +58,7 @@ impl Kernel {
     ) -> Result<CanonicalSet<FactId>, RuleError> {
         self.authority(domain)?
             .resource_seal_predecessor(control, resource, proof)?;
-        self.missing_seal_facts(domain, resource, proof.facts.as_slice().iter().copied())
+        self.missing_resource_facts(domain, resource, proof.facts.as_slice().iter().copied())
     }
 
     /// Plan missing metadata only after authenticating every boundary and
@@ -72,7 +72,7 @@ impl Kernel {
         proofs: &[(DomainControlId, ResourceSealProof)],
     ) -> Result<CanonicalSet<FactId>, RuleError> {
         let ids = self.resource_seal_chain_facts(domain, resource, proofs)?;
-        self.missing_seal_facts(domain, resource, ids)
+        self.missing_resource_facts(domain, resource, ids)
     }
 
     /// Validate only this leaf's retained metadata against its completed
@@ -143,41 +143,10 @@ impl Kernel {
         // Only exact claimed IDs can reuse retained metadata. Other local
         // candidates cannot fill a gap or become part of the trusted prefix.
         for id in expected {
-            if !self.has_resource_seal_fact(domain, resource, id)? {
+            if !self.has_resource_fact(domain, resource, id)? {
                 return Err(RuleError::NonClosedSeal);
             }
         }
         Ok(())
-    }
-
-    fn has_resource_seal_fact(
-        &self,
-        domain: AccessDomainId,
-        resource: ResourceId,
-        id: FactId,
-    ) -> Result<bool, RuleError> {
-        let Some(fact) = self.files.fact(id) else {
-            return Ok(false);
-        };
-        let body = fact.body();
-        if body.domain != domain || body.resource != resource {
-            return Err(RuleError::WrongScope);
-        }
-        Ok(true)
-    }
-
-    fn missing_seal_facts(
-        &self,
-        domain: AccessDomainId,
-        resource: ResourceId,
-        ids: impl IntoIterator<Item = FactId>,
-    ) -> Result<CanonicalSet<FactId>, RuleError> {
-        let mut missing = Vec::new();
-        for id in ids {
-            if !self.has_resource_seal_fact(domain, resource, id)? {
-                missing.push(id);
-            }
-        }
-        Ok(CanonicalSet::new(missing))
     }
 }

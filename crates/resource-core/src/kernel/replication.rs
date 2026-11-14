@@ -10,6 +10,8 @@ use crate::{Kernel, ReadHandle, RuleError};
 mod sessions;
 use sessions::SessionGuard;
 pub use sessions::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
+mod intake;
+pub use intake::{ReplicaCandidateStatus, ReplicaIntake};
 
 /// Current metadata output for one peer, resource and authenticated session.
 /// It neither grants source secrets nor authenticates arbitrary stored objects.

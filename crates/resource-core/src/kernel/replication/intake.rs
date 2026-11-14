@@ -1,0 +1,122 @@
+use std::sync::{Arc, Weak};
+
+use resource_types::{CanonicalSet, FactId, ResourceRef};
+
+use super::sessions::SessionGuard;
+use crate::files::SignedResourceFact;
+use crate::kernel::reading::ReadQualification;
+use crate::replication::AuthenticatedConnection;
+use crate::{DeviceSession, Kernel, RuleError};
+
+/// One ordinary reader's incoming metadata scope, not an output capability.
+/// Unlike a ReplicaView it requires no already complete resource metadata.
+/// Originals still need historical author, decryption and metadata validation.
+///
+/// ```compile_fail
+/// use resource_core::ReplicaIntake;
+/// fn copy(intake: &ReplicaIntake) -> ReplicaIntake { intake.clone() }
+/// ```
+pub struct ReplicaIntake {
+    session: Weak<SessionGuard>,
+    qualification: ReadQualification,
+}
+
+impl ReplicaIntake {
+    pub fn target(&self) -> ResourceRef {
+        ResourceRef {
+            domain: self.qualification.domain,
+            resource: self.qualification.resource,
+        }
+    }
+}
+
+/// Retention status only, never metadata validity or shared confirmation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplicaCandidateStatus {
+    Missing,
+    Retained,
+}
+
+impl Kernel {
+    /// Authenticate both current members without requiring the metadata which
+    /// this intake is meant to fetch. No source, seal or output is granted.
+    pub fn open_replica_intake(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        target: ResourceRef,
+    ) -> Result<ReplicaIntake, RuleError> {
+        let peer = self.check_device_session(session, connection)?;
+        self.authority(target.domain)?.can_read(peer.user)?;
+        Ok(ReplicaIntake {
+            session: Arc::downgrade(&session.guard),
+            qualification: self.qualify_subject_read(
+                session.local_subject(),
+                target.domain,
+                target.resource,
+            )?,
+        })
+    }
+
+    /// Diff an untrusted scoped inventory against retained metadata only.
+    /// IDs are fetch hints, not proof of a complete inventory, authority to
+    /// download, a valid resource history or an accepted current version.
+    pub fn missing_replica_facts(
+        &self,
+        intake: &ReplicaIntake,
+        connection: &AuthenticatedConnection,
+        inventory: &CanonicalSet<FactId>,
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
+        let _session = self.check_replica_intake(intake, connection)?;
+        let target = intake.target();
+        self.missing_resource_facts(
+            target.domain,
+            target.resource,
+            inventory.as_slice().iter().copied(),
+        )
+    }
+
+    /// Preflight the exact requested original before material IO. Public
+    /// context, matching hash and retained status do not validate a new fact.
+    /// The receiver's source rights are independent of the forwarding device;
+    /// the historical author need not be that device or currently enrolled.
+    pub fn check_replica_candidate(
+        &self,
+        intake: &ReplicaIntake,
+        connection: &AuthenticatedConnection,
+        expected: FactId,
+        original: &SignedResourceFact,
+    ) -> Result<ReplicaCandidateStatus, RuleError> {
+        let _session = self.check_replica_intake(intake, connection)?;
+        let target = intake.target();
+        let context = &original.encrypted.header.context;
+        if context.domain != target.domain
+            || context.resource != target.resource
+            || original.id() != expected
+        {
+            return Err(RuleError::WrongScope);
+        }
+        self.authority(target.domain)?
+            .can_disclose_source(intake.qualification.caller.user, context.policy)?;
+        Ok(
+            if self.has_resource_fact(target.domain, target.resource, expected)? {
+                ReplicaCandidateStatus::Retained
+            } else {
+                ReplicaCandidateStatus::Missing
+            },
+        )
+    }
+
+    fn check_replica_intake(
+        &self,
+        intake: &ReplicaIntake,
+        connection: &AuthenticatedConnection,
+    ) -> Result<Arc<SessionGuard>, RuleError> {
+        let session = intake.session.upgrade().ok_or(RuleError::StaleGeneration)?;
+        let peer = self.check_bound_device_session(&session, connection)?;
+        self.check_read_qualification(&intake.qualification)?;
+        self.authority(intake.qualification.domain)?
+            .can_read(peer.user)?;
+        Ok(session)
+    }
+}

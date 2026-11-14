@@ -95,9 +95,8 @@ impl Kernel {
         resource: ResourceId,
         proofs: &[(DomainControlId, ResourceSealProof)],
     ) -> Result<ReadHandle, RuleError> {
-        self.current_subject(subject)?;
+        let qualification = self.qualify_subject_read(subject, domain, resource)?;
         let authority = self.authority(domain)?;
-        authority.can_read(subject.user)?;
         let history = if let Some((tip, _)) = proofs.last() {
             if *tip != authority.qualified_head()?.control() {
                 return Err(RuleError::StaleGeneration);
@@ -108,14 +107,25 @@ impl Kernel {
             ReadBasis::Settled(authority.current_control()?)
         };
         Ok(ReadHandle {
-            qualification: ReadQualification {
-                caller: subject,
-                instance: self.instance,
-                domain,
-                resource,
-                generations: self.generations(domain)?,
-            },
+            qualification,
             history,
+        })
+    }
+
+    pub(super) fn qualify_subject_read(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+        resource: ResourceId,
+    ) -> Result<ReadQualification, RuleError> {
+        self.current_subject(subject)?;
+        self.authority(domain)?.can_read(subject.user)?;
+        Ok(ReadQualification {
+            caller: subject,
+            instance: self.instance,
+            domain,
+            resource,
+            generations: self.generations(domain)?,
         })
     }
 
