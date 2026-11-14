@@ -1,6 +1,7 @@
 //! Trusted transport boundary. A connection is not a Space authorization.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use resource_types::EndpointId;
 use resource_types::replication::SessionRole;
@@ -26,16 +27,38 @@ pub(crate) struct ConnectionBinding {
     pub local: EndpointId,
     pub peer: EndpointId,
     pub role: SessionRole,
+    open: AtomicBool,
+}
+
+impl ConnectionBinding {
+    pub fn is_open(&self) -> bool {
+        self.open.load(Ordering::Acquire)
+    }
 }
 
 impl AuthenticatedConnection {
     pub fn new(local: EndpointId, peer: EndpointId, role: SessionRole) -> Self {
         Self {
-            binding: Some(Arc::new(ConnectionBinding { local, peer, role })),
+            binding: Some(Arc::new(ConnectionBinding {
+                local,
+                peer,
+                role,
+                open: AtomicBool::new(true),
+            })),
         }
     }
 
     pub fn close(&mut self) {
-        self.binding = None;
+        if let Some(binding) = self.binding.take() {
+            // Temporary validation borrows must not extend the connection's
+            // lifetime after its transport owner closes or drops it.
+            binding.open.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for AuthenticatedConnection {
+    fn drop(&mut self) {
+        self.close();
     }
 }

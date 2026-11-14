@@ -154,6 +154,8 @@ impl Kernel {
             &body,
             &proof.signature,
         )?;
+        // Signing may call an external key host while the connection closes.
+        self.check_session_guard(&start.guard)?;
         Ok(PendingDeviceSession {
             guard: start.guard,
             proof,
@@ -214,7 +216,9 @@ impl Kernel {
             .connection
             .upgrade()
             .ok_or(RuleError::StaleGeneration)?;
-        if self.session_identities(guard.local, guard.peer)? != guard.identities {
+        if !binding.is_open()
+            || self.session_identities(guard.local, guard.peer)? != guard.identities
+        {
             return Err(RuleError::StaleGeneration);
         }
         Ok(binding)

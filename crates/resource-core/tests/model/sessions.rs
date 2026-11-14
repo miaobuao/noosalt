@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use resource_core::identity::DeviceChanges;
 use resource_core::replication::AuthenticatedConnection;
@@ -541,4 +541,65 @@ fn personal_devices_authenticate_without_any_domain_and_drop_closes_pending_stat
         kernel.prove_device_session(pending, &peer_hello, &alice.device),
         Err(RuleError::StaleGeneration)
     ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn closing_during_signing_stops_other_handshakes_despite_temporary_connection_borrows() {
+    struct ClosingSigner<'a> {
+        kernel: &'a Kernel,
+        device: &'a DeviceSigningKey,
+        connection: &'a RefCell<Option<AuthenticatedConnection>>,
+        pending: RefCell<Option<PendingDeviceSession>>,
+        proof: DeviceSessionProof,
+        drop_connection: bool,
+    }
+    impl DeviceSigner for ClosingSigner<'_> {
+        fn device_id(&self) -> DeviceId {
+            self.device.device_id()
+        }
+        fn sign_device(
+            &self,
+            purpose: DeviceSigningPurpose,
+            body: &[u8],
+        ) -> Result<Ed25519Signature, CryptoError> {
+            if self.drop_connection {
+                self.connection.borrow_mut().take();
+            } else {
+                self.connection.borrow_mut().as_mut().unwrap().close();
+            }
+            assert!(matches!(
+                self.kernel
+                    .finish_device_session(self.pending.borrow_mut().take().unwrap(), &self.proof),
+                Err(RuleError::StaleGeneration)
+            ));
+            self.device.sign_device(purpose, body)
+        }
+    }
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (kernel, _) = setup(&[&alice, &bob]);
+    let b = connection(&bob, &alice, SessionRole::Responder);
+    for drop_connection in [false, true] {
+        let a = RefCell::new(Some(connection(&alice, &bob, SessionRole::Initiator)));
+        let a_ref = a.borrow();
+        let a_connection = a_ref.as_ref().unwrap();
+        let [unfinished, peer] = pending(&kernel, [&alice, &bob], [a_connection, &b], 0x91);
+        let outer = start(&kernel, &alice, &bob, a_connection, 0x93);
+        let hello = start(&kernel, &bob, &alice, &b, 0x94).hello().clone();
+        drop(a_ref);
+        let signer = ClosingSigner {
+            kernel: &kernel,
+            device: &alice.device,
+            connection: &a,
+            pending: RefCell::new(Some(unfinished)),
+            proof: peer.proof().clone(),
+            drop_connection,
+        };
+        assert!(matches!(
+            kernel.prove_device_session(outer, &hello, &signer),
+            Err(RuleError::StaleGeneration)
+        ));
+        assert!(signer.pending.borrow().is_none());
+    }
 }
