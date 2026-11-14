@@ -508,6 +508,16 @@ impl<R: Repository> ResourceSession<R> {
         self.store.close()
     }
 
+    /// A reopened session can acquire a read barrier during authentication,
+    /// but immutable authentication cannot leave a transition to reconcile.
+    pub(crate) fn into_closed_after_failed_unlock(self) -> ClosedStore<R> {
+        assert!(
+            self.pending.is_none() && !self.blocked,
+            "failed unlock must not discard a pending transition"
+        );
+        self.store.close()
+    }
+
     /// Reauthenticate a retained low-level session, not a platform unseal.
     /// ResourceHost never uses this to reopen a pending locked session.
     pub fn unlock(

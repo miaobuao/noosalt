@@ -204,6 +204,7 @@ impl<R: Repository> EncryptedStore<R> {
                 Self::fingerprint(&record.value),
                 false,
             )?;
+            self.check_committed_effect(key, record.revision)?;
             Ok(Some(value))
         })();
         self.record_read_result(result)

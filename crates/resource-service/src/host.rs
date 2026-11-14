@@ -389,7 +389,9 @@ impl<R: Repository> ResourceHost<R> {
                         Ok(result)
                     }
                     Err(error) => {
-                        self.storage = Some(HostStorage::Closed(session.into_closed()));
+                        self.storage = Some(HostStorage::Closed(
+                            session.into_closed_after_failed_unlock(),
+                        ));
                         Err(error.into())
                     }
                 }

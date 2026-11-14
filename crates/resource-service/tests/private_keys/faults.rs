@@ -11,6 +11,82 @@ fn key_binding(actor: &Actor) -> PrivateKeyBinding {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn valid_orphan_private_keys_cannot_be_acknowledged_by_initialization_cache_retry_or_unlock() {
+    let alice = Actor::new(10);
+    for orphan in 0..3 {
+        let repository = TestRepository::default();
+        let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+        let caller = alice.caller(session.kernel().unwrap());
+        for key in 0..3 {
+            if key == orphan {
+                continue;
+            }
+            match key {
+                0 => session.cache_local_private_key(&caller, &alice.device, &mut Entropy(0x70)),
+                1 => session.cache_local_private_key(&caller, &alice.receiving, &mut Entropy(0x71)),
+                _ => session.cache_local_private_key(&caller, &alice.manager, &mut Entropy(0x72)),
+            }
+            .unwrap();
+        }
+        let confirmed = repository.records.borrow().clone();
+        let status = match orphan {
+            0 => session.cache_local_private_key(&caller, &alice.device, &mut Entropy(0x80)),
+            1 => session.cache_local_private_key(&caller, &alice.receiving, &mut Entropy(0x81)),
+            _ => session.cache_local_private_key(&caller, &alice.manager, &mut Entropy(0x82)),
+        }
+        .unwrap();
+        let locator = store_key().record_id(
+            STORE,
+            LocalRecordPurpose::SoftwarePrivateKey,
+            &status.binding.to_canonical_bytes(),
+        );
+        let row = repository.records.borrow()[&locator].clone();
+        drop(session.into_repository());
+        *repository.records.borrow_mut() = confirmed;
+        repository.records.borrow_mut().insert(locator, row);
+        let before = repository.records.borrow().clone();
+        let mut session =
+            ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0x90))
+                .unwrap();
+        assert_eq!(
+            session.initialize_user_with_keys(
+                &alice.genesis,
+                alice.subject.user,
+                IDENTITY_PROFILE,
+                user_keys(&alice),
+                &mut no_entropy(),
+            ),
+            Err(IntentError::InvalidSessionState)
+        );
+        assert!(matches!(
+            session.kernel(),
+            Err(IntentError::RecoveryRequired)
+        ));
+        session.recover(&mut Entropy(0xa0)).unwrap();
+        let caller = alice.caller(session.kernel().unwrap());
+        let result = match orphan {
+            0 => session.cache_local_private_key(&caller, &alice.device, &mut no_entropy()),
+            1 => session.cache_local_private_key(&caller, &alice.receiving, &mut no_entropy()),
+            _ => session.cache_local_private_key(&caller, &alice.manager, &mut no_entropy()),
+        };
+        assert_eq!(result, Err(IntentError::InvalidSessionState));
+        assert_eq!(*repository.records.borrow(), before);
+        drop(session.into_repository());
+        if orphan == 0 {
+            let mut host = ResourceHost::new(repository.clone(), STORE);
+            let attempt = host.begin_unlock(alice.subject).unwrap();
+            assert!(matches!(
+                host.complete_local_unlock(attempt, store_key(), &mut Entropy(0xb0)),
+                Err(HostError::Session(IntentError::InvalidSessionState))
+            ));
+            assert_eq!(host.lock_state(), HostLockState::Locked);
+            assert_eq!(*repository.records.borrow(), before);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn initialization_keys_control_and_effects_recover_atomically_at_every_encryption_and_commit_seam()
 {
     let alice = Actor::new(10);
