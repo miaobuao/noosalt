@@ -5,7 +5,6 @@ use resource_core::repository::{RecordWrite, Repository, RepositoryError};
 use resource_core::retention::Retention;
 use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subject};
 use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
-use resource_types::codec::WireValue;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
@@ -15,7 +14,7 @@ use crate::journal::{
 };
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
-use crate::{IntentError, ProtectedStoreKey};
+use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 
 mod body_work;
 mod domain_index;
@@ -50,6 +49,8 @@ struct PendingTransition {
 impl<R: Repository> ResourceSession<R> {
     /// Consume the installation-bound platform result through original session
     /// creation. Provider acceptance is not a file-save or backup receipt.
+    /// This one-shot entry discards owned state on error; recoverable hosts
+    /// use prepare_protected_creation and retain its returned failure.
     pub fn create_protected(
         repository: R,
         key: ProtectedStoreKey,
@@ -59,25 +60,32 @@ impl<R: Repository> ResourceSession<R> {
     }
 
     /// K_store must already be protected by the platform host.
+    /// This one-shot entry discards owned state on error; recoverable hosts
+    /// use prepare_creation and retain its returned failure.
     pub fn create(
         repository: R,
         store: LocalStoreId,
         key: LocalStoreKey,
         entropy: &mut impl EntropySource,
     ) -> Result<Self, IntentError> {
-        let frontier = SessionFrontier::default().to_canonical_bytes();
-        let store = EncryptedStore::create(
-            repository,
-            store,
-            key,
-            &[(
-                LocalRecordPurpose::SessionFrontier,
-                FRONTIER_LOCATOR,
-                &frontier,
-            )],
-            entropy,
-        )?;
-        Self::restore(store, entropy)
+        Self::prepare_creation(repository, store, key)
+            .finish(entropy)
+            .map_err(|failure| failure.into_error())
+    }
+
+    /// Own the writer and protected K_store before the first encrypted
+    /// transaction. Preparation performs no IO or entropy; finish returns all
+    /// ownership on failure, preserving exact prepared effects for retry.
+    pub fn prepare_creation(
+        repository: R,
+        store: LocalStoreId,
+        key: LocalStoreKey,
+    ) -> SessionCreation<R> {
+        SessionCreation::new(repository, store, key)
+    }
+
+    pub fn prepare_protected_creation(repository: R, key: ProtectedStoreKey) -> SessionCreation<R> {
+        Self::prepare_creation(repository, key.store_id(), key.into_key())
     }
 
     pub fn open(
@@ -101,20 +109,23 @@ impl<R: Repository> ResourceSession<R> {
         key: LocalStoreKey,
         entropy: &mut impl EntropySource,
     ) -> Result<Self, Box<(ClosedStore<R>, IntentError)>> {
-        Self::restore_retaining_store(store.open(key), entropy)
+        Self::restore_retaining_store(store.open(key), entropy).map_err(|failure| {
+            let (store, error) = *failure;
+            Box::new((store.close(), error))
+        })
     }
 
-    fn restore_retaining_store(
+    pub(crate) fn restore_retaining_store(
         store: EncryptedStore<R>,
         entropy: &mut impl EntropySource,
-    ) -> Result<Self, Box<(ClosedStore<R>, IntentError)>> {
+    ) -> Result<Self, Box<(EncryptedStore<R>, IntentError)>> {
         let kernel = match Kernel::new(entropy) {
             Ok(kernel) => kernel,
-            Err(error) => return Err(Box::new((store.close(), error.into()))),
+            Err(error) => return Err(Box::new((store, error.into()))),
         };
         let retention = match Retention::new(entropy) {
             Ok(retention) => retention,
-            Err(error) => return Err(Box::new((store.close(), error.into()))),
+            Err(error) => return Err(Box::new((store, error.into()))),
         };
         let mut session = Self {
             store,
@@ -128,7 +139,7 @@ impl<R: Repository> ResourceSession<R> {
         };
         match session.recover(entropy) {
             Ok(()) => Ok(session),
-            Err(error) => Err(Box::new((session.store.close(), error))),
+            Err(error) => Err(Box::new((session.store, error))),
         }
     }
 

@@ -15,6 +15,9 @@ use zeroize::Zeroizing;
 
 use crate::IntentError;
 
+mod creation;
+pub use creation::{SessionCreation, SessionCreationFailure};
+
 const STORE_CHECK: LocalRecordId = LocalRecordId::from_bytes([0; 32]);
 
 /// No K_store or decrypted records. Preserve the writer and observations when
@@ -60,54 +63,6 @@ pub(crate) struct EncryptedStore<R: Repository> {
 impl<R: Repository> EncryptedStore<R> {
     pub fn store_id(&self) -> LocalStoreId {
         self.store
-    }
-
-    /// The host must protect K_store before creating its repository. This only
-    /// initializes encrypted workflow storage, not a platform key protector.
-    pub fn create(
-        mut repository: R,
-        store: LocalStoreId,
-        key: LocalStoreKey,
-        initial: &[(LocalRecordPurpose, &[u8], &[u8])],
-        entropy: &mut impl EntropySource,
-    ) -> Result<Self, IntentError> {
-        let value = seal_local_record(
-            &key,
-            Self::binding(
-                store,
-                STORE_CHECK,
-                RecordRevision::FIRST,
-                LocalRecordPurpose::StoreCheck,
-            ),
-            &Self::store_check(store),
-            entropy,
-        )?;
-        let mut writes = vec![RecordWrite {
-            key: STORE_CHECK,
-            expected: None,
-            value,
-        }];
-        for (purpose, locator, plaintext) in initial {
-            let record = key.record_id(store, *purpose, locator);
-            if record == STORE_CHECK {
-                return Err(IntentError::InvalidStore);
-            }
-            writes.push(RecordWrite {
-                key: record,
-                expected: None,
-                value: seal_local_record(
-                    &key,
-                    Self::binding(store, record, RecordRevision::FIRST, *purpose),
-                    plaintext,
-                    entropy,
-                )?,
-            });
-        }
-        repository.commit(&RepositoryTransaction {
-            require_empty: true,
-            writes,
-        })?;
-        Ok(Self::open(repository, store, key))
     }
 
     /// Repository restores the storage barrier before any plaintext is read.

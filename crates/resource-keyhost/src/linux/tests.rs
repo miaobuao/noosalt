@@ -4,13 +4,13 @@ use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis};
 use resource_core::repository::RepositoryError;
 use resource_core::{Appointment, Request, RuleError, SignedRequest, Subject};
 use resource_crypto::{
-    DeviceSigningKey, EntropyUnavailable, HpkeReceivingKey, ManagementSigningKey,
+    CryptoError, DeviceSigningKey, EntropyUnavailable, HpkeReceivingKey, ManagementSigningKey,
     ProtectablePrivateKey,
 };
 use resource_identity::RecoveryPhrase;
 use resource_repository::SqliteRepository;
 use resource_service::{
-    HostLockState, LocalUserKeys, ResourceHost, ResourceSession, StoreKeyProtection,
+    HostLockState, IntentError, LocalUserKeys, ResourceHost, ResourceSession, StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -50,6 +50,20 @@ struct FailedEntropy;
 impl EntropySource for FailedEntropy {
     fn fill_256_bits(&mut self, _: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
         Err(EntropyUnavailable)
+    }
+}
+
+struct InitialCiphertexts {
+    remaining: usize,
+    entropy: Entropy,
+}
+impl EntropySource for InitialCiphertexts {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        if self.remaining == 0 {
+            return Err(EntropyUnavailable);
+        }
+        self.remaining -= 1;
+        self.entropy.fill_256_bits(output)
     }
 }
 
@@ -159,12 +173,23 @@ fn isolated_provider_worker() {
     assert_eq!(protected.protection(), StoreKeyProtection::SystemSoftware);
 
     assert!(!database.try_exists().unwrap());
-    let mut session = ResourceSession::create_protected(
-        reservation.create().unwrap(),
-        protected,
-        &mut Entropy(0x80),
-    )
-    .unwrap();
+    let failure =
+        ResourceSession::prepare_protected_creation(reservation.create().unwrap(), protected)
+            .finish(&mut InitialCiphertexts {
+                remaining: 2,
+                entropy: Entropy(0x80),
+            })
+            .err()
+            .unwrap();
+    assert_eq!(
+        failure.error(),
+        &IntentError::Rule(RuleError::Crypto(CryptoError::EntropyUnavailable))
+    );
+    assert!(matches!(
+        SqliteRepository::open(&database),
+        Err(RepositoryError::Busy)
+    ));
+    let mut session = failure.into_creation().finish(&mut Entropy(0x82)).unwrap();
     let root_key = RecoveryPhrase::generate(&mut Entropy(10)).unwrap();
     let signing = DeviceSigningKey::generate(&mut Entropy(11)).unwrap();
     let management =
