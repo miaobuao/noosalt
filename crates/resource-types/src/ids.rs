@@ -171,6 +171,13 @@ impl RetentionRootId {
 }
 
 impl KeyContextId {
+    pub fn for_history_grant_plan(canonical_plan: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-history-key-grant-plan-v1");
+        hasher.update(canonical_plan);
+        Self(*hasher.finalize().as_bytes())
+    }
+
     pub fn for_recipient_plan(canonical_plan: &[u8]) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-key-plan-v1");

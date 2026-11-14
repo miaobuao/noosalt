@@ -12,6 +12,8 @@ mod file_reads;
 mod file_writes;
 #[path = "model/history.rs"]
 mod history;
+#[path = "model/history_keys.rs"]
+mod history_keys;
 #[path = "model/identity.rs"]
 mod identity;
 #[path = "model/keys.rs"]

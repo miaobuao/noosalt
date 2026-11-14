@@ -3,12 +3,15 @@ use std::fmt::Debug;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
 use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis, UserRecovery};
-use resource_core::keys::{KeyDistribution, RecipientPlan};
+use resource_core::keys::{
+    HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, PhaseSecretBinding, RecipientPlan,
+};
 use resource_core::{Appointment, ControlRecord, DeviceRef, Request, SignedRequest, Subject};
 use resource_types::codec::{DecodeError, Encoder, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::envelope::{
-    DomainIndexCommitment, EnvelopeRecipientV1, KeyEnvelopeV1, PhaseSecretCommitment,
+    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1,
+    PhaseSecretCommitment, SecretPurpose,
 };
 use resource_types::*;
 
@@ -118,6 +121,97 @@ fn roundtrip<T: WireValue + Debug + Eq>(value: T) {
         T::from_canonical_bytes(&bytes),
         Err(DecodeError::TrailingData)
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn history_grant_plan_context_matches_independent_cbor_and_hash_and_binds_complete_source() {
+    struct Entropy;
+    impl resource_crypto::EntropySource for Entropy {
+        fn fill_256_bits(
+            &mut self,
+            out: &mut [u8; 32],
+        ) -> Result<(), resource_crypto::EntropyUnavailable> {
+            out.fill(10);
+            Ok(())
+        }
+    }
+    let receiving = resource_crypto::HpkeReceivingKey::generate(&mut Entropy).unwrap();
+    let source_context = EnvelopeContextV1 {
+        profile: ProtocolProfileId::from_bytes([1; 32]),
+        domain: AccessDomainId::from_bytes([2; 32]),
+        phase: u64::MAX,
+        plan: KeyContextId::from_bytes([3; 32]),
+        purpose: SecretPurpose::DomainPhase,
+    };
+    let recipient = EnvelopeRecipientV1 {
+        user: UserId::from_bytes([4; 32]),
+        device: DeviceId::from_bytes([5; 32]),
+        key_id: ReceivingKeyId::from_bytes([6; 32]),
+        public_key: receiving.public_key(),
+    };
+    let source = PhaseSecretBinding {
+        commitment: resource_crypto::PhaseSecret::from_bytes([11; 32]).commitment(&source_context),
+        context: source_context,
+        distribution: ObjectId::from_bytes([12; 32]),
+    };
+    let plan = HistoryGrantPlan {
+        recipients: RecipientPlan {
+            domain: source.context.domain,
+            base: DomainControlId::from_object_id(ObjectId::from_bytes([7; 32])),
+            phase: u64::MAX,
+            profile: source.context.profile,
+            nonce: IntentNonce::from_bytes([8; 32]),
+            identities: BTreeMap::from([(
+                recipient.user,
+                UserControlId::from_object_id(ObjectId::from_bytes([9; 32])),
+            )]),
+            recipients: vec![recipient],
+        },
+        policy: DomainControlId::from_object_id(ObjectId::from_bytes([13; 32])),
+        source,
+    };
+    let bytes = hex::decode(include_str!("vectors/history_grant_plan.v1.hex").trim()).unwrap();
+    assert_eq!(plan.to_canonical_bytes(), bytes);
+    assert_eq!(
+        HistoryGrantPlan::from_canonical_bytes(&bytes).unwrap(),
+        plan
+    );
+    assert_eq!(
+        hex::encode(plan.context().plan.as_bytes()),
+        "69842d13cdf9662402691407f0469bf729129e8c5a6cdad0293befc2b7a271df"
+    );
+    assert_eq!(plan.context().purpose, SecretPurpose::DomainHistory);
+    assert_ne!(plan.context().plan, plan.recipients.context().plan);
+    for field in 0..6 {
+        let mut changed = plan.clone();
+        match field {
+            0 => changed.source.distribution = ObjectId::from_bytes([0; 32]),
+            1 => changed.source.commitment = PhaseSecretCommitment::from_bytes([0; 32]),
+            2 => changed.policy = DomainControlId::from_object_id(ObjectId::from_bytes([0; 32])),
+            3 => changed.recipients.base = changed.policy,
+            4 => changed.recipients.nonce = IntentNonce::from_bytes([0; 32]),
+            _ => changed.recipients.identities.clear(),
+        }
+        assert_ne!(changed.context().plan, plan.context().plan);
+    }
+    for end in [0, 1, bytes.len() / 2, bytes.len() - 1] {
+        assert!(HistoryGrantPlan::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    for (offset, byte) in [(0, 0x83), (1, 2)] {
+        let mut changed = bytes.clone();
+        changed[offset] = byte;
+        assert!(HistoryGrantPlan::from_canonical_bytes(&changed).is_err());
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert!(HistoryGrantPlan::from_canonical_bytes(&trailing).is_err());
+    roundtrip(record(DomainChange::GrantHistory {
+        grant: Box::new(HistoryKeyGrant {
+            plan,
+            envelopes: vec![],
+        }),
+    }));
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

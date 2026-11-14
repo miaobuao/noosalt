@@ -288,3 +288,72 @@ fn index_envelopes_use_one_primitive_but_cannot_be_opened_as_phase_or_other_doma
         assert!(open_index_envelope(&context, &recipient, &receiving, &bad).is_err());
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn history_envelope_matches_independent_rfc9180_and_cannot_cross_phase_or_index_purposes() {
+    // Hand CBOR, noble BLAKE3, RFC 9180 HKDF and libsodium DH/AEAD, independent
+    // of the production encoder and HPKE library. Ephemeral IKM is 0x45 * 32.
+    let context = EnvelopeContextV1::from_canonical_bytes(
+        &hex::decode(include_str!("../vectors/history_context.v1.hex").trim()).unwrap(),
+    )
+    .unwrap();
+    let envelope = KeyEnvelopeV1::from_canonical_bytes(
+        &hex::decode(include_str!("../vectors/history_key_envelope.v1.hex").trim()).unwrap(),
+    )
+    .unwrap();
+    let receiving = HpkeReceivingKey::generate(&mut TestEntropy(10)).unwrap();
+    let expected = recipient(&receiving);
+    assert_eq!(context.purpose, SecretPurpose::DomainHistory);
+    assert_eq!(
+        context.plan.as_bytes(),
+        &hex::decode("69842d13cdf9662402691407f0469bf729129e8c5a6cdad0293befc2b7a271df").unwrap()[..]
+    );
+    let secret = open_history_key_envelope(&context, &expected, &receiving, &envelope).unwrap();
+    assert_eq!(secret.expose_secret(), &[11; 32]);
+    assert!(matches!(
+        open_key_envelope(&context, &expected, &receiving, &envelope),
+        Err(CryptoError::EnvelopeMismatch)
+    ));
+    assert!(matches!(
+        open_index_envelope(&context, &expected, &receiving, &envelope),
+        Err(CryptoError::EnvelopeMismatch)
+    ));
+    for purpose in [SecretPurpose::DomainPhase, SecretPurpose::DomainIndex] {
+        let changed = EnvelopeContextV1 {
+            purpose,
+            ..context.clone()
+        };
+        assert!(open_history_key_envelope(&changed, &expected, &receiving, &envelope).is_err());
+        assert_eq!(
+            seal_history_key_envelope(&changed, &expected, &secret, &mut FailingEntropy(1)),
+            Err(CryptoError::EnvelopeMismatch)
+        );
+        if purpose == SecretPurpose::DomainPhase {
+            assert!(open_key_envelope(&changed, &expected, &receiving, &envelope).is_err());
+        } else {
+            assert!(open_index_envelope(&changed, &expected, &receiving, &envelope).is_err());
+        }
+    }
+    for field in 0..4 {
+        let mut changed = context.clone();
+        match field {
+            0 => changed.domain = AccessDomainId::from_bytes([0; 32]),
+            1 => changed.profile = ProtocolProfileId::from_bytes([0; 32]),
+            2 => changed.phase -= 1,
+            _ => changed.plan = KeyContextId::from_bytes([0; 32]),
+        }
+        assert!(open_history_key_envelope(&changed, &expected, &receiving, &envelope).is_err());
+    }
+    assert_eq!(
+        seal_history_key_envelope(&context, &expected, &secret, &mut FailingEntropy(1)),
+        Err(CryptoError::EntropyUnavailable)
+    );
+    let sealed =
+        seal_history_key_envelope(&context, &expected, &secret, &mut TestEntropy(20)).unwrap();
+    assert!(
+        open_history_key_envelope(&context, &expected, &receiving, &sealed)
+            .unwrap()
+            .same_secret(&secret)
+    );
+}

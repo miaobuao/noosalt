@@ -1,12 +1,15 @@
+use resource_core::keys::PhaseSecretBinding;
 use resource_core::repository::Repository;
-use resource_core::{Caller, PhaseSecretHandle, RuleError};
+use resource_core::{Caller, PhaseSecretHandle, RuleError, Subject};
 use resource_crypto::{EntropySource, HpkeReceivingKey, PhaseSecret};
-use resource_types::AccessDomainId;
 use resource_types::local::RecordRevision;
+use resource_types::{AccessDomainId, DomainControlId};
 
 use super::ResourceSession;
 use crate::journal::{SessionEntry, SessionEvent};
-use crate::secrets::{PURPOSE, PhaseSecretObservation, StoredPhaseSecret};
+use crate::secrets::{
+    HistoricalPhaseSecretObservation, PURPOSE, PhaseSecretObservation, StoredPhaseSecret,
+};
 use crate::{IntentError, PhaseSecretStatus};
 
 impl<R: Repository> ResourceSession<R> {
@@ -14,10 +17,12 @@ impl<R: Repository> ResourceSession<R> {
         &self,
         entry: &SessionEntry,
     ) -> Result<(), IntentError> {
-        let SessionEvent::CachePhaseSecret(observation) = &entry.event else {
-            return Ok(());
+        let binding = match &entry.event {
+            SessionEvent::CachePhaseSecret(observation) => &observation.binding,
+            SessionEvent::CacheHistoricalPhaseSecret(observation) => &observation.binding,
+            _ => return Ok(()),
         };
-        let key = StoredPhaseSecret::key(&self.store, &observation.binding)?;
+        let key = StoredPhaseSecret::key(&self.store, binding)?;
         let (revision, fingerprint) = entry
             .effects
             .get(&key)
@@ -49,10 +54,22 @@ impl<R: Repository> ResourceSession<R> {
         receiving: &HpkeReceivingKey,
         entropy: &mut impl EntropySource,
     ) -> Result<PhaseSecretStatus, IntentError> {
-        let (kernel, store) = self.parts()?;
+        let kernel = self.kernel()?;
         let handle = kernel.open_phase_secret_handle(caller, domain)?;
         let binding = kernel.phase_secret_binding(&handle)?.clone();
         let secret = kernel.decrypt_phase_secret(&handle, receiving)?;
+        self.cache_received_phase_secret(handle.subject(), binding, secret, None, entropy)
+    }
+
+    pub(super) fn cache_received_phase_secret(
+        &mut self,
+        subject: Subject,
+        binding: PhaseSecretBinding,
+        secret: PhaseSecret,
+        grant: Option<DomainControlId>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        let (_, store) = self.parts()?;
         let status = PhaseSecretStatus {
             binding: binding.clone(),
             revision: RecordRevision::FIRST,
@@ -66,14 +83,20 @@ impl<R: Repository> ResourceSession<R> {
         let key = StoredPhaseSecret::key(store, &binding)?;
         let record = StoredPhaseSecret { binding, secret };
         let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
-        self.persist_event(
-            SessionEvent::CachePhaseSecret(PhaseSecretObservation {
-                subject: handle.subject(),
+        let event = match grant {
+            Some(grant) => {
+                SessionEvent::CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation {
+                    subject,
+                    grant,
+                    binding: record.binding,
+                })
+            }
+            None => SessionEvent::CachePhaseSecret(PhaseSecretObservation {
+                subject,
                 binding: record.binding,
             }),
-            vec![write],
-            entropy,
-        )?;
+        };
+        self.persist_event(event, vec![write], entropy)?;
         Ok(status)
     }
 

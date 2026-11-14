@@ -17,7 +17,7 @@ use crate::editing::EditBinding;
 use crate::import::ImportBinding;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
 use crate::rotation::{DomainRotationIndex, PreparedDomainRotation};
-use crate::secrets::PhaseSecretObservation;
+use crate::secrets::{HistoricalPhaseSecretObservation, PhaseSecretObservation};
 use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
 
@@ -88,6 +88,7 @@ pub(crate) enum SessionEvent {
     PrepareFileCandidate(SignedResourceFact),
     UserSetup(UserSetupEvent),
     PrepareDomainRotation(Arc<PreparedDomainRotation>),
+    CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation),
 }
 
 impl SessionEvent {
@@ -159,6 +160,12 @@ impl SessionEvent {
             Self::CachePhaseSecret(observation) => {
                 kernel.check_phase_secret_observation(observation.subject, &observation.binding)?;
             }
+            Self::CacheHistoricalPhaseSecret(observation) => kernel
+                .check_historical_phase_secret_observation(
+                    observation.subject,
+                    observation.grant,
+                    &observation.binding,
+                )?,
             Self::CacheDomainIndex(observation) => {
                 kernel.check_domain_index_observation(
                     observation.subject,
@@ -240,6 +247,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(13);
                 preparation.encode(encoder);
             }
+            Self::CacheHistoricalPhaseSecret(observation) => {
+                encoder.unsigned(14);
+                observation.encode(encoder);
+            }
         }
     }
 
@@ -268,6 +279,9 @@ impl WireValue for SessionEvent {
             13 => Ok(Self::PrepareDomainRotation(Arc::new(
                 PreparedDomainRotation::decode(decoder)?,
             ))),
+            14 => Ok(Self::CacheHistoricalPhaseSecret(
+                HistoricalPhaseSecretObservation::decode(decoder)?,
+            )),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

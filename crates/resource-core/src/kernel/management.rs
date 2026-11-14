@@ -96,10 +96,16 @@ impl Kernel {
             &devices.host,
             devices.next_host.as_ref(),
         )?;
-        if let DomainChange::RotateSecret { distribution } = &request.body.action.change {
-            // Historical admission preserves original evidence, but a new
-            // local signature must use every recipient frontier known now.
-            self.require_current_recipients(&distribution.plan)?;
+        // Original historical evidence keeps its cuts; new local signatures
+        // must use every selected recipient frontier known now.
+        match &request.body.action.change {
+            DomainChange::RotateSecret { distribution } => {
+                self.require_current_recipients(&distribution.plan)?
+            }
+            DomainChange::GrantHistory { grant } => {
+                self.require_current_recipients(&grant.plan.recipients)?
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -122,6 +128,9 @@ impl Kernel {
             .transpose()?;
         if let DomainChange::RotateSecret { distribution } = &request.action.change {
             self.validate_key_distribution(domain, distribution)?;
+        }
+        if let DomainChange::GrantHistory { grant } = &request.action.change {
+            self.validate_history_key_grant(domain, grant)?;
         }
         Ok(ControlDevices {
             requester,

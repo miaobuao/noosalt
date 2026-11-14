@@ -17,7 +17,10 @@ use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
 use crate::identity::VerifiedDevice;
 use crate::journal::{Entry, Journal};
-use crate::keys::{DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseSecretBinding};
+use crate::keys::{
+    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution, PhaseKeySource,
+    PhaseSecretBinding,
+};
 use crate::{
     Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
     Subject,
@@ -37,6 +40,15 @@ impl Role {
     }
     fn can_host(self) -> bool {
         matches!(self, Self::Owner | Self::Manager { .. })
+    }
+
+    fn can_manage(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Owner, _) => true,
+            (Self::Manager { editors, .. }, Self::Editor) => editors,
+            (Self::Manager { viewers, .. }, Self::Viewer) => viewers,
+            _ => false,
+        }
     }
 
     fn intersect(self, other: Self) -> Self {
@@ -107,6 +119,9 @@ pub enum DomainChange {
     RotateSecret {
         distribution: Box<KeyDistribution>,
     },
+    GrantHistory {
+        grant: Box<HistoryKeyGrant>,
+    },
     SetMember {
         user: UserId,
         role: Option<Role>,
@@ -142,6 +157,11 @@ impl WireValue for DomainChange {
                 encoder.array(2);
                 encoder.unsigned(4);
                 distribution.encode(encoder);
+            }
+            Self::GrantHistory { grant } => {
+                encoder.array(2);
+                encoder.unsigned(5);
+                grant.encode(encoder);
             }
             Self::SetMember { user, role } => {
                 encoder.array(3);
@@ -187,6 +207,9 @@ impl WireValue for DomainChange {
             }),
             (2, 4) => Ok(Self::RotateSecret {
                 distribution: Box::new(KeyDistribution::decode(decoder)?),
+            }),
+            (2, 5) => Ok(Self::GrantHistory {
+                grant: Box::new(HistoryKeyGrant::decode(decoder)?),
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -405,6 +428,8 @@ pub struct Authority {
     index: DomainIndexBinding,
     journal: Journal<DomainState>,
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
+    selected_history: history::SelectedHistory,
+    history_grants: BTreeMap<DomainControlId, Arc<HistoryGrantSource>>,
     confirmations: BTreeMap<FactId, BTreeSet<DomainControlId>>,
     management_suspended: bool,
 }
@@ -449,6 +474,8 @@ impl Authority {
             },
             journal: Journal::new(genesis.id().object_id(), state),
             pending: BTreeMap::new(),
+            selected_history: history::SelectedHistory::new(genesis.id()),
+            history_grants: BTreeMap::new(),
             confirmations: BTreeMap::new(),
             management_suspended: false,
         })
@@ -681,6 +708,7 @@ impl Authority {
         state
             .phase_policies
             .insert(DomainControlId::from_object_id(id));
+        let selected = self.selected_history.successor(request.predecessor)?;
         self.journal.insert(
             id,
             BTreeSet::from([request.predecessor_id()]),
@@ -689,6 +717,12 @@ impl Authority {
             false,
         )?;
         self.pending.insert(id, record.clone());
+        let control = DomainControlId::from_object_id(id);
+        self.selected_history.insert(control, selected);
+        if let DomainChange::GrantHistory { grant } = &request.action.change {
+            self.history_grants
+                .insert(control, Arc::new(HistoryGrantSource::new(*grant.clone())));
+        }
         Ok(DomainControlId::from_object_id(id))
     }
 
@@ -720,6 +754,12 @@ impl Authority {
                 || distribution.plan.phase != next(previous.state.phase)?)
         {
             return Err(RuleError::WrongScope);
+        }
+        if let DomainChange::GrantHistory { grant } = &request.action.change {
+            self.check_history_grant_requester(request.requester.subject.user, &grant.plan)?;
+            if grant.plan.recipients.base != request.predecessor {
+                return Err(RuleError::WrongScope);
+            }
         }
         if requester.reference() != request.requester || host.reference() != reference {
             return Err(RuleError::WrongSubject);
@@ -855,8 +895,10 @@ impl Authority {
         state.phase = next(phase)?;
         state.keys = None;
         state.phase_policies = BTreeSet::from([id]);
+        let selected = self.selected_history.successor(recovery.selected)?;
         self.journal
             .insert(id.object_id(), parents.clone(), state, true, true)?;
+        self.selected_history.insert(id, selected);
         for parent in &parents {
             self.pending.remove(parent);
         }
@@ -890,6 +932,7 @@ impl Authority {
                 state.phase = next(state.phase)?;
                 state.keys = Some(Arc::new(PhaseKeySource::new(*distribution.clone())));
             }
+            DomainChange::GrantHistory { .. } => {}
             DomainChange::SetMember {
                 user,
                 role: next_role,
@@ -899,20 +942,10 @@ impl Authority {
                 {
                     return Err(RuleError::InvalidChange);
                 }
-                if role != Role::Owner {
-                    let Role::Manager { editors, viewers } = role else {
-                        return Err(RuleError::NotAuthorized);
-                    };
-                    let allowed = |role| match role {
-                        Role::Editor => editors,
-                        Role::Viewer => viewers,
-                        _ => false,
-                    };
-                    if old.is_some_and(|role| !allowed(role))
-                        || next_role.is_some_and(|role| !allowed(role))
-                    {
-                        return Err(RuleError::NotAuthorized);
-                    }
+                if old.is_some_and(|target| !role.can_manage(target))
+                    || next_role.is_some_and(|target| !role.can_manage(target))
+                {
+                    return Err(RuleError::NotAuthorized);
                 }
                 match next_role {
                     Some(role) => {
@@ -1011,3 +1044,5 @@ fn owner_of(state: &DomainState) -> UserId {
         .unwrap()
         .0
 }
+
+mod history;

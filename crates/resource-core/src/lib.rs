@@ -22,7 +22,7 @@ pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
     Caller, ControlCheckpoint, ControlTransition, DomainIndexHandle, FileReadHandle, FileWritePlan,
-    Kernel, KeyPublication, LocalWorkHandle, PhaseSecretHandle, PreparedAdmission,
-    PreparedKeyDistribution, ReadHandle, WorkDisposition,
+    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
+    PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution, ReadHandle, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

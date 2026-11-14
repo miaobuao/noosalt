@@ -2,6 +2,7 @@ use resource_core::Subject;
 use resource_core::keys::PhaseSecretBinding;
 use resource_core::repository::Repository;
 use resource_crypto::PhaseSecret;
+use resource_types::DomainControlId;
 use resource_types::LocalRecordId;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
@@ -93,6 +94,35 @@ impl WireValue for PhaseSecretObservation {
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             subject: Subject::decode(decoder)?,
+            binding: PhaseSecretBinding::decode(decoder)?,
+        })
+    }
+}
+
+/// Original receipt authority is the completed explicit grant, not merely a
+/// historical source query or this installation's existing material cache.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HistoricalPhaseSecretObservation {
+    pub subject: Subject,
+    pub grant: DomainControlId,
+    pub binding: PhaseSecretBinding,
+}
+
+impl WireValue for HistoricalPhaseSecretObservation {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.grant.encode(encoder);
+        self.binding.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            grant: DomainControlId::decode(decoder)?,
             binding: PhaseSecretBinding::decode(decoder)?,
         })
     }

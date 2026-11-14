@@ -402,7 +402,7 @@ impl Kernel {
         Ok(())
     }
 
-    fn recipients_at(
+    pub(super) fn recipients_at(
         &self,
         identities: &BTreeMap<UserId, UserControlId>,
     ) -> Result<Vec<EnvelopeRecipientV1>, RuleError> {
@@ -435,7 +435,7 @@ impl Kernel {
     }
 }
 
-fn recipient(device: &VerifiedDevice) -> EnvelopeRecipientV1 {
+pub(super) fn recipient(device: &VerifiedDevice) -> EnvelopeRecipientV1 {
     let registration = device.registration();
     EnvelopeRecipientV1 {
         user: registration.subject.user,
@@ -445,7 +445,7 @@ fn recipient(device: &VerifiedDevice) -> EnvelopeRecipientV1 {
     }
 }
 
-fn envelope_for(
+pub(super) fn envelope_for(
     envelopes: &[KeyEnvelopeV1],
     subject: Subject,
 ) -> Result<&KeyEnvelopeV1, RuleError> {

@@ -143,6 +143,20 @@ pub fn seal_key_envelope(
     seal_secret(context, recipient, secret.expose_secret(), entropy)
 }
 
+/// Rewrap an original phase secret under an explicit history-grant context.
+/// The kernel must separately verify the grant and the original commitment.
+pub fn seal_history_key_envelope(
+    context: &EnvelopeContextV1,
+    recipient: &EnvelopeRecipientV1,
+    secret: &PhaseSecret,
+    entropy: &mut impl EntropySource,
+) -> Result<KeyEnvelopeV1, CryptoError> {
+    if context.purpose != SecretPurpose::DomainHistory {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    seal_secret(context, recipient, secret.expose_secret(), entropy)
+}
+
 /// Same RFC 9180 primitive, but never interpret index material as a phase key.
 pub fn seal_index_envelope(
     context: &EnvelopeContextV1,
@@ -210,6 +224,18 @@ pub fn open_key_envelope(
     envelope: &KeyEnvelopeV1,
 ) -> Result<PhaseSecret, CryptoError> {
     if context.purpose != SecretPurpose::DomainPhase {
+        return Err(CryptoError::EnvelopeMismatch);
+    }
+    Ok(PhaseSecret(open_secret(context, expected, key, envelope)?))
+}
+
+pub fn open_history_key_envelope(
+    context: &EnvelopeContextV1,
+    expected: &EnvelopeRecipientV1,
+    key: &HpkeReceivingKey,
+    envelope: &KeyEnvelopeV1,
+) -> Result<PhaseSecret, CryptoError> {
+    if context.purpose != SecretPurpose::DomainHistory {
         return Err(CryptoError::EnvelopeMismatch);
     }
     Ok(PhaseSecret(open_secret(context, expected, key, envelope)?))

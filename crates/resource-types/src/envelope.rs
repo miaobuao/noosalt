@@ -55,6 +55,7 @@ impl WireValue for DomainIndexCommitment {
 pub enum SecretPurpose {
     DomainPhase,
     DomainIndex,
+    DomainHistory,
 }
 
 impl WireValue for SecretPurpose {
@@ -62,6 +63,7 @@ impl WireValue for SecretPurpose {
         encoder.unsigned(match self {
             Self::DomainPhase => 0,
             Self::DomainIndex => 2,
+            Self::DomainHistory => 3,
         });
     }
 
@@ -69,6 +71,7 @@ impl WireValue for SecretPurpose {
         match decoder.unsigned()? {
             0 => Ok(Self::DomainPhase),
             2 => Ok(Self::DomainIndex),
+            3 => Ok(Self::DomainHistory),
             _ => Err(DecodeError::InvalidValue),
         }
     }

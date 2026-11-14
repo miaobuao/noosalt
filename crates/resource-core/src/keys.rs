@@ -11,8 +11,9 @@ use resource_types::{
     UserControlId, UserId,
 };
 
-/// Candidate evidence, not a verified capability. Every member's identity cut
-/// is present even if that cut has no eligible receiving device.
+/// Candidate evidence, not a verified capability. Every selected user's identity
+/// cut is present even if that cut has no eligible receiving device. Each
+/// enclosing control defines whether the selection must include all members.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RecipientPlan {
     pub domain: AccessDomainId,
@@ -241,3 +242,7 @@ impl WireValue for PhaseSecretBinding {
         Ok(binding)
     }
 }
+
+mod history;
+pub(crate) use history::HistoryGrantSource;
+pub use history::{HistoryGrantPlan, HistoryKeyGrant};

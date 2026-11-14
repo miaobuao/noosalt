@@ -23,6 +23,7 @@ use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 mod body_work;
 mod domain_index;
 mod editing;
+mod history;
 mod import;
 mod objects;
 mod onboarding;
