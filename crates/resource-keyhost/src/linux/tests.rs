@@ -8,9 +8,10 @@ use resource_crypto::{
     ProtectablePrivateKey,
 };
 use resource_identity::RecoveryPhrase;
-use resource_repository::{SqliteInstallation, SqliteRepository};
+use resource_repository::SqliteRepository;
 use resource_service::{
-    HostLockState, IntentError, LocalUserKeys, ResourceHost, ResourceSession, StoreKeyProtection,
+    HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
+    IntentError, LocalUserKeys, StartupError, StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -127,14 +128,16 @@ fn isolated_provider_worker() {
     let password = password();
     let provider = Provider::start(&connection, &root, &password, 0);
     let database = root.join("repository.sqlite");
-    let SqliteInstallation::Unformatted(mut reservation) =
-        SqliteRepository::discover(&database).unwrap()
-    else {
-        panic!("explicit first creation requires an unformatted namespace")
-    };
-    assert_eq!(reservation.installation_id(), Ok(None));
-    reservation.bind_installation(STORE).unwrap();
-    assert_eq!(reservation.installation_id(), Ok(Some(STORE)));
+    let mut startup = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    );
+    assert_eq!(
+        startup.inspect(),
+        Ok(InstallationStartupState::CreationRequired)
+    );
+    assert_eq!(startup.begin_creation(&mut Entropy(0x41)), Ok(STORE));
     let output = Command::new("dbus-run-session")
         .arg("--")
         .arg(std::env::current_exe().unwrap())
@@ -173,30 +176,49 @@ fn isolated_provider_worker() {
     // The application dies after the provider accepted the key, without
     // delivering the result or running its D-Bus lease destructor.
     run_worker("linux::tests::provision_exit_worker");
-    let protected = host
-        .provision(STORE, NONINTERACTIVE, &mut NeverEntropy)
+    let request = startup.begin_key_request().unwrap();
+    assert_eq!(request.action(), InstallationKeyAction::Provision);
+    let protected = request
+        .resolve(&mut host, NONINTERACTIVE, &mut NeverEntropy)
         .unwrap();
     assert_eq!(protected.store_id(), STORE);
     assert_eq!(protected.protection(), StoreKeyProtection::SystemSoftware);
 
     assert!(!database.try_exists().unwrap());
-    let failure =
-        ResourceSession::prepare_protected_creation(reservation.finish().unwrap(), protected)
-            .finish(&mut InitialCiphertexts {
-                remaining: 2,
-                entropy: Entropy(0x80),
-            })
-            .err()
-            .unwrap();
+    startup
+        .complete_key_request(request, Ok(protected))
+        .unwrap();
+    let failure = startup
+        .finish(&mut InitialCiphertexts {
+            remaining: 2,
+            entropy: Entropy(0x80),
+        })
+        .err()
+        .unwrap();
     assert_eq!(
         failure.error(),
-        &IntentError::Rule(RuleError::Crypto(CryptoError::EntropyUnavailable))
+        &StartupError::Session(IntentError::Rule(RuleError::Crypto(
+            CryptoError::EntropyUnavailable
+        )))
     );
     assert!(matches!(
         SqliteRepository::open(&database),
         Err(RepositoryError::Busy)
     ));
-    let mut session = failure.into_creation().finish(&mut Entropy(0x82)).unwrap();
+    drop(failure.into_startup().finish(&mut Entropy(0x82)).unwrap());
+    // The initial handoff can survive before user onboarding. Continue only
+    // the authenticated pristine session, never recreate missing records.
+    let mut startup = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    );
+    let request = startup.begin_initial_setup_request().unwrap();
+    assert_eq!(request.action(), InstallationKeyAction::Unseal);
+    let result = request.resolve(&mut host, NONINTERACTIVE, &mut NeverEntropy);
+    startup.complete_key_request(request, result).unwrap();
+    let mut resource = startup.finish(&mut Entropy(0x84)).unwrap();
+    let session = resource.session_mut().unwrap();
     let root_key = RecoveryPhrase::generate(&mut Entropy(10)).unwrap();
     let signing = DeviceSigningKey::generate(&mut Entropy(11)).unwrap();
     let management =
@@ -252,7 +274,6 @@ fn isolated_provider_worker() {
         private_seed(&management),
     ];
     drop((root_key, signing, receiving, management));
-    let mut resource = ResourceHost::from_session(session);
     assert_eq!(resource.lock(), Ok(HostLockState::Locked));
     // A resource lock must not lock a system collection shared by other apps.
     {
@@ -376,15 +397,36 @@ fn isolated_provider_worker() {
         ],
     );
     let provider = Provider::start(&connection, &root, &password, 1);
-    let SqliteInstallation::Existing(mut opening) = SqliteRepository::discover(&database).unwrap()
-    else {
-        panic!("an existing installation must never be reinitialized")
-    };
-    let store = opening.installation_id().unwrap().unwrap();
-    assert_eq!(store, STORE);
-    let protected = host.unseal(store, NONINTERACTIVE).unwrap();
-    let repository = opening.finish().unwrap();
-    let mut resource = ResourceHost::new(repository, store);
+    let mut startup = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    );
+    assert_eq!(
+        startup.inspect(),
+        Ok(InstallationStartupState::Existing { store: STORE })
+    );
+    let request = startup.begin_initial_setup_request().unwrap();
+    let result = request.resolve(&mut host, NONINTERACTIVE, &mut NeverEntropy);
+    startup.complete_key_request(request, result).unwrap();
+    let failure = startup.finish(&mut NeverEntropy).err().unwrap();
+    assert_eq!(
+        failure.error(),
+        &StartupError::Session(IntentError::InvalidStore)
+    );
+    assert!(matches!(
+        SqliteRepository::open(&database),
+        Err(RepositoryError::Busy)
+    ));
+    drop(failure);
+    let startup = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    );
+    let mut resource = startup.finish(&mut NeverEntropy).unwrap();
+    assert_eq!(resource.lock_state(), HostLockState::Locked);
+    let protected = host.unseal(resource.store_id(), NONINTERACTIVE).unwrap();
     let attempt = resource.begin_unlock(subject).unwrap();
     resource
         .complete_protected_local_unlock(attempt, protected, &mut Entropy(0xc0))

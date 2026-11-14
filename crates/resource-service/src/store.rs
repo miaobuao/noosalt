@@ -100,7 +100,7 @@ impl<R: Repository> EncryptedStore<R> {
             ),
             &record.value,
         )?;
-        if plaintext.as_bytes() != Self::store_check(self.store) {
+        if plaintext.as_bytes() != store_check(self.store) {
             return Err(IntentError::InvalidStore);
         }
         self.remember(
@@ -359,13 +359,24 @@ impl<R: Repository> EncryptedStore<R> {
             purpose,
         }
     }
+}
 
-    fn store_check(store: LocalStoreId) -> Vec<u8> {
-        let mut encoder = Encoder::default();
-        encoder.array(3);
-        SchemaVersion.encode(&mut encoder);
-        encoder.bytes(b"resource-local-store-check-v1");
-        store.encode(&mut encoder);
-        encoder.into_bytes()
+fn store_check(store: LocalStoreId) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    encoder.array(3);
+    SchemaVersion.encode(&mut encoder);
+    encoder.bytes(b"resource-local-store-check-v1");
+    store.encode(&mut encoder);
+    encoder.into_bytes()
+}
+
+impl<R: resource_core::repository::InstallationRepository> EncryptedStore<R> {
+    pub(crate) fn publish_startup_completion(
+        &mut self,
+        plan: resource_types::LocalBootstrapPlanId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        self.repository.complete_bootstrap(self.store, plan)?;
+        Ok(())
     }
 }

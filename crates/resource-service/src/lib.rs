@@ -16,6 +16,7 @@ mod private_keys;
 mod reading;
 mod secrets;
 mod session;
+mod startup;
 mod store;
 mod work;
 
@@ -40,6 +41,10 @@ pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use resource_core::files::FileContentRef;
 pub use secrets::PhaseSecretStatus;
 pub use session::{LocalUserKeys, ResourceSession};
+pub use startup::{
+    InstallationKeyAction, InstallationKeyRequest, InstallationStartup, InstallationStartupFailure,
+    InstallationStartupState, StartupError,
+};
 pub use store::{SessionCreation, SessionCreationFailure, SessionCreationPlan};
 pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,

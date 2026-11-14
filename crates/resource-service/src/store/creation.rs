@@ -6,7 +6,7 @@ use resource_types::codec::WireValue;
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{LocalRecordId, LocalStoreId};
 
-use super::{EncryptedStore, STORE_CHECK};
+use super::{EncryptedStore, STORE_CHECK, store_check};
 use crate::journal::{FRONTIER_LOCATOR, SessionFrontier};
 use crate::{IntentError, ResourceSession};
 
@@ -153,7 +153,7 @@ impl<R: Repository> SessionCreation<R> {
             (
                 STORE_CHECK,
                 LocalRecordPurpose::StoreCheck,
-                EncryptedStore::<R>::store_check(self.store.store),
+                store_check(self.store.store),
             ),
             (
                 frontier,

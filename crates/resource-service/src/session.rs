@@ -527,3 +527,13 @@ impl<R: Repository> ResourceSession<R> {
         self.store.into_repository()
     }
 }
+
+impl<R: resource_core::repository::InstallationRepository> ResourceSession<R> {
+    pub(crate) fn publish_startup_completion(
+        &mut self,
+        plan: resource_types::LocalBootstrapPlanId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        self.store.publish_startup_completion(plan)
+    }
+}

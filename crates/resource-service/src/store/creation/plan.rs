@@ -47,6 +47,33 @@ impl WireValue for SessionCreationPlan {
 }
 
 impl<R: Repository> SessionCreation<R> {
+    pub(crate) fn resume_committed(
+        repository: R,
+        key: crate::ProtectedStoreKey,
+        plan: SessionCreationPlan,
+    ) -> Result<Self, Box<SessionCreationFailure<R>>> {
+        let mut creation = Self::resume(repository, key.store_id(), key.into_key(), plan)?;
+        // The durable handoff already happened. Missing records can no longer
+        // be an uncommitted outcome; reuse reconciliation but forbid all writes.
+        creation.state = CreationState::Committed;
+        Ok(creation)
+    }
+
+    pub(crate) fn canonical_plan_length() -> usize {
+        let store = LocalStoreId::from_bytes([0; 32]);
+        let record = |plaintext: Vec<u8>| EncryptedLocalRecordV1 {
+            nonce: resource_types::cipher::ObjectNonce::from_bytes([0; 24]),
+            ciphertext: vec![0; plaintext.len() + 16],
+        };
+        SessionCreationPlan {
+            store,
+            check: record(store_check(store)),
+            frontier: record(SessionFrontier::default().to_canonical_bytes()),
+        }
+        .to_canonical_bytes()
+        .len()
+    }
+
     /// Prepare without repository IO. Entropy failure keeps the original
     /// ciphertext prefix. Repeated preparation reuses exactly the same plan.
     /// A commit attempt ends this boundary: retain the already persisted plan
@@ -113,6 +140,16 @@ impl<R: Repository> SessionCreation<R> {
         // The same creation reconciliation must finish the repository barrier
         // and compare both original effects before considering any write.
         self.state = CreationState::Uncertain(RepositoryError::OutcomeUnknown);
+        Ok(())
+    }
+}
+
+impl<R: resource_core::repository::InstallationRepository> SessionCreation<R> {
+    pub(crate) fn persist_startup_plan(&mut self, plan: &[u8]) -> Result<(), IntentError> {
+        self.store
+            .repository
+            .save_bootstrap_plan(self.store.store, plan)?;
+        self.store.repository.prepare_database()?;
         Ok(())
     }
 }
