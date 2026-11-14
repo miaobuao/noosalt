@@ -1,7 +1,7 @@
 use super::*;
 
 use crate::FileRecoveryMaterialHost;
-use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal};
+use resource_core::authority::DomainGenesis;
 use resource_core::identity::{DeviceChanges, DeviceRegistration};
 use resource_core::repository::RepositoryError;
 use resource_core::{Appointment, Request, RuleError, SignedRequest};
@@ -11,9 +11,9 @@ use resource_crypto::{
 };
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
-    HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
-    IntentError, RecoveryMaterialAction, RecoveryMaterialHost, RecoverySetupRequest, StartupError,
-    StoreKeyProtection,
+    DomainRotationIntent, HostLockState, InstallationKeyAction, InstallationStartup,
+    InstallationStartupState, IntentError, RecoveryMaterialAction, RecoveryMaterialHost,
+    RecoverySetupRequest, StartupError, StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -21,8 +21,8 @@ use resource_types::local::{
     LocalPrivateKeyId, LocalRecordBinding, LocalRecordPurpose, RecordRevision,
 };
 use resource_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, EndpointId, IdentityProfileId, IntentNonce,
-    LocalRecordId, OperationId, ProtocolProfileId,
+    AccessDomainId, CanonicalSet, EndpointId, IdentityProfileId, IntentNonce, LocalRecordId,
+    OperationId, ProtocolProfileId,
 };
 use std::process::Command;
 use zbus::blocking::{Proxy, fdo::DBusProxy};
@@ -395,9 +395,8 @@ fn isolated_provider_worker() {
             &mut Entropy(0xa0),
         )
         .unwrap();
-    let object_path = root.join("file-objects");
-    let mut objects = FileObjectRepository::create(&object_path, STORE).unwrap();
-    let (ready, crypto_binding, phase_secret, envelopes, file) = resource
+    let rotation = OperationId::from_bytes([0x62; 32]);
+    let (rotation_intent, rotation_status) = resource
         .with_local_device(|session, caller, signing| {
             let kernel = session.kernel()?;
             let identity = kernel.identity(subject.user)?;
@@ -424,57 +423,63 @@ fn isolated_provider_worker() {
                 signing,
             )?;
             session.issue_user_control_with_stored_key(caller, request, &mut Entropy(0xb0))?;
-            let prepared = session.prepare_key_distribution_with_stored_index(
+            let intent = DomainRotationIntent {
+                domain: DOMAIN,
+                base: session.kernel()?.authority(DOMAIN)?.current_control()?,
+                profile: PROFILE,
+                nonce: IntentNonce::from_bytes([2; 32]),
+                seal: CanonicalSet::new(vec![]),
+            };
+            let status = session.prepare_domain_rotation_with_stored_key(
                 caller,
-                DOMAIN,
-                PROFILE,
-                IntentNonce::from_bytes([2; 32]),
+                rotation,
+                intent.clone(),
                 &mut Entropy(0xb1),
             )?;
-            let authority = session.kernel()?.authority(DOMAIN)?;
-            let request = SignedRequest::sign(
-                Request {
-                    scope: ControlScope::Domain(DOMAIN),
-                    predecessor: authority.current_control()?,
-                    term: authority.manager()?.term,
-                    requester: session
-                        .kernel()?
-                        .identity(subject.user)?
-                        .current_device(subject.device)?
-                        .reference(),
-                    nonce: IntentNonce::from_bytes([3; 32]),
-                    action: DomainProposal {
-                        change: DomainChange::RotateSecret {
-                            distribution: Box::new(prepared.distribution().clone()),
-                        },
-                        seal: CanonicalSet::new(vec![]),
-                    },
-                },
-                signing,
-            )?;
-            let control = session.issue_domain_control_with_stored_key(
+            Ok((intent, status))
+        })
+        .unwrap();
+    resource.lock().unwrap();
+    drop(resource);
+    // Resume the exact device-signed preparation from the original encrypted
+    // session, not an in-memory distribution or a newly generated phase.
+    let mut resource = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    )
+    .finish(&mut NeverEntropy)
+    .unwrap();
+    let attempt = resource.begin_unlock(subject).unwrap();
+    resource
+        .complete_protected_local_unlock(
+            attempt,
+            host.unseal(STORE, KeyHostInteraction::UserInitiated)
+                .unwrap(),
+            &mut Entropy(0xa1),
+        )
+        .unwrap();
+    let object_path = root.join("file-objects");
+    let mut objects = FileObjectRepository::create(&object_path, STORE).unwrap();
+    let (ready, crypto_binding, phase_secret, envelopes, file) = resource
+        .with_local_device(|session, caller, signing| {
+            assert_eq!(
+                session.prepare_domain_rotation_with_stored_key(
+                    caller,
+                    rotation,
+                    rotation_intent,
+                    &mut NeverEntropy,
+                )?,
+                rotation_status
+            );
+            let ready = session.advance_domain_rotation_with_stored_keys(
                 caller,
-                request,
+                rotation,
                 &mut Entropy(0xb6),
             )?;
-            session.finish_domain(
-                DOMAIN,
-                DomainControlId::from_object_id(control.object_id()),
-                &mut Entropy(0xb9),
-            )?;
-            session.cache_current_phase_secret_with_stored_key(
-                caller,
-                DOMAIN,
-                &mut Entropy(0xbc),
-            )?;
-            session.cache_current_domain_index_key_with_stored_key(
-                caller,
-                DOMAIN,
-                &mut NeverEntropy,
-            )?;
-            let phase_secret = Zeroizing::new(*prepared.secret().expose_secret());
-            drop(prepared);
-            let ready = session.open_crypto_ready(caller, DOMAIN)?;
+            let handle = session.kernel()?.open_phase_secret_handle(caller, DOMAIN)?;
+            let phase_secret =
+                Zeroizing::new(*session.load_phase_secret(caller, &handle)?.expose_secret());
             let binding = session.crypto_ready_binding(&ready)?.clone();
             let envelopes = (
                 session.key_envelope(&ready, subject)?.clone(),

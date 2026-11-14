@@ -15,6 +15,7 @@ use crate::journal::{
 };
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
+use crate::rotation::DomainRotationIndex;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
@@ -27,6 +28,7 @@ mod objects;
 mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
+mod rotation;
 mod secrets;
 mod work;
 
@@ -38,6 +40,7 @@ pub struct ResourceSession<R: Repository> {
     retention: Retention,
     work: WorkIndex,
     user_setup: UserSetupState,
+    rotations: DomainRotationIndex,
     recovery_request: Option<Arc<()>>,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
@@ -169,6 +172,7 @@ impl<R: Repository> ResourceSession<R> {
             retention,
             work: WorkIndex::default(),
             user_setup: UserSetupState::default(),
+            rotations: DomainRotationIndex::default(),
             recovery_request: None,
             frontier: SessionFrontier::default(),
             pending: None,
@@ -302,7 +306,10 @@ impl<R: Repository> ResourceSession<R> {
         if checkpoint == self.frontier.checkpoint
             && writes.is_empty()
             && deferred.is_none()
-            && !matches!(event, SessionEvent::UserSetup(_))
+            && !matches!(
+                event,
+                SessionEvent::UserSetup(_) | SessionEvent::PrepareDomainRotation(_)
+            )
         {
             return Ok(());
         }
@@ -429,6 +436,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut retention = Retention::new(entropy)?;
         let mut work = WorkIndex::default();
         let mut user_setup = UserSetupState::default();
+        let mut rotations = DomainRotationIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
@@ -448,6 +456,7 @@ impl<R: Repository> ResourceSession<R> {
                 &mut retention,
                 &mut work,
                 &mut user_setup,
+                &mut rotations,
                 &self.store,
             )?;
             user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -487,6 +496,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut retention,
                     &mut work,
                     &mut user_setup,
+                    &mut rotations,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -506,6 +516,7 @@ impl<R: Repository> ResourceSession<R> {
         self.retention = retention;
         self.work = work;
         self.user_setup = user_setup;
+        self.rotations = rotations;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)

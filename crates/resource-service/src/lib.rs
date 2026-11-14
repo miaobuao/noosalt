@@ -18,6 +18,7 @@ mod operation;
 mod private_keys;
 mod reading;
 mod recovery_target;
+mod rotation;
 mod secrets;
 mod session;
 mod startup;
@@ -51,6 +52,7 @@ pub use recovery_target::{
     RecoverySetupRequest,
 };
 pub use resource_core::files::FileContentRef;
+pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;
 pub use session::{LocalUserKeys, ResourceSession};
 pub use startup::{

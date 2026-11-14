@@ -5,7 +5,7 @@ use resource_types::{AccessDomainId, ManagementKeyId, ObjectId};
 use super::{Caller, Kernel};
 use crate::authority::{DomainChange, DomainProposal};
 use crate::identity::{DeviceChanges, VerifiedDevice};
-use crate::{ControlRecord, DeviceRef, Request, RuleError, SignedRequest};
+use crate::{ControlRecord, DeviceRef, Request, RuleError, SignedRequest, Subject};
 
 pub(super) struct ControlDevices {
     pub requester: VerifiedDevice,
@@ -46,7 +46,7 @@ impl Kernel {
         request: SignedRequest<DomainProposal>,
         signer: &impl ManagementSigner,
     ) -> Result<ControlRecord<DomainProposal>, RuleError> {
-        let ControlScope::Domain(domain) = request.body.scope else {
+        let ControlScope::Domain(_) = request.body.scope else {
             return Err(RuleError::WrongScope);
         };
         let host = self.management_host(
@@ -56,9 +56,41 @@ impl Kernel {
             request.body.term,
             signer,
         )?;
+        self.validate_domain_control_preparation(&request, host)?;
+        ControlRecord::sign(request, host, signer)
+    }
+
+    /// Reverify a private request at its original local journal frontier. This
+    /// restores no Caller, management signature, seal or output capability.
+    pub fn check_domain_control_preparation(
+        &self,
+        subject: Subject,
+        request: &SignedRequest<DomainProposal>,
+    ) -> Result<(), RuleError> {
+        if self.locked {
+            return Err(RuleError::Locked);
+        }
+        let host = self.current_subject(subject)?.reference();
+        self.management_key_at_frontier(
+            subject,
+            request.body.scope,
+            request.body.predecessor_id(),
+            request.body.term,
+        )?;
+        self.validate_domain_control_preparation(request, host)
+    }
+
+    fn validate_domain_control_preparation(
+        &self,
+        request: &SignedRequest<DomainProposal>,
+        host: DeviceRef,
+    ) -> Result<(), RuleError> {
+        let ControlScope::Domain(domain) = request.body.scope else {
+            return Err(RuleError::WrongScope);
+        };
         let devices = self.domain_control_devices(domain, &request.body, host)?;
         self.authority(domain)?.validate_control_request(
-            &request,
+            request,
             host,
             &devices.requester,
             &devices.host,
@@ -69,7 +101,7 @@ impl Kernel {
             // local signature must use every recipient frontier known now.
             self.require_current_recipients(&distribution.plan)?;
         }
-        ControlRecord::sign(request, host, signer)
+        Ok(())
     }
 
     pub(super) fn domain_control_devices(
@@ -126,6 +158,16 @@ impl Kernel {
         term: u64,
     ) -> Result<ManagementKeyId, RuleError> {
         self.check_caller(caller)?;
+        self.management_key_at_frontier(caller.subject, scope, predecessor, term)
+    }
+
+    fn management_key_at_frontier(
+        &self,
+        subject: Subject,
+        scope: ControlScope,
+        predecessor: ObjectId,
+        term: u64,
+    ) -> Result<ManagementKeyId, RuleError> {
         let (frontier, appointment) = match scope {
             ControlScope::User(user) => {
                 let identity = self.identity(user)?;
@@ -145,7 +187,7 @@ impl Kernel {
         if term != appointment.term {
             return Err(RuleError::WrongTerm);
         }
-        if appointment.host != caller.subject {
+        if appointment.host != subject {
             return Err(RuleError::NotAuthorized);
         }
         Ok(appointment.public_key)

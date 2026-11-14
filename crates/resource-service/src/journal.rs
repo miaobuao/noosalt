@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use resource_core::files::{OpenedResourceFact, ResourceMetadata, SignedResourceFact};
 use resource_core::repository::{RecordWrite, Repository};
@@ -15,6 +16,7 @@ use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
+use crate::rotation::{DomainRotationIndex, PreparedDomainRotation};
 use crate::secrets::PhaseSecretObservation;
 use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
@@ -85,6 +87,7 @@ pub(crate) enum SessionEvent {
     CachePrivateKey(PrivateKeyBinding),
     PrepareFileCandidate(SignedResourceFact),
     UserSetup(UserSetupEvent),
+    PrepareDomainRotation(Arc<PreparedDomainRotation>),
 }
 
 impl SessionEvent {
@@ -114,6 +117,7 @@ impl SessionEvent {
         retention: &mut Retention,
         work: &mut WorkIndex,
         user_setup: &mut UserSetupState,
+        rotations: &mut DomainRotationIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -168,6 +172,9 @@ impl SessionEvent {
             Self::PrepareFileCandidate(fact) => kernel
                 .replay_file_preparation(&crate::facts::open_original(kernel, store, fact)?)?,
             Self::UserSetup(event) => user_setup.apply(*event, kernel)?,
+            Self::PrepareDomainRotation(preparation) => {
+                rotations.record(preparation, kernel)?;
+            }
         }
         Ok(())
     }
@@ -229,6 +236,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(12);
                 event.encode(encoder);
             }
+            Self::PrepareDomainRotation(preparation) => {
+                encoder.unsigned(13);
+                preparation.encode(encoder);
+            }
         }
     }
 
@@ -254,6 +265,9 @@ impl WireValue for SessionEvent {
                 decoder,
             )?)),
             12 => Ok(Self::UserSetup(UserSetupEvent::decode(decoder)?)),
+            13 => Ok(Self::PrepareDomainRotation(Arc::new(
+                PreparedDomainRotation::decode(decoder)?,
+            ))),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
