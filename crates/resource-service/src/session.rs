@@ -399,6 +399,8 @@ impl<R: Repository> ResourceSession<R> {
         ];
         writes.extend(pending.writes.clone());
         self.store.commit(writes)?;
+        self.user_setup
+            .observe_local_initialization(&entry, &self.store)?;
         self.frontier = frontier;
         self.pending = None;
         self.blocked = false;
@@ -448,6 +450,7 @@ impl<R: Repository> ResourceSession<R> {
                 &mut user_setup,
                 &self.store,
             )?;
+            user_setup.observe_local_initialization(&entry, &self.store)?;
             // Later metadata may need this immutable material. Confirm its
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;

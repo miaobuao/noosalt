@@ -238,15 +238,23 @@ impl<R: Repository> ResourceHost<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<Caller, HostError> {
         self.complete_unlock_with(attempt, key, entropy, |session, subject| {
-            let signing = session.local_device_key(subject)?;
-            let kernel = session.kernel()?;
-            let caller = kernel.authenticate(subject, &signing)?;
-            let reference = kernel
-                .identity(subject.user)?
-                .current_device(subject.device)?
-                .reference();
-            Ok((caller, Some(HostDevice { reference, signing })))
+            let (caller, device) = Self::restore_local_device(session, subject)?;
+            Ok((caller, Some(device)))
         })
+    }
+
+    fn restore_local_device(
+        session: &ResourceSession<R>,
+        subject: Subject,
+    ) -> Result<(Caller, HostDevice), IntentError> {
+        let signing = session.local_device_key(subject)?;
+        let kernel = session.kernel()?;
+        let caller = kernel.authenticate(subject, &signing)?;
+        let reference = kernel
+            .identity(subject.user)?
+            .current_device(subject.device)?
+            .reference();
+        Ok((caller, HostDevice { reference, signing }))
     }
 
     /// Accept an installation-bound platform result through the same one-shot

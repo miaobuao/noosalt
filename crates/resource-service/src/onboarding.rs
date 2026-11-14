@@ -1,13 +1,17 @@
 use std::sync::Arc;
 
-use resource_core::{ControlCheckpoint, Kernel};
-use resource_crypto::EntropySource;
-use resource_types::LocalStoreId;
+use resource_core::repository::Repository;
+use resource_core::{ControlCheckpoint, ControlTransition, Kernel, Subject};
+use resource_crypto::{EntropySource, RecoveryMaterialBinding};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::local::{LocalPrivateKeyId, RecordRevision};
+use resource_types::{LocalStoreId, UserControlId};
 
+use crate::journal::{SessionEntry, SessionEvent};
+use crate::store::EncryptedStore;
 use crate::{
-    IntentError, KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost,
-    RecoveryMaterialReceipt, RecoverySetupRequest,
+    IntentError, KeyHostInteraction, PrivateKeyBinding, RecoveryMaterial, RecoveryMaterialError,
+    RecoveryMaterialHost, RecoveryMaterialReceipt, RecoverySetupRequest,
 };
 
 /// Durable progress of the first user's recovery ceremony, not an identity,
@@ -16,6 +20,15 @@ use crate::{
 pub struct UserSetupStatus {
     pub request: RecoverySetupRequest,
     pub material: Option<RecoveryMaterialReceipt>,
+    pub identity: Option<UserSetupIdentity>,
+}
+
+/// Derived from the original genesis/three-key transaction, never a separately
+/// asserted completion record or proof of current device qualification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserSetupIdentity {
+    pub subject: Subject,
+    pub genesis: UserControlId,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +113,7 @@ impl UserSetupState {
                 self.status = Some(UserSetupStatus {
                     request,
                     material: None,
+                    identity: None,
                 });
             }
             UserSetupEvent::MaterialRecorded(receipt) => {
@@ -114,6 +128,68 @@ impl UserSetupState {
             }
             _ => return Err(IntentError::InvalidUserSetup),
         }
+        Ok(())
+    }
+
+    pub fn observe_local_initialization(
+        &mut self,
+        entry: &SessionEntry,
+        store: &EncryptedStore<impl Repository>,
+    ) -> Result<(), IntentError> {
+        let Some(status) = self.status.as_mut() else {
+            return Ok(());
+        };
+        let Some(receipt) = status.material else {
+            return Ok(());
+        };
+        let SessionEvent::Control(ControlTransition::InitializeUser { genesis, .. }) = &entry.event
+        else {
+            return Ok(());
+        };
+        if receipt.material
+            != (RecoveryMaterialBinding {
+                user: genesis.user,
+                profile: genesis.profile,
+                public_key: genesis.recovery_public_key,
+            })
+        {
+            return Ok(());
+        }
+        let subject = genesis.device.subject;
+        let key = |key| PrivateKeyBinding { subject, key }.record_key(store);
+        let keys = [
+            key(LocalPrivateKeyId::DeviceSigning(subject.device))?,
+            key(LocalPrivateKeyId::Receiving(
+                genesis.device.receiving_public_key,
+            ))?,
+            key(LocalPrivateKeyId::Management {
+                scope: genesis.manager.scope,
+                key: genesis.manager.public_key,
+            })?,
+        ];
+        if !keys.iter().any(|key| entry.effects.contains_key(key)) {
+            // Observing a remote genesis or later caching independent keys
+            // cannot manufacture a local initialization handoff.
+            return Ok(());
+        }
+        if keys.iter().any(|key| {
+            !entry
+                .effects
+                .get(key)
+                .is_some_and(|(revision, _)| *revision == RecordRevision::FIRST)
+        }) {
+            return Err(IntentError::InvalidUserSetup);
+        }
+        let identity = UserSetupIdentity {
+            subject,
+            genesis: genesis.id(),
+        };
+        if status.identity.is_some_and(|known| known != identity) {
+            return Err(IntentError::InvalidUserSetup);
+        }
+        // The caller confirms all original ciphertext effects before exposing
+        // this projection. No private key, root, or runtime Caller is retained.
+        status.identity = Some(identity);
         Ok(())
     }
 }

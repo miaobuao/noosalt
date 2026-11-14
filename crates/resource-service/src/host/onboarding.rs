@@ -1,8 +1,8 @@
 use super::*;
 use crate::UserSetupStatus;
 
-/// Explicitly continue an already recorded initial recovery ceremony. This
-/// request grants no member Caller and cannot reopen an initialized identity.
+/// Explicitly continue a recorded initial recovery ceremony or its original
+/// local-identity handoff. The request itself grants no member Caller.
 ///
 /// ```compile_fail
 /// use resource_service::UserSetupUnlockAttempt;
@@ -48,8 +48,9 @@ impl<R: Repository> ResourceHost<R> {
     }
 
     /// Reuse the ordinary storage replay and failure ownership path, then
-    /// require the original pre-identity setup. This returns workflow data,
-    /// never an authenticated device, recovery root or membership capability.
+    /// require the original setup. A committed local identity must pass the
+    /// same current-device proof as normal unlock; its old workflow status
+    /// never overrides retirement. No root is reopened for identity handoff.
     pub fn complete_protected_user_setup_unlock(
         &mut self,
         attempt: UserSetupUnlockAttempt,
@@ -62,7 +63,17 @@ impl<R: Repository> ResourceHost<R> {
             return Err(HostError::KeyHost(KeyHostError::WrongStore));
         }
         self.complete_open_with(key.into_key(), entropy, |session| {
-            Ok((session.resumable_user_setup()?, None))
+            let status = session
+                .user_setup_status()?
+                .ok_or(IntentError::InvalidUserSetup)?;
+            let device = match status.identity {
+                Some(identity) => Some(Self::restore_local_device(session, identity.subject)?.1),
+                None => {
+                    session.resumable_user_setup()?;
+                    None
+                }
+            };
+            Ok((status, device))
         })
     }
 }

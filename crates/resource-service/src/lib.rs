@@ -41,7 +41,9 @@ pub use intent::FileWriteIntent;
 pub use keyhost::{
     KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
 };
-pub use onboarding::{RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupStatus};
+pub use onboarding::{
+    RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupIdentity, UserSetupStatus,
+};
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use recovery_target::{

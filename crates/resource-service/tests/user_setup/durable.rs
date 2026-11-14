@@ -13,7 +13,7 @@ fn assert_writer_owned(path: &Path) {
 }
 
 #[test]
-fn abrupt_request_and_receipt_commits_preserve_only_the_original_encrypted_progress_and_writer() {
+fn abrupt_setup_and_identity_commits_preserve_only_the_original_encrypted_progress_and_writer() {
     let card = RecoveryCard::generate(
         setup_request().operation,
         IDENTITY_PROFILE,
@@ -22,7 +22,13 @@ fn abrupt_request_and_receipt_commits_preserve_only_the_original_encrypted_progr
     .unwrap();
     let words = card.phrase().expose_words();
     let receipt = RecoveryMaterial::from_persisted_card(TARGET, card).receipt();
-    for commit in 1..=2 {
+    let alice = Actor::new(10);
+    let identity = UserSetupIdentity {
+        subject: alice.subject,
+        genesis: alice.genesis.id(),
+    };
+    drop(alice);
+    for commit in 1..=3 {
         for after in [false, true] {
             let scratch = Scratch::new("user-setup");
             let database = scratch.0.join("repository.sqlite");
@@ -72,20 +78,32 @@ fn abrupt_request_and_receipt_commits_preserve_only_the_original_encrypted_progr
             } else {
                 let status = result.unwrap();
                 assert_eq!(status.request, setup_request());
-                assert_eq!(status.material, (commit == 2 && after).then_some(receipt));
-                let request = host
-                    .session_mut()
-                    .unwrap()
-                    .begin_recovery_material_request()
-                    .unwrap();
                 assert_eq!(
-                    request.action(),
-                    if status.material.is_some() {
-                        RecoveryMaterialAction::Read
-                    } else {
-                        RecoveryMaterialAction::Provision
-                    }
+                    status.material,
+                    (commit > 2 || (commit == 2 && after)).then_some(receipt)
                 );
+                assert_eq!(status.identity, (commit == 3 && after).then_some(identity));
+                if status.identity.is_some() {
+                    host.with_local_device(|session, caller, _| {
+                        assert_eq!(session.kernel()?.caller_subject(caller)?, identity.subject);
+                        Ok(())
+                    })
+                    .unwrap();
+                } else {
+                    let request = host
+                        .session_mut()
+                        .unwrap()
+                        .begin_recovery_material_request()
+                        .unwrap();
+                    assert_eq!(
+                        request.action(),
+                        if status.material.is_some() {
+                            RecoveryMaterialAction::Read
+                        } else {
+                            RecoveryMaterialAction::Provision
+                        }
+                    );
+                }
             }
             assert_writer_owned(&database);
             assert_no_secrets(&scratch.0, &[words.as_str().as_bytes(), &[0x42; 32]]);
@@ -115,8 +133,9 @@ fn user_setup_exit_worker() {
     let mut cards = CardHost::default();
     let request = session.begin_recovery_material_request().unwrap();
     let result = request.resolve(&mut cards, USER, &mut Entropy(10));
-    session
+    let material = session
         .complete_recovery_material_request(request, result, &mut Entropy(0x91))
         .unwrap();
+    initialize(&mut session, &Actor::new(10), &material, &mut Entropy(0xa0)).unwrap();
     panic!("missing exit seam");
 }

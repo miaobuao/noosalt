@@ -2,16 +2,19 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
+use resource_core::{ControlTransition, RuleError};
 use resource_crypto::{
     EntropySource, EntropyUnavailable, RecoveryMaterialBinding, RecoveryMaterialCheck,
 };
 use resource_identity::{RecoveryCard, RecoveryCardBytes};
 use resource_service::{
     HostError, HostLockState, IntentError, KeyHostError, KeyHostInteraction, LocalUserKeys,
-    ProtectedStoreKey, RecoveryMaterial, RecoveryMaterialAction, RecoveryMaterialError,
-    RecoveryMaterialHost, RecoveryMaterialReceipt, RecoverySetupRequest, ResourceHost,
-    ResourceSession,
+    PrivateKeyBinding, ProtectedStoreKey, RecoveryMaterial, RecoveryMaterialAction,
+    RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt, RecoverySetupRequest,
+    ResourceHost, ResourceSession, UserSetupIdentity,
 };
+use resource_types::codec::WireValue;
+use resource_types::local::{LocalPrivateKeyId, LocalRecordPurpose};
 use resource_types::{LocalRecordId, LocalStoreId, OperationId, RecoveryTargetId};
 
 mod support;
@@ -245,17 +248,30 @@ fn setup_records_approval_before_root_io_and_cold_resume_only_reads_the_exact_or
         Err(IntentError::StaleRecoveryRequest)
     ));
     assert_eq!(h.calls.get(), calls);
+    let identity = UserSetupIdentity {
+        subject: alice.subject,
+        genesis: alice.genesis.id(),
+    };
+    assert_eq!(
+        session.user_setup_status().unwrap().unwrap().identity,
+        Some(identity)
+    );
     assert_eq!(host.lock(), Ok(HostLockState::Locked));
     let attempt = host.begin_user_setup_unlock().unwrap();
-    assert_eq!(
-        host.complete_protected_user_setup_unlock(
+    let status = host
+        .complete_protected_user_setup_unlock(
             attempt,
             ProtectedStoreKey::system_software(STORE, store_key()),
-            &mut Entropy(0xb0)
-        ),
-        Err(HostError::Session(IntentError::InvalidUserSetup))
-    );
-    assert_eq!(host.lock_state(), HostLockState::Locked);
+            &mut Entropy(0xb0),
+        )
+        .unwrap();
+    assert_eq!(status.identity, Some(identity));
+    host.with_local_device(|session, caller, _| {
+        assert_eq!(session.kernel()?.caller_subject(caller)?, identity.subject);
+        Ok(())
+    })
+    .unwrap();
+    host.lock().unwrap();
     let attempt = host.begin_unlock(alice.subject).unwrap();
     host.complete_protected_local_unlock(
         attempt,
@@ -263,6 +279,268 @@ fn setup_records_approval_before_root_io_and_cold_resume_only_reads_the_exact_or
         &mut Entropy(0xb1),
     )
     .unwrap();
+}
+
+fn setup_material<R: Repository>(session: &mut ResourceSession<R>) -> RecoveryMaterial {
+    session
+        .begin_user_setup(setup_request(), &mut Entropy(0x90))
+        .unwrap();
+    let mut cards = CardHost::default();
+    let request = session.begin_recovery_material_request().unwrap();
+    let result = request.resolve(&mut cards, USER, &mut Entropy(10));
+    session
+        .complete_recovery_material_request(request, result, &mut Entropy(0x91))
+        .unwrap()
+}
+
+fn initialize<R: Repository>(
+    session: &mut ResourceSession<R>,
+    alice: &Actor,
+    material: &RecoveryMaterial,
+    entropy: &mut impl EntropySource,
+) -> Result<(), IntentError> {
+    let check =
+        RecoveryMaterialCheck::new(material.receipt().material, &mut Entropy(0xa0)).unwrap();
+    let proof = material
+        .card()
+        .phrase()
+        .verify_recovery_material(&check)
+        .unwrap();
+    session.initialize_user_with_keys(
+        &alice.genesis,
+        alice.subject.user,
+        IDENTITY_PROFILE,
+        LocalUserKeys {
+            signing: &alice.device,
+            receiving: &alice.receiving,
+            management: &alice.manager,
+        },
+        &proof,
+        entropy,
+    )?;
+    Ok(())
+}
+
+fn private_key_records(alice: &Actor) -> [LocalRecordId; 3] {
+    [
+        LocalPrivateKeyId::DeviceSigning(alice.subject.device),
+        LocalPrivateKeyId::Receiving(alice.genesis.device.receiving_public_key),
+        LocalPrivateKeyId::Management {
+            scope: alice.genesis.manager.scope,
+            key: alice.genesis.manager.public_key,
+        },
+    ]
+    .map(|key| {
+        store_key().record_id(
+            STORE,
+            LocalRecordPurpose::SoftwarePrivateKey,
+            &PrivateKeyBinding {
+                subject: alice.subject,
+                key,
+            }
+            .to_canonical_bytes(),
+        )
+    })
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn original_identity_transaction_recovers_the_handoff_at_every_seam_without_a_separate_completion_write()
+ {
+    for failure in 0..7 {
+        let h = Harness::default();
+        let mut session = h.create();
+        let material = setup_material(&mut session);
+        let alice = Actor::new(10);
+        let identity = UserSetupIdentity {
+            subject: alice.subject,
+            genesis: alice.genesis.id(),
+        };
+        let before = h.repository.records.borrow().clone();
+        if failure >= 5 {
+            h.fault.set(Some(if failure == 5 {
+                Fault::BeforeCommit
+            } else {
+                Fault::AfterCommit
+            }));
+        }
+        assert!(
+            initialize(
+                &mut session,
+                &alice,
+                &material,
+                &mut FailAfter(if failure < 5 { failure } else { 5 })
+            )
+            .is_err()
+        );
+        let submitted = h.repository.records.borrow().clone();
+        if failure < 3 {
+            assert_eq!(submitted, before);
+            assert_eq!(session.user_setup_status().unwrap().unwrap().identity, None);
+            initialize(&mut session, &alice, &material, &mut Entropy(0xb0)).unwrap();
+        } else {
+            assert_eq!(
+                session.user_setup_status(),
+                Err(IntentError::RecoveryRequired)
+            );
+        }
+        drop((material, alice));
+        session.recover(&mut Entropy(0xb1)).unwrap();
+        assert_eq!(
+            session.user_setup_status().unwrap().unwrap().identity,
+            Some(identity)
+        );
+        assert_eq!(h.repository.records.borrow().len(), before.len() + 4);
+        if failure == 6 {
+            assert_eq!(*h.repository.records.borrow(), submitted);
+        }
+        let snapshot = h.repository.records.borrow().clone();
+        let mut host = ResourceHost::from_session(session);
+        assert_eq!(host.lock(), Ok(HostLockState::Locked));
+        let attempt = host.begin_user_setup_unlock().unwrap();
+        let status = host
+            .complete_protected_user_setup_unlock(
+                attempt,
+                ProtectedStoreKey::system_software(STORE, store_key()),
+                &mut Entropy(0xb2),
+            )
+            .unwrap();
+        assert_eq!(status.identity, Some(identity));
+        host.with_local_device(|session, caller, _| {
+            assert_eq!(session.kernel()?.caller_subject(caller)?, identity.subject);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*h.repository.records.borrow(), snapshot);
+        assert!(matches!(
+            host.session_mut()
+                .unwrap()
+                .begin_recovery_material_request(),
+            Err(IntentError::InvalidUserSetup)
+        ));
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn remote_genesis_or_orphan_keys_cannot_finish_handoff_and_an_old_handoff_cannot_override_retirement()
+ {
+    let alice = Actor::new(10);
+    let h = Harness::default();
+    let mut session = h.create();
+    let material = setup_material(&mut session);
+    let pending = h.repository.records.borrow().clone();
+    initialize(&mut session, &alice, &material, &mut Entropy(0xa0)).unwrap();
+    let keys =
+        private_key_records(&alice).map(|key| (key, h.repository.records.borrow()[&key].clone()));
+    drop(session);
+    *h.repository.records.borrow_mut() = pending;
+    let mut session =
+        ResourceSession::open(h.repository(), STORE, store_key(), &mut Entropy(0xa1)).unwrap();
+    session
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: Box::new(alice.genesis.clone()),
+                expected_user: alice.subject.user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut Entropy(0xa2),
+        )
+        .unwrap();
+    assert_eq!(session.user_setup_status().unwrap().unwrap().identity, None);
+    drop(session);
+    // Copy only the three opaque key rows, not the local initialization entry.
+    // A normal remote observation plus valid AEAD material is still not it.
+    for (key, row) in keys {
+        assert!(h.repository.records.borrow_mut().insert(key, row).is_none());
+    }
+    let snapshot = h.repository.records.borrow().clone();
+    let mut host = ResourceHost::new(h.repository(), STORE);
+    let attempt = host.begin_user_setup_unlock().unwrap();
+    assert_eq!(
+        host.complete_protected_user_setup_unlock(
+            attempt,
+            ProtectedStoreKey::system_software(STORE, store_key()),
+            &mut Entropy(0xa3)
+        ),
+        Err(HostError::Session(IntentError::InvalidUserSetup))
+    );
+    assert_eq!(*h.repository.records.borrow(), snapshot);
+
+    let h = Harness::default();
+    let mut session = h.create();
+    let material = setup_material(&mut session);
+    initialize(&mut session, &alice, &material, &mut Entropy(0xb0)).unwrap();
+    let original = h.repository.records.borrow().clone();
+    drop(session);
+    for missing in private_key_records(&alice) {
+        h.repository.records.borrow_mut().remove(&missing);
+        let mut host = ResourceHost::new(h.repository(), STORE);
+        let attempt = host.begin_user_setup_unlock().unwrap();
+        assert!(
+            host.complete_protected_user_setup_unlock(
+                attempt,
+                ProtectedStoreKey::system_software(STORE, store_key()),
+                &mut Entropy(0xb1)
+            )
+            .is_err()
+        );
+        assert_eq!(host.lock_state(), HostLockState::Locked);
+        drop(host);
+        *h.repository.records.borrow_mut() = original.clone();
+    }
+    let mut session =
+        ResourceSession::open(h.repository(), STORE, store_key(), &mut Entropy(0xb2)).unwrap();
+    let next = resource_crypto::DeviceSigningKey::generate(&mut Entropy(0x60)).unwrap();
+    let subject = resource_core::Subject {
+        user: alice.subject.user,
+        device: resource_crypto::DeviceSigner::device_id(&next),
+    };
+    let manager = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::User(subject.user),
+        &mut Entropy(0x61),
+    )
+    .unwrap();
+    let record = user_record(
+        &alice,
+        alice.genesis.id(),
+        resource_core::identity::DeviceChanges {
+            enroll: vec![
+                resource_core::identity::DeviceRegistration::sign(
+                    subject.user,
+                    resource_types::EndpointId::from_bytes([0x62; 32]),
+                    [0x63; 32],
+                    &next,
+                )
+                .unwrap(),
+            ],
+            retire: resource_types::CanonicalSet::new(vec![alice.subject.device]),
+            next_manager: Some(resource_core::Appointment::new(1, subject, &manager).unwrap()),
+        },
+        1,
+    );
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(record)),
+            &mut Entropy(0xb1),
+        )
+        .unwrap();
+    drop((material, session));
+    let snapshot = h.repository.records.borrow().clone();
+    let mut host = ResourceHost::new(h.repository(), STORE);
+    let attempt = host.begin_user_setup_unlock().unwrap();
+    assert_eq!(
+        host.complete_protected_user_setup_unlock(
+            attempt,
+            ProtectedStoreKey::system_software(STORE, store_key()),
+            &mut Entropy(0xb2)
+        ),
+        Err(HostError::Session(IntentError::Rule(
+            RuleError::DeviceRetired
+        )))
+    );
+    assert_eq!(host.lock_state(), HostLockState::Locked);
+    assert_eq!(*h.repository.records.borrow(), snapshot);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

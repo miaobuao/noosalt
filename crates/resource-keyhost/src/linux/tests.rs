@@ -13,7 +13,7 @@ use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
     HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
     IntentError, LocalUserKeys, RecoveryMaterialAction, RecoveryMaterialHost, RecoverySetupRequest,
-    StartupError, StoreKeyProtection,
+    StartupError, StoreKeyProtection, UserSetupIdentity,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -350,14 +350,9 @@ fn isolated_provider_worker() {
             &mut Entropy(0x90),
         )
         .unwrap();
-    let caller = session
-        .kernel()
-        .unwrap()
-        .authenticate(subject, &signing)
-        .unwrap();
-    let reference = session
-        .kernel()
-        .unwrap()
+    let kernel = session.kernel().unwrap();
+    let caller = kernel.authenticate(subject, &signing).unwrap();
+    let reference = kernel
         .identity(subject.user)
         .unwrap()
         .current_device(subject.device)
@@ -366,22 +361,6 @@ fn isolated_provider_worker() {
     let domain_manager =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(14)).unwrap();
     let index = DomainIndexKey::generate(DOMAIN, &mut Entropy(15)).unwrap();
-    let domain = DomainGenesis::sign(
-        DOMAIN,
-        reference,
-        Appointment::new(0, subject, &domain_manager).unwrap(),
-        reference,
-        index.commitment(),
-        IntentNonce::from_bytes([0; 32]),
-        &signing,
-    )
-    .unwrap();
-    session
-        .create_domain_with_index(&caller, &domain, &index, &mut Entropy(0x96))
-        .unwrap();
-    session
-        .cache_local_private_key(&caller, &domain_manager, &mut Entropy(0x99))
-        .unwrap();
     let secrets = [
         private_seed(&signing),
         private_seed(&receiving),
@@ -389,7 +368,63 @@ fn isolated_provider_worker() {
         private_seed(&domain_manager),
         Zeroizing::new(*index.expose_secret()),
     ];
-    drop((signing, receiving, management, domain_manager, index));
+    drop((signing, receiving, management, resource));
+    let mut resource = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    )
+    .finish(&mut NeverEntropy)
+    .unwrap();
+    assert_eq!(resource.lock_state(), HostLockState::Locked);
+    let attempt = resource.begin_user_setup_unlock().unwrap();
+    let progress = resource
+        .complete_protected_user_setup_unlock(
+            attempt,
+            host.unseal(STORE, KeyHostInteraction::UserInitiated)
+                .unwrap(),
+            &mut Entropy(0x94),
+        )
+        .unwrap();
+    assert_eq!(progress.material, Some(receipt));
+    assert_eq!(
+        progress.identity,
+        Some(UserSetupIdentity {
+            subject,
+            genesis: genesis.id()
+        })
+    );
+    assert_eq!(
+        resource
+            .session()
+            .unwrap()
+            .kernel()
+            .unwrap()
+            .caller_subject(&caller),
+        Err(RuleError::StaleGeneration)
+    );
+    resource
+        .with_local_device(|session, caller, signing| {
+            let reference = session
+                .kernel()?
+                .identity(subject.user)?
+                .current_device(subject.device)?
+                .reference();
+            let domain = DomainGenesis::sign(
+                DOMAIN,
+                reference,
+                Appointment::new(0, subject, &domain_manager)?,
+                reference,
+                index.commitment(),
+                IntentNonce::from_bytes([0; 32]),
+                signing,
+            )?;
+            session.create_domain_with_index(caller, &domain, &index, &mut Entropy(0x96))?;
+            session.cache_local_private_key(caller, &domain_manager, &mut Entropy(0x99))?;
+            Ok(())
+        })
+        .unwrap();
+    drop((domain_manager, index));
     assert_eq!(resource.lock(), Ok(HostLockState::Locked));
     // A resource lock must not lock a system collection shared by other apps.
     {
