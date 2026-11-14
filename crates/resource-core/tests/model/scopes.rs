@@ -30,6 +30,7 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
     let (mut kernel, manager) = setup(&[&alice]);
     let fact = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&fact).unwrap();
+    let grant_seal = seal_index(&kernel, DOMAIN, vec![fact.id()].clone());
     let grant = domain_record(
         &kernel,
         &alice,
@@ -42,7 +43,7 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
         vec![fact.id()],
         1,
     );
-    apply_domain(&mut kernel, &grant);
+    apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     let caller = alice.caller(&kernel);
     let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     kernel.add_identity(bob.identity()).unwrap();
@@ -60,7 +61,7 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
     );
     let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     assert_eq!(kernel.observe_user(&change), Ok(control));
-    apply_domain(&mut kernel, &grant);
+    apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     assert_eq!(
         kernel.add_identity(bob.identity()),
         Err(RuleError::InvalidChange)
@@ -112,7 +113,13 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         kernel.read_fact(&old, fact.id()),
         Err(RuleError::StaleGeneration)
     );
-    kernel.finish_domain(DOMAIN, pending).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            pending,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
 
     let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     let second = kernel.observe_user(&enrollment(&bob, first, 80)).unwrap();
@@ -136,7 +143,13 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         kernel.read_fact(&old, fact.id()),
         Err(RuleError::StaleGeneration)
     );
-    kernel.finish_domain(DOMAIN, pending).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            pending,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert!(
         kernel
             .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE)

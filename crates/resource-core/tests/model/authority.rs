@@ -375,8 +375,9 @@ fn every_signed_control_field_is_bound_before_a_deny_barrier_is_installed() {
                 }
             }
             3 => {
-                modified.request.body.action.seal =
-                    CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes([99; 32]))])
+                modified.request.body.action.seal = resource_types::seal::HistorySeal {
+                    root: HistorySealId::from_bytes([99; 32]),
+                }
             }
             4 => {
                 modified.host.control =

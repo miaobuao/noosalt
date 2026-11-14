@@ -1,7 +1,10 @@
 use resource_core::keys::{HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, RecipientPlan};
 use resource_core::{DeviceRef, Request};
 use resource_types::envelope::PhaseSecretCommitment;
-use resource_types::{DeviceId, Ed25519Signature, ProtocolProfileId, UserControlId, UserId};
+use resource_types::{
+    CanonicalSet, DeviceId, Ed25519Signature, FactId, ProtocolProfileId, ResourceId, UserControlId,
+    UserId,
+};
 
 use super::*;
 
@@ -11,7 +14,7 @@ fn preparation() -> PreparedDomainControl {
         base: DomainControlId::from_object_id(ObjectId::from_bytes([2; 32])),
         profile: ProtocolProfileId::from_bytes([3; 32]),
         nonce: IntentNonce::from_bytes([4; 32]),
-        seal: CanonicalSet::new(vec![]),
+        seal: HistorySealIndex::empty(AccessDomainId::from_bytes([1; 32])),
     };
     let plan = RecipientPlan {
         domain: intent.domain,
@@ -44,7 +47,7 @@ fn preparation() -> PreparedDomainControl {
                         index_envelopes: vec![],
                     }),
                 },
-                seal: intent.seal.clone(),
+                seal: intent.seal.commitment(),
             },
         },
         // Codec fixture only. Decoding never verifies a signature or plan.
@@ -88,8 +91,16 @@ fn strict_preparation_codec_binds_every_approved_field_without_encoding_capabili
             2 => intent.profile = ProtocolProfileId::from_bytes([10; 32]),
             3 => intent.nonce = IntentNonce::from_bytes([10; 32]),
             4 => {
-                intent.seal =
-                    CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes([10; 32]))])
+                intent.seal = HistorySealIndex::new(
+                    intent.domain,
+                    BTreeMap::from([(
+                        ResourceId::from_bytes([10; 32]),
+                        CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
+                            [10; 32],
+                        ))]),
+                    )]),
+                )
+                .unwrap()
             }
             _ => changed.request.body.action.change = DomainChange::Seal,
         }
@@ -118,7 +129,7 @@ fn history_intent_independent_vector_and_preparation_codec_bind_the_exact_origin
             "../../../resource-core/tests/vectors/history_grant_plan.v1.hex"
         )))
         .unwrap(),
-        seal: CanonicalSet::new(vec![]),
+        seal: HistorySealIndex::empty(AccessDomainId::from_bytes([2; 32])),
     };
     // Hand-encoded CBOR wrapper and independent noble-hashes digest.
     let encoded = unhex(include_str!(
@@ -131,7 +142,7 @@ fn history_intent_independent_vector_and_preparation_codec_bind_the_exact_origin
     );
     assert_eq!(
         intent.digest().as_bytes().as_slice(),
-        unhex("3a19198ff08325aabdb7e129eb67a91b11732a79409d7499d10d657d390839c8")
+        unhex("a19d5a87f940d4463f7d00d54a57bb9cdf2722da97482201a9d5fcb367211f56")
     );
     for end in [0, 1, encoded.len() / 2, encoded.len() - 1] {
         assert!(HistoryKeyGrantIntent::from_canonical_bytes(&encoded[..end]).is_err());
@@ -140,6 +151,7 @@ fn history_intent_independent_vector_and_preparation_codec_bind_the_exact_origin
     original.request.body.scope = ControlScope::Domain(intent.plan.recipients.domain);
     original.request.body.predecessor = intent.plan.recipients.base;
     original.request.body.nonce = intent.plan.recipients.nonce;
+    original.request.body.action.seal = intent.seal.commitment();
     original.request.body.action.change = DomainChange::GrantHistory {
         grant: Box::new(HistoryKeyGrant {
             plan: intent.plan.clone(),
@@ -178,9 +190,16 @@ fn history_intent_independent_vector_and_preparation_codec_bind_the_exact_origin
             4 => intent.plan.recipients.recipients.clear(),
             5 => intent.plan.recipients.base = intent.plan.policy,
             6 => {
-                intent.seal = CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
-                    [0x20; 32],
-                ))])
+                intent.seal = HistorySealIndex::new(
+                    intent.plan.recipients.domain,
+                    BTreeMap::from([(
+                        ResourceId::from_bytes([0x20; 32]),
+                        CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
+                            [0x20; 32],
+                        ))]),
+                    )]),
+                )
+                .unwrap()
             }
             _ => changed.request.body.action.change = DomainChange::Seal,
         }

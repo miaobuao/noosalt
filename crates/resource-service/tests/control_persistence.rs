@@ -34,13 +34,17 @@ fn reopen<R: resource_core::repository::Repository>(
 fn apply_domain(
     session: &mut ResourceSession<impl resource_core::repository::Repository>,
     record: resource_core::ControlRecord<resource_core::authority::DomainProposal>,
+    seal: Vec<FactId>,
     entropy: &mut Entropy,
 ) {
+    let evidence = seal_index(session.kernel().unwrap(), seal);
     let id = DomainControlId::from_object_id(record.object_id());
     session
         .apply_control(ControlTransition::ObserveDomain(Box::new(record)), entropy)
         .unwrap();
-    session.finish_domain(DOMAIN, id, entropy).unwrap();
+    session
+        .finish_domain(DOMAIN, id, &evidence, entropy)
+        .unwrap();
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -104,7 +108,12 @@ fn pending_controls_restore_deny_barriers_without_finishing_missing_seals_or_gra
         Err(RuleError::StaleGeneration)
     ));
     assert_eq!(
-        session.finish_domain(DOMAIN, id, &mut Entropy(0x81)),
+        session.finish_domain(
+            DOMAIN,
+            id,
+            &seal_index(session.kernel().unwrap(), vec![missing]),
+            &mut Entropy(0x81)
+        ),
         Err(IntentError::Rule(RuleError::MissingFact(missing)))
     );
     // Reobserving the same signed record does not create another generation.
@@ -180,7 +189,12 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
         vec![first.id(), second.id()],
         2,
     );
-    apply_domain(&mut session, removal, &mut Entropy(0x70));
+    apply_domain(
+        &mut session,
+        removal,
+        vec![first.id(), second.id()],
+        &mut Entropy(0x70),
+    );
     let device = DeviceSigningKey::generate(&mut Entropy(0x71)).unwrap();
     let manager =
         ManagementSigningKey::generate(ControlScope::User(bob.subject.user), &mut Entropy(0x72))
@@ -263,7 +277,7 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         vec![],
         2,
     );
-    apply_domain(&mut session, record, &mut entropy);
+    apply_domain(&mut session, record, vec![], &mut entropy);
     let publication = session
         .kernel()
         .unwrap()
@@ -420,8 +434,8 @@ fn control_and_recovery_forks_survive_restarts_without_an_arrival_winner() {
     );
     let selected = DomainControlId::from_object_id(left.object_id());
     let mut entropy = Entropy(0x60);
-    apply_domain(&mut session, left, &mut entropy);
-    apply_domain(&mut session, right, &mut entropy);
+    apply_domain(&mut session, left, vec![], &mut entropy);
+    apply_domain(&mut session, right, vec![], &mut entropy);
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let mut session = reopen(session, 0x90);
     let kernel = session.kernel().unwrap();
@@ -713,7 +727,7 @@ fn restored_ownership_transfer_cannot_be_overridden_by_the_old_recovery_root() {
         vec![],
         2,
     );
-    apply_domain(&mut session, record, &mut entropy);
+    apply_domain(&mut session, record, vec![], &mut entropy);
     let mut session = reopen(session, 0x90);
     let kernel = session.kernel().unwrap();
     let checkpoint = kernel.control_checkpoint();

@@ -111,6 +111,7 @@ fn rotate(
         .finish_domain(
             DOMAIN,
             DomainControlId::from_object_id(record.object_id()),
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
             &mut Entropy(0x84),
         )
         .unwrap();

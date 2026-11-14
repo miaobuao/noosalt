@@ -116,7 +116,7 @@ impl Fixtures {
                                 _ => panic!("invalid modeled role"),
                             },
                         },
-                        seal: CanonicalSet::new(vec![]),
+                        seal: resource_types::seal::HistorySeal::empty(DOMAIN),
                     },
                 };
                 ControlRecord::sign(
@@ -180,7 +180,11 @@ impl Fixtures {
             }
             2 => replay
                 .kernel
-                .finish_domain(DOMAIN, replay.nodes[index].id)
+                .finish_domain(
+                    DOMAIN,
+                    replay.nodes[index].id,
+                    &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+                )
                 .unwrap(),
             3 => {
                 let parents = indices(event[1], replay.nodes.len());
@@ -247,10 +251,21 @@ impl Replay {
         for index in 0..self.nodes.len() {
             let id = self.nodes[index].id;
             if expected[8] & (1 << index) != 0 {
-                assert_eq!(self.kernel.finish_domain(DOMAIN, id), Ok(()));
+                assert_eq!(
+                    self.kernel.finish_domain(
+                        DOMAIN,
+                        id,
+                        &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+                    ),
+                    Ok(())
+                );
             } else if pending & (1 << index) == 0 {
                 assert_eq!(
-                    self.kernel.finish_domain(DOMAIN, id),
+                    self.kernel.finish_domain(
+                        DOMAIN,
+                        id,
+                        &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+                    ),
                     Err(RuleError::ClosedPhase)
                 );
                 let record = fixtures.record(self, index, 1);
@@ -264,7 +279,11 @@ impl Replay {
                 .any(|p| expected[8] & (1 << p) == 0)
             {
                 assert_eq!(
-                    self.kernel.finish_domain(DOMAIN, id),
+                    self.kernel.finish_domain(
+                        DOMAIN,
+                        id,
+                        &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+                    ),
                     Err(RuleError::WaitingSeal)
                 );
             }

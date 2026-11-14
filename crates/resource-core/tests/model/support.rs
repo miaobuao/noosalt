@@ -150,6 +150,7 @@ pub fn make_ready_in(
     domain: AccessDomainId,
     seal: Vec<FactId>,
 ) {
+    let seal = seal_index(kernel, domain, seal);
     let authority = kernel.authority(domain).unwrap();
     let seed = authority.current_phase().unwrap() as u8;
     let prepared = kernel
@@ -172,7 +173,7 @@ pub fn make_ready_in(
             change: DomainChange::RotateSecret {
                 distribution: Box::new(prepared.distribution().clone()),
             },
-            seal: CanonicalSet::new(seal),
+            seal: seal.commitment(),
         },
     };
     let record = ControlRecord::sign(
@@ -182,7 +183,7 @@ pub fn make_ready_in(
     )
     .unwrap();
     let id = kernel.observe_domain(domain, &record).unwrap();
-    kernel.finish_domain(domain, id).unwrap();
+    kernel.finish_domain(domain, id, &seal).unwrap();
 }
 
 pub fn phase_secret(kernel: &Kernel, actor: &Actor) -> PhaseSecret {
@@ -241,6 +242,26 @@ pub fn domain_record(
     seal: Vec<FactId>,
     nonce: u8,
 ) -> ControlRecord<DomainProposal> {
+    domain_record_with_seal(
+        kernel,
+        requester,
+        host,
+        manager,
+        change,
+        &seal_index(kernel, DOMAIN, seal),
+        nonce,
+    )
+}
+
+pub fn domain_record_with_seal(
+    kernel: &Kernel,
+    requester: &Actor,
+    host: &Actor,
+    manager: &ManagementSigningKey,
+    change: DomainChange,
+    seal: &resource_types::seal::HistorySealIndex,
+    nonce: u8,
+) -> ControlRecord<DomainProposal> {
     let authority = kernel.authority(DOMAIN).unwrap();
     let request = Request {
         scope: ControlScope::Domain(DOMAIN),
@@ -250,7 +271,7 @@ pub fn domain_record(
         nonce: IntentNonce::from_bytes([nonce; 32]),
         action: DomainProposal {
             change,
-            seal: CanonicalSet::new(seal),
+            seal: seal.commitment(),
         },
     };
     ControlRecord::sign(
@@ -265,9 +286,68 @@ pub fn apply_domain(
     kernel: &mut Kernel,
     record: &ControlRecord<DomainProposal>,
 ) -> DomainControlId {
+    apply_sealed_domain(
+        kernel,
+        record,
+        &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+    )
+}
+
+pub fn apply_sealed_domain(
+    kernel: &mut Kernel,
+    record: &ControlRecord<DomainProposal>,
+    seal: &resource_types::seal::HistorySealIndex,
+) -> DomainControlId {
     let id = kernel.observe_domain(DOMAIN, record).unwrap();
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    kernel.finish_domain(DOMAIN, id, seal).unwrap();
     id
+}
+
+pub fn seal_index(
+    kernel: &Kernel,
+    domain: AccessDomainId,
+    ids: Vec<FactId>,
+) -> resource_types::seal::HistorySealIndex {
+    let mut claims: std::collections::BTreeMap<ResourceId, Vec<FactId>> =
+        std::collections::BTreeMap::new();
+    for id in ids {
+        let resource = match kernel.history_seal_index(domain, &CanonicalSet::new(vec![id])) {
+            Ok(index) => *index.claims().keys().next().unwrap(),
+            // Missing-ID fixtures refer to the default file resource. Other
+            // resources must supply their original explicit partition.
+            Err(RuleError::MissingFact(missing)) if missing == id => RESOURCE,
+            Err(error) => panic!("unexpected seal fixture: {error}"),
+        };
+        claims.entry(resource).or_default().push(id);
+    }
+    resource_types::seal::HistorySealIndex::new(
+        domain,
+        claims
+            .into_iter()
+            .map(|(resource, facts)| (resource, CanonicalSet::new(facts)))
+            .collect(),
+    )
+    .unwrap()
+}
+
+pub fn seal_facts(facts: &[&OpenedResourceFact]) -> resource_types::seal::HistorySealIndex {
+    let mut claims: std::collections::BTreeMap<ResourceId, Vec<FactId>> =
+        std::collections::BTreeMap::new();
+    for fact in facts {
+        assert_eq!(fact.body().domain, DOMAIN);
+        claims
+            .entry(fact.body().resource)
+            .or_default()
+            .push(fact.id());
+    }
+    resource_types::seal::HistorySealIndex::new(
+        DOMAIN,
+        claims
+            .into_iter()
+            .map(|(resource, facts)| (resource, CanonicalSet::new(facts)))
+            .collect(),
+    )
+    .unwrap()
 }
 
 pub fn user_record(

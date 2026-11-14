@@ -101,6 +101,7 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
     for fact in [&first, &unsealed] {
         kernel.retain_history_candidate(fact).unwrap();
     }
+    let grant_seal = seal_index(&kernel, DOMAIN, vec![first.id()].clone());
     let grant = domain_record(
         &kernel,
         &alice,
@@ -113,7 +114,7 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
         vec![first.id()],
         1,
     );
-    apply_domain(&mut kernel, &grant);
+    apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     make_ready(&mut kernel, &alice, &manager, vec![]);
     let smuggled = file(&kernel, &alice, vec![unsealed.id()], 3);
     let descendant = file(&kernel, &alice, vec![smuggled.id()], 4);
@@ -177,6 +178,7 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
     let (mut kernel, manager) = setup(&[&alice]);
     let first = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&first).unwrap();
+    let seal_seal = seal_index(&kernel, DOMAIN, vec![first.id()].clone());
     let seal = domain_record(
         &kernel,
         &alice,
@@ -186,7 +188,7 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
         vec![first.id()],
         1,
     );
-    apply_domain(&mut kernel, &seal);
+    apply_sealed_domain(&mut kernel, &seal, &seal_seal);
     let caller = alice.caller(&kernel);
     let reader = kernel
         .open_file_read(&caller, target(), first.id())

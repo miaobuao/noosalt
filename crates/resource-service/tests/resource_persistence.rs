@@ -402,7 +402,12 @@ fn operation_commit_rejects_substitution_and_stale_generations_without_recording
         )
         .unwrap();
     session
-        .finish_domain(DOMAIN, control, &mut entropy)
+        .finish_domain(
+            DOMAIN,
+            control,
+            &seal_index(session.kernel().unwrap(), vec![other.id()]),
+            &mut entropy,
+        )
         .unwrap();
     let before = repository.records.borrow().clone();
     assert_eq!(

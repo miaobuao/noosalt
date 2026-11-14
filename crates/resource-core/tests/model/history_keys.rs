@@ -23,6 +23,7 @@ fn set_member(
     seal: Vec<FactId>,
     nonce: u8,
 ) {
+    let record_seal = seal_index(kernel, DOMAIN, seal.clone());
     let record = domain_record(
         kernel,
         owner,
@@ -32,7 +33,7 @@ fn set_member(
         seal,
         nonce,
     );
-    apply_domain(kernel, &record);
+    apply_sealed_domain(kernel, &record, &record_seal);
 }
 
 fn historical_setup(
@@ -104,7 +105,7 @@ fn request(
                 change: DomainChange::GrantHistory {
                     grant: Box::new(grant),
                 },
-                seal: CanonicalSet::new(vec![]),
+                seal: resource_types::seal::HistorySeal::empty(DOMAIN),
             },
         },
         &actor.device,
@@ -141,7 +142,13 @@ fn explicit_grant_keeps_current_phase_and_original_commitment_and_requires_compl
         kernel.open_history_key_publication(&caller, DOMAIN, control),
         Err(RuleError::WaitingSeal)
     ));
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().current_phase().unwrap(),
         phase
@@ -255,7 +262,13 @@ fn valid_aead_with_wrong_original_secret_or_wrong_exact_recipients_never_becomes
         .sign_domain_control_candidate(&caller, request(&kernel, &alice, poisoned), &manager)
         .unwrap();
     let control = kernel.observe_domain(DOMAIN, &record).unwrap();
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let handle = kernel
         .open_historical_phase_secret_handle(&bob.caller(&kernel), DOMAIN, control)
         .unwrap();
@@ -297,7 +310,13 @@ fn identity_cut_drift_blocks_new_grants_and_current_publication_not_original_his
         Err(RuleError::StaleGeneration)
     ));
     let control = kernel.observe_domain(DOMAIN, &original).unwrap();
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert!(matches!(
         kernel.open_history_key_publication(&caller, DOMAIN, control),
         Err(RuleError::StaleGeneration)
@@ -308,7 +327,13 @@ fn identity_cut_drift_blocks_new_grants_and_current_publication_not_original_his
         .sign_domain_control_candidate(&caller, request(&kernel, &alice, fresh), &manager)
         .unwrap();
     let control = kernel.observe_domain(DOMAIN, &record).unwrap();
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     kernel
         .open_history_key_publication(&caller, DOMAIN, control)
         .unwrap();
@@ -372,9 +397,21 @@ fn recovery_selected_state_not_all_causal_parents_defines_shareable_history() {
         3,
     );
     let left_id = kernel.observe_domain(DOMAIN, &left).unwrap();
-    kernel.finish_domain(DOMAIN, left_id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            left_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let right_id = kernel.observe_domain(DOMAIN, &right).unwrap();
-    kernel.finish_domain(DOMAIN, right_id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            right_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let next =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(0x90)).unwrap();
     let recovery = DomainRecovery::sign(
@@ -438,12 +475,24 @@ fn recovery_does_not_merge_completed_grants_from_the_unselected_branch() {
         .sign_domain_control_candidate(&caller, request(&kernel, &alice, right), &manager)
         .unwrap();
     let left_id = kernel.observe_domain(DOMAIN, &left).unwrap();
-    kernel.finish_domain(DOMAIN, left_id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            left_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let old = kernel
         .open_history_key_publication(&caller, DOMAIN, left_id)
         .unwrap();
     let right_id = kernel.observe_domain(DOMAIN, &right).unwrap();
-    kernel.finish_domain(DOMAIN, right_id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            right_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert!(kernel.history_key_envelope(&old, bob.subject()).is_err());
     assert!(matches!(
         kernel.open_history_key_publication(&caller, DOMAIN, left_id),

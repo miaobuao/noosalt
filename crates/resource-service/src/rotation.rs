@@ -1,7 +1,8 @@
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::seal::HistorySealIndex;
 use resource_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, FactId, IntentDigest, IntentNonce, ObjectId,
-    OperationId, ProtocolProfileId,
+    AccessDomainId, DomainControlId, IntentDigest, IntentNonce, ObjectId, OperationId,
+    ProtocolProfileId,
 };
 
 /// An explicit rotation at one approved predecessor. Neither retries nor
@@ -12,7 +13,7 @@ pub struct DomainRotationIntent {
     pub base: DomainControlId,
     pub profile: ProtocolProfileId,
     pub nonce: IntentNonce,
-    pub seal: CanonicalSet<FactId>,
+    pub seal: HistorySealIndex,
 }
 
 impl DomainRotationIntent {
@@ -43,7 +44,7 @@ impl WireValue for DomainRotationIntent {
             base: DomainControlId::decode(decoder)?,
             profile: ProtocolProfileId::decode(decoder)?,
             nonce: IntentNonce::decode(decoder)?,
-            seal: CanonicalSet::decode(decoder)?,
+            seal: HistorySealIndex::decode(decoder)?,
         })
     }
 }

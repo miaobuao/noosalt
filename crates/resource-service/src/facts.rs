@@ -40,7 +40,13 @@ pub(crate) fn apply_control(
     store: &EncryptedStore<impl Repository>,
     transition: &ControlTransition,
 ) -> Result<(), IntentError> {
-    if let ControlTransition::FinishDomain { facts, .. } = transition {
+    if let ControlTransition::FinishDomain {
+        domain,
+        control,
+        facts,
+    } = transition
+    {
+        kernel.check_domain_completion_evidence(*domain, *control, facts)?;
         // The durable closure contains originals, never decoded validation
         // credentials. Reopen in its causal order before validating the seal.
         for original in facts {

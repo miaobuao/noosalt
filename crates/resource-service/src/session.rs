@@ -7,6 +7,7 @@ use resource_core::retention::Retention;
 use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subject};
 use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::seal::HistorySealIndex;
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
 use crate::control_work::DomainControlWorkIndex;
@@ -332,9 +333,12 @@ impl<R: Repository> ResourceSession<R> {
         &mut self,
         domain: AccessDomainId,
         control: DomainControlId,
+        additions: &HistorySealIndex,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
-        let transition = self.kernel()?.plan_domain_completion(domain, control)?;
+        let transition = self
+            .kernel()?
+            .plan_domain_completion(domain, control, additions)?;
         self.apply_control(transition, entropy)
     }
 

@@ -8,6 +8,8 @@ use resource_types::*;
 use super::support::setup_ready as setup;
 use super::support::*;
 
+#[path = "history/commitment.rs"]
+mod commitment;
 #[path = "history/resource_basis.rs"]
 mod resource_basis;
 
@@ -53,7 +55,7 @@ fn resource_genesis_binding_is_confirmed_independently_of_candidate_arrival_orde
                 }
             }
             if kernel.authority(DOMAIN).unwrap().has_control(id) {
-                match kernel.finish_domain(DOMAIN, id) {
+                match kernel.finish_domain(DOMAIN, id, &seal_facts(&[&first])) {
                     Ok(()) | Err(RuleError::MissingFact(_)) => {}
                     Err(error) => panic!("order {order:?}: {error}"),
                 }
@@ -81,7 +83,7 @@ fn resource_genesis_binding_is_confirmed_independently_of_candidate_arrival_orde
         );
         let conflict = kernel.observe_domain(DOMAIN, &conflicting_seal).unwrap();
         assert_eq!(
-            kernel.finish_domain(DOMAIN, conflict),
+            kernel.finish_domain(DOMAIN, conflict, &seal_facts(&[&second])),
             Err(RuleError::InvalidResourceMetadata)
         );
         assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(first.id()));
@@ -122,7 +124,7 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
                 }
             }
             if kernel.authority(DOMAIN).unwrap().has_control(id) {
-                match kernel.finish_domain(DOMAIN, id) {
+                match kernel.finish_domain(DOMAIN, id, &seal_facts(&[&init, &first, &second])) {
                     Ok(()) | Err(RuleError::MissingFact(_)) => {}
                     Err(error) => panic!("order {order:?}: {error}"),
                 }
@@ -152,6 +154,7 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
         assert_ne!(resolution.id(), first.id());
         let prepared = kernel.prepare_admission(&caller, &resolution).unwrap();
         kernel.commit_admission(prepared).unwrap();
+        let resolved_seal = seal_index(&kernel, DOMAIN, vec![resolution.id()]);
         let resolved = domain_record(
             &kernel,
             &alice,
@@ -161,7 +164,7 @@ fn concurrent_file_versions_from_one_writer_are_preserved_in_all_delivery_orders
             vec![resolution.id()],
             2,
         );
-        apply_domain(&mut kernel, &resolved);
+        apply_sealed_domain(&mut kernel, &resolved, &resolved_seal);
         let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
         assert_eq!(
             kernel.file_history(&reader).unwrap().current(),
@@ -209,6 +212,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         .preserve_work(&alice_caller_work, &offline_alice)
         .unwrap();
     kernel.retain_history_candidate(&offline_bob).unwrap();
+    let remove_seal = seal_index(&kernel, DOMAIN, vec![init.id()]);
     let remove = domain_record(
         &kernel,
         &alice,
@@ -221,7 +225,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         vec![init.id()],
         2,
     );
-    apply_domain(&mut kernel, &remove);
+    apply_sealed_domain(&mut kernel, &remove, &remove_seal);
     make_ready(&mut kernel, &alice, &manager, vec![]);
     assert_eq!(
         kernel.work_disposition(&bob_caller_work, init.id()),
@@ -294,7 +298,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
     );
     let id = kernel.observe_domain(DOMAIN, &backfill).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, id),
+        kernel.finish_domain(DOMAIN, id, &seal_facts(&[&offline_bob])),
         Err(RuleError::ClosedPhase)
     );
     assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(init.id()));
@@ -309,6 +313,7 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
     let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
+    let common_seal = seal_index(&kernel, DOMAIN, vec![init.id()]);
     let common = domain_record(
         &kernel,
         &alice,
@@ -318,13 +323,14 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
         vec![init.id()],
         1,
     );
-    apply_domain(&mut kernel, &common);
+    apply_sealed_domain(&mut kernel, &common, &common_seal);
     let first = file(&kernel, &alice, vec![init.id()], 2);
     let second = file(&kernel, &alice, vec![init.id()], 3);
     for fact in [&first, &second] {
         kernel.retain_history_candidate(fact).unwrap();
         kernel.preserve_work(&caller_work, fact).unwrap();
     }
+    let seal_first_seal = seal_index(&kernel, DOMAIN, vec![first.id()]);
     let seal_first = domain_record(
         &kernel,
         &alice,
@@ -334,6 +340,7 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
         vec![first.id()],
         2,
     );
+    let seal_second_seal = seal_index(&kernel, DOMAIN, vec![second.id()]);
     let seal_second = domain_record(
         &kernel,
         &alice,
@@ -343,8 +350,8 @@ fn recovery_preserves_confirmation_evidence_and_both_conflicting_versions() {
         vec![second.id()],
         3,
     );
-    let selected = apply_domain(&mut kernel, &seal_first);
-    apply_domain(&mut kernel, &seal_second);
+    let selected = apply_sealed_domain(&mut kernel, &seal_first, &seal_first_seal);
+    apply_sealed_domain(&mut kernel, &seal_second, &seal_second_seal);
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().status(),
         ControlStatus::Fork
@@ -415,7 +422,7 @@ fn administrator_signature_cannot_absolve_bad_authorship_causality_or_binding() 
     );
     let id = kernel.observe_domain(DOMAIN, &no_closure).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, id),
+        kernel.finish_domain(DOMAIN, id, &seal_facts(&[&version])),
         Err(RuleError::NonClosedSeal)
     );
     assert!(!kernel.authority(DOMAIN).unwrap().is_confirmed(version.id()));
@@ -445,6 +452,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
+    let confirmed_seal = seal_index(&kernel, DOMAIN, vec![init.id()]);
     let confirmed = domain_record(
         &kernel,
         &alice,
@@ -454,7 +462,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
         vec![init.id()],
         2,
     );
-    let base = apply_domain(&mut kernel, &confirmed);
+    let base = apply_sealed_domain(&mut kernel, &confirmed, &confirmed_seal);
     let offline = file(&kernel, &alice, vec![init.id()], 2);
     kernel.preserve_work(&caller_work, &offline).unwrap();
     let remove = domain_record(
@@ -471,7 +479,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     );
     let pending = kernel.observe_domain(DOMAIN, &remove).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, pending),
+        kernel.finish_domain(DOMAIN, pending, &seal_facts(&[&offline])),
         Err(RuleError::MissingFact(offline.id()))
     );
     let fresh =
@@ -489,7 +497,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
     assert_eq!(kernel.work(&caller_work, offline.id()).unwrap(), &offline);
     kernel.retain_history_candidate(&offline).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, pending),
+        kernel.finish_domain(DOMAIN, pending, &seal_facts(&[&offline])),
         Err(RuleError::ClosedPhase)
     );
     assert!(!kernel.authority(DOMAIN).unwrap().is_confirmed(offline.id()));

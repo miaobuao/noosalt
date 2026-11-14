@@ -216,6 +216,7 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
         Err(RuleError::AmbiguousResource)
     ));
 
+    let grant_seal = seal_index(&kernel, DOMAIN, vec![first.id()].clone());
     let grant = domain_record(
         &kernel,
         &alice,
@@ -228,7 +229,7 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
         vec![first.id()],
         1,
     );
-    apply_domain(&mut kernel, &grant);
+    apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     assert!(matches!(
         kernel.plan_file_version(&caller, &adoption(&unsealed, first.id())),
         Err(RuleError::ClosedPhase)
@@ -279,6 +280,7 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
         ));
         match invalidation {
             0 => {
+                let change_seal = seal_index(&kernel, DOMAIN, vec![first.id()].clone());
                 let change = domain_record(
                     &kernel,
                     &alice,
@@ -288,7 +290,7 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
                     vec![first.id()],
                     1,
                 );
-                apply_domain(&mut kernel, &change);
+                apply_sealed_domain(&mut kernel, &change, &change_seal);
             }
             1 => {
                 let device = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();

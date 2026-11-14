@@ -132,7 +132,7 @@ fn domain_request(
             nonce: IntentNonce::from_bytes([nonce; 32]),
             action: DomainProposal {
                 change,
-                seal: CanonicalSet::new(seal),
+                seal: seal_index(kernel, seal).commitment(),
             },
         },
         &actor.device,
@@ -247,7 +247,12 @@ fn new_key_signatures_recheck_identity_cuts_without_rejecting_original_historica
             )
             .unwrap();
         session
-            .finish_domain(DOMAIN, id, &mut Entropy(0x69))
+            .finish_domain(
+                DOMAIN,
+                id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+                &mut Entropy(0x69),
+            )
             .unwrap();
         assert!(matches!(
             session.open_crypto_ready(&caller, DOMAIN),
@@ -282,6 +287,7 @@ fn new_key_signatures_recheck_identity_cuts_without_rejecting_original_historica
             .finish_domain(
                 DOMAIN,
                 DomainControlId::from_object_id(signed.object_id()),
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
                 &mut Entropy(0x79),
             )
             .unwrap();
@@ -395,7 +401,12 @@ fn domain_issuance_persists_deny_barriers_but_does_not_complete_a_missing_seal_o
         Err(RuleError::NotAuthorized)
     );
     assert_eq!(
-        session.finish_domain(DOMAIN, id, &mut Entropy(0x61)),
+        session.finish_domain(
+            DOMAIN,
+            id,
+            &seal_index(session.kernel().unwrap(), vec![fact.id()]),
+            &mut Entropy(0x61)
+        ),
         Err(IntentError::Rule(RuleError::MissingFact(fact.id())))
     );
     signer.enabled.set(false);
@@ -416,7 +427,12 @@ fn domain_issuance_persists_deny_barriers_but_does_not_complete_a_missing_seal_o
         .retain_history_candidate(fact.original(), &mut Entropy(0x64))
         .unwrap();
     session
-        .finish_domain(DOMAIN, id, &mut Entropy(0x65))
+        .finish_domain(
+            DOMAIN,
+            id,
+            &seal_index(session.kernel().unwrap(), vec![fact.id()]),
+            &mut Entropy(0x65),
+        )
         .unwrap();
     let reader = session
         .kernel()
@@ -519,7 +535,12 @@ fn normal_handoffs_stop_old_user_and_domain_signers_before_any_new_output_even_a
         .unwrap();
     let id = DomainControlId::from_object_id(handoff.object_id());
     session
-        .finish_domain(DOMAIN, id, &mut Entropy(0x61))
+        .finish_domain(
+            DOMAIN,
+            id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut Entropy(0x61),
+        )
         .unwrap();
     let mut session = ResourceSession::open(
         session.into_repository(),

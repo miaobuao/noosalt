@@ -91,12 +91,22 @@ fn pending_policy_evidence_validates_authors_and_metadata_without_completing_ser
     ));
     let current = DomainControlId::from_object_id(current.object_id());
     assert_eq!(
-        local.finish_domain(DOMAIN, current),
+        local.finish_domain(
+            DOMAIN,
+            current,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+        ),
         Err(RuleError::WaitingSeal)
     );
 
     let initial = DomainControlId::from_object_id(initial.object_id());
-    local.finish_domain(DOMAIN, initial).unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            initial,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let fresh =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(100)).unwrap();
     let restore = recovery(&local, &alice, initial, &fresh, 5);

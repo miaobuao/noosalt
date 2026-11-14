@@ -184,6 +184,7 @@ pub fn make_ready(
     seal: Vec<FactId>,
 ) {
     let kernel = session.kernel().unwrap();
+    let evidence = seal_index(kernel, seal.clone());
     let seed = kernel.authority(DOMAIN).unwrap().current_phase().unwrap() as u8;
     let mut entropy = Entropy(seed);
     let prepared = kernel
@@ -213,7 +214,9 @@ pub fn make_ready(
             &mut entropy,
         )
         .unwrap();
-    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+    session
+        .finish_domain(DOMAIN, id, &evidence, &mut entropy)
+        .unwrap();
     let caller = host.caller(session.kernel().unwrap());
     session
         .cache_current_phase_secret(&caller, DOMAIN, &host.receiving, &mut entropy)
@@ -325,6 +328,7 @@ pub fn set_member(
     nonce: u8,
 ) {
     let kernel = session.kernel().unwrap();
+    let evidence = seal_index(kernel, seal.clone());
     let record = domain_record(
         kernel,
         owner,
@@ -341,7 +345,9 @@ pub fn set_member(
             &mut entropy,
         )
         .unwrap();
-    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+    session
+        .finish_domain(DOMAIN, id, &evidence, &mut entropy)
+        .unwrap();
 }
 
 pub fn set_member_ready(
@@ -374,13 +380,36 @@ pub fn domain_record(
         nonce: IntentNonce::from_bytes([nonce; 32]),
         action: DomainProposal {
             change,
-            seal: CanonicalSet::new(seal),
+            seal: seal_index(kernel, seal).commitment(),
         },
     };
     ControlRecord::sign(
         SignedRequest::sign(request, &owner.device).unwrap(),
         owner.reference(kernel),
         manager,
+    )
+    .unwrap()
+}
+
+pub fn seal_index(kernel: &Kernel, ids: Vec<FactId>) -> resource_types::seal::HistorySealIndex {
+    let mut claims: std::collections::BTreeMap<ResourceId, Vec<FactId>> =
+        std::collections::BTreeMap::new();
+    for id in ids {
+        let resource = match kernel.history_seal_index(DOMAIN, &CanonicalSet::new(vec![id])) {
+            Ok(index) => *index.claims().keys().next().unwrap(),
+            // Missing-ID fixtures refer to the default file resource. Other
+            // resources must supply their original explicit partition.
+            Err(RuleError::MissingFact(missing)) if missing == id => RESOURCE,
+            Err(error) => panic!("unexpected seal fixture: {error}"),
+        };
+        claims.entry(resource).or_default().push(id);
+    }
+    resource_types::seal::HistorySealIndex::new(
+        DOMAIN,
+        claims
+            .into_iter()
+            .map(|(resource, facts)| (resource, CanonicalSet::new(facts)))
+            .collect(),
     )
     .unwrap()
 }

@@ -78,6 +78,8 @@ ids!(
     LocalBootstrapPlanId,
     /// One local protection obligation, independent of a network resource ID.
     RetentionRootId,
+    /// A domain-bound resource-partitioned history commitment, not an object.
+    HistorySealId,
 );
 
 impl RecoveryCardId {

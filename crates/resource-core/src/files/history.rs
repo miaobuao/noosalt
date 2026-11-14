@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use resource_types::seal::{HistorySeal, HistorySealIndex};
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
 use crate::RuleError;
@@ -27,13 +28,13 @@ impl ValidatedResourceFact {
 /// ```compile_fail
 /// use resource_core::files::ValidatedSeal;
 /// fn forge() -> ValidatedSeal {
-///     ValidatedSeal { domain: todo!(), base: todo!(), additions: todo!(), resources: todo!() }
+///     ValidatedSeal { domain: todo!(), base: todo!(), seal: todo!(), resources: todo!() }
 /// }
 /// ```
 pub struct ValidatedSeal {
     domain: AccessDomainId,
     base: DomainControlId,
-    additions: CanonicalSet<FactId>,
+    seal: HistorySeal,
     resources: BTreeMap<FactId, ResourceId>,
 }
 
@@ -42,9 +43,9 @@ impl ValidatedSeal {
         &self,
         domain: AccessDomainId,
         base: DomainControlId,
-        additions: &CanonicalSet<FactId>,
+        seal: HistorySeal,
     ) -> bool {
-        self.domain == domain && self.base == base && &self.additions == additions
+        self.domain == domain && self.base == base && self.seal == seal
     }
 
     pub(crate) fn resources(&self) -> &BTreeMap<FactId, ResourceId> {
@@ -60,7 +61,7 @@ impl ValidatedSeal {
         Self {
             domain,
             base,
-            additions: CanonicalSet::new(resources.keys().copied().collect()),
+            seal: HistorySeal::empty(domain),
             resources,
         }
     }
@@ -227,14 +228,27 @@ impl ResourceHistory {
     pub(crate) fn validate_seal(
         &self,
         basis: DomainSealBasis<'_>,
-        additions: &CanonicalSet<FactId>,
+        additions: &HistorySealIndex,
     ) -> Result<ValidatedSeal, RuleError> {
-        let added: BTreeSet<_> = additions.as_slice().iter().copied().collect();
+        if additions.domain() != basis.domain {
+            return Err(RuleError::WrongScope);
+        }
+        let added: BTreeSet<_> = additions.facts().collect();
+        if added.len() != additions.facts().count() {
+            return Err(RuleError::NonClosedSeal);
+        }
         let mut resources = BTreeMap::new();
         for id in &added {
             let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
             let body = candidate.fact.body();
             if body.domain != basis.domain {
+                return Err(RuleError::WrongScope);
+            }
+            if !additions
+                .claims()
+                .get(&body.resource)
+                .is_some_and(|facts| facts.as_slice().binary_search(id).is_ok())
+            {
                 return Err(RuleError::WrongScope);
             }
             let resource_basis = basis.for_resource(body.resource);
@@ -264,7 +278,7 @@ impl ResourceHistory {
         Ok(ValidatedSeal {
             domain: basis.domain,
             base: basis.policy,
-            additions: additions.clone(),
+            seal: additions.commitment(),
             resources,
         })
     }

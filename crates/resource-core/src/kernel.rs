@@ -4,6 +4,7 @@ use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
 };
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
+use resource_types::seal::HistorySealIndex;
 use resource_types::{
     AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, UserControlId, UserId,
 };
@@ -255,6 +256,7 @@ impl Kernel {
         &mut self,
         domain: AccessDomainId,
         id: DomainControlId,
+        additions: &HistorySealIndex,
     ) -> Result<(), RuleError> {
         let authority = self.authority(domain)?;
         if !authority.has_control(id) {
@@ -271,13 +273,41 @@ impl Kernel {
         // Completing its historical seal grants no current ability while the
         // independent management-retirement barrier remains in force.
         let base = record.request.body.predecessor;
-        let seal = self.files.validate_seal(
-            authority.domain_seal_basis(base)?,
-            &record.request.body.action.seal,
-        )?;
+        if additions.domain() != domain || additions.commitment() != record.request.body.action.seal
+        {
+            return Err(RuleError::NonClosedSeal);
+        }
+        let seal = self
+            .files
+            .validate_seal(authority.domain_seal_basis(base)?, additions)?;
         self.domains.get_mut(&domain).unwrap().finish(id, &seal)?;
         self.refresh_scope_dependencies(domain);
         Ok(())
+    }
+
+    /// Build candidate commitment evidence from retained metadata. This does
+    /// not confirm its phase, close the set or grant output qualification.
+    pub fn history_seal_index(
+        &self,
+        domain: AccessDomainId,
+        additions: &resource_types::CanonicalSet<FactId>,
+    ) -> Result<HistorySealIndex, RuleError> {
+        let mut claims: BTreeMap<ResourceId, Vec<FactId>> = BTreeMap::new();
+        for id in additions.as_slice() {
+            let fact = self.files.fact(*id).ok_or(RuleError::MissingFact(*id))?;
+            if fact.body().domain != domain {
+                return Err(RuleError::WrongScope);
+            }
+            claims.entry(fact.body().resource).or_default().push(*id);
+        }
+        Ok(HistorySealIndex::new(
+            domain,
+            claims
+                .into_iter()
+                .map(|(resource, ids)| (resource, resource_types::CanonicalSet::new(ids)))
+                .collect(),
+        )
+        .unwrap())
     }
 
     pub fn recover_domain(

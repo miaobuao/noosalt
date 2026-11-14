@@ -18,8 +18,9 @@ fn append(
     seal: Vec<FactId>,
     nonce: u8,
 ) -> ControlRecord<DomainProposal> {
+    let record_seal = seal_index(kernel, DOMAIN, seal.clone());
     let record = domain_record(kernel, owner, owner, manager, change, seal, nonce);
-    apply_domain(kernel, &record);
+    apply_sealed_domain(kernel, &record, &record_seal);
     record
 }
 
@@ -138,19 +139,32 @@ fn signed_key_and_history_evidence_cross_pending_seals_without_opening_capabilit
         Err(RuleError::WaitingSeal)
     ));
     for id in &ids[1..] {
+        let seal = if *id == ids[1] {
+            seal_facts(&[&fact])
+        } else {
+            resource_types::seal::HistorySealIndex::empty(DOMAIN)
+        };
         assert_eq!(
-            local.finish_domain(DOMAIN, *id),
+            local.finish_domain(DOMAIN, *id, &seal),
             Err(RuleError::WaitingSeal)
         );
     }
 
-    local.finish_domain(DOMAIN, ids[0]).unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            ids[0],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(
-        local.finish_domain(DOMAIN, ids[1]),
+        local.finish_domain(DOMAIN, ids[1], &seal_facts(&[&fact])),
         Err(RuleError::MissingFact(fact.id()))
     );
     local.retain_history_candidate(&fact).unwrap();
-    local.finish_domain(DOMAIN, ids[1]).unwrap();
+    local
+        .finish_domain(DOMAIN, ids[1], &seal_facts(&[&fact]))
+        .unwrap();
     // An introducing seal opens only membership. Later key and grant controls
     // still cannot publish or decrypt until their own chain is completed.
     assert_eq!(local.authority(DOMAIN).unwrap().can_read(bob.user), Ok(()));
@@ -163,8 +177,20 @@ fn signed_key_and_history_evidence_cross_pending_seals_without_opening_capabilit
         local.open_current_phase_secret(&bob_caller, DOMAIN, &bob.receiving),
         Err(RuleError::WaitingSeal)
     ));
-    local.finish_domain(DOMAIN, ids[2]).unwrap();
-    local.finish_domain(DOMAIN, ids[3]).unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            ids[2],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            ids[3],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let handle = local
         .open_historical_phase_secret_handle(&bob_caller, DOMAIN, ids[3])
         .unwrap();
@@ -207,7 +233,13 @@ fn membership_completion_follows_continuity_not_the_nearest_pending_parent() {
         local.authority(DOMAIN).unwrap().can_read(bob.user),
         Err(RuleError::NotAuthorized)
     );
-    local.finish_domain(DOMAIN, ids[0]).unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            ids[0],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(local.authority(DOMAIN).unwrap().can_read(bob.user), Ok(()));
     assert_eq!(
         local.authority(DOMAIN).unwrap().can_edit(bob.user),
@@ -233,13 +265,25 @@ fn membership_completion_follows_continuity_not_the_nearest_pending_parent() {
     }
     // Retrying the old introduction cannot open the later re-addition's latch.
     for id in &ids[..3] {
-        local.finish_domain(DOMAIN, *id).unwrap();
+        local
+            .finish_domain(
+                DOMAIN,
+                *id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
         assert_eq!(
             local.authority(DOMAIN).unwrap().can_read(bob.user),
             Err(RuleError::NotAuthorized)
         );
     }
-    local.finish_domain(DOMAIN, ids[3]).unwrap();
+    local
+        .finish_domain(
+            DOMAIN,
+            ids[3],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(local.authority(DOMAIN).unwrap().can_edit(bob.user), Ok(()));
 }
 
@@ -306,7 +350,14 @@ fn recovery_retains_every_intermediate_narrowing_and_closes_all_abandoned_contro
     for record in &records {
         let id = DomainControlId::from_object_id(record.object_id());
         assert!(local.authority(DOMAIN).unwrap().pending(id).is_none());
-        assert_eq!(local.finish_domain(DOMAIN, id), Err(RuleError::ClosedPhase));
+        assert_eq!(
+            local.finish_domain(
+                DOMAIN,
+                id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+            ),
+            Err(RuleError::ClosedPhase)
+        );
     }
     let successor = append(
         &mut remote,
@@ -425,7 +476,13 @@ fn early_pending_management_hosts_remain_dependencies_after_later_handoffs_and_r
         Err(RuleError::ManagementHostUnavailable)
     );
     for id in &ids {
-        local.finish_domain(DOMAIN, *id).unwrap();
+        local
+            .finish_domain(
+                DOMAIN,
+                *id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
     }
     assert_eq!(
         local.authority(DOMAIN).unwrap().can_read(alice.user),
@@ -493,7 +550,13 @@ fn recovery_cannot_erase_an_intermediate_pending_ownership_transfer() {
         Err(RuleError::OwnershipUnproven)
     );
     for id in &ids {
-        local.finish_domain(DOMAIN, *id).unwrap();
+        local
+            .finish_domain(
+                DOMAIN,
+                *id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
     }
     let restore = recovery(&local, &alice, ids[1], &fresh, 4);
     local.recover_domain(&restore).unwrap();
@@ -548,12 +611,22 @@ fn siblings_of_a_pending_control_remain_a_fork_before_and_after_membership_compl
         .map(|record| local.observe_domain(DOMAIN, record).unwrap())
         .collect();
     assert_eq!(
-        local.finish_domain(DOMAIN, ids[0]),
+        local.finish_domain(
+            DOMAIN,
+            ids[0],
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN)
+        ),
         Err(RuleError::WaitingSeal)
     );
     for finished in [false, true] {
         if finished {
-            local.finish_domain(DOMAIN, base).unwrap();
+            local
+                .finish_domain(
+                    DOMAIN,
+                    base,
+                    &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+                )
+                .unwrap();
         }
         assert_eq!(
             local.authority(DOMAIN).unwrap().status(),
@@ -599,7 +672,7 @@ fn a_successor_cannot_repair_an_invalid_predecessor_seal_or_enable_its_new_membe
         user: bob.user,
         role: Some(Role::Editor),
     };
-    next.action.seal = CanonicalSet::new(vec![parent.id()]);
+    next.action.seal = seal_index(&kernel, DOMAIN, vec![parent.id()]).commitment();
     let second = ControlRecord::sign(
         SignedRequest::sign(next, &alice.device).unwrap(),
         alice.reference(&kernel),
@@ -608,11 +681,11 @@ fn a_successor_cannot_repair_an_invalid_predecessor_seal_or_enable_its_new_membe
     .unwrap();
     let second_id = kernel.observe_domain(DOMAIN, &second).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, first_id),
+        kernel.finish_domain(DOMAIN, first_id, &seal_facts(&[&child])),
         Err(RuleError::NonClosedSeal)
     );
     assert_eq!(
-        kernel.finish_domain(DOMAIN, second_id),
+        kernel.finish_domain(DOMAIN, second_id, &seal_facts(&[&parent])),
         Err(RuleError::WaitingSeal)
     );
     assert_eq!(
@@ -690,7 +763,9 @@ fn an_early_pending_removal_retains_only_its_unfinished_identity_dependency() {
         local.read_fact(&reader, fact.id()),
         Err(RuleError::StaleGeneration)
     );
-    local.finish_domain(DOMAIN, removal.unwrap()).unwrap();
+    local
+        .finish_domain(DOMAIN, removal.unwrap(), &seal_facts(&[&fact]))
+        .unwrap();
     let reader = local.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     let device = DeviceSigningKey::generate(&mut Entropy(102)).unwrap();
     local

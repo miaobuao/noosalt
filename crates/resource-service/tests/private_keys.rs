@@ -213,7 +213,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
                         change: DomainChange::RotateSecret {
                             distribution: Box::new(distribution.distribution().clone()),
                         },
-                        seal: CanonicalSet::new(vec![]),
+                        seal: resource_types::seal::HistorySeal::empty(DOMAIN),
                     },
                 },
                 signing,
@@ -226,6 +226,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
             session.finish_domain(
                 DOMAIN,
                 DomainControlId::from_object_id(record.object_id()),
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
                 &mut Entropy(0x87),
             )?;
             session.cache_current_phase_secret_with_stored_key(

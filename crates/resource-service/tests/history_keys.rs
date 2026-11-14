@@ -61,6 +61,77 @@ impl Repository for CountRepository {
     }
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn domain_completion_rejects_substituted_index_before_missing_facts_or_repository_io() {
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let reads = Rc::new(Cell::new(0));
+    let (mut session, manager) = setup_repository(
+        CountRepository {
+            inner: repository.clone(),
+            reads: reads.clone(),
+        },
+        &[&alice],
+        0xf0,
+    );
+    let missing = FactId::from_object_id(ObjectId::from_bytes([0x91; 32]));
+    let evidence = seal_index(session.kernel().unwrap(), vec![missing]);
+    let record = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        vec![missing],
+        1,
+    );
+    let control = DomainControlId::from_object_id(record.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(record)),
+            &mut Entropy(0x70),
+        )
+        .unwrap();
+    let before_reads = reads.get();
+    let before_records = repository.records.borrow().clone();
+    let checkpoint = session.kernel().unwrap().control_checkpoint();
+    for substituted in [
+        resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        resource_types::seal::HistorySealIndex::new(
+            AccessDomainId::from_bytes([0x92; 32]),
+            evidence.claims().clone(),
+        )
+        .unwrap(),
+        resource_types::seal::HistorySealIndex::new(
+            DOMAIN,
+            [(
+                ResourceId::from_bytes([0x93; 32]),
+                CanonicalSet::new(vec![missing]),
+            )]
+            .into_iter()
+            .collect(),
+        )
+        .unwrap(),
+    ] {
+        assert_eq!(
+            session.finish_domain(
+                DOMAIN,
+                control,
+                &substituted,
+                &mut FailAfter(0, Entropy(0x71)),
+            ),
+            Err(IntentError::Rule(RuleError::NonClosedSeal))
+        );
+    }
+    assert_eq!(
+        session.finish_domain(DOMAIN, control, &evidence, &mut FailAfter(0, Entropy(0x71)),),
+        Err(IntentError::Rule(RuleError::MissingFact(missing)))
+    );
+    assert_eq!(reads.get(), before_reads);
+    assert_eq!(*repository.records.borrow(), before_records);
+    assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+}
+
 struct Fixture {
     transitions: Vec<ControlTransition>,
     policy: DomainControlId,
@@ -108,6 +179,7 @@ fn rotate(
         .finish_domain(
             DOMAIN,
             DomainControlId::from_object_id(record.object_id()),
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
             &mut Entropy(seed + 1),
         )
         .unwrap();
@@ -131,7 +203,7 @@ fn grant_request(
                 change: DomainChange::GrantHistory {
                     grant: Box::new(grant),
                 },
-                seal: CanonicalSet::new(vec![]),
+                seal: resource_types::seal::HistorySeal::empty(DOMAIN),
             },
         },
         &alice.device,
@@ -168,6 +240,10 @@ fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
             .retain_history_candidate(&candidate, &mut Entropy(0x62))
             .unwrap();
     }
+    let member_seal = seal_index(
+        owner.kernel().unwrap(),
+        if sealed { vec![candidate.id()] } else { vec![] },
+    );
     let member = domain_record(
         owner.kernel().unwrap(),
         alice,
@@ -189,6 +265,7 @@ fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
         .finish_domain(
             DOMAIN,
             DomainControlId::from_object_id(member.object_id()),
+            &member_seal,
             &mut Entropy(0x65),
         )
         .unwrap();
@@ -215,7 +292,7 @@ fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
     let mut transitions = Vec::new();
     for record in [first, member, current, record.clone()] {
         let control = DomainControlId::from_object_id(record.object_id());
-        let facts = if record.request.body.action.seal.as_slice().is_empty() {
+        let facts = if record.request.body.action.seal.is_empty(DOMAIN) {
             vec![]
         } else {
             vec![candidate.clone()]
@@ -618,7 +695,12 @@ fn signed_poisoned_envelopes_do_not_bypass_original_commitment_even_on_cached_re
         .unwrap();
     let control = DomainControlId::from_object_id(record.object_id());
     session
-        .finish_domain(DOMAIN, control, &mut Entropy(0x78))
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut Entropy(0x78),
+        )
         .unwrap();
     let records = repository.records.borrow().clone();
     assert!(matches!(

@@ -1,13 +1,14 @@
 use resource_core::keys::HistoryGrantPlan;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use resource_types::{CanonicalSet, DomainControlId, FactId, IntentDigest, ObjectId, OperationId};
+use resource_types::seal::HistorySealIndex;
+use resource_types::{DomainControlId, IntentDigest, ObjectId, OperationId};
 
 /// Approval fixes one original phase source and every target's identity cut.
 /// An obsolete plan requires a new approval, never an implicit rebase.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryKeyGrantIntent {
     pub plan: HistoryGrantPlan,
-    pub seal: CanonicalSet<FactId>,
+    pub seal: HistorySealIndex,
 }
 
 impl HistoryKeyGrantIntent {
@@ -32,7 +33,7 @@ impl WireValue for HistoryKeyGrantIntent {
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             plan: HistoryGrantPlan::decode(decoder)?,
-            seal: CanonicalSet::decode(decoder)?,
+            seal: HistorySealIndex::decode(decoder)?,
         })
     }
 }

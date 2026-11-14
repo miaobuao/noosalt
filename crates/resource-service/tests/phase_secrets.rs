@@ -79,7 +79,7 @@ fn admit_distribution(
                 change: DomainChange::RotateSecret {
                     distribution: Box::new(distribution),
                 },
-                seal: CanonicalSet::new(vec![]),
+                seal: resource_types::seal::HistorySeal::empty(DOMAIN),
             },
         },
         &alice.device,
@@ -93,6 +93,7 @@ fn admit_distribution(
         .finish_domain(
             DOMAIN,
             DomainControlId::from_object_id(record.object_id()),
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
             &mut Entropy(0x84),
         )
         .unwrap();

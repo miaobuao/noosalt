@@ -158,6 +158,7 @@ fn admit_distribution(
         .finish_domain(
             DOMAIN,
             DomainControlId::from_object_id(record.object_id()),
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
             &mut Entropy(0x84),
         )
         .unwrap();
@@ -181,7 +182,14 @@ fn apply_domain(
     session
         .apply_control(ControlTransition::ObserveDomain(Box::new(record)), entropy)
         .unwrap();
-    session.finish_domain(DOMAIN, id, entropy).unwrap();
+    session
+        .finish_domain(
+            DOMAIN,
+            id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            entropy,
+        )
+        .unwrap();
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

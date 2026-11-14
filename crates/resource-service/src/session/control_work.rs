@@ -73,6 +73,9 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(indexed.status);
         }
         kernel.check_key_distribution_authority(caller, intent.domain())?;
+        if intent.seal().domain() != intent.domain() {
+            return Err(RuleError::WrongScope.into());
+        }
         let authority = kernel.authority(intent.domain())?;
         if authority.current_control()? != intent.base() {
             return Err(RuleError::StaleGeneration.into());
@@ -113,7 +116,7 @@ impl<R: Repository> ResourceSession<R> {
                 nonce: intent.nonce(),
                 action: DomainProposal {
                     change,
-                    seal: intent.seal().clone(),
+                    seal: intent.seal().commitment(),
                 },
             },
         )?;
@@ -195,10 +198,16 @@ impl<R: Repository> ResourceSession<R> {
             .preparation
             .intent
             .domain();
+        let seal = self
+            .prepared_domain_control(caller, id, kind)?
+            .preparation
+            .intent
+            .seal()
+            .clone();
         let record =
             self.issue_prepared_domain_control_with_stored_key(caller, id, kind, entropy)?;
         let control = DomainControlId::from_object_id(record.object_id());
-        self.finish_domain(domain, control, entropy)?;
+        self.finish_domain(domain, control, &seal, entropy)?;
         if self.kernel()?.authority(domain)?.current_control()? != control {
             return Err(RuleError::StaleGeneration.into());
         }

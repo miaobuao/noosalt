@@ -108,7 +108,7 @@ fn intent(
                 IntentNonce::from_bytes([0x92; 32]),
             )
             .unwrap(),
-        seal: CanonicalSet::new(vec![]),
+        seal: resource_types::seal::HistorySealIndex::empty(DOMAIN),
     }
 }
 
@@ -492,7 +492,7 @@ fn approval_drift_and_wrong_work_kind_fail_without_io_and_new_identity_cuts_need
                 changed.plan.source.commitment =
                     resource_types::envelope::PhaseSecretCommitment::from_bytes([0x99; 32])
             }
-            _ => changed.seal = CanonicalSet::new(vec![fixture.candidate.id()]),
+            _ => changed.seal = seal_index(session.kernel().unwrap(), vec![fixture.candidate.id()]),
         }
         assert_ne!(changed.digest(), request.digest());
         assert_eq!(
@@ -510,7 +510,7 @@ fn approval_drift_and_wrong_work_kind_fail_without_io_and_new_identity_cuts_need
         base: request.plan.recipients.base,
         profile: PROFILE,
         nonce: request.plan.recipients.nonce,
-        seal: CanonicalSet::new(vec![]),
+        seal: resource_types::seal::HistorySealIndex::empty(DOMAIN),
     };
     assert_eq!(
         session.prepare_domain_rotation_with_stored_key(
@@ -654,7 +654,7 @@ fn missing_seal_waits_on_original_control_and_later_removal_never_resumes_forwar
     let caller = alice.caller(session.kernel().unwrap());
     let candidate = file(session.kernel().unwrap(), &alice, vec![], 0x93);
     let mut request = intent(&session, &alice, &bob, &fixture);
-    request.seal = CanonicalSet::new(vec![candidate.id()]);
+    request.seal = seal_index(session.kernel().unwrap(), vec![candidate.id()]);
     let status = session
         .prepare_history_key_grant_with_stored_keys(&caller, OPERATION, request, &mut Entropy(0xa0))
         .unwrap();

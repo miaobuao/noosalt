@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::seal::HistorySealIndex;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, IdentityProfileId, UserControlId, UserId,
 };
@@ -221,20 +222,7 @@ impl Kernel {
                 control,
                 facts,
             } => {
-                let authority = self.authority(*domain)?;
-                let Some(record) = authority.pending(*control) else {
-                    return if facts.is_empty() {
-                        self.finish_domain(*domain, *control)
-                    } else {
-                        Err(RuleError::InvalidChange)
-                    };
-                };
-                let ids: Vec<_> = facts.iter().map(SignedResourceFact::id).collect();
-                if CanonicalSet::new(ids.clone()) != record.request.body.action.seal
-                    || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
-                {
-                    return Err(RuleError::NonClosedSeal);
-                }
+                let seal = self.check_domain_completion_evidence(*domain, *control, facts)?;
                 for original in facts {
                     let fact = self
                         .files
@@ -245,7 +233,7 @@ impl Kernel {
                     }
                     self.validate_historical(fact)?;
                 }
-                self.finish_domain(*domain, *control)
+                self.finish_domain(*domain, *control, &seal)
             }
         }
     }
@@ -272,18 +260,67 @@ impl Kernel {
         }
     }
 
+    /// Authenticate exact public claims before decrypting any original. This
+    /// does not validate metadata, complete a control or establish a seal basis.
+    pub fn check_domain_completion_evidence(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+        facts: &[SignedResourceFact],
+    ) -> Result<HistorySealIndex, RuleError> {
+        let authority = self.authority(domain)?;
+        let Some(record) = authority.pending(control) else {
+            return if facts.is_empty() && authority.is_control_ready(control)? {
+                Ok(HistorySealIndex::empty(domain))
+            } else {
+                Err(RuleError::InvalidChange)
+            };
+        };
+        let mut seen = BTreeSet::new();
+        let mut claims: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for fact in facts {
+            let context = &fact.encrypted.header.context;
+            if context.domain != domain {
+                return Err(RuleError::WrongScope);
+            }
+            let id = fact.id();
+            if !seen.insert(id) {
+                return Err(RuleError::NonClosedSeal);
+            }
+            claims.entry(context.resource).or_default().push(id);
+        }
+        let seal = HistorySealIndex::new(
+            domain,
+            claims
+                .into_iter()
+                .map(|(resource, ids)| (resource, CanonicalSet::new(ids)))
+                .collect(),
+        )
+        .unwrap();
+        if seal.commitment() != record.request.body.action.seal {
+            return Err(RuleError::NonClosedSeal);
+        }
+        Ok(seal)
+    }
+
     pub fn plan_domain_completion(
         &self,
         domain: AccessDomainId,
         control: DomainControlId,
+        additions: &HistorySealIndex,
     ) -> Result<ControlTransition, RuleError> {
         let authority = self.authority(domain)?;
         let mut facts = Vec::new();
         if let Some(record) = authority.pending(control) {
-            let seal = &record.request.body.action.seal;
+            if additions.domain() != domain
+                || additions.commitment() != record.request.body.action.seal
+            {
+                return Err(RuleError::NonClosedSeal);
+            }
+            let seal = CanonicalSet::new(additions.facts().collect());
             self.files.validate_seal(
                 authority.domain_seal_basis(record.request.body.predecessor)?,
-                seal,
+                additions,
             )?;
             let mut visited = BTreeSet::new();
             for id in seal.as_slice() {

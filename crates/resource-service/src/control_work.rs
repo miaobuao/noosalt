@@ -5,9 +5,9 @@ use resource_core::authority::{DomainChange, DomainProposal};
 use resource_core::{Kernel, SignedRequest, Subject};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
+use resource_types::seal::HistorySealIndex;
 use resource_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, FactId, IntentDigest, IntentNonce, ObjectId,
-    OperationId,
+    AccessDomainId, DomainControlId, IntentDigest, IntentNonce, ObjectId, OperationId,
 };
 
 use crate::IntentError;
@@ -56,7 +56,7 @@ impl DomainControlWorkIntent {
         }
     }
 
-    pub fn seal(&self) -> &CanonicalSet<FactId> {
+    pub fn seal(&self) -> &HistorySealIndex {
         match self {
             Self::Rotation(intent) => &intent.seal,
             Self::HistoryGrant(intent) => &intent.seal,
@@ -132,7 +132,8 @@ impl PreparedDomainControl {
         if body.scope != ControlScope::Domain(self.intent.domain())
             || body.predecessor != self.intent.base()
             || body.nonce != self.intent.nonce()
-            || &body.action.seal != self.intent.seal()
+            || self.intent.seal().domain() != self.intent.domain()
+            || body.action.seal != self.intent.seal().commitment()
         {
             return false;
         }

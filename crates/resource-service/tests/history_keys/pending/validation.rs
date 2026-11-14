@@ -62,7 +62,9 @@ fn assert_closed(session: &mut ResourceSession<impl Repository>, bob: &Actor, fi
 fn complete(session: &mut ResourceSession<impl Repository>, fixture: &Fixture) {
     for transition in fixture.transitions.iter().skip(1).step_by(2) {
         let ControlTransition::FinishDomain {
-            domain, control, ..
+            domain,
+            control,
+            facts,
         } = transition
         else {
             unreachable!()
@@ -76,7 +78,15 @@ fn complete(session: &mut ResourceSession<impl Repository>, fixture: &Fixture) {
             .unwrap()
         {
             session
-                .finish_domain(*domain, *control, &mut FailAfter(0, Entropy(0x85)))
+                .finish_domain(
+                    *domain,
+                    *control,
+                    &seal_index(
+                        session.kernel().unwrap(),
+                        facts.iter().map(SignedResourceFact::id).collect(),
+                    ),
+                    &mut FailAfter(0, Entropy(0x85)),
+                )
                 .unwrap();
             continue;
         }

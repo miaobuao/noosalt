@@ -279,6 +279,11 @@ fn same_names_and_colliding_entry_ids_never_select_an_arrival_winner() {
             kernel.retain_history_candidate(&cross_creation),
             Err(RuleError::InvalidDirectoryMetadata)
         );
+        let seal_seal = seal_index(
+            &kernel,
+            DOMAIN,
+            vec![init.id(), first.id(), second.id(), collision.id()],
+        );
         let seal = domain_record(
             &kernel,
             &alice,
@@ -288,7 +293,7 @@ fn same_names_and_colliding_entry_ids_never_select_an_arrival_winner() {
             vec![init.id(), first.id(), second.id(), collision.id()],
             1,
         );
-        apply_domain(&mut kernel, &seal);
+        apply_sealed_domain(&mut kernel, &seal, &seal_seal);
         let reader = kernel
             .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
             .unwrap();
@@ -446,7 +451,7 @@ fn entry_observations_must_be_live_causal_and_bound_to_one_creation() {
     );
     let control = kernel.observe_domain(DOMAIN, &unclosed).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, control),
+        kernel.finish_domain(DOMAIN, control, &seal_facts(&[&base])),
         Err(RuleError::NonClosedSeal)
     );
 }
@@ -524,7 +529,8 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         vec![base.id()],
         create(2, "missing", TARGET),
     );
-    let revoke = domain_record(
+    let revoke_seal = seal_facts(&[&file, &init, &base, &missing]);
+    let revoke = domain_record_with_seal(
         &kernel,
         &alice,
         &alice,
@@ -533,12 +539,12 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
             user: bob.user,
             role: None,
         },
-        vec![file.id(), init.id(), base.id(), missing.id()],
+        &revoke_seal,
         2,
     );
     let control = kernel.observe_domain(DOMAIN, &revoke).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, control),
+        kernel.finish_domain(DOMAIN, control, &revoke_seal),
         Err(RuleError::MissingFact(missing.id()))
     );
     assert_eq!(
@@ -558,7 +564,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         .unwrap();
     assert_eq!(kernel.directory_view(&waiting), Err(RuleError::WaitingSeal));
     kernel.retain_history_candidate(&missing).unwrap();
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel.finish_domain(DOMAIN, control, &revoke_seal).unwrap();
 
     // Historical validity does not grant current membership or reopen a phase.
     kernel.retain_history_candidate(&offline).unwrap();
@@ -625,7 +631,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
     );
     let control = kernel.observe_domain(DOMAIN, &bad_seal).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, control),
+        kernel.finish_domain(DOMAIN, control, &seal_facts(&[&competing])),
         Err(RuleError::InvalidResourceMetadata)
     );
     assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(base.id()));

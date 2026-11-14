@@ -115,7 +115,13 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
         kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::WaitingSeal)
     ));
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let publication = kernel
         .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
@@ -228,7 +234,13 @@ fn historical_phase_sources_share_immutable_bindings_without_reviving_current_qu
         kernel.historical_phase_secret_source(DOMAIN, policy),
         Err(RuleError::WaitingSeal)
     );
-    kernel.finish_domain(DOMAIN, policy).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            policy,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let caller = owner.caller(&kernel);
     let handle = kernel.open_phase_secret_handle(&caller, DOMAIN).unwrap();
     let original = kernel.phase_secret_binding(&handle).unwrap().clone();
@@ -286,7 +298,13 @@ fn historical_phase_sources_share_immutable_bindings_without_reviving_current_qu
         kernel.historical_phase_secret_source(DOMAIN, removal),
         Err(RuleError::WaitingSeal)
     );
-    kernel.finish_domain(DOMAIN, removal).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            removal,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(
         kernel.historical_phase_secret_source(DOMAIN, removal),
         Err(RuleError::WaitingKeys)
@@ -438,7 +456,13 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         if cut == 1 {
             retire(&mut kernel, &owner, extra.device_id());
         }
-        kernel.finish_domain(DOMAIN, id).unwrap();
+        kernel
+            .finish_domain(
+                DOMAIN,
+                id,
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
         if cut == 2 {
             retire(&mut kernel, &owner, extra.device_id());
         }
@@ -612,7 +636,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
     ));
     assert!(kernel.key_envelope(&publication, reader.subject()).is_err());
     assert_eq!(
-        kernel.finish_domain(DOMAIN, id),
+        kernel.finish_domain(DOMAIN, id, &seal_facts(&[&work])),
         Err(RuleError::MissingFact(work.id()))
     );
     assert!(matches!(
@@ -627,7 +651,9 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
         Err(RuleError::WaitingSeal)
     ));
     kernel.retain_history_candidate(&work).unwrap();
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    kernel
+        .finish_domain(DOMAIN, id, &seal_facts(&[&work]))
+        .unwrap();
     assert!(
         kernel
             .open_key_publication(&owner.caller(&kernel), DOMAIN)
@@ -757,7 +783,13 @@ fn publication_selects_only_current_signed_bytes_and_never_reactivates_old_phase
         kernel.open_key_publication(&caller, DOMAIN),
         Err(RuleError::WaitingSeal)
     ));
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     let expected = next.distribution().clone();
     assert_ne!(expected, *unsigned.distribution());
     drop((initial, next, unsigned));

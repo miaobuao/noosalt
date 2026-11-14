@@ -128,7 +128,7 @@ fn pairing_uses_daily_management_and_host_retirement_requires_handoff() {
                 user: bob.user,
                 role: Some(Role::Viewer),
             },
-            seal: CanonicalSet::new(vec![]),
+            seal: resource_types::seal::HistorySeal::empty(DOMAIN),
         },
     };
     let old_host_record = ControlRecord::sign(
@@ -333,6 +333,7 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
     );
     assert_eq!(kernel.retain_history_candidate(&init), Ok(init.id()));
 
+    let remove_seal = seal_index(&kernel, DOMAIN, vec![init.id()]);
     let remove = domain_record(
         &kernel,
         &alice,
@@ -345,7 +346,7 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
         vec![init.id()],
         4,
     );
-    apply_domain(&mut kernel, &remove);
+    apply_sealed_domain(&mut kernel, &remove, &remove_seal);
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().can_read(bob.user),
         Err(RuleError::NotAuthorized)
@@ -394,7 +395,7 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
     );
     let pending = kernel.observe_domain(DOMAIN, &grant).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, pending),
+        kernel.finish_domain(DOMAIN, pending, &seal_facts(&[&init])),
         Err(RuleError::MissingFact(init.id()))
     );
     let device = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
@@ -424,7 +425,9 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
         Ok(WorkDisposition::WaitingControl)
     );
     kernel.retain_history_candidate(&init).unwrap();
-    kernel.finish_domain(DOMAIN, pending).unwrap();
+    kernel
+        .finish_domain(DOMAIN, pending, &seal_facts(&[&init]))
+        .unwrap();
     assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(init.id()));
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().can_read(bob.user),

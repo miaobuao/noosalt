@@ -160,7 +160,7 @@ fn intent(session: &ResourceSession<impl Repository>) -> DomainRotationIntent {
             .unwrap(),
         profile: PROFILE,
         nonce: IntentNonce::from_bytes([0x52; 32]),
-        seal: CanonicalSet::new(vec![]),
+        seal: resource_types::seal::HistorySealIndex::empty(DOMAIN),
     }
 }
 
@@ -531,9 +531,10 @@ fn approval_drift_nonmanagers_lock_and_stale_predecessors_fail_before_io_or_entr
             2 => changed.profile = ProtocolProfileId::from_bytes([0x61; 32]),
             3 => changed.nonce = IntentNonce::from_bytes([0x61; 32]),
             _ => {
-                changed.seal = CanonicalSet::new(vec![FactId::from_object_id(
-                    ObjectId::from_bytes([0x61; 32]),
-                )])
+                changed.seal = seal_index(
+                    session.kernel().unwrap(),
+                    vec![FactId::from_object_id(ObjectId::from_bytes([0x61; 32]))],
+                )
             }
         }
         assert_eq!(
@@ -725,7 +726,7 @@ fn missing_seal_resumes_original_issuance_and_later_policies_are_not_this_intent
     let fact = file(session.kernel().unwrap(), &alice, vec![], 0x41);
     let next = OperationId::from_bytes([0x65; 32]);
     let mut request = intent(&session);
-    request.seal = CanonicalSet::new(vec![fact.id()]);
+    request.seal = seal_index(session.kernel().unwrap(), vec![fact.id()]);
     let status = session
         .prepare_domain_rotation_with_stored_key(&caller, next, request, &mut Entropy(0x71))
         .unwrap();

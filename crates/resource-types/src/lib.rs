@@ -10,6 +10,7 @@ mod ids;
 pub mod local;
 pub mod recovery;
 mod resource;
+pub mod seal;
 mod set;
 mod signature;
 

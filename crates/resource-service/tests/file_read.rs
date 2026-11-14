@@ -131,7 +131,14 @@ fn grant_history(
             &mut entropy,
         )
         .unwrap();
-    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+    session
+        .finish_domain(
+            DOMAIN,
+            id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut entropy,
+        )
+        .unwrap();
 }
 
 fn selected(body: &Body) -> CanonicalSet<ObjectId> {

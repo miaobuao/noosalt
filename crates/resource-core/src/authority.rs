@@ -8,6 +8,7 @@ use resource_crypto::{
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::envelope::DomainIndexCommitment;
+use resource_types::seal::HistorySeal;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
     ManagementKeyId, ObjectId, ResourceId, UserId,
@@ -220,7 +221,7 @@ impl WireValue for DomainChange {
 pub struct DomainProposal {
     pub change: DomainChange,
     /// Additions only. There is deliberately no replacement or removal field.
-    pub seal: CanonicalSet<FactId>,
+    pub seal: HistorySeal,
 }
 
 impl ControlAction for DomainProposal {
@@ -241,7 +242,7 @@ impl WireValue for DomainProposal {
         decoder.array(2)?;
         Ok(Self {
             change: DomainChange::decode(decoder)?,
-            seal: CanonicalSet::decode(decoder)?,
+            seal: HistorySeal::decode(decoder)?,
         })
     }
 }
@@ -809,7 +810,7 @@ impl Authority {
         if !validated.matches(
             self.domain,
             record.request.body.predecessor,
-            &record.request.body.action.seal,
+            record.request.body.action.seal,
         ) {
             return Err(RuleError::NonClosedSeal);
         }
@@ -932,7 +933,7 @@ impl Authority {
         let mut state = previous.clone();
         match &proposal.change {
             DomainChange::Seal => {
-                if !role.can_edit() || proposal.seal.as_slice().is_empty() {
+                if !role.can_edit() || proposal.seal.is_empty(self.domain) {
                     return Err(RuleError::NotAuthorized);
                 }
             }

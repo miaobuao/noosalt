@@ -110,7 +110,12 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
         )
         .unwrap();
     session
-        .finish_domain(DOMAIN, id, &mut Entropy(0x71))
+        .finish_domain(
+            DOMAIN,
+            id,
+            &seal_index(session.kernel().unwrap(), vec![first.id()]),
+            &mut Entropy(0x71),
+        )
         .unwrap();
     let baseline = session.kernel().unwrap().control_checkpoint();
     let removal = domain_record(

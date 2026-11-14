@@ -56,7 +56,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
     );
     let id = kernel.observe_domain(DOMAIN, &remove).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, id),
+        kernel.finish_domain(DOMAIN, id, &seal_facts(&[&init, &missing])),
         Err(RuleError::MissingFact(missing.id()))
     );
     assert_eq!(
@@ -86,7 +86,9 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         &missing
     );
     kernel.retain_history_candidate(&missing).unwrap();
-    kernel.finish_domain(DOMAIN, id).unwrap();
+    kernel
+        .finish_domain(DOMAIN, id, &seal_facts(&[&init, &missing]))
+        .unwrap();
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().status(),
         ControlStatus::Ready
@@ -118,7 +120,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
-        kernel.finish_domain(DOMAIN, id),
+        kernel.finish_domain(DOMAIN, id, &seal_facts(&[&next_missing])),
         Err(RuleError::MissingFact(next_missing.id()))
     );
 }

@@ -133,7 +133,13 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
             actor.user == alice.user
         );
     }
-    kernel.finish_domain(DOMAIN, control).unwrap();
+    kernel
+        .finish_domain(
+            DOMAIN,
+            control,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
     assert_eq!(
         kernel.read_file_version(&version),
         Err(RuleError::StaleGeneration)
@@ -206,7 +212,13 @@ fn recovery_rebuilds_disclosure_from_only_completed_selected_grants() {
         kernel.recover_domain(&restore).unwrap();
         // Reobserving completion of the excluded branch cannot repopulate
         // the selected projection, even though its evidence remains retained.
-        kernel.finish_domain(DOMAIN, ids[0]).unwrap();
+        kernel
+            .finish_domain(
+                DOMAIN,
+                ids[0],
+                &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
         let reader = kernel
             .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE)
             .unwrap();

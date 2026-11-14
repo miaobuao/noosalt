@@ -11,18 +11,19 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
     other_body.resource = other;
     let second = seal_fact(&kernel, &alice, other_body, &alice.device);
     kernel.retain_history_candidate(&first).unwrap();
-    let common = domain_record(
+    let common_seal = seal_facts(&[&first, &second]);
+    let common = domain_record_with_seal(
         &kernel,
         &alice,
         &alice,
         &manager,
         DomainChange::Seal,
-        vec![first.id(), second.id()],
+        &common_seal,
         1,
     );
     let common = kernel.observe_domain(DOMAIN, &common).unwrap();
     assert_eq!(
-        kernel.finish_domain(DOMAIN, common),
+        kernel.finish_domain(DOMAIN, common, &common_seal),
         Err(RuleError::MissingFact(second.id()))
     );
     for (resource, fact) in [(RESOURCE, first.id()), (other, second.id())] {
@@ -34,7 +35,7 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
         ));
     }
     kernel.retain_history_candidate(&second).unwrap();
-    kernel.finish_domain(DOMAIN, common).unwrap();
+    kernel.finish_domain(DOMAIN, common, &common_seal).unwrap();
 
     let first_next = file(&kernel, &alice, vec![first.id()], 2);
     let mut other_body = first_next.body().clone();
@@ -44,6 +45,7 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
     for fact in [&first_next, &second_next] {
         kernel.retain_history_candidate(fact).unwrap();
     }
+    let left_seal = seal_index(&kernel, DOMAIN, vec![first_next.id()].clone());
     let left = domain_record(
         &kernel,
         &alice,
@@ -53,6 +55,7 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
         vec![first_next.id()],
         2,
     );
+    let right_seal = seal_index(&kernel, DOMAIN, vec![second_next.id()].clone());
     let right = domain_record(
         &kernel,
         &alice,
@@ -62,8 +65,8 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
         vec![second_next.id()],
         3,
     );
-    let selected = apply_domain(&mut kernel, &left);
-    apply_domain(&mut kernel, &right);
+    let selected = apply_sealed_domain(&mut kernel, &left, &left_seal);
+    apply_sealed_domain(&mut kernel, &right, &right_seal);
     let fresh =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(100)).unwrap();
     let recovery = recovery(&kernel, &alice, selected, &fresh, 4);

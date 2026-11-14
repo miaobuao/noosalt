@@ -102,7 +102,9 @@ fn record(change: DomainChange) -> ControlRecord<DomainProposal> {
                 nonce: IntentNonce::from_bytes([14; 32]),
                 action: DomainProposal {
                     change,
-                    seal: CanonicalSet::new(vec![]),
+                    seal: resource_types::seal::HistorySeal::empty(AccessDomainId::from_bytes(
+                        [11; 32],
+                    )),
                 },
             },
             signature: Ed25519Signature::from_bytes([17; 64]),

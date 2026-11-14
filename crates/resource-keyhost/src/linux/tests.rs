@@ -428,7 +428,7 @@ fn isolated_provider_worker() {
                 base: session.kernel()?.authority(DOMAIN)?.current_control()?,
                 profile: PROFILE,
                 nonce: IntentNonce::from_bytes([2; 32]),
-                seal: CanonicalSet::new(vec![]),
+                seal: resource_types::seal::HistorySealIndex::empty(DOMAIN),
             };
             let status = session.prepare_domain_rotation_with_stored_key(
                 caller,

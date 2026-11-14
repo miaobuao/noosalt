@@ -252,6 +252,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
         kernel.file_history(&reader),
         Err(RuleError::AmbiguousResource)
     );
+    let seal_seal = seal_index(&kernel, DOMAIN, vec![first.id()].clone());
     let seal = domain_record(
         &kernel,
         &alice,
@@ -261,7 +262,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
         vec![first.id()],
         1,
     );
-    apply_domain(&mut kernel, &seal);
+    apply_sealed_domain(&mut kernel, &seal, &seal_seal);
     let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
