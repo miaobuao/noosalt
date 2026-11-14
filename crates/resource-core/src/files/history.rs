@@ -7,13 +7,19 @@ use crate::RuleError;
 use crate::authority::{SealBasis, WriterAuthorization};
 
 use super::directory::EntryLineage;
-use super::{ResourceMetadata, SignedResourceFact};
+use super::{OpenedResourceFact, ResourceMetadata};
 
 pub(crate) struct ValidatedResourceFact {
-    pub(super) fact: SignedResourceFact,
+    pub(super) fact: OpenedResourceFact,
     pub(super) phase: u64,
     pub(super) genesis: FactId,
     pub(super) entry: Option<EntryLineage>,
+}
+
+impl ValidatedResourceFact {
+    pub(crate) fn fact(&self) -> &OpenedResourceFact {
+        &self.fact
+    }
 }
 
 /// Only resource-metadata validation can create this proof, not an administrator signature.
@@ -52,7 +58,7 @@ impl ResourceHistory {
         self.resources.contains_key(&(domain, resource))
     }
 
-    pub(crate) fn fact(&self, id: FactId) -> Option<&SignedResourceFact> {
+    pub(crate) fn fact(&self, id: FactId) -> Option<&OpenedResourceFact> {
         self.facts.get(&id).map(|fact| &fact.fact)
     }
 
@@ -68,17 +74,16 @@ impl ResourceHistory {
 
     pub(crate) fn validate(
         &self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
         authorization: &WriterAuthorization,
     ) -> Result<ValidatedResourceFact, RuleError> {
-        let body = &fact.body;
+        let body = fact.body();
         if authorization.domain != body.domain
             || authorization.policy != body.policy
             || authorization.device != body.author
         {
             return Err(RuleError::WrongScope);
         }
-        fact.verify_signature()?;
         if matches!(&body.metadata, ResourceMetadata::File(file) if file.content.domain() != body.domain)
         {
             return Err(RuleError::InvalidResourceMetadata);
@@ -96,7 +101,7 @@ impl ResourceHistory {
                     .facts
                     .get(parent)
                     .ok_or(RuleError::MissingFact(*parent))?;
-                let previous_body = &previous.fact.body;
+                let previous_body = previous.fact.body();
                 if previous_body.domain != body.domain
                     || previous_body.resource != body.resource
                     || previous_body.profile != body.profile
@@ -123,7 +128,7 @@ impl ResourceHistory {
         if self.facts.contains_key(&id) {
             return;
         }
-        let body = &validated.fact.body;
+        let body = validated.fact.body();
         if body.is_genesis() {
             self.genesis
                 .entry((body.domain, body.resource))
@@ -154,30 +159,30 @@ impl ResourceHistory {
                 continue;
             }
             let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
-            pending.extend(previous.body.parents.as_slice());
+            pending.extend(previous.body().parents.as_slice());
         }
         Ok(visited)
     }
 
     pub(crate) fn validate_current_ancestry(
         &self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
         basis: SealBasis<'_>,
     ) -> Result<(), RuleError> {
-        if !basis.policies.contains(&fact.body.policy) {
+        if !basis.policies.contains(&fact.body().policy) {
             return Err(RuleError::ClosedPhase);
         }
-        let mut pending = fact.body.parents.as_slice().to_vec();
+        let mut pending = fact.body().parents.as_slice().to_vec();
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) || basis.sealed.contains(&id) {
                 continue;
             }
             let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;
-            if !basis.policies.contains(&previous.body.policy) {
+            if !basis.policies.contains(&previous.body().policy) {
                 return Err(RuleError::ClosedPhase);
             }
-            pending.extend(previous.body.parents.as_slice());
+            pending.extend(previous.body().parents.as_slice());
         }
         Ok(())
     }
@@ -193,7 +198,7 @@ impl ResourceHistory {
         let included = |id: &FactId| basis.sealed.contains(id) || added.contains(id);
         for id in &added {
             let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
-            let body = &candidate.fact.body;
+            let body = candidate.fact.body();
             if body.domain != basis.domain {
                 return Err(RuleError::WrongScope);
             }

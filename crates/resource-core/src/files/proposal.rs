@@ -4,7 +4,7 @@ use crate::RuleError;
 use crate::authority::SealBasis;
 
 use super::{
-    FileVersion, LinearFileHistory, ResourceHistory, ResourceMetadata, SignedResourceFact,
+    FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceMetadata,
 };
 
 /// A product service resolves user intent into explicit metadata. This proposal
@@ -42,16 +42,16 @@ impl ResourceHistory {
         let history = self.linear_history(proposal.target.resource, basis)?;
         for parent in proposal.parents.as_slice() {
             let previous = self.proposal_source(proposal.target, *parent, &history)?;
-            if previous.body.profile != proposal.profile {
+            if previous.body().profile != proposal.profile {
                 return Err(RuleError::InvalidResourceMetadata);
             }
         }
         if let Some(id) = proposal.version.adopted_from {
             let source = self.proposal_source(proposal.target, id, &history)?;
-            let ResourceMetadata::File(version) = &source.body.metadata else {
+            let ResourceMetadata::File(version) = &source.body().metadata else {
                 unreachable!()
             };
-            if source.body.profile != proposal.profile
+            if source.body().profile != proposal.profile
                 || version.content != proposal.version.content
             {
                 return Err(RuleError::InvalidResourceMetadata);
@@ -65,12 +65,12 @@ impl ResourceHistory {
         target: ResourceRef,
         id: FactId,
         history: &LinearFileHistory,
-    ) -> Result<&SignedResourceFact, RuleError> {
+    ) -> Result<&OpenedResourceFact, RuleError> {
         let fact = self.fact(id).ok_or(RuleError::MissingFact(id))?;
-        if fact.body.domain != target.domain || fact.body.resource != target.resource {
+        if fact.body().domain != target.domain || fact.body().resource != target.resource {
             return Err(RuleError::WrongScope);
         }
-        if !matches!(fact.body.metadata, ResourceMetadata::File(_)) {
+        if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);
         }
         if !history.versions().contains(&id) {

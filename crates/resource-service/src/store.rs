@@ -132,6 +132,14 @@ impl<R: Repository> EncryptedStore<R> {
         }
     }
 
+    /// Rebuild availability from each original journal observation, without
+    /// forgetting any revision or ciphertext already seen by this writer.
+    pub fn begin_session_replay(&self) {
+        for observation in self.observed.borrow_mut().values_mut() {
+            observation.committed = false;
+        }
+    }
+
     pub fn record_key(
         &self,
         purpose: LocalRecordPurpose,

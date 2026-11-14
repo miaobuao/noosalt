@@ -75,12 +75,12 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let scratch = Scratch::new();
-    let (mut session, manager) = setup_repository(
+    let (mut session, manager) = setup_repository_ready(
         SqliteRepository::create(&scratch.0).unwrap(),
         &[&alice, &bob],
         0xf0,
     );
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -91,7 +91,7 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
     );
     let first = file(session.kernel().unwrap(), &bob, vec![], 0x61);
     session
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     // Persist a real seal closure before the crash, not just empty memberships.
     let seal = domain_record(
@@ -150,7 +150,7 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
             for private in [
                 alice.genesis.to_canonical_bytes(),
                 bob.genesis.to_canonical_bytes(),
-                first.to_canonical_bytes(),
+                first.original().to_canonical_bytes(),
                 removal.to_canonical_bytes(),
                 bob.subject.to_canonical_bytes(),
                 first.id().object_id().as_bytes().to_vec(),
@@ -248,7 +248,7 @@ fn file_intent() -> FileWriteIntent {
 fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result() {
     let alice = Actor::new(10);
     let scratch = Scratch::new();
-    let (mut session, _) = setup_repository(
+    let (mut session, _) = setup_repository_ready(
         SqliteRepository::create(&scratch.0).unwrap(),
         &[&alice],
         0xf0,
@@ -301,7 +301,7 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
             let bytes = std::fs::read(entry.unwrap().path()).unwrap();
             for private in [
                 fixed.to_canonical_bytes(),
-                original.to_canonical_bytes(),
+                original.original().to_canonical_bytes(),
                 file_intent().to_canonical_bytes(),
                 vec![0x55; 32],
                 store_key().expose_secret().to_vec(),

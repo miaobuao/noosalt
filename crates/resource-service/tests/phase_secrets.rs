@@ -130,6 +130,66 @@ fn material_key(binding: &resource_core::keys::PhaseSecretBinding) -> LocalRecor
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn an_external_opened_view_cannot_commit_an_original_without_replayable_local_material() {
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let (mut session, manager) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    rotate(&mut session, &alice, &manager, 0x60);
+    let caller = alice.caller(session.kernel().unwrap());
+    let fact = file(session.kernel().unwrap(), &alice, vec![], 1);
+    let prepared = session
+        .kernel()
+        .unwrap()
+        .prepare_admission(&caller, &fact)
+        .unwrap();
+    let records = repository.records.borrow().clone();
+    assert_eq!(
+        session.commit_admission(prepared, &mut FailAfter(0, Entropy(0))),
+        Err(IntentError::UnknownPhaseSecret)
+    );
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    assert_eq!(*repository.records.borrow(), records);
+    assert!(
+        !session
+            .retention()
+            .unwrap()
+            .is_protected(ObjectId::from_bytes([1; 32]))
+    );
+    let status = session
+        .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
+        .unwrap();
+    let material = repository.records.borrow()[&material_key(&status.binding)].clone();
+    let prepared = session
+        .kernel()
+        .unwrap()
+        .prepare_admission(&caller, &fact)
+        .unwrap();
+    assert_eq!(
+        session.commit_admission(prepared, &mut Entropy(0x86)),
+        Ok(fact.id())
+    );
+    session.recover(&mut Entropy(0x90)).unwrap();
+    drop(session.into_repository());
+    let session =
+        ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0x91)).unwrap();
+    let caller = alice.caller(session.kernel().unwrap());
+    let read = session
+        .kernel()
+        .unwrap()
+        .open_read(&caller, DOMAIN, RESOURCE)
+        .unwrap();
+    assert_eq!(
+        session.kernel().unwrap().read_fact(&read, fact.id()),
+        Ok(&fact)
+    );
+    assert_eq!(
+        repository.records.borrow()[&material_key(&status.binding)],
+        material
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn one_exact_material_record_reopens_without_receiving_keys_or_persisted_capabilities() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);

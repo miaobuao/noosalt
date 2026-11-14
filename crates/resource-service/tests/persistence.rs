@@ -39,7 +39,7 @@ fn registration_and_planning_acknowledge_only_committed_state_and_reconcile_lost
                 fault: fault.clone(),
             };
             let mut entropy = Entropy(0x60);
-            let (mut kernel, _) = setup_repository(repository, &[&alice], 0xf0);
+            let (mut kernel, _) = setup_repository_ready(repository, &[&alice], 0xf0);
             let mut service = service();
             let caller = alice.caller(kernel.kernel().unwrap());
             if planning {
@@ -135,15 +135,15 @@ fn registration_and_planning_acknowledge_only_committed_state_and_reconcile_lost
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_generation_bound() {
     let alice = Actor::new(10);
-    let (mut kernel, _) = setup(&[&alice]);
+    let (mut kernel, _) = setup_ready(&[&alice]);
     let caller = alice.caller(kernel.kernel().unwrap());
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
     kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     kernel
-        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .retain_history_candidate(second.original(), &mut Entropy(0x50))
         .unwrap();
     let mut service = service();
     let mut entropy = Entropy(0x60);
@@ -162,24 +162,22 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     let plan = service
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
-    let old_admission = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, plan, &alice.device)
-        .unwrap();
     let fixed = plan.fact().to_canonical_bytes();
+    let old_admission = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
+        .unwrap();
     let repository = kernel.into_repository();
     let mut fresh_kernel =
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0xf1)).unwrap();
     fresh_kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     fresh_kernel
-        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .retain_history_candidate(second.original(), &mut Entropy(0x50))
         .unwrap();
     let late = file(fresh_kernel.kernel().unwrap(), &alice, vec![second.id()], 3);
     fresh_kernel
-        .retain_history_candidate(&late, &mut Entropy(0x50))
+        .retain_history_candidate(late.original(), &mut Entropy(0x50))
         .unwrap();
     let caller = alice.caller(fresh_kernel.kernel().unwrap());
     assert_eq!(
@@ -207,8 +205,8 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
             &mut Entropy(0x91),
         )
         .unwrap();
-    assert_eq!(admission.fact().body.parents.as_slice(), [second.id()]);
-    assert_eq!(admission.fact().body.to_canonical_bytes(), fixed);
+    assert_eq!(admission.fact().body().parents.as_slice(), [second.id()]);
+    assert_eq!(admission.fact().body().to_canonical_bytes(), fixed);
     let result = admission.fact().clone();
     fresh_kernel
         .commit_admission(admission, &mut Entropy(0x51))
@@ -256,8 +254,8 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
 fn recovered_requests_keep_subject_isolation_and_never_reauthorize_a_closed_phase() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut kernel, manager) = setup(&[&alice, &bob]);
-    set_member(
+    let (mut kernel, manager) = setup_ready(&[&alice, &bob]);
+    set_member_ready(
         &mut kernel,
         &alice,
         &manager,
@@ -319,10 +317,13 @@ fn recovered_requests_keep_subject_isolation_and_never_reauthorize_a_closed_phas
         fixed
     );
     assert!(matches!(
-        kernel
-            .kernel()
-            .unwrap()
-            .prepare_fixed_file_admission(&bob_caller, &fixed, &bob.device),
+        kernel.kernel().unwrap().prepare_fixed_file_admission(
+            &bob_caller,
+            &fixed,
+            &resource_crypto::PhaseSecret::from_bytes([0; 32]),
+            &bob.device,
+            &mut Entropy(0x93)
+        ),
         Err(RuleError::WrongSubject)
     ));
 }
@@ -332,7 +333,7 @@ fn recovered_requests_keep_subject_isolation_and_never_reauthorize_a_closed_phas
 fn local_store_identity_key_record_context_and_entropy_fail_closed() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut kernel, _) = setup_repository(repository.clone(), &[&alice], 0x50);
+    let (mut kernel, _) = setup_repository_ready(repository.clone(), &[&alice], 0x50);
     let mut caller = alice.caller(kernel.kernel().unwrap());
     let mut service = service();
     assert!(matches!(
@@ -476,7 +477,7 @@ fn sqlite_roundtrip_keeps_workflow_private_and_does_not_restore_old_capabilities
         &mut entropy,
     )
     .unwrap();
-    bootstrap(&mut kernel, &[&alice], &mut entropy);
+    bootstrap_ready(&mut kernel, &[&alice], &mut entropy);
     let caller = alice.caller(kernel.kernel().unwrap());
     let mut service = service();
     let intent = create();

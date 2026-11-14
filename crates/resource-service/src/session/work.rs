@@ -75,7 +75,12 @@ impl<R: Repository> ResourceSession<R> {
             self.store
                 .prepare_write(key, LocalRecordPurpose::ObjectWork, None, &work, entropy)?;
         let event = SessionEvent::StageObjectWork(binding.clone());
-        event.apply(&mut self.kernel, &mut self.retention, &mut self.work)?;
+        event.apply(
+            &mut self.kernel,
+            &mut self.retention,
+            &mut self.work,
+            &self.store,
+        )?;
         self.blocked = true;
         self.persist_event(event, vec![write], entropy)?;
         Ok(binding.status(ObjectWorkPhase::Staged))
@@ -129,7 +134,12 @@ impl<R: Repository> ResourceSession<R> {
                 entropy,
             )?;
             let event = SessionEvent::PublishObjectWork(work.binding.clone());
-            event.apply(&mut self.kernel, &mut self.retention, &mut self.work)?;
+            event.apply(
+                &mut self.kernel,
+                &mut self.retention,
+                &mut self.work,
+                &self.store,
+            )?;
             self.blocked = true;
             self.persist_event(event, vec![write], entropy)?;
         }

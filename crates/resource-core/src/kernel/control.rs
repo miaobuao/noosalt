@@ -235,8 +235,15 @@ impl Kernel {
                 {
                     return Err(RuleError::NonClosedSeal);
                 }
-                for fact in facts {
-                    self.retain_history_candidate(fact)?;
+                for original in facts {
+                    let fact = self
+                        .files
+                        .fact(original.id())
+                        .ok_or(RuleError::MissingFact(original.id()))?;
+                    if fact.original() != original {
+                        return Err(RuleError::InvalidResourceMetadata);
+                    }
+                    self.validate_historical(fact)?;
                 }
                 self.finish_domain(*domain, *control)
             }
@@ -281,11 +288,11 @@ impl Kernel {
                 let mut pending = vec![(*id, false)];
                 while let Some((id, expanded)) = pending.pop() {
                     if expanded {
-                        facts.push(self.files.fact(id).unwrap().clone());
+                        facts.push(self.files.fact(id).unwrap().original().clone());
                     } else if visited.insert(id) {
                         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
                         pending.push((id, true));
-                        for parent in fact.body.parents.as_slice() {
+                        for parent in fact.body().parents.as_slice() {
                             if seal.as_slice().binary_search(parent).is_ok() {
                                 pending.push((*parent, false));
                             }

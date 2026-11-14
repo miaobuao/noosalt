@@ -15,7 +15,7 @@ fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
     use resource_service::{HostError, HostLockState, ResourceHost};
 
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -68,7 +68,7 @@ fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
 fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_protection() {
     let alice = Actor::new(10);
     for cleanup in 0..3 {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
         let key = index();
@@ -149,8 +149,8 @@ fn wrong_subject_namespace_lock_recovery_removal_and_retirement_stop_even_empty_
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     for change in 0..4 {
-        let (mut session, manager) = setup(&[&alice, &bob]);
-        set_member(
+        let (mut session, manager) = setup_ready(&[&alice, &bob]);
+        set_member_ready(
             &mut session,
             &alice,
             &manager,
@@ -267,7 +267,7 @@ fn wrong_subject_namespace_lock_recovery_removal_and_retirement_stop_even_empty_
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_content() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -352,7 +352,7 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
 fn unsealed_closed_phase_metadata_cannot_open_body_reads_or_acquire_a_version_lease() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -372,7 +372,7 @@ fn unsealed_closed_phase_metadata_cannot_open_body_reads_or_acquire_a_version_le
         body.content,
         &mut entropy,
     );
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -405,7 +405,7 @@ fn uncertain_narrowing_closes_reads_and_recovery_never_revives_old_streams() {
     let bob = Actor::new(30);
     for committed in [false, true] {
         let fault = Rc::new(Cell::new(None));
-        let (mut session, manager) = setup_repository(
+        let (mut session, manager) = setup_repository_ready(
             FaultRepository {
                 inner: TestRepository::default(),
                 fault: fault.clone(),
@@ -413,7 +413,7 @@ fn uncertain_narrowing_closes_reads_and_recovery_never_revives_old_streams() {
             &[&alice, &bob],
             0xf0,
         );
-        set_member(
+        set_member_ready(
             &mut session,
             &alice,
             &manager,

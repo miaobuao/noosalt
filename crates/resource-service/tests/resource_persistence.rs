@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, Role};
-use resource_core::files::{DirectoryChange, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{DirectoryChange, ResourceMetadata};
 use resource_core::repository::RepositoryError;
 use resource_core::{ControlTransition, RuleError};
 use resource_service::FileWriteIntent;
@@ -30,7 +30,7 @@ fn admission_and_operation_result_are_atomic_across_lost_acks_and_process_recove
     for committed in [false, true] {
         let repository = TestRepository::default();
         let fault = Rc::new(Cell::new(None));
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: repository.clone(),
                 fault: fault.clone(),
@@ -142,9 +142,9 @@ fn admission_and_operation_result_are_atomic_across_lost_acks_and_process_recove
 fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_work() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
     let mut entropy = Entropy(0x60);
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -158,14 +158,16 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     let offline = file(session.kernel().unwrap(), &bob, vec![first.id()], 2);
     for fact in [&first, &offline] {
         session
-            .retain_history_candidate(fact, &mut entropy)
+            .retain_history_candidate(fact.original(), &mut entropy)
             .unwrap();
     }
     let directory = |session: &ResourceSession<_>, parents: Vec<FactId>, change| {
-        let mut body = file(session.kernel().unwrap(), &alice, parents, 0).body;
+        let mut body = file(session.kernel().unwrap(), &alice, parents, 0)
+            .body()
+            .clone();
         body.resource = DIRECTORY;
         body.metadata = ResourceMetadata::Directory(change);
-        SignedResourceFact::sign(body, &alice.device).unwrap()
+        seal_fact(session.kernel().unwrap(), &alice, body)
     };
     let init = directory(&session, vec![], DirectoryChange::Initialize);
     let create = directory(
@@ -204,7 +206,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     );
     for fact in [&rename, &remove] {
         session
-            .retain_history_candidate(fact, &mut entropy)
+            .retain_history_candidate(fact.original(), &mut entropy)
             .unwrap();
     }
     let handle = session
@@ -290,7 +292,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
 fn recovery_checks_the_exact_committed_operation_effect_not_just_the_metadata_frontier() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let caller = alice.caller(session.kernel().unwrap());
     let mut service = service();
     let mut entropy = Entropy(0x60);
@@ -344,15 +346,17 @@ fn recovery_checks_the_exact_committed_operation_effect_not_just_the_metadata_fr
 fn operation_commit_rejects_substitution_and_stale_generations_without_recording_a_result() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, manager) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, manager) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let caller = alice.caller(session.kernel().unwrap());
     let mut service = service();
     let mut entropy = Entropy(0x60);
-    let mut other = file(session.kernel().unwrap(), &alice, vec![], 0x84).body;
+    let mut other = file(session.kernel().unwrap(), &alice, vec![], 0x84)
+        .body()
+        .clone();
     other.resource = DIRECTORY;
-    let other = SignedResourceFact::sign(other, &alice.device).unwrap();
+    let other = seal_fact(session.kernel().unwrap(), &alice, other);
     session
-        .retain_history_candidate(&other, &mut entropy)
+        .retain_history_candidate(other.original(), &mut entropy)
         .unwrap();
     service
         .submit(&mut session, &caller, OPERATION, create(), &mut entropy)

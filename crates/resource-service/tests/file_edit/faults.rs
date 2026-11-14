@@ -11,7 +11,7 @@ fn uncertain_initial_and_source_read_commits_keep_the_session_closed_and_recover
         for committed in [false, true] {
             let repository = TestRepository::default();
             let fault = Rc::new(Cell::new(None));
-            let (mut session, _) = setup_repository(
+            let (mut session, _) = setup_repository_ready(
                 FaultRepository {
                     inner: repository,
                     fault: fault.clone(),
@@ -84,7 +84,7 @@ fn each_edit_output_transaction_seam_reuses_the_original_object_and_dek_before_a
             for committed in [false, true] {
                 let repository = TestRepository::default();
                 let fault = Rc::new(Cell::new(None));
-                let (mut session, _) = setup_repository(
+                let (mut session, _) = setup_repository_ready(
                     FaultAtRepository {
                         inner: repository.clone(),
                         remaining: fault.clone(),

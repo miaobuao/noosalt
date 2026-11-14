@@ -11,8 +11,8 @@ fn removal_lock_recovery_and_wrong_contexts_stop_even_completed_edits_before_bod
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     for change in 0..4 {
-        let (mut session, manager) = setup(&[&alice, &bob]);
-        set_member(
+        let (mut session, manager) = setup_ready(&[&alice, &bob]);
+        set_member_ready(
             &mut session,
             &alice,
             &manager,
@@ -135,7 +135,7 @@ fn removal_lock_recovery_and_wrong_contexts_stop_even_completed_edits_before_bod
 fn invalid_or_unknown_baselines_do_not_block_preserved_input_or_create_an_assembly() {
     let alice = Actor::new(10);
     for unknown in [false, true] {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let fact = baseline(&mut session, &mut objects, &alice, b"abcdef");
         let owner = handle(&session, &alice);
@@ -178,7 +178,7 @@ fn invalid_or_unknown_baselines_do_not_block_preserved_input_or_create_an_assemb
 fn a_different_private_index_survives_recovery_but_cannot_open_shared_baseline_assembly() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let mut objects = CountObjects::default();
     let fact = baseline(&mut session, &mut objects, &alice, b"");
     let owner = handle(&session, &alice);
@@ -244,7 +244,7 @@ fn missing_rolled_back_or_corrupt_edit_records_never_recover_a_frontier_from_cip
     let alice = Actor::new(10);
     for corruption in 0..3 {
         let repository = TestRepository::default();
-        let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+        let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
         let mut objects = CountObjects::default();
         let fact = baseline(&mut session, &mut objects, &alice, b"abcdef");
         let owner = handle(&session, &alice);
@@ -296,10 +296,10 @@ fn missing_rolled_back_or_corrupt_edit_records_never_recover_a_frontier_from_cip
 fn a_missing_baseline_piece_retries_the_same_checkpoint_without_losing_private_input_or_protection()
 {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let fact = baseline(&mut session, &mut objects, &alice, b"abcdef");
-    let ResourceMetadata::File(version) = &fact.body.metadata else {
+    let ResourceMetadata::File(version) = &fact.body().metadata else {
         unreachable!()
     };
     let root = version.content.root_id();

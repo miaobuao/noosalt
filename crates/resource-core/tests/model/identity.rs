@@ -56,7 +56,7 @@ fn registration_binds_user_device_endpoint_receiver_and_appointment() {
 fn pairing_uses_daily_management_and_host_retirement_requires_handoff() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut kernel, domain_manager) = setup(&[&alice, &bob]);
+    let (mut kernel, domain_manager) = setup_ready(&[&alice, &bob]);
     let second = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
     let next_manager =
         ManagementSigningKey::generate(ControlScope::User(alice.user), &mut Entropy(71)).unwrap();
@@ -267,10 +267,9 @@ fn recovery_equivocation_is_not_resolved_by_arrival_order_or_maximum_term() {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership() {
-    use resource_core::files::SignedResourceFact;
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut kernel, domain_manager) = setup(&[&alice, &bob]);
+    let (mut kernel, domain_manager) = setup_ready(&[&alice, &bob]);
     let grant = domain_record(
         &kernel,
         &alice,
@@ -284,6 +283,7 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &domain_manager, vec![]);
     let old_caller = bob.caller(&kernel);
     let old_caller_work = kernel.open_local_work(&old_caller).unwrap();
     let old_ref = bob.reference(&kernel);
@@ -344,13 +344,15 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
         kernel.authority(DOMAIN).unwrap().can_read(bob.user),
         Err(RuleError::NotAuthorized)
     );
-    let mut attempted = offline.body.clone();
+    let mut attempted = offline.body().clone();
     attempted.author = DeviceRef {
         subject,
         control: recovered,
     };
     attempted.policy = kernel.authority(DOMAIN).unwrap().current_control().unwrap();
-    let attempted = SignedResourceFact::sign(attempted, &next_device).unwrap();
+    make_ready(&mut kernel, &alice, &domain_manager, vec![]);
+    attempted.policy = kernel.authority(DOMAIN).unwrap().current_control().unwrap();
+    let attempted = seal_fact(&kernel, &alice, attempted, &next_device);
     assert!(matches!(
         kernel.prepare_admission(&caller, &attempted),
         Err(RuleError::NotAuthorized)
@@ -367,7 +369,7 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
 fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut kernel, domain_manager) = setup(&[&alice, &bob]);
+    let (mut kernel, domain_manager) = setup_ready(&[&alice, &bob]);
     let old_caller = alice.caller(&kernel);
     let old_caller_work = kernel.open_local_work(&old_caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);

@@ -370,7 +370,7 @@ fn exact_user_requests_survive_restart_without_resigning_or_allocating_a_second_
 fn domain_issuance_persists_deny_barriers_but_does_not_complete_a_missing_seal_or_grant() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
     let signer = CountSigner::new(&manager);
     let caller = alice.caller(session.kernel().unwrap());
     let fact = file(session.kernel().unwrap(), &alice, vec![], 0x51);
@@ -413,7 +413,7 @@ fn domain_issuance_persists_deny_barriers_but_does_not_complete_a_missing_seal_o
     ));
     assert_eq!(signer.calls.get(), 1);
     session
-        .retain_history_candidate(&fact, &mut Entropy(0x64))
+        .retain_history_candidate(fact.original(), &mut Entropy(0x64))
         .unwrap();
     session
         .finish_domain(DOMAIN, id, &mut Entropy(0x65))

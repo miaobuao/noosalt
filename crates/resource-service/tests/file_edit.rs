@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata};
 use resource_core::objects::{
     FileRangeReader, ManifestNode, ManifestPosition, seal_chunk, seal_manifest,
 };
@@ -41,7 +41,7 @@ fn baseline(
     objects: &mut impl ObjectRepository,
     author: &Actor,
     bytes: &[u8],
-) -> SignedResourceFact {
+) -> OpenedResourceFact {
     let mut entropy = Entropy(0x40);
     let node = if bytes.is_empty() {
         ManifestNode::EmptyRoot
@@ -69,9 +69,11 @@ fn retain(
     author: &Actor,
     parents: Vec<FactId>,
     content: FileContentRef,
-) -> SignedResourceFact {
+) -> OpenedResourceFact {
     let kernel = session.kernel().unwrap();
-    let fact = SignedResourceFact::sign(
+    let fact = seal_fact(
+        kernel,
+        author,
         ResourceFact {
             domain: DOMAIN,
             resource: RESOURCE,
@@ -84,11 +86,9 @@ fn retain(
                 adopted_from: None,
             }),
         },
-        &author.device,
-    )
-    .unwrap();
+    );
     session
-        .retain_history_candidate(&fact, &mut Entropy(0x49))
+        .retain_history_candidate(fact.original(), &mut Entropy(0x49))
         .unwrap();
     fact
 }
@@ -180,7 +180,7 @@ fn edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from
         (b"abcdef", 6..6, b"tail", b"abcdeftail"),
     ] {
         let repository = TestRepository::default();
-        let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+        let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
         let mut objects = CountObjects::default();
         let fact = baseline(&mut session, &mut objects, &alice, original);
         let owner = handle(&session, &alice);
@@ -243,7 +243,7 @@ fn edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from
         assert_eq!(result.status.consumed_input, replacement.len() as u64);
         assert_eq!(session.kernel().unwrap().retained_fact_count(), 1);
         support::imports::assert_body(&session, &mut objects, &owner, replacement);
-        let root = match &fact.body.metadata {
+        let root = match &fact.body().metadata {
             ResourceMetadata::File(v) => v.content.root_id(),
             _ => unreachable!(),
         };
@@ -273,7 +273,7 @@ fn edits_reopen_every_step_and_keep_input_baseline_and_object_work_separate_from
 fn a_partially_consumed_input_chunk_survives_restart_without_replaying_or_losing_its_suffix() {
     use resource_core::objects::MAX_CHUNK_BYTES;
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let fact = baseline(&mut session, &mut objects, &alice, b"abcdef");
     let owner = handle(&session, &alice);

@@ -423,6 +423,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
     for cut in 0..4 {
         let (mut kernel, manager) = setup(&[&owner]);
         let (extra, old_key) = enroll(&mut kernel, &owner);
+        make_ready(&mut kernel, &owner, &manager, vec![]);
         let work = file(&kernel, &owner, vec![], 1);
         let caller = owner.caller(&kernel);
         let caller_work = kernel.open_local_work(&caller).unwrap();

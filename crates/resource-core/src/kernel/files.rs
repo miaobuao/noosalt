@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
-use resource_crypto::DeviceSigner;
-use resource_types::{FactId, ResourceRef};
+use resource_crypto::{DeviceSigner, EntropySource, PhaseSecret};
+use resource_types::fact::FactContextV1;
+use resource_types::{FactId, ResourceKind, ResourceRef};
 
 use crate::files::{
-    FileVersion, FileVersionProposal, ResourceFact, ResourceMetadata, SignedResourceFact,
+    FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceMetadata,
 };
 use crate::{Caller, Kernel, PreparedAdmission, ReadHandle, RuleError, Subject};
 
@@ -69,7 +70,7 @@ impl Kernel {
     ) -> Result<FileReadHandle, RuleError> {
         let read = self.open_read(caller, target.domain, target.resource)?;
         let fact = self.read_fact(&read, version)?;
-        if !matches!(fact.body.metadata, ResourceMetadata::File(_)) {
+        if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);
         }
         let authority = self.authority(target.domain)?;
@@ -104,7 +105,7 @@ impl Kernel {
             .files
             .fact(handle.version)
             .ok_or(RuleError::MissingFact(handle.version))?;
-        let ResourceMetadata::File(version) = &fact.body.metadata else {
+        let ResourceMetadata::File(version) = &fact.body().metadata else {
             return Err(RuleError::WrongResourceKind);
         };
         Ok(version)
@@ -116,20 +117,48 @@ impl Kernel {
         &self,
         caller: &Caller,
         fixed: &ResourceFact,
+        secret: &PhaseSecret,
         signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
     ) -> Result<PreparedAdmission, RuleError> {
+        self.check_file_fact_context(caller, &fixed.context())?;
+        let source = self.historical_phase_secret_source(fixed.domain, fixed.policy)?;
+        let fact = OpenedResourceFact::seal(fixed.clone(), source, secret, signer, entropy)?;
+        self.prepare_signed_file_admission(caller, &fact)
+    }
+
+    /// Public preflight before protected phase-material IO. This produces no
+    /// credential and validates no private payload; admission checks both.
+    pub fn check_file_fact_context(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+    ) -> Result<(), RuleError> {
         self.check_caller(caller)?;
-        if fixed.author.subject != caller.subject {
+        if context.author.subject != caller.subject {
             return Err(RuleError::WrongSubject);
         }
-        let authority = self.authority(fixed.domain)?;
-        authority.can_read(caller.subject.user)?;
-        authority.can_edit(caller.subject.user)?;
-        if !matches!(&fixed.metadata, ResourceMetadata::File(_)) {
+        if context.kind != ResourceKind::File {
             return Err(RuleError::WrongResourceKind);
         }
-        let fact = SignedResourceFact::sign(fixed.clone(), signer)?;
-        self.prepare_signed_file_admission(caller, &fact)
+        let authority = self.authority(context.domain)?;
+        authority.can_read(caller.subject.user)?;
+        authority.can_edit(caller.subject.user)?;
+        let authorization =
+            authority.historical_writer(context.policy, &self.current_bound(context.author)?)?;
+        if authorization.phase != authority.current_phase()? {
+            return Err(RuleError::ClosedPhase);
+        }
+        if self
+            .historical_phase_secret_source(context.domain, context.policy)?
+            .context
+            .profile
+            != context.profile
+        {
+            return Err(RuleError::WrongScope);
+        }
+        self.current_phase_source(caller.subject, context.domain)?;
+        Ok(())
     }
 
     /// Requalify an original signed candidate without invoking a signer or
@@ -137,7 +166,7 @@ impl Kernel {
     pub fn prepare_signed_file_admission(
         &self,
         caller: &Caller,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<PreparedAdmission, RuleError> {
         let prepared = self.prepare_admission(caller, fact)?;
         self.validate_fixed_file_candidate(fact)?;
@@ -146,13 +175,13 @@ impl Kernel {
 
     /// Validate a private preparation at its original journal position, without
     /// admitting metadata, retaining history or producing a live capability.
-    pub fn replay_file_preparation(&self, fact: &SignedResourceFact) -> Result<(), RuleError> {
+    pub fn replay_file_preparation(&self, fact: &OpenedResourceFact) -> Result<(), RuleError> {
         self.validate_current_admission(fact)?;
         self.validate_fixed_file_candidate(fact)
     }
 
-    fn validate_fixed_file_candidate(&self, fact: &SignedResourceFact) -> Result<(), RuleError> {
-        let fixed = &fact.body;
+    fn validate_fixed_file_candidate(&self, fact: &OpenedResourceFact) -> Result<(), RuleError> {
+        let fixed = fact.body();
         let ResourceMetadata::File(version) = &fixed.metadata else {
             return Err(RuleError::WrongResourceKind);
         };
@@ -212,14 +241,15 @@ impl Kernel {
         &self,
         caller: &Caller,
         plan: &FileWritePlan,
+        secret: &PhaseSecret,
         signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
     ) -> Result<PreparedAdmission, RuleError> {
         self.check_caller(caller)?;
         if caller.subject != plan.caller {
             return Err(RuleError::WrongSubject);
         }
         self.check_generations(plan.instance, plan.fact.domain, &plan.generations)?;
-        let fact = SignedResourceFact::sign(plan.fact.clone(), signer)?;
-        self.prepare_admission(caller, &fact)
+        self.prepare_fixed_file_admission(caller, &plan.fact, secret, signer, entropy)
     }
 }

@@ -1,10 +1,11 @@
 use resource_core::authority::{DomainChange, DomainGenesis, Role};
-use resource_core::files::{DirectoryChange, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{DirectoryChange, ResourceMetadata};
 use resource_core::*;
 use resource_crypto::ManagementSigningKey;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 fn target() -> ResourceRef {
@@ -36,7 +37,7 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
         &alice,
         ResourceId::from_bytes([3; 32]),
         vec![],
-        first.body.metadata.clone(),
+        first.body().metadata.clone(),
     );
     kernel.retain_history_candidate(&unrelated).unwrap();
 
@@ -54,14 +55,15 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     )
     .unwrap();
     kernel.create_domain(&caller, &genesis).unwrap();
-    let mut other = first.body.clone();
+    make_ready_in(&mut kernel, &alice, &manager, domain, vec![]);
+    let mut other = first.body().clone();
     other.domain = domain;
-    other.policy = genesis.id();
+    other.policy = kernel.authority(domain).unwrap().current_control().unwrap();
     let ResourceMetadata::File(version) = &mut other.metadata else {
         unreachable!()
     };
     version.content = content_in(domain, ObjectId::from_bytes([6; 32]), 0);
-    let other = SignedResourceFact::sign(other, &alice.device).unwrap();
+    let other = seal_fact(&kernel, &alice, other, &alice.device);
     kernel.retain_history_candidate(&other).unwrap();
 
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
@@ -72,9 +74,9 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     );
 
     let competing = file(&kernel, &alice, vec![], 7);
-    let mut invalid = competing.clone();
-    invalid.body.profile = ProtocolProfileId::from_bytes([8; 32]);
-    assert!(kernel.retain_history_candidate(&invalid).is_err());
+    let mut invalid = competing.original().clone();
+    invalid.encrypted.header.context.profile = ProtocolProfileId::from_bytes([8; 32]);
+    assert!(open_fact(&kernel, &alice, invalid).is_err());
     assert!(kernel.read_file_version(&reader).is_ok());
     kernel.retain_history_candidate(&competing).unwrap();
     assert_eq!(
@@ -112,6 +114,7 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let smuggled = file(&kernel, &alice, vec![unsealed.id()], 3);
     let descendant = file(&kernel, &alice, vec![smuggled.id()], 4);
     for fact in [&smuggled, &descendant] {

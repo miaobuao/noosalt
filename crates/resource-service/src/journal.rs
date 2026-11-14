@@ -1,13 +1,12 @@
 use std::collections::BTreeMap;
 
-use resource_core::files::ResourceMetadata;
-use resource_core::files::SignedResourceFact;
-use resource_core::repository::RecordWrite;
+use resource_core::files::{OpenedResourceFact, ResourceMetadata, SignedResourceFact};
+use resource_core::repository::{RecordWrite, Repository};
 use resource_core::retention::{ProtectionReason, ProtectionRoot, Retention, RetentionTransition};
 use resource_core::{ControlCheckpoint, ControlTransition, Kernel};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::RecordRevision;
-use resource_types::{CanonicalSet, LocalRecordId, ObjectId, RetentionRootId};
+use resource_types::{CanonicalSet, LocalRecordId, ObjectId, ResourceKind, RetentionRootId};
 use zeroize::Zeroizing;
 
 use crate::IntentError;
@@ -16,6 +15,7 @@ use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
 use crate::secrets::PhaseSecretObservation;
+use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
 
 pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
@@ -88,15 +88,15 @@ pub(crate) enum SessionEvent {
 impl SessionEvent {
     pub fn has_retention_effect(&self) -> bool {
         matches!(self, Self::Retention(_) | Self::StageObjectWork(_))
-            || matches!(self, Self::Admit(fact) if matches!(fact.body.metadata, ResourceMetadata::File(_)))
+            || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
             || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
     }
 
     pub fn protect_original(
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
         retention: &mut Retention,
     ) -> Result<(), IntentError> {
-        if let ResourceMetadata::File(version) = &fact.body.metadata {
+        if let ResourceMetadata::File(version) = &fact.body().metadata {
             retention.protect(ProtectionRoot {
                 id: RetentionRootId::for_original_fact(fact.id()),
                 reason: ProtectionReason::LocalOriginal,
@@ -111,16 +111,19 @@ impl SessionEvent {
         kernel: &mut Kernel,
         retention: &mut Retention,
         work: &mut WorkIndex,
+        store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
-            Self::Control(transition) => kernel.apply_control(transition)?,
+            Self::Control(transition) => crate::facts::apply_control(kernel, store, transition)?,
             Self::Admit(fact) => {
-                kernel.replay_admission(fact)?;
-                Self::protect_original(fact, retention)?;
+                let opened = crate::facts::open_original(kernel, store, fact)?;
+                kernel.replay_admission(&opened)?;
+                Self::protect_original(&opened, retention)?;
             }
             Self::Retention(transition) => transition.apply(retention)?,
             Self::RetainHistory(fact) => {
-                kernel.retain_history_candidate(fact)?;
+                kernel
+                    .retain_history_candidate(&crate::facts::open_original(kernel, store, fact)?)?;
             }
             Self::StageObjectWork(binding) => {
                 if work.get(binding.subject, binding.id).is_some() {
@@ -159,7 +162,8 @@ impl SessionEvent {
             Self::CachePrivateKey(binding) => {
                 kernel.check_private_key_observation(binding.subject, binding.key)?
             }
-            Self::PrepareFileCandidate(fact) => kernel.replay_file_preparation(fact)?,
+            Self::PrepareFileCandidate(fact) => kernel
+                .replay_file_preparation(&crate::facts::open_original(kernel, store, fact)?)?,
         }
         Ok(())
     }

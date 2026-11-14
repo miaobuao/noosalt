@@ -25,8 +25,8 @@ const OPERATION: OperationId = OperationId::from_bytes([0x85; 32]);
 fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_directory() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
-    set_member(
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -99,7 +99,7 @@ fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_
         .unwrap()
         .read_fact(&read, status.metadata.unwrap())
         .unwrap();
-    let ResourceMetadata::File(version) = &fact.body.metadata else {
+    let ResourceMetadata::File(version) = &fact.body().metadata else {
         unreachable!()
     };
     let key = index();
@@ -134,7 +134,7 @@ fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn changing_only_the_root_key_conflicts_and_foreign_domain_content_never_gets_registered() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut service = service();
     let caller = alice.caller(session.kernel().unwrap());
     let original = content(resource_types::ObjectId::from_bytes([0x82; 32]), u64::MAX);

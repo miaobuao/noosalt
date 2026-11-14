@@ -21,7 +21,7 @@ fn abrupt_exit_keeps_initial_dependencies_and_post_publication_progress_encrypte
             let scratch = Scratch::new("file-edit");
             let database = scratch.0.join("repository.sqlite");
             let object_root = scratch.0.join("objects");
-            let (mut session, _) = setup_repository(
+            let (mut session, _) = setup_repository_ready(
                 SqliteRepository::create(&database).unwrap(),
                 &[&alice],
                 0xf0,
@@ -37,7 +37,7 @@ fn abrupt_exit_keeps_initial_dependencies_and_post_publication_progress_encrypte
                 2..4,
                 REPLACEMENT,
             );
-            let ResourceMetadata::File(version) = &fact.body.metadata else {
+            let ResourceMetadata::File(version) = &fact.body().metadata else {
                 unreachable!()
             };
             let source = version.content.root_id();

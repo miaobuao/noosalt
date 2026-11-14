@@ -8,7 +8,7 @@ use resource_types::{
 use crate::RuleError;
 use crate::authority::SealBasis;
 
-use super::{ResourceHistory, ResourceMetadata, SignedResourceFact};
+use super::{OpenedResourceFact, ResourceHistory, ResourceMetadata};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirectoryChange {
@@ -178,9 +178,9 @@ impl DirectoryView {
 impl ResourceHistory {
     pub(super) fn validate_directory(
         &self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<Option<EntryLineage>, RuleError> {
-        let body = &fact.body;
+        let body = fact.body();
         let ResourceMetadata::Directory(change) = &body.metadata else {
             return Ok(None);
         };
@@ -228,7 +228,7 @@ impl ResourceHistory {
             }
             let previous = &self.facts[id];
             if !matches!(
-                previous.fact.body.metadata,
+                previous.fact.body().metadata,
                 ResourceMetadata::Directory(
                     DirectoryChange::Create { .. } | DirectoryChange::Rename { .. }
                 )
@@ -242,7 +242,7 @@ impl ResourceHistory {
             lineage = Some(origin);
         }
         if past.iter().any(|id| {
-            let ResourceMetadata::Directory(previous) = &self.facts[id].fact.body.metadata else {
+            let ResourceMetadata::Directory(previous) = &self.facts[id].fact.body().metadata else {
                 return false;
             };
             previous
@@ -264,7 +264,7 @@ impl ResourceHistory {
         let mut entries: BTreeMap<_, DirectoryEntry> = BTreeMap::new();
         for id in history {
             let validated = &self.facts[&id];
-            let ResourceMetadata::Directory(change) = &validated.fact.body.metadata else {
+            let ResourceMetadata::Directory(change) = &validated.fact.body().metadata else {
                 unreachable!()
             };
             if matches!(change, DirectoryChange::Initialize) {

@@ -3,7 +3,7 @@
 use crate::cipher::{CipherProfile, ObjectNonce};
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{
-    AccessDomainId, CanonicalSet, DeviceRef, DomainControlId, Ed25519Signature, FactId,
+    AccessDomainId, CanonicalSet, DeviceRef, DomainControlId, Ed25519Signature, FactId, ObjectId,
     ProtocolProfileId, ResourceId, ResourceKind,
 };
 
@@ -125,6 +125,12 @@ impl WireValue for EncryptedFactMetadataV1 {
 pub struct SignedFactEnvelopeV1 {
     pub encrypted: EncryptedFactMetadataV1,
     pub signature: Ed25519Signature,
+}
+
+impl SignedFactEnvelopeV1 {
+    pub fn id(&self) -> FactId {
+        FactId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
 }
 
 impl WireValue for SignedFactEnvelopeV1 {

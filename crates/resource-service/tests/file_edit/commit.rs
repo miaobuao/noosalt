@@ -28,7 +28,7 @@ fn prepare_edit(
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn edit_submission_recovers_the_same_operation_and_never_rebases_on_an_ordinary_new_version() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let (caller, owner, assembly) = prepare_edit(&mut session, &mut objects, &alice);
     let status = session.file_edit_status(&owner, IMPORT).unwrap();
@@ -195,7 +195,7 @@ fn edit_submission_recovers_the_same_operation_and_never_rebases_on_an_ordinary_
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn constructing_and_submitting_an_edit_does_not_complete_guarded_commit_with_missing_body() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let key = index();
     let mut entropy = Entropy(0x40);
@@ -308,7 +308,7 @@ fn lost_edit_submission_receipts_retry_one_derived_operation_without_losing_cons
     let alice = Actor::new(10);
     for committed in [false, true] {
         let fault = Rc::new(Cell::new(None));
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: TestRepository::default(),
                 fault: fault.clone(),
@@ -381,8 +381,8 @@ fn incomplete_or_viewer_owned_construction_never_becomes_shared_editing_qualific
     use resource_core::authority::Role;
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
-    set_member(
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
+    set_member_ready(
         &mut session,
         &alice,
         &manager,

@@ -3,7 +3,7 @@ use resource_core::objects::BodyValidationCheckpoint;
 use resource_core::retention::{ProtectionReason, ProtectionRoot, Retention};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{EncryptedLocalRecordV1, LocalRecordPurpose};
-use resource_types::{CanonicalSet, RetentionRootId};
+use resource_types::{CanonicalSet, ResourceKind, RetentionRootId};
 
 use super::*;
 use crate::FileContentRef;
@@ -89,12 +89,11 @@ impl WireValue for CommitProgress {
             fact: SignedResourceFact::decode(decoder)?,
             body: BodyValidationCheckpoint::decode(decoder)?,
         };
-        let ResourceMetadata::File(version) = &progress.fact.body.metadata else {
-            return Err(DecodeError::InvalidValue);
-        };
-        let supplied = FileContentRef::new(std::sync::Arc::clone(progress.body.source()))
-            .map_err(|_| DecodeError::InvalidValue)?;
-        if progress.subject != progress.fact.body.author.subject || version.content != supplied {
+        let context = &progress.fact.encrypted.header.context;
+        if context.kind != ResourceKind::File
+            || progress.subject != context.author.subject
+            || progress.body.source().binding().domain_id != context.domain
+        {
             return Err(DecodeError::InvalidValue);
         }
         Ok(progress)
@@ -128,7 +127,7 @@ impl FileIntentService {
             let progress = CommitProgress {
                 operation,
                 subject,
-                fact: prepared.fact().clone(),
+                fact: prepared.fact().original().clone(),
                 body: body.into_checkpoint(),
             };
             if !progress.has_protection(session.retention()?)? {
@@ -168,13 +167,18 @@ impl FileIntentService {
             return Err(RuleError::WrongSubject.into());
         }
         let prepared = self.reauthorize(session, caller, progress.operation)?;
-        if prepared.fact() != &progress.fact {
+        let ResourceMetadata::File(version) = &prepared.fact().body().metadata else {
+            return Err(IntentError::InvalidFileCommitCheckpoint);
+        };
+        let supplied = FileContentRef::new(std::sync::Arc::clone(progress.body.source()))
+            .map_err(|_| IntentError::InvalidFileCommitCheckpoint)?;
+        if prepared.fact().original() != &progress.fact || version.content != supplied {
             return Err(IntentError::InvalidFileCommitCheckpoint);
         }
         if !progress.has_protection(session.retention()?)? {
             return Err(IntentError::InvalidFileCommitCheckpoint);
         }
-        kernel.check_domain_index_key(progress.fact.body.domain, index)?;
+        kernel.check_domain_index_key(prepared.fact().body().domain, index)?;
         let body = FileBodyTraversal::resume(progress.body, index)?;
         session.check_object_repository(objects)?;
         objects.recover()?;

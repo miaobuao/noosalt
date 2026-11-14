@@ -10,7 +10,7 @@ fn locked_host_keeps_the_sqlite_writer_and_encrypted_private_work_across_failed_
     let scratch = Scratch::new("host-lifecycle");
     let database = scratch.0.join("repository.sqlite");
     let alice = Actor::new(10);
-    let (mut session, _) = setup_repository(
+    let (mut session, _) = setup_repository_ready(
         SqliteRepository::create(&database).unwrap(),
         &[&alice],
         0xf0,

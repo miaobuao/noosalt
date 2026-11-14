@@ -49,15 +49,15 @@ impl FileIntentService {
         let kernel = session.kernel()?;
         let subject = kernel.caller_subject(caller)?;
         kernel.check_prepared_admission(&prepared)?;
-        if fixed.fact.as_ref() != Some(&prepared.fact().body)
-            || fixed.candidate.as_ref() != Some(prepared.fact())
+        if fixed.fact.as_ref() != Some(prepared.fact().body())
+            || fixed.candidate.as_ref() != Some(prepared.fact().original())
         {
             return Err(IntentError::InvalidOperation);
         }
-        let ResourceMetadata::File(version) = &prepared.fact().body.metadata else {
+        let ResourceMetadata::File(version) = &prepared.fact().body().metadata else {
             return Err(RuleError::WrongResourceKind.into());
         };
-        kernel.check_domain_index_key(prepared.fact().body.domain, index)?;
+        kernel.check_domain_index_key(prepared.fact().body().domain, index)?;
         let body = FileBodyTraversal::new(version.content.clone().into_root(), index)?;
         session.check_object_repository(objects)?;
         objects.recover()?;

@@ -37,7 +37,7 @@ fn lock_retains_uncertain_denials_and_exact_signed_results_until_the_original_co
     for failure in 0..5 {
         let fault = Rc::new(Cell::new(None));
         let repository = TestRepository::default();
-        let (mut session, manager) = setup_repository(
+        let (mut session, manager) = setup_repository_ready(
             FaultRepository {
                 inner: repository.clone(),
                 fault: fault.clone(),
@@ -45,7 +45,7 @@ fn lock_retains_uncertain_denials_and_exact_signed_results_until_the_original_co
             &[&alice, &bob],
             0xf0,
         );
-        set_member(
+        set_member_ready(
             &mut session,
             &alice,
             &manager,
@@ -165,7 +165,7 @@ fn lock_recovers_private_pending_metadata_and_original_protection_without_a_shut
     for committed in [false, true] {
         let fault = Rc::new(Cell::new(None));
         let repository = TestRepository::default();
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: repository.clone(),
                 fault: fault.clone(),
@@ -217,7 +217,7 @@ fn lock_recovers_private_pending_metadata_and_original_protection_without_a_shut
             session
                 .retention()
                 .unwrap()
-                .is_protected(match &fact.body.metadata {
+                .is_protected(match &fact.body().metadata {
                     resource_core::files::ResourceMetadata::File(version) =>
                         version.content.root_id(),
                     _ => unreachable!(),
@@ -230,7 +230,7 @@ fn lock_recovers_private_pending_metadata_and_original_protection_without_a_shut
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn lock_after_retirement_cannot_be_undone_by_the_old_devices_successful_platform_unseal() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let next = resource_crypto::DeviceSigningKey::generate(&mut Entropy(0x60)).unwrap();
     let subject = resource_core::Subject {
         user: alice.subject.user,

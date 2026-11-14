@@ -5,6 +5,7 @@ mod crypto_ready;
 mod domain_index;
 mod editing;
 mod error;
+mod facts;
 mod files;
 mod host;
 mod import;

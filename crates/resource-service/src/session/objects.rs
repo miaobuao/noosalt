@@ -107,7 +107,7 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<ObjectLease, IntentError> {
         self.check_ready()?;
         self.kernel.check_prepared_admission(prepared)?;
-        let ResourceMetadata::File(file) = &prepared.fact().body.metadata else {
+        let ResourceMetadata::File(file) = &prepared.fact().body().metadata else {
             return Err(RuleError::WrongResourceKind.into());
         };
         Ok(self.retention.acquire(file.content.root_id())?)

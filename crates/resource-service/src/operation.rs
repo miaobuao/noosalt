@@ -84,7 +84,7 @@ impl FileOperation {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|signed| signed.body != *fact)
+            .is_some_and(|signed| signed.encrypted.header.context != fact.context())
         {
             return false;
         }
@@ -167,6 +167,24 @@ mod tests {
     use resource_types::*;
     use zeroize::Zeroizing;
 
+    fn candidate(body: &ResourceFact) -> SignedResourceFact {
+        use resource_types::cipher::{CipherProfile, ObjectNonce};
+        use resource_types::fact::{EncryptedFactMetadataV1, FactCipherHeaderV1};
+        // Codec data, not a signature/AEAD proof or a prepared admission.
+        SignedResourceFact {
+            encrypted: EncryptedFactMetadataV1 {
+                header: FactCipherHeaderV1 {
+                    context: body.context(),
+                    cipher_profile: CipherProfile::from_canonical_bytes(&[1]).unwrap(),
+                    plaintext_length: 0,
+                    nonce: ObjectNonce::from_bytes([0; 24]),
+                },
+                ciphertext: vec![0; 16],
+            },
+            signature: Ed25519Signature::from_bytes([0; 64]),
+        }
+    }
+
     fn operation() -> FileOperation {
         let subject = Subject {
             user: UserId::from_bytes([1; 32]),
@@ -228,10 +246,7 @@ mod tests {
             if stage == 0 {
                 operation.fact = None;
             } else if stage >= 2 {
-                operation.candidate = Some(SignedResourceFact {
-                    body: operation.fact.clone().unwrap(),
-                    signature: Ed25519Signature::from_bytes([0; 64]),
-                });
+                operation.candidate = Some(candidate(operation.fact.as_ref().unwrap()));
                 operation.committed = stage == 3;
             }
             let bytes = Zeroizing::new(operation.to_canonical_bytes());
@@ -286,10 +301,7 @@ mod tests {
                 _ => {
                     let mut body = fact.clone();
                     body.resource = ResourceId::from_bytes([10; 32]);
-                    operation.candidate = Some(SignedResourceFact {
-                        body,
-                        signature: Ed25519Signature::from_bytes([0; 64]),
-                    });
+                    operation.candidate = Some(candidate(&body));
                 }
             }
             assert!(matches!(

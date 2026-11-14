@@ -62,10 +62,10 @@ impl ResourceHistory {
         let mut dependents: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut ready = BTreeSet::new();
         for (id, fact) in &candidates {
-            let parents = fact.body.parents.as_slice();
+            let parents = fact.body().parents.as_slice();
             remaining.insert(*id, parents.len());
             if parents.is_empty() {
-                ready.insert((fact.body.author.subject.device, *id));
+                ready.insert((fact.body().author.subject.device, *id));
             }
             for parent in parents {
                 dependents.entry(*parent).or_default().push(*id);
@@ -80,7 +80,7 @@ impl ResourceHistory {
                     let count = remaining.get_mut(&child).unwrap();
                     *count -= 1;
                     if *count == 0 {
-                        ready.insert((candidates[&child].body.author.subject.device, child));
+                        ready.insert((candidates[&child].body().author.subject.device, child));
                     }
                 }
             }

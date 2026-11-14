@@ -6,7 +6,7 @@ fn cancellation_and_incomplete_commit_release_leases_without_admitting_metadata_
  {
     let alice = Actor::new(10);
     for incomplete_commit in [false, true] {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
         let key = index();
@@ -89,8 +89,8 @@ fn subject_namespace_lock_recovery_and_permission_changes_stop_before_further_ob
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     for change in 0..4 {
-        let (mut session, manager) = setup(&[&alice, &bob]);
-        set_member(
+        let (mut session, manager) = setup_ready(&[&alice, &bob]);
+        set_member_ready(
             &mut session,
             &alice,
             &manager,

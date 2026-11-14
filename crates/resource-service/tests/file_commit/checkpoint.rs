@@ -20,10 +20,103 @@ fn restore(bytes: &[u8]) -> FileCommitCheckpoint {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn authentic_progress_cannot_replace_the_private_root_hidden_in_its_original_ciphertext() {
+    use resource_core::objects::ManifestDescriptor;
+    use resource_crypto::{ObjectKey, open_local_record, seal_local_record};
+    use resource_types::codec::{Decoder, Encoder, SchemaVersion};
+    use resource_types::local::{
+        EncryptedLocalRecordV1, LocalRecordBinding, LocalRecordPurpose, RecordRevision,
+    };
+    use zeroize::Zeroizing;
+
+    let alice = Actor::new(10);
+    let (mut session, _) = setup_ready(&[&alice]);
+    let mut objects = CountObjects::default();
+    let mut entropy = Entropy(0x60);
+    let key = index();
+    let content = cache_body(&mut session, &mut objects, &key, BYTES, &mut entropy);
+    let descriptor = content.root();
+    let expected = Zeroizing::new(descriptor.to_canonical_bytes());
+    let replacements = [true, false].map(|change_key| {
+        ManifestDescriptor::new(
+            descriptor.binding(),
+            ObjectKey::from_bytes(if change_key {
+                [0xff; 32]
+            } else {
+                *descriptor.key().expose_secret()
+            }),
+            descriptor.height(),
+            descriptor.content_length() + u64::from(!change_key),
+        )
+        .unwrap()
+    });
+    let (service, caller, prepared) = plan(&mut session, &alice, content, &mut entropy);
+    let validation = service
+        .begin_file_commit(
+            &mut session,
+            &mut objects,
+            &caller,
+            OPERATION,
+            prepared,
+            &key,
+        )
+        .unwrap();
+    let checkpoint = service
+        .suspend_file_commit(&mut session, &objects, &caller, validation, &mut entropy)
+        .unwrap();
+    let encoded = checkpoint.to_canonical_bytes();
+    let mut decoder = Decoder::new(&encoded);
+    decoder.array(2).unwrap();
+    SchemaVersion::decode(&mut decoder).unwrap();
+    let protected = EncryptedLocalRecordV1::decode(&mut decoder).unwrap();
+    decoder.finish().unwrap();
+    let purpose = LocalRecordPurpose::FileCommitCheckpoint;
+    let binding = LocalRecordBinding {
+        store: STORE,
+        record: store_key().record_id(STORE, purpose, b"file-commit-checkpoint-v1"),
+        purpose,
+        revision: RecordRevision::FIRST,
+    };
+    let opened = open_local_record(&store_key(), binding, &protected).unwrap();
+    let offsets: Vec<_> = opened
+        .as_bytes()
+        .windows(expected.len())
+        .enumerate()
+        .filter_map(|(offset, bytes)| (bytes == expected.as_slice()).then_some(offset))
+        .collect();
+    assert_eq!(offsets.len(), 1);
+    let reads = objects.reads.get();
+    let recoveries = objects.recoveries;
+    for descriptor in replacements {
+        let mut changed = Zeroizing::new(opened.as_bytes().to_vec());
+        changed.splice(
+            offsets[0]..offsets[0] + expected.len(),
+            Zeroizing::new(descriptor.to_canonical_bytes())
+                .iter()
+                .copied(),
+        );
+        let protected = seal_local_record(&store_key(), binding, &changed, &mut entropy).unwrap();
+        let mut encoder = Encoder::default();
+        encoder.array(2);
+        SchemaVersion.encode(&mut encoder);
+        protected.encode(&mut encoder);
+        let checkpoint = FileCommitCheckpoint::from_canonical_bytes(&encoder.into_bytes()).unwrap();
+        assert!(matches!(
+            service.resume_file_commit(&mut session, &mut objects, &caller, checkpoint, &key),
+            Err(IntentError::InvalidFileCommitCheckpoint)
+        ));
+        assert_eq!(objects.reads.get(), reads);
+        assert_eq!(objects.recoveries, recoveries);
+        assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn suspended_body_checks_survive_restart_without_rechecking_objects_or_losing_durable_protection() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -154,7 +247,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     use resource_core::authority::Role;
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut session, manager) = setup(&[&alice, &bob]);
+    let (mut session, manager) = setup_ready(&[&alice, &bob]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -239,14 +332,14 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
         &mut entropy,
     )
     .unwrap();
-    bootstrap(&mut foreign, &[&alice], &mut entropy);
+    bootstrap_ready(&mut foreign, &[&alice], &mut entropy);
     let fresh = alice.caller(foreign.kernel().unwrap());
     assert!(matches!(
         service.resume_file_commit(&mut foreign, &mut objects, &fresh, restore(&encoded), &key,),
         Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
     ));
     // Complete progress is not allowed to sign/commit across later control.
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -274,7 +367,7 @@ fn completed_commit_snapshots_do_not_restore_a_locked_retired_or_pre_recovery_ca
     use resource_types::control::ControlScope;
     let alice = Actor::new(10);
     for mode in 0..3 {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
         let key = index();
@@ -378,7 +471,7 @@ fn sqlite_reopens_a_host_saved_commit_snapshot_and_its_protected_body_without_re
     let object_root = scratch.0.join("objects");
     let snapshot = scratch.0.join("snapshot");
     let alice = Actor::new(10);
-    let (mut session, _) = setup_repository(
+    let (mut session, _) = setup_repository_ready(
         SqliteRepository::create(&database).unwrap(),
         &[&alice],
         0xf0,
@@ -477,7 +570,7 @@ fn uncertain_protection_or_failed_snapshot_sealing_never_releases_work_or_return
     let alice = Actor::new(10);
     for mode in 0..4 {
         let fault = Rc::new(Cell::new(None));
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: TestRepository::default(),
                 fault: fault.clone(),

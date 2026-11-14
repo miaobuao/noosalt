@@ -342,7 +342,7 @@ impl Kernel {
         Ok(())
     }
 
-    fn current_phase_source(
+    pub(super) fn current_phase_source(
         &self,
         subject: Subject,
         domain: AccessDomainId,

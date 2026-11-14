@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use resource_core::RuleError;
-use resource_core::files::{ResourceMetadata, SignedResourceFact};
+use resource_core::files::ResourceMetadata;
 use resource_core::repository::{ObjectRepository, RepositoryError};
 use resource_core::retention::{ObjectState, ProtectionReason, ProtectionRoot, RetentionError};
 use resource_crypto::{CryptoError, EntropySource, EntropyUnavailable, seal_object};
@@ -103,7 +103,7 @@ fn another_installations_repository_cannot_publish_or_complete_our_deletion() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_access() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = TestObjects::default();
     let mut entropy = Entropy(0x60);
     let leaf = object(1, vec![]);
@@ -114,14 +114,16 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
             .cache_object(&mut objects, object, &mut entropy)
             .unwrap();
     }
-    let mut fact = file(session.kernel().unwrap(), &alice, vec![], 0).body;
+    let mut fact = file(session.kernel().unwrap(), &alice, vec![], 0)
+        .body()
+        .clone();
     let ResourceMetadata::File(version) = &mut fact.metadata else {
         unreachable!()
     };
     version.content = content(parent.id(), version.content.length());
-    let fact = SignedResourceFact::sign(fact, &alice.device).unwrap();
+    let fact = seal_fact(session.kernel().unwrap(), &alice, fact);
     session
-        .retain_history_candidate(&fact, &mut entropy)
+        .retain_history_candidate(fact.original(), &mut entropy)
         .unwrap();
     let caller = alice.caller(session.kernel().unwrap());
     let reader = session
@@ -216,7 +218,7 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
         .evict_object(&mut objects, ticket, &mut entropy)
         .unwrap();
     assert_eq!(objects.read(leaf.id()), Ok(Some(leaf)));
-    let ResourceMetadata::File(expected) = &fact.body.metadata else {
+    let ResourceMetadata::File(expected) = &fact.body().metadata else {
         unreachable!()
     };
     assert_eq!(

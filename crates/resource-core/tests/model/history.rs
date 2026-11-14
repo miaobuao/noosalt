@@ -1,10 +1,11 @@
 use resource_core::authority::{DomainChange, Role};
-use resource_core::files::{ResourceMetadata, SignedResourceFact};
+use resource_core::files::ResourceMetadata;
 use resource_core::*;
 use resource_crypto::ManagementSigningKey;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 const DELIVERY_ORDERS: [[usize; 3]; 6] = [
@@ -188,6 +189,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         1,
     );
     apply_domain(&mut kernel, &add);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let alice_caller = alice.caller(&kernel);
     let alice_caller_work = kernel.open_local_work(&alice_caller).unwrap();
     let bob_caller = bob.caller(&kernel);
@@ -217,6 +219,7 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         2,
     );
     apply_domain(&mut kernel, &remove);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     assert_eq!(
         kernel.work_disposition(&bob_caller_work, init.id()),
         Ok(WorkDisposition::Confirmed)
@@ -263,12 +266,12 @@ fn removal_preserves_confirmed_authors_and_unconfirmed_work_without_backfilling(
         &offline_bob
     );
     // Adoption republishes opaque file bytes on a legal base, preserving audit.
-    let mut adopted = file(&kernel, &alice, vec![init.id()], 2).body;
+    let mut adopted = file(&kernel, &alice, vec![init.id()], 2).body().clone();
     let ResourceMetadata::File(version) = &mut adopted.metadata else {
         unreachable!()
     };
     version.adopted_from = Some(offline_bob.id());
-    let adopted = SignedResourceFact::sign(adopted, &alice.device).unwrap();
+    let adopted = seal_fact(&kernel, &alice, adopted, &alice.device);
     let prepared = kernel.prepare_admission(&alice_caller, &adopted).unwrap();
     kernel.commit_admission(prepared).unwrap();
     assert_ne!(adopted.id(), offline_bob.id());
@@ -379,16 +382,22 @@ fn administrator_signature_cannot_absolve_bad_authorship_causality_or_binding() 
     let version = file(&kernel, &alice, vec![init.id()], 2);
     kernel.retain_history_candidate(&version).unwrap();
     for field in 0..3 {
-        let mut invalid = version.body.clone();
+        if field == 0 {
+            let mut forged = version.original().clone();
+            forged.encrypted.header.context.profile = ProtocolProfileId::from_bytes([1; 32]);
+            assert!(open_fact(&kernel, &alice, forged).is_err());
+            continue;
+        }
+        let mut invalid = version.body().clone();
         match field {
             0 => invalid.profile = ProtocolProfileId::from_bytes([1; 32]),
             1 => invalid.resource = ResourceId::from_bytes([1; 32]),
             _ => invalid.author = bob.reference(&kernel),
         }
         let forged = if field == 2 {
-            SignedResourceFact::sign(invalid, &bob.device).unwrap()
+            seal_fact(&kernel, &alice, invalid, &bob.device)
         } else {
-            SignedResourceFact::sign(invalid, &alice.device).unwrap()
+            seal_fact(&kernel, &alice, invalid, &alice.device)
         };
         assert!(kernel.retain_history_candidate(&forged).is_err());
     }
@@ -428,6 +437,7 @@ fn recovery_can_close_an_unfinishable_control_without_undoing_its_deny_barrier()
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let caller = alice.caller(&kernel);
     let caller_work = kernel.open_local_work(&caller).unwrap();
     let init = file(&kernel, &alice, vec![], 1);

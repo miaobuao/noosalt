@@ -20,7 +20,7 @@ impl resource_crypto::EntropySource for FailAfter {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn missing_corrupt_and_wrong_index_contexts_do_not_advance_validation_or_admit_a_fact() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -101,7 +101,7 @@ fn missing_corrupt_and_wrong_index_contexts_do_not_advance_validation_or_admit_a
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn even_empty_bodies_require_the_genesis_index_before_object_recovery_or_a_lease() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -150,7 +150,7 @@ fn lost_metadata_receipts_keep_the_exact_fact_result_and_original_protection_ato
     for committed in [false, true] {
         let repository = TestRepository::default();
         let fault = Rc::new(Cell::new(None));
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: repository.clone(),
                 fault: fault.clone(),
@@ -222,7 +222,7 @@ fn lost_metadata_receipts_keep_the_exact_fact_result_and_original_protection_ato
 fn object_recovery_and_entropy_failures_never_acknowledge_a_body_or_leave_an_unowned_lease() {
     let alice = Actor::new(10);
     for seam in 0_usize..5 {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
         let key = index();

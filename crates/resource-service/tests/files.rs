@@ -22,7 +22,7 @@ fn restore(source: FactId) -> FileWriteIntent {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let alice = Actor::new(10);
-    let (mut kernel, _) = setup(&[&alice]);
+    let (mut kernel, _) = setup_ready(&[&alice]);
     let caller = alice.caller(kernel.kernel().unwrap());
     let mut service = service();
     let mut entropy = Entropy(0x60);
@@ -42,13 +42,11 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
         .unwrap();
     assert_eq!(submitted.stage, FileOperationStage::Submitted);
     assert_eq!(submitted.request, intent.digest());
-    let plan = service
+    service
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
-    let prepared = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, plan, &alice.device)
+    let prepared = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
         .unwrap();
     let fact = prepared.fact().clone();
     kernel
@@ -62,11 +60,9 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let plan = service
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
-    assert_eq!(plan.fact(), &fact.body);
-    let prepared = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, plan, &alice.device)
+    assert_eq!(plan.fact(), fact.body());
+    let prepared = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
         .unwrap();
     assert_eq!(prepared.fact(), &fact);
     assert_eq!(
@@ -97,15 +93,15 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() {
     let alice = Actor::new(10);
-    let (mut kernel, _) = setup(&[&alice]);
+    let (mut kernel, _) = setup_ready(&[&alice]);
     let caller = alice.caller(kernel.kernel().unwrap());
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
     kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     kernel
-        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .retain_history_candidate(second.original(), &mut Entropy(0x50))
         .unwrap();
     let mut service = service();
     let mut entropy = Entropy(0x60);
@@ -127,7 +123,7 @@ fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() 
     assert_eq!(fixed.parents.as_slice(), [second.id()]);
     let late = file(kernel.kernel().unwrap(), &alice, vec![second.id()], 3);
     kernel
-        .retain_history_candidate(&late, &mut Entropy(0x50))
+        .retain_history_candidate(late.original(), &mut Entropy(0x50))
         .unwrap();
     service
         .submit(&mut kernel, &caller, OPERATION, intent, &mut entropy)
@@ -136,22 +132,18 @@ fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() 
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
     assert_eq!(plan.fact(), &fixed);
-    let prepared = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, plan, &alice.device)
+    let prepared = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
         .unwrap();
     let restored = prepared.fact().clone();
     kernel
         .commit_admission(prepared, &mut Entropy(0x51))
         .unwrap();
-    let retry = service
+    service
         .prepare(&mut kernel, &caller, OPERATION, &mut entropy)
         .unwrap();
-    let prepared = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, retry, &alice.device)
+    let prepared = service
+        .prepare_admission(&mut kernel, &caller, OPERATION, &alice.device, &mut entropy)
         .unwrap();
     assert_eq!(prepared.fact(), &restored);
     kernel
@@ -173,15 +165,15 @@ fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() 
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_history() {
     let alice = Actor::new(10);
-    let (mut kernel, _) = setup(&[&alice]);
+    let (mut kernel, _) = setup_ready(&[&alice]);
     let caller = alice.caller(kernel.kernel().unwrap());
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let second = file(kernel.kernel().unwrap(), &alice, vec![first.id()], 2);
     kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     kernel
-        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .retain_history_candidate(second.original(), &mut Entropy(0x50))
         .unwrap();
     let mut service = service();
     let mut entropy = Entropy(0x60);
@@ -239,10 +231,14 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
             .versions(),
         [first.id(), second.id()]
     );
-    let prepared = kernel
-        .kernel()
-        .unwrap()
-        .prepare_file_plan_admission(&caller, restore_plan, &alice.device)
+    let prepared = service
+        .prepare_admission(
+            &mut kernel,
+            &caller,
+            restore_id,
+            &alice.device,
+            &mut entropy,
+        )
         .unwrap();
     let restored = prepared.fact().id();
     kernel
@@ -280,8 +276,8 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
 fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (mut kernel, manager) = setup(&[&alice, &bob]);
-    set_member(
+    let (mut kernel, manager) = setup_ready(&[&alice, &bob]);
+    set_member_ready(
         &mut kernel,
         &alice,
         &manager,
@@ -292,7 +288,7 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
     );
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     let alice_caller = alice.caller(kernel.kernel().unwrap());
     let bob_caller = bob.caller(kernel.kernel().unwrap());
@@ -377,7 +373,9 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
         kernel.kernel().unwrap().prepare_file_plan_admission(
             &alice_caller,
             stale_plan,
-            &alice.device
+            &resource_crypto::PhaseSecret::from_bytes([0; 32]),
+            &alice.device,
+            &mut entropy
         ),
         Err(RuleError::StaleGeneration)
     ));
@@ -401,7 +399,7 @@ fn operation_ids_are_subject_scoped_and_every_access_rechecks_authority_and_lock
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
     let alice = Actor::new(10);
-    let (mut kernel, _) = setup(&[&alice]);
+    let (mut kernel, _) = setup_ready(&[&alice]);
     let caller = alice.caller(kernel.kernel().unwrap());
     let first = file(kernel.kernel().unwrap(), &alice, vec![], 1);
     let intent = restore(first.id());
@@ -427,7 +425,7 @@ fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
         Err(IntentError::OperationConflict)
     );
     kernel
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     assert_eq!(
         service

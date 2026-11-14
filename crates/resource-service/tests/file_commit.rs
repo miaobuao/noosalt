@@ -89,7 +89,7 @@ fn plan(
 fn exact_body_checks_are_one_object_per_step_and_commit_the_original_metadata_transaction() {
     let alice = Actor::new(10);
     for bytes in [&b""[..], BYTES] {
-        let (mut session, _) = setup(&[&alice]);
+        let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
         let key = index();
@@ -155,7 +155,7 @@ fn exact_body_checks_are_one_object_per_step_and_commit_the_original_metadata_tr
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn physical_bytes_without_a_published_index_do_not_satisfy_the_guarded_body_barrier() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -230,7 +230,7 @@ fn linux_file_objects_and_sqlite_recover_the_exact_guarded_metadata_and_private_
     let scratch = Scratch::new("file-commit");
     let database = scratch.0.join("repository.sqlite");
     let object_root = scratch.0.join("objects");
-    let (mut session, _) = setup_repository(
+    let (mut session, _) = setup_repository_ready(
         SqliteRepository::create(&database).unwrap(),
         &[&alice],
         0xf0,
@@ -297,7 +297,7 @@ fn linux_file_objects_and_sqlite_recover_the_exact_guarded_metadata_and_private_
         .unwrap()
         .read_fact(&read, status.metadata.unwrap())
         .unwrap();
-    let resource_core::files::ResourceMetadata::File(version) = &fact.body.metadata else {
+    let resource_core::files::ResourceMetadata::File(version) = &fact.body().metadata else {
         unreachable!()
     };
     assert_eq!(version.content, retained);

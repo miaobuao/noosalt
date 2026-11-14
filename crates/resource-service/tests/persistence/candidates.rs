@@ -1,7 +1,8 @@
 use std::cell::RefCell;
 
-use resource_core::files::{ResourceFact, SignedResourceFact};
+use resource_core::files::SignedResourceFact;
 use resource_crypto::{DeviceSigner, DeviceSigningKey, DeviceSigningPurpose};
+use resource_types::fact::EncryptedFactMetadataV1;
 use zeroize::Zeroizing;
 
 use super::*;
@@ -29,7 +30,7 @@ impl DeviceSigner for OneShotSigner<'_> {
         assert_eq!(purpose, DeviceSigningPurpose::ContentFact);
         let signature = self.key.sign_device(purpose, body)?;
         *self.original.borrow_mut() = Some(SignedResourceFact {
-            body: ResourceFact::from_canonical_bytes(body).unwrap(),
+            encrypted: EncryptedFactMetadataV1::from_canonical_bytes(body).unwrap(),
             signature,
         });
         Ok(signature)
@@ -62,7 +63,7 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
     for seam in 0..5 {
         let repository = TestRepository::default();
         let fault = Rc::new(Cell::new(None));
-        let (mut session, _) = setup_repository(
+        let (mut session, _) = setup_repository_ready(
             FaultRepository {
                 inner: repository.clone(),
                 fault: fault.clone(),
@@ -89,6 +90,24 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
             calls: Cell::new(0),
             original: RefCell::new(None),
         };
+        if seam == 0 {
+            let records = repository.records.borrow().clone();
+            assert!(matches!(
+                service.prepare_admission(
+                    &mut session,
+                    &caller,
+                    OPERATION,
+                    &signer,
+                    &mut no_entropy()
+                ),
+                Err(IntentError::Rule(RuleError::Crypto(
+                    CryptoError::EntropyUnavailable
+                )))
+            ));
+            assert_eq!(signer.calls.get(), 0);
+            assert!(session.kernel().is_ok());
+            assert_eq!(*repository.records.borrow(), records);
+        }
         let result = if seam < 3 {
             service.prepare_admission(
                 &mut session,
@@ -96,7 +115,7 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
                 OPERATION,
                 &signer,
                 &mut FailAfter {
-                    remaining: seam,
+                    remaining: seam + 1,
                     entropy: Entropy(0x71),
                 },
             )
@@ -146,7 +165,9 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
         let fresh = alice.caller(cold.kernel().unwrap());
         let candidate = service.reauthorize(&cold, &fresh, OPERATION);
         if seam == 4 {
-            assert!(Zeroizing::new(candidate.unwrap().fact().to_canonical_bytes()) == bytes);
+            assert!(
+                Zeroizing::new(candidate.unwrap().fact().original().to_canonical_bytes()) == bytes
+            );
         } else {
             assert!(matches!(candidate, Err(IntentError::UnpreparedOperation)));
         }
@@ -161,10 +182,10 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
             FileOperationStage::Planned
         );
         let recovered = service.reauthorize(&session, &fresh, OPERATION).unwrap();
-        assert!(Zeroizing::new(recovered.fact().to_canonical_bytes()) == bytes);
+        assert!(Zeroizing::new(recovered.fact().original().to_canonical_bytes()) == bytes);
         let row = repository.records.borrow()[&key].clone();
         if seam != 0 {
-            assert_eq!(row.value.nonce.as_bytes(), &[0x71; 24]);
+            assert_eq!(row.value.nonce.as_bytes(), &[0x72; 24]);
         }
         if seam == 4 {
             assert_eq!(row, before);
@@ -173,7 +194,7 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
         let retry = service
             .prepare_admission(&mut session, &fresh, OPERATION, &signer, &mut no_entropy())
             .unwrap();
-        assert!(Zeroizing::new(retry.fact().to_canonical_bytes()) == bytes);
+        assert!(Zeroizing::new(retry.fact().original().to_canonical_bytes()) == bytes);
         assert_eq!(signer.calls.get(), 1);
         assert_eq!(*repository.records.borrow(), records);
     }
@@ -184,7 +205,7 @@ fn candidate_preparation_recovers_the_issued_original_at_every_encryption_and_co
 fn orphan_candidate_records_cannot_be_acknowledged_resigned_or_promoted_by_reading() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let caller = alice.caller(session.kernel().unwrap());
     let mut service = service();
     service

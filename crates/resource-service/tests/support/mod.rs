@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
 use resource_core::files::{
-    FileContentRef, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+    FileContentRef, FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata,
 };
 use resource_core::identity::{DeviceRegistration, UserGenesis};
 use resource_core::objects::ManifestDescriptor;
@@ -23,6 +23,7 @@ use resource_crypto::{
 };
 use resource_identity::RecoveryPhrase;
 use resource_service::{FileIntentService, ResourceSession};
+use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
@@ -154,6 +155,99 @@ pub fn setup(actors: &[&Actor]) -> (ResourceSession<TestRepository>, ManagementS
     setup_with_entropy(actors, 0xf0)
 }
 
+pub fn setup_ready(actors: &[&Actor]) -> (ResourceSession<TestRepository>, ManagementSigningKey) {
+    setup_repository_ready(TestRepository::default(), actors, 0xf0)
+}
+
+pub fn setup_ready_with_entropy(
+    actors: &[&Actor],
+    seed: u8,
+) -> (ResourceSession<TestRepository>, ManagementSigningKey) {
+    setup_repository_ready(TestRepository::default(), actors, seed)
+}
+
+pub fn setup_repository_ready<R: Repository>(
+    repository: R,
+    actors: &[&Actor],
+    seed: u8,
+) -> (ResourceSession<R>, ManagementSigningKey) {
+    let (mut session, manager) = setup_repository(repository, actors, seed);
+    make_ready(&mut session, actors[0], &manager, vec![]);
+    (session, manager)
+}
+
+pub fn make_ready(
+    session: &mut ResourceSession<impl Repository>,
+    host: &Actor,
+    manager: &ManagementSigningKey,
+    seal: Vec<FactId>,
+) {
+    let kernel = session.kernel().unwrap();
+    let seed = kernel.authority(DOMAIN).unwrap().current_phase().unwrap() as u8;
+    let mut entropy = Entropy(seed);
+    let prepared = kernel
+        .prepare_key_distribution(
+            &host.caller(kernel),
+            DOMAIN,
+            PROFILE,
+            IntentNonce::from_bytes([seed; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
+            &mut entropy,
+        )
+        .unwrap();
+    let record = domain_record(
+        kernel,
+        host,
+        manager,
+        DomainChange::RotateSecret {
+            distribution: Box::new(prepared.distribution().clone()),
+        },
+        seal,
+        seed,
+    );
+    let id = DomainControlId::from_object_id(record.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(record)),
+            &mut entropy,
+        )
+        .unwrap();
+    session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+    let caller = host.caller(session.kernel().unwrap());
+    session
+        .cache_current_phase_secret(&caller, DOMAIN, &host.receiving, &mut entropy)
+        .unwrap();
+}
+
+pub fn phase_secret(kernel: &Kernel, actor: &Actor) -> resource_crypto::PhaseSecret {
+    kernel
+        .open_current_phase_secret(&actor.caller(kernel), DOMAIN, &actor.receiving)
+        .unwrap()
+}
+
+pub fn seal_fact(kernel: &Kernel, actor: &Actor, body: ResourceFact) -> OpenedResourceFact {
+    struct FactEntropy([u8; 32]);
+    impl EntropySource for FactEntropy {
+        fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+            self.0 = *blake3::hash(&self.0).as_bytes();
+            *output = self.0;
+            Ok(())
+        }
+    }
+    let source = kernel
+        .historical_phase_secret_source(body.domain, body.policy)
+        .unwrap();
+    let mut entropy = FactEntropy(*blake3::hash(&body.to_canonical_bytes()).as_bytes());
+    OpenedResourceFact::seal(
+        body,
+        source,
+        &phase_secret(kernel, actor),
+        &actor.device,
+        &mut entropy,
+    )
+    .unwrap()
+}
+
 pub fn setup_with_entropy(
     actors: &[&Actor],
     seed: u8,
@@ -210,6 +304,16 @@ pub fn bootstrap<R: Repository>(
     manager
 }
 
+pub fn bootstrap_ready<R: Repository>(
+    session: &mut ResourceSession<R>,
+    actors: &[&Actor],
+    entropy: &mut Entropy,
+) -> ManagementSigningKey {
+    let manager = bootstrap(session, actors, entropy);
+    make_ready(session, actors[0], &manager, vec![]);
+    manager
+}
+
 pub fn set_member(
     session: &mut ResourceSession<impl Repository>,
     owner: &Actor,
@@ -237,6 +341,19 @@ pub fn set_member(
         )
         .unwrap();
     session.finish_domain(DOMAIN, id, &mut entropy).unwrap();
+}
+
+pub fn set_member_ready(
+    session: &mut ResourceSession<impl Repository>,
+    owner: &Actor,
+    manager: &ManagementSigningKey,
+    user: UserId,
+    role: Option<Role>,
+    seal: Vec<FactId>,
+    nonce: u8,
+) {
+    set_member(session, owner, manager, user, role, seal, nonce);
+    make_ready(session, owner, manager, vec![]);
 }
 
 pub fn domain_record(
@@ -296,8 +413,10 @@ pub fn user_record(
     .unwrap()
 }
 
-pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedResourceFact {
-    SignedResourceFact::sign(
+pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> OpenedResourceFact {
+    seal_fact(
+        kernel,
+        actor,
         ResourceFact {
             domain: DOMAIN,
             resource: RESOURCE,
@@ -310,9 +429,7 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> S
                 adopted_from: None,
             }),
         },
-        &actor.device,
     )
-    .unwrap()
 }
 
 /// Metadata-only fixture; no actual objects or body availability are implied.

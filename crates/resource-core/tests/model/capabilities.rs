@@ -4,6 +4,7 @@ use resource_core::*;
 use resource_crypto::{CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose};
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -26,6 +27,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let alice_caller = alice.caller(&kernel);
     let alice_caller_work = kernel.open_local_work(&alice_caller).unwrap();
     let bob_caller = bob.caller(&kernel);
@@ -96,6 +98,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         Some(missing.id())
     );
 
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let next_missing = file(&kernel, &alice, vec![missing.id()], 3);
     let add = domain_record(
         &kernel,
@@ -300,7 +303,9 @@ fn historical_signers_reopen_only_private_work_not_current_shared_authority() {
     let caller = alice.caller(&kernel);
     let own = kernel.open_local_work(&caller).unwrap();
     let mine = file(&kernel, &alice, vec![], 1);
-    let others = file(&kernel, &bob, vec![], 2);
+    let mut other_body = file(&kernel, &alice, vec![], 2).body().clone();
+    other_body.author = bob.reference(&kernel);
+    let others = seal_fact(&kernel, &alice, other_body, &bob.device);
     kernel.preserve_work(&own, &mine).unwrap();
     let bob_work = kernel.open_local_work(&bob.caller(&kernel)).unwrap();
     kernel.preserve_work(&bob_work, &others).unwrap();

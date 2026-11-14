@@ -5,6 +5,7 @@ use resource_crypto::{DeviceSigningKey, ManagementSigningKey};
 use resource_types::control::ControlScope;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 fn enrollment(actor: &Actor, predecessor: UserControlId, seed: u8) -> ControlRecord<DeviceChanges> {
@@ -27,6 +28,8 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut kernel, manager) = setup(&[&alice]);
+    let fact = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&fact).unwrap();
     let grant = domain_record(
         &kernel,
         &alice,
@@ -36,13 +39,11 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
             user: bob.user,
             role: Some(Role::Viewer),
         },
-        vec![],
+        vec![fact.id()],
         1,
     );
     apply_domain(&mut kernel, &grant);
     let caller = alice.caller(&kernel);
-    let fact = file(&kernel, &alice, vec![], 1);
-    kernel.retain_history_candidate(&fact).unwrap();
     let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     kernel.add_identity(bob.identity()).unwrap();
     assert_eq!(
@@ -86,6 +87,7 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let caller = alice.caller(&kernel);
     let fact = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&fact).unwrap();
@@ -173,6 +175,7 @@ fn domain_recovery_removes_dependencies_from_discarded_fork_members() {
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(100)).unwrap();
     let restore = recovery(&kernel, &alice, selected, &replacement, 3);
     kernel.recover_domain(&restore).unwrap();
+    make_ready(&mut kernel, &alice, &replacement, vec![]);
     let caller = alice.caller(&kernel);
     let fact = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&fact).unwrap();

@@ -9,7 +9,7 @@ use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserCo
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
 use crate::files::{
-    DirectoryView, LinearFileHistory, ResourceHistory, SignedResourceFact, ValidatedResourceFact,
+    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistory, ValidatedResourceFact,
 };
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
@@ -60,14 +60,13 @@ pub struct PreparedAdmission {
     caller: Subject,
     instance: [u8; 32],
     validated: ValidatedResourceFact,
-    fact: SignedResourceFact,
     generations: Generations,
 }
 
 impl PreparedAdmission {
     /// The signed metadata candidate, not a durable-save receipt.
-    pub fn fact(&self) -> &SignedResourceFact {
-        &self.fact
+    pub fn fact(&self) -> &OpenedResourceFact {
+        self.validated.fact()
     }
 }
 
@@ -78,7 +77,7 @@ pub struct Kernel {
     domains: BTreeMap<AccessDomainId, Authority>,
     scope_dependencies: ScopeDependencies,
     files: ResourceHistory,
-    work: BTreeMap<FactId, SignedResourceFact>,
+    work: BTreeMap<FactId, OpenedResourceFact>,
     instance: [u8; 32],
     lock_generation: u64,
     locked: bool,
@@ -293,7 +292,7 @@ impl Kernel {
     /// current shared state or checking the old author's current membership.
     pub fn retain_history_candidate(
         &mut self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<FactId, RuleError> {
         let validated = self.validate_historical(fact)?;
         let id = fact.id();
@@ -304,10 +303,10 @@ impl Kernel {
     pub fn prepare_admission(
         &self,
         caller: &Caller,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<PreparedAdmission, RuleError> {
         self.check_caller(caller)?;
-        if fact.body.author.subject != caller.subject {
+        if fact.body().author.subject != caller.subject {
             return Err(RuleError::WrongSubject);
         }
         let validated = self.validate_current_admission(fact)?;
@@ -315,22 +314,27 @@ impl Kernel {
             caller: caller.subject,
             instance: self.instance,
             validated,
-            fact: fact.clone(),
-            generations: self.generations(fact.body.domain)?,
+            generations: self.generations(fact.body().domain)?,
         })
     }
 
     fn validate_current_admission(
         &self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<ValidatedResourceFact, RuleError> {
         if self.locked {
             return Err(RuleError::Locked);
         }
-        let authority = self.authority(fact.body.domain)?;
-        authority.can_edit(fact.body.author.subject.user)?;
+        let authority = self.authority(fact.body().domain)?;
+        if self.historical_phase_secret_source(fact.body().domain, fact.body().policy)?
+            != fact.source()
+        {
+            return Err(RuleError::WrongScope);
+        }
+        self.current_phase_source(fact.body().author.subject, fact.body().domain)?;
+        authority.can_edit(fact.body().author.subject.user)?;
         let authorization = authority
-            .historical_writer(fact.body.policy, &self.current_bound(fact.body.author)?)?;
+            .historical_writer(fact.body().policy, &self.current_bound(fact.body().author)?)?;
         if authorization.phase != authority.current_phase()? {
             return Err(RuleError::ClosedPhase);
         }
@@ -343,7 +347,7 @@ impl Kernel {
     /// Reverify a locally committed admission in its authenticated journal
     /// position, before subsequent control changes. This restores no caller or
     /// capability and is not an unknown-history network import shortcut.
-    pub fn replay_admission(&mut self, fact: &SignedResourceFact) -> Result<FactId, RuleError> {
+    pub fn replay_admission(&mut self, fact: &OpenedResourceFact) -> Result<FactId, RuleError> {
         let validated = self.validate_current_admission(fact)?;
         self.files.retain(validated);
         Ok(fact.id())
@@ -358,18 +362,18 @@ impl Kernel {
     pub fn check_prepared_admission(&self, prepared: &PreparedAdmission) -> Result<(), RuleError> {
         self.check_generations(
             prepared.instance,
-            prepared.fact.body.domain,
+            prepared.fact().body().domain,
             &prepared.generations,
         )?;
         self.current_subject(prepared.caller)?;
-        self.authority(prepared.fact.body.domain)?
+        self.authority(prepared.fact().body().domain)?
             .can_edit(prepared.caller.user)?;
         Ok(())
     }
 
     pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, RuleError> {
         self.check_prepared_admission(&prepared)?;
-        let id = prepared.fact.id();
+        let id = prepared.fact().id();
         self.files.retain(prepared.validated);
         Ok(id)
     }
@@ -396,10 +400,10 @@ impl Kernel {
         &self,
         handle: &ReadHandle,
         id: FactId,
-    ) -> Result<&SignedResourceFact, RuleError> {
+    ) -> Result<&OpenedResourceFact, RuleError> {
         self.check_read_handle(handle)?;
         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
-        if fact.body.domain != handle.domain || fact.body.resource != handle.resource {
+        if fact.body().domain != handle.domain || fact.body().resource != handle.resource {
             return Err(RuleError::WrongScope);
         }
         Ok(fact)
@@ -435,14 +439,19 @@ impl Kernel {
 
     fn validate_historical(
         &self,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<ValidatedResourceFact, RuleError> {
+        if self.historical_phase_secret_source(fact.body().domain, fact.body().policy)?
+            != fact.source()
+        {
+            return Err(RuleError::WrongScope);
+        }
         let device = self
-            .identity(fact.body.author.subject.user)?
-            .historical_device(fact.body.author)?;
+            .identity(fact.body().author.subject.user)?
+            .historical_device(fact.body().author)?;
         let authorization = self
-            .authority(fact.body.domain)?
-            .historical_writer(fact.body.policy, &device)?;
+            .authority(fact.body().domain)?
+            .historical_writer(fact.body().policy, &device)?;
         self.files.validate(fact, &authorization)
     }
 

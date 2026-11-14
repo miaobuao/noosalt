@@ -1,10 +1,11 @@
 use resource_core::authority::{DomainChange, DomainGenesis, Role};
-use resource_core::files::{ResourceMetadata, SignedResourceFact};
+use resource_core::files::ResourceMetadata;
 use resource_core::*;
 use resource_crypto::ManagementSigningKey;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 const DELIVERY_ORDERS: [[usize; 3]; 6] = [
@@ -35,6 +36,7 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
         1,
     );
     apply_domain(&mut template, &grant);
+    make_ready(&mut template, &alice, &manager, vec![]);
     let (low, high) = if alice.subject().device < bob.subject().device {
         (&alice, &bob)
     } else {
@@ -60,6 +62,7 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
         for order in DELIVERY_ORDERS {
             let (mut kernel, _) = setup(&[&alice, &bob]);
             apply_domain(&mut kernel, &grant);
+            make_ready(&mut kernel, &alice, &manager, vec![]);
             kernel.retain_history_candidate(&a).unwrap();
             let caller = alice.caller(&kernel);
             let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
@@ -148,15 +151,15 @@ fn saves_and_restores_follow_the_current_version_without_rewriting_history() {
     kernel.retain_history_candidate(high).unwrap();
     assert_eq!(kernel.file_history(&reader).unwrap(), before_preview);
 
-    let mut restored = file(&kernel, &alice, vec![edit.id()], 1).body;
+    let mut restored = file(&kernel, &alice, vec![edit.id()], 1).body().clone();
     let ResourceMetadata::File(version) = &mut restored.metadata else {
         unreachable!()
     };
     version.content = file_version(high).content.clone();
     version.adopted_from = Some(high.id());
-    let restored = SignedResourceFact::sign(restored, &alice.device).unwrap();
+    let restored = seal_fact(&kernel, &alice, restored, &alice.device);
     assert_eq!(file_version(&restored).content, file_version(high).content);
-    assert_eq!(restored.body.parents.as_slice(), [edit.id()]);
+    assert_eq!(restored.body().parents.as_slice(), [edit.id()]);
     assert_eq!(file_version(&restored).adopted_from, Some(high.id()));
     assert_ne!(restored.id(), high.id());
     let prepared = kernel.prepare_admission(&caller, &restored).unwrap();
@@ -181,9 +184,9 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     let caller = alice.caller(&kernel);
     let first = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&first).unwrap();
-    let mut other = file(&kernel, &alice, vec![], 2).body;
+    let mut other = file(&kernel, &alice, vec![], 2).body().clone();
     other.resource = ResourceId::from_bytes([0xb1; 32]);
-    let other = SignedResourceFact::sign(other, &alice.device).unwrap();
+    let other = seal_fact(&kernel, &alice, other, &alice.device);
     kernel.retain_history_candidate(&other).unwrap();
 
     let private_domain = AccessDomainId::from_bytes([0xa1; 32]);
@@ -203,14 +206,20 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     kernel
         .create_domain(&bob.caller(&kernel), &private_genesis)
         .unwrap();
-    let mut private = file(&kernel, &bob, vec![], 4).body;
+    make_ready_in(&mut kernel, &bob, &private_manager, private_domain, vec![]);
+    let mut private = file(&kernel, &alice, vec![], 4).body().clone();
     private.domain = private_domain;
-    private.policy = private_genesis.id();
+    private.author = bob.reference(&kernel);
+    private.policy = kernel
+        .authority(private_domain)
+        .unwrap()
+        .current_control()
+        .unwrap();
     let ResourceMetadata::File(version) = &mut private.metadata else {
         unreachable!()
     };
     version.content = content_in(private_domain, ObjectId::from_bytes([4; 32]), u64::MAX);
-    let private = SignedResourceFact::sign(private, &bob.device).unwrap();
+    let private = seal_fact(&kernel, &bob, private, &bob.device);
     kernel.retain_history_candidate(&private).unwrap();
     let private_reader = kernel
         .open_read(&bob.caller(&kernel), private_domain, RESOURCE)
@@ -226,7 +235,7 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
 
     let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     let other_reader = kernel
-        .open_read(&caller, DOMAIN, other.body.resource)
+        .open_read(&caller, DOMAIN, other.body().resource)
         .unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),

@@ -290,7 +290,12 @@ impl<R: Repository> ResourceSession<R> {
             entropy,
         )?;
         let event = SessionEvent::FileImport(binding);
-        event.apply(&mut self.kernel, &mut self.retention, &mut self.work)?;
+        event.apply(
+            &mut self.kernel,
+            &mut self.retention,
+            &mut self.work,
+            &self.store,
+        )?;
         self.blocked = true;
         self.persist_event(event, vec![write], entropy)?;
         Ok(binding.status)

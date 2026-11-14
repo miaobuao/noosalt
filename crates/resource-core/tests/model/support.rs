@@ -1,15 +1,16 @@
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
 use resource_core::files::{
-    FileContentRef, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
+    FileContentRef, FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata,
 };
 use resource_core::identity::{DeviceChanges, DeviceRegistration, Identity, UserGenesis};
 use resource_core::objects::ManifestDescriptor;
 use resource_core::*;
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey,
-    ManagementSigningKey, ObjectBinding, ObjectKey,
+    ManagementSigningKey, ObjectBinding, ObjectKey, PhaseSecret,
 };
 use resource_identity::RecoveryPhrase;
+use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
@@ -121,6 +122,110 @@ pub fn setup(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
     (kernel, manager)
 }
 
+pub fn setup_ready(actors: &[&Actor]) -> (Kernel, ManagementSigningKey) {
+    let (mut kernel, manager) = setup(actors);
+    make_ready(&mut kernel, actors[0], &manager, vec![]);
+    (kernel, manager)
+}
+
+pub fn make_ready(
+    kernel: &mut Kernel,
+    host: &Actor,
+    manager: &ManagementSigningKey,
+    seal: Vec<FactId>,
+) {
+    make_ready_in(kernel, host, manager, DOMAIN, seal);
+}
+
+pub fn make_ready_in(
+    kernel: &mut Kernel,
+    host: &Actor,
+    manager: &ManagementSigningKey,
+    domain: AccessDomainId,
+    seal: Vec<FactId>,
+) {
+    let authority = kernel.authority(domain).unwrap();
+    let seed = authority.current_phase().unwrap() as u8;
+    let prepared = kernel
+        .prepare_key_distribution(
+            &host.caller(kernel),
+            domain,
+            PROFILE,
+            IntentNonce::from_bytes([seed; 32]),
+            &resource_crypto::DomainIndexKey::from_bytes(domain, [0x31; 32]),
+            &mut Entropy(seed),
+        )
+        .unwrap();
+    let request = Request {
+        scope: ControlScope::Domain(domain),
+        predecessor: authority.current_control().unwrap(),
+        term: authority.manager().unwrap().term,
+        requester: host.reference(kernel),
+        nonce: IntentNonce::from_bytes([seed; 32]),
+        action: DomainProposal {
+            change: DomainChange::RotateSecret {
+                distribution: Box::new(prepared.distribution().clone()),
+            },
+            seal: CanonicalSet::new(seal),
+        },
+    };
+    let record = ControlRecord::sign(
+        SignedRequest::sign(request, &host.device).unwrap(),
+        host.reference(kernel),
+        manager,
+    )
+    .unwrap();
+    let id = kernel.observe_domain(domain, &record).unwrap();
+    kernel.finish_domain(domain, id).unwrap();
+}
+
+pub fn phase_secret(kernel: &Kernel, actor: &Actor) -> PhaseSecret {
+    kernel
+        .open_current_phase_secret(&actor.caller(kernel), DOMAIN, &actor.receiving)
+        .unwrap()
+}
+
+pub fn seal_fact(
+    kernel: &Kernel,
+    provider: &Actor,
+    body: ResourceFact,
+    signer: &impl DeviceSigner,
+) -> OpenedResourceFact {
+    let source = kernel
+        .historical_phase_secret_source(body.domain, body.policy)
+        .unwrap();
+    let secret = kernel
+        .open_current_phase_secret(&provider.caller(kernel), body.domain, &provider.receiving)
+        .unwrap();
+    let mut entropy = FactEntropy(*blake3::hash(&body.to_canonical_bytes()).as_bytes());
+    OpenedResourceFact::seal(body, source, &secret, signer, &mut entropy).unwrap()
+}
+
+pub fn open_fact(
+    kernel: &Kernel,
+    provider: &Actor,
+    original: resource_core::files::SignedResourceFact,
+) -> Result<OpenedResourceFact, RuleError> {
+    let context = &original.encrypted.header.context;
+    let source = kernel.historical_phase_secret_source(context.domain, context.policy)?;
+    let secret = kernel.open_current_phase_secret(
+        &provider.caller(kernel),
+        context.domain,
+        &provider.receiving,
+    )?;
+    OpenedResourceFact::open(original, source, &secret)
+}
+
+struct FactEntropy([u8; 32]);
+
+impl EntropySource for FactEntropy {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        self.0 = *blake3::hash(&self.0).as_bytes();
+        *output = self.0;
+        Ok(())
+    }
+}
+
 pub fn domain_record(
     kernel: &Kernel,
     requester: &Actor,
@@ -185,7 +290,7 @@ pub fn user_record(
     .unwrap()
 }
 
-pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> SignedResourceFact {
+pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> OpenedResourceFact {
     resource_fact(
         kernel,
         actor,
@@ -227,8 +332,10 @@ pub fn resource_fact(
     resource: ResourceId,
     parents: Vec<FactId>,
     metadata: ResourceMetadata,
-) -> SignedResourceFact {
-    SignedResourceFact::sign(
+) -> OpenedResourceFact {
+    seal_fact(
+        kernel,
+        actor,
         ResourceFact {
             domain: DOMAIN,
             resource,
@@ -240,11 +347,10 @@ pub fn resource_fact(
         },
         &actor.device,
     )
-    .unwrap()
 }
 
-pub fn file_version(fact: &SignedResourceFact) -> &FileVersion {
-    let ResourceMetadata::File(version) = &fact.body.metadata else {
+pub fn file_version(fact: &OpenedResourceFact) -> &FileVersion {
+    let ResourceMetadata::File(version) = &fact.body().metadata else {
         panic!("expected a file version")
     };
     version

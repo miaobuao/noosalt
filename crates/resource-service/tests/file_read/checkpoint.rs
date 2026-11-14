@@ -26,7 +26,7 @@ fn restore(bytes: &[u8]) -> FileReadCheckpoint {
 fn suspended_reads_release_leases_and_resume_exact_progress_without_rereading_missing_parents() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -140,8 +140,9 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
     let bob = Actor::new(30);
     for mode in 0..3 {
         let repository = TestRepository::default();
-        let (mut session, manager) = setup_repository(repository.clone(), &[&alice, &bob], 0xf0);
-        set_member(
+        let (mut session, manager) =
+            setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
+        set_member_ready(
             &mut session,
             &alice,
             &manager,

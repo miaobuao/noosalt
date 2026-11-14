@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
 
 use resource_core::authority::{DomainChange, DomainGenesis, Role};
-use resource_core::files::{DirectoryChange, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{DirectoryChange, OpenedResourceFact, ResourceMetadata};
 use resource_core::*;
 use resource_crypto::{CryptoError, ManagementSigningKey};
+use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 const DIRECTORY: ResourceId = ResourceId::from_bytes([0xb2; 32]);
@@ -60,7 +62,7 @@ fn directory(
     resource: ResourceId,
     parents: Vec<FactId>,
     change: DirectoryChange,
-) -> SignedResourceFact {
+) -> OpenedResourceFact {
     resource_fact(
         kernel,
         actor,
@@ -70,7 +72,7 @@ fn directory(
     )
 }
 
-fn admit(kernel: &mut Kernel, actor: &Actor, fact: &SignedResourceFact) {
+fn admit(kernel: &mut Kernel, actor: &Actor, fact: &OpenedResourceFact) {
     let prepared = kernel
         .prepare_admission(&actor.caller(kernel), fact)
         .unwrap();
@@ -96,6 +98,7 @@ fn concurrent_renames_and_removal_preserve_unobserved_names_in_every_delivery_or
         1,
     );
     apply_domain(&mut template, &grant);
+    make_ready(&mut template, &alice, &manager, vec![]);
     let init = directory(
         &template,
         &alice,
@@ -137,6 +140,7 @@ fn concurrent_renames_and_removal_preserve_unobserved_names_in_every_delivery_or
     for order in DELIVERY_ORDERS {
         let (mut kernel, _) = setup(&[&alice, &bob]);
         apply_domain(&mut kernel, &grant);
+        make_ready(&mut kernel, &alice, &manager, vec![]);
         admit(&mut kernel, &alice, &init);
         admit(&mut kernel, &alice, &base);
         let reader = kernel
@@ -416,11 +420,17 @@ fn entry_observations_must_be_live_causal_and_bound_to_one_creation() {
         ),
         remove(1, vec![init.id()]),
     ] {
-        let mut forged = base.clone();
-        forged.body.metadata = ResourceMetadata::Directory(changed);
+        let mut forged = base.original().clone();
+        forged.encrypted = resource_crypto::seal_fact_metadata(
+            &phase_secret(&kernel, &alice),
+            base.body().context(),
+            &ResourceMetadata::Directory(changed).to_canonical_bytes(),
+            &mut Entropy(0x92),
+        )
+        .unwrap();
         assert_ne!(forged.id(), base.id());
         assert_eq!(
-            kernel.retain_history_candidate(&forged),
+            open_fact(&kernel, &alice, forged),
             Err(RuleError::Crypto(CryptoError::InvalidSignature))
         );
     }
@@ -460,6 +470,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         1,
     );
     apply_domain(&mut kernel, &grant);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let file = file(&kernel, &alice, vec![], 1);
     let init = directory(
         &kernel,
@@ -486,7 +497,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         &alice,
         DIRECTORY,
         vec![],
-        file.body.metadata.clone(),
+        file.body().metadata.clone(),
     );
     kernel.retain_history_candidate(&early_competing).unwrap();
     assert_eq!(
@@ -559,6 +570,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         kernel.work(&bob_caller_work, offline.id()).unwrap(),
         &offline
     );
+    make_ready(&mut kernel, &alice, &manager, vec![]);
     let descendant = directory(
         &kernel,
         &alice,
@@ -594,7 +606,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         &alice,
         DIRECTORY,
         vec![],
-        file.body.metadata.clone(),
+        file.body().metadata.clone(),
     );
     kernel.retain_history_candidate(&competing).unwrap();
     assert_eq!(
@@ -642,14 +654,20 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
     kernel
         .create_domain(&bob.caller(&kernel), &genesis)
         .unwrap();
-    let mut private = file(&kernel, &bob, vec![], 1).body;
+    make_ready_in(&mut kernel, &bob, &private_manager, private_domain, vec![]);
+    let mut private = file(&kernel, &alice, vec![], 1).body().clone();
     private.domain = private_domain;
-    private.policy = genesis.id();
+    private.author = bob.reference(&kernel);
+    private.policy = kernel
+        .authority(private_domain)
+        .unwrap()
+        .current_control()
+        .unwrap();
     let ResourceMetadata::File(version) = &mut private.metadata else {
         unreachable!()
     };
     version.content = content_in(private_domain, ObjectId::from_bytes([1; 32]), u64::MAX);
-    let private = SignedResourceFact::sign(private, &bob.device).unwrap();
+    let private = seal_fact(&kernel, &bob, private, &bob.device);
     admit(&mut kernel, &bob, &private);
 
     let private_target = ResourceRef {
@@ -730,11 +748,14 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
 
     let attempted = directory(
         &kernel,
-        &bob,
+        &alice,
         DIRECTORY,
         vec![cycle.id()],
         create(3, "no authority", TARGET),
     );
+    let mut attempted = attempted.body().clone();
+    attempted.author = bob.reference(&kernel);
+    let attempted = seal_fact(&kernel, &alice, attempted, &bob.device);
     assert!(matches!(
         kernel.prepare_admission(&bob.caller(&kernel), &attempted),
         Err(RuleError::NotAuthorized)

@@ -15,7 +15,7 @@ impl ResourceHistory {
         let candidate = &self.facts[id];
         basis.sealed.contains(id)
             || (candidate.phase == basis.phase
-                && basis.policies.contains(&candidate.fact.body.policy))
+                && basis.policies.contains(&candidate.fact.body().policy))
     }
 
     /// Ordering never chooses a security binding. A confirmed genesis wins;
@@ -47,7 +47,7 @@ impl ResourceHistory {
         let Some(genesis) = bindings.first().copied() else {
             return Ok(None);
         };
-        if self.facts[&genesis].fact.body.metadata.kind() != kind {
+        if self.facts[&genesis].fact.body().metadata.kind() != kind {
             return Err(RuleError::WrongResourceKind);
         }
         Ok(Some(genesis))
@@ -66,14 +66,14 @@ impl ResourceHistory {
             .facts
             .get(&version)
             .ok_or(RuleError::MissingFact(version))?;
-        if candidate.fact.body.domain != basis.domain {
+        if candidate.fact.body().domain != basis.domain {
             return Err(RuleError::WrongScope);
         }
-        if candidate.fact.body.metadata.kind() != ResourceKind::File {
+        if candidate.fact.body().metadata.kind() != ResourceKind::File {
             return Err(RuleError::WrongResourceKind);
         }
         let genesis = self
-            .eligible_genesis(candidate.fact.body.resource, ResourceKind::File, basis)?
+            .eligible_genesis(candidate.fact.body().resource, ResourceKind::File, basis)?
             .ok_or(RuleError::ClosedPhase)?;
         let mut pending = vec![version];
         let mut visited = BTreeSet::new();
@@ -86,7 +86,7 @@ impl ResourceHistory {
                 return Err(RuleError::ClosedPhase);
             }
             if !basis.sealed.contains(&id) {
-                pending.extend(candidate.fact.body.parents.as_slice());
+                pending.extend(candidate.fact.body().parents.as_slice());
             }
         }
         Ok(())

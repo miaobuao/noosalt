@@ -49,7 +49,7 @@ fn pending_controls_restore_deny_barriers_without_finishing_missing_seals_or_gra
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut session, manager) = setup(&[&alice, &bob]);
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -152,7 +152,7 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut session, manager) = setup(&[&alice, &bob]);
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -164,10 +164,10 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
     let first = file(session.kernel().unwrap(), &bob, vec![], 1);
     let second = file(session.kernel().unwrap(), &bob, vec![first.id()], 2);
     session
-        .retain_history_candidate(&first, &mut Entropy(0x50))
+        .retain_history_candidate(first.original(), &mut Entropy(0x50))
         .unwrap();
     session
-        .retain_history_candidate(&second, &mut Entropy(0x50))
+        .retain_history_candidate(second.original(), &mut Entropy(0x50))
         .unwrap();
     let removal = domain_record(
         session.kernel().unwrap(),
@@ -500,7 +500,7 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
             &[&alice, &bob],
             0xf0,
         );
-        set_member(
+        set_member_ready(
             &mut session,
             &alice,
             &manager,
@@ -531,13 +531,11 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
                 &mut entropy,
             )
             .unwrap();
-        let plan = service
+        service
             .prepare(&mut session, &caller, operation, &mut entropy)
             .unwrap();
-        let old_admission = session
-            .kernel()
-            .unwrap()
-            .prepare_file_plan_admission(&caller, plan, &bob.device)
+        let old_admission = service
+            .prepare_admission(&mut session, &caller, operation, &bob.device, &mut entropy)
             .unwrap();
         let removal = domain_record(
             session.kernel().unwrap(),
@@ -631,7 +629,7 @@ fn encryption_preparation_failure_keeps_the_observed_control_pending_and_every_o
     let bob = Actor::new(30);
     let repository = TestRepository::default();
     let (mut session, manager) = setup_repository(repository.clone(), &[&alice, &bob], 0xf0);
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -692,7 +690,7 @@ fn restored_ownership_transfer_cannot_be_overridden_by_the_old_recovery_root() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut session, manager) = setup(&[&alice, &bob]);
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,
@@ -829,7 +827,7 @@ fn missing_tampered_and_rolled_back_control_evidence_never_open_a_partially_reco
     let repository = TestRepository::default();
     let (mut session, manager) = setup_repository(repository.clone(), &[&alice, &bob], 0xf0);
     let old = repository.records.borrow().clone();
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,

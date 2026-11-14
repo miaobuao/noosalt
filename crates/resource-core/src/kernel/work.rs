@@ -1,7 +1,7 @@
 use resource_crypto::DeviceSigner;
 use resource_types::FactId;
 
-use crate::files::SignedResourceFact;
+use crate::files::OpenedResourceFact;
 use crate::{Caller, DeviceRef, Kernel, RuleError, Subject};
 
 /// Access to this subject's private original work, not current shared authority.
@@ -74,18 +74,17 @@ impl Kernel {
     pub fn preserve_work(
         &mut self,
         handle: &LocalWorkHandle,
-        fact: &SignedResourceFact,
+        fact: &OpenedResourceFact,
     ) -> Result<FactId, RuleError> {
         self.local_work_subject(handle)?;
-        if handle.subject.user != fact.body.author.subject.user {
+        if handle.subject.user != fact.body().author.subject.user {
             return Err(RuleError::WrongSubject);
         }
-        if handle.subject.device != fact.body.author.subject.device {
+        if handle.subject.device != fact.body().author.subject.device {
             self.current_subject(handle.subject)?;
             self.identity(handle.subject.user)?
-                .historical_device(fact.body.author)?;
+                .historical_device(fact.body().author)?;
         }
-        fact.verify_signature()?;
         self.work.entry(fact.id()).or_insert_with(|| fact.clone());
         Ok(fact.id())
     }
@@ -94,13 +93,13 @@ impl Kernel {
         &self,
         handle: &LocalWorkHandle,
         id: FactId,
-    ) -> Result<&SignedResourceFact, RuleError> {
+    ) -> Result<&OpenedResourceFact, RuleError> {
         self.local_work_subject(handle)?;
         let work = self.work.get(&id).ok_or(RuleError::MissingFact(id))?;
-        if work.body.author.subject.user != handle.subject.user {
+        if work.body().author.subject.user != handle.subject.user {
             return Err(RuleError::NotAuthorized);
         }
-        if work.body.author.subject.device != handle.subject.device {
+        if work.body().author.subject.device != handle.subject.device {
             self.current_subject(handle.subject)?;
         }
         Ok(work)
@@ -112,7 +111,7 @@ impl Kernel {
         id: FactId,
     ) -> Result<WorkDisposition, RuleError> {
         let work = self.work(handle, id)?;
-        let authority = self.authority(work.body.domain)?;
+        let authority = self.authority(work.body().domain)?;
         let policy = match authority.current_control() {
             Ok(policy) => policy,
             Err(RuleError::ControlFork | RuleError::WaitingSeal) => {
@@ -148,7 +147,7 @@ impl Kernel {
             Err(RuleError::NotAuthorized) => return Ok(WorkDisposition::LocalOnly),
             Err(error) => return Err(error),
         }
-        if work.body.author.subject.device != handle.subject.device {
+        if work.body().author.subject.device != handle.subject.device {
             return Ok(WorkDisposition::NeedsRepublication);
         }
         match self.files.validate_current_ancestry(work, basis) {

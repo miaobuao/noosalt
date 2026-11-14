@@ -221,10 +221,11 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
         self.check_ready()?;
-        if let Err(error) = self.kernel.apply_control(&transition) {
+        if let Err(error) = crate::facts::apply_control(&mut self.kernel, &self.store, &transition)
+        {
             self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
                 != self.frontier.checkpoint;
-            return Err(error.into());
+            return Err(error);
         }
         self.persist_event_with_deferred(
             SessionEvent::Control(transition),
@@ -396,6 +397,7 @@ impl<R: Repository> ResourceSession<R> {
     pub fn recover(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
         self.blocked = true;
         self.store.recover()?;
+        self.store.begin_session_replay();
         let frontier_key = self
             .store
             .record_key(LocalRecordPurpose::SessionFrontier, FRONTIER_LOCATOR)?;
@@ -423,7 +425,9 @@ impl<R: Repository> ResourceSession<R> {
             if record.revision != RecordRevision::FIRST || entry.previous != previous {
                 return Err(IntentError::InvalidSessionState);
             }
-            entry.event.apply(&mut kernel, &mut retention, &mut work)?;
+            entry
+                .event
+                .apply(&mut kernel, &mut retention, &mut work, &self.store)?;
             // Later metadata may need this immutable material. Confirm its
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;
@@ -457,7 +461,7 @@ impl<R: Repository> ResourceSession<R> {
             } else if frontier == self.frontier {
                 pending
                     .event
-                    .apply(&mut kernel, &mut retention, &mut work)?;
+                    .apply(&mut kernel, &mut retention, &mut work, &self.store)?;
                 retention_events = retention_events
                     .checked_add(u64::from(pending.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
@@ -491,7 +495,8 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, IntentError> {
         self.check_ready()?;
-        let id = self.kernel.retain_history_candidate(fact)?;
+        let opened = crate::facts::open_original(&self.kernel, &self.store, fact)?;
+        let id = self.kernel.retain_history_candidate(&opened)?;
         self.persist_event(
             SessionEvent::RetainHistory(fact.clone()),
             Vec::new(),
@@ -517,7 +522,16 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, IntentError> {
         self.check_ready()?;
+        self.kernel.check_prepared_admission(&prepared)?;
         let fact = prepared.fact().clone();
+        // A runtime view may have been prepared outside this installation.
+        // Persisting its original must remain replayable without that caller's
+        // external secret, so require the original confirmed local material.
+        drop(crate::facts::load_fact_secret(
+            &self.kernel,
+            &self.store,
+            &fact.original().encrypted.header.context,
+        )?);
         let facts = self.kernel.retained_fact_count();
         let generation = self.retention.generation();
         let id = self.kernel.commit_admission(prepared)?;
@@ -530,7 +544,11 @@ impl<R: Repository> ResourceSession<R> {
             self.blocked = false;
             return Ok(id);
         }
-        self.persist_event(SessionEvent::Admit(fact), writes, entropy)?;
+        self.persist_event(
+            SessionEvent::Admit(fact.original().clone()),
+            writes,
+            entropy,
+        )?;
         Ok(id)
     }
 

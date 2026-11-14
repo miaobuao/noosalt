@@ -1,16 +1,28 @@
+use std::{fmt, sync::Arc};
+
 use resource_crypto::{
-    DeviceSigner, DeviceSigningPurpose, SigningDomain, verify_ed25519_signature,
+    DeviceSigner, EntropySource, PhaseSecret, open_signed_fact_metadata, seal_fact_metadata,
+    sign_fact_envelope, verify_fact_envelope,
 };
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, ObjectId,
-    ProtocolProfileId, ResourceId, ResourceKind,
+    AccessDomainId, CanonicalSet, DomainControlId, FactId, ProtocolProfileId, ResourceId,
+    ResourceKind,
 };
 use zeroize::Zeroizing;
 
+use resource_types::envelope::SecretPurpose;
+use resource_types::fact::FactContextV1;
+pub use resource_types::fact::SignedFactEnvelopeV1 as SignedResourceFact;
+
+use crate::keys::PhaseSecretBinding;
 use crate::{DeviceRef, RuleError};
 
 use super::{DirectoryChange, FileContentRef};
+
+#[cfg(test)]
+#[path = "fact/test_support.rs"]
+pub(super) mod test_support;
 
 /// Private file-root metadata. Its descriptor includes a DEK and must be encrypted.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,6 +94,18 @@ pub struct ResourceFact {
 }
 
 impl ResourceFact {
+    pub fn context(&self) -> FactContextV1 {
+        FactContextV1 {
+            domain: self.domain,
+            resource: self.resource,
+            profile: self.profile,
+            author: self.author,
+            policy: self.policy,
+            parents: self.parents.clone(),
+            kind: self.metadata.kind(),
+        }
+    }
+
     pub fn is_genesis(&self) -> bool {
         self.parents.as_slice().is_empty()
     }
@@ -115,55 +139,114 @@ impl WireValue for ResourceFact {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-/// Private signed metadata in the deterministic model, not an encrypted wire
-/// envelope. Its canonical bytes require encryption before storage or relay use.
-pub struct SignedResourceFact {
-    pub body: ResourceFact,
-    pub signature: Ed25519Signature,
+/// An immutable private view of one authenticated original. It proves neither
+/// legal metadata, current authority nor durable storage. Decoding the original
+/// cannot recreate this view without the exact authenticated phase material.
+///
+/// ```compile_fail
+/// use resource_core::files::OpenedResourceFact;
+/// use resource_types::codec::WireValue;
+/// let _ = OpenedResourceFact::from_canonical_bytes(&[]);
+/// ```
+#[derive(Clone, Eq, PartialEq)]
+pub struct OpenedResourceFact {
+    body: ResourceFact,
+    source: PhaseSecretBinding,
+    original: Arc<SignedResourceFact>,
+    id: FactId,
 }
 
-impl SignedResourceFact {
-    pub fn sign(body: ResourceFact, signer: &impl DeviceSigner) -> Result<Self, RuleError> {
+impl fmt::Debug for OpenedResourceFact {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenedResourceFact")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenedResourceFact {
+    pub fn body(&self) -> &ResourceFact {
+        &self.body
+    }
+    pub fn original(&self) -> &SignedResourceFact {
+        &self.original
+    }
+    pub fn id(&self) -> FactId {
+        self.id
+    }
+    pub(crate) fn source(&self) -> &PhaseSecretBinding {
+        &self.source
+    }
+
+    pub fn seal(
+        body: ResourceFact,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, RuleError> {
         if body.author.subject.device != signer.device_id() {
             return Err(RuleError::WrongSubject);
         }
-        let bytes = Zeroizing::new(body.to_canonical_bytes());
-        let signature = signer.sign_device(DeviceSigningPurpose::ContentFact, &bytes)?;
-        Ok(Self { body, signature })
-    }
-
-    pub fn id(&self) -> FactId {
-        let bytes = Zeroizing::new(self.to_canonical_bytes());
-        FactId::from_object_id(ObjectId::for_stored_object(&bytes))
-    }
-
-    pub(crate) fn verify_signature(&self) -> Result<(), RuleError> {
-        let bytes = Zeroizing::new(self.body.to_canonical_bytes());
-        verify_ed25519_signature(
-            self.body.author.subject.device.as_bytes(),
-            SigningDomain::ContentFact,
-            &bytes,
-            &self.signature,
-        )?;
-        Ok(())
-    }
-}
-
-/// Decoding establishes only canonical structure, never signature validity,
-/// authorization, legal ancestry, body availability or durable storage.
-impl WireValue for SignedResourceFact {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.body.encode(encoder);
-        self.signature.encode(encoder);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        let context = body.context();
+        Self::check_material(&context, source, secret)?;
+        let plaintext = Zeroizing::new(body.metadata.to_canonical_bytes());
+        let encrypted = seal_fact_metadata(secret, context, &plaintext, entropy)?;
+        let original = sign_fact_envelope(encrypted, signer)?;
+        verify_fact_envelope(&original)?;
         Ok(Self {
-            body: ResourceFact::decode(decoder)?,
-            signature: Ed25519Signature::decode(decoder)?,
+            id: original.id(),
+            body,
+            source: source.clone(),
+            original: Arc::new(original),
         })
+    }
+
+    pub fn open(
+        original: SignedResourceFact,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<Self, RuleError> {
+        let context = &original.encrypted.header.context;
+        Self::check_material(context, source, secret)?;
+        let plaintext = open_signed_fact_metadata(secret, &original)?;
+        let metadata = ResourceMetadata::from_canonical_bytes(plaintext.as_bytes())
+            .map_err(|_| RuleError::InvalidResourceMetadata)?;
+        if metadata.kind() != context.kind {
+            return Err(RuleError::WrongResourceKind);
+        }
+        let body = ResourceFact {
+            domain: context.domain,
+            resource: context.resource,
+            profile: context.profile,
+            author: context.author,
+            policy: context.policy,
+            parents: context.parents.clone(),
+            metadata,
+        };
+        Ok(Self {
+            id: original.id(),
+            body,
+            source: source.clone(),
+            original: Arc::new(original),
+        })
+    }
+
+    fn check_material(
+        context: &FactContextV1,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<(), RuleError> {
+        if source.context.domain != context.domain
+            || source.context.profile != context.profile
+            || source.context.purpose != SecretPurpose::DomainPhase
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if !secret.verify_commitment(&source.context, source.commitment) {
+            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        Ok(())
     }
 }

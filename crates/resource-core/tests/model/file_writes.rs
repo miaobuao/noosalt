@@ -1,6 +1,7 @@
 use resource_core::authority::{DomainChange, Role};
 use resource_core::files::{
-    DirectoryChange, FileVersion, FileVersionProposal, ResourceMetadata, SignedResourceFact,
+    DirectoryChange, FileVersion, FileVersionProposal, OpenedResourceFact, ResourceMetadata,
+    SignedResourceFact,
 };
 use resource_core::identity::DeviceChanges;
 use resource_core::*;
@@ -8,6 +9,7 @@ use resource_crypto::{CryptoError, DeviceSigningKey, ObjectKey};
 use resource_types::codec::WireValue;
 use resource_types::*;
 
+use super::support::setup_ready as setup;
 use super::support::*;
 
 fn target() -> ResourceRef {
@@ -29,7 +31,7 @@ fn proposal(parents: Vec<FactId>, root: u8) -> FileVersionProposal {
     }
 }
 
-fn adoption(source: &SignedResourceFact, parent: FactId) -> FileVersionProposal {
+fn adoption(source: &OpenedResourceFact, parent: FactId) -> FileVersionProposal {
     let mut result = proposal(vec![parent], 0);
     result.version = file_version(source).clone();
     result.version.adopted_from = Some(source.id());
@@ -41,6 +43,8 @@ fn adoption(source: &SignedResourceFact, parent: FactId) -> FileVersionProposal 
 fn file_metadata_proposals_use_one_signed_admission_path() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
+    let secret = phase_secret(&kernel, &alice);
+    let mut entropy = Entropy(0x90);
     let caller = alice.caller(&kernel);
     let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
     let create = proposal(vec![], 1);
@@ -48,12 +52,12 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
     assert!(plan.fact().is_genesis());
     assert!(kernel.file_history(&reader).unwrap().versions().is_empty());
     let prepared = kernel
-        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .prepare_file_plan_admission(&caller, &plan, &secret, &alice.device, &mut entropy)
         .unwrap();
     let first = prepared.fact().clone();
     assert_eq!(
-        SignedResourceFact::from_canonical_bytes(&first.to_canonical_bytes()),
-        Ok(first.clone())
+        SignedResourceFact::from_canonical_bytes(&first.original().to_canonical_bytes()),
+        Ok(first.original().clone())
     );
     assert_eq!(kernel.commit_admission(prepared), Ok(first.id()));
     assert!(matches!(
@@ -66,7 +70,7 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
     assert_eq!(plan.fact().parents.as_slice(), [first.id()]);
     assert_eq!(plan.fact().profile, PROFILE);
     let prepared = kernel
-        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .prepare_file_plan_admission(&caller, &plan, &secret, &alice.device, &mut entropy)
         .unwrap();
     let second = prepared.fact().id();
     kernel.commit_admission(prepared).unwrap();
@@ -89,7 +93,7 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
     assert_eq!(restored.content.length(), 0);
     assert_eq!(restored.adopted_from, Some(first.id()));
     let prepared = kernel
-        .prepare_file_plan_admission(&caller, &plan, &alice.device)
+        .prepare_file_plan_admission(&caller, &plan, &secret, &alice.device, &mut entropy)
         .unwrap();
     let restored = prepared.fact().id();
     assert_ne!(restored, first.id());
@@ -99,13 +103,11 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
         [first.id(), second, restored]
     );
 
-    let mut forged = first;
-    if let ResourceMetadata::File(version) = &mut forged.body.metadata {
-        version.content = content(ObjectId::from_bytes([9; 32]), version.content.length());
-    }
+    let mut forged = first.original().clone();
+    forged.encrypted.ciphertext[0] ^= 1;
     let decoded = SignedResourceFact::from_canonical_bytes(&forged.to_canonical_bytes()).unwrap();
     assert!(matches!(
-        kernel.prepare_admission(&caller, &decoded),
+        open_fact(&kernel, &alice, decoded),
         Err(RuleError::Crypto(CryptoError::InvalidSignature))
     ));
 }
@@ -126,7 +128,7 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
         &alice,
         ResourceId::from_bytes([3; 32]),
         vec![],
-        first.body.metadata.clone(),
+        first.body().metadata.clone(),
     );
     kernel.retain_history_candidate(&other).unwrap();
     assert!(matches!(
@@ -173,9 +175,9 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
             Err(RuleError::InvalidResourceMetadata)
         ));
         if field == 0 {
-            let mut foreign = first.body.clone();
+            let mut foreign = first.body().clone();
             foreign.metadata = ResourceMetadata::File(wrong_context.version);
-            let foreign = SignedResourceFact::sign(foreign, &alice.device).unwrap();
+            let foreign = seal_fact(&kernel, &alice, foreign, &alice.device);
             assert!(matches!(
                 kernel.retain_history_candidate(&foreign),
                 Err(RuleError::InvalidResourceMetadata)
@@ -201,7 +203,7 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
     );
     kernel.retain_history_candidate(&directory).unwrap();
     let mut wrong_kind = proposal(vec![directory.id()], 1);
-    wrong_kind.target.resource = directory.body.resource;
+    wrong_kind.target.resource = directory.body().resource;
     assert!(matches!(
         kernel.plan_file_version(&caller, &wrong_kind),
         Err(RuleError::WrongResourceKind)
@@ -249,6 +251,8 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
     let bob = Actor::new(30);
     for invalidation in 0..3 {
         let (mut kernel, manager) = setup(&[&alice, &bob]);
+        let secret = phase_secret(&kernel, &alice);
+        let mut entropy = Entropy(0x90);
         let caller = alice.caller(&kernel);
         let first = file(&kernel, &alice, vec![], 1);
         kernel.retain_history_candidate(&first).unwrap();
@@ -256,15 +260,21 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
             .plan_file_version(&caller, &adoption(&first, first.id()))
             .unwrap();
         let prepared = kernel
-            .prepare_file_plan_admission(&caller, &plan, &alice.device)
+            .prepare_file_plan_admission(&caller, &plan, &secret, &alice.device, &mut entropy)
             .unwrap();
         assert!(matches!(
-            kernel.prepare_file_plan_admission(&bob.caller(&kernel), &plan, &bob.device),
+            kernel.prepare_file_plan_admission(
+                &bob.caller(&kernel),
+                &plan,
+                &secret,
+                &bob.device,
+                &mut entropy
+            ),
             Err(RuleError::WrongSubject)
         ));
         let other = Kernel::new(&mut Entropy(0xf1)).unwrap();
         assert!(matches!(
-            other.prepare_file_plan_admission(&caller, &plan, &alice.device),
+            other.prepare_file_plan_admission(&caller, &plan, &secret, &alice.device, &mut entropy),
             Err(RuleError::StaleGeneration)
         ));
         match invalidation {
@@ -297,7 +307,13 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
             _ => {
                 kernel.lock().unwrap();
                 assert!(matches!(
-                    kernel.prepare_file_plan_admission(&caller, &plan, &alice.device),
+                    kernel.prepare_file_plan_admission(
+                        &caller,
+                        &plan,
+                        &secret,
+                        &alice.device,
+                        &mut entropy
+                    ),
                     Err(RuleError::Locked)
                 ));
                 kernel.unlock(alice.subject(), &alice.device).unwrap();
@@ -305,7 +321,7 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
         }
         let fresh = alice.caller(&kernel);
         assert!(matches!(
-            kernel.prepare_file_plan_admission(&fresh, &plan, &alice.device),
+            kernel.prepare_file_plan_admission(&fresh, &plan, &secret, &alice.device, &mut entropy),
             Err(RuleError::StaleGeneration)
         ));
         assert_eq!(
@@ -320,6 +336,8 @@ fn file_plans_and_admissions_recheck_control_identity_lock_and_kernel_instance()
 fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() {
     let alice = Actor::new(10);
     let (mut kernel, _) = setup(&[&alice]);
+    let secret = phase_secret(&kernel, &alice);
+    let mut entropy = Entropy(0x90);
     let caller = alice.caller(&kernel);
     let first = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&first).unwrap();
@@ -328,9 +346,9 @@ fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() 
         .unwrap();
     let fixed = plan.fact().clone();
     let prepared = kernel
-        .prepare_fixed_file_admission(&caller, &fixed, &alice.device)
+        .prepare_fixed_file_admission(&caller, &fixed, &secret, &alice.device, &mut entropy)
         .unwrap();
-    assert_eq!(prepared.fact().body, fixed);
+    assert_eq!(prepared.fact().body(), &fixed);
     for field in 0..4 {
         let mut changed = fixed.clone();
         match field {
@@ -353,21 +371,33 @@ fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() 
         }
         assert!(
             kernel
-                .prepare_fixed_file_admission(&caller, &changed, &alice.device)
+                .prepare_fixed_file_admission(
+                    &caller,
+                    &changed,
+                    &secret,
+                    &alice.device,
+                    &mut entropy
+                )
                 .is_err()
         );
     }
     let retried = kernel
-        .prepare_fixed_file_admission(&caller, &first.body, &alice.device)
+        .prepare_signed_file_admission(&caller, &first)
         .unwrap();
     assert_eq!(retried.fact(), &first);
-    let mut competing = first.body.clone();
+    let mut competing = first.body().clone();
     let ResourceMetadata::File(version) = &mut competing.metadata else {
         unreachable!()
     };
     version.content = content(ObjectId::from_bytes([0x94; 32]), version.content.length());
     assert!(matches!(
-        kernel.prepare_fixed_file_admission(&caller, &competing, &alice.device),
+        kernel.prepare_fixed_file_admission(
+            &caller,
+            &competing,
+            &secret,
+            &alice.device,
+            &mut entropy
+        ),
         Err(RuleError::ResourceAlreadyExists)
     ));
     kernel.commit_admission(prepared).unwrap();

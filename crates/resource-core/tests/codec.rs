@@ -4,7 +4,10 @@ use resource_core::files::{
 };
 use resource_core::objects::ManifestDescriptor;
 use resource_core::{DeviceRef, Subject};
-use resource_crypto::{ObjectBinding, ObjectKey};
+use resource_crypto::{
+    DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, ObjectBinding, ObjectKey,
+    PhaseSecret, seal_fact_metadata, sign_fact_envelope,
+};
 use resource_types::codec::{DecodeError, WireValue};
 use resource_types::*;
 use zeroize::Zeroizing;
@@ -32,24 +35,37 @@ fn fact_id(byte: u8) -> FactId {
 }
 
 fn fact(metadata: ResourceMetadata) -> SignedResourceFact {
-    SignedResourceFact {
-        body: ResourceFact {
-            domain: AccessDomainId::from_bytes([1; 32]),
-            resource: ResourceId::from_bytes([2; 32]),
-            profile: ProtocolProfileId::from_bytes([3; 32]),
-            author: DeviceRef {
-                subject: Subject {
-                    user: UserId::from_bytes([4; 32]),
-                    device: DeviceId::from_bytes([5; 32]),
-                },
-                control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
-            },
-            policy: DomainControlId::from_object_id(ObjectId::from_bytes([7; 32])),
-            parents: CanonicalSet::new(vec![fact_id(9), fact_id(8)]),
-            metadata,
-        },
-        signature: Ed25519Signature::from_bytes([0xff; 64]),
+    struct Entropy(u8);
+    impl EntropySource for Entropy {
+        fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+            output.fill(self.0);
+            Ok(())
+        }
     }
+    let signer = DeviceSigningKey::generate(&mut Entropy(5)).unwrap();
+    let body = ResourceFact {
+        domain: AccessDomainId::from_bytes([1; 32]),
+        resource: ResourceId::from_bytes([2; 32]),
+        profile: ProtocolProfileId::from_bytes([3; 32]),
+        author: DeviceRef {
+            subject: Subject {
+                user: UserId::from_bytes([4; 32]),
+                device: signer.device_id(),
+            },
+            control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
+        },
+        policy: DomainControlId::from_object_id(ObjectId::from_bytes([7; 32])),
+        parents: CanonicalSet::new(vec![fact_id(9), fact_id(8)]),
+        metadata,
+    };
+    let encrypted = seal_fact_metadata(
+        &PhaseSecret::from_bytes([0x70; 32]),
+        body.context(),
+        &body.metadata.to_canonical_bytes(),
+        &mut Entropy(0x71),
+    )
+    .unwrap();
+    sign_fact_envelope(encrypted, &signer).unwrap()
 }
 
 fn metadata() -> [ResourceMetadata; 6] {
@@ -136,13 +152,13 @@ fn all_resource_variants_roundtrip_without_accepting_truncation_or_trailing_data
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
     let mut signed = Zeroizing::new(fact(metadata()[0].clone()).to_canonical_bytes());
-    signed[2] = 2;
+    signed[4] = 2;
     assert_eq!(
         SignedResourceFact::from_canonical_bytes(&signed),
         Err(DecodeError::UnsupportedProfile)
     );
-    signed[2] = 1;
-    signed.splice(2..3, [0x18, 1]);
+    signed[4] = 1;
+    signed.splice(4..5, [0x18, 1]);
     assert_eq!(
         SignedResourceFact::from_canonical_bytes(&signed),
         Err(DecodeError::NonCanonical)

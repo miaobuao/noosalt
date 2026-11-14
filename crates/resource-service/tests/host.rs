@@ -113,7 +113,7 @@ fn unlock<R: Repository>(host: &mut ResourceHost<R>, actor: &Actor, seed: u8) ->
 fn platform_binding_and_stale_attempts_are_rejected_before_any_repository_io_or_entropy() {
     let alice = Actor::new(10);
     let accesses = Rc::new(Accesses::default());
-    let (session, _) = setup_repository(
+    let (session, _) = setup_repository_ready(
         CountRepository {
             inner: TestRepository::default(),
             accesses: accesses.clone(),
@@ -186,7 +186,7 @@ fn settled_lock_drops_the_live_session_without_io_and_reopen_reauthorizes_new_ca
     let alice = Actor::new(10);
     let accesses = Rc::new(Accesses::default());
     let repository = TestRepository::default();
-    let (session, _) = setup_repository(
+    let (session, _) = setup_repository_ready(
         CountRepository {
             inner: repository.clone(),
             accesses: accesses.clone(),
@@ -244,7 +244,7 @@ fn settled_lock_drops_the_live_session_without_io_and_reopen_reauthorizes_new_ca
 fn late_superseded_cancelled_and_foreign_unlocks_do_no_io_entropy_or_signing() {
     let alice = Actor::new(10);
     let accesses = Rc::new(Accesses::default());
-    let (session, _) = setup_repository(
+    let (session, _) = setup_repository_ready(
         CountRepository {
             inner: TestRepository::default(),
             accesses: accesses.clone(),
@@ -303,7 +303,7 @@ fn late_superseded_cancelled_and_foreign_unlocks_do_no_io_entropy_or_signing() {
 fn failed_unlocks_drop_the_supplied_key_and_keep_the_writer_for_a_fresh_attempt() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    let (session, _) = setup(&[&alice]);
+    let (session, _) = setup_ready(&[&alice]);
     let mut host = ResourceHost::from_session(session);
     host.lock().unwrap();
     for remaining in 0..4 {
@@ -365,7 +365,8 @@ fn locking_and_failed_unlocks_preserve_known_frontiers_without_persisting_capabi
     let bob = Actor::new(30);
     for failed_authentication in [false, true] {
         let repository = TestRepository::default();
-        let (mut session, manager) = setup_repository(repository.clone(), &[&alice, &bob], 0xf0);
+        let (mut session, manager) =
+            setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
         let old = repository.records.borrow().clone();
         set_member(
             &mut session,

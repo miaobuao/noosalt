@@ -1,15 +1,13 @@
 use resource_crypto::{ObjectBinding, ObjectKey};
 use resource_types::cipher::CipherKind;
 use resource_types::{
-    AccessDomainId, CanonicalSet, DeviceId, DomainControlId, Ed25519Signature, ObjectId,
-    ProtocolProfileId, UserControlId, UserId,
+    AccessDomainId, CanonicalSet, DeviceId, DomainControlId, ObjectId, ProtocolProfileId,
+    UserControlId, UserId,
 };
 
 use super::*;
 use crate::files::history::ValidatedResourceFact;
-use crate::files::{
-    FileContentRef, FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact,
-};
+use crate::files::{FileContentRef, FileVersion, ResourceFact, ResourceMetadata};
 use crate::objects::ManifestDescriptor;
 use crate::{DeviceRef, Subject};
 
@@ -66,12 +64,7 @@ fn retain(
     let mut body = template.clone();
     body.policy = policy(phase);
     body.parents = CanonicalSet::new(parents.to_vec());
-    let mut signature = [0; 64];
-    signature[..8].copy_from_slice(&ordinal.to_be_bytes());
-    let fact = SignedResourceFact {
-        body,
-        signature: Ed25519Signature::from_bytes(signature),
-    };
+    let fact = crate::files::fact::test_support::query_fact(body, ordinal);
     let id = fact.id();
     history.retain(ValidatedResourceFact {
         fact,

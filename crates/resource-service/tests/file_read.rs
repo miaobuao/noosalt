@@ -1,6 +1,6 @@
 use std::ops::Range;
 
-use resource_core::files::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
+use resource_core::files::{FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata};
 use resource_core::objects::{
     ManifestNode, ManifestPosition, ObjectError, seal_chunk, seal_manifest,
 };
@@ -68,9 +68,11 @@ fn retain(
     parents: Vec<FactId>,
     content: FileContentRef,
     entropy: &mut Entropy,
-) -> SignedResourceFact {
+) -> OpenedResourceFact {
     let kernel = session.kernel().unwrap();
-    let fact = SignedResourceFact::sign(
+    let fact = seal_fact(
+        kernel,
+        author,
         ResourceFact {
             domain: DOMAIN,
             resource: RESOURCE,
@@ -83,10 +85,10 @@ fn retain(
                 adopted_from: None,
             }),
         },
-        &author.device,
-    )
-    .unwrap();
-    session.retain_history_candidate(&fact, entropy).unwrap();
+    );
+    session
+        .retain_history_candidate(fact.original(), entropy)
+        .unwrap();
     fact
 }
 
@@ -134,7 +136,7 @@ fn drain(
 fn ranges_keep_exact_version_offsets_and_one_object_steps_without_persistent_read_state() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
-    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let (mut session, _) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -229,7 +231,7 @@ fn ranges_keep_exact_version_offsets_and_one_object_steps_without_persistent_rea
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_object_io() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -260,7 +262,7 @@ fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_obje
         &mut entropy,
     );
     session
-        .retain_history_candidate(&first, &mut entropy)
+        .retain_history_candidate(first.original(), &mut entropy)
         .unwrap();
     assert_eq!(drain(&session, &objects, &caller, &mut stream).0, b"rig");
     assert_eq!(stream.version(), first.id());
@@ -297,7 +299,7 @@ fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_obje
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn unselected_missing_body_is_not_fetched_and_selected_failures_retry_without_exposing_a_prefix() {
     let alice = Actor::new(10);
-    let (mut session, _) = setup(&[&alice]);
+    let (mut session, _) = setup_ready(&[&alice]);
     let mut objects = CountObjects::default();
     let mut entropy = Entropy(0x60);
     let key = index();
@@ -418,7 +420,7 @@ fn sqlite_and_file_objects_reopen_private_version_ranges_for_another_authorized_
     let scratch = Scratch::new("file-read");
     let database = scratch.0.join("repository.sqlite");
     let object_root = scratch.0.join("objects");
-    let (mut session, manager) = setup_repository(
+    let (mut session, manager) = setup_repository_ready(
         SqliteRepository::create(&database).unwrap(),
         &[&alice, &bob],
         0xf0,
@@ -435,7 +437,7 @@ fn sqlite_and_file_objects_reopen_private_version_ranges_for_another_authorized_
         body.content.clone(),
         &mut entropy,
     );
-    set_member(
+    set_member_ready(
         &mut session,
         &alice,
         &manager,

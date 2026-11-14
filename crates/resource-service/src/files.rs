@@ -8,6 +8,7 @@ use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::{CanonicalSet, FactId, IntentDigest, LocalRecordId, OperationId};
 
 use crate::operation::FileOperation;
+use crate::store::EncryptedStore;
 use crate::{FileWriteIntent, IntentError, ResourceSession};
 
 mod body;
@@ -171,16 +172,19 @@ impl FileIntentService {
     ) -> Result<PreparedAdmission, IntentError> {
         let (mut operation, record) = self.load(session, caller, id)?;
         let (kernel, store) = session.parts()?;
-        if let Some(candidate) = &operation.candidate {
-            return Ok(kernel.prepare_signed_file_admission(caller, candidate)?);
+        if operation.candidate.is_some() {
+            return Self::requalify(kernel, store, caller, &operation);
         }
         let fixed = operation
             .fact
             .as_ref()
             .ok_or(IntentError::UnplannedOperation)?;
-        let prepared = kernel.prepare_fixed_file_admission(caller, fixed, signer)?;
+        kernel.check_file_fact_context(caller, &fixed.context())?;
+        let secret = crate::facts::load_fact_secret(kernel, store, &fixed.context())?;
+        let prepared =
+            kernel.prepare_fixed_file_admission(caller, fixed, &secret, signer, entropy)?;
         let key = FileOperation::key(store, operation.subject, id)?;
-        operation.candidate = Some(prepared.fact().clone());
+        operation.candidate = Some(prepared.fact().original().clone());
         session.persist_file_candidate(key, record.revision, operation, entropy)?;
         Ok(prepared)
     }
@@ -194,13 +198,26 @@ impl FileIntentService {
         id: OperationId,
     ) -> Result<PreparedAdmission, IntentError> {
         let (operation, _) = self.load(session, caller, id)?;
+        let (kernel, store) = session.parts()?;
+        Self::requalify(kernel, store, caller, &operation)
+    }
+
+    fn requalify(
+        kernel: &Kernel,
+        store: &EncryptedStore<impl Repository>,
+        caller: &Caller,
+        operation: &FileOperation,
+    ) -> Result<PreparedAdmission, IntentError> {
         let candidate = operation
             .candidate
             .as_ref()
             .ok_or(IntentError::UnpreparedOperation)?;
-        Ok(session
-            .kernel()?
-            .prepare_signed_file_admission(caller, candidate)?)
+        kernel.check_file_fact_context(caller, &candidate.encrypted.header.context)?;
+        let opened = crate::facts::open_original(kernel, store, candidate)?;
+        if operation.fact.as_ref() != Some(opened.body()) {
+            return Err(IntentError::InvalidOperation);
+        }
+        Ok(kernel.prepare_signed_file_admission(caller, &opened)?)
     }
 
     /// Atomically commit the exact fixed metadata and its operation result.
@@ -216,14 +233,14 @@ impl FileIntentService {
         let (mut operation, record) = self.load(session, caller, id)?;
         let (kernel, store) = session.parts()?;
         Self::check_access(kernel, caller, &operation.intent)?;
-        if operation.fact.as_ref() != Some(&prepared.fact().body) {
+        if operation.fact.as_ref() != Some(prepared.fact().body()) {
             return Err(IntentError::InvalidOperation);
         }
         let candidate = operation
             .candidate
             .as_ref()
             .ok_or(IntentError::UnpreparedOperation)?;
-        if candidate != prepared.fact() {
+        if candidate != prepared.fact().original() {
             return Err(IntentError::InvalidOperation);
         }
         if operation.committed {
@@ -272,7 +289,8 @@ impl FileIntentService {
                 .ok_or(IntentError::InvalidOperation)?;
             let target = operation.intent.target();
             let handle = kernel.open_read(caller, target.domain, target.resource)?;
-            if kernel.read_fact(&handle, fact.id())? != fact {
+            let opened = kernel.read_fact(&handle, fact.id())?;
+            if opened.original() != fact || operation.fact.as_ref() != Some(opened.body()) {
                 return Err(IntentError::InvalidOperation);
             }
         }
@@ -299,11 +317,11 @@ impl FileIntentService {
             FileWriteIntent::Save { base, content, .. } => {
                 let handle = kernel.open_read(caller, target.domain, target.resource)?;
                 let base = kernel.read_fact(&handle, base.fact_id())?;
-                if !matches!(base.body.metadata, ResourceMetadata::File(_)) {
+                if !matches!(base.body().metadata, ResourceMetadata::File(_)) {
                     return Err(RuleError::WrongResourceKind);
                 }
                 (
-                    base.body.profile,
+                    base.body().profile,
                     vec![base.id()],
                     FileVersion {
                         content: content.clone(),
@@ -314,7 +332,7 @@ impl FileIntentService {
             FileWriteIntent::Restore { source, .. } => {
                 let handle = kernel.open_read(caller, target.domain, target.resource)?;
                 let source = kernel.read_fact(&handle, source.fact_id())?;
-                let ResourceMetadata::File(version) = &source.body.metadata else {
+                let ResourceMetadata::File(version) = &source.body().metadata else {
                     return Err(RuleError::WrongResourceKind);
                 };
                 let current = kernel
@@ -323,7 +341,7 @@ impl FileIntentService {
                     .ok_or(RuleError::MissingResource(target))?;
                 let mut version = version.clone();
                 version.adopted_from = Some(source.id());
-                (source.body.profile, vec![current], version)
+                (source.body().profile, vec![current], version)
             }
         };
         Ok(FileVersionProposal {

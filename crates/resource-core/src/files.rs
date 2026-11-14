@@ -11,7 +11,9 @@ mod proposal;
 
 pub use content::FileContentRef;
 pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView};
-pub use fact::{FileVersion, ResourceFact, ResourceMetadata, SignedResourceFact};
+pub use fact::{
+    FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata, SignedResourceFact,
+};
 pub use history::ValidatedSeal;
 pub(crate) use history::{ResourceHistory, ValidatedResourceFact};
 pub use linear::LinearFileHistory;

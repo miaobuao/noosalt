@@ -1,8 +1,8 @@
 use resource_core::DeviceRef;
-use resource_core::files::{FileVersion, ResourceFact};
 use resource_core::objects::ManifestDescriptor;
 use resource_crypto::{ObjectBinding, ObjectKey};
-use resource_types::cipher::{CipherKind, ObjectNonce};
+use resource_types::cipher::{CipherKind, CipherProfile, ObjectNonce};
+use resource_types::fact::{EncryptedFactMetadataV1, FactCipherHeaderV1, FactContextV1};
 use resource_types::{
     AccessDomainId, DeviceId, DomainControlId, Ed25519Signature, ObjectId, ProtocolProfileId,
     ResourceId, UserControlId, UserId,
@@ -37,20 +37,25 @@ fn progress() -> CommitProgress {
         // Codec data only. A zero signature is not authentication and cannot
         // match a real reauthorized operation in the service recovery path.
         fact: SignedResourceFact {
-            body: ResourceFact {
-                domain,
-                resource: ResourceId::from_bytes([8; 32]),
-                profile: ProtocolProfileId::from_bytes([9; 32]),
-                author: DeviceRef {
-                    subject,
-                    control: UserControlId::from_object_id(ObjectId::from_bytes([10; 32])),
+            encrypted: EncryptedFactMetadataV1 {
+                header: FactCipherHeaderV1 {
+                    context: FactContextV1 {
+                        domain,
+                        resource: ResourceId::from_bytes([8; 32]),
+                        profile: ProtocolProfileId::from_bytes([9; 32]),
+                        author: DeviceRef {
+                            subject,
+                            control: UserControlId::from_object_id(ObjectId::from_bytes([10; 32])),
+                        },
+                        policy: DomainControlId::from_object_id(ObjectId::from_bytes([11; 32])),
+                        parents: CanonicalSet::new(vec![]),
+                        kind: ResourceKind::File,
+                    },
+                    cipher_profile: CipherProfile::from_canonical_bytes(&[1]).unwrap(),
+                    plaintext_length: 0,
+                    nonce: ObjectNonce::from_bytes([0; 24]),
                 },
-                policy: DomainControlId::from_object_id(ObjectId::from_bytes([11; 32])),
-                parents: CanonicalSet::new(vec![]),
-                metadata: ResourceMetadata::File(FileVersion {
-                    content: content.clone(),
-                    adopted_from: None,
-                }),
+                ciphertext: vec![0; 16],
             },
             signature: Ed25519Signature::from_bytes([0; 64]),
         },
@@ -62,7 +67,7 @@ fn progress() -> CommitProgress {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn commit_progress_is_strict_private_data_bound_to_the_full_fact_root_and_subject() {
+fn commit_progress_codec_checks_public_binding_without_recreating_opened_metadata() {
     let state = progress();
     let encoded = Zeroizing::new(state.to_canonical_bytes());
     assert_eq!(&encoded[..2], &[0x85, 1]);
@@ -83,25 +88,10 @@ fn commit_progress_is_strict_private_data_bound_to_the_full_fact_root_and_subjec
         let mut changed = progress();
         if corruption == 0 {
             changed.subject.device = DeviceId::from_bytes([99; 32]);
+        } else if corruption == 1 {
+            changed.fact.encrypted.header.context.domain = AccessDomainId::from_bytes([99; 32]);
         } else {
-            let ResourceMetadata::File(version) = &mut changed.fact.body.metadata else {
-                unreachable!()
-            };
-            let root = version.content.root();
-            version.content = FileContentRef::new(
-                ManifestDescriptor::new(
-                    root.binding(),
-                    ObjectKey::from_bytes(if corruption == 1 {
-                        [99; 32]
-                    } else {
-                        *root.key().expose_secret()
-                    }),
-                    root.height(),
-                    root.content_length() + u64::from(corruption == 2),
-                )
-                .unwrap(),
-            )
-            .unwrap();
+            changed.fact.encrypted.header.context.kind = ResourceKind::Directory;
         }
         assert!(
             CommitProgress::from_canonical_bytes(&Zeroizing::new(changed.to_canonical_bytes()))
