@@ -9,7 +9,7 @@ use resource_core::authority::{DomainChange, DomainProposal, Role};
 use resource_core::files::{OpenedResourceFact, SignedResourceFact};
 use resource_core::*;
 use resource_types::codec::WireValue;
-use resource_types::seal::HistorySealIndex;
+use resource_types::seal::{HistorySealIndex, ResourceSealProof};
 use resource_types::*;
 
 #[allow(dead_code)]
@@ -21,11 +21,15 @@ type Event = [i64; 4];
 type Observation = [i64; 11];
 
 const OTHER_RESOURCE: ResourceId = ResourceId::from_bytes([0xb1; 32]);
+const RESOURCES: [ResourceId; 2] = [RESOURCE, OTHER_RESOURCE];
+const SCENARIOS: usize = 7;
 
 struct Case {
     index: HistorySealIndex,
     candidates: [HistorySealIndex; 3],
     originals: Vec<SignedResourceFact>,
+    resource_proofs: [ResourceSealProof; 2],
+    resource_originals: [Vec<SignedResourceFact>; 2],
     record: ControlRecord<DomainProposal>,
     control: DomainControlId,
     basis: Option<(ControlRecord<DomainProposal>, HistorySealIndex)>,
@@ -55,9 +59,9 @@ impl Fixtures {
         let conflict = file(&kernel, &owner, vec![], 3);
         let facts = [first, next, other, conflict];
         let mut cases = Vec::new();
-        for scenario in 0..6 {
+        for scenario in 0..SCENARIOS {
             let (mut kernel, manager) = setup_ready(&[&owner, &member]);
-            let basis = if scenario == 5 {
+            let basis = if matches!(scenario, 5 | 6) {
                 kernel.retain_history_candidate(&facts[0]).unwrap();
                 let index = seal_facts(&[&facts[0]]);
                 let record = domain_record_with_seal(
@@ -81,9 +85,10 @@ impl Fixtures {
                 2 => [vec![0], vec![0]],
                 3 | 5 => [vec![1], vec![2]],
                 4 => [vec![0, 3], vec![2]],
+                6 => [vec![], vec![2]],
                 _ => unreachable!(),
             };
-            let claims: BTreeMap<_, _> = [RESOURCE, OTHER_RESOURCE]
+            let claims: BTreeMap<_, _> = RESOURCES
                 .into_iter()
                 .zip(claims)
                 .filter(|(_, ids)| !ids.is_empty())
@@ -96,6 +101,22 @@ impl Fixtures {
                 .collect();
             let index = HistorySealIndex::new(DOMAIN, claims).unwrap();
             assert!(!index.commitment().is_empty(DOMAIN));
+            let resource_proofs = RESOURCES.map(|resource| index.prove(resource));
+            let resource_originals = resource_proofs.each_ref().map(|proof| {
+                proof
+                    .facts
+                    .as_slice()
+                    .iter()
+                    .map(|id| {
+                        facts
+                            .iter()
+                            .find(|fact| fact.id() == *id)
+                            .unwrap()
+                            .original()
+                            .clone()
+                    })
+                    .collect()
+            });
             let originals = index
                 .facts()
                 .collect::<BTreeSet<_>>()
@@ -119,7 +140,7 @@ impl Fixtures {
                     role: Some(Role::Viewer),
                 },
                 &index,
-                0x80 + scenario,
+                0x80 + u8::try_from(scenario).unwrap(),
             );
             let control = DomainControlId::from_object_id(record.object_id());
             let decoded =
@@ -131,7 +152,9 @@ impl Fixtures {
                     DOMAIN,
                     BTreeMap::from([(
                         RESOURCE,
-                        CanonicalSet::new(vec![index.claims()[&RESOURCE].as_slice()[0]]),
+                        CanonicalSet::new(vec![
+                            index.claims().first_key_value().unwrap().1.as_slice()[0],
+                        ]),
                     )]),
                 )
                 .unwrap(),
@@ -149,6 +172,8 @@ impl Fixtures {
                 index,
                 candidates,
                 originals,
+                resource_proofs,
+                resource_originals,
                 record,
                 control,
                 basis,
@@ -212,8 +237,7 @@ impl Replay {
                 1
             }
             2 => {
-                let resource = [RESOURCE, OTHER_RESOURCE][argument(event[1], 2)];
-                let proof = case.candidates[0].prove(resource);
+                let proof = &case.resource_proofs[argument(event[1], 2)];
                 assert_eq!(
                     proof.verify(DOMAIN, case.record.request.body.action.seal),
                     Ok(())
@@ -252,11 +276,30 @@ impl Replay {
                 1
             }
             5 => {
-                let candidate = &case.candidates[argument(event[1], 3)];
-                match self
+                let kind = argument(event[1], 3);
+                let candidate = &case.candidates[kind];
+                let planned = self
                     .kernel
-                    .plan_domain_completion(DOMAIN, case.control, candidate)
-                {
+                    .plan_domain_completion(DOMAIN, case.control, candidate);
+                if kind == 0 && !ready {
+                    let unique = case.index.facts().collect::<BTreeSet<_>>().len()
+                        == case.index.facts().count();
+                    let resources_valid =
+                        RESOURCES
+                            .iter()
+                            .zip(&case.resource_proofs)
+                            .all(|(resource, proof)| {
+                                self.kernel
+                                    .validate_resource_seal(DOMAIN, case.control, *resource, proof)
+                                    .is_ok()
+                            });
+                    assert_eq!(
+                        planned.is_ok(),
+                        unique && resources_valid,
+                        "full/leaf validation mismatch at trace line {line}"
+                    );
+                }
+                match planned {
                     Ok(transition) => {
                         let ControlTransition::FinishDomain {
                             domain,
@@ -317,9 +360,46 @@ impl Replay {
                     Err(error) => rejected(error, line),
                 }
             }
+            7 => {
+                let resource = argument(event[1], RESOURCES.len());
+                let proof = &case.resource_proofs[resource];
+                match self.kernel.validate_resource_seal(
+                    DOMAIN,
+                    case.control,
+                    RESOURCES[resource],
+                    proof,
+                ) {
+                    Ok(receipt) => {
+                        assert_eq!(receipt.domain(), DOMAIN);
+                        assert_eq!(receipt.resource(), RESOURCES[resource]);
+                        assert_eq!(receipt.base(), case.record.request.body.predecessor);
+                        assert_eq!(receipt.additions(), &proof.facts);
+                        1
+                    }
+                    Err(RuleError::ClosedPhase) if ready => 0,
+                    Err(error) => rejected(error, line),
+                }
+            }
+            8 => {
+                let resource = argument(event[1], RESOURCES.len());
+                match self.kernel.check_resource_seal_evidence(
+                    DOMAIN,
+                    case.control,
+                    RESOURCES[resource],
+                    &case.resource_proofs[resource],
+                    &case.resource_originals[resource],
+                ) {
+                    Ok(()) => 1,
+                    Err(RuleError::ClosedPhase) if ready => 0,
+                    Err(RuleError::WrongScope) => 0,
+                    other => panic!(
+                        "unexpected resource evidence result at trace line {line}: {other:?}"
+                    ),
+                }
+            }
             _ => panic!("unknown seal action: {event:?}"),
         };
-        if (2..=5).contains(&event[0]) || self.result == 0 || ready {
+        if (2..=5).contains(&event[0]) || matches!(event[0], 7 | 8) || self.result == 0 || ready {
             assert_eq!(
                 self.kernel.control_checkpoint(),
                 checkpoint,
@@ -454,7 +534,7 @@ fn replays_tlc_seal_graph() {
         let event = tuple::<4>(event);
         if event[0] == 0 {
             assert_eq!(event[2..], [0, 0], "unknown initial payload");
-            replay = Some(fixtures.reset(argument(event[1], 6)));
+            replay = Some(fixtures.reset(argument(event[1], SCENARIOS)));
             resets += 1;
         } else {
             replay
@@ -468,6 +548,6 @@ fn replays_tlc_seal_graph() {
             .unwrap()
             .check(&fixtures, tuple(observation), line + 1);
     }
-    assert!(resets > 6 && steps > 0, "empty TLC seal replay");
+    assert!(resets > SCENARIOS && steps > 0, "empty TLC seal replay");
     println!("Replayed {resets} TLC traces and {steps} seal transitions");
 }

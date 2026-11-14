@@ -4,7 +4,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSyn
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { checkCoverage, encodeTraces, parseGraph, replayTraces } from './graph.mjs';
+import { checkCoverage, encodeTraces, parseGraph, replayTraces, scenarioCount } from './graph.mjs';
 import { modelMutations, replaceOnce } from './mutations.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -75,14 +75,15 @@ function main() {
   const path = join(artifacts, 'traces.tsv');
   writeFileSync(path, encodeTraces(traces));
   const transitions = traces.reduce((total, trace) => total + trace.length - 1, 0);
-  const scenarios = Array.from({ length: 6 }, (_, scenario) => {
+  const scenarios = Array.from({ length: scenarioCount }, (_, scenario) => {
     const selected = traces.filter((trace) => trace[0].event[1] === scenario);
     const actionOutcomes = {};
     // One initial-only trace plus one trace per raw graph edge. Count final
     // steps, not their repeated executable prefixes, for exact edge coverage.
     for (const trace of selected.filter((trace) => trace.length > 1)) {
       const node = trace.at(-1);
-      const action = ['initial', 'observe', 'prove', 'authenticate', 'retain', 'plan', 'finish'][node.event[0]];
+      const action = ['initial', 'observe', 'prove', 'authenticate', 'retain', 'plan', 'finish',
+        'validate-resource', 'check-resource-evidence'][node.event[0]];
       const key = `${action}:${node.event[1]}:${node.observation[8] === 1 ? 'success' : 'rejected'}`;
       actionOutcomes[key] = (actionOutcomes[key] ?? 0) + 1;
     }

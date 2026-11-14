@@ -12,6 +12,8 @@ use super::support::*;
 mod commitment;
 #[path = "history/resource_basis.rs"]
 mod resource_basis;
+#[path = "history/resource_seals.rs"]
+mod resource_seals;
 
 const DELIVERY_ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],

@@ -32,6 +32,7 @@ mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
 mod rotation;
+mod seals;
 mod secrets;
 mod work;
 

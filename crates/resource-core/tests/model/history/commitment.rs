@@ -50,6 +50,42 @@ fn resource_proofs_authenticate_claims_without_completing_other_resources_or_mem
     for fact in [&first, &next] {
         kernel.retain_history_candidate(fact).unwrap();
     }
+    let proof = additions.prove(RESOURCE);
+    let validated = kernel
+        .validate_resource_seal(DOMAIN, control, RESOURCE, &proof)
+        .unwrap();
+    assert_eq!(validated.domain(), DOMAIN);
+    assert_eq!(validated.base(), record.request.body.predecessor);
+    assert_eq!(validated.resource(), RESOURCE);
+    assert_eq!(validated.additions(), &proof.facts);
+    assert_eq!(
+        kernel.check_resource_seal_evidence(
+            DOMAIN,
+            control,
+            RESOURCE,
+            &proof,
+            &[first.original().clone(), next.original().clone()],
+        ),
+        Ok(())
+    );
+    let other_resource = other.body().resource;
+    assert_eq!(
+        kernel
+            .validate_resource_seal(
+                DOMAIN,
+                control,
+                other_resource,
+                &additions.prove(other_resource)
+            )
+            .map(|_| ()),
+        Err(RuleError::MissingFact(other.id()))
+    );
+    assert_eq!(
+        kernel
+            .validate_resource_seal(DOMAIN, control, other_resource, &proof)
+            .map(|_| ()),
+        Err(RuleError::WrongScope)
+    );
     assert_eq!(
         kernel.finish_domain(DOMAIN, control, &additions),
         Err(RuleError::MissingFact(other.id()))
@@ -115,6 +151,12 @@ fn resource_proofs_authenticate_claims_without_completing_other_resources_or_mem
     for fact in [&first, &next, &other] {
         assert!(authority.is_confirmed(fact.id()));
     }
+    assert_eq!(
+        kernel
+            .validate_resource_seal(DOMAIN, control, RESOURCE, &proof)
+            .map(|_| ()),
+        Err(RuleError::ClosedPhase)
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -171,6 +213,17 @@ fn valid_signed_roots_cannot_launder_resource_substitution_duplicates_or_missing
             Ok(())
         );
         let checkpoint = kernel.control_checkpoint();
+        let expected_local = if invalid == 1 {
+            Ok(())
+        } else {
+            Err(error.clone())
+        };
+        assert_eq!(
+            kernel
+                .validate_resource_seal(DOMAIN, control, RESOURCE, &additions.prove(RESOURCE))
+                .map(|_| ()),
+            expected_local
+        );
         assert_eq!(
             kernel.finish_domain(DOMAIN, control, &additions),
             Err(error)

@@ -32,6 +32,7 @@ mod management;
 pub use history::{HistoricalPhaseSecretHandle, HistoryKeyPublication};
 mod private_keys;
 mod scopes;
+mod seals;
 use scopes::{IdentityRevision, ScopeDependencies};
 
 #[derive(Clone, Debug, Eq, PartialEq)]

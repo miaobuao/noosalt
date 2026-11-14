@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { parseGraph as parseAuthorityGraph, encodeTraces } from '../authority/graph.mjs';
 
 export { encodeTraces };
+export const scenarioCount = 7;
 
 export function parseGraph(text) {
-  const actions = new Map(['Observe', 'Prove', 'Authenticate', 'Retain', 'Plan', 'Finish']
+  const actions = new Map(['Observe', 'Prove', 'Authenticate', 'Retain', 'Plan', 'Finish',
+    'ValidateResource', 'CheckResourceEvidence']
     .map((name, index) => [name, index + 1]));
   const labels = [];
   // Reuse the strict pinned DOT parser; only this model's named action labels
@@ -28,9 +30,9 @@ export function replayTraces({ nodes, edges }) {
   for (const [from, to] of edges) outgoing.get(from).push(to);
   const roots = [...nodes].filter(([, node]) => node.initial).map(([id]) => id);
   assert.deepEqual(roots.map((id) => nodes.get(id).event).sort((a, b) => a[1] - b[1]),
-    Array.from({ length: 6 }, (_, scenario) => [0, scenario, 0, 0]));
+    Array.from({ length: scenarioCount }, (_, scenario) => [0, scenario, 0, 0]));
   for (const node of nodes.values()) {
-    assert(node.event[0] >= 0 && node.event[0] <= 6, 'unknown seal action');
+    assert(node.event[0] >= 0 && node.event[0] <= 8, 'unknown seal action');
     assert.deepEqual(node.event.slice(2), [0, 0], 'unknown seal action payload');
     assert.equal(node.initial, node.event[0] === 0, 'invalid initial action');
   }
@@ -57,8 +59,8 @@ export function replayTraces({ nodes, edges }) {
 }
 
 export function checkCoverage(traces) {
-  const needed = [7, 7, 1, 7, 13, 7];
-  const deliveries = [[0, 1, 2], [0, 1, 2], [0], [0, 1, 2], [0, 2, 3], [1, 2]];
+  const needed = [7, 7, 1, 7, 13, 7, 5];
+  const deliveries = [[0, 1, 2], [0, 1, 2], [0], [0, 1, 2], [0, 2, 3], [1, 2], [2]];
   const transitions = traces.flatMap((trace) => trace.slice(1).map((to, index) => ({
     scenario: trace[0].event[1], from: trace[index], to,
   })));
@@ -67,9 +69,10 @@ export function checkCoverage(traces) {
     s === scenario && to.event.join(',') === '6,0,0,0' &&
     to.observation[8] === 0 && from.observation[2] === needed[scenario]);
   const coverage = {
-    allScenarios: new Set(traces.map((trace) => trace[0].event[1])).size === 6,
+    allScenarios: new Set(traces.map((trace) => trace[0].event[1])).size === scenarioCount,
     allActionsPerScenario: deliveries.every((facts, scenario) =>
-      [[1, [0]], [2, [0, 1]], [3, [0, 1, 2]], [4, facts], [5, [0, 1, 2]], [6, [0, 1, 2]]]
+      [[1, [0]], [2, [0, 1]], [3, [0, 1, 2]], [4, facts], [5, [0, 1, 2]], [6, [0, 1, 2]],
+        [7, [0, 1]], [8, [0, 1]]]
         .every(([action, args]) => args.every((arg) => witness(({ scenario: s, to }) =>
           s === scenario && to.event[0] === action && to.event[1] === arg)))),
     proofWithoutMetadata: witness(({ from, to }) => to.event[0] === 2 &&
@@ -108,6 +111,44 @@ export function checkCoverage(traces) {
       to.observation[4] === from.observation[4] && to.observation[7] === from.observation[7]),
     completedEvidenceIsEmpty: witness(({ from, to }) => from.observation[3] === 1 &&
       to.event.join(',') === '3,1,0,0' && to.observation[8] === 1),
+    resourceEvidenceBeforeMetadata: witness(({ scenario, from, to }) => scenario === 0 &&
+      from.observation[2] === 0 && to.event.join(',') === '8,0,0,0' && to.observation[8] === 1),
+    resourceEvidenceRejectsMispartition: witness(({ scenario, from, to }) => scenario === 1 &&
+      from.observation[2] === 0 && to.event.join(',') === '8,0,0,0' && to.observation[8] === 0),
+    resourceEvidenceDoesNotValidateMetadata: witness(({ scenario, from, to }) => scenario === 3 &&
+      from.observation[2] === 7 && to.event.join(',') === '8,0,0,0' && to.observation[8] === 1 &&
+      to.observation[9] === 0),
+    localMetadataMissing: witness(({ scenario, from, to }) => scenario === 0 &&
+      from.observation[2] === 0 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 0),
+    localSuccessWithOtherMetadataMissing: witness(({ scenario, from, to }) => scenario === 0 &&
+      from.observation[2] === 3 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 1 &&
+      to.observation[3] === 0 && to.observation[4] === 0 && to.observation[6] === 0 &&
+      to.observation[9] === 0),
+    localResourceSubstitution: witness(({ scenario, from, to }) => scenario === 1 &&
+      from.observation[2] === 7 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 0),
+    localSuccessWithOtherLeafInvalid: witness(({ scenario, from, to }) => scenario === 2 &&
+      from.observation[2] === 1 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 1 &&
+      to.observation[9] === 0),
+    localDuplicateMispartitionRejected: witness(({ scenario, from, to }) => scenario === 2 &&
+      from.observation[2] === 1 && to.event.join(',') === '7,1,0,0' && to.observation[8] === 0),
+    localCausalGap: witness(({ scenario, from, to }) => scenario === 3 &&
+      from.observation[2] === 7 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 0),
+    localGenesisConflict: witness(({ scenario, from, to }) => scenario === 4 &&
+      from.observation[2] === 13 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 0),
+    localConfirmedParentMayBeOmitted: witness(({ scenario, from, to }) => scenario === 5 &&
+      from.observation[2] === 3 && to.event.join(',') === '7,0,0,0' && to.observation[8] === 1 &&
+      to.observation[4] === 1 && to.observation[9] === 0),
+    absencePreservesConfirmedBasis: witness(({ scenario, from, to }) => scenario === 6 &&
+      from.observation[2] === 1 && from.observation[4] === 1 &&
+      to.event.join(',') === '7,0,0,0' && to.observation[8] === 1 && to.observation[4] === 1 &&
+      to.observation[3] === 0 && to.observation[6] === 0),
+    fullPlanAfterLocalValidation: witness(({ scenario, from, to }) => scenario === 0 &&
+      from.observation[3] === 0 && from.observation[2] === 7 &&
+      to.event.join(',') === '7,1,0,0' && to.observation[8] === 1 && to.observation[9] === 1),
+    completedLocalValidationRejected: witness(({ from, to }) => from.observation[3] === 1 &&
+      to.event.join(',') === '7,0,0,0' && to.observation[8] === 0),
+    completedResourceEvidenceRejected: witness(({ from, to }) => from.observation[3] === 1 &&
+      to.event.join(',') === '8,0,0,0' && to.observation[8] === 0),
   };
   for (const [name, covered] of Object.entries(coverage)) {
     assert(covered, `model lost required seal witness: ${name}`);

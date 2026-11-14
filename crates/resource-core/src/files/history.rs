@@ -1,14 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use resource_types::seal::{HistorySeal, HistorySealIndex};
-use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
+use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId};
 
 use crate::RuleError;
-use crate::authority::{DomainSealBasis, SealBasis, WriterAuthorization};
+use crate::authority::{SealBasis, WriterAuthorization};
 
 use super::directory::EntryLineage;
 use super::{OpenedResourceFact, ResourceMetadata};
+
+mod seal;
+pub use seal::{ValidatedResourceSeal, ValidatedSeal};
+
+#[cfg(test)]
+pub(super) mod test_support;
 
 pub(crate) struct ValidatedResourceFact {
     pub(super) fact: OpenedResourceFact,
@@ -23,50 +28,6 @@ impl ValidatedResourceFact {
     }
 }
 
-/// Only resource-metadata validation can create this proof, not an administrator signature.
-///
-/// ```compile_fail
-/// use resource_core::files::ValidatedSeal;
-/// fn forge() -> ValidatedSeal {
-///     ValidatedSeal { domain: todo!(), base: todo!(), seal: todo!(), resources: todo!() }
-/// }
-/// ```
-pub struct ValidatedSeal {
-    domain: AccessDomainId,
-    base: DomainControlId,
-    seal: HistorySeal,
-    resources: BTreeMap<FactId, ResourceId>,
-}
-
-impl ValidatedSeal {
-    pub(crate) fn matches(
-        &self,
-        domain: AccessDomainId,
-        base: DomainControlId,
-        seal: HistorySeal,
-    ) -> bool {
-        self.domain == domain && self.base == base && self.seal == seal
-    }
-
-    pub(crate) fn resources(&self) -> &BTreeMap<FactId, ResourceId> {
-        &self.resources
-    }
-
-    #[cfg(test)]
-    pub(crate) fn synthetic(
-        domain: AccessDomainId,
-        base: DomainControlId,
-        resources: BTreeMap<FactId, ResourceId>,
-    ) -> Self {
-        Self {
-            domain,
-            base,
-            seal: HistorySeal::empty(domain),
-            resources,
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
@@ -74,6 +35,8 @@ pub(crate) struct ResourceHistory {
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
     #[cfg(test)]
     pub(super) eligibility_visits: std::cell::Cell<usize>,
+    #[cfg(test)]
+    seal_visits: std::cell::Cell<usize>,
 }
 
 pub(super) struct GenesisBindings {
@@ -221,65 +184,5 @@ impl ResourceHistory {
             pending.extend(previous.body().parents.as_slice());
         }
         Ok(())
-    }
-
-    /// Only additions and their indexed conflicts are visited. Existing seals
-    /// already attest the baseline; body objects need not be downloaded.
-    pub(crate) fn validate_seal(
-        &self,
-        basis: DomainSealBasis<'_>,
-        additions: &HistorySealIndex,
-    ) -> Result<ValidatedSeal, RuleError> {
-        if additions.domain() != basis.domain {
-            return Err(RuleError::WrongScope);
-        }
-        let added: BTreeSet<_> = additions.facts().collect();
-        if added.len() != additions.facts().count() {
-            return Err(RuleError::NonClosedSeal);
-        }
-        let mut resources = BTreeMap::new();
-        for id in &added {
-            let candidate = self.facts.get(id).ok_or(RuleError::MissingFact(*id))?;
-            let body = candidate.fact.body();
-            if body.domain != basis.domain {
-                return Err(RuleError::WrongScope);
-            }
-            if !additions
-                .claims()
-                .get(&body.resource)
-                .is_some_and(|facts| facts.as_slice().binary_search(id).is_ok())
-            {
-                return Err(RuleError::WrongScope);
-            }
-            let resource_basis = basis.for_resource(body.resource);
-            let included = |id: &FactId| resource_basis.is_confirmed(id) || added.contains(id);
-            if !resource_basis.is_confirmed(id)
-                && (candidate.phase != basis.phase || !basis.policies.contains(&body.policy))
-            {
-                return Err(RuleError::ClosedPhase);
-            }
-            if body
-                .parents
-                .as_slice()
-                .iter()
-                .any(|parent| !included(parent))
-            {
-                return Err(RuleError::NonClosedSeal);
-            }
-            if self.genesis[&(body.domain, body.resource)]
-                .ids
-                .iter()
-                .any(|other| *other != candidate.genesis && included(other))
-            {
-                return Err(RuleError::InvalidResourceMetadata);
-            }
-            resources.insert(*id, body.resource);
-        }
-        Ok(ValidatedSeal {
-            domain: basis.domain,
-            base: basis.policy,
-            seal: additions.commitment(),
-            resources,
-        })
     }
 }

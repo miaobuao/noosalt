@@ -14,7 +14,7 @@ pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView};
 pub use fact::{
     FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata, SignedResourceFact,
 };
-pub use history::ValidatedSeal;
 pub(crate) use history::{ResourceHistory, ValidatedResourceFact};
+pub use history::{ValidatedResourceSeal, ValidatedSeal};
 pub use linear::LinearFileHistory;
 pub use proposal::FileVersionProposal;
