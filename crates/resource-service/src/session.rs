@@ -424,6 +424,9 @@ impl<R: Repository> ResourceSession<R> {
                 return Err(IntentError::InvalidSessionState);
             }
             entry.event.apply(&mut kernel, &mut retention, &mut work)?;
+            // Later metadata may need this immutable material. Confirm its
+            // original effect before advancing, not from a later observation.
+            self.confirm_replayed_phase_material(&entry)?;
             retention_events = retention_events
                 .checked_add(u64::from(entry.event.has_retention_effect()))
                 .ok_or(RepositoryError::CounterExhausted)?;

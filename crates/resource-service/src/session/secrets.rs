@@ -5,11 +5,29 @@ use resource_types::AccessDomainId;
 use resource_types::local::RecordRevision;
 
 use super::ResourceSession;
-use crate::journal::SessionEvent;
+use crate::journal::{SessionEntry, SessionEvent};
 use crate::secrets::{PURPOSE, PhaseSecretObservation, StoredPhaseSecret};
 use crate::{IntentError, PhaseSecretStatus};
 
 impl<R: Repository> ResourceSession<R> {
+    pub(super) fn confirm_replayed_phase_material(
+        &self,
+        entry: &SessionEntry,
+    ) -> Result<(), IntentError> {
+        let SessionEvent::CachePhaseSecret(observation) = &entry.event else {
+            return Ok(());
+        };
+        let key = StoredPhaseSecret::key(&self.store, &observation.binding)?;
+        let (revision, fingerprint) = entry
+            .effects
+            .get(&key)
+            .ok_or(IntentError::InvalidSessionState)?;
+        if *revision != RecordRevision::FIRST {
+            return Err(IntentError::InvalidSessionState);
+        }
+        self.store.verify_effect(key, *revision, *fingerprint)
+    }
+
     pub fn cache_current_phase_secret_with_stored_key(
         &mut self,
         caller: &Caller,

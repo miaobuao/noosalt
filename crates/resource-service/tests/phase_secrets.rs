@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainProposal, Role};
@@ -27,6 +27,7 @@ mod durable;
 struct CountRepository {
     inner: TestRepository,
     reads: Rc<Cell<usize>>,
+    order: Option<Rc<RefCell<Vec<LocalRecordId>>>>,
 }
 
 impl Repository for CountRepository {
@@ -36,6 +37,9 @@ impl Repository for CountRepository {
 
     fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError> {
         self.reads.set(self.reads.get() + 1);
+        if let Some(order) = &self.order {
+            order.borrow_mut().push(key);
+        }
         self.inner.read(key)
     }
 
@@ -135,6 +139,7 @@ fn one_exact_material_record_reopens_without_receiving_keys_or_persisted_capabil
         CountRepository {
             inner: repository.clone(),
             reads: reads.clone(),
+            order: None,
         },
         &[&alice, &bob],
         0xf0,
@@ -185,6 +190,7 @@ fn one_exact_material_record_reopens_without_receiving_keys_or_persisted_capabil
         CountRepository {
             inner: repository.clone(),
             reads: reads.clone(),
+            order: None,
         },
         STORE,
         store_key(),
@@ -240,6 +246,7 @@ fn lock_recovery_removal_and_retirement_stop_before_key_io_without_deleting_old_
             CountRepository {
                 inner: repository.clone(),
                 reads: reads.clone(),
+                order: None,
             },
             &[&alice, &bob],
             0xf0,
@@ -511,9 +518,9 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn missing_or_changed_acknowledged_material_fails_recovery_instead_of_becoming_an_empty_cache() {
+fn phase_material_effects_are_confirmed_before_replaying_following_observations() {
     let alice = Actor::new(10);
-    for corrupt in [false, true] {
+    for mode in 0..3 {
         let repository = TestRepository::default();
         let (mut session, manager) = setup_repository(repository.clone(), &[&alice], 0xf0);
         rotate(&mut session, &alice, &manager, 0x60);
@@ -521,9 +528,25 @@ fn missing_or_changed_acknowledged_material_fails_recovery_instead_of_becoming_a
         let status = session
             .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
             .unwrap();
+        session
+            .cache_local_private_key(&caller, &alice.device, &mut Entropy(0x86))
+            .unwrap();
+        let following = {
+            let records = repository.records.borrow();
+            (1..=records.len() as u64)
+                .map(|sequence| {
+                    store_key().record_id(
+                        STORE,
+                        LocalRecordPurpose::SessionEntry,
+                        &sequence.to_be_bytes(),
+                    )
+                })
+                .rfind(|key| records.contains_key(key))
+                .unwrap()
+        };
         drop(session.into_repository());
         let key = material_key(&status.binding);
-        if corrupt {
+        if mode == 2 {
             repository
                 .records
                 .borrow_mut()
@@ -531,12 +554,134 @@ fn missing_or_changed_acknowledged_material_fails_recovery_instead_of_becoming_a
                 .unwrap()
                 .value
                 .ciphertext[0] ^= 1;
-        } else {
+        } else if mode == 1 {
             repository.records.borrow_mut().remove(&key).unwrap();
         }
-        assert!(matches!(
-            ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x90)),
-            Err(IntentError::InvalidSessionState)
-        ));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        let opened = ResourceSession::open(
+            CountRepository {
+                inner: repository,
+                reads: Rc::new(Cell::new(0)),
+                order: Some(order.clone()),
+            },
+            STORE,
+            store_key(),
+            &mut Entropy(0x90),
+        );
+        let order = order.borrow();
+        let material_read = order.iter().position(|id| *id == key).unwrap();
+        if mode == 0 {
+            assert!(opened.is_ok());
+            assert!(material_read < order.iter().position(|id| *id == following).unwrap());
+        } else {
+            assert!(matches!(opened, Err(IntentError::InvalidSessionState)));
+            assert!(!order.contains(&following));
+        }
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn authentic_phase_observation_without_its_own_material_effect_cannot_recover() {
+    use resource_types::codec::{Decoder, Encoder, SchemaVersion};
+    use resource_types::local::LocalRecordBinding;
+
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let (mut session, manager) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    rotate(&mut session, &alice, &manager, 0x60);
+    let caller = alice.caller(session.kernel().unwrap());
+    let status = session
+        .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
+        .unwrap();
+    drop(session.into_repository());
+    let original_material = repository.records.borrow()[&material_key(&status.binding)].clone();
+    let frontier_key = store_key().record_id(
+        STORE,
+        LocalRecordPurpose::SessionFrontier,
+        b"session-frontier-v1",
+    );
+    let frontier = repository.records.borrow()[&frontier_key].clone();
+    let frontier_binding = LocalRecordBinding {
+        store: STORE,
+        record: frontier_key,
+        revision: frontier.revision,
+        purpose: LocalRecordPurpose::SessionFrontier,
+    };
+    let opened =
+        resource_crypto::open_local_record(&store_key(), frontier_binding, &frontier.value)
+            .unwrap();
+    let mut decoder = Decoder::new(opened.as_bytes());
+    decoder.array(4).unwrap();
+    SchemaVersion::decode(&mut decoder).unwrap();
+    let count = decoder.unsigned().unwrap();
+    let tail = ObjectId::decode(&mut decoder).unwrap();
+    decoder.array(3).unwrap();
+    let control = ObjectId::decode(&mut decoder).unwrap();
+    let facts = decoder.unsigned().unwrap();
+    let retention = decoder.unsigned().unwrap();
+    decoder.finish().unwrap();
+    let key = store_key().record_id(
+        STORE,
+        LocalRecordPurpose::SessionEntry,
+        &count.to_be_bytes(),
+    );
+    let record = repository.records.borrow()[&key].clone();
+    let binding = LocalRecordBinding {
+        store: STORE,
+        record: key,
+        revision: record.revision,
+        purpose: LocalRecordPurpose::SessionEntry,
+    };
+    let original =
+        resource_crypto::open_local_record(&store_key(), binding, &record.value).unwrap();
+    assert_eq!(ObjectId::for_stored_object(original.as_bytes()), tail);
+    let mut decoder = Decoder::new(original.as_bytes());
+    decoder.array(4).unwrap();
+    SchemaVersion::decode(&mut decoder).unwrap();
+    let previous = ObjectId::decode(&mut decoder).unwrap();
+    let mut entry = Encoder::default();
+    entry.array(4);
+    SchemaVersion.encode(&mut entry);
+    previous.encode(&mut entry);
+    entry.array(2);
+    entry.unsigned(8);
+    entry.array(3);
+    SchemaVersion.encode(&mut entry);
+    alice.subject.encode(&mut entry);
+    status.binding.encode(&mut entry);
+    entry.array(0);
+    let entry = entry.into_bytes();
+    repository.records.borrow_mut().get_mut(&key).unwrap().value =
+        resource_crypto::seal_local_record(&store_key(), binding, &entry, &mut Entropy(0x91))
+            .unwrap();
+    let mut frontier = Encoder::default();
+    frontier.array(4);
+    SchemaVersion.encode(&mut frontier);
+    frontier.unsigned(count);
+    ObjectId::for_stored_object(&entry).encode(&mut frontier);
+    frontier.array(3);
+    control.encode(&mut frontier);
+    frontier.unsigned(facts);
+    frontier.unsigned(retention);
+    repository
+        .records
+        .borrow_mut()
+        .get_mut(&frontier_key)
+        .unwrap()
+        .value = resource_crypto::seal_local_record(
+        &store_key(),
+        frontier_binding,
+        &frontier.into_bytes(),
+        &mut Entropy(0x92),
+    )
+    .unwrap();
+    assert!(matches!(
+        ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0xa0)),
+        Err(IntentError::InvalidSessionState)
+    ));
+    assert_eq!(
+        repository.records.borrow()[&material_key(&status.binding)],
+        original_material
+    );
 }
