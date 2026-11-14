@@ -2,31 +2,29 @@ use std::collections::BTreeSet;
 
 use resource_types::{FactId, ResourceId, ResourceKind};
 
+use super::{OpenedResourceFact, ResourceHistory, ResourceHistoryBasis};
 use crate::RuleError;
-use crate::authority::SealBasis;
-
-use super::ResourceHistory;
 
 impl ResourceHistory {
-    pub(super) fn eligible(&self, id: &FactId, basis: &SealBasis<'_>) -> bool {
+    pub(super) fn eligible(&self, id: &FactId, basis: &ResourceHistoryBasis<'_>) -> bool {
         #[cfg(test)]
         self.eligibility_visits
             .set(self.eligibility_visits.get() + 1);
         let candidate = &self.facts[id];
         (candidate.fact.body().domain == basis.domain
             && candidate.fact.body().resource == basis.resource)
-            && (basis.is_confirmed(id)
+            && (basis.is_verified(id)
                 || (candidate.phase == basis.phase
                     && basis.policies.contains(&candidate.fact.body().policy)))
     }
 
-    /// Ordering never chooses a security binding. A confirmed genesis wins;
+    /// Ordering never chooses a security binding. A verified genesis wins;
     /// otherwise all eligible genesis candidates must agree unambiguously.
     pub(super) fn eligible_genesis(
         &self,
         resource: ResourceId,
         kind: ResourceKind,
-        basis: &SealBasis<'_>,
+        basis: &ResourceHistoryBasis<'_>,
     ) -> Result<Option<FactId>, RuleError> {
         if resource != basis.resource {
             return Err(RuleError::WrongScope);
@@ -39,7 +37,7 @@ impl ResourceHistory {
             .into_iter()
             .flat_map(|bindings| &bindings.ids)
         {
-            if basis.is_confirmed(id) {
+            if basis.is_verified(id) {
                 sealed.insert(*id);
             } else if self.eligible(id, basis) {
                 unsealed.insert(*id);
@@ -62,27 +60,25 @@ impl ResourceHistory {
     /// verified seal already proves its ancestors; unrelated branches and
     /// display ordering have no bearing on this read capability. Retained
     /// immutable facts already form a validated DAG.
-    pub(crate) fn qualify_file_version(
+    pub(crate) fn qualify_resource_fact(
         &self,
-        version: FactId,
-        basis: &SealBasis<'_>,
-    ) -> Result<(), RuleError> {
-        let candidate = self
-            .facts
-            .get(&version)
-            .ok_or(RuleError::MissingFact(version))?;
+        id: FactId,
+        basis: &ResourceHistoryBasis<'_>,
+    ) -> Result<&OpenedResourceFact, RuleError> {
+        let candidate = self.facts.get(&id).ok_or(RuleError::MissingFact(id))?;
         if candidate.fact.body().domain != basis.domain
             || candidate.fact.body().resource != basis.resource
         {
             return Err(RuleError::WrongScope);
         }
-        if candidate.fact.body().metadata.kind() != ResourceKind::File {
-            return Err(RuleError::WrongResourceKind);
-        }
         let genesis = self
-            .eligible_genesis(candidate.fact.body().resource, ResourceKind::File, basis)?
+            .eligible_genesis(
+                candidate.fact.body().resource,
+                candidate.fact.body().metadata.kind(),
+                basis,
+            )?
             .ok_or(RuleError::ClosedPhase)?;
-        let mut pending = vec![version];
+        let mut pending = vec![id];
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) {
@@ -92,11 +88,11 @@ impl ResourceHistory {
             if candidate.genesis != genesis || !self.eligible(&id, basis) {
                 return Err(RuleError::ClosedPhase);
             }
-            if !basis.is_confirmed(&id) {
+            if !basis.is_verified(&id) {
                 pending.extend(candidate.fact.body().parents.as_slice());
             }
         }
-        Ok(())
+        Ok(&candidate.fact)
     }
 }
 

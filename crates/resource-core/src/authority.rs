@@ -437,6 +437,28 @@ pub struct Authority {
     management_suspended: bool,
 }
 
+/// A unique, live control projection, not completed metadata or key readiness.
+pub(crate) struct QualifiedDomainHead<'a> {
+    domain: AccessDomainId,
+    control: DomainControlId,
+    state: &'a DomainState,
+}
+
+impl<'a> QualifiedDomainHead<'a> {
+    pub(crate) fn control(&self) -> DomainControlId {
+        self.control
+    }
+
+    pub(crate) fn resource_scope(&self, resource: ResourceId) -> ResourceSealValidationScope<'a> {
+        ResourceSealValidationScope {
+            domain: self.domain,
+            resource,
+            phase: self.state.phase,
+            policies: &self.state.phase_policies,
+        }
+    }
+}
+
 impl Authority {
     pub fn initialize(
         genesis: &DomainGenesis,
@@ -587,17 +609,26 @@ impl Authority {
     }
 
     pub fn can_read(&self, user: UserId) -> Result<(), RuleError> {
-        self.require_management()?;
-        if self.status() == ControlStatus::Fork {
-            return Err(RuleError::ControlFork);
-        }
-        let head = self.journal.get(*self.journal.heads().first().unwrap())?;
-        head.state
+        self.qualified_head()?
+            .state
             .members
             .get(&user)
             .filter(|member| member.admitted.get().is_some())
             .map(|_| ())
             .ok_or(RuleError::NotAuthorized)
+    }
+
+    pub(crate) fn qualified_head(&self) -> Result<QualifiedDomainHead<'_>, RuleError> {
+        self.require_management()?;
+        if self.status() == ControlStatus::Fork {
+            return Err(RuleError::ControlFork);
+        }
+        let id = *self.journal.heads().first().unwrap();
+        Ok(QualifiedDomainHead {
+            domain: self.domain,
+            control: DomainControlId::from_object_id(id),
+            state: &self.journal.get(id)?.state,
+        })
     }
 
     pub fn can_edit(&self, user: UserId) -> Result<(), RuleError> {

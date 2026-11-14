@@ -90,31 +90,56 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         kernel.retain_history_candidate(fact).unwrap();
     }
     let bob_caller = bob.caller(&kernel);
-    let reader = kernel.open_read(&bob_caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel
+        .open_read(&bob_caller, DOMAIN, RESOURCE, &[])
+        .unwrap();
     assert_eq!(
         kernel.read_fact(&reader, old[0].id()),
         Err(RuleError::NotAuthorized)
     );
     assert!(matches!(
-        kernel.open_file_read(&bob_caller, target(RESOURCE), old[0].id()),
+        kernel.open_file_read(
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(RESOURCE),
+                version: old[0].id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(kernel.file_history(&reader), Err(RuleError::NotAuthorized));
-    let directory = kernel.open_read(&bob_caller, DOMAIN, DIRECTORY).unwrap();
+    let directory = kernel
+        .open_read(&bob_caller, DOMAIN, DIRECTORY, &[])
+        .unwrap();
     assert_eq!(
         kernel.directory_view(&directory),
         Err(RuleError::NotAuthorized)
     );
     // The restriction is source-specific, not a domain-wide read embargo.
     let version = kernel
-        .open_file_read(&bob_caller, target(RESOURCE), latest.id())
+        .open_file_read(
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(RESOURCE),
+                version: latest.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert_eq!(
         kernel.read_file_version(&version),
         Ok(file_version(&latest))
     );
     let unrelated = kernel
-        .open_file_read(&bob_caller, target(FRESH), fresh.id())
+        .open_file_read(
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(FRESH),
+                version: fresh.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert!(kernel.read_file_version(&unrelated).is_ok());
     let grant = prepare(&kernel, &alice, &bob, policy, &secret);
@@ -125,9 +150,15 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
     )
     .unwrap();
     let control = kernel.observe_domain(DOMAIN, &record).unwrap();
+    let proofs = [(
+        control,
+        resource_types::seal::HistorySealIndex::empty(DOMAIN).prove(RESOURCE),
+    )];
     for actor in [&alice, &bob] {
         let caller = actor.caller(&kernel);
-        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let reader = kernel
+            .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+            .unwrap();
         assert_eq!(
             kernel.read_fact(&reader, old[0].id()).is_ok(),
             actor.user == alice.user
@@ -144,20 +175,31 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         kernel.read_file_version(&version),
         Err(RuleError::StaleGeneration)
     );
-    let reader = kernel.open_read(&bob_caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel
+        .open_read(&bob_caller, DOMAIN, RESOURCE, &[])
+        .unwrap();
     assert_eq!(kernel.read_fact(&reader, old[0].id()), Ok(&old[0]));
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
         &[old[0].id(), latest.id()]
     );
-    let directory = kernel.open_read(&bob_caller, DOMAIN, DIRECTORY).unwrap();
+    let directory = kernel
+        .open_read(&bob_caller, DOMAIN, DIRECTORY, &[])
+        .unwrap();
     let view = kernel.directory_view(&directory).unwrap();
     assert_eq!(view.entries().len(), 1);
     assert!(view.entries()[0].is_removed());
     assert_eq!(
         kernel.read_file_version(
             &kernel
-                .open_file_read(&bob_caller, target(RESOURCE), old[0].id())
+                .open_file_read(
+                    &bob_caller,
+                    resource_core::FileReadRequest {
+                        target: target(RESOURCE),
+                        version: old[0].id(),
+                        proofs: &[]
+                    }
+                )
                 .unwrap()
         ),
         Ok(file_version(&old[0]))
@@ -201,7 +243,7 @@ fn recovery_rebuilds_disclosure_from_only_completed_selected_grants() {
             ids.push(apply_domain(&mut kernel, &record));
         }
         assert!(matches!(
-            kernel.open_read(&bob.caller(&kernel), DOMAIN, RESOURCE),
+            kernel.open_read(&bob.caller(&kernel), DOMAIN, RESOURCE, &[]),
             Err(RuleError::ControlFork)
         ));
         let fresh =
@@ -220,14 +262,14 @@ fn recovery_rebuilds_disclosure_from_only_completed_selected_grants() {
             )
             .unwrap();
         let reader = kernel
-            .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE)
+            .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE, &[])
             .unwrap();
         assert_eq!(
             kernel.read_fact(&reader, old[0].id()).is_ok(),
             share_history
         );
         let reader = kernel
-            .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE)
+            .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE, &[])
             .unwrap();
         assert_eq!(kernel.read_fact(&reader, old[0].id()), Ok(&old[0]));
     }
@@ -248,7 +290,14 @@ fn new_device_cuts_invalidate_handles_not_the_users_completed_history_disclosure
     .unwrap();
     let control = apply_domain(&mut kernel, &record);
     let handle = kernel
-        .open_file_read(&bob.caller(&kernel), target(RESOURCE), old[0].id())
+        .open_file_read(
+            &bob.caller(&kernel),
+            resource_core::FileReadRequest {
+                target: target(RESOURCE),
+                version: old[0].id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     let device = DeviceSigningKey::generate(&mut Entropy(0x80)).unwrap();
     let enrolled = user_record(
@@ -275,10 +324,17 @@ fn new_device_cuts_invalidate_handles_not_the_users_completed_history_disclosure
         device: device.device_id(),
     };
     let caller = kernel.authenticate(subject, &device).unwrap();
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(kernel.read_fact(&reader, old[0].id()), Ok(&old[0]));
     let handle = kernel
-        .open_file_read(&caller, target(RESOURCE), old[0].id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(RESOURCE),
+                version: old[0].id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert_eq!(kernel.read_file_version(&handle), Ok(file_version(&old[0])));
 }

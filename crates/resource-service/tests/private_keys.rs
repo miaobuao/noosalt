@@ -336,7 +336,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
             FileIntentService::new().observe(session, caller, operation)?,
             status
         );
-        let metadata = session.kernel()?.open_read(caller, DOMAIN, RESOURCE)?;
+        let metadata = session.kernel()?.open_read(caller, DOMAIN, RESOURCE, &[])?;
         assert_eq!(
             session
                 .kernel()?
@@ -349,8 +349,11 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
         let mut stream = session.open_file_range(
             &mut objects,
             caller,
-            target(),
-            original.id(),
+            resource_core::FileReadRequest {
+                target: target(),
+                version: original.id(),
+                proofs: &[],
+            },
             &index,
             0..CONTENT.len() as u64,
         )?;

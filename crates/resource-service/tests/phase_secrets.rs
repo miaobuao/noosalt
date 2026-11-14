@@ -177,7 +177,7 @@ fn an_external_opened_view_cannot_commit_an_original_without_replayable_local_ma
     let read = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         session.kernel().unwrap().read_fact(&read, fact.id()),

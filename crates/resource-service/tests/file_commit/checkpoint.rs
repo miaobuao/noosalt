@@ -314,7 +314,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
     }
     let read = FileReadCheckpoint::from_canonical_bytes(&encoded).unwrap();
     assert!(matches!(
-        session.resume_file_range(&mut objects, &caller, read, &key),
+        session.resume_file_range(&mut objects, &caller, read, &[], &key),
         Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
     ));
     objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));

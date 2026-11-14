@@ -133,6 +133,38 @@ impl ValidatedResourceSealChain<'_> {
     }
 }
 
+/// Owned, runtime-only result of the same whole-path metadata verifier. Never
+/// accepted from callers or persisted as a second confirmation ledger.
+pub(crate) struct ValidatedResourcePath {
+    domain: AccessDomainId,
+    resource: ResourceId,
+    base: DomainControlId,
+    through: DomainControlId,
+    facts: BTreeSet<FactId>,
+}
+
+impl ValidatedResourcePath {
+    pub(crate) fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+
+    pub(crate) fn resource(&self) -> ResourceId {
+        self.resource
+    }
+
+    pub(crate) fn base(&self) -> DomainControlId {
+        self.base
+    }
+
+    pub(crate) fn through(&self) -> DomainControlId {
+        self.through
+    }
+
+    pub(crate) fn contains(&self, id: &FactId) -> bool {
+        self.facts.contains(id)
+    }
+}
+
 impl ResourceHistory {
     /// Only additions and their indexed resource conflicts are visited. The
     /// trusted baseline already attests prior metadata, never body availability.
@@ -156,6 +188,19 @@ impl ResourceHistory {
         &self,
         path: ResourceSealValidationPath<'_, 'a>,
     ) -> Result<ValidatedResourceSealChain<'a>, RuleError> {
+        let validated = self.validate_resource_path(&path)?;
+        Ok(ValidatedResourceSealChain {
+            domain: validated.domain,
+            resource: validated.resource,
+            base: validated.base,
+            proofs: path.proofs(),
+        })
+    }
+
+    pub(crate) fn validate_resource_path(
+        &self,
+        path: &ResourceSealValidationPath<'_, '_>,
+    ) -> Result<ValidatedResourcePath, RuleError> {
         let mut prefix = BTreeSet::new();
         for (scope, additions) in path.leaves() {
             self.validate_leaf(scope, additions, |id| {
@@ -164,11 +209,12 @@ impl ResourceHistory {
             // Never make a partially checked leaf the next step's baseline.
             prefix.extend(additions.as_slice().iter().copied());
         }
-        Ok(ValidatedResourceSealChain {
+        Ok(ValidatedResourcePath {
             domain: path.anchor().domain,
             resource: path.anchor().resource,
             base: path.anchor().policy,
-            proofs: path.proofs(),
+            through: path.proofs().last().unwrap().0,
+            facts: prefix,
         })
     }
 

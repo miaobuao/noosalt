@@ -2,15 +2,21 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainProposal, Role};
-use resource_core::files::OpenedResourceFact;
+use resource_core::files::{OpenedResourceFact, ResourceMetadata};
+use resource_core::objects::{ManifestNode, ManifestPosition, seal_chunk, seal_manifest};
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::{ControlRecord, ControlStatus, ControlTransition, RuleError};
 use resource_crypto::{EntropySource, EntropyUnavailable, ManagementSigningKey};
-use resource_service::{IntentError, ResourceSession};
+use resource_service::{
+    FileContentRef, FileReadCheckpoint, FileReadStep, IntentError, ResourceSession,
+};
+use resource_types::cipher::CipherObjectV1;
+use resource_types::codec::WireValue;
 use resource_types::seal::HistorySealIndex;
 use resource_types::*;
 
 mod support;
+use support::objects::CountObjects;
 use support::*;
 
 const OTHER_RESOURCE: ResourceId = ResourceId::from_bytes([0xb1; 32]);
@@ -94,9 +100,41 @@ fn complete_producer_step(
     (record, index)
 }
 
+fn cache_binary_body(
+    session: &mut ResourceSession<impl Repository>,
+    objects: &mut CountObjects,
+) -> (FileContentRef, CipherObjectV1, Vec<u8>) {
+    let mut entropy = Entropy(0x55);
+    let index = support::imports::index();
+    let parts: [&[u8]; 3] = [b"shared\0", b"\xffresource", b" tail\x80"];
+    let mut descriptors = Vec::new();
+    for part in parts {
+        let chunk = seal_chunk(&index, part, &mut entropy).unwrap();
+        session
+            .cache_object(objects, &chunk.object, &mut entropy)
+            .unwrap();
+        descriptors.push(chunk.descriptor);
+    }
+    let root = seal_manifest(
+        DOMAIN,
+        &ManifestNode::Leaf(descriptors),
+        ManifestPosition::Root,
+        &mut entropy,
+    )
+    .unwrap();
+    session
+        .cache_object(objects, &root.object, &mut entropy)
+        .unwrap();
+    (
+        FileContentRef::new(root.descriptor).unwrap(),
+        root.object,
+        parts.concat(),
+    )
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn resource_chains_revalidate_across_absence_without_completing_controls() {
+fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_completing_controls() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let repository = TestRepository::default();
@@ -118,13 +156,22 @@ fn resource_chains_revalidate_across_absence_without_completing_controls() {
         .unwrap()
         .current_control()
         .unwrap();
+    let mut objects = CountObjects::default();
+    let (content, root_object, binary) = cache_binary_body(&mut session, &mut objects);
     // The producer shares the original committed bootstrap, not subsequent writes.
     let producer_repository = TestRepository {
         records: Rc::new(RefCell::new(repository.records.borrow().clone())),
     };
     let mut producer =
         ResourceSession::open(producer_repository, STORE, store_key(), &mut Entropy(0x60)).unwrap();
-    let first = file(producer.kernel().unwrap(), &alice, vec![], 1);
+    let mut first_body = file(producer.kernel().unwrap(), &alice, vec![], 1)
+        .body()
+        .clone();
+    let ResourceMetadata::File(version) = &mut first_body.metadata else {
+        unreachable!()
+    };
+    version.content = content;
+    let first = seal_fact(producer.kernel().unwrap(), &alice, first_body);
     let mut other_body = first.body().clone();
     other_body.resource = OTHER_RESOURCE;
     let other = seal_fact(producer.kernel().unwrap(), &alice, other_body);
@@ -154,7 +201,11 @@ fn resource_chains_revalidate_across_absence_without_completing_controls() {
         &[&other_next],
         0x62,
     );
-    let next = file(producer.kernel().unwrap(), &alice, vec![first.id()], 2);
+    let mut next_body = file(producer.kernel().unwrap(), &alice, vec![first.id()], 2)
+        .body()
+        .clone();
+    next_body.metadata = first.body().metadata.clone();
+    let next = seal_fact(producer.kernel().unwrap(), &alice, next_body);
     let (last_control, last_index) = complete_producer_step(
         &mut producer,
         &alice,
@@ -251,22 +302,24 @@ fn resource_chains_revalidate_across_absence_without_completing_controls() {
         }
         let caller = alice.caller(kernel);
         assert!(matches!(
-            kernel.open_file_read(&caller, target(), next.id()),
+            kernel.open_file_read(
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: next.id(),
+                    proofs: &[]
+                }
+            ),
             Err(RuleError::WaitingSeal)
         ));
         assert!(matches!(
             session.open_crypto_ready(&caller, DOMAIN),
             Err(IntentError::Rule(RuleError::WaitingSeal))
         ));
-        let read = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-        assert_eq!(
-            kernel.read_fact(&read, first.id()).unwrap().original(),
-            first.original()
-        );
-        assert_eq!(
-            kernel.read_fact(&read, next.id()),
+        assert!(matches!(
+            kernel.open_read(&caller, DOMAIN, RESOURCE, &[]),
             Err(RuleError::WaitingSeal)
-        );
+        ));
         assert_eq!((reads.get(), commits.get()), before_io);
         assert_eq!(*repository.records.borrow(), records);
         assert_eq!(
@@ -281,6 +334,142 @@ fn resource_chains_revalidate_across_absence_without_completing_controls() {
         }
         assert_eq!(entropy.calls, 0);
         assert_eq!((reads.get(), commits.get()), before_io);
+        assert_eq!(*repository.records.borrow(), records);
+        assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+
+        let index = support::imports::index();
+        for (invalid, expected) in [
+            (vec![], RuleError::WaitingSeal),
+            (proofs[..1].to_vec(), RuleError::StaleGeneration),
+            (
+                vec![proofs[0].clone(), proofs[2].clone()],
+                RuleError::NonClosedSeal,
+            ),
+            (
+                vec![(controls[2], last_index.prove(OTHER_RESOURCE))],
+                RuleError::WrongScope,
+            ),
+        ] {
+            let before = (objects.reads.get(), objects.recoveries);
+            assert!(matches!(
+                session.open_file_range(&mut objects, &caller, resource_core::FileReadRequest {
+                    target: target(), version: next.id(), proofs: &invalid,
+                }, &index, 0..binary.len() as u64),
+                Err(IntentError::Rule(error)) if error == expected
+            ));
+            assert_eq!((objects.reads.get(), objects.recoveries), before);
+        }
+        let request = resource_core::FileReadRequest {
+            target: target(),
+            version: next.id(),
+            proofs: &proofs,
+        };
+        let object_reads = objects.reads.get();
+        let mut stream = session
+            .open_file_range(
+                &mut objects,
+                &caller,
+                request,
+                &index,
+                0..binary.len() as u64,
+            )
+            .unwrap();
+        assert!(
+            matches!(session.read_file_range(&objects, &caller, &mut stream), Ok(FileReadStep::Progress(id)) if id == root_object.id())
+        );
+        let FileReadStep::Fragment(fragment) = session
+            .read_file_range(&objects, &caller, &mut stream)
+            .unwrap()
+        else {
+            panic!("expected authenticated first chunk")
+        };
+        assert_eq!(fragment.offset(), 0);
+        let mut output = fragment.as_bytes().to_vec();
+        let protected = session
+            .suspend_file_range(&objects, &caller, stream, &mut Entropy(0x90))
+            .unwrap()
+            .to_canonical_bytes();
+        // Only the private authenticated checkpoint remembers the frontier.
+        // Neither proofs nor the old runtime qualification survive reopening.
+        objects.inner.bytes.borrow_mut().remove(&root_object.id());
+        if cold {
+            session = ResourceSession::open(
+                session.into_repository(),
+                STORE,
+                store_key(),
+                &mut Entropy(0x91),
+            )
+            .unwrap();
+            let before = objects.recoveries;
+            assert!(matches!(
+                session.resume_file_range(
+                    &mut objects,
+                    &caller,
+                    FileReadCheckpoint::from_canonical_bytes(&protected).unwrap(),
+                    &proofs,
+                    &index
+                ),
+                Err(IntentError::Rule(RuleError::StaleGeneration))
+            ));
+            assert_eq!(objects.recoveries, before);
+        }
+        let caller = alice.caller(session.kernel().unwrap());
+        let before = (objects.reads.get(), objects.recoveries);
+        assert!(matches!(
+            session.resume_file_range(
+                &mut objects,
+                &caller,
+                FileReadCheckpoint::from_canonical_bytes(&protected).unwrap(),
+                &[],
+                &index
+            ),
+            Err(IntentError::Rule(RuleError::WaitingSeal))
+        ));
+        assert_eq!((objects.reads.get(), objects.recoveries), before);
+        let mut stream = session
+            .resume_file_range(
+                &mut objects,
+                &caller,
+                FileReadCheckpoint::from_canonical_bytes(&protected).unwrap(),
+                &proofs,
+                &index,
+            )
+            .unwrap();
+        loop {
+            match session
+                .read_file_range(&objects, &caller, &mut stream)
+                .unwrap()
+            {
+                FileReadStep::Fragment(fragment) => {
+                    assert_eq!(fragment.offset(), output.len() as u64);
+                    output.extend_from_slice(fragment.as_bytes());
+                }
+                FileReadStep::Complete => break,
+                FileReadStep::Progress(_) => panic!("resuming must not re-read the consumed root"),
+            }
+        }
+        assert_eq!(output, binary);
+        session
+            .finish_file_range(&objects, &caller, stream)
+            .unwrap();
+        assert_eq!(objects.reads.get() - object_reads, 4);
+        objects
+            .inner
+            .bytes
+            .borrow_mut()
+            .insert(root_object.id(), root_object.clone());
+        let mut stream = session
+            .open_file_range(&mut objects, &caller, request, &index, 0..1)
+            .unwrap();
+        // Session recovery does not revive a partial-read capability or lease.
+        session.recover(&mut Entropy(0x92)).unwrap();
+        let before = objects.reads.get();
+        let caller = alice.caller(session.kernel().unwrap());
+        assert!(matches!(
+            session.read_file_range(&objects, &caller, &mut stream),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        ));
+        assert_eq!(objects.reads.get(), before);
         assert_eq!(*repository.records.borrow(), records);
         assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
     }

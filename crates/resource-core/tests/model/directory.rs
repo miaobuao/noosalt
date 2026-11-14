@@ -144,7 +144,7 @@ fn concurrent_renames_and_removal_preserve_unobserved_names_in_every_delivery_or
         admit(&mut kernel, &alice, &init);
         admit(&mut kernel, &alice, &base);
         let reader = kernel
-            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
+            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[])
             .unwrap();
         for update in order {
             let fact = updates[update];
@@ -253,7 +253,7 @@ fn same_names_and_colliding_entry_ids_never_select_an_arrival_winner() {
             kernel.retain_history_candidate(updates[update]).unwrap();
         }
         let reader = kernel
-            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
+            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[])
             .unwrap();
         let view = kernel.directory_view(&reader).unwrap();
         assert_eq!(view.entries().len(), 3);
@@ -295,7 +295,7 @@ fn same_names_and_colliding_entry_ids_never_select_an_arrival_winner() {
         );
         apply_sealed_domain(&mut kernel, &seal, &seal_seal);
         let reader = kernel
-            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
+            .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[])
             .unwrap();
         assert_eq!(kernel.directory_view(&reader).unwrap(), view);
     }
@@ -345,7 +345,7 @@ fn entry_observations_must_be_live_causal_and_bound_to_one_creation() {
         kernel.retain_history_candidate(fact).unwrap();
     }
     let reader = kernel
-        .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
+        .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[])
         .unwrap();
     let before = kernel.directory_view(&reader).unwrap();
     let invalid = [
@@ -496,7 +496,9 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
     }
     let bob_caller = bob.caller(&kernel);
     let bob_caller_work = kernel.open_local_work(&bob_caller).unwrap();
-    let old_reader = kernel.open_read(&bob_caller, DOMAIN, DIRECTORY).unwrap();
+    let old_reader = kernel
+        .open_read(&bob_caller, DOMAIN, DIRECTORY, &[])
+        .unwrap();
     let early_competing = resource_fact(
         &kernel,
         &alice,
@@ -552,17 +554,22 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         Err(RuleError::StaleGeneration)
     );
     assert!(matches!(
-        kernel.open_read(&bob_caller, DOMAIN, DIRECTORY),
+        kernel.open_read(&bob_caller, DOMAIN, DIRECTORY, &[]),
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
         kernel.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
     );
-    let waiting = kernel
-        .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
-        .unwrap();
-    assert_eq!(kernel.directory_view(&waiting), Err(RuleError::WaitingSeal));
+    assert!(matches!(
+        kernel.open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[]),
+        Err(RuleError::WaitingSeal)
+    ));
+    let proofs = [(control, revoke_seal.prove(DIRECTORY))];
+    assert!(matches!(
+        kernel.open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &proofs),
+        Err(RuleError::MissingFact(id)) if id == missing.id()
+    ));
     kernel.retain_history_candidate(&missing).unwrap();
     kernel.finish_domain(DOMAIN, control, &revoke_seal).unwrap();
 
@@ -590,7 +597,7 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
     ));
     kernel.retain_history_candidate(&descendant).unwrap();
     let reader = kernel
-        .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY)
+        .open_read(&alice.caller(&kernel), DOMAIN, DIRECTORY, &[])
         .unwrap();
     let view = kernel.directory_view(&reader).unwrap();
     assert_eq!(
@@ -598,9 +605,12 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         &BTreeMap::from([(base.id(), name("base"))])
     );
     assert_eq!(view.entries().len(), 2);
-    assert_eq!(kernel.read_fact(&reader, offline.id()).unwrap(), &offline);
+    assert_eq!(
+        kernel.read_fact(&reader, offline.id()),
+        Err(RuleError::ClosedPhase)
+    );
     let file_reader = kernel
-        .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE)
+        .open_read(&alice.caller(&kernel), DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel.file_history(&file_reader).unwrap().versions(),
@@ -712,7 +722,7 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         admit(&mut kernel, &alice, fact);
     }
     let caller = alice.caller(&kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, DIRECTORY).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, DIRECTORY, &[]).unwrap();
     let snapshot = kernel.directory_view(&reader).unwrap();
     assert_eq!(snapshot.entries().len(), 2);
     assert_eq!(
@@ -724,7 +734,7 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         private_target
     );
     assert!(matches!(
-        kernel.open_read(&caller, private_domain, RESOURCE),
+        kernel.open_read(&caller, private_domain, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
@@ -736,14 +746,14 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         Err(RuleError::WrongResourceKind)
     );
     let private_reader = kernel
-        .open_read(&bob.caller(&kernel), private_domain, RESOURCE)
+        .open_read(&bob.caller(&kernel), private_domain, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel.directory_view(&private_reader),
         Err(RuleError::WrongResourceKind)
     );
     let absent = kernel
-        .open_read(&caller, DOMAIN, ResourceId::from_bytes([0xff; 32]))
+        .open_read(&caller, DOMAIN, ResourceId::from_bytes([0xff; 32]), &[])
         .unwrap();
     assert!(kernel.directory_view(&absent).unwrap().entries().is_empty());
     let other = Kernel::new(&mut Entropy(0xf1)).unwrap();
@@ -785,7 +795,7 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         kernel.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
     );
-    let fresh = kernel.open_read(&unlocked, DOMAIN, DIRECTORY).unwrap();
+    let fresh = kernel.open_read(&unlocked, DOMAIN, DIRECTORY, &[]).unwrap();
     assert_eq!(kernel.directory_view(&fresh).unwrap(), snapshot);
 }
 
@@ -821,8 +831,8 @@ fn moving_references_uses_two_resource_scoped_changes_without_changing_file_iden
         admit(&mut kernel, &alice, fact);
     }
     let caller = alice.caller(&kernel);
-    let source_reader = kernel.open_read(&caller, DOMAIN, DIRECTORY).unwrap();
-    let target_reader = kernel.open_read(&caller, DOMAIN, destination).unwrap();
+    let source_reader = kernel.open_read(&caller, DOMAIN, DIRECTORY, &[]).unwrap();
+    let target_reader = kernel.open_read(&caller, DOMAIN, destination, &[]).unwrap();
     let target = directory(
         &kernel,
         &alice,
@@ -878,7 +888,7 @@ fn moving_references_uses_two_resource_scoped_changes_without_changing_file_iden
             .unwrap()
             .is_removed()
     );
-    let file_reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let file_reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&file_reader).unwrap().versions(),
         [file.id()]

@@ -203,7 +203,7 @@ fn lock_recovers_private_pending_metadata_and_original_protection_without_a_shut
         let read = session
             .kernel()
             .unwrap()
-            .open_read(&caller, DOMAIN, RESOURCE)
+            .open_read(&caller, DOMAIN, RESOURCE, &[])
             .unwrap();
         assert_eq!(
             session

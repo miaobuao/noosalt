@@ -179,10 +179,14 @@ fn one_resource_retention_and_cold_revalidation_never_complete_the_signed_domain
     );
     let caller = alice.caller(session.kernel().unwrap());
     assert!(matches!(
-        session
-            .kernel()
-            .unwrap()
-            .open_file_read(&caller, target(), next.id()),
+        session.kernel().unwrap().open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: next.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::WaitingSeal)
     ));
     assert!(matches!(
@@ -206,15 +210,10 @@ fn one_resource_retention_and_cold_revalidation_never_complete_the_signed_domain
     let kernel = session.kernel().unwrap();
     assert_eq!(kernel.control_checkpoint(), checkpoint);
     assert_eq!(kernel.retained_fact_count(), 2);
-    let read = kernel
-        .open_read(&alice.caller(kernel), DOMAIN, RESOURCE)
-        .unwrap();
-    for fact in [&first, &next] {
-        assert_eq!(
-            kernel.read_fact(&read, fact.id()).unwrap().original(),
-            fact.original()
-        );
-    }
+    assert!(matches!(
+        kernel.open_read(&alice.caller(kernel), DOMAIN, RESOURCE, &[]),
+        Err(RuleError::WaitingSeal)
+    ));
     assert_eq!(
         kernel
             .validate_resource_seal(DOMAIN, control, RESOURCE, &proof)

@@ -47,9 +47,14 @@ impl<R: Repository> ResourceSession<R> {
         let status = input.binding.status;
         let base = status.origin.base().ok_or(IntentError::InvalidFileEdit)?;
         let range = status.origin.range().ok_or(IntentError::InvalidFileEdit)?;
-        let version = self
-            .kernel
-            .open_file_read(caller, status.target, base.fact_id())?;
+        let version = self.kernel.open_file_read(
+            caller,
+            resource_core::FileReadRequest {
+                target: status.target,
+                version: base.fact_id(),
+                proofs: &[],
+            },
+        )?;
         self.kernel
             .check_domain_index_key(status.target.domain, &input.index)?;
         let source = self

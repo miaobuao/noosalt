@@ -1,0 +1,165 @@
+use resource_types::seal::ResourceSealProof;
+use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind};
+
+use super::{Caller, Generations, Kernel};
+use crate::authority::Authority;
+use crate::files::{
+    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistoryBasis,
+    ValidatedResourcePath,
+};
+use crate::{RuleError, Subject};
+
+enum ReadBasis {
+    Settled(DomainControlId),
+    Path(ValidatedResourcePath),
+}
+
+pub(super) struct ReadQualification {
+    pub(super) caller: Subject,
+    instance: [u8; 32],
+    pub(super) domain: AccessDomainId,
+    pub(super) resource: ResourceId,
+    generations: Generations,
+}
+
+/// Runtime qualification for one resource, not a persisted confirmation or a
+/// source-disclosure grant. Each output also checks its current generations.
+pub struct ReadHandle {
+    qualification: ReadQualification,
+    history: ReadBasis,
+}
+
+impl ReadHandle {
+    pub(super) fn into_qualification(self) -> ReadQualification {
+        self.qualification
+    }
+
+    fn basis<'a>(
+        &'a self,
+        authority: &'a Authority,
+    ) -> Result<ResourceHistoryBasis<'a>, RuleError> {
+        match &self.history {
+            ReadBasis::Settled(policy) => {
+                if authority.current_control()? != *policy {
+                    return Err(RuleError::StaleGeneration);
+                }
+                Ok(authority
+                    .seal_basis(*policy, self.qualification.resource)?
+                    .into())
+            }
+            ReadBasis::Path(path) => {
+                let head = authority.qualified_head()?;
+                if head.control() != path.through() {
+                    return Err(RuleError::StaleGeneration);
+                }
+                ResourceHistoryBasis::with_path(
+                    authority.seal_basis(path.base(), self.qualification.resource)?,
+                    head.resource_scope(self.qualification.resource),
+                    path,
+                )
+            }
+        }
+    }
+}
+
+impl Kernel {
+    /// Recheck raw proof evidence at opening. A path must reach the current
+    /// unique live head; an empty path requires that head's full completion.
+    /// Neither form opens a new member's admission latch or grants a source.
+    pub fn open_read(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReadHandle, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        authority.can_read(caller.subject.user)?;
+        let history = if let Some((tip, _)) = proofs.last() {
+            if *tip != authority.qualified_head()?.control() {
+                return Err(RuleError::StaleGeneration);
+            }
+            let path = authority.resource_seal_validation_path(resource, proofs)?;
+            ReadBasis::Path(self.files.validate_resource_path(&path)?)
+        } else {
+            ReadBasis::Settled(authority.current_control()?)
+        };
+        Ok(ReadHandle {
+            qualification: ReadQualification {
+                caller: caller.subject,
+                instance: self.instance,
+                domain,
+                resource,
+                generations: self.generations(domain)?,
+            },
+            history,
+        })
+    }
+
+    /// Only current, causally closed resource history is shared here. Merely
+    /// retained work is preserved separately, not exposed by a metadata bypass.
+    pub fn read_fact(
+        &self,
+        handle: &ReadHandle,
+        id: FactId,
+    ) -> Result<&OpenedResourceFact, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        let fact = self
+            .files
+            .qualify_resource_fact(id, &handle.basis(authority)?)?;
+        authority.can_disclose_source(handle.qualification.caller.user, fact.body().policy)?;
+        Ok(fact)
+    }
+
+    /// A resource-scoped ordering, not a capability to read its selected facts.
+    pub fn file_history(&self, handle: &ReadHandle) -> Result<LinearFileHistory, RuleError> {
+        Ok(LinearFileHistory::new(
+            self.readable_history(handle, ResourceKind::File)?,
+        ))
+    }
+
+    /// Lists one directory without following references or granting access to
+    /// its targets. Removed entries remain represented for explicit recovery.
+    pub fn directory_view(&self, handle: &ReadHandle) -> Result<DirectoryView, RuleError> {
+        let history = self.readable_history(handle, ResourceKind::Directory)?;
+        Ok(self.files.directory_view(history))
+    }
+
+    fn readable_history(
+        &self,
+        handle: &ReadHandle,
+        kind: ResourceKind,
+    ) -> Result<Vec<FactId>, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        let history = self.files.ordered_history(
+            handle.qualification.resource,
+            kind,
+            handle.basis(authority)?,
+        )?;
+        // Filtering an unreadable operation (including a removal) would
+        // fabricate a different resource state. Every contributor must pass.
+        for id in &history {
+            authority.can_disclose_source(
+                handle.qualification.caller.user,
+                self.files.fact(*id).unwrap().body().policy,
+            )?;
+        }
+        Ok(history)
+    }
+
+    fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
+        self.check_read_qualification(&handle.qualification)
+    }
+
+    pub(super) fn check_read_qualification(
+        &self,
+        handle: &ReadQualification,
+    ) -> Result<&Authority, RuleError> {
+        self.check_generations(handle.instance, handle.domain, &handle.generations)?;
+        self.current_subject(handle.caller)?;
+        let authority = self.authority(handle.domain)?;
+        authority.can_read(handle.caller.user)?;
+        Ok(authority)
+    }
+}

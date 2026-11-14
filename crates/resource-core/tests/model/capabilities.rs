@@ -33,7 +33,9 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
     let bob_caller = bob.caller(&kernel);
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
-    let reader = kernel.open_read(&bob_caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel
+        .open_read(&bob_caller, DOMAIN, RESOURCE, &[])
+        .unwrap();
     assert_eq!(kernel.read_fact(&reader, init.id()).unwrap(), &init);
     assert_eq!(
         kernel.file_history(&reader).unwrap().current(),
@@ -72,11 +74,18 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         Err(RuleError::StaleGeneration)
     );
     assert!(matches!(
-        kernel.open_read(&bob_caller, DOMAIN, RESOURCE),
+        kernel.open_read(&bob_caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
-    let remaining = kernel.open_read(&alice_caller, DOMAIN, RESOURCE).unwrap();
-    assert_eq!(kernel.file_history(&remaining), Err(RuleError::WaitingSeal));
+    assert!(matches!(
+        kernel.open_read(&alice_caller, DOMAIN, RESOURCE, &[]),
+        Err(RuleError::WaitingSeal)
+    ));
+    let proofs = [(id, seal_facts(&[&init, &missing]).prove(RESOURCE))];
+    assert!(matches!(
+        kernel.open_read(&alice_caller, DOMAIN, RESOURCE, &proofs),
+        Err(RuleError::MissingFact(id)) if id == missing.id()
+    ));
     assert_eq!(
         kernel.commit_admission(prepared),
         Err(RuleError::StaleGeneration)
@@ -94,7 +103,9 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
         ControlStatus::Ready
     );
     assert!(kernel.authority(DOMAIN).unwrap().is_confirmed(missing.id()));
-    let fresh = kernel.open_read(&alice_caller, DOMAIN, RESOURCE).unwrap();
+    let fresh = kernel
+        .open_read(&alice_caller, DOMAIN, RESOURCE, &[])
+        .unwrap();
     assert_eq!(
         kernel.file_history(&fresh).unwrap().current(),
         Some(missing.id())
@@ -116,7 +127,7 @@ fn tightening_denies_output_before_missing_seal_without_granting_new_power() {
     );
     let id = kernel.observe_domain(DOMAIN, &add).unwrap();
     assert!(matches!(
-        kernel.open_read(&carol.caller(&kernel), DOMAIN, RESOURCE),
+        kernel.open_read(&carol.caller(&kernel), DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
@@ -149,7 +160,7 @@ fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
         let prepared = kernel.prepare_admission(&caller, &init).unwrap();
         if commit_first {
             assert_eq!(kernel.commit_admission(prepared), Ok(init.id()));
-            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
             kernel.observe_user(&change).unwrap();
             assert_eq!(
                 kernel.read_fact(&reader, init.id()),
@@ -159,7 +170,7 @@ fn identity_changes_invalidate_prepared_admission_in_both_commit_orders() {
                 kernel.file_history(&reader),
                 Err(RuleError::StaleGeneration)
             );
-            let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+            let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
             assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
             assert_eq!(
                 kernel.file_history(&fresh).unwrap().current(),
@@ -185,7 +196,7 @@ fn unrelated_identity_changes_do_not_become_cross_space_watermarks() {
     let caller = alice.caller(&kernel);
     let init = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&init).unwrap();
-    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let second = DeviceSigningKey::generate(&mut Entropy(70)).unwrap();
     let change = user_record(
         &bob,
@@ -232,9 +243,9 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
     let init = file(&kernel, &alice, vec![], 1);
     kernel.preserve_work(&caller_work, &init).unwrap();
     kernel.retain_history_candidate(&init).unwrap();
-    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let handle = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let wrong_resource = kernel
-        .open_read(&caller, DOMAIN, ResourceId::from_bytes([1; 32]))
+        .open_read(&caller, DOMAIN, ResourceId::from_bytes([1; 32]), &[])
         .unwrap();
     assert_eq!(
         kernel.read_fact(&wrong_resource, init.id()),
@@ -245,7 +256,7 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
     assert_eq!(absent.current(), None);
     let mut other = Kernel::new(&mut Entropy(0xf1)).unwrap();
     assert!(matches!(
-        other.open_read(&caller, DOMAIN, RESOURCE),
+        other.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::StaleGeneration)
     ));
     assert_eq!(
@@ -287,7 +298,7 @@ fn caller_proofs_resource_scopes_lock_and_kernel_instances_are_not_bearer_ids() 
         Err(RuleError::StaleGeneration)
     );
     assert_eq!(kernel.work(&unlocked_work, init.id()).unwrap(), &init);
-    let fresh = kernel.open_read(&unlocked, DOMAIN, RESOURCE).unwrap();
+    let fresh = kernel.open_read(&unlocked, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(kernel.read_fact(&fresh, init.id()).unwrap(), &init);
     assert_eq!(
         kernel.file_history(&fresh).unwrap().current(),
@@ -337,7 +348,7 @@ fn historical_signers_reopen_only_private_work_not_current_shared_authority() {
         Err(RuleError::DeviceRetired)
     ));
     assert!(matches!(
-        kernel.open_read(&caller, DOMAIN, RESOURCE),
+        kernel.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::DeviceRetired)
     ));
     assert!(matches!(

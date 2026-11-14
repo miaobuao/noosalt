@@ -1,0 +1,34 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { checkCoverage, parseGraph, replayTraces, scenarioCount } from './graph.mjs';
+
+const observation = '2, 3, 0, 0, 0, 1, 0, 0, -1, -1, 0';
+const node = (id, event, initial = false) =>
+  `${id} [label="/\\\\ event = <<${event}>>\\n/\\\\ observation = <<${observation}>>"${initial ? ',style = filled' : ''}];`;
+const edge = (from, to, action) => `${from} -> ${to} [label="${action}",color="black",fontcolor="black"];`;
+const roots = () => Array.from({ length: scenarioCount }, (_, scenario) =>
+  node(String(100 + scenario), `0, ${scenario}, 0, 0`, true));
+const dot = (lines) => ['strict digraph DiskGraph {', 'nodesep=0.35;',
+  'subgraph cluster_graph {', 'color="white";', ...lines, '}', '}'].join('\n');
+
+test('resource-read replay preserves retries and binds labels to real events', () => {
+  const graph = parseGraph(dot([...roots(), node('1', '6, 0, 0, 0'), node('2', '9, 0, 0, 0'),
+    edge('100', '1', 'Open'), edge('1', '2', 'Fragment'), edge('2', '2', 'Fragment')]));
+  const traces = replayTraces(graph);
+  assert.equal(traces.length, scenarioCount + 3);
+  assert.deepEqual(traces.at(-1).map(({ event }) => event[0]), [0, 6, 9, 9]);
+});
+
+test('resource-read graph fails closed on missing scenarios, unknown events and vacuity', () => {
+  assert.throws(() => replayTraces(parseGraph(dot([node('100', '0, 0, 0, 0', true),
+    node('1', '6, 0, 0, 0'), edge('100', '1', 'Open')]))));
+  for (const event of ['6, 5, 0, 0', '9, 1, 0, 0', '6, 0, 1, 0']) {
+    assert.throws(() => replayTraces(parseGraph(dot([...roots(), node('1', event),
+      edge('100', '1', event.startsWith('9') ? 'Fragment' : 'Open')]))), /argument|payload/);
+  }
+  assert.throws(() => parseGraph(dot([...roots(), node('1', '6, 0, 0, 0'),
+    edge('100', '1', 'History')])), /label\/action mismatch/);
+  assert.throws(() => parseGraph(dot([...roots(), node('1', '6, 0, 0, 0'),
+    edge('100', '1', 'Unknown')])), /unknown resource-read action label/);
+  assert.throws(() => checkCoverage([]), /required resource-read witness/);
+});

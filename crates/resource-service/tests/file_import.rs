@@ -380,8 +380,11 @@ fn range_input_is_preserved_without_a_baseline_and_retries_bind_the_full_private
     assert!(matches!(
         session.kernel().unwrap().open_file_read(
             &bob.caller(session.kernel().unwrap()),
-            target(),
-            base.fact_id()
+            resource_core::FileReadRequest {
+                target: target(),
+                version: base.fact_id(),
+                proofs: &[]
+            }
         ),
         Err(RuleError::NotAuthorized)
     ));

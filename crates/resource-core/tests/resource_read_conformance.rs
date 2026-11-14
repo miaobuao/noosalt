@@ -1,0 +1,743 @@
+// Finite public-API conformance for independent resource, member and source
+// evidence. This is neither a cryptographic proof nor full Rust refinement.
+#![cfg(not(target_arch = "wasm32"))]
+
+use std::io::{BufRead, BufReader};
+
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery, Role};
+use resource_core::files::OpenedResourceFact;
+use resource_core::identity::DeviceChanges;
+use resource_core::*;
+use resource_crypto::{
+    DeviceSigner, DeviceSigningKey, DomainIndexKey, ManagementSigningKey, PhaseSecret,
+};
+use resource_types::control::ControlScope;
+use resource_types::seal::{HistorySealIndex, ResourceSealProof};
+use resource_types::*;
+
+#[allow(dead_code)]
+#[path = "model/support.rs"]
+mod support;
+use support::*;
+
+const OTHER: ResourceId = ResourceId::from_bytes([0xb1; 32]);
+const SCENARIOS: usize = 14;
+type Event = [i64; 4];
+type Observation = [i64; 11];
+type SealedControl = (ControlRecord<DomainProposal>, HistorySealIndex);
+
+struct Case {
+    genesis: DomainGenesis,
+    basis: [SealedControl; 3],
+    facts: [OpenedResourceFact; 5],
+    records: [ControlRecord<DomainProposal>; 2],
+    indexes: [HistorySealIndex; 2],
+    original_secret: PhaseSecret,
+    extension: ControlRecord<DomainProposal>,
+    fork: ControlRecord<DomainProposal>,
+    recovery: Option<DomainRecovery>,
+    freeze: ControlRecord<DeviceChanges>,
+    enrollment: ControlRecord<DeviceChanges>,
+    rejoin: [ControlRecord<DomainProposal>; 2],
+}
+
+impl Case {
+    fn new(actors: &[Actor; 3]) -> Self {
+        let [owner, member, newcomer] = actors;
+        let manager = fresh_manager(0xe0);
+        let mut remote = Kernel::new(&mut Entropy(0xf0)).unwrap();
+        for actor in actors {
+            remote.add_identity(actor.identity()).unwrap();
+        }
+        let genesis = DomainGenesis::sign(
+            DOMAIN,
+            owner.reference(&remote),
+            Appointment::new(0, owner.subject(), &manager).unwrap(),
+            owner.reference(&remote),
+            DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]).commitment(),
+            IntentNonce::from_bytes([0; 32]),
+            &owner.device,
+        )
+        .unwrap();
+        remote
+            .create_domain(&owner.caller(&remote), &genesis)
+            .unwrap();
+        let initial = rotation(&mut remote, owner, &manager);
+        let original_secret = phase_secret(&remote, owner);
+        let old_policy = control(&initial.0);
+        let root = file(&remote, owner, vec![], 1);
+        remote.retain_history_candidate(&root).unwrap();
+        let member_index = seal_facts(&[&root]);
+        let add_member = domain_record_with_seal(
+            &remote,
+            owner,
+            owner,
+            &manager,
+            DomainChange::SetMember {
+                user: member.user,
+                role: Some(Role::Viewer),
+            },
+            &member_index,
+            0x41,
+        );
+        apply_sealed_domain(&mut remote, &add_member, &member_index);
+        let current = rotation(&mut remote, owner, &manager);
+        assert_eq!(remote.authority(DOMAIN).unwrap().current_phase(), Ok(3));
+        let next = file(&remote, owner, vec![root.id()], 2);
+        let unsealed = file(&remote, owner, vec![root.id()], 3);
+        let other = resource_fact(&remote, owner, OTHER, vec![], root.body().metadata.clone());
+        let competitor = file(&remote, owner, vec![], 4);
+        let grant = remote
+            .plan_history_key_grant(
+                &owner.caller(&remote),
+                DOMAIN,
+                old_policy,
+                &CanonicalSet::new(vec![member.user]),
+                IntentNonce::from_bytes([0x42; 32]),
+            )
+            .unwrap();
+        let grant = remote
+            .prepare_history_key_grant(
+                &owner.caller(&remote),
+                &grant,
+                &original_secret,
+                &mut Entropy(0x43),
+            )
+            .unwrap();
+        let first_index = seal_facts(&[&next, &other]);
+        let first = domain_record_with_seal(
+            &remote,
+            owner,
+            owner,
+            &manager,
+            DomainChange::GrantHistory {
+                grant: Box::new(grant),
+            },
+            &first_index,
+            0x44,
+        );
+        for fact in [&next, &other] {
+            remote.retain_history_candidate(fact).unwrap();
+        }
+        apply_sealed_domain(&mut remote, &first, &first_index);
+        let second_index = HistorySealIndex::empty(DOMAIN);
+        let second = domain_record_with_seal(
+            &remote,
+            owner,
+            owner,
+            &manager,
+            DomainChange::SetMember {
+                user: newcomer.user,
+                role: Some(Role::Viewer),
+            },
+            &second_index,
+            0x45,
+        );
+        let extension = successor(
+            &second,
+            owner,
+            &manager,
+            DomainChange::Seal,
+            &seal_facts(&[&next]),
+            0x46,
+        );
+        let fork = successor(
+            &first,
+            owner,
+            &manager,
+            DomainChange::SetMember {
+                user: newcomer.user,
+                role: Some(Role::Editor),
+            },
+            &second_index,
+            0x47,
+        );
+        let removal = successor(
+            &second,
+            owner,
+            &manager,
+            DomainChange::SetMember {
+                user: member.user,
+                role: None,
+            },
+            &second_index,
+            0x48,
+        );
+        let readd = successor(
+            &removal,
+            owner,
+            &manager,
+            DomainChange::SetMember {
+                user: member.user,
+                role: Some(Role::Viewer),
+            },
+            &second_index,
+            0x49,
+        );
+        let device = DeviceSigningKey::generate(&mut Entropy(0x81)).unwrap();
+        let enrollment = user_record(
+            owner,
+            owner.genesis.id(),
+            DeviceChanges {
+                enroll: vec![registration(owner.user, &device, 0x82)],
+                retire: CanonicalSet::new(vec![]),
+                next_manager: None,
+            },
+            0x83,
+        );
+        let user_manager =
+            ManagementSigningKey::generate(ControlScope::User(owner.user), &mut Entropy(0x84))
+                .unwrap();
+        let freeze = user_record(
+            owner,
+            owner.genesis.id(),
+            DeviceChanges {
+                enroll: vec![registration(owner.user, &device, 0x82)],
+                retire: CanonicalSet::new(vec![owner.device.device_id()]),
+                next_manager: Some(
+                    Appointment::new(
+                        1,
+                        Subject {
+                            user: owner.user,
+                            device: device.device_id(),
+                        },
+                        &user_manager,
+                    )
+                    .unwrap(),
+                ),
+            },
+            0x85,
+        );
+        let mut case = Self {
+            genesis,
+            basis: [initial, (add_member, member_index), current],
+            facts: [root, next, other, unsealed, competitor],
+            records: [first, second],
+            indexes: [first_index, second_index],
+            original_secret,
+            extension,
+            fork,
+            recovery: None,
+            freeze,
+            enrollment,
+            rejoin: [removal, readd],
+        };
+        let pending = case.base_kernel(actors, 0, 0xf0);
+        case.recovery = Some(recovery(
+            &pending,
+            owner,
+            control(&case.basis[2].0),
+            &fresh_manager(0x86),
+            0x50,
+        ));
+        case
+    }
+
+    fn base_kernel(&self, actors: &[Actor; 3], scenario: usize, seed: u8) -> Kernel {
+        let mut kernel = Kernel::new(&mut Entropy(seed)).unwrap();
+        for actor in actors {
+            kernel.add_identity(actor.identity()).unwrap();
+        }
+        kernel
+            .create_domain(&actors[0].caller(&kernel), &self.genesis)
+            .unwrap();
+        apply_sealed_domain(&mut kernel, &self.basis[0].0, &self.basis[0].1);
+        kernel.retain_history_candidate(&self.facts[0]).unwrap();
+        for (record, index) in &self.basis[1..] {
+            apply_sealed_domain(&mut kernel, record, index);
+        }
+        kernel.retain_history_candidate(&self.facts[1]).unwrap();
+        if scenario == 3 {
+            kernel.retain_history_candidate(&self.facts[3]).unwrap();
+        }
+        kernel.observe_domain(DOMAIN, &self.records[0]).unwrap();
+        if scenario != 3 {
+            kernel.observe_domain(DOMAIN, &self.records[1]).unwrap();
+        }
+        kernel
+    }
+
+    fn proofs(&self, replay: &Replay, kind: usize) -> Vec<(DomainControlId, ResourceSealProof)> {
+        let authority = replay.kernel.authority(DOMAIN).unwrap();
+        let resource = if kind == 3 { OTHER } else { RESOURCE };
+        let step = |i: usize| (control(&self.records[i]), self.indexes[i].prove(resource));
+        match kind {
+            0 if replay.scenario == 7 && replay.change > 0 => vec![],
+            0 if authority
+                .is_control_ready(control(&self.records[0]))
+                .unwrap() =>
+            {
+                if replay.stage == 1
+                    || authority
+                        .is_control_ready(control(&self.records[1]))
+                        .unwrap()
+                {
+                    vec![]
+                } else {
+                    vec![step(1)]
+                }
+            }
+            0 | 3 => {
+                if replay.stage == 1 {
+                    vec![step(0)]
+                } else {
+                    vec![step(0), step(1)]
+                }
+            }
+            1 => vec![],
+            2 => vec![step(0)],
+            4 => vec![step(1)],
+            _ => unreachable!("unknown proof kind"),
+        }
+    }
+}
+
+fn fresh_manager(seed: u8) -> ManagementSigningKey {
+    ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(seed)).unwrap()
+}
+
+fn control(record: &ControlRecord<DomainProposal>) -> DomainControlId {
+    DomainControlId::from_object_id(record.object_id())
+}
+
+fn rotation(kernel: &mut Kernel, owner: &Actor, manager: &ManagementSigningKey) -> SealedControl {
+    let seed = u8::try_from(kernel.authority(DOMAIN).unwrap().current_phase().unwrap()).unwrap();
+    let prepared = kernel
+        .prepare_key_distribution(
+            &owner.caller(kernel),
+            DOMAIN,
+            PROFILE,
+            IntentNonce::from_bytes([seed; 32]),
+            &DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]),
+            &mut Entropy(seed),
+        )
+        .unwrap();
+    let index = HistorySealIndex::empty(DOMAIN);
+    let record = domain_record_with_seal(
+        kernel,
+        owner,
+        owner,
+        manager,
+        DomainChange::RotateSecret {
+            distribution: Box::new(prepared.distribution().clone()),
+        },
+        &index,
+        seed,
+    );
+    apply_sealed_domain(kernel, &record, &index);
+    (record, index)
+}
+
+fn successor(
+    previous: &ControlRecord<DomainProposal>,
+    owner: &Actor,
+    manager: &ManagementSigningKey,
+    change: DomainChange,
+    index: &HistorySealIndex,
+    nonce: u8,
+) -> ControlRecord<DomainProposal> {
+    let mut body = previous.request.body.clone();
+    body.predecessor = control(previous);
+    body.nonce = IntentNonce::from_bytes([nonce; 32]);
+    body.action = DomainProposal {
+        change,
+        seal: index.commitment(),
+    };
+    ControlRecord::sign(
+        SignedRequest::sign(body, &owner.device).unwrap(),
+        previous.host,
+        manager,
+    )
+    .unwrap()
+}
+
+struct Replay {
+    kernel: Kernel,
+    caller: Caller,
+    scenario: usize,
+    stage: i64,
+    change: i64,
+    material: bool,
+    handle: Option<FileReadHandle>,
+    generation: u64,
+    result: i64,
+    history: i64,
+}
+
+impl Replay {
+    fn new(case: &Case, actors: &[Actor; 3], scenario: usize) -> Self {
+        let kernel = case.base_kernel(actors, scenario, 0xf0);
+        let caller = actors[actor(scenario)].caller(&kernel);
+        let generation = kernel.authority(DOMAIN).unwrap().generation();
+        Self {
+            kernel,
+            caller,
+            scenario,
+            stage: if scenario == 3 { 1 } else { 2 },
+            change: 0,
+            material: false,
+            handle: None,
+            generation,
+            result: -1,
+            history: -1,
+        }
+    }
+
+    fn apply(&mut self, case: &Case, actors: &[Actor; 3], event: Event, line: usize) {
+        assert_eq!(event[2..], [0, 0], "unknown read payload");
+        let checkpoint = self.kernel.control_checkpoint();
+        let before = self.state(case, actors);
+        self.history = -1;
+        self.result = match event[0] {
+            1 => {
+                assert!(self.scenario <= 4);
+                self.kernel
+                    .retain_history_candidate(&case.facts[2])
+                    .unwrap();
+                1
+            }
+            2 => {
+                assert_eq!((self.scenario, self.stage), (3, 1));
+                self.kernel
+                    .observe_domain(DOMAIN, &case.records[1])
+                    .unwrap();
+                self.stage = 2;
+                1
+            }
+            3 => {
+                assert!([1, 4].contains(&self.scenario));
+                let secret = self
+                    .kernel
+                    .history_material_evidence(&self.caller, DOMAIN, control(&case.records[0]))
+                    .unwrap()
+                    .decrypt(&actors[1].receiving)
+                    .unwrap();
+                assert!(secret.same_secret(&case.original_secret));
+                self.material = true;
+                1
+            }
+            4 | 5 => {
+                assert!(self.scenario <= 4);
+                let index = usize::from(event[0] == 5);
+                match self.kernel.finish_domain(
+                    DOMAIN,
+                    control(&case.records[index]),
+                    &case.indexes[index],
+                ) {
+                    Ok(()) => 1,
+                    Err(error) => rejected(error, line),
+                }
+            }
+            6..=8 => self.read(case, event, line),
+            9 => {
+                assert!(self.handle.is_some());
+                i64::from(self.fragment_ok())
+            }
+            10 => {
+                assert!(self.scenario >= 5 && self.change == 0);
+                self.disturb(case, actors);
+                self.change = 1;
+                1
+            }
+            11 => {
+                assert_eq!((self.scenario, self.change), (10, 1));
+                self.caller = self
+                    .kernel
+                    .unlock(actors[0].subject(), &actors[0].device)
+                    .unwrap();
+                self.change = 2;
+                1
+            }
+            12 => match self.kernel.open_phase_secret_handle(&self.caller, DOMAIN) {
+                Ok(_) => 1,
+                Err(error) => rejected(error, line),
+            },
+            _ => panic!("unknown resource-read event {event:?}"),
+        };
+        if ![6, 7, 8].contains(&event[0]) {
+            assert_eq!(event[1], 0, "unknown read argument");
+        }
+        if [6, 7, 8, 9, 12].contains(&event[0]) || self.result == 0 {
+            assert_eq!(
+                self.kernel.control_checkpoint(),
+                checkpoint,
+                "read/rejection changed authority at trace line {line}"
+            );
+            assert_eq!(
+                self.state(case, actors),
+                before,
+                "read/rejection changed retained evidence at trace line {line}"
+            );
+        }
+    }
+
+    fn read(&mut self, case: &Case, event: Event, line: usize) -> i64 {
+        let proofs = case.proofs(self, argument(event[1], 5));
+        let fact = &case.facts[version(self.scenario)];
+        if event[0] == 6 {
+            return match self.kernel.open_file_read(
+                &self.caller,
+                FileReadRequest {
+                    target: ResourceRef {
+                        domain: DOMAIN,
+                        resource: RESOURCE,
+                    },
+                    version: fact.id(),
+                    proofs: &proofs,
+                },
+            ) {
+                Ok(handle) => {
+                    assert_eq!(
+                        self.kernel.read_file_version(&handle),
+                        Ok(file_version(fact))
+                    );
+                    self.handle = Some(handle);
+                    1
+                }
+                Err(error) => rejected(error, line),
+            };
+        }
+        let scope = match self
+            .kernel
+            .open_read(&self.caller, DOMAIN, RESOURCE, &proofs)
+        {
+            Ok(scope) => scope,
+            Err(error) => return rejected(error, line),
+        };
+        if event[0] == 7 {
+            return 2 + match self.kernel.read_fact(&scope, fact.id()) {
+                Ok(actual) => {
+                    assert_eq!(actual, fact);
+                    1
+                }
+                Err(error) => rejected(error, line),
+            };
+        }
+        match self.kernel.file_history(&scope) {
+            Ok(history) => {
+                let ids = history.versions();
+                assert!(
+                    ids.iter()
+                        .all(|id| case.facts.iter().any(|fact| fact.id() == *id))
+                );
+                self.history = mask(case.facts.iter().map(|fact| ids.contains(&fact.id())));
+                1
+            }
+            Err(error) => rejected(error, line),
+        }
+    }
+
+    fn disturb(&mut self, case: &Case, actors: &[Actor; 3]) {
+        match self.scenario {
+            5 => {
+                self.kernel.observe_domain(DOMAIN, &case.extension).unwrap();
+            }
+            6 => {
+                self.kernel.observe_domain(DOMAIN, &case.fork).unwrap();
+            }
+            7 => {
+                self.kernel
+                    .recover_domain(case.recovery.as_ref().unwrap())
+                    .unwrap();
+            }
+            8 => {
+                self.kernel.observe_user(&case.freeze).unwrap();
+            }
+            9 => {
+                self.kernel.observe_user(&case.enrollment).unwrap();
+            }
+            10 => {
+                self.kernel.lock().unwrap();
+            }
+            11 => {
+                self.kernel
+                    .retain_history_candidate(&case.facts[4])
+                    .unwrap();
+            }
+            12 => {
+                for record in &case.rejoin {
+                    self.kernel.observe_domain(DOMAIN, record).unwrap();
+                }
+            }
+            13 => {
+                self.kernel = case.base_kernel(actors, self.scenario, 0xef);
+                self.caller = actors[0].caller(&self.kernel);
+            }
+            _ => unreachable!("no disturbance"),
+        }
+    }
+
+    fn fragment_ok(&self) -> bool {
+        self.handle
+            .as_ref()
+            .is_some_and(|handle| self.kernel.read_file_version(handle).is_ok())
+    }
+
+    fn state(&self, case: &Case, actors: &[Actor; 3]) -> [i64; 5] {
+        let authority = self.kernel.authority(DOMAIN).unwrap();
+        let retained = mask(case.facts.iter().map(|fact| {
+            match self
+                .kernel
+                .history_seal_index(DOMAIN, &CanonicalSet::new(vec![fact.id()]))
+            {
+                Ok(index) => {
+                    assert_eq!(index, seal_facts(&[fact]));
+                    true
+                }
+                Err(RuleError::MissingFact(id)) if id == fact.id() => false,
+                other => panic!("unexpected retained evidence probe: {other:?}"),
+            }
+        }));
+        let completed = mask(case.records.iter().map(|record| {
+            authority.has_control(control(record))
+                && authority.is_control_ready(control(record)).unwrap()
+        }));
+        [
+            retained,
+            completed,
+            i64::from(
+                authority
+                    .can_read(actors[actor(self.scenario)].user)
+                    .is_ok(),
+            ),
+            i64::try_from(authority.generation() - self.generation).unwrap(),
+            mask(
+                case.facts
+                    .iter()
+                    .map(|fact| authority.is_confirmed(fact.id())),
+            ),
+        ]
+    }
+
+    fn check(&self, case: &Case, actors: &[Actor; 3], expected: Observation, line: usize) {
+        let checkpoint = self.kernel.control_checkpoint();
+        let state = self.state(case, actors);
+        let fragment = self.fragment_ok();
+        assert_eq!(
+            self.kernel.control_checkpoint(),
+            checkpoint,
+            "fragment probe changed authority"
+        );
+        assert_eq!(
+            self.state(case, actors),
+            state,
+            "fragment probe changed evidence"
+        );
+        let actual = [
+            self.stage,
+            state[0],
+            state[1],
+            i64::from(self.material),
+            self.change,
+            state[2],
+            i64::from(self.handle.is_some()),
+            i64::from(fragment),
+            self.result,
+            self.history,
+            state[3],
+        ];
+        assert_eq!(
+            actual, expected,
+            "TLC resource-read conformance mismatch in scenario {} at trace line {line}",
+            self.scenario
+        );
+        // Only a completed first control may add A/1 and B/2 confirmations;
+        // authenticated paths and cached material must never create that ledger.
+        assert_eq!(state[4], 1 + if state[1] & 1 == 1 { 6 } else { 0 });
+    }
+}
+
+fn actor(scenario: usize) -> usize {
+    match scenario {
+        1 | 4 | 8 | 12 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+
+fn version(scenario: usize) -> usize {
+    match scenario {
+        0..=2 => 0,
+        3 => 3,
+        _ => 1,
+    }
+}
+
+fn rejected(error: RuleError, line: usize) -> i64 {
+    match error {
+        RuleError::NotAuthorized
+        | RuleError::WaitingSeal
+        | RuleError::WrongScope
+        | RuleError::StaleGeneration
+        | RuleError::ClosedPhase
+        | RuleError::ControlFork
+        | RuleError::ManagementHostUnavailable
+        | RuleError::Locked
+        | RuleError::WaitingKeys
+        | RuleError::MissingFact(_)
+        | RuleError::MissingControl(_) => 0,
+        other => panic!("unexpected resource-read rejection at trace line {line}: {other:?}"),
+    }
+}
+
+fn mask(values: impl Iterator<Item = bool>) -> i64 {
+    values
+        .enumerate()
+        .fold(0, |mask, (index, value)| mask | (i64::from(value) << index))
+}
+
+fn argument(value: i64, count: usize) -> usize {
+    let value = usize::try_from(value).expect("negative resource-read argument");
+    assert!(value < count, "unknown resource-read argument");
+    value
+}
+
+fn tuple<const N: usize>(text: &str) -> [i64; N] {
+    text.split(',')
+        .map(|value| value.parse().unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("invalid resource-read tuple length")
+}
+
+#[test]
+#[ignore = "requires TLC resource-read graph; run node verification/seal/check.mjs through mise"]
+fn replays_tlc_resource_read_graph() {
+    let path = std::env::var_os("NOOSALT_RESOURCE_READ_TRACES")
+        .expect("missing TLC resource-read artifact");
+    let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];
+    let case = Case::new(&actors);
+    let mut replay = None;
+    let mut resets = 0;
+    let mut steps = 0;
+    for (line, text) in BufReader::new(std::fs::File::open(path).unwrap())
+        .lines()
+        .enumerate()
+    {
+        let text = text.unwrap();
+        let (event, observation) = text
+            .split_once('\t')
+            .expect("invalid TLC resource-read trace line");
+        let event = tuple::<4>(event);
+        if event[0] == 0 {
+            assert_eq!(event[2..], [0, 0], "unknown initial read payload");
+            replay = Some(Replay::new(&case, &actors, argument(event[1], SCENARIOS)));
+            resets += 1;
+        } else {
+            replay
+                .as_mut()
+                .expect("resource-read trace without initial state")
+                .apply(&case, &actors, event, line + 1);
+            steps += 1;
+        }
+        replay
+            .as_ref()
+            .unwrap()
+            .check(&case, &actors, tuple(observation), line + 1);
+    }
+    assert!(
+        resets > SCENARIOS && steps > 0,
+        "empty TLC resource-read replay"
+    );
+    println!("Replayed {resets} TLC traces and {steps} resource-read transitions");
+}

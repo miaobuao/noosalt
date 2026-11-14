@@ -70,16 +70,15 @@ impl Authority {
     /// Current service and disclosure of this exact source are independent.
     /// Original readers keep their history; joining a later phase does not
     /// silently grant private metadata retained for seal validation.
-    pub(crate) fn can_read_source(
+    /// Only a resource-qualified read may use this disclosure check. A pending
+    /// policy can inherit an old source, but its pending grant authorizes none.
+    pub(crate) fn can_disclose_source(
         &self,
         user: UserId,
         policy: DomainControlId,
     ) -> Result<(), RuleError> {
         self.can_read(user)?;
         let entry = self.journal.get(policy.object_id())?;
-        if !entry.ready {
-            return Err(RuleError::WaitingSeal);
-        }
         let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
         if source.distribution.plan.identities.contains_key(&user)
             || self

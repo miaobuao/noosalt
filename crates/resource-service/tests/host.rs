@@ -198,7 +198,7 @@ fn settled_lock_drops_the_live_session_without_io_and_reopen_reauthorizes_new_ca
     let old_read = session
         .kernel()
         .unwrap()
-        .open_read(&old_caller, DOMAIN, RESOURCE)
+        .open_read(&old_caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let mut host = ResourceHost::from_session(session);

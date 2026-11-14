@@ -12,7 +12,7 @@ use crate::{Caller, DeviceRef, Kernel, RuleError, Subject};
 /// use resource_types::{AccessDomainId, ResourceId};
 /// fn shared_read(kernel: &Kernel, local: &LocalWorkHandle,
 ///                domain: AccessDomainId, resource: ResourceId) {
-///     kernel.open_read(local, domain, resource).unwrap();
+///     kernel.open_read(local, domain, resource, &[]).unwrap();
 /// }
 /// ```
 pub struct LocalWorkHandle {

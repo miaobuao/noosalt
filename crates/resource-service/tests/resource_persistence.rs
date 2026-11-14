@@ -212,7 +212,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     let handle = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, DIRECTORY)
+        .open_read(&caller, DOMAIN, DIRECTORY, &[])
         .unwrap();
     let view = session.kernel().unwrap().directory_view(&handle).unwrap();
     assert_eq!(view.entries()[0].versions().len(), 1);
@@ -222,7 +222,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     let handle = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, DIRECTORY)
+        .open_read(&caller, DOMAIN, DIRECTORY, &[])
         .unwrap();
     assert_eq!(
         session.kernel().unwrap().directory_view(&handle).unwrap(),
@@ -231,7 +231,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     let handle = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         session
@@ -257,7 +257,7 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
     let handle = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         session
@@ -269,19 +269,23 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
         [first.id()]
     );
     assert_eq!(
+        session.kernel().unwrap().read_fact(&handle, offline.id()),
+        Err(RuleError::ClosedPhase)
+    );
+    assert!(
         session
             .kernel()
             .unwrap()
-            .read_fact(&handle, offline.id())
-            .unwrap(),
-        &offline
+            .history_seal_index(DOMAIN, &CanonicalSet::new(vec![offline.id()]))
+            .is_ok()
     );
     assert_eq!(session.kernel().unwrap().retained_fact_count(), 6);
     assert!(matches!(
         session.kernel().unwrap().open_read(
             &bob.caller(session.kernel().unwrap()),
             DOMAIN,
-            RESOURCE
+            RESOURCE,
+            &[]
         ),
         Err(RuleError::NotAuthorized)
     ));

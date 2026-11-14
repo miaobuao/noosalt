@@ -191,7 +191,17 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
             }
         );
         let caller = alice.caller(kernel);
-        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let proofs = if committed {
+            vec![(
+                resource_types::DomainControlId::from_object_id(removal.object_id()),
+                resource_types::seal::HistorySealIndex::empty(DOMAIN).prove(RESOURCE),
+            )]
+        } else {
+            Vec::new()
+        };
+        let reader = kernel
+            .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+            .unwrap();
         assert_eq!(kernel.read_fact(&reader, first.id()).unwrap(), &first);
         if !committed {
             assert_eq!(kernel.control_checkpoint(), baseline);
@@ -351,7 +361,7 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
         let reader = session
             .kernel()
             .unwrap()
-            .open_read(&caller, DOMAIN, RESOURCE)
+            .open_read(&caller, DOMAIN, RESOURCE, &[])
             .unwrap();
         let history = session.kernel().unwrap().file_history(&reader).unwrap();
         assert_eq!(history.current(), status.metadata);

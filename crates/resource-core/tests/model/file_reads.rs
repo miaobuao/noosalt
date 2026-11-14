@@ -24,7 +24,14 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     let first = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&first).unwrap();
     let reader = kernel
-        .open_file_read(&caller, target(), first.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert_eq!(reader.target(), target());
     assert_eq!(reader.version(), first.id());
@@ -67,7 +74,7 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     kernel.retain_history_candidate(&other).unwrap();
 
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
-    let latest = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let latest = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&latest).unwrap().current(),
         Some(second.id())
@@ -84,7 +91,14 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
         Err(RuleError::StaleGeneration)
     );
     assert!(matches!(
-        kernel.open_file_read(&caller, target(), first.id()),
+        kernel.open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::AmbiguousResource)
     ));
 }
@@ -121,25 +135,52 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
     for fact in [&smuggled, &descendant] {
         kernel.retain_history_candidate(fact).unwrap();
     }
-    let metadata = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let metadata = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
+    let local = kernel.open_local_work(&caller).unwrap();
     for fact in [&unsealed, &smuggled, &descendant] {
-        assert_eq!(kernel.read_fact(&metadata, fact.id()), Ok(fact));
+        kernel.preserve_work(&local, fact).unwrap();
+        assert_eq!(
+            kernel.read_fact(&metadata, fact.id()),
+            Err(RuleError::ClosedPhase)
+        );
+        assert_eq!(kernel.work(&local, fact.id()), Ok(fact));
         assert!(matches!(
-            kernel.open_file_read(&caller, target(), fact.id()),
+            kernel.open_file_read(
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[]
+                }
+            ),
             Err(RuleError::ClosedPhase)
         ));
     }
     assert!(matches!(
-        kernel.open_file_read(&bob.caller(&kernel), target(), first.id()),
+        kernel.open_file_read(
+            &bob.caller(&kernel),
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::NotAuthorized)
     ));
     let reader = kernel
-        .open_file_read(&caller, target(), first.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
     let missing = FactId::from_object_id(ObjectId::from_bytes([5; 32]));
     assert!(matches!(
-        kernel.open_file_read(&caller, target(), missing),
+        kernel.open_file_read(&caller, resource_core::FileReadRequest { target: target(), version: missing, proofs: &[] }),
         Err(RuleError::MissingFact(id)) if id == missing
     ));
     let elsewhere = ResourceRef {
@@ -147,7 +188,14 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
         ..target()
     };
     assert!(matches!(
-        kernel.open_file_read(&caller, elsewhere, first.id()),
+        kernel.open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: elsewhere,
+                version: first.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::WrongScope)
     ));
     let directory = resource_fact(
@@ -159,7 +207,14 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
     );
     kernel.retain_history_candidate(&directory).unwrap();
     assert!(matches!(
-        kernel.open_file_read(&caller, elsewhere, directory.id()),
+        kernel.open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: elsewhere,
+                version: directory.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::WrongResourceKind)
     ));
     kernel.lock().unwrap();
@@ -191,7 +246,14 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
     apply_sealed_domain(&mut kernel, &seal, &seal_seal);
     let caller = alice.caller(&kernel);
     let reader = kernel
-        .open_file_read(&caller, target(), first.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     let competing = file(&kernel, &alice, vec![], 2);
     kernel.retain_history_candidate(&competing).unwrap();
@@ -200,13 +262,27 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
         Err(RuleError::StaleGeneration)
     );
     let reader = kernel
-        .open_file_read(&caller, target(), first.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
     kernel.retain_history_candidate(&competing).unwrap();
     assert!(kernel.read_file_version(&reader).is_ok());
     assert!(matches!(
-        kernel.open_file_read(&caller, target(), competing.id()),
+        kernel.open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: competing.id(),
+                proofs: &[]
+            }
+        ),
         Err(RuleError::ClosedPhase)
     ));
 }

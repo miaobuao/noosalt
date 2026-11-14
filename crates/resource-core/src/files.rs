@@ -1,6 +1,7 @@
 //! Typed resource metadata. File bytes are opaque; directory references grant
 //! no authority. Both kinds share signing, resource binding and history seals.
 
+mod basis;
 mod content;
 mod directory;
 mod eligibility;
@@ -9,12 +10,13 @@ mod history;
 mod linear;
 mod proposal;
 
+pub(crate) use basis::ResourceHistoryBasis;
 pub use content::FileContentRef;
 pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView};
 pub use fact::{
     FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata, SignedResourceFact,
 };
-pub(crate) use history::{ResourceHistory, ValidatedResourceFact};
+pub(crate) use history::{ResourceHistory, ValidatedResourceFact, ValidatedResourcePath};
 pub use history::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
 pub use linear::LinearFileHistory;
 pub use proposal::FileVersionProposal;

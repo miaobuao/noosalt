@@ -288,7 +288,7 @@ impl FileIntentService {
                 .as_ref()
                 .ok_or(IntentError::InvalidOperation)?;
             let target = operation.intent.target();
-            let handle = kernel.open_read(caller, target.domain, target.resource)?;
+            let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
             let opened = kernel.read_fact(&handle, fact.id())?;
             if opened.original() != fact || operation.fact.as_ref() != Some(opened.body()) {
                 return Err(IntentError::InvalidOperation);
@@ -315,7 +315,7 @@ impl FileIntentService {
                 },
             ),
             FileWriteIntent::Save { base, content, .. } => {
-                let handle = kernel.open_read(caller, target.domain, target.resource)?;
+                let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
                 let base = kernel.read_fact(&handle, base.fact_id())?;
                 if !matches!(base.body().metadata, ResourceMetadata::File(_)) {
                     return Err(RuleError::WrongResourceKind);
@@ -330,7 +330,7 @@ impl FileIntentService {
                 )
             }
             FileWriteIntent::Restore { source, .. } => {
-                let handle = kernel.open_read(caller, target.domain, target.resource)?;
+                let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
                 let source = kernel.read_fact(&handle, source.fact_id())?;
                 let ResourceMetadata::File(version) = &source.body().metadata else {
                     return Err(RuleError::WrongResourceKind);
@@ -358,7 +358,7 @@ impl FileIntentService {
         intent: &FileWriteIntent,
     ) -> Result<(), RuleError> {
         let target = intent.target();
-        kernel.open_read(caller, target.domain, target.resource)?;
+        kernel.open_read(caller, target.domain, target.resource, &[])?;
         if !intent.valid_binding() {
             return Err(RuleError::InvalidResourceMetadata);
         }

@@ -207,8 +207,11 @@ fn ranges_keep_exact_version_offsets_and_one_object_steps_without_persistent_rea
             .open_file_range(
                 &mut objects,
                 &caller,
-                target(),
-                fact.id(),
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
                 &key,
                 range.clone(),
             )
@@ -263,7 +266,17 @@ fn ranges_keep_exact_version_offsets_and_one_object_steps_without_persistent_rea
         &mut entropy,
     );
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), version.id(), &key, 0..0)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: version.id(),
+                proofs: &[],
+            },
+            &key,
+            0..0,
+        )
         .unwrap();
     let reads = objects.reads.get();
     assert!(matches!(
@@ -295,7 +308,17 @@ fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_obje
     );
     let caller = alice.caller(session.kernel().unwrap());
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), first.id(), &key, 1..4)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+            &key,
+            1..4,
+        )
         .unwrap();
     assert!(matches!(
         session.read_file_range(&objects, &caller, &mut stream),
@@ -319,7 +342,17 @@ fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_obje
         .finish_file_range(&objects, &caller, stream)
         .unwrap();
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), next.id(), &key, 1..4)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: next.id(),
+                proofs: &[],
+            },
+            &key,
+            1..4,
+        )
         .unwrap();
     retain(
         &mut session,
@@ -339,7 +372,17 @@ fn ordinary_new_versions_do_not_retarget_reads_but_new_genesis_stops_before_obje
         Err(IntentError::Rule(RuleError::StaleGeneration))
     );
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), first.id(), &key, 1..4),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[]
+            },
+            &key,
+            1..4
+        ),
         Err(IntentError::Rule(RuleError::AmbiguousResource))
     ));
 }
@@ -365,7 +408,17 @@ fn unselected_missing_body_is_not_fetched_and_selected_failures_retry_without_ex
     );
     let caller = alice.caller(session.kernel().unwrap());
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 1..2)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+            &key,
+            1..2,
+        )
         .unwrap();
     assert!(matches!(
         session.read_file_range(&objects, &caller, &mut stream),
@@ -436,8 +489,11 @@ fn unselected_missing_body_is_not_fetched_and_selected_failures_retry_without_ex
         .open_file_range(
             &mut objects,
             &caller,
-            target(),
-            fact.id(),
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
             &key,
             0..body.content.length(),
         )
@@ -522,7 +578,17 @@ fn sqlite_and_file_objects_reopen_private_version_ranges_for_another_authorized_
     let work = session.kernel().unwrap().open_local_work(&caller).unwrap();
     assert_eq!(session.file_import_ids(&work).unwrap().count(), 0);
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), version, &key, 19..23)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version,
+                proofs: &[],
+            },
+            &key,
+            19..23,
+        )
         .unwrap();
     let mut bytes = Vec::new();
     let mut steps = 0;

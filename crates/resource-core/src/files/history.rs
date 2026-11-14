@@ -10,6 +10,7 @@ use super::directory::EntryLineage;
 use super::{OpenedResourceFact, ResourceMetadata};
 
 mod seal;
+pub(crate) use seal::ValidatedResourcePath;
 pub use seal::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
 
 #[cfg(test)]

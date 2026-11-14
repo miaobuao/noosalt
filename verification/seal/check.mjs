@@ -8,6 +8,8 @@ import * as sealGraph from './graph.mjs';
 import * as chainGraph from './chain-graph.mjs';
 import { modelMutations as chainMutations } from './chain-mutations.mjs';
 import { modelMutations, replaceOnce } from './mutations.mjs';
+import * as readGraph from '../resource-read/graph.mjs';
+import { modelMutations as readMutations } from '../resource-read/mutations.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const inputs = join(root, 'verification/seal');
@@ -44,7 +46,7 @@ function main() {
   const args = process.argv.slice(2);
   assert(args.every((arg) => ['--mutations', '--model-only'].includes(arg)), 'unknown verification option');
   run('graph-parser', process.execPath, ['--test', join(inputs, 'graph.test.mjs'),
-    join(inputs, 'chain-graph.test.mjs')]);
+    join(inputs, 'chain-graph.test.mjs'), join(root, 'verification/resource-read/graph.test.mjs')]);
   const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus']);
   const jar = join(tools.output.trim(), 'tla2tools.jar');
   verifyModel({ module: 'Seal', name: 'tlc', graph: sealGraph, mutations: modelMutations,
@@ -58,13 +60,20 @@ function main() {
     resultIndex: 7, actions: chainGraph.actions, test: 'resource_seal_chain_conformance',
     function: 'replays_tlc_resource_chain_graph', env: 'NOOSALT_RESOURCE_CHAIN_TRACES',
     replayLabel: 'resource-chain', cargoLog: 'resource-chain-rust-conformance' });
+  verifyModel({ module: 'ResourceRead', name: 'resource-read-tlc', graph: readGraph,
+    inputs: join(root, 'verification/resource-read'), facts: 5, mutations: readMutations,
+    trace: 'resource-read-traces.tsv', report: 'resource-read-coverage.json', resultIndex: 8,
+    success: (result) => result === 1 || result === 3,
+    actions: readGraph.actions, test: 'resource_read_conformance',
+    function: 'replays_tlc_resource_read_graph', env: 'NOOSALT_RESOURCE_READ_TRACES',
+    replayLabel: 'resource-read', cargoLog: 'resource-read-rust-conformance' });
   console.log(args.includes('--model-only')
-    ? 'Seal and resource-chain models passed; Rust replay explicitly skipped (--model-only).'
-    : 'Seal and resource-chain safety, bounded progress and Rust trace conformance passed.');
+    ? 'Seal, resource-chain and resource-read models passed; Rust replay explicitly skipped (--model-only).'
+    : 'Seal, resource-chain and resource-read safety, bounded progress and Rust trace conformance passed.');
 
   function verifyModel(model) {
-    const source = readFileSync(join(inputs, `${model.module}.tla`), 'utf8');
-    const config = readFileSync(join(inputs, `${model.module}.cfg`), 'utf8');
+    const source = readFileSync(join(model.inputs ?? inputs, `${model.module}.tla`), 'utf8');
+    const config = readFileSync(join(model.inputs ?? inputs, `${model.module}.cfg`), 'utf8');
 
     function tlc(name, text, failure = false) {
       const directory = join(artifacts, name);
@@ -102,7 +111,8 @@ function main() {
       for (const trace of selected.filter((trace) => trace.length > 1)) {
         const node = trace.at(-1);
         const action = model.actions[node.event[0]];
-        const key = `${action}:${node.event[1]}:${node.observation[model.resultIndex] === 1 ? 'success' : 'rejected'}`;
+        const success = (model.success ?? ((result) => result === 1))(node.observation[model.resultIndex]);
+        const key = `${action}:${node.event[1]}:${success ? 'success' : 'rejected'}`;
         actionOutcomes[key] = (actionOutcomes[key] ?? 0) + 1;
       }
       return { scenario, states: new Set(selected.flat()).size, edges: selected.length - 1,
@@ -112,7 +122,7 @@ function main() {
     });
     assert.equal(scenarios.reduce((sum, scenario) => sum + scenario.states, 0), graph.nodes.size);
     assert.equal(scenarios.reduce((sum, scenario) => sum + scenario.edges, 0), graph.edges.length);
-    const report = { resources: 2, facts: 4, states: graph.nodes.size, edges: graph.edges.length,
+    const report = { resources: 2, facts: model.facts ?? 4, states: graph.nodes.size, edges: graph.edges.length,
       traces: traces.length, transitions, scenarios, coverage, rustReplayed: false,
       detectedModelMutations: [] };
     const reportPath = join(artifacts, model.report);

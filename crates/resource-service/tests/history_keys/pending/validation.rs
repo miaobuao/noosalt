@@ -39,7 +39,7 @@ fn assert_closed(session: &mut ResourceSession<impl Repository>, bob: &Actor, fi
         session
             .kernel()
             .unwrap()
-            .open_read(&caller, DOMAIN, RESOURCE),
+            .open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     assert!(matches!(
@@ -96,6 +96,31 @@ fn complete(session: &mut ResourceSession<impl Repository>, fixture: &Fixture) {
     }
 }
 
+fn resource_proofs(
+    kernel: &resource_core::Kernel,
+    fixture: &Fixture,
+) -> Vec<(DomainControlId, resource_types::seal::ResourceSealProof)> {
+    fixture
+        .transitions
+        .iter()
+        .filter_map(|transition| {
+            let ControlTransition::FinishDomain { control, facts, .. } = transition else {
+                return None;
+            };
+            if kernel
+                .authority(DOMAIN)
+                .unwrap()
+                .is_control_ready(*control)
+                .unwrap()
+            {
+                return None;
+            }
+            let index = seal_index(kernel, facts.iter().map(SignedResourceFact::id).collect());
+            Some((*control, index.prove(RESOURCE)))
+        })
+        .collect()
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn explicit_validation_receipt_breaks_the_old_secret_cycle_without_opening_current_access() {
@@ -142,7 +167,7 @@ fn explicit_validation_receipt_breaks_the_old_secret_cycle_without_opening_curre
             .unwrap()
             .same_secret(&fixture.secret)
     );
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel
             .read_fact(&reader, fixture.candidate.id())
@@ -180,13 +205,8 @@ fn historical_metadata_replays_before_its_policy_seal_without_opening_any_output
     assert_closed(&mut session, &bob, &fixture);
     let kernel = session.kernel().unwrap();
     let caller = alice.caller(kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-    assert_eq!(
-        kernel.read_fact(&reader, fixture.candidate.id()),
-        Err(RuleError::WaitingSeal)
-    );
     assert!(matches!(
-        kernel.file_history(&reader),
+        kernel.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::WaitingSeal)
     ));
     assert!(matches!(
@@ -202,7 +222,7 @@ fn historical_metadata_replays_before_its_policy_seal_without_opening_any_output
     let session = reopen(session);
     let kernel = session.kernel().unwrap();
     let reader = kernel
-        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE)
+        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel
@@ -705,8 +725,11 @@ fn validation_material_cannot_expose_a_fact_while_its_history_grant_is_still_pen
         {
             continue;
         }
+        let proofs = resource_proofs(kernel, &fixture);
         let caller = bob.caller(kernel);
-        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let reader = kernel
+            .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+            .unwrap();
         assert_eq!(
             kernel.read_fact(&reader, fixture.candidate.id()),
             Err(RuleError::NotAuthorized)
@@ -714,11 +737,14 @@ fn validation_material_cannot_expose_a_fact_while_its_history_grant_is_still_pen
         assert!(matches!(
             kernel.open_file_read(
                 &caller,
-                ResourceRef {
-                    domain: DOMAIN,
-                    resource: RESOURCE
-                },
-                fixture.candidate.id()
+                resource_core::FileReadRequest {
+                    target: ResourceRef {
+                        domain: DOMAIN,
+                        resource: RESOURCE
+                    },
+                    version: fixture.candidate.id(),
+                    proofs: &proofs
+                }
             ),
             Err(RuleError::NotAuthorized)
         ));
@@ -729,7 +755,9 @@ fn validation_material_cannot_expose_a_fact_while_its_history_grant_is_still_pen
                 .is_err()
         );
         let caller = alice.caller(kernel);
-        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let reader = kernel
+            .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+            .unwrap();
         assert!(kernel.read_fact(&reader, fixture.candidate.id()).is_ok());
         let caller = bob.caller(kernel);
         let mut objects = support::objects::CountObjects::default();
@@ -738,13 +766,16 @@ fn validation_material_cannot_expose_a_fact_while_its_history_grant_is_still_pen
             session.open_file_range(
                 &mut objects,
                 &caller,
-                ResourceRef {
-                    domain: DOMAIN,
-                    resource: RESOURCE
+                resource_core::FileReadRequest {
+                    target: ResourceRef {
+                        domain: DOMAIN,
+                        resource: RESOURCE
+                    },
+                    version: fixture.candidate.id(),
+                    proofs: &proofs
                 },
-                fixture.candidate.id(),
                 &index,
-                0..1,
+                0..1
             ),
             Err(IntentError::Rule(RuleError::NotAuthorized))
         ));
@@ -757,7 +788,7 @@ fn validation_material_cannot_expose_a_fact_while_its_history_grant_is_still_pen
     let session = reopen(session);
     let kernel = session.kernel().unwrap();
     let caller = bob.caller(kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel
             .read_fact(&reader, fixture.candidate.id())

@@ -39,7 +39,7 @@ impl ResourceHistory {
                 Err(RuleError::InvalidResourceMetadata)
             };
         }
-        let history = self.linear_history(proposal.target.resource, basis)?;
+        let history = self.linear_history(proposal.target.resource, basis.into())?;
         for parent in proposal.parents.as_slice() {
             let previous = self.proposal_source(proposal.target, *parent, &history)?;
             if previous.body().profile != proposal.profile {

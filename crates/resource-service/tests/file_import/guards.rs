@@ -18,7 +18,8 @@ fn import_recovery_is_private_and_never_revives_domain_or_retired_device_qualifi
         session.kernel().unwrap().open_read(
             &bob.caller(session.kernel().unwrap()),
             DOMAIN,
-            RESOURCE
+            RESOURCE,
+            &[]
         ),
         Err(RuleError::NotAuthorized)
     ));
@@ -91,7 +92,7 @@ fn import_recovery_is_private_and_never_revives_domain_or_retired_device_qualifi
     ));
     let current = kernel.authenticate(next_subject, &next).unwrap();
     assert!(matches!(
-        kernel.open_read(&current, DOMAIN, RESOURCE),
+        kernel.open_read(&current, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     let owner = kernel

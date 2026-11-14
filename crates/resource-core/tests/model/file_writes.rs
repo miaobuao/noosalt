@@ -46,7 +46,7 @@ fn file_metadata_proposals_use_one_signed_admission_path() {
     let secret = phase_secret(&kernel, &alice);
     let mut entropy = Entropy(0x90);
     let caller = alice.caller(&kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let create = proposal(vec![], 1);
     let plan = kernel.plan_file_version(&caller, &create).unwrap();
     assert!(plan.fact().is_genesis());
@@ -403,6 +403,6 @@ fn fixed_file_reauthorization_rechecks_sources_binding_and_idempotent_genesis() 
         Err(RuleError::ResourceAlreadyExists)
     ));
     kernel.commit_admission(prepared).unwrap();
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(kernel.file_history(&reader).unwrap().versions().len(), 2);
 }

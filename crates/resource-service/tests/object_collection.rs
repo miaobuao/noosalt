@@ -129,7 +129,14 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     let reader = session
         .kernel()
         .unwrap()
-        .open_file_read(&caller, target(), fact.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     let all = selected(vec![parent.id(), leaf.id()]);
     let stale = session.retention().unwrap().evaluate(&all).unwrap();
@@ -175,7 +182,14 @@ fn cached_graphs_respect_read_leases_protection_and_deleting_without_granting_ac
     let reader = session
         .kernel()
         .unwrap()
-        .open_file_read(&caller, target(), fact.id())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     session
         .protect_objects(root(1, leaf.id()), &mut entropy)

@@ -70,7 +70,7 @@ fn sqlite_pending_metadata_replays_only_a_committed_original_without_destructors
     let session = reopen(session);
     let kernel = session.kernel().unwrap();
     let reader = kernel
-        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE)
+        .open_read(&bob.caller(kernel), DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel
@@ -165,7 +165,10 @@ fn sqlite_material_and_disclosure_replay_only_their_own_committed_transactions(
     if completion {
         let kernel = session.kernel().unwrap();
         let caller = bob.caller(kernel);
-        let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+        let proofs = resource_proofs(kernel, &fixture);
+        let reader = kernel
+            .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+            .unwrap();
         assert_eq!(
             kernel.read_fact(&reader, fixture.candidate.id()).is_ok(),
             committed

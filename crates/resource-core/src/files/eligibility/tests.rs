@@ -23,10 +23,13 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         policies,
         sealed,
     );
-    let basis = evidence.basis();
+    let basis = evidence.basis().into();
     history.eligibility_visits.set(0);
     for _ in 0..100 {
-        assert_eq!(history.qualify_file_version(selected, &basis), Ok(()));
+        assert_eq!(
+            history.qualify_resource_fact(selected, &basis).map(|_| ()),
+            Ok(())
+        );
     }
     assert_eq!(history.eligibility_visits.get(), 200);
 
@@ -39,9 +42,12 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         BTreeSet::from([policy(0)]),
         sealed,
     );
-    let basis = evidence.basis();
+    let basis = evidence.basis().into();
     history.eligibility_visits.set(0);
-    assert_eq!(history.qualify_file_version(selected, &basis), Ok(()));
+    assert_eq!(
+        history.qualify_resource_fact(selected, &basis).map(|_| ()),
+        Ok(())
+    );
     assert_eq!(history.eligibility_visits.get(), 1);
 }
 
@@ -66,12 +72,12 @@ fn exact_qualification_and_ordering_share_phase_genesis_and_causal_closure_rules
         policies,
         sealed,
     );
-    let basis = || evidence.basis();
+    let basis = || evidence.basis().into();
     let ordered = history.linear_history(template.resource, basis()).unwrap();
     assert_eq!(ordered.versions(), [root, legal]);
     for id in [root, excluded, legal, smuggled, descendant, competitor] {
         assert_eq!(
-            history.qualify_file_version(id, &basis()).is_ok(),
+            history.qualify_resource_fact(id, &basis()).is_ok(),
             ordered.versions().contains(&id)
         );
     }
@@ -95,15 +101,17 @@ fn a_verified_resource_basis_cannot_qualify_another_resource_in_the_same_phase()
         BTreeSet::from([first_root]),
     );
     assert_eq!(
-        history.qualify_file_version(first_root, &evidence.basis()),
+        history
+            .qualify_resource_fact(first_root, &evidence.basis().into())
+            .map(|_| ()),
         Ok(())
     );
     assert_eq!(
-        history.qualify_file_version(second_root, &evidence.basis()),
+        history.qualify_resource_fact(second_root, &evidence.basis().into()),
         Err(RuleError::WrongScope)
     );
     assert_eq!(
-        history.ordered_history(second.resource, ResourceKind::File, evidence.basis()),
+        history.ordered_history(second.resource, ResourceKind::File, evidence.basis().into()),
         Err(RuleError::WrongScope)
     );
     assert_eq!(

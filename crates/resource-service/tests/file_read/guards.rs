@@ -24,7 +24,17 @@ fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
     let fact = retain(&mut session, &alice, vec![], body.content, &mut entropy);
     let caller = alice.caller(session.kernel().unwrap());
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..11)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+            &key,
+            0..11,
+        )
         .unwrap();
     assert!(matches!(
         session.read_file_range(&objects, &caller, &mut stream),
@@ -55,7 +65,17 @@ fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
     assert!(matches!(&first, FileReadStep::Fragment(fragment) if fragment.as_bytes() == b"first"));
     drop(stream);
     let mut fresh = session
-        .open_file_range(&mut objects, &current, target(), fact.id(), &key, 5..11)
+        .open_file_range(
+            &mut objects,
+            &current,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+            &key,
+            5..11,
+        )
         .unwrap();
     assert_eq!(drain(session, &objects, &current, &mut fresh).0, b"second");
     session
@@ -85,10 +105,30 @@ fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_p
         let all = selected(&body);
         let stale = session.retention().unwrap().evaluate(&all).unwrap();
         let stream = session
-            .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1)
+            .open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+                0..1,
+            )
             .unwrap();
         let second = session
-            .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 1..2)
+            .open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+                1..2,
+            )
             .unwrap();
         assert!(matches!(
             session.begin_collection(stale, &mut entropy),
@@ -135,7 +175,17 @@ fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_p
             ObjectState::Deleting
         );
         assert!(matches!(
-            session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1),
+            session.open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[]
+                },
+                &key,
+                0..1
+            ),
             Err(IntentError::Retention(RetentionError::ObjectDeleting(_)))
         ));
         assert_eq!(objects.reads.get(), 0);
@@ -167,10 +217,30 @@ fn wrong_subject_namespace_lock_recovery_removal_and_retirement_stop_even_empty_
         let fact = retain(&mut session, &alice, vec![], body.content, &mut entropy);
         let caller = bob.caller(session.kernel().unwrap());
         let mut stream = session
-            .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 1..2)
+            .open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+                1..2,
+            )
             .unwrap();
         let mut empty = session
-            .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..0)
+            .open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+                0..0,
+            )
             .unwrap();
         let other = alice.caller(session.kernel().unwrap());
         assert!(matches!(
@@ -281,12 +351,22 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
     );
     let caller = alice.caller(session.kernel().unwrap());
     assert!(
-        matches!(session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1), Err(IntentError::Retention(RetentionError::MissingObject(id))) if id == body.root.id())
+        matches!(session.open_file_range(&mut objects, &caller, resource_core::FileReadRequest { target: target(), version: fact.id(), proofs: &[] }, &key, 0..1), Err(IntentError::Retention(RetentionError::MissingObject(id))) if id == body.root.id())
     );
     cache(&mut session, &mut objects, &body, &mut entropy);
     objects.inner.fault.set(Some(Fault::RecoveryBarrier));
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[]
+            },
+            &key,
+            0..1
+        ),
         Err(IntentError::Repository(RepositoryError::Unavailable))
     ));
     assert_eq!(
@@ -302,7 +382,17 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
     let recoveries = objects.recoveries;
     for range in [Range { start: 2, end: 1 }, 0..8, u64::MAX..u64::MAX] {
         assert!(matches!(
-            session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, range),
+            session.open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[]
+                },
+                &key,
+                range
+            ),
             Err(IntentError::Object(ObjectError::InvalidRange))
         ));
     }
@@ -311,14 +401,34 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
         [2; 32],
     );
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), fact.id(), &foreign, 0..1),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[]
+            },
+            &foreign,
+            0..1
+        ),
         Err(IntentError::Rule(RuleError::Crypto(
             resource_crypto::CryptoError::DomainMismatch
         )))
     ));
     objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[]
+            },
+            &key,
+            0..1
+        ),
         Err(IntentError::InvalidStore)
     ));
     objects.inner.namespace = None;
@@ -327,7 +437,17 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
     let reads = objects.reads.get();
     for range in [0..0, 0..1] {
         assert!(matches!(
-            session.open_file_range(&mut objects, &caller, target(), fact.id(), &wrong, range),
+            session.open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[]
+                },
+                &wrong,
+                range
+            ),
             Err(IntentError::Rule(RuleError::Crypto(
                 resource_crypto::CryptoError::IndexCommitmentMismatch
             )))
@@ -384,20 +504,50 @@ fn unsealed_closed_phase_metadata_cannot_open_body_reads_or_acquire_a_version_le
     let caller = bob.caller(session.kernel().unwrap());
     let recoveries = objects.recoveries;
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), first.id(), &key, 0..1),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[]
+            },
+            &key,
+            0..1
+        ),
         Err(IntentError::Rule(RuleError::NotAuthorized))
     ));
     assert_eq!(objects.recoveries, recoveries);
     assert_eq!(objects.reads.get(), 0);
     grant_history(&mut session, &alice, &manager, &bob, first.body().policy);
     assert!(matches!(
-        session.open_file_range(&mut objects, &caller, target(), unsealed.id(), &key, 0..1),
+        session.open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: unsealed.id(),
+                proofs: &[]
+            },
+            &key,
+            0..1
+        ),
         Err(IntentError::Rule(RuleError::ClosedPhase))
     ));
     assert_eq!(objects.recoveries, recoveries);
     assert_eq!(objects.reads.get(), 0);
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), first.id(), &key, 0..1)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: first.id(),
+                proofs: &[],
+            },
+            &key,
+            0..1,
+        )
         .unwrap();
     assert_eq!(drain(&session, &objects, &caller, &mut stream).0, b"c");
     session
@@ -437,7 +587,17 @@ fn uncertain_narrowing_closes_reads_and_recovery_never_revives_old_streams() {
         let fact = retain(&mut session, &alice, vec![], body.content, &mut entropy);
         let caller = bob.caller(session.kernel().unwrap());
         let mut stream = session
-            .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1)
+            .open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+                0..1,
+            )
             .unwrap();
         assert!(matches!(
             session.read_file_range(&objects, &caller, &mut stream),
@@ -484,7 +644,17 @@ fn uncertain_narrowing_closes_reads_and_recovery_never_revives_old_streams() {
             Err(IntentError::Rule(RuleError::StaleGeneration))
         );
         assert!(matches!(
-            session.open_file_range(&mut objects, &caller, target(), fact.id(), &key, 0..1),
+            session.open_file_range(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[]
+                },
+                &key,
+                0..1
+            ),
             Err(IntentError::Rule(RuleError::NotAuthorized))
         ));
     }

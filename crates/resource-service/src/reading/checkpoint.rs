@@ -1,10 +1,11 @@
 use resource_core::objects::{FileRangeReader, RangeReadCheckpoint};
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::{Caller, RuleError, Subject};
+use resource_core::{Caller, FileReadRequest, RuleError, Subject};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::local::{EncryptedLocalRecordV1, LocalRecordPurpose};
-use resource_types::{FactId, ResourceRef};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{DomainControlId, FactId, ResourceRef};
 
 use super::FileReadStream;
 use crate::{FileContentRef, IntentError, ResourceSession};
@@ -104,6 +105,7 @@ impl<R: Repository> ResourceSession<R> {
         objects: &mut impl ObjectRepository,
         caller: &Caller,
         checkpoint: FileReadCheckpoint,
+        proofs: &[(DomainControlId, ResourceSealProof)],
         index: &'a DomainIndexKey,
     ) -> Result<FileReadStream<'a>, IntentError> {
         let (kernel, store) = self.parts()?;
@@ -116,7 +118,14 @@ impl<R: Repository> ResourceSession<R> {
         if subject != progress.subject {
             return Err(RuleError::WrongSubject.into());
         }
-        let version = kernel.open_file_read(caller, progress.target, progress.version)?;
+        let version = kernel.open_file_read(
+            caller,
+            FileReadRequest {
+                target: progress.target,
+                version: progress.version,
+                proofs,
+            },
+        )?;
         let expected = &kernel.read_file_version(&version)?.content;
         let supplied = FileContentRef::new(std::sync::Arc::clone(progress.reader.source()))?;
         if *expected != supplied {

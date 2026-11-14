@@ -45,7 +45,7 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
     );
     apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     let caller = alice.caller(&kernel);
-    let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let old = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     kernel.add_identity(bob.identity()).unwrap();
     assert_eq!(
         kernel.read_fact(&old, fact.id()),
@@ -53,13 +53,13 @@ fn late_identity_arrival_invalidates_handles_but_duplicate_evidence_does_not() {
     );
 
     let change = enrollment(&bob, bob.genesis.id(), 70);
-    let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let old = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let control = kernel.observe_user(&change).unwrap();
     assert_eq!(
         kernel.read_fact(&old, fact.id()),
         Err(RuleError::StaleGeneration)
     );
-    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(kernel.observe_user(&change), Ok(control));
     apply_sealed_domain(&mut kernel, &grant, &grant_seal);
     assert_eq!(
@@ -92,6 +92,7 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
     let caller = alice.caller(&kernel);
     let fact = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&fact).unwrap();
+    let removal_seal = seal_facts(&[&fact]);
     let remove = domain_record(
         &kernel,
         &alice,
@@ -101,11 +102,14 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
             user: bob.user,
             role: None,
         },
-        vec![],
+        vec![fact.id()],
         2,
     );
     let pending = kernel.observe_domain(DOMAIN, &remove).unwrap();
-    let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let proofs = [(pending, removal_seal.prove(RESOURCE))];
+    let old = kernel
+        .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+        .unwrap();
     let first = kernel
         .observe_user(&enrollment(&bob, bob.genesis.id(), 70))
         .unwrap();
@@ -114,14 +118,10 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         Err(RuleError::StaleGeneration)
     );
     kernel
-        .finish_domain(
-            DOMAIN,
-            pending,
-            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
-        )
+        .finish_domain(DOMAIN, pending, &removal_seal)
         .unwrap();
 
-    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let second = kernel.observe_user(&enrollment(&bob, first, 80)).unwrap();
     assert_eq!(kernel.read_fact(&fresh, fact.id()), Ok(&fact));
     let regrant = domain_record(
@@ -137,7 +137,13 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         3,
     );
     let pending = kernel.observe_domain(DOMAIN, &regrant).unwrap();
-    let old = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let proofs = [(
+        pending,
+        resource_types::seal::HistorySealIndex::empty(DOMAIN).prove(RESOURCE),
+    )];
+    let old = kernel
+        .open_read(&caller, DOMAIN, RESOURCE, &proofs)
+        .unwrap();
     kernel.observe_user(&enrollment(&bob, second, 90)).unwrap();
     assert_eq!(
         kernel.read_fact(&old, fact.id()),
@@ -152,7 +158,7 @@ fn pending_removal_keeps_identity_dependencies_until_completion_and_regrant_rebi
         .unwrap();
     assert!(
         kernel
-            .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE)
+            .open_read(&bob.caller(&kernel), DOMAIN, RESOURCE, &[])
             .is_ok()
     );
 }
@@ -192,7 +198,7 @@ fn domain_recovery_removes_dependencies_from_discarded_fork_members() {
     let caller = alice.caller(&kernel);
     let fact = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&fact).unwrap();
-    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let fresh = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     for actor in [&bob, &carol] {
         kernel
             .observe_user(&enrollment(actor, actor.genesis.id(), 70))

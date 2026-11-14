@@ -726,6 +726,7 @@ fn an_early_pending_removal_retains_only_its_unfinished_identity_dependency() {
     remote.retain_history_candidate(&fact).unwrap();
     local.retain_history_candidate(&fact).unwrap();
     let mut removal = None;
+    let mut proofs = Vec::new();
     for (nonce, user, role) in [
         (3, bob.user, None),
         (4, carol.user, Some(Role::Viewer)),
@@ -740,12 +741,18 @@ fn an_early_pending_removal_retains_only_its_unfinished_identity_dependency() {
             nonce,
         );
         let id = local.observe_domain(DOMAIN, &record).unwrap();
+        let index = if nonce == 3 {
+            seal_facts(&[&fact])
+        } else {
+            resource_types::seal::HistorySealIndex::empty(DOMAIN)
+        };
+        proofs.push((id, index.prove(RESOURCE)));
         if nonce == 3 {
             removal = Some(id);
         }
     }
     let caller = alice.caller(&local);
-    let reader = local.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = local.open_read(&caller, DOMAIN, RESOURCE, &proofs).unwrap();
     let device = DeviceSigningKey::generate(&mut Entropy(100)).unwrap();
     let enrolled = local
         .observe_user(&user_record(
@@ -766,7 +773,9 @@ fn an_early_pending_removal_retains_only_its_unfinished_identity_dependency() {
     local
         .finish_domain(DOMAIN, removal.unwrap(), &seal_facts(&[&fact]))
         .unwrap();
-    let reader = local.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = local
+        .open_read(&caller, DOMAIN, RESOURCE, &proofs[1..])
+        .unwrap();
     let device = DeviceSigningKey::generate(&mut Entropy(102)).unwrap();
     local
         .observe_user(&user_record(

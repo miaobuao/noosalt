@@ -5,22 +5,20 @@ use resource_crypto::{
 };
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
 use resource_types::seal::HistorySealIndex;
-use resource_types::{
-    AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, UserControlId, UserId,
-};
+use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserControlId, UserId};
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
-use crate::files::{
-    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistory, ValidatedResourceFact,
-};
+use crate::files::{OpenedResourceFact, ResourceHistory, ValidatedResourceFact};
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
 mod keys;
 pub use keys::{DomainIndexHandle, KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
 mod files;
-pub use files::{FileReadHandle, FileWritePlan};
+pub use files::{FileReadHandle, FileReadRequest, FileWritePlan};
+mod reading;
+pub use reading::ReadHandle;
 mod work;
 pub use work::{LocalWorkHandle, WorkDisposition};
 mod control;
@@ -53,14 +51,6 @@ impl Caller {
     pub fn subject(&self) -> Subject {
         self.subject
     }
-}
-
-pub struct ReadHandle {
-    caller: Subject,
-    instance: [u8; 32],
-    domain: AccessDomainId,
-    resource: ResourceId,
-    generations: Generations,
 }
 
 /// Preparation is isolated. Commit rechecks qualification and all generations.
@@ -403,83 +393,6 @@ impl Kernel {
         let id = prepared.fact().id();
         self.files.retain(prepared.validated);
         Ok(id)
-    }
-
-    pub fn open_read(
-        &self,
-        caller: &Caller,
-        domain: AccessDomainId,
-        resource: ResourceId,
-    ) -> Result<ReadHandle, RuleError> {
-        self.check_caller(caller)?;
-        self.authority(domain)?.can_read(caller.subject.user)?;
-        Ok(ReadHandle {
-            caller: caller.subject,
-            instance: self.instance,
-            domain,
-            resource,
-            generations: self.generations(domain)?,
-        })
-    }
-
-    /// Each controlled output fragment must revalidate this handle.
-    pub fn read_fact(
-        &self,
-        handle: &ReadHandle,
-        id: FactId,
-    ) -> Result<&OpenedResourceFact, RuleError> {
-        let authority = self.check_read_handle(handle)?;
-        let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
-        if fact.body().domain != handle.domain || fact.body().resource != handle.resource {
-            return Err(RuleError::WrongScope);
-        }
-        authority.can_read_source(handle.caller.user, fact.body().policy)?;
-        Ok(fact)
-    }
-
-    /// Returns a resource-scoped ordering under settled control. Read each
-    /// selected fact through the handle again; the snapshot is not a capability.
-    pub fn file_history(&self, handle: &ReadHandle) -> Result<LinearFileHistory, RuleError> {
-        Ok(LinearFileHistory::new(
-            self.readable_history(handle, ResourceKind::File)?,
-        ))
-    }
-
-    /// Lists one directory without following references or granting access to
-    /// its targets. Removed entries remain represented for explicit recovery.
-    pub fn directory_view(&self, handle: &ReadHandle) -> Result<DirectoryView, RuleError> {
-        let history = self.readable_history(handle, ResourceKind::Directory)?;
-        Ok(self.files.directory_view(history))
-    }
-
-    fn readable_history(
-        &self,
-        handle: &ReadHandle,
-        kind: ResourceKind,
-    ) -> Result<Vec<FactId>, RuleError> {
-        let authority = self.check_read_handle(handle)?;
-        let history = self.files.ordered_history(
-            handle.resource,
-            kind,
-            authority.seal_basis(authority.current_control()?, handle.resource)?,
-        )?;
-        // Check every contributing fact, including directory removals. Hiding
-        // an unreadable operation would fabricate a different resource state.
-        for id in &history {
-            authority.can_read_source(
-                handle.caller.user,
-                self.files.fact(*id).unwrap().body().policy,
-            )?;
-        }
-        Ok(history)
-    }
-
-    fn check_read_handle(&self, handle: &ReadHandle) -> Result<&Authority, RuleError> {
-        self.check_generations(handle.instance, handle.domain, &handle.generations)?;
-        self.current_subject(handle.caller)?;
-        let authority = self.authority(handle.domain)?;
-        authority.can_read(handle.caller.user)?;
-        Ok(authority)
     }
 
     fn current_subject(&self, subject: Subject) -> Result<VerifiedDevice, RuleError> {

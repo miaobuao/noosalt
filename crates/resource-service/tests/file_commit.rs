@@ -290,7 +290,7 @@ fn linux_file_objects_and_sqlite_recover_the_exact_guarded_metadata_and_private_
     let read = session
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     let fact = session
         .kernel()

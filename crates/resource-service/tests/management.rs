@@ -437,7 +437,12 @@ fn domain_issuance_persists_deny_barriers_but_does_not_complete_a_missing_seal_o
     let reader = session
         .kernel()
         .unwrap()
-        .open_read(&bob.caller(session.kernel().unwrap()), DOMAIN, RESOURCE)
+        .open_read(
+            &bob.caller(session.kernel().unwrap()),
+            DOMAIN,
+            RESOURCE,
+            &[],
+        )
         .unwrap();
     let request = domain_request(
         &session,

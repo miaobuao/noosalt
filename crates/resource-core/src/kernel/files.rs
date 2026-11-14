@@ -2,14 +2,25 @@ use std::sync::Arc;
 
 use resource_crypto::{DeviceSigner, EntropySource, PhaseSecret};
 use resource_types::fact::FactContextV1;
-use resource_types::{FactId, ResourceKind, ResourceRef};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{DomainControlId, FactId, ResourceKind, ResourceRef};
 
 use crate::files::{
     FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceMetadata,
 };
-use crate::{Caller, Kernel, PreparedAdmission, ReadHandle, RuleError, Subject};
+use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
 
 use super::Generations;
+use super::reading::ReadQualification;
+
+/// Exact version and untrusted metadata evidence. This data carries no member,
+/// source-disclosure, body-availability or runtime qualification credential.
+#[derive(Clone, Copy)]
+pub struct FileReadRequest<'a> {
+    pub target: ResourceRef,
+    pub version: FactId,
+    pub proofs: &'a [(DomainControlId, ResourceSealProof)],
+}
 
 /// A fixed, authorized metadata proposal. Keeping this plan across retries
 /// preserves the observed base; it proves no body/key availability or durability.
@@ -36,7 +47,7 @@ impl FileWritePlan {
 /// }
 /// ```
 pub struct FileReadHandle {
-    read: ReadHandle,
+    read: ReadQualification,
     version: FactId,
     // Keeping the old allocation alive prevents address reuse from reviving it.
     binding: Arc<()>,
@@ -65,26 +76,27 @@ impl Kernel {
     pub fn open_file_read(
         &self,
         caller: &Caller,
-        target: ResourceRef,
-        version: FactId,
+        request: FileReadRequest<'_>,
     ) -> Result<FileReadHandle, RuleError> {
-        let read = self.open_read(caller, target.domain, target.resource)?;
+        let FileReadRequest {
+            target,
+            version,
+            proofs,
+        } = request;
+        let read = self.open_read(caller, target.domain, target.resource, proofs)?;
         let fact = self.read_fact(&read, version)?;
         if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);
         }
-        let authority = self.authority(target.domain)?;
-        self.files.qualify_file_version(
-            version,
-            &authority.seal_basis(authority.current_control()?, target.resource)?,
-        )?;
         let binding = self
             .files
             .binding_revision(target.domain, target.resource)
             .ok_or(RuleError::MissingFact(version))?
             .clone();
         Ok(FileReadHandle {
-            read,
+            // A fixed version needs only the compact invalidation guard after
+            // qualification, not a retained copy of its entire proof prefix.
+            read: read.into_qualification(),
             version,
             binding,
         })
@@ -94,7 +106,7 @@ impl Kernel {
     /// checks the same control/identity generations and resource binding marker,
     /// without scanning members, grants or reordering file history.
     pub fn read_file_version(&self, handle: &FileReadHandle) -> Result<&FileVersion, RuleError> {
-        self.check_read_handle(&handle.read)?;
+        self.check_read_qualification(&handle.read)?;
         if !self
             .files
             .binding_revision(handle.read.domain, handle.read.resource)

@@ -1,8 +1,8 @@
 use std::ops::Range;
 
-use resource_core::Caller;
 use resource_core::objects::{FileRangeFragment, FileRangeReader, ObjectError};
 use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::{Caller, FileReadRequest};
 use resource_crypto::DomainIndexKey;
 use resource_types::{FactId, ObjectId, ResourceRef};
 
@@ -64,13 +64,13 @@ impl<R: Repository> ResourceSession<R> {
         &mut self,
         objects: &mut impl ObjectRepository,
         caller: &Caller,
-        target: ResourceRef,
-        version: FactId,
+        request: FileReadRequest<'_>,
         index: &'a DomainIndexKey,
         range: Range<u64>,
     ) -> Result<FileReadStream<'a>, IntentError> {
         let kernel = self.kernel()?;
-        let version = kernel.open_file_read(caller, target, version)?;
+        let target = request.target;
+        let version = kernel.open_file_read(caller, request)?;
         let content = &kernel.read_file_version(&version)?.content;
         kernel.check_domain_index_key(target.domain, index)?;
         let reader = FileRangeReader::new(content.clone().into_root(), index, range)?;

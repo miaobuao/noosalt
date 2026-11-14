@@ -36,7 +36,14 @@ fn edit_submission_recovers_the_same_operation_and_never_rebases_on_an_ordinary_
     let source = session
         .kernel()
         .unwrap()
-        .open_file_read(&caller, target(), base)
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: base,
+                proofs: &[],
+            },
+        )
         .unwrap();
     let content = session
         .kernel()
@@ -160,14 +167,24 @@ fn edit_submission_recovers_the_same_operation_and_never_rebases_on_an_ordinary_
     let handle = session
         .kernel()
         .unwrap()
-        .open_file_read(&caller, target(), committed.metadata.unwrap())
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: committed.metadata.unwrap(),
+                proofs: &[],
+            },
+        )
         .unwrap();
     let mut stream = session
         .open_file_range(
             &mut objects,
             &caller,
-            target(),
-            handle.version(),
+            resource_core::FileReadRequest {
+                target: target(),
+                version: handle.version(),
+                proofs: &[],
+            },
             &retried.index,
             0..version.content.length(),
         )

@@ -86,7 +86,7 @@ impl CommittedFile {
         assert_eq!(files.observe(session, caller, OPERATION)?, self.status);
         let metadata = session
             .kernel()?
-            .open_read(caller, TARGET.domain, TARGET.resource)?;
+            .open_read(caller, TARGET.domain, TARGET.resource, &[])?;
         assert_eq!(
             session
                 .kernel()?
@@ -106,8 +106,11 @@ impl CommittedFile {
         let mut stream = session.open_file_range(
             objects,
             caller,
-            TARGET,
-            self.original.id(),
+            resource_core::FileReadRequest {
+                target: TARGET,
+                version: self.original.id(),
+                proofs: &[],
+            },
             &index,
             0..CONTENT.len() as u64,
         )?;

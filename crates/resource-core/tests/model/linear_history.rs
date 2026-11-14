@@ -65,7 +65,7 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
             make_ready(&mut kernel, &alice, &manager, vec![]);
             kernel.retain_history_candidate(&a).unwrap();
             let caller = alice.caller(&kernel);
-            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+            let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
             let mut waiting = Vec::new();
             for event in order {
                 waiting.push(suffix[event]);
@@ -94,11 +94,14 @@ fn ready_versions_not_branch_depth_determine_order_in_every_delivery_permutation
                 let selected = kernel
                     .open_file_read(
                         &caller,
-                        ResourceRef {
-                            domain: DOMAIN,
-                            resource: RESOURCE,
+                        resource_core::FileReadRequest {
+                            target: ResourceRef {
+                                domain: DOMAIN,
+                                resource: RESOURCE,
+                            },
+                            version: fact.id(),
+                            proofs: &[],
                         },
-                        fact.id(),
                     )
                     .unwrap();
                 assert_eq!(kernel.read_file_version(&selected), Ok(file_version(fact)));
@@ -117,7 +120,7 @@ fn saves_and_restores_follow_the_current_version_without_rewriting_history() {
     let caller = alice.caller(&kernel);
     let a = file(&kernel, &alice, vec![], 1);
     kernel.retain_history_candidate(&a).unwrap();
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let first = file(&kernel, &alice, vec![a.id()], 2);
     let second = file(&kernel, &alice, vec![a.id()], 3);
     let (low, high) = if first.id() < second.id() {
@@ -222,20 +225,20 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
     let private = seal_fact(&kernel, &bob, private, &bob.device);
     kernel.retain_history_candidate(&private).unwrap();
     let private_reader = kernel
-        .open_read(&bob.caller(&kernel), private_domain, RESOURCE)
+        .open_read(&bob.caller(&kernel), private_domain, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel.file_history(&private_reader).unwrap().versions(),
         [private.id()]
     );
     assert!(matches!(
-        kernel.open_read(&caller, private_domain, RESOURCE),
+        kernel.open_read(&caller, private_domain, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
 
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let other_reader = kernel
-        .open_read(&caller, DOMAIN, other.body().resource)
+        .open_read(&caller, DOMAIN, other.body().resource, &[])
         .unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
@@ -263,13 +266,18 @@ fn content_ordering_does_not_choose_security_bindings_or_mix_resources() {
         1,
     );
     apply_sealed_domain(&mut kernel, &seal, &seal_seal);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
         [first.id()]
     );
     assert_eq!(
-        kernel.read_fact(&reader, competing.id()).unwrap(),
-        &competing
+        kernel.read_fact(&reader, competing.id()),
+        Err(RuleError::ClosedPhase)
+    );
+    assert!(
+        kernel
+            .history_seal_index(DOMAIN, &CanonicalSet::new(vec![competing.id()]))
+            .is_ok()
     );
 }

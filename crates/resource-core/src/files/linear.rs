@@ -2,10 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use resource_types::{FactId, ResourceId, ResourceKind};
 
+use super::{ResourceHistory, ResourceHistoryBasis};
 use crate::RuleError;
-use crate::authority::SealBasis;
-
-use super::ResourceHistory;
 
 /// A snapshot of eligible versions, oldest to current in deterministic causal
 /// order. Among versions whose parents are all emitted, the smallest raw
@@ -37,7 +35,7 @@ impl ResourceHistory {
     pub(crate) fn linear_history(
         &self,
         resource: ResourceId,
-        basis: SealBasis<'_>,
+        basis: ResourceHistoryBasis<'_>,
     ) -> Result<LinearFileHistory, RuleError> {
         Ok(LinearFileHistory::new(self.ordered_history(
             resource,
@@ -50,7 +48,7 @@ impl ResourceHistory {
         &self,
         resource: ResourceId,
         kind: ResourceKind,
-        basis: SealBasis<'_>,
+        basis: ResourceHistoryBasis<'_>,
     ) -> Result<Vec<FactId>, RuleError> {
         if resource != basis.resource {
             return Err(RuleError::WrongScope);

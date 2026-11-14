@@ -73,8 +73,8 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
     kernel.recover_domain(&recovery).unwrap();
 
     let caller = alice.caller(&kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-    let other_reader = kernel.open_read(&caller, DOMAIN, other).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
+    let other_reader = kernel.open_read(&caller, DOMAIN, other, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
         [first.id(), first_next.id()]
@@ -90,24 +90,27 @@ fn missing_resource_metadata_and_discarded_fork_confirmations_never_enter_a_trus
             .is_confirmed(second_next.id())
     );
     assert_eq!(
-        kernel.read_fact(&other_reader, second_next.id()).unwrap(),
-        &second_next
+        kernel.read_fact(&other_reader, second_next.id()),
+        Err(RuleError::ClosedPhase)
     );
     assert!(matches!(
         kernel.open_file_read(
             &caller,
-            ResourceRef {
-                domain: DOMAIN,
-                resource: other
-            },
-            second_next.id(),
+            resource_core::FileReadRequest {
+                target: ResourceRef {
+                    domain: DOMAIN,
+                    resource: other
+                },
+                version: second_next.id(),
+                proofs: &[]
+            }
         ),
         Err(RuleError::ClosedPhase)
     ));
 
     make_ready(&mut kernel, &alice, &fresh, vec![]);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-    let other_reader = kernel.open_read(&caller, DOMAIN, other).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
+    let other_reader = kernel.open_read(&caller, DOMAIN, other, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
         [first.id(), first_next.id()]

@@ -92,7 +92,7 @@ fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_
     let read = session
         .kernel()
         .unwrap()
-        .open_read(&reader, DOMAIN, RESOURCE)
+        .open_read(&reader, DOMAIN, RESOURCE, &[])
         .unwrap();
     let fact = session
         .kernel()

@@ -405,7 +405,11 @@ impl Replay {
             i64::from(authority.can_read(member.subject().user).is_ok()),
             i64::from(authority.can_edit(owner.subject().user).is_ok()),
             i64::from(self.kernel.open_key_publication(&owner, DOMAIN).is_ok()),
-            i64::from(self.kernel.open_read(&member, DOMAIN, RESOURCE).is_ok()),
+            i64::from(
+                self.kernel
+                    .open_read(&member, DOMAIN, RESOURCE, &[])
+                    .is_ok(),
+            ),
             i64::from(
                 self.kernel
                     .historical_phase_secret_source(DOMAIN, case.control(0))

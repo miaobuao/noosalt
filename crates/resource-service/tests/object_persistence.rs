@@ -297,7 +297,7 @@ fn a_host_lock_during_uncertain_storage_is_not_undone_by_late_recovery() {
         session
             .kernel()
             .unwrap()
-            .open_read(&caller, DOMAIN, RESOURCE),
+            .open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(resource_core::RuleError::Locked)
     ));
     let fresh = session.unlock(alice.subject, &alice.device).unwrap();
@@ -305,7 +305,7 @@ fn a_host_lock_during_uncertain_storage_is_not_undone_by_late_recovery() {
         session
             .kernel()
             .unwrap()
-            .open_read(&fresh, DOMAIN, RESOURCE)
+            .open_read(&fresh, DOMAIN, RESOURCE, &[])
             .is_ok()
     );
 }

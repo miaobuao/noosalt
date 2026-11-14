@@ -558,7 +558,7 @@ fn private_work_survives_revocation_and_retirement_without_restoring_shared_acce
     ));
     let fresh_device = kernel.authenticate(next_subject, &next).unwrap();
     assert!(matches!(
-        kernel.open_read(&fresh_device, DOMAIN, RESOURCE),
+        kernel.open_read(&fresh_device, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     let owner = kernel

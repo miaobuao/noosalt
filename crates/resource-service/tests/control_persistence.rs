@@ -64,7 +64,7 @@ fn pending_controls_restore_deny_barriers_without_finishing_missing_seals_or_gra
     );
     let kernel = session.kernel().unwrap();
     let caller = bob.caller(kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     let missing = FactId::from_object_id(ObjectId::from_bytes([0x91; 32]));
     let record = domain_record(
         kernel,
@@ -237,11 +237,11 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
     ));
     let caller = kernel.authenticate(subject, &device).unwrap();
     assert!(matches!(
-        kernel.open_read(&caller, DOMAIN, RESOURCE),
+        kernel.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     let caller = alice.caller(kernel);
-    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE).unwrap();
+    let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&reader).unwrap().versions(),
         [first.id(), second.id()]
@@ -392,7 +392,7 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
     let session = reopen(session, 0xb0);
     let kernel = session.kernel().unwrap();
     let caller = kernel.authenticate(subject, &device).unwrap();
-    assert!(kernel.open_read(&caller, DOMAIN, RESOURCE).is_ok());
+    assert!(kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).is_ok());
     assert!(matches!(
         kernel.open_current_phase_secret(&caller, DOMAIN, &alice.receiving),
         Err(RuleError::WaitingKeys)
@@ -527,7 +527,7 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
         let old_reader = session
             .kernel()
             .unwrap()
-            .open_read(&caller, DOMAIN, RESOURCE)
+            .open_read(&caller, DOMAIN, RESOURCE, &[])
             .unwrap();
         let operation = OperationId::from_bytes([0x81; 32]);
         let mut service = service();

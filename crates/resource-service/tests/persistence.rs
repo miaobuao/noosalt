@@ -116,7 +116,7 @@ fn registration_and_planning_acknowledge_only_committed_state_and_reconcile_lost
             let reader = kernel
                 .kernel()
                 .unwrap()
-                .open_read(&caller, DOMAIN, RESOURCE)
+                .open_read(&caller, DOMAIN, RESOURCE, &[])
                 .unwrap();
             assert!(
                 kernel
@@ -221,7 +221,7 @@ fn restored_fixed_proposals_never_rebase_and_reauthorization_is_exact_and_genera
     let reader = fresh_kernel
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         fresh_kernel

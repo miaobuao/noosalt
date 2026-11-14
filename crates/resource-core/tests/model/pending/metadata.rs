@@ -67,13 +67,8 @@ fn pending_policy_evidence_validates_authors_and_metadata_without_completing_ser
     ));
 
     let caller = alice.caller(&local);
-    let reader = local.open_read(&caller, DOMAIN, RESOURCE).unwrap();
-    assert_eq!(
-        local.read_fact(&reader, member_fact.id()),
-        Err(RuleError::WaitingSeal)
-    );
     assert!(matches!(
-        local.file_history(&reader),
+        local.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::WaitingSeal)
     ));
     assert!(matches!(
@@ -82,7 +77,7 @@ fn pending_policy_evidence_validates_authors_and_metadata_without_completing_ser
     ));
     let caller = bob.caller(&local);
     assert!(matches!(
-        local.open_read(&caller, DOMAIN, RESOURCE),
+        local.open_read(&caller, DOMAIN, RESOURCE, &[]),
         Err(RuleError::NotAuthorized)
     ));
     assert!(matches!(

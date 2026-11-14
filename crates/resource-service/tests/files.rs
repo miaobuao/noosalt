@@ -72,7 +72,7 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let reader = kernel
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel
@@ -152,7 +152,7 @@ fn restore_retries_never_select_a_new_parent_after_late_metadata_or_admission() 
     let reader = kernel
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     let history = kernel.kernel().unwrap().file_history(&reader).unwrap();
     assert_eq!(history.versions().len(), 4);
@@ -220,7 +220,7 @@ fn service_resolves_explicit_save_bases_and_restoration_without_rewriting_histor
     let reader = kernel
         .kernel()
         .unwrap()
-        .open_read(&caller, DOMAIN, RESOURCE)
+        .open_read(&caller, DOMAIN, RESOURCE, &[])
         .unwrap();
     assert_eq!(
         kernel

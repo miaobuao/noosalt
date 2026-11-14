@@ -41,7 +41,17 @@ fn suspended_reads_release_leases_and_resume_exact_progress_without_rereading_mi
     );
     let caller = alice.caller(session.kernel().unwrap());
     let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), fact.id(), &key, 1..4)
+        .open_file_range(
+            &mut objects,
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: fact.id(),
+                proofs: &[],
+            },
+            &key,
+            1..4,
+        )
         .unwrap();
     assert!(
         matches!(session.read_file_range(&objects, &caller, &mut stream), Ok(FileReadStep::Progress(id)) if id == body.root.id())
@@ -76,7 +86,7 @@ fn suspended_reads_release_leases_and_resume_exact_progress_without_rereading_mi
         );
         let encoded = Zeroizing::new(state.to_canonical_bytes());
         stream = session
-            .resume_file_range(&mut objects, &caller, restore(&encoded), &key)
+            .resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key)
             .unwrap();
         assert_eq!(stream.target(), target());
         assert_eq!(stream.version(), fact.id());
@@ -109,12 +119,12 @@ fn suspended_reads_release_leases_and_resume_exact_progress_without_rereading_mi
     session.recover(&mut entropy).unwrap();
     let reads = objects.reads.get();
     assert!(matches!(
-        session.resume_file_range(&mut objects, &caller, restore(&completed), &key),
+        session.resume_file_range(&mut objects, &caller, restore(&completed), &[], &key),
         Err(IntentError::Rule(RuleError::StaleGeneration))
     ));
     let fresh = alice.caller(session.kernel().unwrap());
     let mut stream = session
-        .resume_file_range(&mut objects, &fresh, restore(&completed), &key)
+        .resume_file_range(&mut objects, &fresh, restore(&completed), &[], &key)
         .unwrap();
     assert!(matches!(
         session.read_file_range(&objects, &fresh, &mut stream),
@@ -127,7 +137,7 @@ fn suspended_reads_release_leases_and_resume_exact_progress_without_rereading_mi
     assert_eq!(plan.objects().len(), 4);
     session.begin_collection(plan, &mut entropy).unwrap();
     assert!(matches!(
-        session.resume_file_range(&mut objects, &fresh, restore(&completed), &key),
+        session.resume_file_range(&mut objects, &fresh, restore(&completed), &[], &key),
         Err(IntentError::Retention(RetentionError::ObjectDeleting(_)))
     ));
     assert_eq!(objects.reads.get(), reads);
@@ -169,8 +179,11 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
             .open_file_range(
                 &mut objects,
                 &caller,
-                target(),
-                fact.id(),
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
                 &key,
                 range.clone(),
             )
@@ -191,7 +204,7 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         let reads = objects.reads.get();
         let recoveries = objects.recoveries;
         assert!(matches!(
-            session.resume_file_range(&mut objects, &other, restore(&encoded), &key),
+            session.resume_file_range(&mut objects, &other, restore(&encoded), &[], &key),
             Err(IntentError::Rule(RuleError::WrongSubject))
         ));
         for foreign in [false, true] {
@@ -204,14 +217,14 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
                 [99; 32],
             );
             assert!(
-                matches!(session.resume_file_range(&mut objects, &caller, restore(&encoded), &wrong), Err(IntentError::Rule(RuleError::Crypto(error))) if error == if foreign { CryptoError::DomainMismatch } else { CryptoError::IndexCommitmentMismatch })
+                matches!(session.resume_file_range(&mut objects, &caller, restore(&encoded), &[], &wrong), Err(IntentError::Rule(RuleError::Crypto(error))) if error == if foreign { CryptoError::DomainMismatch } else { CryptoError::IndexCommitmentMismatch })
             );
         }
         for offset in [6, encoded.len() - 1] {
             let mut changed = Zeroizing::new(encoded.to_vec());
             changed[offset] ^= 1;
             assert!(matches!(
-                session.resume_file_range(&mut objects, &caller, restore(&changed), &key),
+                session.resume_file_range(&mut objects, &caller, restore(&changed), &[], &key),
                 Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
             ));
         }
@@ -234,7 +247,13 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         SchemaVersion.encode(&mut encoder);
         record.encode(&mut encoder);
         assert!(matches!(
-            session.resume_file_range(&mut objects, &caller, restore(&encoder.into_bytes()), &key),
+            session.resume_file_range(
+                &mut objects,
+                &caller,
+                restore(&encoder.into_bytes()),
+                &[],
+                &key
+            ),
             Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
         ));
         let root = body.content.root();
@@ -274,12 +293,18 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         SchemaVersion.encode(&mut encoder);
         protected.encode(&mut encoder);
         assert!(matches!(
-            session.resume_file_range(&mut objects, &caller, restore(&encoder.into_bytes()), &key),
+            session.resume_file_range(
+                &mut objects,
+                &caller,
+                restore(&encoder.into_bytes()),
+                &[],
+                &key
+            ),
             Err(IntentError::InvalidFileReadCheckpoint)
         ));
         objects.inner.namespace = Some(LocalStoreId::from_bytes([99; 32]));
         assert!(matches!(
-            session.resume_file_range(&mut objects, &caller, restore(&encoded), &key),
+            session.resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key),
             Err(IntentError::InvalidStore)
         ));
         objects.inner.namespace = None;
@@ -297,7 +322,7 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         );
         objects.inner.fault.set(Some(Fault::RecoveryBarrier));
         assert!(matches!(
-            session.resume_file_range(&mut objects, &caller, restore(&encoded), &key),
+            session.resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key),
             Err(IntentError::Repository(RepositoryError::Unavailable))
         ));
         assert_eq!(
@@ -312,7 +337,7 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         );
         if mode == 0 {
             let stream = session
-                .resume_file_range(&mut objects, &caller, restore(&encoded), &key)
+                .resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key)
                 .unwrap();
             assert!(matches!(
                 session.suspend_file_range(&objects, &caller, stream, &mut NoEntropy),
@@ -330,7 +355,7 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
             );
         }
         let stream = session
-            .resume_file_range(&mut objects, &caller, restore(&encoded), &key)
+            .resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key)
             .unwrap();
         set_member(
             &mut session,
@@ -343,12 +368,12 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
         );
         let recoveries = objects.recoveries;
         assert!(matches!(
-            session.resume_file_range(&mut objects, &caller, restore(&encoded), &key),
+            session.resume_file_range(&mut objects, &caller, restore(&encoded), &[], &key),
             Err(IntentError::Rule(RuleError::NotAuthorized))
         ));
         let current = bob.caller(session.kernel().unwrap());
         assert!(matches!(
-            session.resume_file_range(&mut objects, &current, restore(&encoded), &key),
+            session.resume_file_range(&mut objects, &current, restore(&encoded), &[], &key),
             Err(IntentError::Rule(RuleError::NotAuthorized))
         ));
         assert!(matches!(
