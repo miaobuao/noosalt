@@ -258,7 +258,9 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
     );
     assert!(matches!(
         session.open_file_range(&mut objects, &caller, target(), fact.id(), &foreign, 0..1),
-        Err(IntentError::Object(ObjectError::WrongDomain))
+        Err(IntentError::Rule(RuleError::Crypto(
+            resource_crypto::CryptoError::DomainMismatch
+        )))
     ));
     objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));
     assert!(matches!(
@@ -268,19 +270,17 @@ fn failed_open_and_wrong_key_contexts_never_leave_an_unowned_lease_or_expose_con
     objects.inner.namespace = None;
     assert_eq!(objects.recoveries, recoveries);
     let wrong = DomainIndexKey::from_bytes(DOMAIN, [3; 32]);
-    let mut stream = session
-        .open_file_range(&mut objects, &caller, target(), fact.id(), &wrong, 0..1)
-        .unwrap();
-    assert!(matches!(
-        session.read_file_range(&objects, &caller, &mut stream),
-        Ok(FileReadStep::Progress(_))
-    ));
-    assert!(matches!(
-        session.read_file_range(&objects, &caller, &mut stream),
-        Err(IntentError::Object(ObjectError::FingerprintMismatch))
-    ));
-    assert_eq!(stream.position(), 0);
-    session.cancel_file_range(stream).unwrap();
+    let reads = objects.reads.get();
+    for range in [0..0, 0..1] {
+        assert!(matches!(
+            session.open_file_range(&mut objects, &caller, target(), fact.id(), &wrong, range),
+            Err(IntentError::Rule(RuleError::Crypto(
+                resource_crypto::CryptoError::IndexCommitmentMismatch
+            )))
+        ));
+    }
+    assert_eq!(objects.reads.get(), reads);
+    assert_eq!(objects.recoveries, recoveries);
     assert_eq!(
         session
             .retention()

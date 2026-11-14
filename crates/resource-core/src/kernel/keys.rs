@@ -106,12 +106,7 @@ impl Kernel {
         if authority.manager()?.host != caller.subject {
             return Err(RuleError::NotAuthorized);
         }
-        if index.domain() != domain {
-            return Err(resource_crypto::CryptoError::DomainMismatch.into());
-        }
-        if !index.verify_commitment(authority.domain_index_binding().commitment) {
-            return Err(resource_crypto::CryptoError::IndexCommitmentMismatch.into());
-        }
+        self.check_domain_index_key(domain, index)?;
         let mut identities = BTreeMap::new();
         for user in authority.members()? {
             identities.insert(user, self.identity(user)?.current_control()?);
@@ -280,10 +275,25 @@ impl Kernel {
         let envelope = envelope_for(&distribution.index_envelopes, handle.caller)?;
         let index =
             open_index_envelope(&distribution.plan.index_context(), &expected, key, envelope)?;
+        self.check_domain_index_key(binding.domain, &index)?;
+        Ok(index)
+    }
+
+    /// Check material against the immutable signed genesis, not a caller or
+    /// output capability. Shared workflows must separately recheck authority.
+    pub fn check_domain_index_key(
+        &self,
+        domain: AccessDomainId,
+        index: &DomainIndexKey,
+    ) -> Result<(), RuleError> {
+        let binding = self.authority(domain)?.domain_index_binding();
+        if index.domain() != domain {
+            return Err(resource_crypto::CryptoError::DomainMismatch.into());
+        }
         if !index.verify_commitment(binding.commitment) {
             return Err(resource_crypto::CryptoError::IndexCommitmentMismatch.into());
         }
-        Ok(index)
+        Ok(())
     }
 
     pub fn check_domain_index_observation(

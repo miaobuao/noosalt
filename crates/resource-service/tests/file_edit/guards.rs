@@ -175,6 +175,69 @@ fn invalid_or_unknown_baselines_do_not_block_preserved_input_or_create_an_assemb
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_different_private_index_survives_recovery_but_cannot_open_shared_baseline_assembly() {
+    let alice = Actor::new(10);
+    let repository = TestRepository::default();
+    let (mut session, _) = setup_repository(repository.clone(), &[&alice], 0xf0);
+    let mut objects = CountObjects::default();
+    let fact = baseline(&mut session, &mut objects, &alice, b"");
+    let owner = handle(&session, &alice);
+    let private_index = resource_crypto::DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]);
+    let mut entropy = Entropy(0x50);
+    session
+        .begin_file_import(
+            &owner,
+            IMPORT,
+            &FileImportInput {
+                target: target(),
+                origin: FileImportOrigin::ByteRange {
+                    base: FileVersionId::from_fact_id(fact.id()),
+                    start: 0,
+                    end: 0,
+                },
+                index: &private_index,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+    session
+        .append_file_import(&owner, IMPORT, 0, b"XY", &mut entropy)
+        .unwrap();
+    session
+        .finish_file_import(&owner, IMPORT, &mut entropy)
+        .unwrap();
+    support::imports::drain(&mut session, &mut objects, &owner, &mut entropy);
+    for _ in 0..2 {
+        let owner = handle(&session, &alice);
+        let caller = alice.caller(session.kernel().unwrap());
+        let records = repository.records.borrow().clone();
+        let reads = objects.reads.get();
+        let recoveries = objects.recoveries;
+        let generation = session.retention().unwrap().generation();
+        assert!(matches!(
+            session.open_file_edit(&mut objects, &caller, &owner, IMPORT, &mut NoEntropy),
+            Err(IntentError::Rule(RuleError::Crypto(
+                resource_crypto::CryptoError::IndexCommitmentMismatch
+            )))
+        ));
+        assert_eq!(objects.reads.get(), reads);
+        assert_eq!(objects.recoveries, recoveries);
+        assert_eq!(session.retention().unwrap().generation(), generation);
+        assert_eq!(*repository.records.borrow(), records);
+        assert_eq!(session.file_edit_ids(&owner).unwrap().count(), 0);
+        let private = session
+            .read_file_import_result(&mut objects, &owner, IMPORT)
+            .unwrap();
+        assert_eq!(private.index.expose_secret(), private_index.expose_secret());
+        support::imports::assert_body(&session, &mut objects, &owner, b"XY");
+        drop(session.into_repository());
+        session = ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0x90))
+            .unwrap();
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn missing_rolled_back_or_corrupt_edit_records_never_recover_a_frontier_from_ciphertext_objects() {
     use resource_types::codec::{Encoder, SchemaVersion, WireValue};
     use resource_types::local::LocalRecordPurpose;

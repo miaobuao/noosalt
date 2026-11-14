@@ -220,7 +220,7 @@ fn body_checkpoint_authentication_subject_index_namespace_and_current_edit_permi
                 &wrong,
                 &alice.device
             ),
-            Err(IntentError::Object(_))
+            Err(IntentError::Rule(RuleError::Crypto(error))) if error == if foreign { CryptoError::DomainMismatch } else { CryptoError::IndexCommitmentMismatch }
         ));
     }
     for offset in [6, encoded.len() - 1] {

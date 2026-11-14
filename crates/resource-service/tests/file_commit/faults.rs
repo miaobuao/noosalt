@@ -71,34 +71,70 @@ fn missing_corrupt_and_wrong_index_contexts_do_not_advance_validation_or_admit_a
     let prepared = service
         .reauthorize(&session, &caller, OPERATION, &alice.device)
         .unwrap();
-    let mut validation = service
-        .begin_file_commit(
+    let reads = objects.reads.get();
+    let recoveries = objects.recoveries;
+    assert!(matches!(
+        service.begin_file_commit(
             &mut session,
             &mut objects,
             &caller,
             OPERATION,
             prepared,
             &wrong,
-        )
-        .unwrap();
-    service
-        .advance_file_commit(&session, &objects, &caller, &mut validation)
-        .unwrap();
-    assert_eq!(
-        service.advance_file_commit(&session, &objects, &caller, &mut validation),
-        Err(IntentError::Object(ObjectError::FingerprintMismatch))
-    );
-    assert_eq!(
-        service.commit_validated_file(
+        ),
+        Err(IntentError::Rule(RuleError::Crypto(
+            CryptoError::IndexCommitmentMismatch
+        )))
+    ));
+    assert_eq!(objects.reads.get(), reads);
+    assert_eq!(objects.recoveries, recoveries);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn even_empty_bodies_require_the_genesis_index_before_object_recovery_or_a_lease() {
+    let alice = Actor::new(10);
+    let (mut session, _) = setup(&[&alice]);
+    let mut objects = CountObjects::default();
+    let mut entropy = Entropy(0x60);
+    let key = index();
+    let content = cache_body(&mut session, &mut objects, &key, b"", &mut entropy);
+    let root = content.root_id();
+    let (service, caller, prepared) = plan(&mut session, &alice, content, &mut entropy);
+    let wrong = DomainIndexKey::from_bytes(DOMAIN, [0xff; 32]);
+    let recoveries = objects.recoveries;
+    let generation = session.retention().unwrap().generation();
+    assert!(matches!(
+        service.begin_file_commit(
             &mut session,
             &mut objects,
             &caller,
-            validation,
-            &mut entropy
+            OPERATION,
+            prepared,
+            &wrong
         ),
-        Err(IntentError::Object(ObjectError::IncompleteValidation))
+        Err(IntentError::Rule(RuleError::Crypto(
+            CryptoError::IndexCommitmentMismatch
+        )))
+    ));
+    assert_eq!(objects.reads.get(), 0);
+    assert_eq!(objects.recoveries, recoveries);
+    assert_eq!(session.retention().unwrap().generation(), generation);
+    assert_eq!(
+        session
+            .retention()
+            .unwrap()
+            .evaluate(&CanonicalSet::new(vec![root]))
+            .unwrap()
+            .objects()
+            .len(),
+        1
     );
-    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    assert_eq!(
+        service.observe(&session, &caller, OPERATION).unwrap().stage,
+        FileOperationStage::Planned
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -55,6 +55,7 @@ impl FileIntentService {
         let ResourceMetadata::File(version) = &prepared.fact().body.metadata else {
             return Err(RuleError::WrongResourceKind.into());
         };
+        kernel.check_domain_index_key(prepared.fact().body.domain, index)?;
         let body = FileBodyTraversal::new(version.content.clone().into_root(), index)?;
         session.check_object_repository(objects)?;
         objects.recover()?;

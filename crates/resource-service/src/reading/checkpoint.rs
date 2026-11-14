@@ -122,6 +122,7 @@ impl<R: Repository> ResourceSession<R> {
         if *expected != supplied {
             return Err(IntentError::InvalidFileReadCheckpoint);
         }
+        kernel.check_domain_index_key(progress.target.domain, index)?;
         let reader = FileRangeReader::resume(progress.reader, index)?;
         let guard = self.guard_file_read(objects, caller, version)?;
         Ok(FileReadStream { guard, reader })

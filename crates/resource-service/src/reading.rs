@@ -72,6 +72,7 @@ impl<R: Repository> ResourceSession<R> {
         let kernel = self.kernel()?;
         let version = kernel.open_file_read(caller, target, version)?;
         let content = &kernel.read_file_version(&version)?.content;
+        kernel.check_domain_index_key(target.domain, index)?;
         let reader = FileRangeReader::new(content.clone().into_root(), index, range)?;
         let guard = self.guard_file_read(objects, caller, version)?;
         Ok(FileReadStream { guard, reader })

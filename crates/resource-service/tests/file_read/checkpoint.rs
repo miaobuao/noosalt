@@ -203,7 +203,7 @@ fn read_recovery_rechecks_subject_exact_context_and_current_permission_even_when
                 [99; 32],
             );
             assert!(
-                matches!(session.resume_file_range(&mut objects, &caller, restore(&encoded), &wrong), Err(IntentError::Object(error)) if error == if foreign { ObjectError::WrongDomain } else { ObjectError::FingerprintMismatch })
+                matches!(session.resume_file_range(&mut objects, &caller, restore(&encoded), &wrong), Err(IntentError::Rule(RuleError::Crypto(error))) if error == if foreign { CryptoError::DomainMismatch } else { CryptoError::IndexCommitmentMismatch })
             );
         }
         for offset in [6, encoded.len() - 1] {

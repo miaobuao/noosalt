@@ -176,6 +176,7 @@ impl FileIntentService {
         if !progress.has_protection(session.retention()?)? {
             return Err(IntentError::InvalidFileCommitCheckpoint);
         }
+        kernel.check_domain_index_key(progress.fact.body.domain, index)?;
         let body = FileBodyTraversal::resume(progress.body, index)?;
         session.check_object_repository(objects)?;
         objects.recover()?;

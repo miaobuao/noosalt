@@ -50,6 +50,8 @@ impl<R: Repository> ResourceSession<R> {
         let version = self
             .kernel
             .open_file_read(caller, status.target, base.fact_id())?;
+        self.kernel
+            .check_domain_index_key(status.target.domain, &input.index)?;
         let source = self
             .kernel
             .read_file_version(&version)?
