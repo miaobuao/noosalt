@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::FileRecoveryMaterialHost;
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal};
 use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis};
 use resource_core::repository::RepositoryError;
@@ -8,11 +9,11 @@ use resource_crypto::{
     CryptoError, DeviceSigningKey, DomainIndexKey, EntropyUnavailable, HpkeReceivingKey,
     ManagementSigningKey, ProtectablePrivateKey, RecoveryMaterialBinding, RecoveryMaterialCheck,
 };
-use resource_identity::RecoveryPhrase;
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
     HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
-    IntentError, LocalUserKeys, StartupError, StoreKeyProtection,
+    IntentError, LocalUserKeys, RecoveryMaterialHost, RecoverySetupRequest, StartupError,
+    StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -21,7 +22,7 @@ use resource_types::local::{
 };
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, EndpointId, IdentityProfileId, IntentNonce,
-    LocalRecordId, ProtocolProfileId,
+    LocalRecordId, OperationId, ProtocolProfileId,
 };
 use std::process::Command;
 use zbus::blocking::{Proxy, fdo::DBusProxy};
@@ -226,7 +227,24 @@ fn isolated_provider_worker() {
     startup.complete_key_request(request, result).unwrap();
     let mut resource = startup.finish(&mut Entropy(0x84)).unwrap();
     let session = resource.session_mut().unwrap();
-    let root_key = RecoveryPhrase::generate(&mut Entropy(10)).unwrap();
+    // The explicitly approved readable card is outside the ordinary install.
+    // Another directory on this machine is not independent recovery custody.
+    let recovery_target = Scratch::new();
+    let recovery_path = recovery_target.0.join("recovery.card");
+    let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
+    let material = recovery_host
+        .provision(
+            RecoverySetupRequest {
+                target: recovery_host.target(),
+                operation: OperationId::from_bytes([0x49; 32]),
+                profile: IdentityProfileId::from_bytes([0x50; 32]),
+            },
+            KeyHostInteraction::UserInitiated,
+            &mut Entropy(10),
+        )
+        .unwrap();
+    let receipt = material.receipt();
+    let root_key = material.card().phrase();
     let signing = DeviceSigningKey::generate(&mut Entropy(11)).unwrap();
     let management =
         ManagementSigningKey::generate(ControlScope::User(root_key.user_id()), &mut Entropy(12))
@@ -247,7 +265,7 @@ fn isolated_provider_worker() {
         .unwrap(),
         Appointment::new(0, subject, &management).unwrap(),
         root_key.recovery_public_key(),
-        &root_key,
+        root_key,
     )
     .unwrap();
     let check = RecoveryMaterialCheck::new(
@@ -260,10 +278,17 @@ fn isolated_provider_worker() {
     )
     .unwrap();
     let words = root_key.expose_words();
-    drop(root_key);
-    let imported = RecoveryPhrase::import(words.as_str(), "").unwrap();
-    let recovery = imported.verify_recovery_material(&check).unwrap();
-    drop((imported, check));
+    drop((material, recovery_host));
+    let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
+    let imported = recovery_host
+        .read(receipt, KeyHostInteraction::UserInitiated)
+        .unwrap();
+    let recovery = imported
+        .card()
+        .phrase()
+        .verify_recovery_material(&check)
+        .unwrap();
+    drop((imported, recovery_host, check));
     session
         .initialize_user_with_keys(
             &genesis,

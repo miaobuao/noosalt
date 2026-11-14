@@ -26,6 +26,7 @@ pub enum IdentityError {
     InvalidWordCount,
     InvalidMnemonic,
     UserMismatch,
+    InvalidRecoveryCard,
     Crypto(CryptoError),
 }
 
@@ -37,6 +38,7 @@ impl fmt::Display for IdentityError {
             Self::InvalidWordCount => "exactly 24 English words required",
             Self::InvalidMnemonic => "invalid English mnemonic or checksum",
             Self::UserMismatch => "identity does not match the expected user",
+            Self::InvalidRecoveryCard => "invalid or mismatched recovery card",
             Self::Crypto(error) => return fmt::Display::fmt(error, f),
         })
     }

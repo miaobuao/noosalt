@@ -16,6 +16,7 @@ mod management;
 mod operation;
 mod private_keys;
 mod reading;
+mod recovery_target;
 mod secrets;
 mod session;
 mod startup;
@@ -41,6 +42,10 @@ pub use keyhost::{
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
+pub use recovery_target::{
+    RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
+    RecoverySetupRequest,
+};
 pub use resource_core::files::FileContentRef;
 pub use secrets::PhaseSecretStatus;
 pub use session::{LocalUserKeys, ResourceSession};

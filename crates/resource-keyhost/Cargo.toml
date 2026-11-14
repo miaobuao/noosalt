@@ -9,6 +9,7 @@ license.workspace = true
 resource-service.workspace = true
 resource-crypto.workspace = true
 resource-types.workspace = true
+resource-identity.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
 
@@ -16,11 +17,9 @@ blake3.workspace = true
 secret-service.workspace = true
 zbus.workspace = true
 hex.workspace = true
-
-[target.'cfg(target_os = "linux")'.dev-dependencies]
-resource-core.workspace = true
-resource-identity.workspace = true
 resource-repository.workspace = true
+rustix.workspace = true
+resource-core.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

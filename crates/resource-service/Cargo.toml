@@ -9,11 +9,11 @@ license.workspace = true
 resource-types.workspace = true
 resource-core.workspace = true
 resource-crypto.workspace = true
+resource-identity.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]
-resource-identity.workspace = true
 hex.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]

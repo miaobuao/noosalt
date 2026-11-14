@@ -1240,6 +1240,7 @@ dependencies = [
  "resource-repository",
  "resource-service",
  "resource-types",
+ "rustix",
  "secret-service",
  "wasm-bindgen-test",
  "zbus",

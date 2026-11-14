@@ -65,6 +65,10 @@ ids!(
     FileImportId,
     /// One encrypted recovery bundle, not a live device or resource identity.
     BackupId,
+    /// A user-approved recovery destination, never a file access capability.
+    RecoveryTargetId,
+    /// Exact portable recovery card bytes, distinct from encrypted objects.
+    RecoveryCardId,
     IntentDigest,
     /// Host-bound namespace for one installation's encrypted repository.
     LocalStoreId,
@@ -75,6 +79,15 @@ ids!(
     /// One local protection obligation, independent of a network resource ID.
     RetentionRootId,
 );
+
+impl RecoveryCardId {
+    pub fn for_card(canonical_card: &[u8]) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-recovery-card-id-v1");
+        hasher.update(canonical_card);
+        Self(*hasher.finalize().as_bytes())
+    }
+}
 
 impl LocalBootstrapPlanId {
     pub fn for_plan(canonical_plan: &[u8]) -> Self {

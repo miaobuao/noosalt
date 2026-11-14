@@ -10,6 +10,8 @@ pub use sqlite::{
     SqliteCreateFailure, SqliteCreateReservation, SqliteInstallation, SqliteInstallationRepository,
     SqliteOpenFailure, SqliteOpenReservation, SqliteRepository,
 };
+#[cfg(unix)]
+pub use writer::WriterLock;
 
 #[cfg(target_os = "linux")]
 mod objects;
