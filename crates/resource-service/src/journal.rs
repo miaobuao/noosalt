@@ -14,6 +14,7 @@ use crate::PrivateKeyBinding;
 use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::import::ImportBinding;
+use crate::onboarding::{UserSetupEvent, UserSetupState};
 use crate::secrets::PhaseSecretObservation;
 use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
@@ -83,6 +84,7 @@ pub(crate) enum SessionEvent {
     CacheDomainIndex(DomainIndexObservation),
     CachePrivateKey(PrivateKeyBinding),
     PrepareFileCandidate(SignedResourceFact),
+    UserSetup(UserSetupEvent),
 }
 
 impl SessionEvent {
@@ -111,6 +113,7 @@ impl SessionEvent {
         kernel: &mut Kernel,
         retention: &mut Retention,
         work: &mut WorkIndex,
+        user_setup: &mut UserSetupState,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -164,6 +167,7 @@ impl SessionEvent {
             }
             Self::PrepareFileCandidate(fact) => kernel
                 .replay_file_preparation(&crate::facts::open_original(kernel, store, fact)?)?,
+            Self::UserSetup(event) => user_setup.apply(*event, kernel)?,
         }
         Ok(())
     }
@@ -221,6 +225,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(11);
                 fact.encode(encoder);
             }
+            Self::UserSetup(event) => {
+                encoder.unsigned(12);
+                event.encode(encoder);
+            }
         }
     }
 
@@ -245,6 +253,7 @@ impl WireValue for SessionEvent {
             11 => Ok(Self::PrepareFileCandidate(SignedResourceFact::decode(
                 decoder,
             )?)),
+            12 => Ok(Self::UserSetup(UserSetupEvent::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

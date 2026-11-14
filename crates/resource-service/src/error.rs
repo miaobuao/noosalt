@@ -49,7 +49,17 @@ pub enum IntentError {
     UnknownPrivateKey,
     InvalidPrivateKey,
     InvalidRecoveryMaterial,
+    InvalidUserSetup,
+    UserSetupConflict,
+    StaleRecoveryRequest,
+    RecoveryMaterial(crate::RecoveryMaterialError),
     MissingFileObject(ObjectId),
+}
+
+impl From<crate::RecoveryMaterialError> for IntentError {
+    fn from(error: crate::RecoveryMaterialError) -> Self {
+        Self::RecoveryMaterial(error)
+    }
 }
 
 impl From<RuleError> for IntentError {

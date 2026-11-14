@@ -2,6 +2,9 @@ use std::fmt;
 
 use resource_crypto::{EntropySource, RecoveryMaterialBinding};
 use resource_identity::RecoveryCard;
+use resource_types::UserId;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::recovery::RecoveryPublicKey;
 use resource_types::{IdentityProfileId, OperationId, RecoveryCardId, RecoveryTargetId};
 
 use crate::KeyHostInteraction;
@@ -22,6 +25,64 @@ pub struct RecoveryMaterialReceipt {
     pub request: RecoverySetupRequest,
     pub material: RecoveryMaterialBinding,
     pub card: RecoveryCardId,
+}
+
+impl WireValue for RecoverySetupRequest {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        encoder.bytes(b"resource-recovery-setup-request-v1");
+        self.target.encode(encoder);
+        self.operation.encode(encoder);
+        self.profile.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        if decoder.bytes()? != b"resource-recovery-setup-request-v1" {
+            return Err(DecodeError::UnsupportedProfile);
+        }
+        Ok(Self {
+            target: RecoveryTargetId::decode(decoder)?,
+            operation: OperationId::decode(decoder)?,
+            profile: IdentityProfileId::decode(decoder)?,
+        })
+    }
+}
+
+impl WireValue for RecoveryMaterialReceipt {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(7);
+        SchemaVersion.encode(encoder);
+        encoder.bytes(b"resource-recovery-material-receipt-v1");
+        self.request.encode(encoder);
+        self.material.user.encode(encoder);
+        self.material.profile.encode(encoder);
+        self.material.public_key.encode(encoder);
+        self.card.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(7)?;
+        SchemaVersion::decode(decoder)?;
+        if decoder.bytes()? != b"resource-recovery-material-receipt-v1" {
+            return Err(DecodeError::UnsupportedProfile);
+        }
+        let value = Self {
+            request: RecoverySetupRequest::decode(decoder)?,
+            material: RecoveryMaterialBinding {
+                user: UserId::decode(decoder)?,
+                profile: IdentityProfileId::decode(decoder)?,
+                public_key: RecoveryPublicKey::decode(decoder)?,
+            },
+            card: RecoveryCardId::decode(decoder)?,
+        };
+        if value.material.profile != value.request.profile {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -9,6 +9,9 @@ use resource_types::LocalStoreId;
 use crate::store::ClosedStore;
 use crate::{IntentError, KeyHostError, ProtectedStoreKey, ResourceSession};
 
+mod onboarding;
+pub use onboarding::UserSetupUnlockAttempt;
+
 /// Describes only the resources owned by this host. It does not certify
 /// cancellation of external tasks, platform key protection or memory erasure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -375,13 +378,24 @@ impl<R: Repository> ResourceHost<R> {
     ) -> Result<T, HostError> {
         self.check_attempt(&attempt)?;
         self.attempt = None;
+        self.complete_open_with(key, entropy, |session| {
+            authenticate(session, attempt.subject)
+        })
+    }
+
+    fn complete_open_with<T>(
+        &mut self,
+        key: LocalStoreKey,
+        entropy: &mut impl EntropySource,
+        authenticate: impl FnOnce(&ResourceSession<R>) -> Result<(T, Option<HostDevice>), IntentError>,
+    ) -> Result<T, HostError> {
         let HostStorage::Closed(store) = self.storage.take().expect("host ownership restored")
         else {
             unreachable!("an unlock attempt exists only for a closed store")
         };
         match ResourceSession::reopen(store, key, entropy) {
             Ok(session) => {
-                let result = authenticate(&session, attempt.subject);
+                let result = authenticate(&session);
                 match result {
                     Ok((result, device)) => {
                         self.local_device = device.map(Box::new);
@@ -418,10 +432,14 @@ impl<R: Repository> ResourceHost<R> {
     }
 
     fn check_attempt(&self, attempt: &UnlockAttempt) -> Result<(), HostError> {
+        self.check_attempt_marker(&attempt.marker)
+    }
+
+    fn check_attempt_marker(&self, marker: &Arc<()>) -> Result<(), HostError> {
         if self
             .attempt
             .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &attempt.marker))
+            .is_some_and(|current| Arc::ptr_eq(current, marker))
         {
             Ok(())
         } else {

@@ -37,6 +37,11 @@ impl<R: Repository> ResourceSession<R> {
         {
             return Err(IntentError::InvalidRecoveryMaterial);
         }
+        if self.user_setup.status.is_some_and(|status| {
+            status.material.map(|receipt| receipt.material) != Some(recovery.binding())
+        }) {
+            return Err(IntentError::InvalidRecoveryMaterial);
+        }
         let (kernel, store) = self.parts()?;
         let subject = genesis.device.subject;
         if subject.device != keys.signing.device_id()

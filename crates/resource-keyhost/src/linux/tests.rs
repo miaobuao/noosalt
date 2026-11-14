@@ -12,8 +12,8 @@ use resource_crypto::{
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
     HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
-    IntentError, LocalUserKeys, RecoveryMaterialHost, RecoverySetupRequest, StartupError,
-    StoreKeyProtection,
+    IntentError, LocalUserKeys, RecoveryMaterialAction, RecoveryMaterialHost, RecoverySetupRequest,
+    StartupError, StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -232,18 +232,59 @@ fn isolated_provider_worker() {
     let recovery_target = Scratch::new();
     let recovery_path = recovery_target.0.join("recovery.card");
     let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
-    let material = recovery_host
-        .provision(
+    session
+        .begin_user_setup(
             RecoverySetupRequest {
                 target: recovery_host.target(),
                 operation: OperationId::from_bytes([0x49; 32]),
                 profile: IdentityProfileId::from_bytes([0x50; 32]),
             },
-            KeyHostInteraction::UserInitiated,
-            &mut Entropy(10),
+            &mut Entropy(0x85),
         )
         .unwrap();
+    let request = session.begin_recovery_material_request().unwrap();
+    let result = request.resolve(
+        &mut recovery_host,
+        KeyHostInteraction::UserInitiated,
+        &mut Entropy(10),
+    );
+    let material = session
+        .complete_recovery_material_request(request, result, &mut Entropy(0x86))
+        .unwrap();
     let receipt = material.receipt();
+    drop((material, recovery_host, resource));
+    // Ordinary startup remains locked. Only an explicit setup continuation may
+    // reopen the original pre-identity workflow, without creating a Caller.
+    let mut resource = InstallationStartup::new(
+        SqliteRepository::discover(&database)
+            .unwrap()
+            .into_repository(),
+    )
+    .finish(&mut NeverEntropy)
+    .unwrap();
+    assert_eq!(resource.lock_state(), HostLockState::Locked);
+    let attempt = resource.begin_user_setup_unlock().unwrap();
+    let progress = resource
+        .complete_protected_user_setup_unlock(
+            attempt,
+            host.unseal(STORE, KeyHostInteraction::UserInitiated)
+                .unwrap(),
+            &mut Entropy(0x87),
+        )
+        .unwrap();
+    assert_eq!(progress.material, Some(receipt));
+    let session = resource.session_mut().unwrap();
+    let request = session.begin_recovery_material_request().unwrap();
+    assert_eq!(request.action(), RecoveryMaterialAction::Read);
+    let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
+    let result = request.resolve(
+        &mut recovery_host,
+        KeyHostInteraction::UserInitiated,
+        &mut NeverEntropy,
+    );
+    let material = session
+        .complete_recovery_material_request(request, result, &mut NeverEntropy)
+        .unwrap();
     let root_key = material.card().phrase();
     let signing = DeviceSigningKey::generate(&mut Entropy(11)).unwrap();
     let management =
@@ -279,9 +320,15 @@ fn isolated_provider_worker() {
     .unwrap();
     let words = root_key.expose_words();
     drop((material, recovery_host));
+    let request = session.begin_recovery_material_request().unwrap();
     let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
-    let imported = recovery_host
-        .read(receipt, KeyHostInteraction::UserInitiated)
+    let result = request.resolve(
+        &mut recovery_host,
+        KeyHostInteraction::UserInitiated,
+        &mut NeverEntropy,
+    );
+    let imported = session
+        .complete_recovery_material_request(request, result, &mut NeverEntropy)
         .unwrap();
     let recovery = imported
         .card()

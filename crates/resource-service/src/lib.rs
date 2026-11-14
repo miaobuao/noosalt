@@ -13,6 +13,7 @@ mod intent;
 mod journal;
 mod keyhost;
 mod management;
+mod onboarding;
 mod operation;
 mod private_keys;
 mod reading;
@@ -31,7 +32,7 @@ pub use files::{
     FileCommitCheckpoint, FileCommitValidation, FileEditSubmission, FileIntentService,
     FileOperationStage, FileOperationStatus,
 };
-pub use host::{HostError, HostLockState, ResourceHost, UnlockAttempt};
+pub use host::{HostError, HostLockState, ResourceHost, UnlockAttempt, UserSetupUnlockAttempt};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
     FileImportStatus,
@@ -40,6 +41,7 @@ pub use intent::FileWriteIntent;
 pub use keyhost::{
     KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
 };
+pub use onboarding::{RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupStatus};
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{FileReadCheckpoint, FileReadStep, FileReadStream};
 pub use recovery_target::{

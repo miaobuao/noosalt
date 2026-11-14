@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use resource_core::files::SignedResourceFact;
 use resource_core::repository::{RecordWrite, Repository, RepositoryError};
@@ -12,6 +13,7 @@ use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
+use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
@@ -22,6 +24,7 @@ mod domain_index;
 mod editing;
 mod import;
 mod objects;
+mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
 mod secrets;
@@ -34,6 +37,8 @@ pub struct ResourceSession<R: Repository> {
     kernel: Kernel,
     retention: Retention,
     work: WorkIndex,
+    user_setup: UserSetupState,
+    recovery_request: Option<Arc<()>>,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
     blocked: bool,
@@ -163,6 +168,8 @@ impl<R: Repository> ResourceSession<R> {
             kernel,
             retention,
             work: WorkIndex::default(),
+            user_setup: UserSetupState::default(),
+            recovery_request: None,
             frontier: SessionFrontier::default(),
             pending: None,
             blocked: true,
@@ -292,8 +299,15 @@ impl<R: Repository> ResourceSession<R> {
                 retention,
             },
         };
-        if checkpoint == self.frontier.checkpoint && writes.is_empty() && deferred.is_none() {
+        if checkpoint == self.frontier.checkpoint
+            && writes.is_empty()
+            && deferred.is_none()
+            && !matches!(event, SessionEvent::UserSetup(_))
+        {
             return Ok(());
+        }
+        if matches!(event, SessionEvent::Control(_)) {
+            self.recovery_request = None;
         }
         self.pending = Some(PendingTransition {
             event,
@@ -395,6 +409,7 @@ impl<R: Repository> ResourceSession<R> {
     /// and rotate the instance before making any service available. A verified
     /// narrowing observed before an IO failure is retried, never forgotten.
     pub fn recover(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
+        self.recovery_request = None;
         self.blocked = true;
         self.store.recover()?;
         self.store.begin_session_replay();
@@ -411,6 +426,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut kernel = Kernel::new(entropy)?;
         let mut retention = Retention::new(entropy)?;
         let mut work = WorkIndex::default();
+        let mut user_setup = UserSetupState::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
@@ -425,9 +441,13 @@ impl<R: Repository> ResourceSession<R> {
             if record.revision != RecordRevision::FIRST || entry.previous != previous {
                 return Err(IntentError::InvalidSessionState);
             }
-            entry
-                .event
-                .apply(&mut kernel, &mut retention, &mut work, &self.store)?;
+            entry.event.apply(
+                &mut kernel,
+                &mut retention,
+                &mut work,
+                &mut user_setup,
+                &self.store,
+            )?;
             // Later metadata may need this immutable material. Confirm its
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;
@@ -459,9 +479,13 @@ impl<R: Repository> ResourceSession<R> {
             {
                 self.pending = None;
             } else if frontier == self.frontier {
-                pending
-                    .event
-                    .apply(&mut kernel, &mut retention, &mut work, &self.store)?;
+                pending.event.apply(
+                    &mut kernel,
+                    &mut retention,
+                    &mut work,
+                    &mut user_setup,
+                    &self.store,
+                )?;
                 retention_events = retention_events
                     .checked_add(u64::from(pending.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
@@ -478,6 +502,7 @@ impl<R: Repository> ResourceSession<R> {
         self.kernel = kernel;
         self.retention = retention;
         self.work = work;
+        self.user_setup = user_setup;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)
@@ -557,6 +582,7 @@ impl<R: Repository> ResourceSession<R> {
     pub fn lock(&mut self) -> Result<(), IntentError> {
         // Locking must remain possible while storage is uncertain. Recovery
         // may reopen IO barriers, never a session the host has since locked.
+        self.recovery_request = None;
         self.locked = true;
         Ok(self.kernel.lock()?)
     }

@@ -79,6 +79,7 @@ impl<R: Repository> ResourceSession<R> {
             &mut self.kernel,
             &mut self.retention,
             &mut self.work,
+            &mut self.user_setup,
             &self.store,
         )?;
         self.blocked = true;
@@ -138,6 +139,7 @@ impl<R: Repository> ResourceSession<R> {
                 &mut self.kernel,
                 &mut self.retention,
                 &mut self.work,
+                &mut self.user_setup,
                 &self.store,
             )?;
             self.blocked = true;
