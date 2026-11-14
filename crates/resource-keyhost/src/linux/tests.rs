@@ -9,7 +9,7 @@ use resource_crypto::{
     ManagementSigningKey, ProtectablePrivateKey,
 };
 use resource_identity::RecoveryPhrase;
-use resource_repository::SqliteRepository;
+use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
     HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
     IntentError, LocalUserKeys, StartupError, StoreKeyProtection,
@@ -26,6 +26,7 @@ use resource_types::{
 use std::process::Command;
 use zbus::blocking::{Proxy, fdo::DBusProxy};
 
+mod files;
 mod provider;
 use provider::{
     Provider, Scratch, assert_no_secrets, child_root, has_provider, isolated_command, password,
@@ -49,7 +50,7 @@ impl EntropySource for Entropy {
 struct NeverEntropy;
 impl EntropySource for NeverEntropy {
     fn fill_256_bits(&mut self, _: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
-        panic!("unexpected generation of another installation key")
+        panic!("unexpected entropy request")
     }
 }
 
@@ -329,7 +330,9 @@ fn isolated_provider_worker() {
             &mut Entropy(0xa0),
         )
         .unwrap();
-    let (ready, crypto_binding, phase_secret, envelopes) = resource
+    let object_path = root.join("file-objects");
+    let mut objects = FileObjectRepository::create(&object_path, STORE).unwrap();
+    let (ready, crypto_binding, phase_secret, envelopes, file) = resource
         .with_local_device(|session, caller, signing| {
             let kernel = session.kernel()?;
             let identity = kernel.identity(subject.user)?;
@@ -411,7 +414,8 @@ fn isolated_provider_worker() {
                 session.key_envelope(&ready, subject)?.clone(),
                 session.index_key_envelope(&ready, subject)?.clone(),
             );
-            Ok((ready, binding, phase_secret, envelopes))
+            let file = files::commit(session, &mut objects, caller, signing)?;
+            Ok((ready, binding, phase_secret, envelopes, file))
         })
         .unwrap();
     let checkpoint = resource
@@ -422,6 +426,7 @@ fn isolated_provider_worker() {
         .control_checkpoint();
     resource.lock().unwrap();
     drop(resource);
+    drop(objects);
 
     test_provider_rejections(&mut host, &connection);
     let lease = Lease::acquire(STORE).unwrap();
@@ -486,6 +491,9 @@ fn isolated_provider_worker() {
             &*secrets[3],
             &*secrets[4],
             &*phase_secret,
+            &*file.secrets[0],
+            &*file.secrets[1],
+            files::CONTENT,
             &password,
         ],
     );
@@ -542,8 +550,9 @@ fn isolated_provider_worker() {
             .caller_subject(&caller),
         Err(RuleError::StaleGeneration)
     );
+    let mut objects = FileObjectRepository::open(&object_path).unwrap();
     resource
-        .with_local_device(|session, caller, _| {
+        .with_local_device(|session, caller, signing| {
             assert!(matches!(
                 session.key_envelope(&ready, subject),
                 Err(IntentError::Rule(RuleError::StaleGeneration))
@@ -555,6 +564,7 @@ fn isolated_provider_worker() {
                 session.index_key_envelope(&reopened, subject)?,
                 &envelopes.1
             );
+            file.check_reopened(session, &mut objects, caller, signing)?;
             Ok(())
         })
         .unwrap();
@@ -591,6 +601,9 @@ fn isolated_provider_worker() {
             &*secrets[3],
             &*secrets[4],
             &*phase_secret,
+            &*file.secrets[0],
+            &*file.secrets[1],
+            files::CONTENT,
             &password,
         ],
     );

@@ -3,6 +3,7 @@ use std::rc::Rc;
 
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal};
 use resource_core::identity::DeviceChanges;
+use resource_core::objects::{ManifestNode, ManifestPosition, seal_manifest};
 use resource_core::repository::{Repository, RepositoryError, RepositoryTransaction, StoredRecord};
 use resource_core::{Appointment, Request, RuleError, SignedRequest};
 use resource_crypto::{
@@ -10,8 +11,9 @@ use resource_crypto::{
     ProtectablePrivateKey,
 };
 use resource_service::{
-    HostError, HostLockState, IntentError, LocalUserKeys, PrivateKeyBinding, ProtectedStoreKey,
-    ResourceHost, ResourceSession,
+    FileContentRef, FileIntentService, FileReadStep, FileWriteIntent, HostError, HostLockState,
+    IntentError, LocalUserKeys, PrivateKeyBinding, ProtectedStoreKey, ResourceHost,
+    ResourceSession,
 };
 use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
@@ -128,6 +130,7 @@ impl Repository for CountRepository {
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn cold_host_restores_signing_receiving_and_management_without_external_private_key_copies() {
+    const CONTENT: &[u8] = b"recovered receiving key";
     let alice = Actor::new(10);
     let subject = alice.subject;
     let repository = TestRepository::default();
@@ -143,7 +146,9 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
         &mut Entropy(0x80),
     )
     .unwrap();
-    let (ready, binding) = host
+    let mut objects = support::objects::TestObjects::default();
+    let operation = OperationId::from_bytes([0x97; 32]);
+    let (ready, binding, status, original) = host
         .with_local_device(|session, caller, signing| {
             let identity = session.kernel()?.identity(subject.user)?;
             let next = DeviceSigningKey::generate(&mut Entropy(0x81))?;
@@ -221,23 +226,63 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
             assert!(secret.same_secret(distribution.secret()));
             let index_handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
             let index = session.load_domain_index_key(caller, &index_handle)?;
-            let chunk = resource_core::objects::seal_chunk(
-                &index,
-                b"recovered receiving key",
-                &mut Entropy(0x8a),
-            )?;
+            let chunk = resource_core::objects::seal_chunk(&index, CONTENT, &mut Entropy(0x8a))?;
             let handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
             let recovered = session.load_domain_index_key(caller, &handle)?;
             assert_eq!(
                 resource_core::objects::open_chunk(&chunk.object, &chunk.descriptor, &recovered)?
                     .as_bytes(),
-                b"recovered receiving key"
+                CONTENT
             );
+            let mut entropy = Entropy(0x98);
+            session.cache_object(&mut objects, &chunk.object, &mut entropy)?;
+            let root = seal_manifest(
+                DOMAIN,
+                &ManifestNode::Leaf(vec![chunk.descriptor]),
+                ManifestPosition::Root,
+                &mut entropy,
+            )?;
+            session.cache_object(&mut objects, &root.object, &mut entropy)?;
+            let mut files = FileIntentService::new();
+            files.submit(
+                session,
+                caller,
+                operation,
+                FileWriteIntent::Create {
+                    target: target(),
+                    profile: PROFILE,
+                    content: FileContentRef::new(root.descriptor)?,
+                },
+                &mut entropy,
+            )?;
+            files.prepare(session, caller, operation, &mut entropy)?;
+            let prepared =
+                files.prepare_admission(session, caller, operation, signing, &mut entropy)?;
+            let original = prepared.fact().original().clone();
+            let mut validation = files.begin_file_commit(
+                session,
+                &mut objects,
+                caller,
+                operation,
+                prepared,
+                &index,
+            )?;
+            while files
+                .advance_file_commit(session, &objects, caller, &mut validation)?
+                .is_some()
+            {}
+            let status = files.commit_validated_file(
+                session,
+                &mut objects,
+                caller,
+                validation,
+                &mut entropy,
+            )?;
             let ready = session.open_crypto_ready(caller, DOMAIN)?;
             let binding = session.crypto_ready_binding(&ready)?.clone();
             session.key_envelope(&ready, subject)?;
             session.index_key_envelope(&ready, subject)?;
-            Ok((ready, binding))
+            Ok((ready, binding, status, original))
         })
         .unwrap();
     host.lock().unwrap();
@@ -262,6 +307,38 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
         ));
         let reopened = session.open_crypto_ready(caller, DOMAIN)?;
         assert_eq!(session.crypto_ready_binding(&reopened)?, &binding);
+        assert_eq!(
+            FileIntentService::new().observe(session, caller, operation)?,
+            status
+        );
+        let metadata = session.kernel()?.open_read(caller, DOMAIN, RESOURCE)?;
+        assert_eq!(
+            session
+                .kernel()?
+                .read_fact(&metadata, original.id())?
+                .original(),
+            &original
+        );
+        let handle = session.kernel()?.open_domain_index_handle(caller, DOMAIN)?;
+        let index = session.load_domain_index_key(caller, &handle)?;
+        let mut stream = session.open_file_range(
+            &mut objects,
+            caller,
+            target(),
+            original.id(),
+            &index,
+            0..CONTENT.len() as u64,
+        )?;
+        let mut bytes = Vec::new();
+        loop {
+            match session.read_file_range(&objects, caller, &mut stream)? {
+                FileReadStep::Progress(_) => {}
+                FileReadStep::Fragment(fragment) => bytes.extend_from_slice(fragment.as_bytes()),
+                FileReadStep::Complete => break,
+            }
+        }
+        session.finish_file_range(&objects, caller, stream)?;
+        assert_eq!(bytes, CONTENT);
         Ok(())
     })
     .unwrap();
