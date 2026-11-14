@@ -4,6 +4,7 @@ pub mod cipher;
 pub mod codec;
 pub mod control;
 pub mod envelope;
+pub mod fact;
 mod identity;
 mod ids;
 pub mod local;

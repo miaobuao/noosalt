@@ -6,6 +6,7 @@ mod error;
 mod hpke;
 mod index;
 mod local;
+mod metadata;
 mod object;
 mod ports;
 mod private_keys;
@@ -22,6 +23,7 @@ pub use hpke::{
 };
 pub use index::{ChunkFingerprint, DomainIndexKey};
 pub use local::{LocalStoreKey, open_local_record, seal_local_record};
+pub use metadata::{open_fact_metadata, seal_fact_metadata};
 pub use object::{
     AeadOpenedPlaintext, ObjectBinding, ObjectKey, SealedObject, open_object, seal_object,
 };

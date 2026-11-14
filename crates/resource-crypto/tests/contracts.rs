@@ -4,6 +4,8 @@ mod hpke;
 mod index;
 #[path = "contracts/local.rs"]
 mod local;
+#[path = "contracts/metadata.rs"]
+mod metadata;
 #[path = "contracts/object.rs"]
 mod object;
 #[path = "contracts/private_keys.rs"]
