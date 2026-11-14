@@ -267,22 +267,34 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
     let publication = session
         .kernel()
         .unwrap()
-        .open_key_publication(&caller, &distribution)
+        .open_key_publication(&caller, DOMAIN)
         .unwrap();
+    let expected = distribution.distribution().clone();
+    drop(distribution);
+    let checkpoint = session.kernel().unwrap().control_checkpoint();
     let mut session = reopen(session, 0x90);
     let kernel = session.kernel().unwrap();
     let caller = alice.caller(kernel);
-    assert_eq!(
+    assert_eq!(kernel.control_checkpoint(), checkpoint);
+    assert!(
         kernel
             .open_current_phase_secret(&caller, DOMAIN, &alice.receiving)
             .unwrap()
-            .expose_secret(),
-        distribution.secret().expose_secret()
+            .verify_commitment(&expected.plan.context(), expected.commitment)
     );
     assert!(matches!(
         kernel.key_envelope(&publication, alice.subject),
         Err(RuleError::StaleGeneration)
     ));
+    let reopened = kernel.open_key_publication(&caller, DOMAIN).unwrap();
+    assert_eq!(
+        kernel.key_envelope(&reopened, alice.subject).unwrap(),
+        &expected.envelopes[0]
+    );
+    assert_eq!(
+        kernel.index_key_envelope(&reopened, alice.subject).unwrap(),
+        &expected.index_envelopes[0]
+    );
 
     let device = DeviceSigningKey::generate(&mut entropy).unwrap();
     let subject = Subject {
@@ -330,6 +342,11 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         kernel.open_current_phase_secret(&caller, DOMAIN, &alice.receiving),
         Err(RuleError::ManagementHostUnavailable)
     ));
+    assert!(kernel.key_envelope(&reopened, subject).is_err());
+    assert!(matches!(
+        kernel.open_key_publication(&caller, DOMAIN),
+        Err(RuleError::ManagementHostUnavailable)
+    ));
     let authority = kernel.authority(DOMAIN).unwrap();
     let manager =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut entropy).unwrap();
@@ -364,6 +381,10 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
     assert!(kernel.open_read(&caller, DOMAIN, RESOURCE).is_ok());
     assert!(matches!(
         kernel.open_current_phase_secret(&caller, DOMAIN, &alice.receiving),
+        Err(RuleError::WaitingKeys)
+    ));
+    assert!(matches!(
+        kernel.open_key_publication(&caller, DOMAIN),
         Err(RuleError::WaitingKeys)
     ));
 }

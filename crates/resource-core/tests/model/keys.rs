@@ -87,7 +87,8 @@ fn retire(kernel: &mut Kernel, owner: &Actor, device: DeviceId) {
 fn signed_complete_distribution_opens_for_every_device_without_online_receivers() {
     let owner = Actor::new(1);
     let reader = Actor::new(20);
-    let (mut kernel, manager) = setup(&[&owner, &reader]);
+    let outsider = Actor::new(40);
+    let (mut kernel, manager) = setup(&[&owner, &reader, &outsider]);
     let (extra, extra_key) = enroll(&mut kernel, &owner);
     let add = domain_record(
         &kernel,
@@ -105,19 +106,26 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
     let prepared = prepare(&kernel, &owner, 30);
     assert_eq!(prepared.distribution().plan.recipients.len(), 3);
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &prepared),
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::WaitingKeys)
     ));
     let record = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
     let id = kernel.observe_domain(DOMAIN, &record).unwrap();
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &prepared),
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::WaitingSeal)
     ));
     kernel.finish_domain(DOMAIN, id).unwrap();
     let publication = kernel
-        .open_key_publication(&owner.caller(&kernel), &prepared)
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
+    let reader_publication = kernel
+        .open_key_publication(&reader.caller(&kernel), DOMAIN)
+        .unwrap();
+    assert!(matches!(
+        kernel.open_key_publication(&outsider.caller(&kernel), DOMAIN),
+        Err(RuleError::NotAuthorized)
+    ));
     let received = kernel
         .open_current_phase_secret(&reader.caller(&kernel), DOMAIN, &reader.receiving)
         .unwrap();
@@ -140,6 +148,10 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
         ),
     ] {
         let envelope = kernel.key_envelope(&publication, subject).unwrap();
+        assert_eq!(
+            kernel.key_envelope(&reader_publication, subject).unwrap(),
+            envelope
+        );
         let opened = open_key_envelope(
             &prepared.distribution().plan.context(),
             &envelope.recipient,
@@ -149,6 +161,12 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
         .unwrap();
         assert_eq!(opened.expose_secret(), prepared.secret().expose_secret());
         let envelope = kernel.index_key_envelope(&publication, subject).unwrap();
+        assert_eq!(
+            kernel
+                .index_key_envelope(&reader_publication, subject)
+                .unwrap(),
+            envelope
+        );
         let opened = open_index_envelope(
             &prepared.distribution().plan.index_context(),
             &envelope.recipient,
@@ -251,13 +269,13 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
 
     // A correct signature and exact list are not proof of decryptable bytes.
     let mut corrupt = original.clone();
-    corrupt
+    let position = corrupt
         .envelopes
-        .iter_mut()
-        .find(|envelope| envelope.recipient.device == owner.device.device_id())
-        .unwrap()
-        .ciphertext[0] ^= 1;
-    let record = rotate(&kernel, &owner, &manager, corrupt);
+        .iter()
+        .position(|envelope| envelope.recipient.device == owner.device.device_id())
+        .unwrap();
+    corrupt.envelopes[position].ciphertext[0] ^= 1;
+    let record = rotate(&kernel, &owner, &manager, corrupt.clone());
     apply_domain(&mut kernel, &record);
     assert!(matches!(
         kernel.open_current_phase_secret(&owner.caller(&kernel), DOMAIN, &owner.receiving),
@@ -265,10 +283,12 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
             resource_crypto::CryptoError::AuthenticationFailed
         ))
     ));
-    assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &prepared),
-        Err(RuleError::WaitingKeys)
-    ));
+    let publication = kernel
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    let published = kernel.key_envelope(&publication, owner.subject()).unwrap();
+    assert_eq!(published, &corrupt.envelopes[position]);
+    assert_ne!(published, &original.envelopes[position]);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -296,7 +316,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         if cut == 2 {
             retire(&mut kernel, &owner, extra.device_id());
         }
-        let publication = kernel.open_key_publication(&caller, &prepared);
+        let publication = kernel.open_key_publication(&caller, DOMAIN);
         if cut == 3 {
             let publication = publication.unwrap();
             kernel.key_envelope(&publication, owner.subject()).unwrap();
@@ -322,7 +342,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         assert_eq!(kernel.work(&caller_work, work.id()).unwrap(), &work);
         // Historical control stays confirmed, but cannot act as current completeness.
         assert_eq!(kernel.observe_domain(DOMAIN, &record), Ok(id));
-        assert!(kernel.open_key_publication(&caller, &prepared).is_err());
+        assert!(kernel.open_key_publication(&caller, DOMAIN).is_err());
         assert!(matches!(
             kernel.open_current_phase_secret(&caller, DOMAIN, &owner.receiving),
             Err(RuleError::StaleGeneration)
@@ -335,7 +355,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         );
         let record = rotate(&kernel, &owner, &manager, fresh.distribution().clone());
         apply_domain(&mut kernel, &record);
-        let publication = kernel.open_key_publication(&caller, &fresh).unwrap();
+        let publication = kernel.open_key_publication(&caller, DOMAIN).unwrap();
         assert!(matches!(
             kernel.key_envelope(
                 &publication,
@@ -369,7 +389,7 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
     let record = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
     apply_domain(&mut kernel, &record);
     let publication = kernel
-        .open_key_publication(&owner.caller(&kernel), &prepared)
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
     enroll(&mut kernel, &outsider);
     kernel.key_envelope(&publication, owner.subject()).unwrap();
@@ -379,7 +399,7 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
         Err(RuleError::StaleGeneration)
     ));
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &prepared),
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::StaleGeneration)
     ));
     let fresh = prepare(&kernel, &owner, 50);
@@ -387,7 +407,7 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
     let record = rotate(&kernel, &owner, &manager, fresh.distribution().clone());
     apply_domain(&mut kernel, &record);
     kernel
-        .open_key_publication(&owner.caller(&kernel), &fresh)
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
     let unknown = domain_record(
         &kernel,
@@ -438,7 +458,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
     let record = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
     apply_domain(&mut kernel, &record);
     let publication = kernel
-        .open_key_publication(&owner.caller(&kernel), &prepared)
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
     let work = file(&kernel, &owner, vec![], 1);
     let owner_work = kernel.open_local_work(&owner.caller(&kernel)).unwrap();
@@ -484,7 +504,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
     kernel.finish_domain(DOMAIN, id).unwrap();
     assert!(
         kernel
-            .open_key_publication(&owner.caller(&kernel), &prepared)
+            .open_key_publication(&owner.caller(&kernel), DOMAIN)
             .is_err()
     );
     assert_eq!(
@@ -514,12 +534,12 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
     let right_record = rotate(&kernel, &owner, &manager, right.distribution().clone());
     let selected = apply_domain(&mut kernel, &left_record);
     let publication = kernel
-        .open_key_publication(&owner.caller(&kernel), &left)
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
     apply_domain(&mut kernel, &right_record);
     assert!(kernel.key_envelope(&publication, owner.subject()).is_err());
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &left),
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::ControlFork)
     ));
     let manager =
@@ -531,7 +551,7 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
         &original_index
     );
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), &left),
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::WaitingKeys)
     ));
     let fresh = prepare(&kernel, &owner, 50);
@@ -546,22 +566,84 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
             .unwrap()
             .verify_commitment(original_index.commitment)
     );
-    let publication = kernel
-        .open_key_publication(&owner.caller(&kernel), &fresh)
-        .unwrap();
+    let caller = owner.caller(&kernel);
+    let publication = kernel.open_key_publication(&caller, DOMAIN).unwrap();
     kernel.lock().unwrap();
     assert!(matches!(
         kernel.key_envelope(&publication, owner.subject()),
         Err(RuleError::Locked)
     ));
-    let caller = kernel.unlock(owner.subject(), &owner.device).unwrap();
+    let fresh_caller = kernel.unlock(owner.subject(), &owner.device).unwrap();
     assert!(matches!(
         kernel.key_envelope(&publication, owner.subject()),
         Err(RuleError::StaleGeneration)
     ));
     assert!(matches!(
-        kernel.open_key_publication(&caller, &fresh),
+        kernel.open_key_publication(&caller, DOMAIN),
         Err(RuleError::StaleGeneration)
+    ));
+    let reopened = kernel.open_key_publication(&fresh_caller, DOMAIN).unwrap();
+    assert_eq!(
+        kernel.key_envelope(&reopened, owner.subject()).unwrap(),
+        &fresh.distribution().envelopes[0]
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn publication_selects_only_current_signed_bytes_and_never_reactivates_old_phase_handles() {
+    let owner = Actor::new(1);
+    let (mut kernel, manager) = setup(&[&owner]);
+    let caller = owner.caller(&kernel);
+    let initial = prepare(&kernel, &owner, 30);
+    let record = rotate(&kernel, &owner, &manager, initial.distribution().clone());
+    apply_domain(&mut kernel, &record);
+    let original = kernel.open_key_publication(&caller, DOMAIN).unwrap();
+
+    let next = prepare(&kernel, &owner, 40);
+    let unsigned = prepare(&kernel, &owner, 50);
+    let still_current = kernel.open_key_publication(&caller, DOMAIN).unwrap();
+    assert_eq!(
+        kernel
+            .key_envelope(&still_current, owner.subject())
+            .unwrap(),
+        &initial.distribution().envelopes[0]
+    );
+    let record = rotate(&kernel, &owner, &manager, next.distribution().clone());
+    let id = kernel.observe_domain(DOMAIN, &record).unwrap();
+    assert!(matches!(
+        kernel.open_key_publication(&caller, DOMAIN),
+        Err(RuleError::WaitingSeal)
+    ));
+    kernel.finish_domain(DOMAIN, id).unwrap();
+    let expected = next.distribution().clone();
+    assert_ne!(expected, *unsigned.distribution());
+    drop((initial, next, unsigned));
+
+    for old in [original, still_current] {
+        assert!(matches!(
+            kernel.key_envelope(&old, owner.subject()),
+            Err(RuleError::StaleGeneration)
+        ));
+        assert!(matches!(
+            kernel.index_key_envelope(&old, owner.subject()),
+            Err(RuleError::StaleGeneration)
+        ));
+    }
+    let current = kernel.open_key_publication(&caller, DOMAIN).unwrap();
+    assert_eq!(
+        kernel.key_envelope(&current, owner.subject()).unwrap(),
+        &expected.envelopes[0]
+    );
+    assert_eq!(
+        kernel
+            .index_key_envelope(&current, owner.subject())
+            .unwrap(),
+        &expected.index_envelopes[0]
+    );
+    assert!(matches!(
+        kernel.open_key_publication(&caller, AccessDomainId::from_bytes([0xff; 32])),
+        Err(RuleError::NotAuthorized)
     ));
 }
 

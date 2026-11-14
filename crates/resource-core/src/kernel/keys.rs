@@ -17,11 +17,8 @@ use crate::{RuleError, Subject};
 /// Isolated effects for a signed control, not durable CryptoReady. The host
 /// still has to protect the secret and persist the complete control atomically.
 pub struct PreparedKeyDistribution {
-    caller: Subject,
-    instance: [u8; 32],
     distribution: KeyDistribution,
     secret: PhaseSecret,
-    generations: Generations,
 }
 
 impl PreparedKeyDistribution {
@@ -135,8 +132,6 @@ impl Kernel {
             .map(|recipient| seal_index_envelope(&index_context, recipient, index, entropy))
             .collect::<Result<_, _>>()?;
         Ok(PreparedKeyDistribution {
-            caller: caller.subject,
-            instance: self.instance,
             distribution: KeyDistribution {
                 plan,
                 commitment: secret.commitment(&context),
@@ -144,37 +139,25 @@ impl Kernel {
                 index_envelopes,
             },
             secret,
-            generations: self.generations(domain)?,
         })
     }
 
+    /// Reacquire output qualification from the current complete signed source,
+    /// not a retained preparation or a caller-supplied distribution. Any current
+    /// reader may relay these recipient-bound bytes; this grants no management
+    /// authority and proves neither their decryptability nor durable storage.
     pub fn open_key_publication(
         &self,
         caller: &Caller,
-        prepared: &PreparedKeyDistribution,
+        domain: AccessDomainId,
     ) -> Result<KeyPublication, RuleError> {
         self.check_caller(caller)?;
-        let plan = &prepared.distribution.plan;
-        let generations = self.generations(plan.domain)?;
-        if prepared.instance != self.instance
-            || prepared.caller != caller.subject
-            || prepared.generations.lock != generations.lock
-            || prepared.generations.identities != generations.identities
-        {
-            return Err(RuleError::StaleGeneration);
-        }
-        let authority = self.authority(plan.domain)?;
-        authority.can_read(caller.subject.user)?;
-        let distribution = authority.key_distribution()?;
-        if **distribution != prepared.distribution {
-            return Err(RuleError::WaitingKeys);
-        }
-        self.require_current_recipients(plan)?;
+        let distribution = self.current_phase_distribution(caller.subject, domain)?;
         Ok(KeyPublication {
             caller: caller.subject,
             instance: self.instance,
             distribution: Arc::clone(distribution),
-            generations,
+            generations: self.generations(domain)?,
         })
     }
 
