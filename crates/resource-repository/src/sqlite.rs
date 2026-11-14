@@ -22,22 +22,73 @@ pub struct SqliteRepository {
     recovery_required: bool,
 }
 
-impl SqliteRepository {
-    /// Parent directory creation and its permissions belong to the host.
-    pub fn create(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        Self::connect(path.as_ref(), true)
-    }
+/// Holds the physical writer before platform key protection, without creating
+/// a database or claiming a completed installation. Drop abandons reservation;
+/// create transfers this same lock into the original SQLite initialization.
+#[must_use = "hold until platform protection completes, then create or drop"]
+pub struct SqliteCreateReservation {
+    access: RepositoryAccess,
+}
 
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        Self::connect(path.as_ref(), false)
+impl SqliteCreateReservation {
+    pub fn create(self) -> Result<SqliteRepository, RepositoryError> {
+        SqliteRepository::connect(self.access, true)
     }
+}
 
-    fn connect(path: &Path, create: bool) -> Result<Self, RepositoryError> {
+struct RepositoryAccess {
+    path: PathBuf,
+    directory: File,
+    writer: WriterLock,
+}
+
+impl RepositoryAccess {
+    fn acquire(path: &Path, create: bool) -> Result<Self, RepositoryError> {
         let (path, parent) = absolute_path(path, create)?;
         let directory = File::open(parent).map_err(|_| RepositoryError::Unavailable)?;
         let mut lock_path = path.as_os_str().to_os_string();
         lock_path.push(".writer-lock");
         let writer = WriterLock::acquire(lock_path)?;
+        Ok(Self {
+            path,
+            directory,
+            writer,
+        })
+    }
+}
+
+impl SqliteRepository {
+    /// Parent directory creation and its permissions belong to the host.
+    pub fn create(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
+        Self::reserve_create(path)?.create()
+    }
+
+    /// Reserve before provisioning K_store, including across separate session
+    /// buses. Existing, partial or symlinked leaves are never reinitialized.
+    /// Only the writer-lock file may be created; no database/WAL is opened.
+    pub fn reserve_create(
+        path: impl AsRef<Path>,
+    ) -> Result<SqliteCreateReservation, RepositoryError> {
+        let access = RepositoryAccess::acquire(path.as_ref(), true)?;
+        match std::fs::symlink_metadata(&access.path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(SqliteCreateReservation { access })
+            }
+            Ok(_) => Err(RepositoryError::Conflict),
+            Err(_) => Err(RepositoryError::Unavailable),
+        }
+    }
+
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
+        Self::connect(RepositoryAccess::acquire(path.as_ref(), false)?, false)
+    }
+
+    fn connect(access: RepositoryAccess, create: bool) -> Result<Self, RepositoryError> {
+        let RepositoryAccess {
+            path,
+            directory,
+            writer,
+        } = access;
         if create {
             OpenOptions::new()
                 .create_new(true)

@@ -58,6 +58,136 @@ fn transaction(expected: Option<RecordRevision>) -> RepositoryTransaction {
     }
 }
 
+fn reservation_worker(path: &std::path::Path, mode: &str) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "creation_reservation_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("NOOSALT_TEST_RESERVATION_DATABASE", path)
+        .env("NOOSALT_TEST_RESERVATION_MODE", mode)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn creation_reservation_owns_one_physical_writer_before_and_after_database_initialization() {
+    let scratch = Scratch::new();
+    let reservation = SqliteRepository::reserve_create(&scratch.0).unwrap();
+    assert!(!scratch.0.try_exists().unwrap());
+    assert_eq!(
+        std::fs::read_dir(scratch.0.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
+    let alias = scratch.0.with_file_name("directory-alias");
+    std::os::unix::fs::symlink(scratch.0.parent().unwrap(), &alias).unwrap();
+    assert!(matches!(
+        SqliteRepository::reserve_create(alias.join("repository.sqlite")),
+        Err(RepositoryError::Busy)
+    ));
+    assert!(matches!(
+        SqliteRepository::create(&scratch.0),
+        Err(RepositoryError::Busy)
+    ));
+    reservation_worker(&scratch.0, "busy");
+    let mut repository = reservation.create().unwrap();
+    assert!(matches!(
+        SqliteRepository::open(&scratch.0),
+        Err(RepositoryError::Busy)
+    ));
+    reservation_worker(&scratch.0, "busy");
+    repository.commit(&transaction(None)).unwrap();
+    drop(repository);
+    assert!(matches!(
+        SqliteRepository::reserve_create(&scratch.0),
+        Err(RepositoryError::Conflict)
+    ));
+    let repository = SqliteRepository::open(&scratch.0).unwrap();
+    assert_eq!(
+        repository
+            .read(LocalRecordId::from_bytes([1; 32]))
+            .unwrap()
+            .unwrap()
+            .value,
+        value(1)
+    );
+}
+
+#[test]
+fn dropped_and_abruptly_exited_reservations_leave_no_database_and_release_the_writer() {
+    let scratch = Scratch::new();
+    let reservation = SqliteRepository::reserve_create(&scratch.0).unwrap();
+    drop(reservation);
+    assert!(!scratch.0.try_exists().unwrap());
+    reservation_worker(&scratch.0, "exit");
+    assert!(!scratch.0.try_exists().unwrap());
+    let reservation = SqliteRepository::reserve_create(&scratch.0).unwrap();
+    reservation_worker(&scratch.0, "busy");
+    drop(reservation.create().unwrap());
+    drop(SqliteRepository::open(&scratch.0).unwrap());
+}
+
+#[test]
+fn creation_reservations_never_overwrite_existing_late_or_dangling_files() {
+    let bytes = b"unrecognized or partially initialized installation";
+    for late in [false, true] {
+        let scratch = Scratch::new();
+        let reservation = late.then(|| SqliteRepository::reserve_create(&scratch.0).unwrap());
+        std::fs::write(&scratch.0, bytes).unwrap();
+        if let Some(reservation) = reservation {
+            assert!(matches!(
+                reservation.create(),
+                Err(RepositoryError::Conflict)
+            ));
+        }
+        assert!(matches!(
+            SqliteRepository::reserve_create(&scratch.0),
+            Err(RepositoryError::Conflict)
+        ));
+        assert_eq!(std::fs::read(&scratch.0).unwrap(), bytes);
+    }
+    let scratch = Scratch::new();
+    let missing = scratch.0.with_file_name("missing.sqlite");
+    std::os::unix::fs::symlink(&missing, &scratch.0).unwrap();
+    assert!(matches!(
+        SqliteRepository::reserve_create(&scratch.0),
+        Err(RepositoryError::Conflict)
+    ));
+    assert!(!missing.try_exists().unwrap());
+    assert_eq!(std::fs::read_link(&scratch.0).unwrap(), missing);
+}
+
+#[test]
+#[ignore = "subprocess helper also exits without reservation destructors"]
+fn creation_reservation_worker() {
+    let path = PathBuf::from(std::env::var_os("NOOSALT_TEST_RESERVATION_DATABASE").unwrap());
+    match std::env::var("NOOSALT_TEST_RESERVATION_MODE")
+        .unwrap()
+        .as_str()
+    {
+        "busy" => assert!(matches!(
+            SqliteRepository::reserve_create(path),
+            Err(RepositoryError::Busy)
+        )),
+        "exit" => {
+            let _reservation = SqliteRepository::reserve_create(&path).unwrap();
+            assert!(!path.try_exists().unwrap());
+            std::process::exit(0);
+        }
+        _ => panic!("invalid reservation test mode"),
+    }
+}
+
 #[test]
 fn sqlite_batches_are_atomic_compare_and_write_and_keep_full_width_revisions() {
     let scratch = Scratch::new();

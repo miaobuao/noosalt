@@ -1,6 +1,7 @@
 use super::*;
 
 use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis};
+use resource_core::repository::RepositoryError;
 use resource_core::{Appointment, Request, RuleError, SignedRequest, Subject};
 use resource_crypto::{
     DeviceSigningKey, EntropyUnavailable, HpkeReceivingKey, ManagementSigningKey,
@@ -111,6 +112,25 @@ fn isolated_provider_worker() {
     assert_refused(&mut host, STORE, KeyHostError::Unavailable);
     let password = password();
     let provider = Provider::start(&connection, &root, &password, 0);
+    let database = root.join("repository.sqlite");
+    let reservation = SqliteRepository::reserve_create(&database).unwrap();
+    let output = Command::new("dbus-run-session")
+        .arg("--")
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "linux::tests::repository_reservation_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert_eq!(
         host.unseal(STORE, NONINTERACTIVE).err(),
         Some(KeyHostError::UnknownKey)
@@ -138,9 +158,9 @@ fn isolated_provider_worker() {
     assert_eq!(protected.store_id(), STORE);
     assert_eq!(protected.protection(), StoreKeyProtection::SystemSoftware);
 
-    let database = root.join("repository.sqlite");
+    assert!(!database.try_exists().unwrap());
     let mut session = ResourceSession::create_protected(
-        SqliteRepository::create(&database).unwrap(),
+        reservation.create().unwrap(),
         protected,
         &mut Entropy(0x80),
     )
@@ -441,6 +461,18 @@ fn mutex_worker() {
     );
     let unrelated = Lease::acquire(OTHER).unwrap();
     drop(unrelated);
+}
+
+#[test]
+#[ignore = "physical installation writer subprocess on a separate D-Bus"]
+fn repository_reservation_worker() {
+    let root = child_root();
+    let connection = Connection::session().unwrap();
+    assert!(!has_provider(&connection));
+    assert!(matches!(
+        SqliteRepository::reserve_create(root.join("repository.sqlite")),
+        Err(RepositoryError::Busy)
+    ));
 }
 
 fn test_provider_rejections(host: &mut SecretServiceKeyHost, connection: &Connection) {
