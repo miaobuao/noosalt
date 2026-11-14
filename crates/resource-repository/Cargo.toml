@@ -14,6 +14,7 @@ resource-crypto.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rusqlite.workspace = true
+rustix.workspace = true
 
 [lints]
 workspace = true

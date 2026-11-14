@@ -6,7 +6,7 @@ mod sqlite;
 #[cfg(unix)]
 mod writer;
 #[cfg(unix)]
-pub use sqlite::{SqliteCreateReservation, SqliteRepository};
+pub use sqlite::{SqliteCreateFailure, SqliteCreateReservation, SqliteRepository};
 
 #[cfg(target_os = "linux")]
 mod objects;

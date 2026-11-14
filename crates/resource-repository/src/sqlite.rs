@@ -1,5 +1,5 @@
-use std::fs::{File, OpenOptions};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,6 +14,9 @@ use crate::writer::WriterLock;
 mod installation;
 use installation::InstallationMetadata;
 
+mod creation;
+pub use creation::{SqliteCreateFailure, SqliteCreateReservation};
+
 const APPLICATION_ID: u32 = 0x4e534c54;
 
 /// Single-host writer on Unix. WAL/FULL, fullfsync where supported, and parent
@@ -24,38 +27,6 @@ pub struct SqliteRepository {
     _writer: WriterLock,
     installation: InstallationMetadata,
     recovery_required: bool,
-}
-
-/// Holds the physical writer before platform key protection, without creating
-/// a database or claiming a completed installation. Drop abandons reservation;
-/// create transfers this same lock into the original SQLite initialization.
-#[must_use = "hold until platform protection completes, then create or drop"]
-pub struct SqliteCreateReservation {
-    access: RepositoryAccess,
-}
-
-impl SqliteCreateReservation {
-    /// Read and finish the public identity's durability barrier before platform
-    /// provisioning. None is not proof that an installation never existed.
-    pub fn installation_id(&mut self) -> Result<Option<LocalStoreId>, RepositoryError> {
-        self.access.installation.read(&self.access.directory)
-    }
-
-    /// Bind before asking a platform to protect K_store. Reuse an existing
-    /// identity; never replace it, infer a bootstrap phase or create a database.
-    pub fn bind_installation(&mut self, store: LocalStoreId) -> Result<(), RepositoryError> {
-        match std::fs::symlink_metadata(&self.access.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Ok(_) => return Err(RepositoryError::Conflict),
-            Err(_) => return Err(RepositoryError::Unavailable),
-        }
-        self.access.installation.bind(store, &self.access.directory)
-    }
-
-    pub fn create(self) -> Result<SqliteRepository, RepositoryError> {
-        self.access.installation.check(&self.access.directory)?;
-        SqliteRepository::connect(self.access, true)
-    }
 }
 
 struct RepositoryAccess {
@@ -95,17 +66,16 @@ impl SqliteRepository {
         path: impl AsRef<Path>,
     ) -> Result<SqliteCreateReservation, RepositoryError> {
         let access = RepositoryAccess::acquire(path.as_ref(), true)?;
-        match std::fs::symlink_metadata(&access.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                Ok(SqliteCreateReservation { access })
-            }
-            Ok(_) => Err(RepositoryError::Conflict),
-            Err(_) => Err(RepositoryError::Unavailable),
-        }
+        creation::check_vacant(&access.path)?;
+        Ok(SqliteCreateReservation::new(access))
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, RepositoryError> {
-        Self::connect(RepositoryAccess::acquire(path.as_ref(), false)?, false)
+        let access = RepositoryAccess::acquire(path.as_ref(), false)?;
+        let connection = Self::open_connection(&access.path)?;
+        let mut repository = Self::from_connection(connection, access);
+        repository.recover()?;
+        Ok(repository)
     }
 
     /// A public platform-key locator, never authority or an initialization
@@ -114,41 +84,37 @@ impl SqliteRepository {
         self.installation.read(&self.directory)
     }
 
-    fn connect(access: RepositoryAccess, create: bool) -> Result<Self, RepositoryError> {
+    fn from_connection(connection: Connection, access: RepositoryAccess) -> Self {
         let RepositoryAccess {
-            path,
             directory,
             writer,
             installation,
+            ..
         } = access;
-        if create {
-            OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(&path)
-                .map_err(|error| match error.kind() {
-                    std::io::ErrorKind::AlreadyExists => RepositoryError::Conflict,
-                    _ => RepositoryError::Unavailable,
-                })?;
+        Self {
+            connection,
+            directory,
+            _writer: writer,
+            installation,
+            recovery_required: true,
         }
-        let mut connection = Connection::open_with_flags(
-            &path,
+    }
+
+    fn open_connection(path: &Path) -> Result<Connection, RepositoryError> {
+        let connection = Connection::open_with_flags(
+            path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(map_error)?;
         connection.busy_timeout(Duration::ZERO).map_err(map_error)?;
-        if !create {
-            let application: u32 = connection
-                .pragma_query_value(None, "application_id", |row| row.get(0))
-                .map_err(map_error)?;
-            let schema: u32 = connection
-                .pragma_query_value(None, "user_version", |row| row.get(0))
-                .map_err(map_error)?;
-            if application != APPLICATION_ID || schema != 1 {
-                return Err(RepositoryError::Corrupt);
-            }
+        let application: u32 = connection
+            .pragma_query_value(None, "application_id", |row| row.get(0))
+            .map_err(map_error)?;
+        let schema: u32 = connection
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(map_error)?;
+        if application != APPLICATION_ID || schema != 1 {
+            return Err(RepositoryError::Corrupt);
         }
         connection
             .execute_batch(
@@ -169,54 +135,14 @@ impl SqliteRepository {
         if mode != "wal" || synchronous != 2 {
             return Err(RepositoryError::Unavailable);
         }
-        if create {
-            let transaction = connection
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(map_error)?;
-            transaction
-                .execute_batch(
-                    "CREATE TABLE records (
-                         key BLOB PRIMARY KEY NOT NULL CHECK(length(key) = 32),
-                         revision BLOB NOT NULL CHECK(length(revision) = 8),
-                         value BLOB NOT NULL
-                     ) STRICT, WITHOUT ROWID;
-                     PRAGMA user_version=1;",
-                )
-                .map_err(map_error)?;
-            transaction
-                .pragma_update(None, "application_id", APPLICATION_ID)
-                .map_err(map_error)?;
-            transaction
-                .commit()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-        }
-        let mut repository = Self {
-            connection,
-            directory,
-            _writer: writer,
-            installation,
-            recovery_required: true,
-        };
-        repository.recover()?;
-        Ok(repository)
+        Ok(connection)
     }
 }
 
 impl Repository for SqliteRepository {
     fn recover(&mut self) -> Result<(), RepositoryError> {
         self.recovery_required = true;
-        // A readable WAL frame is not yet evidence that a previous failed
-        // fsync/namespace barrier completed. Finish a FULL checkpoint first.
-        let busy: u32 = self
-            .connection
-            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
-            .map_err(map_error)?;
-        if busy != 0 {
-            return Err(RepositoryError::Busy);
-        }
-        self.directory
-            .sync_all()
-            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        recover_connection(&self.connection, &self.directory)?;
         self.recovery_required = false;
         Ok(())
     }
@@ -307,6 +233,20 @@ impl SqliteRepository {
             .sync_all()
             .map_err(|_| RepositoryError::OutcomeUnknown)
     }
+}
+
+fn recover_connection(connection: &Connection, directory: &File) -> Result<(), RepositoryError> {
+    // A readable WAL frame is not evidence that the previous file/namespace
+    // barrier completed. Creation and ordinary recovery use the same barrier.
+    let busy: u32 = connection
+        .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+        .map_err(map_error)?;
+    if busy != 0 {
+        return Err(RepositoryError::Busy);
+    }
+    directory
+        .sync_all()
+        .map_err(|_| RepositoryError::OutcomeUnknown)
 }
 
 fn absolute_path(path: &Path, create: bool) -> Result<(PathBuf, PathBuf), RepositoryError> {
