@@ -199,6 +199,131 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn historical_phase_sources_share_immutable_bindings_without_reviving_current_qualification() {
+    let owner = Actor::new(1);
+    let reader = Actor::new(20);
+    let (mut kernel, manager) = setup(&[&owner, &reader]);
+    let genesis = kernel.authority(DOMAIN).unwrap().current_control().unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, genesis),
+        Err(RuleError::WaitingKeys)
+    );
+    let add = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::SetMember {
+            user: reader.user,
+            role: Some(Role::Viewer),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &add);
+    let prepared = prepare(&kernel, &owner, 30);
+    let rotation = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
+    let policy = kernel.observe_domain(DOMAIN, &rotation).unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, policy),
+        Err(RuleError::WaitingSeal)
+    );
+    kernel.finish_domain(DOMAIN, policy).unwrap();
+    let caller = owner.caller(&kernel);
+    let handle = kernel.open_phase_secret_handle(&caller, DOMAIN).unwrap();
+    let original = kernel.phase_secret_binding(&handle).unwrap().clone();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, policy),
+        Ok(&original)
+    );
+    let next_manager =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(70)).unwrap();
+    let handoff = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::Handoff {
+            manager: Appointment::new(1, owner.subject(), &next_manager).unwrap(),
+            host: owner.reference(&kernel),
+        },
+        vec![],
+        2,
+    );
+    let successor = apply_domain(&mut kernel, &handoff);
+    let manager = next_manager;
+    assert!(std::ptr::eq(
+        kernel
+            .historical_phase_secret_source(DOMAIN, policy)
+            .unwrap(),
+        kernel
+            .historical_phase_secret_source(DOMAIN, successor)
+            .unwrap(),
+    ));
+    enroll(&mut kernel, &owner);
+    assert!(matches!(
+        kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, policy),
+        Ok(&original)
+    );
+    let removal = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::SetMember {
+            user: reader.user,
+            role: None,
+        },
+        vec![],
+        3,
+    );
+    let removal = kernel.observe_domain(DOMAIN, &removal).unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, removal),
+        Err(RuleError::WaitingSeal)
+    );
+    kernel.finish_domain(DOMAIN, removal).unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, removal),
+        Err(RuleError::WaitingKeys)
+    );
+    let next = prepare(&kernel, &owner, 40);
+    let rotation = rotate(&kernel, &owner, &manager, next.distribution().clone());
+    let next_policy = apply_domain(&mut kernel, &rotation);
+    assert_ne!(
+        kernel.historical_phase_secret_source(DOMAIN, next_policy),
+        Ok(&original)
+    );
+    assert!(matches!(
+        kernel.phase_secret_binding(&handle),
+        Err(RuleError::StaleGeneration)
+    ));
+    kernel.lock().unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, policy),
+        Ok(&original)
+    );
+    assert!(matches!(
+        kernel.open_phase_secret_handle(&caller, DOMAIN),
+        Err(RuleError::Locked)
+    ));
+    let unknown = ObjectId::from_bytes([0xff; 32]);
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, DomainControlId::from_object_id(unknown)),
+        Err(RuleError::MissingControl(unknown))
+    );
+    assert_eq!(
+        kernel.historical_phase_secret_source(AccessDomainId::from_bytes([0xff; 32]), policy),
+        Err(RuleError::NotAuthorized)
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_plans() {
     let owner = Actor::new(1);
     let (mut kernel, manager) = setup(&[&owner]);
@@ -533,6 +658,10 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
     let left_record = rotate(&kernel, &owner, &manager, left.distribution().clone());
     let right_record = rotate(&kernel, &owner, &manager, right.distribution().clone());
     let selected = apply_domain(&mut kernel, &left_record);
+    let historical = kernel
+        .historical_phase_secret_source(DOMAIN, selected)
+        .unwrap()
+        .clone();
     let publication = kernel
         .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
@@ -542,10 +671,22 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
         kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::ControlFork)
     ));
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, selected),
+        Ok(&historical)
+    );
     let manager =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(70)).unwrap();
     let recovery = recovery(&kernel, &owner, selected, &manager, 1);
-    kernel.recover_domain(&recovery).unwrap();
+    let recovered = kernel.recover_domain(&recovery).unwrap();
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, recovered),
+        Err(RuleError::WaitingKeys)
+    );
+    assert_eq!(
+        kernel.historical_phase_secret_source(DOMAIN, selected),
+        Ok(&historical)
+    );
     assert_eq!(
         kernel.authority(DOMAIN).unwrap().domain_index_binding(),
         &original_index

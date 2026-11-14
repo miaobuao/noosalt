@@ -17,7 +17,7 @@ use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
 use crate::identity::VerifiedDevice;
 use crate::journal::{Entry, Journal};
-use crate::keys::{DomainIndexBinding, KeyDistribution};
+use crate::keys::{DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseSecretBinding};
 use crate::{
     Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
     Subject,
@@ -381,7 +381,7 @@ struct DomainState {
     phase: u64,
     sealed: BTreeSet<FactId>,
     phase_policies: BTreeSet<DomainControlId>,
-    keys: Option<Arc<KeyDistribution>>,
+    keys: Option<Arc<PhaseKeySource>>,
 }
 
 /// Exact policy evidence for historical validation, not current service access.
@@ -594,7 +594,7 @@ impl Authority {
         Ok(entry.state.members.keys().copied().collect())
     }
 
-    pub(crate) fn key_distribution(&self) -> Result<&Arc<KeyDistribution>, RuleError> {
+    pub(crate) fn key_source(&self) -> Result<&Arc<PhaseKeySource>, RuleError> {
         self.require_management()?;
         self.journal
             .current()?
@@ -602,6 +602,22 @@ impl Authority {
             .keys
             .as_ref()
             .ok_or(RuleError::WaitingKeys)
+    }
+
+    pub(crate) fn historical_phase_secret_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<&PhaseSecretBinding, RuleError> {
+        let entry = self.journal.get(policy.object_id())?;
+        if !entry.ready {
+            return Err(RuleError::WaitingSeal);
+        }
+        Ok(entry
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)?
+            .binding())
     }
 
     pub fn historical_writer(
@@ -872,7 +888,7 @@ impl Authority {
                     return Err(RuleError::NotAuthorized);
                 }
                 state.phase = next(state.phase)?;
-                state.keys = Some(Arc::new(*distribution.clone()));
+                state.keys = Some(Arc::new(PhaseKeySource::new(*distribution.clone())));
             }
             DomainChange::SetMember {
                 user,

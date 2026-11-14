@@ -6,12 +6,16 @@ use resource_crypto::{
     open_key_envelope, seal_index_envelope, seal_key_envelope,
 };
 use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
-use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId, UserControlId, UserId};
+use resource_types::{
+    AccessDomainId, DomainControlId, IntentNonce, ProtocolProfileId, UserControlId, UserId,
+};
 
 use super::{Caller, Generations, Kernel};
 use crate::control::next;
 use crate::identity::VerifiedDevice;
-use crate::keys::{DomainIndexBinding, KeyDistribution, PhaseSecretBinding, RecipientPlan};
+use crate::keys::{
+    DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseSecretBinding, RecipientPlan,
+};
 use crate::{RuleError, Subject};
 
 /// Isolated effects for a signed control, not durable CryptoReady. The host
@@ -35,11 +39,11 @@ impl PreparedKeyDistribution {
 ///
 /// ```compile_fail
 /// use resource_core::KeyPublication;
-/// fn forge() -> KeyPublication { KeyPublication { phase: todo!(), distribution: todo!() } }
+/// fn forge() -> KeyPublication { KeyPublication { phase: todo!(), source: todo!() } }
 /// ```
 pub struct KeyPublication {
     phase: PhaseSecretHandle,
-    distribution: Arc<KeyDistribution>,
+    source: Arc<PhaseKeySource>,
 }
 
 impl KeyPublication {
@@ -169,10 +173,10 @@ impl Kernel {
         domain: AccessDomainId,
     ) -> Result<KeyPublication, RuleError> {
         let phase = self.open_phase_secret_handle(caller, domain)?;
-        let distribution = self.authority(domain)?.key_distribution()?;
+        let source = self.authority(domain)?.key_source()?;
         Ok(KeyPublication {
             phase,
-            distribution: Arc::clone(distribution),
+            source: Arc::clone(source),
         })
     }
 
@@ -195,13 +199,25 @@ impl Kernel {
         domain: AccessDomainId,
     ) -> Result<PhaseSecretHandle, RuleError> {
         self.check_caller(caller)?;
-        let distribution = self.current_phase_distribution(caller.subject, domain)?;
+        let source = self.current_phase_source(caller.subject, domain)?;
         Ok(PhaseSecretHandle {
             caller: caller.subject,
             instance: self.instance,
-            binding: PhaseSecretBinding::of(distribution),
+            binding: source.binding().clone(),
             generations: self.generations(domain)?,
         })
+    }
+
+    /// Public evidence at a complete historical policy, not a current reader,
+    /// secret-store handle or permission to publish. Current identity changes
+    /// must not rewrite the exact source used by an already accepted policy.
+    pub fn historical_phase_secret_source(
+        &self,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+    ) -> Result<&PhaseSecretBinding, RuleError> {
+        self.authority(domain)?
+            .historical_phase_secret_source(policy)
     }
 
     /// Does not rescan recipients or rehash their complete distribution on the
@@ -223,9 +239,9 @@ impl Kernel {
         key: &HpkeReceivingKey,
     ) -> Result<PhaseSecret, RuleError> {
         let binding = self.phase_secret_binding(handle)?;
-        let distribution = self.authority(binding.context.domain)?.key_distribution()?;
+        let source = self.authority(binding.context.domain)?.key_source()?;
         let expected = recipient(&self.current_subject(handle.caller)?);
-        let envelope = envelope_for(&distribution.envelopes, handle.caller)?;
+        let envelope = envelope_for(&source.distribution.envelopes, handle.caller)?;
         let secret = open_key_envelope(&binding.context, &expected, key, envelope)?;
         if !secret.verify_commitment(&binding.context, binding.commitment) {
             return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
@@ -268,7 +284,8 @@ impl Kernel {
         key: &HpkeReceivingKey,
     ) -> Result<DomainIndexKey, RuleError> {
         let binding = self.domain_index_binding(handle)?;
-        let distribution = self.current_phase_distribution(handle.caller, binding.domain)?;
+        let source = self.current_phase_source(handle.caller, binding.domain)?;
+        let distribution = &source.distribution;
         let expected = recipient(&self.current_subject(handle.caller)?);
         let envelope = envelope_for(&distribution.index_envelopes, handle.caller)?;
         let index =
@@ -318,26 +335,27 @@ impl Kernel {
         subject: Subject,
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
-        let distribution = self.current_phase_distribution(subject, binding.context.domain)?;
-        if PhaseSecretBinding::of(distribution) != *binding {
+        let source = self.current_phase_source(subject, binding.context.domain)?;
+        if source.binding() != binding {
             return Err(RuleError::WrongScope);
         }
         Ok(())
     }
 
-    fn current_phase_distribution(
+    fn current_phase_source(
         &self,
         subject: Subject,
         domain: AccessDomainId,
-    ) -> Result<&Arc<KeyDistribution>, RuleError> {
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
         self.current_subject(subject)?;
         let authority = self.authority(domain)?;
         authority.can_read(subject.user)?;
-        let distribution = authority.key_distribution()?;
+        let source = authority.key_source()?;
+        let distribution = &source.distribution;
         self.require_current_recipients(&distribution.plan)?;
         envelope_for(&distribution.envelopes, subject)?;
         envelope_for(&distribution.index_envelopes, subject)?;
-        Ok(distribution)
+        Ok(source)
     }
 
     /// Recheck immediately before every controlled fragment, including retries.
@@ -347,7 +365,7 @@ impl Kernel {
         recipient: Subject,
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         self.phase_secret_binding(&publication.phase)?;
-        envelope_for(&publication.distribution.envelopes, recipient)
+        envelope_for(&publication.source.distribution.envelopes, recipient)
     }
 
     pub fn index_key_envelope<'a>(
@@ -357,7 +375,7 @@ impl Kernel {
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         // The same barrier guards both purpose-separated output lists.
         self.key_envelope(publication, recipient)?;
-        envelope_for(&publication.distribution.index_envelopes, recipient)
+        envelope_for(&publication.source.distribution.index_envelopes, recipient)
     }
 
     pub(super) fn validate_key_distribution(

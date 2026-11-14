@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::envelope::{
@@ -186,8 +187,29 @@ pub struct PhaseSecretBinding {
     pub distribution: ObjectId,
 }
 
+/// Shared by policies in one accepted phase. Only immutable public data is
+/// cached here; current qualification remains the kernel's responsibility.
+pub(crate) struct PhaseKeySource {
+    pub distribution: KeyDistribution,
+    binding: OnceLock<PhaseSecretBinding>,
+}
+
+impl PhaseKeySource {
+    pub fn new(distribution: KeyDistribution) -> Self {
+        Self {
+            distribution,
+            binding: OnceLock::new(),
+        }
+    }
+
+    pub fn binding(&self) -> &PhaseSecretBinding {
+        self.binding
+            .get_or_init(|| PhaseSecretBinding::of(&self.distribution))
+    }
+}
+
 impl PhaseSecretBinding {
-    pub(crate) fn of(distribution: &KeyDistribution) -> Self {
+    fn of(distribution: &KeyDistribution) -> Self {
         Self {
             context: distribution.plan.context(),
             commitment: distribution.commitment,
