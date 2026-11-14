@@ -133,6 +133,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
     const CONTENT: &[u8] = b"recovered receiving key";
     let alice = Actor::new(10);
     let subject = alice.subject;
+    let recovery_public_key = alice.genesis.recovery_public_key;
     let repository = TestRepository::default();
     let (session, manager) = local_setup(repository.clone(), &[&alice]);
     drop(session);
@@ -151,6 +152,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
     let (ready, binding, status, original) = host
         .with_local_device(|session, caller, signing| {
             let identity = session.kernel()?.identity(subject.user)?;
+            assert_eq!(identity.recovery_public_key(), recovery_public_key);
             let next = DeviceSigningKey::generate(&mut Entropy(0x81))?;
             let request = SignedRequest::sign(
                 Request {
@@ -299,6 +301,13 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
     host.complete_local_unlock(attempt, store_key(), &mut Entropy(0xa0))
         .unwrap();
     host.with_local_device(|session, caller, _| {
+        assert_eq!(
+            session
+                .kernel()?
+                .identity(subject.user)?
+                .recovery_public_key(),
+            recovery_public_key
+        );
         let handle = session.kernel()?.open_phase_secret_handle(caller, DOMAIN)?;
         session.load_phase_secret(caller, &handle)?;
         assert!(matches!(

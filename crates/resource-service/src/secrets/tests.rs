@@ -49,7 +49,7 @@ fn secret_records_are_strict_material_not_deserializable_current_qualification()
         match mode {
             0 => changed.secret = PhaseSecret::from_bytes([6; 32]),
             1 => changed.binding.context.phase -= 1,
-            _ => changed.binding.context.purpose = SecretPurpose::PersonalRecovery,
+            _ => changed.binding.context.purpose = SecretPurpose::DomainIndex,
         }
         assert!(
             StoredPhaseSecret::from_canonical_bytes(&Zeroizing::new(changed.to_canonical_bytes()))

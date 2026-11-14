@@ -6,6 +6,7 @@ use resource_crypto::{
 };
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
+use resource_types::recovery::RecoveryPublicKey;
 use resource_types::{
     CanonicalSet, DeviceId, Ed25519Signature, EndpointId, IdentityProfileId, IntentNonce,
     ManagementKeyId, ObjectId, ReceivingKeyId, UserControlId, UserId,
@@ -111,6 +112,7 @@ impl WireValue for DeviceRegistration {
 pub struct UserGenesis {
     pub user: UserId,
     pub profile: IdentityProfileId,
+    pub recovery_public_key: RecoveryPublicKey,
     pub device: DeviceRegistration,
     pub manager: Appointment,
     pub signature: Ed25519Signature,
@@ -121,11 +123,13 @@ impl UserGenesis {
         profile: IdentityProfileId,
         device: DeviceRegistration,
         manager: Appointment,
+        recovery_public_key: RecoveryPublicKey,
         root: &impl RecoverySigner,
     ) -> Result<Self, RuleError> {
         let mut genesis = Self {
             user: root.user_id(),
             profile,
+            recovery_public_key,
             device,
             manager,
             signature: Ed25519Signature::from_bytes([0; 64]),
@@ -139,10 +143,11 @@ impl UserGenesis {
 
     fn body_bytes(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
-        encoder.array(5);
+        encoder.array(6);
         SchemaVersion.encode(&mut encoder);
         self.user.encode(&mut encoder);
         self.profile.encode(&mut encoder);
+        self.recovery_public_key.encode(&mut encoder);
         self.device.encode(&mut encoder);
         self.manager.encode(&mut encoder);
         encoder.into_bytes()
@@ -163,11 +168,12 @@ impl WireValue for UserGenesis {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         let mut body = Decoder::new(decoder.bytes()?);
-        body.array(5)?;
+        body.array(6)?;
         SchemaVersion::decode(&mut body)?;
         let value = Self {
             user: UserId::decode(&mut body)?,
             profile: IdentityProfileId::decode(&mut body)?,
+            recovery_public_key: RecoveryPublicKey::decode(&mut body)?,
             device: DeviceRegistration::decode(&mut body)?,
             manager: Appointment::decode(&mut body)?,
             signature: Ed25519Signature::decode(decoder)?,
@@ -331,6 +337,7 @@ impl VerifiedDevice {
 pub struct Identity {
     user: UserId,
     profile: IdentityProfileId,
+    recovery_public_key: RecoveryPublicKey,
     journal: Journal<UserState>,
     retired: BTreeSet<DeviceId>,
 }
@@ -366,6 +373,7 @@ impl Identity {
         Ok(Self {
             user: expected_user,
             profile: expected_profile,
+            recovery_public_key: genesis.recovery_public_key,
             journal: Journal::new(genesis.id().object_id(), state),
             retired: BTreeSet::new(),
         })
@@ -376,6 +384,9 @@ impl Identity {
     }
     pub fn profile(&self) -> IdentityProfileId {
         self.profile
+    }
+    pub fn recovery_public_key(&self) -> RecoveryPublicKey {
+        self.recovery_public_key
     }
     pub fn generation(&self) -> u64 {
         self.journal.generation()

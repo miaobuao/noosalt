@@ -559,7 +559,7 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
             1 => bad.context.domain = AccessDomainId::from_bytes([0xff; 32]),
             2 => bad.context.phase += 1,
             3 => bad.context.plan = KeyContextId::from_bytes([0xff; 32]),
-            4 => bad.context.purpose = resource_types::envelope::SecretPurpose::PersonalRecovery,
+            4 => bad.context.purpose = resource_types::envelope::SecretPurpose::DomainIndex,
             5 => bad.distribution = ObjectId::from_bytes([0xff; 32]),
             _ => {
                 bad.commitment =

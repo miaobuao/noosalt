@@ -47,7 +47,7 @@ fn phase_secret_commitment_matches_an_independent_context_bound_vector() {
             1 => changed.domain = AccessDomainId::from_bytes([0; 32]),
             2 => changed.phase -= 1,
             3 => changed.plan = KeyContextId::from_bytes([0; 32]),
-            _ => changed.purpose = SecretPurpose::PersonalRecovery,
+            _ => changed.purpose = SecretPurpose::DomainIndex,
         }
         assert!(!secret.verify_commitment(&changed, commitment));
     }
@@ -87,11 +87,15 @@ fn every_context_recipient_and_ciphertext_field_is_authenticated() {
             1 => changed.domain = AccessDomainId::from_bytes([0; 32]),
             2 => changed.phase -= 1,
             3 => changed.plan = KeyContextId::from_bytes([0; 32]),
-            _ => changed.purpose = SecretPurpose::PersonalRecovery,
+            _ => changed.purpose = SecretPurpose::DomainIndex,
         }
         assert!(matches!(
             open_key_envelope(&changed, &recipient, &key, &sealed),
-            Err(CryptoError::AuthenticationFailed)
+            Err(error) if error == if field == 4 {
+                CryptoError::EnvelopeMismatch
+            } else {
+                CryptoError::AuthenticationFailed
+            }
         ));
     }
     for field in 0..4 {

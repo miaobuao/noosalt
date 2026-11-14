@@ -124,6 +124,7 @@ impl Actor {
             IDENTITY_PROFILE,
             registration,
             Appointment::new(0, subject, &manager).unwrap(),
+            root.recovery_public_key(),
             &root,
         )
         .unwrap();

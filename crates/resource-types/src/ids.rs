@@ -63,6 +63,8 @@ ids!(
     ObjectWorkId,
     /// One private sequential byte import, independent of a shared file fact.
     FileImportId,
+    /// One encrypted recovery bundle, not a live device or resource identity.
+    BackupId,
     IntentDigest,
     /// Host-bound namespace for one installation's encrypted repository.
     LocalStoreId,

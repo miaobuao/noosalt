@@ -54,7 +54,6 @@ impl WireValue for DomainIndexCommitment {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretPurpose {
     DomainPhase,
-    PersonalRecovery,
     DomainIndex,
 }
 
@@ -62,7 +61,6 @@ impl WireValue for SecretPurpose {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.unsigned(match self {
             Self::DomainPhase => 0,
-            Self::PersonalRecovery => 1,
             Self::DomainIndex => 2,
         });
     }
@@ -70,7 +68,6 @@ impl WireValue for SecretPurpose {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match decoder.unsigned()? {
             0 => Ok(Self::DomainPhase),
-            1 => Ok(Self::PersonalRecovery),
             2 => Ok(Self::DomainIndex),
             _ => Err(DecodeError::InvalidValue),
         }

@@ -8,6 +8,7 @@ pub mod fact;
 mod identity;
 mod ids;
 pub mod local;
+pub mod recovery;
 mod resource;
 mod set;
 mod signature;

@@ -23,6 +23,7 @@ fn registration_binds_user_device_endpoint_receiver_and_appointment() {
             IDENTITY_PROFILE,
             device,
             alice.genesis.manager.clone(),
+            alice.genesis.recovery_public_key,
             &alice.root,
         )
         .unwrap();
@@ -34,6 +35,7 @@ fn registration_binds_user_device_endpoint_receiver_and_appointment() {
         IDENTITY_PROFILE,
         alice.genesis.device.clone(),
         manager,
+        alice.genesis.recovery_public_key,
         &alice.root,
     )
     .unwrap();
@@ -311,6 +313,10 @@ fn new_device_can_review_old_work_but_user_recovery_does_not_restore_membership(
     )
     .unwrap();
     let recovered = kernel.recover_user(&recovery).unwrap();
+    assert_eq!(
+        kernel.identity(bob.user).unwrap().recovery_public_key(),
+        bob.genesis.recovery_public_key
+    );
     let caller = kernel.authenticate(subject, &next_device).unwrap();
     let caller_work = kernel.open_local_work(&caller).unwrap();
     assert_eq!(kernel.work(&caller_work, offline.id()).unwrap(), &offline);

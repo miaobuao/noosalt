@@ -17,6 +17,11 @@ type SuiteKem = X25519HkdfSha256;
 type SuiteAead = ChaCha20Poly1305;
 type PrivateKey = <SuiteKem as Kem>::PrivateKey;
 
+mod recovery;
+pub use recovery::{
+    RecoveryBundleKey, RecoveryReceivingKey, open_recovery_key_envelope, seal_recovery_key_envelope,
+};
+
 /// Fresh device receiving key, independent of device signing and transport.
 ///
 /// ```compile_fail
@@ -131,7 +136,7 @@ pub fn seal_key_envelope(
     secret: &PhaseSecret,
     entropy: &mut impl EntropySource,
 ) -> Result<KeyEnvelopeV1, CryptoError> {
-    if context.purpose == SecretPurpose::DomainIndex {
+    if context.purpose != SecretPurpose::DomainPhase {
         return Err(CryptoError::EnvelopeMismatch);
     }
     seal_secret(context, recipient, secret.expose_secret(), entropy)
@@ -156,30 +161,43 @@ fn seal_secret(
     secret: &[u8; 32],
     entropy: &mut impl EntropySource,
 ) -> Result<KeyEnvelopeV1, CryptoError> {
-    let public_key = <SuiteKem as Kem>::PublicKey::from_bytes(&recipient.public_key)
+    let (info, aad) = binding(context, recipient);
+    let (encapsulated_key, ciphertext) =
+        seal_secret_bytes(&recipient.public_key, &info, &aad, secret, entropy)?;
+    Ok(KeyEnvelopeV1 {
+        recipient: recipient.clone(),
+        encapsulated_key,
+        ciphertext,
+    })
+}
+
+fn seal_secret_bytes(
+    public_key: &[u8; 32],
+    info: &[u8],
+    aad: &[u8],
+    secret: &[u8; 32],
+    entropy: &mut impl EntropySource,
+) -> Result<([u8; 32], [u8; 48]), CryptoError> {
+    let public_key = <SuiteKem as Kem>::PublicKey::from_bytes(public_key)
         .map_err(|_| CryptoError::InvalidReceivingKey)?;
     // Acquire fallible host entropy before entering the infallible RNG API.
     let seed = random_seed(entropy)?;
     let mut rng = ChaCha20Rng::from_seed(*seed);
-    let (info, aad) = binding(context, recipient);
     let (encapsulated, ciphertext) = hpke::single_shot_seal_with_rng::<
         SuiteAead,
         HkdfSha256,
         SuiteKem,
-    >(
-        &OpModeS::Base, &public_key, &info, secret, &aad, &mut rng
-    )
+    >(&OpModeS::Base, &public_key, info, secret, aad, &mut rng)
     .map_err(|error| match error {
         hpke::HpkeError::EncapError => CryptoError::InvalidReceivingKey,
         _ => CryptoError::EncryptionFailed,
     })?;
-    Ok(KeyEnvelopeV1 {
-        recipient: recipient.clone(),
-        encapsulated_key: encapsulated.to_bytes().into(),
-        ciphertext: ciphertext
+    Ok((
+        encapsulated.to_bytes().into(),
+        ciphertext
             .try_into()
             .map_err(|_| CryptoError::EncryptionFailed)?,
-    })
+    ))
 }
 
 /// The expected recipient comes from verified identity/policy, not the packet.
@@ -190,7 +208,7 @@ pub fn open_key_envelope(
     key: &HpkeReceivingKey,
     envelope: &KeyEnvelopeV1,
 ) -> Result<PhaseSecret, CryptoError> {
-    if context.purpose == SecretPurpose::DomainIndex {
+    if context.purpose != SecretPurpose::DomainPhase {
         return Err(CryptoError::EnvelopeMismatch);
     }
     Ok(PhaseSecret(open_secret(context, expected, key, envelope)?))
@@ -218,20 +236,36 @@ fn open_secret(
     if &envelope.recipient != expected || key.public_key() != expected.public_key {
         return Err(CryptoError::EnvelopeMismatch);
     }
-    let encapsulated = <SuiteKem as Kem>::EncappedKey::from_bytes(&envelope.encapsulated_key)
+    let (info, aad) = binding(context, expected);
+    open_secret_bytes(
+        &key.0,
+        &envelope.encapsulated_key,
+        &envelope.ciphertext,
+        &info,
+        &aad,
+    )
+}
+
+fn open_secret_bytes(
+    key: &PrivateKey,
+    encapsulated: &[u8; 32],
+    ciphertext: &[u8; 48],
+    info: &[u8],
+    aad: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+    let encapsulated = <SuiteKem as Kem>::EncappedKey::from_bytes(encapsulated)
         .map_err(|_| CryptoError::AuthenticationFailed)?;
-    let tag = AeadTag::<SuiteAead>::from_bytes(&envelope.ciphertext[32..])
+    let tag = AeadTag::<SuiteAead>::from_bytes(&ciphertext[32..])
         .map_err(|_| CryptoError::AuthenticationFailed)?;
     let mut plaintext = Zeroizing::new([0; 32]);
-    plaintext.copy_from_slice(&envelope.ciphertext[..32]);
-    let (info, aad) = binding(context, expected);
+    plaintext.copy_from_slice(&ciphertext[..32]);
     hpke::single_shot_open_inout_detached::<SuiteAead, HkdfSha256, SuiteKem>(
         &OpModeR::Base,
-        &key.0,
+        key,
         &encapsulated,
-        &info,
+        info,
         (&mut plaintext[..]).into(),
-        &aad,
+        aad,
         &tag,
     )
     .map_err(|_| CryptoError::AuthenticationFailed)?;

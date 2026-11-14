@@ -3,7 +3,8 @@ use std::fmt;
 use bip39::{Language, Mnemonic};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use resource_crypto::{CryptoError, RecoverySigner, RecoverySigningPurpose};
+use resource_crypto::{CryptoError, RecoveryReceivingKey, RecoverySigner, RecoverySigningPurpose};
+use resource_types::recovery::RecoveryPublicKey;
 use resource_types::{Ed25519Signature, UserId};
 use sha2::Sha256;
 use unicode_normalization::UnicodeNormalization;
@@ -13,6 +14,7 @@ use crate::EntropySource;
 
 const IDENTITY_SALT: &[u8] = b"resource-identity-v1";
 const USER_ROOT_INFO: &[u8] = b"user-root-ed25519";
+const RECOVERY_HPKE_INFO: &[u8] = b"recovery-hpke-ikm";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IdentityError {
@@ -94,6 +96,16 @@ impl RecoveryPhrase {
 
     pub fn user_id(&self) -> UserId {
         UserId::from_bytes(self.root_signing_key().verifying_key().to_bytes())
+    }
+
+    pub fn recovery_public_key(&self) -> RecoveryPublicKey {
+        self.recovery_receiving_key().public_key()
+    }
+
+    /// Only for initialization's restore check or an explicit recovery ceremony.
+    /// Daily backup construction uses the genesis-bound public key instead.
+    pub fn recovery_receiving_key(&self) -> RecoveryReceivingKey {
+        RecoveryReceivingKey::derive(&self.derive_key(RECOVERY_HPKE_INFO))
     }
 
     /// A syntactically valid phrase for another user is not successful recovery.

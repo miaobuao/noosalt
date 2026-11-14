@@ -10,6 +10,8 @@ mod metadata;
 mod object;
 #[path = "contracts/private_keys.rs"]
 mod private_keys;
+#[path = "contracts/recovery.rs"]
+mod recovery;
 #[path = "contracts/signatures.rs"]
 mod signatures;
 #[path = "contracts/support.rs"]

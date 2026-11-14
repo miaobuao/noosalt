@@ -246,6 +246,7 @@ fn isolated_provider_worker() {
         )
         .unwrap(),
         Appointment::new(0, subject, &management).unwrap(),
+        root_key.recovery_public_key(),
         &root_key,
     )
     .unwrap();
@@ -336,6 +337,7 @@ fn isolated_provider_worker() {
         .with_local_device(|session, caller, signing| {
             let kernel = session.kernel()?;
             let identity = kernel.identity(subject.user)?;
+            assert_eq!(identity.recovery_public_key(), genesis.recovery_public_key);
             let next = DeviceSigningKey::generate(&mut Entropy(0x70))?;
             let request = SignedRequest::sign(
                 Request {
@@ -553,6 +555,13 @@ fn isolated_provider_worker() {
     let mut objects = FileObjectRepository::open(&object_path).unwrap();
     resource
         .with_local_device(|session, caller, signing| {
+            assert_eq!(
+                session
+                    .kernel()?
+                    .identity(subject.user)?
+                    .recovery_public_key(),
+                genesis.recovery_public_key
+            );
             assert!(matches!(
                 session.key_envelope(&ready, subject),
                 Err(IntentError::Rule(RuleError::StaleGeneration))

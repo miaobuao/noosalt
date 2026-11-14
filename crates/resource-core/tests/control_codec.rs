@@ -183,6 +183,86 @@ fn domain_genesis_pins_index_commitment_in_one_strict_independently_encoded_body
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn user_genesis_authenticates_its_independent_recovery_key_without_accepting_the_old_shape() {
+    use resource_core::RuleError;
+    use resource_core::identity::Identity;
+    use resource_crypto::{
+        CryptoError, DeviceSigner, DeviceSigningKey, HpkeReceivingKey, ManagementSigningKey,
+    };
+    use resource_identity::RecoveryPhrase;
+
+    struct FixedEntropy(u8);
+    impl resource_crypto::EntropySource for FixedEntropy {
+        fn fill_256_bits(
+            &mut self,
+            output: &mut [u8; 32],
+        ) -> Result<(), resource_crypto::EntropyUnavailable> {
+            output.fill(self.0);
+            Ok(())
+        }
+    }
+    let root =
+        RecoveryPhrase::import(&[["abandon"; 23].join(" "), "art".into()].join(" "), "").unwrap();
+    let signing = DeviceSigningKey::generate(&mut FixedEntropy(0x55)).unwrap();
+    let management =
+        ManagementSigningKey::generate(ControlScope::User(root.user_id()), &mut FixedEntropy(0x56))
+            .unwrap();
+    let receiving = HpkeReceivingKey::generate(&mut FixedEntropy(0x57)).unwrap();
+    let subject = Subject {
+        user: root.user_id(),
+        device: signing.device_id(),
+    };
+    let value = UserGenesis::sign(
+        IdentityProfileId::from_bytes([0x19; 32]),
+        DeviceRegistration::sign(
+            subject.user,
+            EndpointId::from_bytes([6; 32]),
+            receiving.public_key(),
+            &signing,
+        )
+        .unwrap(),
+        Appointment::new(0, subject, &management).unwrap(),
+        root.recovery_public_key(),
+        &root,
+    )
+    .unwrap();
+    // Independent CBOR and Node Ed25519 signatures, including both nested proofs.
+    let bytes = hex::decode(include_str!("vectors/user_genesis.v1.hex").trim()).unwrap();
+    assert_eq!(value.to_canonical_bytes(), bytes);
+    assert_eq!(UserGenesis::from_canonical_bytes(&bytes), Ok(value.clone()));
+    assert_eq!(
+        hex::encode(value.id().object_id().as_bytes()),
+        "e88671aa57c064d49dea9610e80c535e791d21759eba1d0b6ab93f219dce8f29"
+    );
+    let identity = Identity::initialize(&value, value.user, value.profile).unwrap();
+    assert_eq!(identity.recovery_public_key(), root.recovery_public_key());
+    for end in 0..bytes.len() {
+        assert!(UserGenesis::from_canonical_bytes(&bytes[..end]).is_err());
+    }
+    let mut changed = value.clone();
+    let mut public = *value.recovery_public_key.as_bytes();
+    public[0] ^= 1;
+    changed.recovery_public_key = resource_types::recovery::RecoveryPublicKey::from_bytes(public);
+    assert!(matches!(
+        Identity::initialize(&changed, value.user, value.profile),
+        Err(RuleError::Crypto(CryptoError::InvalidSignature))
+    ));
+    let mut old = Encoder::default();
+    old.array(5);
+    old.unsigned(1);
+    value.user.encode(&mut old);
+    value.profile.encode(&mut old);
+    value.device.encode(&mut old);
+    value.manager.encode(&mut old);
+    let mut encoded = Encoder::default();
+    encoded.array(2);
+    encoded.bytes(&old.into_bytes());
+    value.signature.encode(&mut encoded);
+    assert!(UserGenesis::from_canonical_bytes(&encoded.into_bytes()).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
     let mut legacy = distribution().to_canonical_bytes();
     assert_eq!(legacy[0], 0x84);
@@ -225,6 +305,7 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
     roundtrip(UserGenesis {
         user: subject().user,
         profile: IdentityProfileId::from_bytes([19; 32]),
+        recovery_public_key: resource_types::recovery::RecoveryPublicKey::from_bytes([32; 32]),
         device: registration(),
         manager: appointment(),
         signature: Ed25519Signature::from_bytes([20; 64]),

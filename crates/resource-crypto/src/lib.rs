@@ -18,8 +18,9 @@ pub use device::{
 };
 pub use error::CryptoError;
 pub use hpke::{
-    HpkeReceivingKey, PhaseSecret, open_index_envelope, open_key_envelope, seal_index_envelope,
-    seal_key_envelope,
+    HpkeReceivingKey, PhaseSecret, RecoveryBundleKey, RecoveryReceivingKey, open_index_envelope,
+    open_key_envelope, open_recovery_key_envelope, seal_index_envelope, seal_key_envelope,
+    seal_recovery_key_envelope,
 };
 pub use index::{ChunkFingerprint, DomainIndexKey};
 pub use local::{LocalStoreKey, open_local_record, seal_local_record};

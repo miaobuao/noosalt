@@ -54,8 +54,14 @@ impl Actor {
         )
         .unwrap();
         let appointment = Appointment::new(0, registration.subject, &manager).unwrap();
-        let genesis =
-            UserGenesis::sign(IDENTITY_PROFILE, registration, appointment, &root).unwrap();
+        let genesis = UserGenesis::sign(
+            IDENTITY_PROFILE,
+            registration,
+            appointment,
+            root.recovery_public_key(),
+            &root,
+        )
+        .unwrap();
         Self {
             user,
             root,
