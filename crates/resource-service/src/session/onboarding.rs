@@ -1,15 +1,21 @@
 use std::sync::Arc;
 
-use resource_core::RuleError;
+use resource_core::identity::{DeviceRegistration, UserGenesis};
 use resource_core::repository::Repository;
-use resource_crypto::EntropySource;
+use resource_core::{Appointment, RuleError, Subject};
+use resource_crypto::{
+    DeviceSigner, DeviceSigningKey, EntropySource, HpkeReceivingKey, ManagementSigningKey,
+    RecoveryMaterialCheck,
+};
+use resource_types::EndpointId;
+use resource_types::control::ControlScope;
 
 use super::ResourceSession;
 use crate::journal::{SessionCheckpoint, SessionEvent};
 use crate::onboarding::UserSetupEvent;
 use crate::{
-    IntentError, RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialRequest,
-    RecoverySetupRequest, UserSetupStatus,
+    IntentError, LocalUserKeys, RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialRequest,
+    RecoverySetupRequest, UserSetupIdentity, UserSetupStatus,
 };
 
 impl<R: Repository> ResourceSession<R> {
@@ -44,6 +50,73 @@ impl<R: Repository> ResourceSession<R> {
         }
         self.check_ready()?;
         Ok(self.user_setup.status)
+    }
+
+    /// Trusted product ceremony: verify the exact recorded artifact, generate
+    /// independent software keys, sign one genesis and reuse the original
+    /// three-key transaction. Root material is borrowed, never persisted here.
+    /// Unpublished pre-transaction candidates may be discarded; once pending,
+    /// the original session recovery owns the exact genesis and key effects.
+    pub fn initialize_user_setup(
+        &mut self,
+        material: &RecoveryMaterial,
+        endpoint: EndpointId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<UserSetupIdentity, IntentError> {
+        let status = self
+            .user_setup_status()?
+            .ok_or(IntentError::InvalidUserSetup)?;
+        if status.material != Some(material.receipt()) {
+            return Err(IntentError::UserSetupConflict);
+        }
+        if let Some(identity) = status.identity {
+            let kernel = self.kernel()?;
+            let device = kernel
+                .identity(identity.subject.user)?
+                .current_device(identity.subject.device)?;
+            if device.registration().endpoint != endpoint {
+                return Err(IntentError::UserSetupConflict);
+            }
+            let signing = self.local_device_key(identity.subject)?;
+            kernel.authenticate(identity.subject, &signing)?;
+            return Ok(identity);
+        }
+        self.check_user_setup_pending()?;
+        let root = material.card().phrase();
+        let check = RecoveryMaterialCheck::new(material.receipt().material, entropy)?;
+        let verified = root
+            .verify_recovery_material(&check)
+            .map_err(|_| IntentError::InvalidRecoveryMaterial)?;
+        let signing = DeviceSigningKey::generate(entropy)?;
+        let subject = Subject {
+            user: material.receipt().material.user,
+            device: signing.device_id(),
+        };
+        let management = ManagementSigningKey::generate(ControlScope::User(subject.user), entropy)?;
+        let receiving = HpkeReceivingKey::generate(entropy)?;
+        let genesis = UserGenesis::sign(
+            status.request.profile,
+            DeviceRegistration::sign(subject.user, endpoint, receiving.public_key(), &signing)?,
+            Appointment::new(0, subject, &management)?,
+            material.receipt().material.public_key,
+            root,
+        )?;
+        self.initialize_user_with_keys(
+            &genesis,
+            subject.user,
+            status.request.profile,
+            LocalUserKeys {
+                signing: &signing,
+                receiving: &receiving,
+                management: &management,
+            },
+            &verified,
+            entropy,
+        )?;
+        self.user_setup
+            .status
+            .and_then(|status| status.identity)
+            .ok_or(IntentError::InvalidUserSetup)
     }
 
     /// A replacement task invalidates old callbacks without revoking physical

@@ -2,18 +2,18 @@ use super::*;
 
 use crate::FileRecoveryMaterialHost;
 use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal};
-use resource_core::identity::{DeviceChanges, DeviceRegistration, UserGenesis};
+use resource_core::identity::{DeviceChanges, DeviceRegistration};
 use resource_core::repository::RepositoryError;
-use resource_core::{Appointment, Request, RuleError, SignedRequest, Subject};
+use resource_core::{Appointment, Request, RuleError, SignedRequest};
 use resource_crypto::{
     CryptoError, DeviceSigningKey, DomainIndexKey, EntropyUnavailable, HpkeReceivingKey,
-    ManagementSigningKey, ProtectablePrivateKey, RecoveryMaterialBinding, RecoveryMaterialCheck,
+    ManagementSigningKey, ProtectablePrivateKey,
 };
 use resource_repository::{FileObjectRepository, SqliteRepository};
 use resource_service::{
     HostLockState, InstallationKeyAction, InstallationStartup, InstallationStartupState,
-    IntentError, LocalUserKeys, RecoveryMaterialAction, RecoveryMaterialHost, RecoverySetupRequest,
-    StartupError, StoreKeyProtection, UserSetupIdentity,
+    IntentError, RecoveryMaterialAction, RecoveryMaterialHost, RecoverySetupRequest, StartupError,
+    StoreKeyProtection,
 };
 use resource_types::codec::{Decoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
@@ -285,90 +285,45 @@ fn isolated_provider_worker() {
     let material = session
         .complete_recovery_material_request(request, result, &mut NeverEntropy)
         .unwrap();
-    let root_key = material.card().phrase();
-    let signing = DeviceSigningKey::generate(&mut Entropy(11)).unwrap();
-    let management =
-        ManagementSigningKey::generate(ControlScope::User(root_key.user_id()), &mut Entropy(12))
-            .unwrap();
-    let receiving = HpkeReceivingKey::generate(&mut Entropy(13)).unwrap();
-    let subject = Subject {
-        user: root_key.user_id(),
-        device: resource_crypto::DeviceSigner::device_id(&signing),
-    };
-    let genesis = UserGenesis::sign(
-        IdentityProfileId::from_bytes([0x50; 32]),
-        DeviceRegistration::sign(
-            subject.user,
+    let words = material.card().phrase().expose_words();
+    let setup_identity = resource
+        .initialize_user_setup(
+            &material,
             EndpointId::from_bytes([0x51; 32]),
-            receiving.public_key(),
-            &signing,
+            &mut Entropy(0x10),
         )
-        .unwrap(),
-        Appointment::new(0, subject, &management).unwrap(),
-        root_key.recovery_public_key(),
-        root_key,
-    )
-    .unwrap();
-    let check = RecoveryMaterialCheck::new(
-        RecoveryMaterialBinding {
-            user: genesis.user,
-            profile: genesis.profile,
-            public_key: genesis.recovery_public_key,
-        },
-        &mut Entropy(0x16),
-    )
-    .unwrap();
-    let words = root_key.expose_words();
+        .unwrap();
     drop((material, recovery_host));
-    let request = session.begin_recovery_material_request().unwrap();
-    let mut recovery_host = FileRecoveryMaterialHost::approve_target(&recovery_path).unwrap();
-    let result = request.resolve(
-        &mut recovery_host,
-        KeyHostInteraction::UserInitiated,
-        &mut NeverEntropy,
-    );
-    let imported = session
-        .complete_recovery_material_request(request, result, &mut NeverEntropy)
+    let subject = setup_identity.subject;
+    let (caller, reference, signing_secret) = resource
+        .with_local_device(|session, _, signing| {
+            let kernel = session.kernel()?;
+            Ok((
+                kernel.authenticate(subject, signing)?,
+                kernel
+                    .identity(subject.user)?
+                    .current_device(subject.device)?
+                    .reference(),
+                private_seed(signing),
+            ))
+        })
         .unwrap();
-    let recovery = imported
-        .card()
-        .phrase()
-        .verify_recovery_material(&check)
-        .unwrap();
-    drop((imported, recovery_host, check));
-    session
-        .initialize_user_with_keys(
-            &genesis,
-            subject.user,
-            genesis.profile,
-            LocalUserKeys {
-                signing: &signing,
-                receiving: &receiving,
-                management: &management,
-            },
-            &recovery,
-            &mut Entropy(0x90),
-        )
-        .unwrap();
-    let kernel = session.kernel().unwrap();
-    let caller = kernel.authenticate(subject, &signing).unwrap();
-    let reference = kernel
-        .identity(subject.user)
-        .unwrap()
-        .current_device(subject.device)
-        .unwrap()
-        .reference();
+    // Expected deterministic keys are leak-scan fixtures, not setup inputs.
+    let management =
+        ManagementSigningKey::generate(ControlScope::User(subject.user), &mut Entropy(0x14))
+            .unwrap();
+    let receiving = HpkeReceivingKey::generate(&mut Entropy(0x15)).unwrap();
     let domain_manager =
         ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(14)).unwrap();
     let index = DomainIndexKey::generate(DOMAIN, &mut Entropy(15)).unwrap();
     let secrets = [
-        private_seed(&signing),
+        signing_secret,
         private_seed(&receiving),
         private_seed(&management),
         private_seed(&domain_manager),
         Zeroizing::new(*index.expose_secret()),
     ];
-    drop((signing, receiving, management, resource));
+    drop((receiving, management, resource));
     let mut resource = InstallationStartup::new(
         SqliteRepository::discover(&database)
             .unwrap()
@@ -387,13 +342,7 @@ fn isolated_provider_worker() {
         )
         .unwrap();
     assert_eq!(progress.material, Some(receipt));
-    assert_eq!(
-        progress.identity,
-        Some(UserSetupIdentity {
-            subject,
-            genesis: genesis.id()
-        })
-    );
+    assert_eq!(progress.identity, Some(setup_identity));
     assert_eq!(
         resource
             .session()
@@ -452,7 +401,7 @@ fn isolated_provider_worker() {
         .with_local_device(|session, caller, signing| {
             let kernel = session.kernel()?;
             let identity = kernel.identity(subject.user)?;
-            assert_eq!(identity.recovery_public_key(), genesis.recovery_public_key);
+            assert_eq!(identity.recovery_public_key(), receipt.material.public_key);
             let next = DeviceSigningKey::generate(&mut Entropy(0x70))?;
             let request = SignedRequest::sign(
                 Request {
@@ -676,7 +625,7 @@ fn isolated_provider_worker() {
                     .kernel()?
                     .identity(subject.user)?
                     .recovery_public_key(),
-                genesis.recovery_public_key
+                receipt.material.public_key
             );
             assert!(matches!(
                 session.key_envelope(&ready, subject),

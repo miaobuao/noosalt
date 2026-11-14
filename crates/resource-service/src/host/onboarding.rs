@@ -1,5 +1,6 @@
 use super::*;
-use crate::UserSetupStatus;
+use crate::{RecoveryMaterial, UserSetupIdentity, UserSetupStatus};
+use resource_types::EndpointId;
 
 /// Explicitly continue a recorded initial recovery ceremony or its original
 /// local-identity handoff. The request itself grants no member Caller.
@@ -21,6 +22,27 @@ impl UserSetupUnlockAttempt {
 }
 
 impl<R: Repository> ResourceHost<R> {
+    /// Finish the original setup through the shared product service and adopt
+    /// only its currently qualified software signer. No root or private keys
+    /// are returned to the UI, and no second completion transaction is added.
+    pub fn initialize_user_setup(
+        &mut self,
+        material: &RecoveryMaterial,
+        endpoint: EndpointId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<UserSetupIdentity, HostError> {
+        let Some(HostStorage::Live(session)) = &mut self.storage else {
+            return Err(HostError::Locked);
+        };
+        if session.is_locked() {
+            return Err(HostError::Locked);
+        }
+        let identity = session.initialize_user_setup(material, endpoint, entropy)?;
+        let (_, device) = Self::restore_local_device(session, identity.subject)?;
+        self.local_device = Some(Box::new(device));
+        Ok(identity)
+    }
+
     /// Explicit trusted setup assembly, never ordinary automatic unlock. Only
     /// the original K_store may be unsealed; no new installation or root is
     /// created when the encrypted setup observation is absent or inconsistent.

@@ -24,6 +24,9 @@ use support::*;
 #[path = "user_setup/durable.rs"]
 mod durable;
 
+#[path = "user_setup/creation.rs"]
+mod creation;
+
 const USER: KeyHostInteraction = KeyHostInteraction::UserInitiated;
 const TARGET: RecoveryTargetId = RecoveryTargetId::from_bytes([0x81; 32]);
 
