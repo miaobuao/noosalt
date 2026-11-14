@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use resource_types::seal::ResourceSealProof;
-use resource_types::{AccessDomainId, DomainControlId, ResourceId};
+use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId};
 
 use super::Kernel;
 use crate::RuleError;
@@ -21,21 +21,39 @@ impl Kernel {
     ) -> Result<(), RuleError> {
         self.authority(domain)?
             .resource_seal_predecessor(control, resource, proof)?;
-        if originals.len() != proof.facts.as_slice().len() {
-            return Err(RuleError::NonClosedSeal);
-        }
-        let mut seen = BTreeSet::new();
-        for original in originals {
-            let context = &original.encrypted.header.context;
-            if context.domain != domain || context.resource != resource {
-                return Err(RuleError::WrongScope);
-            }
-            let id = original.id();
-            if !seen.insert(id) || proof.facts.as_slice().binary_search(&id).is_err() {
-                return Err(RuleError::NonClosedSeal);
-            }
-        }
-        Ok(())
+        check_originals(
+            domain,
+            resource,
+            proof.facts.as_slice().len(),
+            |id| proof.facts.as_slice().binary_search(id).is_ok(),
+            originals,
+        )
+    }
+
+    /// Authenticate the entire path and its exact union of public originals
+    /// before material IO. Repeated facts across leaves need one original;
+    /// duplicate originals, omitted leaves and extra ancestry are rejected.
+    /// This produces no metadata credential, confirmation or read capability.
+    pub fn check_resource_seal_chain_evidence(
+        &self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+        originals: &[SignedResourceFact],
+    ) -> Result<(), RuleError> {
+        self.authority(domain)?
+            .resource_seal_validation_path(resource, proofs)?;
+        let ids: BTreeSet<_> = proofs
+            .iter()
+            .flat_map(|(_, proof)| proof.facts.as_slice().iter().copied())
+            .collect();
+        check_originals(
+            domain,
+            resource,
+            ids.len(),
+            |id| ids.contains(id),
+            originals,
+        )
     }
 
     /// Validate only this leaf's retained metadata against its completed
@@ -69,4 +87,28 @@ impl Kernel {
             .resource_seal_validation_path(resource, proofs)?;
         self.files.validate_resource_seal_chain(path)
     }
+}
+
+fn check_originals(
+    domain: AccessDomainId,
+    resource: ResourceId,
+    expected_len: usize,
+    includes: impl Fn(&FactId) -> bool,
+    originals: &[SignedResourceFact],
+) -> Result<(), RuleError> {
+    if originals.len() != expected_len {
+        return Err(RuleError::NonClosedSeal);
+    }
+    let mut seen = BTreeSet::new();
+    for original in originals {
+        let context = &original.encrypted.header.context;
+        if context.domain != domain || context.resource != resource {
+            return Err(RuleError::WrongScope);
+        }
+        let id = original.id();
+        if !seen.insert(id) || !includes(&id) {
+            return Err(RuleError::NonClosedSeal);
+        }
+    }
+    Ok(())
 }

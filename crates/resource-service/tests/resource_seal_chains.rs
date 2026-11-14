@@ -12,7 +12,7 @@ use resource_service::{
 };
 use resource_types::cipher::CipherObjectV1;
 use resource_types::codec::WireValue;
-use resource_types::seal::HistorySealIndex;
+use resource_types::seal::{HistorySealIndex, ResourceSealProof};
 use resource_types::*;
 
 mod support;
@@ -132,6 +132,117 @@ fn cache_binary_body(
     )
 }
 
+fn assert_chain_preflight_rejections(
+    session: &mut ResourceSession<CountRepository>,
+    proofs: &[(DomainControlId, ResourceSealProof); 3],
+    first: &OpenedResourceFact,
+    next: &OpenedResourceFact,
+    other: &OpenedResourceFact,
+    reads: &Cell<usize>,
+    commits: &Cell<usize>,
+) {
+    let originals = vec![first.original().clone(), next.original().clone()];
+    let mut altered = proofs.to_vec();
+    altered[2].1.facts = CanonicalSet::new(vec![first.id()]);
+    let mut wrong_resource = proofs.to_vec();
+    wrong_resource[2].1.resource = OTHER_RESOURCE;
+    let mut wrong_domain = originals.clone();
+    wrong_domain[0].encrypted.header.context.domain = AccessDomainId::from_bytes([0xa1; 32]);
+    let cases = [
+        (
+            "empty path",
+            vec![],
+            originals.clone(),
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "omitted absence",
+            vec![proofs[0].clone(), proofs[2].clone()],
+            originals.clone(),
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "pending anchor",
+            proofs[1..].to_vec(),
+            vec![next.original().clone()],
+            RuleError::WaitingSeal,
+        ),
+        (
+            "repeated boundary",
+            vec![
+                proofs[0].clone(),
+                proofs[1].clone(),
+                proofs[1].clone(),
+                proofs[2].clone(),
+            ],
+            originals.clone(),
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "altered last leaf",
+            altered,
+            vec![first.original().clone()],
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "wrong last resource",
+            wrong_resource,
+            originals.clone(),
+            RuleError::WrongScope,
+        ),
+        (
+            "omitted original",
+            proofs.to_vec(),
+            vec![first.original().clone()],
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "duplicate original",
+            proofs.to_vec(),
+            vec![first.original().clone(), first.original().clone()],
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "extra original",
+            proofs.to_vec(),
+            vec![
+                first.original().clone(),
+                next.original().clone(),
+                other.original().clone(),
+            ],
+            RuleError::NonClosedSeal,
+        ),
+        (
+            "substituted resource",
+            proofs.to_vec(),
+            vec![first.original().clone(), other.original().clone()],
+            RuleError::WrongScope,
+        ),
+        (
+            "wrong original domain",
+            proofs.to_vec(),
+            wrong_domain,
+            RuleError::WrongScope,
+        ),
+    ];
+    let before_io = (reads.get(), commits.get());
+    let checkpoint = session.kernel().unwrap().control_checkpoint();
+    let mut entropy = NoEntropy::default();
+    for (name, path, originals, expected) in cases {
+        assert_eq!(
+            session
+                .retain_resource_seal_chain(DOMAIN, RESOURCE, &path, &originals, &mut entropy)
+                .unwrap_err(),
+            IntentError::Rule(expected),
+            "{name}"
+        );
+        assert_eq!((reads.get(), commits.get()), before_io, "{name}");
+        assert_eq!(entropy.calls, 0, "{name}");
+    }
+    assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+}
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_completing_controls() {
@@ -214,7 +325,7 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
             user: bob.subject.user,
             role: Some(Role::Viewer),
         },
-        &[&next],
+        &[&first, &next],
         0x63,
     );
     let controls = [&first_control, &absence_control, &last_control]
@@ -234,11 +345,35 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
             )
             .unwrap();
     }
-    for fact in [&first, &next] {
-        session
-            .retain_history_candidate(fact.original(), &mut Entropy(0x71))
-            .unwrap();
-    }
+    assert_chain_preflight_rejections(
+        &mut session,
+        &proofs,
+        &first,
+        &next,
+        &other,
+        &reads,
+        &commits,
+    );
+    let absent = ResourceId::from_bytes([0xff; 32]);
+    let absence_path = [
+        (controls[0], first_index.prove(absent)),
+        (controls[1], absence_index.prove(absent)),
+        (controls[2], last_index.prove(absent)),
+    ];
+    let mut entropy = NoEntropy::default();
+    let before_io = (reads.get(), commits.get());
+    let receipt = session
+        .retain_resource_seal_chain(DOMAIN, absent, &absence_path, &[], &mut entropy)
+        .unwrap();
+    assert_eq!(receipt.resource(), absent);
+    assert_eq!(receipt.proofs(), absence_path.as_slice());
+    assert_eq!(entropy.calls, 0);
+    assert_eq!((reads.get(), commits.get()), before_io);
+    assert_eq!(session.kernel().unwrap().retained_fact_count(), 0);
+    let originals = [first.original().clone(), next.original().clone()];
+    session
+        .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut Entropy(0x71))
+        .unwrap();
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let records = repository.records.borrow().clone();
     for cold in [false, true] {
@@ -252,12 +387,10 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
             .unwrap();
         }
         let mut entropy = NoEntropy::default();
-        for fact in [&first, &next] {
-            assert_eq!(
-                session.retain_history_candidate(fact.original(), &mut entropy),
-                Ok(fact.id())
-            );
-        }
+        let receipt = session
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut entropy)
+            .unwrap();
+        assert_eq!(receipt.proofs(), proofs.as_slice());
         assert_eq!(entropy.calls, 0);
         assert_eq!(*repository.records.borrow(), records);
         let before_io = (reads.get(), commits.get());
@@ -472,5 +605,164 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
         assert_eq!(objects.reads.get(), before);
         assert_eq!(*repository.records.borrow(), records);
         assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn interrupted_chain_retention_recovers_candidates_without_persisting_a_trusted_prefix() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let producer_repository = TestRepository::default();
+    let (mut producer, manager) =
+        setup_repository_ready(producer_repository.clone(), &[&alice, &bob], 0xf0);
+    let bootstrap = producer_repository.records.borrow().clone();
+    let first = file(producer.kernel().unwrap(), &alice, vec![], 1);
+    let mut other_body = first.body().clone();
+    other_body.resource = OTHER_RESOURCE;
+    let other = seal_fact(producer.kernel().unwrap(), &alice, other_body);
+    let (first_control, first_index) = complete_producer_step(
+        &mut producer,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        &[&first, &other],
+        0x61,
+    );
+    let next = file(producer.kernel().unwrap(), &alice, vec![first.id()], 2);
+    let (last_control, last_index) = complete_producer_step(
+        &mut producer,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.subject.user,
+            role: Some(Role::Viewer),
+        },
+        &[&next],
+        0x62,
+    );
+    let controls = [&first_control, &last_control]
+        .map(|record| DomainControlId::from_object_id(record.object_id()));
+    let proofs = [
+        (controls[0], first_index.prove(RESOURCE)),
+        (controls[1], last_index.prove(RESOURCE)),
+    ];
+    let originals = [first.original().clone(), next.original().clone()];
+    for committed in [false, true] {
+        let repository = TestRepository {
+            records: Rc::new(RefCell::new(bootstrap.clone())),
+        };
+        let remaining = Rc::new(Cell::new(None));
+        let mut session = ResourceSession::open(
+            FaultAtRepository {
+                inner: repository.clone(),
+                remaining: remaining.clone(),
+            },
+            STORE,
+            store_key(),
+            &mut Entropy(0x70),
+        )
+        .unwrap();
+        for record in [&first_control, &last_control] {
+            session
+                .apply_control(
+                    ControlTransition::ObserveDomain(Box::new(record.clone())),
+                    &mut Entropy(0x71),
+                )
+                .unwrap();
+        }
+        let checkpoint = session.kernel().unwrap().control_checkpoint();
+        remaining.set(Some((2, committed)));
+        assert_eq!(
+            session
+                .retain_resource_seal_chain(
+                    DOMAIN,
+                    RESOURCE,
+                    &proofs,
+                    &originals,
+                    &mut Entropy(0x72),
+                )
+                .unwrap_err(),
+            IntentError::Repository(RepositoryError::OutcomeUnknown)
+        );
+        assert!(matches!(
+            session.kernel(),
+            Err(IntentError::RecoveryRequired)
+        ));
+        // A cold process only sees committed candidates, not the in-flight
+        // second original or the previous call's metadata-validation prefix.
+        let cold =
+            ResourceSession::open(repository.clone(), STORE, store_key(), &mut Entropy(0x80))
+                .unwrap();
+        assert_eq!(
+            cold.kernel().unwrap().retained_fact_count(),
+            1 + u64::from(committed)
+        );
+        assert_eq!(cold.kernel().unwrap().control_checkpoint(), checkpoint);
+        if committed {
+            cold.kernel()
+                .unwrap()
+                .validate_resource_seal_chain(DOMAIN, RESOURCE, &proofs)
+                .unwrap();
+        } else {
+            assert_eq!(
+                cold.kernel()
+                    .unwrap()
+                    .validate_resource_seal_chain(DOMAIN, RESOURCE, &proofs)
+                    .unwrap_err(),
+                RuleError::MissingFact(next.id())
+            );
+        }
+        assert_chain_pending(&cold, &bob, &controls, &[first.id(), next.id(), other.id()]);
+        drop(cold);
+        session.recover(&mut Entropy(0x81)).unwrap();
+        assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
+        assert_eq!(session.kernel().unwrap().retained_fact_count(), 2);
+        let records = repository.records.borrow().clone();
+        let mut entropy = NoEntropy::default();
+        session
+            .retain_resource_seal_chain(DOMAIN, RESOURCE, &proofs, &originals, &mut entropy)
+            .unwrap();
+        assert_eq!(
+            session.finish_domain(DOMAIN, controls[0], &first_index, &mut entropy),
+            Err(IntentError::Rule(RuleError::MissingFact(other.id())))
+        );
+        assert_eq!(
+            session.finish_domain(DOMAIN, controls[1], &last_index, &mut entropy),
+            Err(IntentError::Rule(RuleError::WaitingSeal))
+        );
+        assert_chain_pending(
+            &session,
+            &bob,
+            &controls,
+            &[first.id(), next.id(), other.id()],
+        );
+        let kernel = session.kernel().unwrap();
+        kernel
+            .open_read(&alice.caller(kernel), DOMAIN, RESOURCE, &proofs)
+            .unwrap();
+        assert_eq!(entropy.calls, 0);
+        assert_eq!(*repository.records.borrow(), records);
+        assert_eq!(kernel.control_checkpoint(), checkpoint);
+    }
+}
+
+fn assert_chain_pending(
+    session: &ResourceSession<impl Repository>,
+    member: &Actor,
+    controls: &[DomainControlId],
+    facts: &[FactId],
+) {
+    let authority = session.kernel().unwrap().authority(DOMAIN).unwrap();
+    assert_eq!(authority.status(), ControlStatus::WaitingSeal);
+    assert_eq!(
+        authority.can_read(member.subject.user),
+        Err(RuleError::NotAuthorized)
+    );
+    for control in controls {
+        assert_eq!(authority.is_control_ready(*control), Ok(false));
+    }
+    for fact in facts {
+        assert!(!authority.is_confirmed(*fact));
     }
 }

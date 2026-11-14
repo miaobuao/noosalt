@@ -2,6 +2,7 @@
 // is not an exhaustive Rust refinement proof or a proof of the commitment hash.
 #![cfg(not(target_arch = "wasm32"))]
 
+use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
 
 use resource_core::authority::{DomainChange, DomainProposal, DomainRecovery, Role};
@@ -191,9 +192,9 @@ impl Case {
         let first_step = (first_id, first_index.prove(RESOURCE));
         let second_step = (second_id, second_index.prove(RESOURCE));
         let mut altered = first_step.clone();
-        altered.1.facts = CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
-            [0x99; 32],
-        ))]);
+        // Use available originals, so missing payloads cannot mask a skipped
+        // commitment check during the public-evidence preflight.
+        altered.1.facts = CanonicalSet::new(vec![facts[0].id(), facts[1].id()]);
         assert!(altered.1.verify(DOMAIN, first_index.commitment()).is_err());
         let paths = vec![
             vec![first_step.clone(), second_step.clone()],
@@ -307,11 +308,56 @@ impl Replay {
                 let kind = argument(event[1], 9);
                 assert!(kind != 5 || self.scenario == 8, "unavailable fork");
                 let path = &case.paths[kind];
+                let authority = self.kernel.authority(DOMAIN).unwrap();
+                let first_live = authority.pending(case.control(0)).is_some();
+                let second_live = authority.pending(case.control(1)).is_some();
+                let first_ready = authority.is_control_ready(case.control(0)).unwrap();
+                let expected_evidence = match kind {
+                    0 => first_live && second_live,
+                    1 => first_ready && second_live,
+                    8 => first_live,
+                    _ => false,
+                };
+                let ids: BTreeSet<_> = path
+                    .iter()
+                    .flat_map(|(_, proof)| proof.facts.as_slice().iter().copied())
+                    .collect();
+                let originals: Vec<_> = case
+                    .facts
+                    .iter()
+                    .filter(|fact| ids.contains(&fact.id()))
+                    .map(|fact| fact.original().clone())
+                    .collect();
+                // The same graph edge probes public evidence before metadata
+                // validation. No retained originals are needed for this check.
+                let evidence = self
+                    .kernel
+                    .check_resource_seal_chain_evidence(DOMAIN, RESOURCE, path, &originals);
+                assert_eq!(
+                    evidence.is_ok(),
+                    expected_evidence,
+                    "evidence mismatch in scenario {} for path {kind} at trace line {line}: {evidence:?}",
+                    self.scenario
+                );
+                if let Err(error) = evidence {
+                    rejected(error, line);
+                }
+                assert_eq!(
+                    self.kernel.control_checkpoint(),
+                    checkpoint,
+                    "evidence check changed the journal at trace line {line}"
+                );
+                assert_eq!(
+                    self.validation_state(case, owner, member),
+                    state,
+                    "evidence check changed metadata or access at trace line {line}"
+                );
                 match self
                     .kernel
                     .validate_resource_seal_chain(DOMAIN, RESOURCE, path)
                 {
                     Ok(receipt) => {
+                        assert!(expected_evidence);
                         assert_eq!(receipt.domain(), DOMAIN);
                         assert_eq!(receipt.resource(), RESOURCE);
                         let first = path.first().unwrap().0;
