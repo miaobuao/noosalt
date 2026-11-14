@@ -318,7 +318,7 @@ fn local_store_identity_key_record_context_and_entropy_fail_closed() {
     let alice = Actor::new(10);
     let repository = TestRepository::default();
     let (mut kernel, _) = setup_repository(repository.clone(), &[&alice], 0x50);
-    let caller = alice.caller(kernel.kernel().unwrap());
+    let mut caller = alice.caller(kernel.kernel().unwrap());
     let mut service = service();
     assert!(matches!(
         ResourceSession::open(
@@ -383,11 +383,17 @@ fn local_store_identity_key_record_context_and_entropy_fail_closed() {
             service.observe(&kernel, &caller, OPERATION),
             Err(IntentError::Crypto(CryptoError::AuthenticationFailed))
         );
+        repository
+            .records
+            .borrow_mut()
+            .insert(key, original.clone());
+        assert_eq!(
+            service.observe(&kernel, &caller, OPERATION),
+            Err(IntentError::RecoveryRequired)
+        );
+        kernel.recover(&mut entropy).unwrap();
+        caller = alice.caller(kernel.kernel().unwrap());
     }
-    repository
-        .records
-        .borrow_mut()
-        .insert(key, original.clone());
     assert_eq!(
         service.observe(&kernel, &caller, OPERATION).unwrap().stage,
         FileOperationStage::Submitted
@@ -407,12 +413,20 @@ fn local_store_identity_key_record_context_and_entropy_fail_closed() {
         service.prepare(&mut kernel, &caller, OPERATION, &mut entropy),
         Err(IntentError::Repository(RepositoryError::Corrupt))
     ));
+    kernel.recover(&mut entropy).unwrap();
+    let caller = alice.caller(kernel.kernel().unwrap());
     repository.records.borrow_mut().remove(&key);
     assert_eq!(
         service.observe(&kernel, &caller, OPERATION),
         Err(IntentError::Repository(RepositoryError::Corrupt))
     );
     repository.records.borrow_mut().insert(key, planned);
+    assert_eq!(
+        service.observe(&kernel, &caller, OPERATION),
+        Err(IntentError::RecoveryRequired)
+    );
+    kernel.recover(&mut entropy).unwrap();
+    let caller = alice.caller(kernel.kernel().unwrap());
     assert_eq!(
         service.observe(&kernel, &caller, OPERATION).unwrap().stage,
         FileOperationStage::Planned

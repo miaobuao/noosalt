@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use resource_core::repository::{RecordWrite, Repository, RepositoryTransaction, StoredRecord};
@@ -20,12 +20,18 @@ pub use creation::{SessionCreation, SessionCreationFailure, SessionCreationPlan}
 
 const STORE_CHECK: LocalRecordId = LocalRecordId::from_bytes([0; 32]);
 
+struct RecordObservation {
+    revision: RecordRevision,
+    fingerprint: ObjectId,
+    committed: bool,
+}
+
 /// No K_store or decrypted records. Preserve the writer and observations when
 /// dropping an unlocked session; a lock must not reset rollback detection.
 pub(crate) struct ClosedStore<R: Repository> {
     repository: R,
     store: LocalStoreId,
-    observed: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+    observed: BTreeMap<LocalRecordId, RecordObservation>,
 }
 
 impl<R: Repository> ClosedStore<R> {
@@ -46,7 +52,7 @@ impl<R: Repository> ClosedStore<R> {
             repository: self.repository,
             store: self.store,
             key,
-            recovery_required: true,
+            recovery_required: Cell::new(true),
             observed: RefCell::new(self.observed),
         }
     }
@@ -56,8 +62,8 @@ pub(crate) struct EncryptedStore<R: Repository> {
     repository: R,
     store: LocalStoreId,
     key: LocalStoreKey,
-    recovery_required: bool,
-    observed: RefCell<BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>>,
+    recovery_required: Cell<bool>,
+    observed: RefCell<BTreeMap<LocalRecordId, RecordObservation>>,
 }
 
 impl<R: Repository> EncryptedStore<R> {
@@ -81,7 +87,7 @@ impl<R: Repository> EncryptedStore<R> {
     /// Resolve an uncertain commit from durable state, never from the old
     /// cache. Individual operations are authenticated lazily on access.
     pub fn recover(&mut self) -> Result<(), IntentError> {
-        self.recovery_required = true;
+        self.recovery_required.set(true);
         self.repository.recover()?;
         let record = self
             .repository
@@ -107,8 +113,9 @@ impl<R: Repository> EncryptedStore<R> {
             STORE_CHECK,
             record.revision,
             Self::fingerprint(&record.value),
+            false,
         )?;
-        self.recovery_required = false;
+        self.recovery_required.set(false);
         Ok(())
     }
 
@@ -118,7 +125,7 @@ impl<R: Repository> EncryptedStore<R> {
     }
 
     pub fn check_ready(&self) -> Result<(), IntentError> {
-        if self.recovery_required {
+        if self.recovery_required.get() {
             Err(IntentError::RecoveryRequired)
         } else {
             Ok(())
@@ -143,12 +150,20 @@ impl<R: Repository> EncryptedStore<R> {
         key: LocalRecordId,
         purpose: LocalRecordPurpose,
     ) -> Result<Option<(T, StoredRecord)>, IntentError> {
-        let Some(record) = self.read_record(key)? else {
-            return Ok(None);
-        };
-        let value = self.open_value(key, purpose, record.revision, &record.value)?;
-        self.remember(key, record.revision, Self::fingerprint(&record.value))?;
-        Ok(Some((value, record)))
+        let result = (|| {
+            let Some(record) = self.read_record(key)? else {
+                return Ok(None);
+            };
+            let value = self.open_value(key, purpose, record.revision, &record.value)?;
+            self.remember(
+                key,
+                record.revision,
+                Self::fingerprint(&record.value),
+                false,
+            )?;
+            Ok(Some((value, record)))
+        })();
+        self.record_read_result(result)
     }
 
     fn read_record(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, IntentError> {
@@ -165,25 +180,42 @@ impl<R: Repository> EncryptedStore<R> {
         key: LocalRecordId,
         expected: LocalPrivateKeyId,
     ) -> Result<Option<K>, IntentError> {
-        let Some(record) = self.read_record(key)? else {
-            return Ok(None);
-        };
-        if record.revision != RecordRevision::FIRST {
-            return Err(IntentError::InvalidPrivateKey);
-        }
-        let value = K::open_local(
-            &self.key,
-            Self::binding(
-                self.store,
+        let result = (|| {
+            let Some(record) = self.read_record(key)? else {
+                return Ok(None);
+            };
+            if record.revision != RecordRevision::FIRST {
+                return Err(IntentError::InvalidPrivateKey);
+            }
+            let value = K::open_local(
+                &self.key,
+                Self::binding(
+                    self.store,
+                    key,
+                    record.revision,
+                    LocalRecordPurpose::SoftwarePrivateKey,
+                ),
+                expected,
+                &record.value,
+            )?;
+            self.remember(
                 key,
                 record.revision,
-                LocalRecordPurpose::SoftwarePrivateKey,
-            ),
-            expected,
-            &record.value,
-        )?;
-        self.remember(key, record.revision, Self::fingerprint(&record.value))?;
-        Ok(Some(value))
+                Self::fingerprint(&record.value),
+                false,
+            )?;
+            Ok(Some(value))
+        })();
+        self.record_read_result(result)
+    }
+
+    fn record_read_result<T>(&self, result: Result<T, IntentError>) -> Result<T, IntentError> {
+        if result.is_err() {
+            // Once a protected-record failure is known, no held service output
+            // can bypass recovery merely because it needs no further IO.
+            self.recovery_required.set(true);
+        }
+        result
     }
 
     pub fn prepare_private_key<K: ProtectablePrivateKey>(
@@ -292,7 +324,28 @@ impl<R: Repository> EncryptedStore<R> {
         if record.revision != revision || actual != fingerprint {
             return Err(IntentError::InvalidSessionState);
         }
-        self.remember(key, revision, actual)
+        self.remember(key, revision, actual, true)
+    }
+
+    /// AEAD validity alone is not evidence of a confirmed transaction. Reads
+    /// cannot promote observations; only commit or original effect replay can.
+    pub fn check_committed_effect(
+        &self,
+        key: LocalRecordId,
+        revision: RecordRevision,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        if self
+            .observed
+            .borrow()
+            .get(&key)
+            .is_some_and(|known| known.committed && known.revision == revision)
+        {
+            Ok(())
+        } else {
+            self.recovery_required.set(true);
+            Err(IntentError::InvalidSessionState)
+        }
     }
 
     pub fn commit(&mut self, writes: Vec<RecordWrite>) -> Result<(), IntentError> {
@@ -311,12 +364,12 @@ impl<R: Repository> EncryptedStore<R> {
             require_empty: false,
             writes,
         }) {
-            self.recovery_required = true;
+            self.recovery_required.set(true);
             return Err(error.into());
         }
         for (key, revision, fingerprint) in observed {
-            if let Err(error) = self.remember(key, revision, fingerprint) {
-                self.recovery_required = true;
+            if let Err(error) = self.remember(key, revision, fingerprint, true) {
+                self.recovery_required.set(true);
                 return Err(error);
             }
         }
@@ -330,15 +383,28 @@ impl<R: Repository> EncryptedStore<R> {
         key: LocalRecordId,
         revision: RecordRevision,
         fingerprint: ObjectId,
+        committed: bool,
     ) -> Result<(), IntentError> {
         let mut observed = self.observed.borrow_mut();
-        if let Some((known_revision, known_fingerprint)) = observed.get(&key)
-            && (revision.get() < known_revision.get()
-                || (revision == *known_revision && fingerprint != *known_fingerprint))
-        {
-            return Err(resource_core::repository::RepositoryError::Corrupt.into());
+        let mut committed = committed;
+        if let Some(known) = observed.get(&key) {
+            if revision.get() < known.revision.get()
+                || (revision == known.revision && fingerprint != known.fingerprint)
+            {
+                return Err(resource_core::repository::RepositoryError::Corrupt.into());
+            }
+            if revision == known.revision {
+                committed |= known.committed;
+            }
         }
-        observed.insert(key, (revision, fingerprint));
+        observed.insert(
+            key,
+            RecordObservation {
+                revision,
+                fingerprint,
+                committed,
+            },
+        );
         Ok(())
     }
 

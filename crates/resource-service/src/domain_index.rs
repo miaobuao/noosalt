@@ -43,6 +43,7 @@ impl StoredDomainIndexKey {
         if record.binding != *binding || stored.revision != RecordRevision::FIRST {
             return Err(IntentError::InvalidDomainIndexKey);
         }
+        store.check_committed_effect(key, stored.revision)?;
         Ok(Some(record))
     }
 }

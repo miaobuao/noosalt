@@ -43,6 +43,7 @@ impl StoredPhaseSecret {
         if record.binding != *binding || stored.revision != RecordRevision::FIRST {
             return Err(IntentError::InvalidPhaseSecret);
         }
+        store.check_committed_effect(key, stored.revision)?;
         Ok(Some(record))
     }
 }

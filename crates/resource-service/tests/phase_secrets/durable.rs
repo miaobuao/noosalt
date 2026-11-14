@@ -18,6 +18,10 @@ fn sqlite_process_exits_keep_material_and_original_observation_together_without_
             0xf0,
         );
         let expected = rotate(&mut session, &alice, &manager, 0x60);
+        let caller = alice.caller(session.kernel().unwrap());
+        let index = session
+            .cache_current_domain_index_key(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x86))
+            .unwrap();
         drop(session.into_repository());
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -54,8 +58,25 @@ fn sqlite_process_exits_keep_material_and_original_observation_together_without_
         let loaded = session.load_phase_secret(&caller, &handle);
         if committed {
             assert_eq!(loaded.unwrap().expose_secret(), &*expected);
+            let ready = session.open_crypto_ready(&caller, DOMAIN).unwrap();
+            let binding = session.crypto_ready_binding(&ready).unwrap();
+            assert_eq!(binding.index, index.binding);
+            assert_eq!(
+                &binding.phase,
+                session
+                    .kernel()
+                    .unwrap()
+                    .phase_secret_binding(&handle)
+                    .unwrap()
+            );
+            session.key_envelope(&ready, alice.subject).unwrap();
+            session.index_key_envelope(&ready, alice.subject).unwrap();
         } else {
             assert!(matches!(loaded, Err(IntentError::UnknownPhaseSecret)));
+            assert!(matches!(
+                session.open_crypto_ready(&caller, DOMAIN),
+                Err(IntentError::UnknownPhaseSecret)
+            ));
         }
         let status = session
             .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
@@ -67,12 +88,15 @@ fn sqlite_process_exits_keep_material_and_original_observation_together_without_
                 .expose_secret(),
             &*expected
         );
+        session.open_crypto_ready(&caller, DOMAIN).unwrap();
         assert_no_secrets(
             &scratch.0,
             &[
                 &*expected,
                 store_key().expose_secret(),
                 &status.binding.to_canonical_bytes(),
+                &[0x31; 32],
+                &index.binding.to_canonical_bytes(),
             ],
         );
     }

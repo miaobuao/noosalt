@@ -35,13 +35,19 @@ impl PreparedKeyDistribution {
 ///
 /// ```compile_fail
 /// use resource_core::KeyPublication;
-/// fn forge() -> KeyPublication { KeyPublication { caller: todo!(), instance: todo!(), distribution: todo!(), generations: todo!() } }
+/// fn forge() -> KeyPublication { KeyPublication { phase: todo!(), distribution: todo!() } }
 /// ```
 pub struct KeyPublication {
-    caller: Subject,
-    instance: [u8; 32],
+    phase: PhaseSecretHandle,
     distribution: Arc<KeyDistribution>,
-    generations: Generations,
+}
+
+impl KeyPublication {
+    /// Reuse the exact qualified source when checking protected material. The
+    /// handle itself proves neither local persistence nor later output access.
+    pub fn phase_secret_handle(&self) -> &PhaseSecretHandle {
+        &self.phase
+    }
 }
 
 /// Runtime qualification for one exact current phase, never serialized with
@@ -151,13 +157,11 @@ impl Kernel {
         caller: &Caller,
         domain: AccessDomainId,
     ) -> Result<KeyPublication, RuleError> {
-        self.check_caller(caller)?;
-        let distribution = self.current_phase_distribution(caller.subject, domain)?;
+        let phase = self.open_phase_secret_handle(caller, domain)?;
+        let distribution = self.authority(domain)?.key_distribution()?;
         Ok(KeyPublication {
-            caller: caller.subject,
-            instance: self.instance,
+            phase,
             distribution: Arc::clone(distribution),
-            generations: self.generations(domain)?,
         })
     }
 
@@ -331,10 +335,7 @@ impl Kernel {
         publication: &'a KeyPublication,
         recipient: Subject,
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
-        let domain = publication.distribution.plan.domain;
-        self.check_generations(publication.instance, domain, &publication.generations)?;
-        self.current_subject(publication.caller)?;
-        self.authority(domain)?.can_read(publication.caller.user)?;
+        self.phase_secret_binding(&publication.phase)?;
         envelope_for(&publication.distribution.envelopes, recipient)
     }
 

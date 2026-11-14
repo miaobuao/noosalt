@@ -134,6 +134,7 @@ impl<R: Repository> SessionCreation<R> {
                     write.key,
                     RecordRevision::FIRST,
                     EncryptedStore::<R>::fingerprint(&write.value),
+                    true,
                 )?;
             }
         }
@@ -196,7 +197,7 @@ impl<R: Repository> SessionCreation<R> {
     }
 
     fn reconcile(&mut self) -> Result<(), IntentError> {
-        self.store.recovery_required = true;
+        self.store.recovery_required.set(true);
         self.store.repository.recover()?;
         let mut present = 0;
         for write in &self.transaction.writes {
@@ -209,6 +210,7 @@ impl<R: Repository> SessionCreation<R> {
                         write.key,
                         record.revision,
                         EncryptedStore::<R>::fingerprint(&record.value),
+                        true,
                     )?;
                     present += 1;
                 }
