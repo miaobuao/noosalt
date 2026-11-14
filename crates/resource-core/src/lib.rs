@@ -17,9 +17,7 @@ pub mod objects;
 pub mod repository;
 pub mod retention;
 
-pub use control::{
-    Appointment, ControlAction, ControlRecord, DeviceRef, Request, SignedRequest, Subject,
-};
+pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequest};
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
@@ -27,3 +25,4 @@ pub use kernel::{
     Kernel, KeyPublication, LocalWorkHandle, PhaseSecretHandle, PreparedAdmission,
     PreparedKeyDistribution, ReadHandle, WorkDisposition,
 };
+pub use resource_types::{DeviceRef, Subject};

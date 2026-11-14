@@ -4,7 +4,7 @@ use resource_crypto::{
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::{
-    DeviceId, Ed25519Signature, IntentNonce, ManagementKeyId, ObjectId, UserControlId, UserId,
+    DeviceRef, Ed25519Signature, IntentNonce, ManagementKeyId, ObjectId, Subject,
 };
 
 use crate::RuleError;
@@ -20,50 +20,6 @@ mod sealed {
 
     impl ControlAction for crate::identity::DeviceChanges {}
     impl ControlAction for crate::authority::DomainProposal {}
-}
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct Subject {
-    pub user: UserId,
-    pub device: DeviceId,
-}
-
-impl WireValue for Subject {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.user.encode(encoder);
-        self.device.encode(encoder);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
-        Ok(Self {
-            user: UserId::decode(decoder)?,
-            device: DeviceId::decode(decoder)?,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DeviceRef {
-    pub subject: Subject,
-    pub control: UserControlId,
-}
-
-impl WireValue for DeviceRef {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
-        self.subject.encode(encoder);
-        self.control.encode(encoder);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
-        Ok(Self {
-            subject: Subject::decode(decoder)?,
-            control: UserControlId::decode(decoder)?,
-        })
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

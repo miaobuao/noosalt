@@ -4,12 +4,14 @@ pub mod cipher;
 pub mod codec;
 pub mod control;
 pub mod envelope;
+mod identity;
 mod ids;
 pub mod local;
 mod resource;
 mod set;
 mod signature;
 
+pub use identity::{DeviceRef, Subject};
 pub use ids::*;
 pub use resource::{EntryName, InvalidEntryName, ResourceKind, ResourceRef};
 pub use set::CanonicalSet;
