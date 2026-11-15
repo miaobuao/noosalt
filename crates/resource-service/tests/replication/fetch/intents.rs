@@ -3,6 +3,8 @@ use resource_service::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetc
 
 use super::*;
 
+#[path = "intents/metadata.rs"]
+mod metadata;
 #[path = "intents/schedule.rs"]
 mod schedule;
 

@@ -18,6 +18,10 @@ EXTENDS Integers, FiniteSets, Sequences
  reconciles the original uncertain transaction, invalidating the old round.
  Reauthentication starts a fresh round; the old one cannot be revived.
 
+ Rust replay derives initial and renewed head seeds from one persistent file
+ wish and checks that metadata completion never ends it. That static binding
+ is not a model of arbitrary private tasks or combined body/network scheduling.
+
  The bounded workload permits one interruption, not an implementation limit.
  Fair valid delivery and local recovery guarantee metadata completion, never
  full synchronization, body availability, shared confirmation or protection.

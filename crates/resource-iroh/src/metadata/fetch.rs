@@ -1,5 +1,5 @@
-use resource_core::ReplicaInventorySnapshot;
 use resource_core::repository::Repository;
+use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot};
 use resource_crypto::EntropySource;
 use resource_service::{
     ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
@@ -9,7 +9,7 @@ use resource_types::replication::{
     ReplicaMetadataRequest, ReplicaMetadataResponse, ReplicaMetadataScope,
 };
 use resource_types::seal::ResourceSealProof;
-use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceRef};
+use resource_types::{CanonicalSet, DomainControlId, FactId, FileFetchId, ResourceRef};
 
 use super::MetadataClient;
 use crate::TransportError;
@@ -56,6 +56,26 @@ pub struct MetadataFetch<'c> {
 }
 
 impl<'c> MetadataClient<'c> {
+    fn intake<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+    ) -> Result<ReplicaIntake, TransportError> {
+        let owner = self.channel.owner;
+        Ok(session.kernel()?.open_replica_intake(
+            owner.session(),
+            owner.observation(),
+            self.channel.scope.target(),
+        )?)
+    }
+
+    fn receiving(self, round: ReplicaMetadataRound) -> MetadataFetch<'c> {
+        MetadataFetch {
+            client: self,
+            work: Some(Work::Facts(round)),
+            phase: Phase::Local,
+        }
+    }
+
     /// Fetch explicit untrusted hints through an independently qualified local
     /// intake. This also works without opening a complete disclosed inventory.
     pub fn begin_fetch<R: Repository>(
@@ -63,18 +83,33 @@ impl<'c> MetadataClient<'c> {
         session: &ResourceSession<R>,
         seeds: &CanonicalSet<FactId>,
     ) -> Result<MetadataFetch<'c>, TransportError> {
-        let owner = self.channel.owner;
-        let intake = session.kernel()?.open_replica_intake(
-            owner.session(),
-            owner.observation(),
-            self.channel.scope.target(),
+        let intake = self.intake(session)?;
+        let round =
+            session.begin_replica_metadata(intake, self.channel.owner.observation(), seeds)?;
+        Ok(self.receiving(round))
+    }
+
+    /// Derive only the original private wish's exact metadata seed. Scope and
+    /// receiving subject must match; no private task identifier crosses the
+    /// wire. This is the ordinary causal driver, not a second durable workflow.
+    /// Metadata completion never ends or rewrites the body-acquisition wish.
+    pub fn begin_file_fetch<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+        handle: &LocalWorkHandle,
+        id: FileFetchId,
+    ) -> Result<MetadataFetch<'c>, TransportError> {
+        if !matches!(self.channel.scope, ReplicaMetadataScope::Facts { .. }) {
+            return Err(TransportError::WrongProtocol);
+        }
+        let intake = self.intake(session)?;
+        let round = session.begin_file_fetch_metadata(
+            handle,
+            id,
+            intake,
+            self.channel.owner.observation(),
         )?;
-        let round = session.begin_replica_metadata(intake, owner.observation(), seeds)?;
-        Ok(MetadataFetch {
-            client: self,
-            work: Some(Work::Facts(round)),
-            phase: Phase::Local,
-        })
+        Ok(self.receiving(round))
     }
 
     /// Pin the ordinary local inventory, compare one remote commitment, then
@@ -170,7 +205,6 @@ impl<'c> MetadataFetch<'c> {
             return Ok(MetadataFetchProgress::Complete);
         }
         self.phase = Phase::Local;
-        let target = self.target();
         let command = match self.work.as_mut().unwrap() {
             Work::Commitment(_) => ReplicaMetadataRequest::Commitment,
             Work::Inventory(round) => match session.advance_replica_inventory(round, connection)? {
@@ -179,11 +213,7 @@ impl<'c> MetadataFetch<'c> {
                     let seeds = session
                         .replica_inventory_difference(round, connection)?
                         .unwrap();
-                    let intake = session.kernel()?.open_replica_intake(
-                        owner.session(),
-                        connection,
-                        target,
-                    )?;
+                    let intake = self.client.intake(session)?;
                     let round = session.begin_replica_metadata(intake, connection, seeds)?;
                     self.work = Some(Work::Facts(round));
                     return Ok(MetadataFetchProgress::Compared);

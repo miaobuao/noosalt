@@ -8,7 +8,7 @@ use super::sessions::SessionGuard;
 use crate::files::SignedResourceFact;
 use crate::kernel::reading::ReadQualification;
 use crate::replication::AuthenticatedConnection;
-use crate::{DeviceSession, Kernel, RuleError};
+use crate::{DeviceSession, Kernel, RuleError, Subject};
 
 /// One ordinary reader's incoming metadata scope, not an output capability.
 /// Unlike a ReplicaView it requires no already complete resource metadata.
@@ -24,6 +24,12 @@ pub struct ReplicaIntake {
 }
 
 impl ReplicaIntake {
+    /// Bound local receiver, not authority. The original kernel check remains
+    /// required before associating private work or accepting any original.
+    pub fn subject(&self) -> Subject {
+        self.qualification.caller
+    }
+
     pub fn target(&self) -> ResourceRef {
         ResourceRef {
             domain: self.qualification.domain,

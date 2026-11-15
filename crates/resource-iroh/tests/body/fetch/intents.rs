@@ -4,6 +4,9 @@ use resource_service::{FileFetchIntent, FileFetchPhase, FileFetchStatus};
 
 use super::*;
 
+#[path = "intents/metadata.rs"]
+mod metadata;
+
 const FETCH: FileFetchId = FileFetchId::from_bytes([0x91; 32]);
 
 fn local(receiver: &Session, actor: &Actor) -> LocalWorkHandle {

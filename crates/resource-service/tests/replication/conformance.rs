@@ -1,16 +1,20 @@
 // Bounded public service API replay. Qualified control, source material and
 // three valid originals are fixtures, not a network/cryptographic proof.
+// Initial and renewed rounds derive the same head from one persistent file
+// wish; metadata progress must never end or rewrite that independent workflow.
 use std::collections::BTreeSet;
 
 use resource_core::ReplicaView;
 use resource_service::{
-    ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
+    FileFetchIntent, FileFetchPhase, ReplicaBodySelection, ReplicaMetadataInput,
+    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
 };
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 
 use super::*;
 
 const SCENARIOS: usize = 7;
+const FETCH: FileFetchId = FileFetchId::from_bytes([0xa7; 32]);
 type Event = [i64; 4];
 type Observation = [i64; 11];
 
@@ -93,6 +97,43 @@ impl Fixtures {
     }
 }
 
+fn wish(fixtures: &Fixtures) -> FileFetchIntent {
+    FileFetchIntent {
+        target: target(),
+        version: fixtures.facts[2].id(),
+        selection: ReplicaBodySelection::Full,
+    }
+}
+
+fn local(
+    receiver: &ResourceSession<impl Repository>,
+    fixtures: &Fixtures,
+) -> resource_core::LocalWorkHandle {
+    let kernel = receiver.kernel().unwrap();
+    kernel
+        .open_local_work(&fixtures.actors[1].caller(kernel))
+        .unwrap()
+}
+
+fn begin_wish_round(
+    receiver: &ResourceSession<impl Repository>,
+    intake: ReplicaIntake,
+    link: &Link,
+    fixtures: &Fixtures,
+) -> ReplicaMetadataRound {
+    assert_eq!(intake.subject(), fixtures.actors[1].subject);
+    receiver
+        .begin_file_fetch_metadata(&local(receiver, fixtures), FETCH, intake, &link.0)
+        .unwrap()
+}
+
+fn assert_pending_wish(receiver: &ResourceSession<impl Repository>, fixtures: &Fixtures) {
+    let handle = local(receiver, fixtures);
+    let status = receiver.file_fetch_status(&handle, FETCH).unwrap();
+    assert_eq!(status.intent, wish(fixtures));
+    assert_eq!(status.phase, FileFetchPhase::Pending);
+}
+
 struct Replay {
     receiver: ResourceSession<AuditedRepository<FaultRepository>>,
     repository: TestRepository,
@@ -122,7 +163,7 @@ impl Replay {
         let repository = copy_repository(&fixtures.bases[usize::from(scenario == 5)]);
         let audit = Audit::default();
         let fault = Rc::new(Cell::new(None));
-        let receiver = ResourceSession::open(
+        let mut receiver = ResourceSession::open(
             AuditedRepository {
                 inner: FaultRepository {
                     inner: repository.clone(),
@@ -135,6 +176,14 @@ impl Replay {
             &mut Entropy(0xf4),
         )
         .unwrap();
+        receiver
+            .request_file_fetch(
+                &local(&receiver, fixtures),
+                FETCH,
+                wish(fixtures),
+                &mut Entropy(0xa1),
+            )
+            .unwrap();
         let (provider, link) = connect(
             fixtures.sender.kernel().unwrap(),
             &fixtures.actors[0],
@@ -151,13 +200,7 @@ impl Replay {
                 .unwrap()
         };
         let observer = intake();
-        let round = receiver
-            .begin_replica_metadata(
-                intake(),
-                &link.0,
-                &CanonicalSet::new(vec![fixtures.facts[2].id()]),
-            )
-            .unwrap();
+        let round = begin_wish_round(&receiver, intake(), &link, fixtures);
         let caller = fixtures.actors[1].caller(receiver.kernel().unwrap());
         audit.reads.set(0);
         audit.commits.set(0);
@@ -324,6 +367,7 @@ impl Replay {
                 .unwrap();
                 let kernel = cold.kernel().unwrap();
                 self.value = fixtures.present(kernel, &fixtures.actors[1].caller(kernel));
+                assert_pending_wish(&cold, fixtures);
                 no_io = true;
                 5
             }
@@ -375,14 +419,7 @@ impl Replay {
                         .unwrap()
                 };
                 let observer = intake();
-                let round = self
-                    .receiver
-                    .begin_replica_metadata(
-                        intake(),
-                        &link.0,
-                        &CanonicalSet::new(vec![fixtures.facts[2].id()]),
-                    )
-                    .unwrap();
+                let round = begin_wish_round(&self.receiver, intake(), &link, fixtures);
                 self.old = Some((
                     std::mem::replace(&mut self.round, round),
                     std::mem::replace(&mut self.link, link),
@@ -459,6 +496,9 @@ impl Replay {
             Err(other) => panic!("unexpected replica session status: {other:?}"),
         };
         let io = (self.audit.reads.get(), self.audit.commits.get());
+        if !blocked {
+            assert_pending_wish(&self.receiver, fixtures);
+        }
         assert_eq!(
             self.receiver
                 .check_replica_metadata_round(&self.round, &self.link.0)

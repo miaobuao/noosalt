@@ -1,11 +1,13 @@
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::{LocalWorkHandle, ReplicaFileIntake, RuleError};
+use resource_core::{LocalWorkHandle, ReplicaFileIntake, ReplicaIntake, RuleError};
 use resource_crypto::{DomainIndexKey, EntropySource};
-use resource_types::FileFetchId;
+use resource_types::{CanonicalSet, FileFetchId};
 
 use crate::fetch::FetchBinding;
-use crate::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus};
+use crate::{
+    FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus, ReplicaMetadataRound,
+};
 
 use super::{IntentError, ResourceSession, SessionEvent};
 
@@ -83,6 +85,38 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<Option<&FileFetchStatus>, IntentError> {
         let subject = self.kernel()?.local_work_subject(handle)?;
         Ok(self.work.fetches.next(subject))
+    }
+
+    /// Fetch this exact wish's metadata and causal dependencies through the
+    /// original receiver round. No second durable metadata task is needed:
+    /// restart derives missing work again from this wish and retained facts.
+    /// Metadata completion never changes the wish's phase, establishes body
+    /// qualification or overrides missing source/control/secret prerequisites.
+    /// The host drops its attempt separately when cancelling the wish.
+    pub fn begin_file_fetch_metadata(
+        &self,
+        handle: &LocalWorkHandle,
+        id: FileFetchId,
+        intake: ReplicaIntake,
+        connection: &AuthenticatedConnection,
+    ) -> Result<ReplicaMetadataRound, IntentError> {
+        let subject = self.kernel()?.local_work_subject(handle)?;
+        let status = self.file_fetch_status(handle, id)?;
+        if status.phase != FileFetchPhase::Pending {
+            return Err(IntentError::InvalidFileFetch);
+        }
+        self.kernel()?.check_replica_intake(&intake, connection)?;
+        if intake.subject() != subject {
+            return Err(RuleError::WrongSubject.into());
+        }
+        if intake.target() != status.intent.target {
+            return Err(RuleError::WrongScope.into());
+        }
+        self.begin_replica_metadata(
+            intake,
+            connection,
+            &CanonicalSet::new(vec![status.intent.version]),
+        )
     }
 
     /// Begin from actual cache bytes with a newly qualified exact intake.
