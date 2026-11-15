@@ -3,9 +3,14 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::Cell;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Wake, Waker};
 
 use resource_core::identity::DeviceChanges;
-use resource_core::replication::{AuthenticatedConnection, ConnectionCloseGuard};
+use resource_core::replication::{AuthenticatedConnection, ConnectionCloseGuard, ConnectionClosed};
 use resource_core::*;
 use resource_crypto::{
     CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, EntropySource,
@@ -220,6 +225,10 @@ struct Replay {
     connection: AuthenticatedConnection,
     transport_watcher: Option<ConnectionCloseGuard>,
     other: AuthenticatedConnection,
+    closure: ConnectionClosed,
+    unpolled_closure: ConnectionClosed,
+    other_closure: ConnectionClosed,
+    wakes: Arc<ClosureWakes>,
     start: Option<DeviceSessionStart>,
     pending: Option<PendingDeviceSession>,
     session: Option<DeviceSession>,
@@ -233,6 +242,15 @@ struct Replay {
     result: i64,
 }
 
+#[derive(Default)]
+struct ClosureWakes(AtomicUsize);
+
+impl Wake for ClosureWakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 impl Replay {
     fn new(actors: &[Actor; 3], scenario: usize) -> Self {
         let kernel = kernel(actors, 0xf0);
@@ -243,12 +261,20 @@ impl Replay {
         };
         let observed = connection(actors, role);
         let transport_watcher = Some(observed.close_on_drop());
+        let closure = observed.closed();
+        let unpolled_closure = observed.closed();
+        let other = connection(actors, role);
+        let other_closure = other.closed();
         Self {
             caller: actors[0].caller(&kernel),
             kernel,
             connection: observed,
             transport_watcher,
-            other: connection(actors, role),
+            other,
+            closure,
+            unpolled_closure,
+            other_closure,
+            wakes: Arc::default(),
             start: None,
             pending: None,
             session: None,
@@ -433,7 +459,27 @@ impl Replay {
         };
     }
 
-    fn observation(&self, peer: Subject) -> Observation {
+    fn observation(&mut self, peer: Subject) -> Observation {
+        // Passive transport-observation notifications must not change the
+        // modeled authentication projection or wake for identity/session edits.
+        let closed = self.scenario == 9 && self.change > 0;
+        let waker = Waker::from(self.wakes.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert_eq!(Pin::new(&mut self.closure).poll(&mut cx).is_ready(), closed);
+        assert_eq!(self.wakes.0.load(Ordering::Relaxed), usize::from(closed));
+        assert!(Pin::new(&mut self.other_closure).poll(&mut cx).is_pending());
+        if closed {
+            assert!(
+                Pin::new(&mut self.unpolled_closure)
+                    .poll(&mut cx)
+                    .is_ready()
+            );
+            assert!(
+                Pin::new(&mut self.connection.closed())
+                    .poll(&mut cx)
+                    .is_ready()
+            );
+        }
         let usable = self.session.as_ref().is_some_and(|session| {
             self.kernel.check_device_session(session, &self.connection) == Ok(peer)
         });

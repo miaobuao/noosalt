@@ -1,10 +1,13 @@
 //! Trusted transport boundary. A connection is not a Space authorization.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use resource_types::EndpointId;
 use resource_types::replication::SessionRole;
+
+mod closed;
+use closed::Closure;
+pub use closed::ConnectionClosed;
 
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///
@@ -27,16 +30,16 @@ pub(crate) struct ConnectionBinding {
     pub local: EndpointId,
     pub peer: EndpointId,
     pub role: SessionRole,
-    open: AtomicBool,
+    closure: Closure,
 }
 
 impl ConnectionBinding {
     pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        self.closure.is_open()
     }
 
     fn close(&self) {
-        self.open.store(false, Ordering::Release);
+        self.closure.close();
     }
 }
 
@@ -70,7 +73,7 @@ impl AuthenticatedConnection {
                 local,
                 peer,
                 role,
-                open: AtomicBool::new(true),
+                closure: Closure::default(),
             })),
         }
     }
@@ -86,6 +89,19 @@ impl AuthenticatedConnection {
                 .map(Arc::downgrade)
                 .unwrap_or_default(),
         }
+    }
+
+    /// Wait for this exact trusted observation to close, including when its
+    /// transport watcher is cancelled. This weak, runtime-independent future
+    /// holds no connection or kernel borrow and grants no access. Readiness
+    /// stays latched; dropping the future unregisters only this notification.
+    pub fn closed(&self) -> ConnectionClosed {
+        ConnectionClosed::new(
+            self.binding
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        )
     }
 
     pub fn close(&mut self) {

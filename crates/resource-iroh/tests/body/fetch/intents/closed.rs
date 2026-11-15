@@ -1,7 +1,29 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Wake;
+
 use super::*;
+
+#[derive(Default)]
+struct Wakes(AtomicUsize);
+
+impl Wake for Wakes {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 #[tokio::test]
 async fn closed_connections_end_shared_waits_before_or_after_first_poll_without_ending_wishes() {
+    check_shared_wait_closure(true).await;
+}
+
+#[tokio::test]
+async fn cancelling_the_connection_watcher_ends_shared_waits_without_closing_the_transport() {
+    check_shared_wait_closure(false).await;
+}
+
+async fn check_shared_wait_closure(close_transport: bool) {
     deadline(async {
         let pair = Pair::new().await;
         let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
@@ -54,6 +76,8 @@ async fn closed_connections_end_shared_waits_before_or_after_first_poll_without_
         );
         drop(server);
         let mut waits = Vec::new();
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
         for (index, id) in ids[1..].iter().enumerate() {
             let (server, client) = open(
                 [&a, &b],
@@ -78,7 +102,7 @@ async fn closed_connections_end_shared_waits_before_or_after_first_poll_without_
                 assert!(
                     waiting
                         .as_mut()
-                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .poll(&mut Context::from_waker(&waker))
                         .is_pending()
                 );
             }
@@ -90,15 +114,46 @@ async fn closed_connections_end_shared_waits_before_or_after_first_poll_without_
             received.reads.get(),
             received.bytes.len(),
         );
-        pair.endpoints[0].close().await;
-        wb.await.unwrap();
-        for mut waiting in waits {
+        if close_transport {
+            pair.endpoints[0].close().await;
+            wb.await.unwrap();
+        } else {
+            wb.abort();
+            assert!(wb.await.unwrap_err().is_cancelled());
+            // Only the receiver's trusted observation closed. The peer still
+            // has its original live transport and authenticated device session.
+            sender
+                .kernel()
+                .unwrap()
+                .check_device_session(a.session(), a.observation())
+                .unwrap();
             assert!(matches!(
-                waiting
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Ready(Err(TransportError::Connection(_)))
+                receiver
+                    .kernel()
+                    .unwrap()
+                    .check_device_session(b.session(), b.observation()),
+                Err(RuleError::StaleGeneration)
             ));
+        }
+        assert!(
+            wakes.0.load(Ordering::Relaxed) > 0,
+            "closure did not wake the suspended attempt"
+        );
+        for mut waiting in waits {
+            let result = waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()));
+            if close_transport {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(TransportError::Connection(_)))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Poll::Ready(Err(TransportError::Rule(RuleError::StaleGeneration)))
+                ));
+            }
         }
         assert_eq!(
             (

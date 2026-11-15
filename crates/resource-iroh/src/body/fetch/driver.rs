@@ -1,3 +1,4 @@
+use resource_core::RuleError;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::EntropySource;
 use resource_service::{
@@ -162,9 +163,10 @@ impl<'c> FetchDriver<'c> {
     /// Await a disposable shared-work notification, with no session or
     /// repository borrow. It claims no transfer and accepts no data; advance
     /// must recheck the original qualification and authenticate the cache.
-    /// Cancellation or known connection closure drops only this round, never
-    /// another consumer's transfer. The original weak close future needs no
-    /// background watcher or product-session borrow to end a dead attempt.
+    /// Cancellation, known transport closure or revocation of its trusted
+    /// observation drops only this round, never another consumer's transfer.
+    /// Both original lifetimes need no extra background watcher or session
+    /// borrow to end a dead attempt.
     pub(super) async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
         let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
             return Err(TransportError::WrongProtocol);
@@ -176,6 +178,7 @@ impl<'c> FetchDriver<'c> {
             .channel
             .owner;
         let closed = owner.transport.connection.weak_handle().closed();
+        let observed = owner.observation().closed();
         tokio::select! {
             biased;
             closed = closed => {
@@ -185,6 +188,7 @@ impl<'c> FetchDriver<'c> {
                     |closed| TransportError::Connection(closed.reason),
                 ))
             }
+            () = observed => Err(RuleError::StaleGeneration.into()),
             () = wait => Ok(self),
         }
     }
