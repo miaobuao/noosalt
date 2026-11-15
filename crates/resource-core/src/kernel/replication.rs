@@ -102,7 +102,10 @@ impl Kernel {
         Ok((peer, facts))
     }
 
-    fn check_replica_view(
+    /// Recheck the original session and resource scope without enumerating its
+    /// history. This does not establish disclosure of any particular fact or
+    /// of the complete inventory; those remain independently qualified reads.
+    pub fn check_replica_view(
         &self,
         view: &ReplicaView,
         connection: &AuthenticatedConnection,

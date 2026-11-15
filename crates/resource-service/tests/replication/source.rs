@@ -15,13 +15,20 @@ pub(super) fn open(
     target: ResourceRef,
     kind: ResourceKind,
 ) -> ReplicaMetadataSource {
-    let view: ReplicaView = session
+    session
+        .open_replica_metadata_source(view(session, link, target), &link.0, kind)
+        .unwrap()
+}
+
+pub(super) fn view(
+    session: &ResourceSession<impl Repository>,
+    link: &Link,
+    target: ResourceRef,
+) -> ReplicaView {
+    session
         .kernel()
         .unwrap()
         .open_replica_view(&link.1, &link.0, target, &[])
-        .unwrap();
-    session
-        .open_replica_metadata_source(view, &link.0, kind)
         .unwrap()
 }
 
@@ -37,6 +44,93 @@ pub(super) fn exchange(
         .reply_replica_metadata(source, connection, request)
         .unwrap();
     ReplicaMetadataResponse::from_canonical_bytes(&response.to_canonical_bytes()).unwrap()
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn exact_original_output_does_not_require_disclosure_of_the_whole_inventory() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let audit = Audit::default();
+    let repository = TestRepository::default();
+    let (mut sender, manager) = setup_repository_ready(
+        AuditedRepository {
+            inner: repository.clone(),
+            audit: audit.clone(),
+        },
+        &[&alice, &bob],
+        0xf0,
+    );
+    let private = file(sender.kernel().unwrap(), &alice, vec![], 1);
+    sender
+        .retain_history_candidate(private.original(), &mut Entropy(0x70))
+        .unwrap();
+    set_member_ready(
+        &mut sender,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(Role::Viewer),
+        vec![private.id()],
+        0x60,
+    );
+    let shared = file(sender.kernel().unwrap(), &alice, vec![private.id()], 2);
+    sender
+        .retain_history_candidate(shared.original(), &mut Entropy(0x71))
+        .unwrap();
+    let (out, _peer) = connect(
+        sender.kernel().unwrap(),
+        &alice,
+        sender.kernel().unwrap(),
+        &bob,
+    );
+    let precise = view(&sender, &out, target());
+    let before = (
+        audit.reads.get(),
+        audit.commits.get(),
+        repository.records.borrow().clone(),
+        sender.kernel().unwrap().control_checkpoint(),
+    );
+    assert!(matches!(
+        sender.open_replica_metadata_source(
+            view(&sender, &out, target()),
+            &out.0,
+            ResourceKind::File,
+        ),
+        Err(IntentError::Rule(RuleError::NotAuthorized))
+    ));
+    assert_eq!(
+        sender
+            .kernel()
+            .unwrap()
+            .check_replica_view(&precise, &out.0),
+        Ok(bob.subject)
+    );
+    let response = sender
+        .reply_replica_fact(&precise, &out.0, shared.id())
+        .unwrap();
+    assert_eq!(
+        ReplicaMetadataResponse::from_canonical_bytes(&response.to_canonical_bytes()).unwrap(),
+        ReplicaMetadataResponse::Fact(Box::new(shared.original().clone()))
+    );
+    for id in [
+        private.id(),
+        FactId::from_object_id(ObjectId::from_bytes([0xff; 32])),
+    ] {
+        assert_eq!(
+            sender.reply_replica_fact(&precise, &out.0, id),
+            Ok(ReplicaMetadataResponse::Unavailable)
+        );
+    }
+    assert_eq!(
+        (
+            audit.reads.get(),
+            audit.commits.get(),
+            repository.records.borrow().clone(),
+            sender.kernel().unwrap().control_checkpoint(),
+        ),
+        before
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -193,6 +287,7 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
         &alice,
     );
     let source = open(&sender, &out, target(), ResourceKind::File);
+    let precise = view(&sender, &out, target());
     let claim = exchange(&sender, &source, &out.0, ReplicaMetadataRequest::Commitment);
     let later = file(sender.kernel().unwrap(), &alice, vec![root.id()], 2);
     sender
@@ -235,6 +330,14 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
         assert_eq!(
             exchange(&sender, &source, &out.0, ReplicaMetadataRequest::Fact(id)),
             ReplicaMetadataResponse::Unavailable
+        );
+        assert_eq!(
+            sender.reply_replica_fact(&precise, &out.0, id),
+            Ok(if id == later.id() {
+                ReplicaMetadataResponse::Fact(Box::new(later.original().clone()))
+            } else {
+                ReplicaMetadataResponse::Unavailable
+            })
         );
     }
     assert_eq!(
@@ -305,6 +408,7 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
             &alice,
         );
         let source = open(&sender, &out, target(), ResourceKind::File);
+        let precise = view(&sender, &out, target());
         let wrong = AuthenticatedConnection::new(
             bob.genesis.device.endpoint,
             alice.genesis.device.endpoint,
@@ -325,6 +429,16 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
                 receiver.reply_replica_metadata(&source, &out.0, request),
                 Err(IntentError::Rule(RuleError::StaleGeneration))
             );
+            if let ReplicaMetadataRequest::Fact(id) = request {
+                assert_eq!(
+                    sender.reply_replica_fact(&precise, &wrong, id),
+                    Err(IntentError::Rule(RuleError::StaleGeneration))
+                );
+                assert_eq!(
+                    receiver.reply_replica_fact(&precise, &out.0, id),
+                    Err(IntentError::Rule(RuleError::StaleGeneration))
+                );
+            }
         }
         let (mut connection, mut device) = (Some(out.0), Some(out.1));
         match mode {
@@ -372,9 +486,23 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
             };
             assert_eq!(
                 result,
-                Err(IntentError::Rule(expected)),
+                Err(IntentError::Rule(expected.clone())),
                 "stale mode {mode}"
             );
+            if let ReplicaMetadataRequest::Fact(id) = request {
+                // Unlike the snapshot, the exact view pins no inventory.
+                // Competing genesis is a fresh object-level denial.
+                let expected = if mode == 7 {
+                    Ok(ReplicaMetadataResponse::Unavailable)
+                } else {
+                    Err(IntentError::Rule(expected))
+                };
+                assert_eq!(
+                    sender.reply_replica_fact(&precise, connection.as_ref().unwrap_or(&wrong), id),
+                    expected,
+                    "stale exact mode {mode}"
+                );
+            }
         }
         assert_eq!((audit.reads.get(), audit.commits.get()), before);
         if matches!(mode, 0..=4 | 8) {
@@ -389,6 +517,12 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
                     sender.reply_replica_metadata(&source, &fresh.0, request),
                     Err(IntentError::Rule(RuleError::StaleGeneration))
                 );
+                if let ReplicaMetadataRequest::Fact(id) = request {
+                    assert_eq!(
+                        sender.reply_replica_fact(&precise, &fresh.0, id),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    );
+                }
             }
             let current = open(&sender, &fresh, target(), ResourceKind::File);
             assert_eq!(

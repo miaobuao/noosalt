@@ -2,7 +2,7 @@ use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
 use resource_core::{ReplicaInventorySnapshot, ReplicaView, RuleError};
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
-use resource_types::{ResourceKind, ResourceRef};
+use resource_types::{FactId, ResourceKind, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
@@ -30,6 +30,27 @@ impl ReplicaMetadataSource {
 }
 
 impl<R: Repository> ResourceSession<R> {
+    /// Reply to an exact request through the original view, without requiring
+    /// a complete disclosed inventory. A resource may contain other history
+    /// the peer cannot enumerate; that does not hide an independently eligible
+    /// original. The transport owns and binds this view to its original stream.
+    pub fn reply_replica_fact(
+        &self,
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+        id: FactId,
+    ) -> Result<ReplicaMetadataResponse, IntentError> {
+        let kernel = self.kernel()?;
+        let response = match kernel.replica_fact(view, connection, id) {
+            Ok(original) => ReplicaMetadataResponse::Fact(Box::new(original.clone())),
+            Err(RuleError::NotAuthorized) => ReplicaMetadataResponse::Unavailable,
+            Err(error) => return Err(error.into()),
+        };
+        // Qualification failures are stream failures, not presence replies.
+        kernel.check_replica_view(view, connection)?;
+        Ok(response)
+    }
+
     /// Consume an independently qualified view, not a remote scope claim.
     /// New arrivals require a fresh source; they never extend this inventory.
     pub fn open_replica_metadata_source(

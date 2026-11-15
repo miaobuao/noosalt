@@ -2,6 +2,7 @@
 // three valid originals are fixtures, not a network/cryptographic proof.
 use std::collections::BTreeSet;
 
+use resource_core::ReplicaView;
 use resource_service::{
     ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
 };
@@ -100,6 +101,7 @@ struct Replay {
     link: Link,
     provider: Link,
     source: ReplicaMetadataSource,
+    precise: ReplicaView,
     observer: ReplicaIntake,
     round: ReplicaMetadataRound,
     old: Option<(ReplicaMetadataRound, Link)>,
@@ -140,6 +142,7 @@ impl Replay {
             &fixtures.actors[1],
         );
         let source = source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
+        let precise = source::view(&fixtures.sender, &provider, target());
         let intake = || {
             receiver
                 .kernel()
@@ -166,6 +169,7 @@ impl Replay {
             link,
             provider,
             source,
+            precise,
             observer,
             round,
             old: None,
@@ -266,11 +270,17 @@ impl Replay {
                     || !self.asked.contains(&fact)
                     || self.waiting.contains(&fact)
                     || was_retained;
-                let request = ReplicaMetadataRequest::Fact(
-                    fixtures.facts[if kind == 1 { (fact + 1) % 3 } else { fact }].id(),
-                );
+                let id = fixtures.facts[if kind == 1 { (fact + 1) % 3 } else { fact }].id();
+                let request = ReplicaMetadataRequest::Fact(id);
                 let response =
                     source::exchange(&fixtures.sender, &self.source, &self.provider.0, request);
+                assert_eq!(
+                    fixtures
+                        .sender
+                        .reply_replica_fact(&self.precise, &self.provider.0, id,)
+                        .unwrap(),
+                    response,
+                );
                 let ReplicaMetadataResponse::Fact(original) = response else {
                     panic!("source lost replay original")
                 };
@@ -379,6 +389,7 @@ impl Replay {
                 ));
                 self.source =
                     source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
+                self.precise = source::view(&fixtures.sender, &provider, target());
                 self.provider = provider;
                 self.observer = observer;
                 self.asked.clear();
