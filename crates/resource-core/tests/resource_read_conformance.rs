@@ -13,6 +13,7 @@ use resource_crypto::{
     DeviceSigner, DeviceSigningKey, DomainIndexKey, ManagementSigningKey, PhaseSecret,
 };
 use resource_types::control::ControlScope;
+use resource_types::inventory::{InventoryIndex, InventoryPrefix};
 use resource_types::seal::{HistorySealIndex, ResourceSealProof};
 use resource_types::*;
 
@@ -704,6 +705,30 @@ impl Replay {
                 );
                 let snapshot = snapshot.unwrap();
                 let connection = &self.replica.as_ref().unwrap().0;
+                let commitment = self
+                    .kernel
+                    .replica_inventory_commitment(&snapshot, connection)
+                    .unwrap();
+                assert_eq!(commitment.scope.target, snapshot.target());
+                assert_eq!(commitment.scope.kind, ResourceKind::File);
+                assert_eq!(commitment.scope.profile, PROFILE);
+                assert_eq!(
+                    self.kernel.authority(DOMAIN).unwrap().heads().as_slice(),
+                    &[commitment.scope.control]
+                );
+                assert_eq!(
+                    commitment,
+                    InventoryIndex::new(commitment.scope, canonical.clone()).commitment(),
+                    "inventory commitment at line {line}"
+                );
+                let root = self
+                    .kernel
+                    .replica_inventory_probe(&snapshot, connection, InventoryPrefix::root())
+                    .unwrap();
+                assert_eq!(
+                    root.verify(&commitment, InventoryPrefix::root()),
+                    Ok(commitment.root)
+                );
                 let mut cursor = snapshot.cursor();
                 let mut paged = Vec::new();
                 loop {

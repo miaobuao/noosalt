@@ -1,58 +1,40 @@
 use super::*;
+use crate::sparse::{self, Hashing, Sibling};
 
-pub(super) struct Tree {
-    domain: AccessDomainId,
-    empty: [HistorySealId; 257],
-    node: Option<Node>,
-    root: HistorySealId,
-}
+pub(super) struct Tree(sparse::Tree<SealHashing>);
 
-// Unary paths are implicit. At most two nodes per resource are retained,
-// rather than 256 allocated nodes for each sparse identifier.
-struct Node {
-    anchor: ResourceId,
-    depth: usize,
-    root: HistorySealId,
-    children: Option<Box<Children>>,
-}
-
-struct Children {
-    left: Node,
-    right: Node,
-    // Roots at the parent depth + 1, including each compressed unary path.
-    left_root: HistorySealId,
-    right_root: HistorySealId,
-}
+struct SealHashing(AccessDomainId);
 
 #[cfg(test)]
 thread_local! {
     static BRANCH_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+impl Hashing for SealHashing {
+    type Hash = HistorySealId;
+
+    fn empty_leaf(&self) -> HistorySealId {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-history-seal-empty-v1");
+        hasher.update(self.0.as_bytes());
+        HistorySealId::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    fn branch(&self, depth: usize, left: HistorySealId, right: HistorySealId) -> HistorySealId {
+        #[cfg(test)]
+        BRANCH_HASHES.with(|count| count.set(count.get() + 1));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-history-seal-branch-v1");
+        hasher.update(self.0.as_bytes());
+        hasher.update(&(depth as u16).to_be_bytes());
+        hasher.update(left.as_bytes());
+        hasher.update(right.as_bytes());
+        HistorySealId::from_bytes(*hasher.finalize().as_bytes())
+    }
+}
+
 pub(super) fn empty_roots(domain: AccessDomainId) -> [HistorySealId; 257] {
-    let mut roots = [HistorySealId::from_bytes([0; 32]); 257];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"resource-history-seal-empty-v1");
-    hasher.update(domain.as_bytes());
-    roots[256] = HistorySealId::from_bytes(*hasher.finalize().as_bytes());
-    for depth in (0..256).rev() {
-        roots[depth] = branch(domain, depth, roots[depth + 1], roots[depth + 1]);
-    }
-    roots
-}
-
-fn bit(resource: ResourceId, depth: usize) -> bool {
-    resource.as_bytes()[depth / 8] & (0x80 >> (depth % 8)) != 0
-}
-
-fn divergence(left: ResourceId, right: ResourceId) -> usize {
-    for (index, (left, right)) in left.as_bytes().iter().zip(right.as_bytes()).enumerate() {
-        let different = left ^ right;
-        if different != 0 {
-            return index * 8 + different.leading_zeros() as usize;
-        }
-    }
-    256
+    sparse::empty_roots(&SealHashing(domain))
 }
 
 fn leaf(
@@ -68,100 +50,20 @@ fn leaf(
     HistorySealId::from_bytes(*hasher.finalize().as_bytes())
 }
 
-fn branch(
-    domain: AccessDomainId,
-    depth: usize,
-    left: HistorySealId,
-    right: HistorySealId,
-) -> HistorySealId {
-    #[cfg(test)]
-    BRANCH_HASHES.with(|count| count.set(count.get() + 1));
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"resource-history-seal-branch-v1");
-    hasher.update(domain.as_bytes());
-    hasher.update(&(depth as u16).to_be_bytes());
-    hasher.update(left.as_bytes());
-    hasher.update(right.as_bytes());
-    HistorySealId::from_bytes(*hasher.finalize().as_bytes())
-}
-
-impl Node {
-    fn build(
-        domain: AccessDomainId,
-        entries: &[(ResourceId, &CanonicalSet<FactId>)],
-        empty: &[HistorySealId; 257],
-    ) -> Self {
-        let anchor = entries[0].0;
-        if entries.len() == 1 {
-            return Self {
-                anchor,
-                depth: 256,
-                root: leaf(domain, anchor, entries[0].1),
-                children: None,
-            };
-        }
-        let depth = divergence(anchor, entries.last().unwrap().0);
-        let middle = entries.partition_point(|(resource, _)| !bit(*resource, depth));
-        let left = Self::build(domain, &entries[..middle], empty);
-        let right = Self::build(domain, &entries[middle..], empty);
-        let left_root = left.at(domain, depth + 1, empty);
-        let right_root = right.at(domain, depth + 1, empty);
-        let root = branch(domain, depth, left_root, right_root);
-        Self {
-            anchor,
-            depth,
-            root,
-            children: Some(Box::new(Children {
-                left,
-                right,
-                left_root,
-                right_root,
-            })),
-        }
-    }
-
-    fn at(
-        &self,
-        domain: AccessDomainId,
-        depth: usize,
-        empty: &[HistorySealId; 257],
-    ) -> HistorySealId {
-        let mut root = self.root;
-        for level in (depth..self.depth).rev() {
-            root = if bit(self.anchor, level) {
-                branch(domain, level, empty[level + 1], root)
-            } else {
-                branch(domain, level, root, empty[level + 1])
-            };
-        }
-        root
-    }
-}
-
 impl Tree {
     pub fn new(
         domain: AccessDomainId,
         claims: &BTreeMap<ResourceId, CanonicalSet<FactId>>,
     ) -> Self {
-        let empty = empty_roots(domain);
         let entries: Vec<_> = claims
             .iter()
-            .map(|(resource, facts)| (*resource, facts))
+            .map(|(resource, facts)| (*resource.as_bytes(), leaf(domain, *resource, facts)))
             .collect();
-        let node = (!entries.is_empty()).then(|| Node::build(domain, &entries, &empty));
-        let root = node
-            .as_ref()
-            .map_or(empty[0], |node| node.at(domain, 0, &empty));
-        Self {
-            domain,
-            empty,
-            node,
-            root,
-        }
+        Self(sparse::Tree::new(SealHashing(domain), &entries))
     }
 
     pub fn root(&self) -> HistorySealId {
-        self.root
+        self.0.root()
     }
 
     pub fn prove(
@@ -169,37 +71,22 @@ impl Tree {
         resource: ResourceId,
         claims: &BTreeMap<ResourceId, CanonicalSet<FactId>>,
     ) -> ResourceSealProof {
-        let mut proof = ResourceSealProof {
+        ResourceSealProof {
             resource,
-            facts: CanonicalSet::new(vec![]),
-            siblings: Vec::new(),
-        };
-        let Some(mut node) = self.node.as_ref() else {
-            return proof;
-        };
-        loop {
-            let different = divergence(resource, node.anchor);
-            if different < node.depth {
-                proof.siblings.push(SealSibling {
-                    depth: different as u8,
-                    root: node.at(self.domain, different + 1, &self.empty),
-                });
-                return proof;
-            }
-            let Some(children) = &node.children else {
-                proof.facts = claims[&resource].clone();
-                return proof;
-            };
-            let (selected, sibling_root) = if bit(resource, node.depth) {
-                (&children.right, children.left_root)
-            } else {
-                (&children.left, children.right_root)
-            };
-            proof.siblings.push(SealSibling {
-                depth: node.depth as u8,
-                root: sibling_root,
-            });
-            node = selected;
+            facts: claims
+                .get(&resource)
+                .cloned()
+                .unwrap_or_else(|| CanonicalSet::new(vec![])),
+            siblings: self
+                .0
+                .probe(resource.as_bytes(), 256)
+                .siblings
+                .into_iter()
+                .map(|sibling| SealSibling {
+                    depth: sibling.depth,
+                    root: sibling.root,
+                })
+                .collect(),
         }
     }
 }
@@ -210,42 +97,25 @@ pub(super) fn verify(
     proof: &ResourceSealProof,
 ) -> Result<(), DecodeError> {
     let empty = empty_roots(domain);
-    if proof
-        .siblings
-        .windows(2)
-        .any(|pair| pair[0].depth >= pair[1].depth)
-        || proof
-            .siblings
-            .iter()
-            .any(|sibling| sibling.root == empty[usize::from(sibling.depth) + 1])
-    {
-        return Err(DecodeError::NonCanonical);
-    }
-    let mut root = if proof.facts.as_slice().is_empty() {
-        empty[256]
-    } else {
-        leaf(domain, proof.resource, &proof.facts)
-    };
-    let mut siblings = proof.siblings.iter().rev().peekable();
-    for depth in (0..256).rev() {
-        let sibling = if siblings
-            .peek()
-            .is_some_and(|sibling| usize::from(sibling.depth) == depth)
-        {
-            siblings.next().unwrap().root
-        } else {
-            empty[depth + 1]
-        };
-        root = if bit(proof.resource, depth) {
-            branch(domain, depth, sibling, root)
-        } else {
-            branch(domain, depth, root, sibling)
-        };
-    }
-    if root != seal.root {
-        return Err(DecodeError::InvalidValue);
-    }
-    Ok(())
+    sparse::verify(
+        &SealHashing(domain),
+        &empty,
+        seal.root,
+        proof.resource.as_bytes(),
+        256,
+        || {
+            Ok(if proof.facts.as_slice().is_empty() {
+                empty[256]
+            } else {
+                leaf(domain, proof.resource, &proof.facts)
+            })
+        },
+        proof.siblings.iter().map(|sibling| Sibling {
+            depth: sibling.depth,
+            root: sibling.root,
+        }),
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]
@@ -277,15 +147,7 @@ mod tests {
             );
         }
         let tree = Tree::new(domain, &claims);
-        let mut pending = vec![tree.node.as_ref().unwrap()];
-        let mut count = 0;
-        while let Some(node) = pending.pop() {
-            count += 1;
-            if let Some(children) = &node.children {
-                pending.extend([&children.left, &children.right]);
-            }
-        }
-        assert_eq!(count, 2 * claims.len() - 1);
+        assert_eq!(tree.0.node_count(), 2 * claims.len() - 1);
         for resource in claims.keys() {
             let (proof, hashes) = counted_hashes(|| tree.prove(*resource, &claims));
             assert_eq!(hashes, 0, "cached inclusion must not rehash sibling paths");

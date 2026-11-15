@@ -7,6 +7,7 @@ pub mod envelope;
 pub mod fact;
 mod identity;
 mod ids;
+pub mod inventory;
 pub mod local;
 pub mod recovery;
 pub mod replication;
@@ -14,6 +15,7 @@ mod resource;
 pub mod seal;
 mod set;
 mod signature;
+mod sparse;
 
 pub use identity::{DeviceRef, Subject};
 pub use ids::*;

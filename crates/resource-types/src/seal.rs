@@ -52,7 +52,7 @@ pub struct HistorySealIndex(Arc<Index>);
 struct Index {
     domain: AccessDomainId,
     claims: BTreeMap<ResourceId, CanonicalSet<FactId>>,
-    tree: OnceLock<Tree>,
+    tree: OnceLock<Box<Tree>>,
 }
 
 impl std::fmt::Debug for HistorySealIndex {
@@ -120,7 +120,7 @@ impl HistorySealIndex {
     fn tree(&self) -> &Tree {
         self.0
             .tree
-            .get_or_init(|| Tree::new(self.0.domain, &self.0.claims))
+            .get_or_init(|| Box::new(Tree::new(self.0.domain, &self.0.claims)))
     }
 }
 

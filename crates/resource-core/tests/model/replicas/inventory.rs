@@ -1,5 +1,7 @@
 use std::num::NonZeroUsize;
 
+use resource_types::inventory::{InventoryIndex, InventoryNode, InventoryPrefix};
+
 use super::*;
 
 pub(super) fn page(
@@ -8,9 +10,27 @@ pub(super) fn page(
     connection: &AuthenticatedConnection,
     cursor: &ReplicaInventoryCursor,
 ) -> Result<Vec<FactId>, RuleError> {
-    kernel
+    let output = kernel
         .replica_inventory_page(snapshot, connection, cursor, NonZeroUsize::MAX)
-        .map(|page| page.facts.to_vec())
+        .map(|page| page.facts.to_vec());
+    let commitment = kernel.replica_inventory_commitment(snapshot, connection);
+    let proof = kernel.replica_inventory_probe(snapshot, connection, InventoryPrefix::root());
+    match &output {
+        Err(error) if *error != RuleError::WrongScope => {
+            assert_eq!(commitment, Err(error.clone()));
+            assert_eq!(proof, Err(error.clone()));
+        }
+        _ => {
+            let commitment = commitment.unwrap();
+            assert_eq!(commitment.scope.target, snapshot.target());
+            assert_eq!(commitment.scope.kind, snapshot.kind());
+            assert_eq!(
+                proof.unwrap().verify(&commitment, InventoryPrefix::root()),
+                Ok(commitment.root)
+            );
+        }
+    }
+    output
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -54,6 +74,38 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let identical = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
+    let commitment = kernel
+        .replica_inventory_commitment(&snapshot, &connection)
+        .unwrap();
+    assert_eq!(commitment.scope.profile, session.profile());
+    assert_eq!(
+        commitment.scope.control,
+        kernel.authority(DOMAIN).unwrap().current_control().unwrap()
+    );
+    assert_eq!(
+        commitment,
+        InventoryIndex::new(commitment.scope, ids.clone()).commitment()
+    );
+    assert_eq!(
+        commitment,
+        kernel
+            .replica_inventory_commitment(&identical, &connection)
+            .unwrap()
+    );
+    let (reverse_connection, reverse_session) =
+        device_session(&kernel, &bob, &alice, &mut Entropy(0xa0)).unwrap();
+    let reverse_view = kernel
+        .open_replica_view(&reverse_session, &reverse_connection, TARGET, &[])
+        .unwrap();
+    let reverse = kernel
+        .open_replica_inventory_snapshot(&reverse_view, &reverse_connection, ResourceKind::File)
+        .unwrap();
+    assert_eq!(
+        commitment,
+        kernel
+            .replica_inventory_commitment(&reverse, &reverse_connection)
+            .unwrap()
+    );
     let start = snapshot.cursor();
     assert_eq!(
         page(&kernel, &identical, &connection, &start),
@@ -64,6 +116,19 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let current = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
+    assert_ne!(
+        commitment.root,
+        kernel
+            .replica_inventory_commitment(&current, &connection)
+            .unwrap()
+            .root
+    );
+    assert_eq!(
+        commitment,
+        kernel
+            .replica_inventory_commitment(&snapshot, &connection)
+            .unwrap()
+    );
     let mut expected_current = ids.as_slice().to_vec();
     expected_current.push(late.id());
     assert_eq!(
@@ -119,6 +184,124 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
             Err(RuleError::StaleGeneration)
         );
     }
+}
+
+fn remote_only(
+    local: (&Kernel, &ReplicaInventorySnapshot, &AuthenticatedConnection),
+    remote: (&Kernel, &ReplicaInventorySnapshot, &AuthenticatedConnection),
+) -> (CanonicalSet<FactId>, usize) {
+    let (local, local_snapshot, local_connection) = local;
+    let (remote, remote_snapshot, remote_connection) = remote;
+    let here = local
+        .replica_inventory_commitment(local_snapshot, local_connection)
+        .unwrap();
+    let there = remote
+        .replica_inventory_commitment(remote_snapshot, remote_connection)
+        .unwrap();
+    if here.same_inventory(there).unwrap() {
+        return (CanonicalSet::new(vec![]), 0);
+    }
+    let mut pending = vec![(InventoryPrefix::root(), there.root)];
+    let mut missing = Vec::new();
+    let mut requests = 0;
+    while let Some((prefix, expected)) = pending.pop() {
+        let local_proof = local
+            .replica_inventory_probe(local_snapshot, local_connection, prefix)
+            .unwrap();
+        if local_proof.verify(&here, prefix).unwrap() == expected {
+            continue;
+        }
+        let proof = remote
+            .replica_inventory_probe(remote_snapshot, remote_connection, prefix)
+            .unwrap();
+        requests += 1;
+        assert_eq!(proof.verify(&there, prefix), Ok(expected));
+        match proof.node {
+            InventoryNode::Empty => {}
+            InventoryNode::Leaf(id) => {
+                // Different roots can also mean a local superset. Check the
+                // exact leaf rather than treating that difference as absence.
+                let leaf = InventoryPrefix::for_fact(id, 256).unwrap();
+                let proof = local
+                    .replica_inventory_probe(local_snapshot, local_connection, leaf)
+                    .unwrap();
+                proof.verify(&here, leaf).unwrap();
+                match proof.node {
+                    InventoryNode::Empty => missing.push(id),
+                    InventoryNode::Leaf(actual) => assert_eq!(actual, id),
+                    InventoryNode::Branch { .. } => unreachable!(),
+                }
+            }
+            InventoryNode::Branch { split, left, right } => {
+                let [left_prefix, right_prefix] = split.children().unwrap();
+                pending.extend([(right_prefix, right), (left_prefix, left)]);
+            }
+        }
+    }
+    (CanonicalSet::new(missing), requests)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn scoped_merkle_probes_find_sparse_differences_without_exporting_the_full_inventory() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut local, _) = setup_members(&alice, &bob);
+    let (mut remote, _) = setup_members(&alice, &bob);
+    let root = file(&remote, &alice, vec![], 1);
+    local.retain_history_candidate(&root).unwrap();
+    remote.retain_history_candidate(&root).unwrap();
+    let mut omitted = None;
+    for ordinal in 2..=129 {
+        let candidate = file(&remote, &alice, vec![root.id()], ordinal);
+        remote.retain_history_candidate(&candidate).unwrap();
+        if ordinal == 65 {
+            omitted = Some(candidate);
+        } else {
+            local.retain_history_candidate(&candidate).unwrap();
+        }
+    }
+    let extra = file(&local, &alice, vec![root.id()], 130);
+    local.retain_history_candidate(&extra).unwrap();
+    let a = device_session(&local, &alice, &bob, &mut Entropy(0x90)).unwrap();
+    let b = device_session(&remote, &bob, &alice, &mut Entropy(0x92)).unwrap();
+    let a_view = local.open_replica_view(&a.1, &a.0, TARGET, &[]).unwrap();
+    let b_view = remote.open_replica_view(&b.1, &b.0, TARGET, &[]).unwrap();
+    let here = local
+        .open_replica_inventory_snapshot(&a_view, &a.0, ResourceKind::File)
+        .unwrap();
+    let there = remote
+        .open_replica_inventory_snapshot(&b_view, &b.0, ResourceKind::File)
+        .unwrap();
+    let checkpoints = (local.control_checkpoint(), remote.control_checkpoint());
+    let (missing, requests) = remote_only((&local, &here, &a.0), (&remote, &there, &b.0));
+    let omitted = omitted.unwrap();
+    assert_eq!(missing, CanonicalSet::new(vec![omitted.id()]));
+    assert!(
+        requests < 20,
+        "sparse changes must prune equal subtrees: {requests}"
+    );
+    assert_eq!(
+        remote_only((&remote, &there, &b.0), (&remote, &there, &b.0)),
+        (CanonicalSet::new(vec![]), 0)
+    );
+    local.retain_history_candidate(&omitted).unwrap();
+    // The old snapshot stays fixed; a fresh one sees the retained original.
+    assert_eq!(
+        remote_only((&local, &here, &a.0), (&remote, &there, &b.0)).0,
+        missing
+    );
+    let fresh = local
+        .open_replica_inventory_snapshot(&a_view, &a.0, ResourceKind::File)
+        .unwrap();
+    assert_eq!(
+        remote_only((&local, &fresh, &a.0), (&remote, &there, &b.0)).0,
+        CanonicalSet::new(vec![])
+    );
+    assert_eq!(
+        (local.control_checkpoint(), remote.control_checkpoint()),
+        checkpoints
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

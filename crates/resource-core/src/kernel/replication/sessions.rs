@@ -23,6 +23,12 @@ pub(super) struct SessionGuard {
     open: AtomicBool,
 }
 
+impl SessionGuard {
+    pub(super) fn profile(&self) -> ProtocolProfileId {
+        self.profile
+    }
+}
+
 /// One local fresh challenge, tied to a live connection and trusted identities.
 /// Consumed even if proof preparation fails; public hello bytes cannot rebuild it.
 pub struct DeviceSessionStart {

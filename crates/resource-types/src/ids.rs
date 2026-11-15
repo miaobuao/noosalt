@@ -80,6 +80,8 @@ ids!(
     RetentionRootId,
     /// A domain-bound resource-partitioned history commitment, not an object.
     HistorySealId,
+    /// A scope-bound fact inventory hash, never a signed history seal.
+    ReplicaInventoryId,
 );
 
 impl RecoveryCardId {

@@ -1,7 +1,10 @@
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 
-use resource_types::{CanonicalSet, FactId, ResourceKind, ResourceRef};
+use resource_types::inventory::{
+    InventoryCommitment, InventoryIndex, InventoryPrefix, InventoryProof, InventoryScope,
+};
+use resource_types::{FactId, ResourceKind, ResourceRef};
 
 use super::ReplicaView;
 use super::sessions::SessionGuard;
@@ -13,7 +16,8 @@ use crate::{Kernel, RuleError};
 /// New versions do not enter an existing snapshot. The compact live guard
 /// rechecks its original session, scope and resource binding on every page;
 /// it does not retain the proof prefix or rescan history between pages.
-/// This is runtime state, not a Merkle commitment or persistent permission.
+/// Its derived Merkle tree locates differences in this set only. Neither this
+/// runtime state nor any exported commitment is persistent permission.
 ///
 /// ```compile_fail
 /// use resource_core::ReplicaInventorySnapshot;
@@ -26,8 +30,7 @@ pub struct ReplicaInventorySnapshot {
     qualification: ReadQualification,
     binding: Option<Arc<()>>,
     identity: Arc<()>,
-    kind: ResourceKind,
-    facts: CanonicalSet<FactId>,
+    index: InventoryIndex,
 }
 
 impl ReplicaInventorySnapshot {
@@ -39,7 +42,7 @@ impl ReplicaInventorySnapshot {
     }
 
     pub fn kind(&self) -> ResourceKind {
-        self.kind
+        self.index.scope().kind
     }
 
     /// Position data only. Copying/replaying a cursor cannot extend the
@@ -88,6 +91,13 @@ impl Kernel {
     ) -> Result<ReplicaInventorySnapshot, RuleError> {
         let (peer, facts) = self.qualified_replica_inventory(view, connection, kind)?;
         let target = view.target();
+        let session = view.session.upgrade().ok_or(RuleError::StaleGeneration)?;
+        let scope = InventoryScope {
+            profile: session.profile(),
+            target,
+            kind,
+            control: self.authority(target.domain)?.qualified_head()?.control(),
+        };
         Ok(ReplicaInventorySnapshot {
             session: view.session.clone(),
             qualification: self.qualify_subject_read(peer, target.domain, target.resource)?,
@@ -96,9 +106,37 @@ impl Kernel {
                 .binding_revision(target.domain, target.resource)
                 .cloned(),
             identity: Arc::new(()),
-            kind,
-            facts,
+            index: InventoryIndex::new(scope, facts),
         })
+    }
+
+    /// Deterministic only within the same target, kind, unique control head
+    /// and session profile. This is a local fixed-set claim, not a receipt or
+    /// a capability. Building the shared lazy tree never requalifies history.
+    pub fn replica_inventory_commitment(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+    ) -> Result<InventoryCommitment, RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)?;
+        let commitment = snapshot.index.commitment();
+        self.check_inventory_snapshot(snapshot, connection)?;
+        Ok(commitment)
+    }
+
+    /// One authenticated compressed subtree of the same fixed snapshot. Even
+    /// absence/root probes require its live device session and read scope.
+    /// The proof locates IDs only; fetching still uses the ordinary intake.
+    pub fn replica_inventory_probe(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+        prefix: InventoryPrefix,
+    ) -> Result<InventoryProof, RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)?;
+        let proof = snapshot.index.probe(prefix);
+        self.check_inventory_snapshot(snapshot, connection)?;
+        Ok(proof)
     }
 
     /// Demand is caller-selected backpressure, not a protocol size limit.
@@ -113,6 +151,30 @@ impl Kernel {
         cursor: &ReplicaInventoryCursor,
         demand: NonZeroUsize,
     ) -> Result<ReplicaInventoryPage<'a>, RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)?;
+        let facts = snapshot.index.facts().as_slice();
+        if !Arc::ptr_eq(&snapshot.identity, &cursor.snapshot) || cursor.position > facts.len() {
+            return Err(RuleError::WrongScope);
+        }
+        let end = cursor
+            .position
+            .saturating_add(demand.get())
+            .min(facts.len());
+        Ok(ReplicaInventoryPage {
+            facts: &facts[cursor.position..end],
+            next: ReplicaInventoryCursor {
+                snapshot: snapshot.identity.clone(),
+                position: end,
+            },
+            complete: end == facts.len(),
+        })
+    }
+
+    fn check_inventory_snapshot(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), RuleError> {
         let session = snapshot
             .session
             .upgrade()
@@ -129,21 +191,6 @@ impl Kernel {
         if !unchanged {
             return Err(RuleError::StaleGeneration);
         }
-        let facts = snapshot.facts.as_slice();
-        if !Arc::ptr_eq(&snapshot.identity, &cursor.snapshot) || cursor.position > facts.len() {
-            return Err(RuleError::WrongScope);
-        }
-        let end = cursor
-            .position
-            .saturating_add(demand.get())
-            .min(facts.len());
-        Ok(ReplicaInventoryPage {
-            facts: &facts[cursor.position..end],
-            next: ReplicaInventoryCursor {
-                snapshot: snapshot.identity.clone(),
-                position: end,
-            },
-            complete: end == facts.len(),
-        })
+        Ok(())
     }
 }

@@ -76,7 +76,7 @@ impl Kernel {
     /// Canonical local IDs from the same causally eligible, fully disclosed
     /// history as a local read. No global scan or silently filtered inventory.
     /// For paged output, pin a ReplicaInventorySnapshot instead; neither form
-    /// is a persistent Merkle index or a watch stream.
+    /// is a persistent index or a watch stream.
     pub fn replica_inventory(
         &self,
         view: &ReplicaView,
