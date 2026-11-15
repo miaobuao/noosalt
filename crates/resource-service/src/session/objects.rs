@@ -286,6 +286,7 @@ impl<R: Repository> ResourceSession<R> {
             return Err(RepositoryError::Corrupt.into());
         }
         self.apply_retention(RetentionTransition::RecordObject(descriptor), entropy)?;
+        self.body_demands.published(id);
         check(self)?;
         Ok(id)
     }

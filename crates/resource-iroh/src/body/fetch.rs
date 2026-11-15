@@ -1,7 +1,7 @@
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_service::{
-    ReplicaBodyFetchStep, ReplicaBodyRound, ReplicaBodyTransfer, ResourceSession,
+    ReplicaBodyFetchStep, ReplicaBodyRound, ReplicaBodyTransfer, ReplicaBodyWait, ResourceSession,
 };
 use resource_types::replication::ReplicaBodyResponse;
 use resource_types::seal::ResourceSealProof;
@@ -13,6 +13,7 @@ use crate::TransportError;
 enum Phase {
     Local,
     Network(ObjectId),
+    Waiting(ReplicaBodyWait),
     Response {
         expected: ObjectId,
         response: ReplicaBodyResponse,
@@ -142,7 +143,7 @@ impl<'c, 'k> BodyFetch<'c, 'k> {
                 self.phase = Phase::Failed;
                 return Err(TransportError::Finished);
             }
-            Phase::Local | Phase::Network(_) => {}
+            Phase::Local | Phase::Network(_) | Phase::Waiting(_) => {}
         }
         match session.advance_replica_body(objects, connection, &mut self.round, entropy)? {
             ReplicaBodyFetchStep::Retained(id) => {
@@ -166,6 +167,9 @@ impl<'c, 'k> BodyFetch<'c, 'k> {
                     self.phase = Phase::Network(id);
                     Ok(BodyFetchProgress::NeedsNetwork)
                 } else {
+                    self.phase = Phase::Waiting(
+                        session.wait_replica_body_transfer(connection, &self.round)?,
+                    );
                     Ok(BodyFetchProgress::WaitingForShared)
                 }
             }
@@ -190,6 +194,18 @@ impl<'c, 'k> BodyFetch<'c, 'k> {
         let (client, response) = client.next().await?;
         self.client = Some(client);
         self.phase = Phase::Response { expected, response };
+        Ok(self)
+    }
+
+    /// Await only a disposable shared-work notification, with no session or
+    /// repository borrow. It claims no transfer and accepts no data; advance
+    /// must recheck the original qualification and authenticate the cache.
+    /// Cancellation drops this round, never another consumer's transfer.
+    pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
+        let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
+            return Err(TransportError::WrongProtocol);
+        };
+        wait.await;
         Ok(self)
     }
 

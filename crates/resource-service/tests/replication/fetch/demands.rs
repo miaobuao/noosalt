@@ -3,6 +3,8 @@ use super::*;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "demands/conformance.rs"]
 mod conformance;
+#[path = "demands/waits.rs"]
+mod waits;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]

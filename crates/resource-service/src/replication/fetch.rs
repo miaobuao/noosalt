@@ -9,7 +9,7 @@ use resource_types::{FactId, ObjectId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
-use super::demands::{BodyInterest, ReplicaBodyTransfer};
+use super::demands::{BodyInterest, ReplicaBodyTransfer, ReplicaBodyWait};
 use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
 
 /// One receiver-qualified file selection. At most one authenticated ciphertext
@@ -44,6 +44,13 @@ impl ReplicaBodyRound<'_> {
 
     pub fn selection(&self) -> ReplicaBodySelection {
         self.traversal.selection()
+    }
+
+    fn transfer_interest(&self) -> Result<&BodyInterest, IntentError> {
+        if self.pending.is_some() || self.requested.is_none() {
+            return Err(RuleError::WrongScope.into());
+        }
+        self.interest.as_ref().ok_or(RuleError::WrongScope.into())
     }
 }
 
@@ -135,6 +142,9 @@ impl<R: Repository> ResourceSession<R> {
             round.interest = None;
             return Ok(ReplicaBodyFetchStep::Retained(id));
         }
+        if let Some(interest) = &mut round.interest {
+            interest.observe();
+        }
         let Some(binding) = round.traversal.next_object() else {
             if round.traversal.requires_lease() && round.lease.is_none() {
                 return Err(ObjectError::IncompleteValidation.into());
@@ -179,13 +189,24 @@ impl<R: Repository> ResourceSession<R> {
         round: &ReplicaBodyRound<'_>,
     ) -> Result<Option<ReplicaBodyTransfer>, IntentError> {
         self.check_replica_body_intake(connection, round)?;
-        if round.pending.is_some() || round.requested.is_none() {
-            return Err(RuleError::WrongScope.into());
-        }
-        let interest = round.interest.as_ref().ok_or(RuleError::WrongScope)?;
-        let transfer = interest.claim();
+        let transfer = round.transfer_interest()?.claim();
         self.check_replica_body_intake(connection, round)?;
         Ok(transfer)
+    }
+
+    /// Register before yielding after a failed claim. Publication by this
+    /// serialized session, transfer release and registry invalidation notify
+    /// even before the first poll. The owned future borrows no session/round;
+    /// waking requires the caller to recheck and advance the original round.
+    pub fn wait_replica_body_transfer(
+        &self,
+        connection: &AuthenticatedConnection,
+        round: &ReplicaBodyRound<'_>,
+    ) -> Result<ReplicaBodyWait, IntentError> {
+        self.check_replica_body_intake(connection, round)?;
+        let wait = round.transfer_interest()?.wait();
+        self.check_replica_body_intake(connection, round)?;
+        Ok(wait)
     }
 
     /// Take ownership of one ciphertext frame and authenticate only the exact

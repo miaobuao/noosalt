@@ -1,14 +1,24 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use resource_types::ObjectId;
 
-type Registry = Mutex<BTreeMap<ObjectId, Weak<Request>>>;
+mod wait;
+pub use wait::ReplicaBodyWait;
+use wait::{Notification, notify_all};
+
+type Registry = Mutex<BTreeMap<ObjectId, Entry>>;
 
 struct Request {
     object: ObjectId,
-    transferring: AtomicBool,
+}
+
+struct Entry {
+    request: Weak<Request>,
+    transferring: bool,
+    // Change identity avoids a wrapping counter or sticky cache-state bit.
+    publication: Arc<()>,
+    waiting: BTreeMap<usize, Weak<Notification>>,
 }
 
 /// One session's disposable scheduling index. Neither the index nor a transfer
@@ -19,6 +29,7 @@ pub(crate) struct BodyDemands(Arc<Registry>);
 pub(super) struct BodyInterest {
     registry: Weak<Registry>,
     request: Option<Arc<Request>>,
+    publication: Weak<()>,
 }
 
 /// Exclusive scheduling responsibility for one currently shared object demand.
@@ -50,8 +61,8 @@ impl ReplicaBodyTransfer {
             return false;
         };
         let registry = registry.lock().expect("body-demand index poisoned");
-        registry.get(&self.object).is_some_and(|request| {
-            Weak::ptr_eq(request, &self.request) && request.strong_count() > 0
+        registry.get(&self.object).is_some_and(|entry| {
+            Weak::ptr_eq(&entry.request, &self.request) && entry.request.strong_count() > 0
         })
     }
 }
@@ -61,69 +72,130 @@ impl BodyDemands {
         let mut registry = self.0.lock().expect("body-demand index poisoned");
         let request = registry
             .get(&object)
-            .and_then(Weak::upgrade)
+            .and_then(|entry| entry.request.upgrade())
             .unwrap_or_else(|| {
-                let request = Arc::new(Request {
+                let request = Arc::new(Request { object });
+                registry.insert(
                     object,
-                    transferring: AtomicBool::new(false),
-                });
-                registry.insert(object, Arc::downgrade(&request));
+                    Entry {
+                        request: Arc::downgrade(&request),
+                        transferring: false,
+                        publication: Arc::new(()),
+                        waiting: BTreeMap::new(),
+                    },
+                );
                 request
             });
         BodyInterest {
             registry: Arc::downgrade(&self.0),
             request: Some(request),
+            publication: Arc::downgrade(&registry.get(&object).unwrap().publication),
         }
+    }
+
+    pub(crate) fn published(&self, object: ObjectId) {
+        let waiting = {
+            let mut registry = self.0.lock().expect("body-demand index poisoned");
+            registry
+                .get_mut(&object)
+                .map(|entry| {
+                    entry.publication = Arc::new(());
+                    std::mem::take(&mut entry.waiting)
+                })
+                .unwrap_or_default()
+        };
+        notify_all(waiting.into_values());
+    }
+}
+
+impl Drop for BodyDemands {
+    fn drop(&mut self) {
+        let entries = std::mem::take(&mut *self.0.lock().expect("body-demand index poisoned"));
+        notify_all(
+            entries
+                .into_values()
+                .flat_map(|entry| entry.waiting.into_values()),
+        );
     }
 }
 
 impl BodyInterest {
+    pub fn observe(&mut self) {
+        if let Some(registry) = self.registry.upgrade() {
+            let registry = registry.lock().expect("body-demand index poisoned");
+            let request = self.request.as_ref().expect("live body interest");
+            if let Some(entry) = registry.get(&request.object)
+                && Weak::ptr_eq(&entry.request, &Arc::downgrade(request))
+            {
+                self.publication = Arc::downgrade(&entry.publication);
+            }
+        }
+    }
+
     pub fn claim(&self) -> Option<ReplicaBodyTransfer> {
         let request = self.request.as_ref()?;
         let registry = self.registry.upgrade()?;
-        let registry = registry.lock().expect("body-demand index poisoned");
-        if !registry
-            .get(&request.object)
-            .is_some_and(|registered| Weak::ptr_eq(registered, &Arc::downgrade(request)))
-            || request.transferring.swap(true, Ordering::Relaxed)
-        {
+        let mut registry = registry.lock().expect("body-demand index poisoned");
+        let entry = registry.get_mut(&request.object)?;
+        if !Weak::ptr_eq(&entry.request, &Arc::downgrade(request)) || entry.transferring {
             return None;
         }
+        entry.transferring = true;
         Some(ReplicaBodyTransfer {
             registry: self.registry.clone(),
             request: Arc::downgrade(request),
             object: request.object,
         })
     }
+
+    pub fn wait(&self) -> ReplicaBodyWait {
+        ReplicaBodyWait::new(
+            &self.registry,
+            self.request.as_ref().expect("live body interest"),
+            &self.publication,
+        )
+    }
 }
 
 impl Drop for BodyInterest {
     fn drop(&mut self) {
         let request = self.request.take().expect("live body interest");
-        if let Some(registry) = self.registry.upgrade() {
+        let waiting = if let Some(registry) = self.registry.upgrade() {
             let mut registry = registry.lock().expect("body-demand index poisoned");
             // Only subscribers hold strong request references outside this
             // lock. Last cancellation removes the entry in O(log active work),
             // even when a transport still owns its weak scheduling guard.
-            if Arc::strong_count(&request) == 1 {
-                registry.remove(&request.object);
-            }
+            let waiting = if Arc::strong_count(&request) == 1 {
+                registry.remove(&request.object).map(|entry| entry.waiting)
+            } else {
+                None
+            };
             drop(request);
-        }
+            waiting
+        } else {
+            drop(request);
+            None
+        };
+        notify_all(waiting.unwrap_or_default().into_values());
     }
 }
 
 impl Drop for ReplicaBodyTransfer {
     fn drop(&mut self) {
-        if let Some(registry) = self.registry.upgrade() {
-            let registry = registry.lock().expect("body-demand index poisoned");
-            if let Some(request) = registry.get(&self.object)
-                && Weak::ptr_eq(request, &self.request)
-                && let Some(request) = request.upgrade()
+        let waiting = if let Some(registry) = self.registry.upgrade() {
+            let mut registry = registry.lock().expect("body-demand index poisoned");
+            if let Some(entry) = registry.get_mut(&self.object)
+                && Weak::ptr_eq(&entry.request, &self.request)
             {
-                request.transferring.store(false, Ordering::Relaxed);
+                entry.transferring = false;
+                Some(std::mem::take(&mut entry.waiting))
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        notify_all(waiting.unwrap_or_default().into_values());
     }
 }
 

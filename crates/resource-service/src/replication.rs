@@ -13,7 +13,7 @@ mod body;
 pub use body::{ReplicaBodyStep, ReplicaBodyStream};
 mod demands;
 pub(crate) use demands::BodyDemands;
-pub use demands::ReplicaBodyTransfer;
+pub use demands::{ReplicaBodyTransfer, ReplicaBodyWait};
 mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;

@@ -1,11 +1,39 @@
-use resource_service::ReplicaBodyTransfer;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
+use resource_service::{ReplicaBodyTransfer, ReplicaBodyWait};
 
 use super::*;
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct Notification {
+    wait: ReplicaBodyWait,
+    wakes: Arc<WakeCount>,
+}
+
+impl Notification {
+    fn poll(&mut self) -> Poll<()> {
+        let waker = Waker::from(self.wakes.clone());
+        Pin::new(&mut self.wait).poll(&mut Context::from_waker(&waker))
+    }
+}
 
 struct Replay<'a> {
     receiver: Receiver,
     rounds: [Option<ReplicaBodyRound<'a>>; 2],
     transfers: [Option<ReplicaBodyTransfer>; 2],
+    notifications: [Option<Notification>; 2],
     changed: bool,
     result: i64,
     value: i64,
@@ -26,6 +54,7 @@ impl<'a> Replay<'a> {
             receiver,
             rounds,
             transfers: [None, None],
+            notifications: [None, None],
             changed: false,
             result: -1,
             value: -1,
@@ -83,7 +112,23 @@ impl<'a> Replay<'a> {
                         self.transfers[consumer] = Some(transfer);
                         self.result = 1;
                     }
-                    Ok(None) => self.result = 2,
+                    Ok(None) => {
+                        let wait = self
+                            .receiver
+                            .session
+                            .wait_replica_body_transfer(
+                                &self.receiver.connection,
+                                self.rounds[consumer].as_ref().unwrap(),
+                            )
+                            .unwrap();
+                        let mut notification = Notification {
+                            wait,
+                            wakes: Arc::default(),
+                        };
+                        assert!(notification.poll().is_pending());
+                        self.notifications[consumer] = Some(notification);
+                        self.result = 2;
+                    }
                     Err(IntentError::Rule(RuleError::StaleGeneration)) => self.result = 0,
                     Err(error) => panic!("unexpected demand replay failure: {error:?}"),
                 }
@@ -116,6 +161,22 @@ impl<'a> Replay<'a> {
                 self.value = self.needed();
             }
             _ => panic!("unknown demand replay action"),
+        }
+        // Passive notifications observe every original graph edge. They add
+        // no consumer/transfer and must not bypass original requalification.
+        let notified = action == 3 || action == 4 || self.rounds.iter().all(Option::is_none);
+        for notification in &mut self.notifications {
+            if let Some(wait) = notification {
+                assert_eq!(
+                    wait.poll().is_ready(),
+                    notified,
+                    "shared-work notification disagrees with release/invalidation",
+                );
+                assert_eq!(wait.wakes.0.load(Ordering::Relaxed), usize::from(notified));
+                if notified {
+                    *notification = None;
+                }
+            }
         }
         if action != 4 {
             assert_eq!(

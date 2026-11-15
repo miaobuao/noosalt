@@ -157,39 +157,257 @@ async fn cancelling_a_claimed_network_owner_allows_an_existing_waiter_to_finish(
         let pair = Pair::new().await;
         let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
         let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
-        let mut objects = Objects::default(); let mut received = Objects::default();
+        let mut objects = Objects::default();
+        let mut received = Objects::default();
         let body = Body::new(&[b"shared ciphertext"]);
         body.cache(&mut sender, &mut objects);
         let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
-        receiver.retain_history_candidate(fact.original(), &mut Entropy(0x75)).unwrap();
+        receiver
+            .retain_history_candidate(fact.original(), &mut Entropy(0x75))
+            .unwrap();
         let [(a, wa), (b, wb)] = pair.connect().await;
-        let wa = tokio::spawn(wa); let wb = tokio::spawn(wb);
-        let [a, b] = authenticate([a, b], &pair.actors, [sender.kernel().unwrap(), receiver.kernel().unwrap()]).await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
         let key = index();
         let selection = scope(fact.id(), ReplicaBodySelection::Full);
-        let (server_a, client_a) = open([&a, &b], &mut sender, &mut objects, &receiver, &key, selection.clone()).await;
-        let (server_b, client_b) = open([&a, &b], &mut sender, &mut objects, &receiver, &key, selection).await;
-        let mut leader = client_a.begin_fetch(&mut receiver, &mut received, &key, &[]).unwrap();
-        let mut waiter = client_b.begin_fetch(&mut receiver, &mut received, &key, &[]).unwrap();
-        assert_eq!(leader.advance(&mut receiver, &mut received, &mut NoEntropy).unwrap(), BodyFetchProgress::NeedsNetwork);
-        assert_eq!(waiter.advance(&mut receiver, &mut received, &mut NoEntropy).unwrap(), BodyFetchProgress::WaitingForShared);
-        waiter.cancel(&mut receiver).unwrap();
-        assert!(server_b.receive().await.is_err());
-        assert_eq!(leader.advance(&mut receiver, &mut received, &mut NoEntropy).unwrap(), BodyFetchProgress::NeedsNetwork);
-        let (server_b, client_b) = open([&a, &b], &mut sender, &mut objects, &receiver, &key, scope(fact.id(), ReplicaBodySelection::Full)).await;
-        let mut waiter = client_b.begin_fetch(&mut receiver, &mut received, &key, &[]).unwrap();
-        assert_eq!(waiter.advance(&mut receiver, &mut received, &mut NoEntropy).unwrap(), BodyFetchProgress::WaitingForShared);
+        let (server_a, client_a) = open(
+            [&a, &b],
+            &mut sender,
+            &mut objects,
+            &receiver,
+            &key,
+            selection.clone(),
+        )
+        .await;
+        let mut leader = client_a
+            .begin_fetch(&mut receiver, &mut received, &key, &[])
+            .unwrap();
+        assert_eq!(
+            leader
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::NeedsNetwork
+        );
+        for cancel_future in [false, true] {
+            let (server_b, client_b) = open(
+                [&a, &b],
+                &mut sender,
+                &mut objects,
+                &receiver,
+                &key,
+                selection.clone(),
+            )
+            .await;
+            let mut waiter = client_b
+                .begin_fetch(&mut receiver, &mut received, &key, &[])
+                .unwrap();
+            assert_eq!(
+                waiter
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::WaitingForShared
+            );
+            if cancel_future {
+                drop(waiter.wait_for_shared());
+            } else {
+                waiter.cancel(&mut receiver).unwrap();
+            }
+            assert!(server_b.receive().await.is_err());
+            assert_eq!(
+                leader
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::NeedsNetwork
+            );
+        }
+        let (server_b, client_b) = open(
+            [&a, &b],
+            &mut sender,
+            &mut objects,
+            &receiver,
+            &key,
+            selection,
+        )
+        .await;
+        let mut waiter = client_b
+            .begin_fetch(&mut receiver, &mut received, &key, &[])
+            .unwrap();
+        assert_eq!(
+            waiter
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::WaitingForShared
+        );
+        let mut waiting = Box::pin(waiter.wait_for_shared());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         let mut exchange = Box::pin(leader.exchange());
-        let request = tokio::select! { request = server_a.receive() => request.unwrap().unwrap(), _ = &mut exchange => panic!("unexpected reply") };
-        drop(exchange); drop(request);
+        let request = tokio::select! {
+            request = server_a.receive() => request.unwrap().unwrap(),
+            _ = &mut exchange => panic!("unexpected reply"),
+        };
+        drop(exchange);
+        drop(request);
         assert_eq!(objects.reads.get(), 0);
-        assert_eq!(waiter.advance(&mut receiver, &mut received, &mut NoEntropy).unwrap(), BodyFetchProgress::NeedsNetwork);
-        let ((), (exchanges, discarded)) = tokio::join!(serve(server_b, &sender, &objects), drive(waiter, &mut receiver, &mut received, false));
+        let mut waiter = waiting.await.unwrap();
+        assert_eq!(
+            waiter
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::NeedsNetwork
+        );
+        let ((), (exchanges, discarded)) = tokio::join!(
+            serve(server_b, &sender, &objects),
+            drive(waiter, &mut receiver, &mut received, false),
+        );
         assert_eq!((exchanges, discarded), (2, 0));
-        assert_eq!(receiver.plan_collection(&body.ids()).unwrap().objects().len(), 2);
-        assert_eq!(sender.plan_collection(&body.ids()).unwrap().objects().len(), 2);
-        drop((a, b)); wa.await.unwrap(); wb.await.unwrap();
-    }).await;
+        assert_eq!(
+            receiver
+                .plan_collection(&body.ids())
+                .unwrap()
+                .objects()
+                .len(),
+            2
+        );
+        assert_eq!(
+            sender.plan_collection(&body.ids()).unwrap().objects().len(),
+            2
+        );
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn durable_shared_publication_wakes_a_waiter_without_any_duplicate_network_request() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let mut objects = Objects::default();
+        let mut received = Objects::default();
+        let body = Body::new(&[]);
+        body.cache(&mut sender, &mut objects);
+        let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
+        receiver
+            .retain_history_candidate(fact.original(), &mut Entropy(0x75))
+            .unwrap();
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let key = index();
+        let selection = scope(fact.id(), ReplicaBodySelection::Full);
+        let (server_a, client_a) = open(
+            [&a, &b],
+            &mut sender,
+            &mut objects,
+            &receiver,
+            &key,
+            selection.clone(),
+        )
+        .await;
+        let (server_b, client_b) = open(
+            [&a, &b],
+            &mut sender,
+            &mut objects,
+            &receiver,
+            &key,
+            selection,
+        )
+        .await;
+        let mut leader = client_a
+            .begin_fetch(&mut receiver, &mut received, &key, &[])
+            .unwrap();
+        let mut follower = client_b
+            .begin_fetch(&mut receiver, &mut received, &key, &[])
+            .unwrap();
+        assert_eq!(
+            leader
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::NeedsNetwork
+        );
+        assert_eq!(
+            follower
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::WaitingForShared
+        );
+        let mut waiting = Box::pin(follower.wait_for_shared());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        let (server_a, result) = tokio::join!(
+            async {
+                let mut reply = server_a
+                    .receive()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .prepare_reply(&sender, &objects)
+                    .unwrap();
+                poll_fn(|cx| reply.poll_send(&sender, &objects, cx))
+                    .await
+                    .unwrap()
+            },
+            leader.exchange()
+        );
+        let mut leader = result.unwrap();
+        assert_eq!(
+            leader
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::Staged(body.ordered[0].id())
+        );
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(
+            leader
+                .advance(&mut receiver, &mut received, &mut Entropy(0x7b))
+                .unwrap(),
+            BodyFetchProgress::Retained(body.ordered[0].id())
+        );
+        let mut follower = waiting.await.unwrap();
+        assert_eq!(
+            follower
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::Retained(body.ordered[0].id())
+        );
+        for mut fetch in [leader, follower] {
+            assert_eq!(
+                fetch
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::Complete
+            );
+            fetch.finish(&mut receiver, &received).unwrap();
+        }
+        assert!(server_a.receive().await.unwrap().is_none());
+        assert!(server_b.receive().await.unwrap().is_none());
+        assert_eq!(objects.reads.get(), 1);
+        assert_eq!(received.bytes.len(), 1);
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
 }
 
 #[tokio::test]
