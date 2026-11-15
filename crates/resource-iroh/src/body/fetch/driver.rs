@@ -1,3 +1,4 @@
+use resource_core::ReplicaInvalidated;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::EntropySource;
 use resource_service::{
@@ -141,7 +142,10 @@ impl<'c> FetchDriver<'c> {
     /// Only a round holding the existing shared-demand claim may issue Next.
     /// No product-session or object-repository borrow crosses the await. A
     /// cancelled/failed exchange cannot resume its half frame or old intake.
-    pub(super) async fn exchange(mut self) -> Result<Self, TransportError> {
+    pub(super) async fn exchange(
+        mut self,
+        invalidated: ReplicaInvalidated,
+    ) -> Result<Self, TransportError> {
         let Phase::Network(expected) = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
@@ -153,7 +157,7 @@ impl<'c> FetchDriver<'c> {
             return Err(TransportError::WrongProtocol);
         }
         let client = self.client.take().ok_or(TransportError::Finished)?;
-        let (client, response) = client.next().await?;
+        let (client, response) = client.next_while(invalidated).await?;
         self.client = Some(client);
         self.phase = Phase::Response { expected, response };
         Ok(self)
@@ -162,11 +166,12 @@ impl<'c> FetchDriver<'c> {
     /// Await a disposable shared-work notification, with no session or
     /// repository borrow. It claims no transfer and accepts no data; advance
     /// must recheck the original qualification and authenticate the cache.
-    /// Cancellation, known transport closure or revocation of its trusted
-    /// observation drops only this round, never another consumer's transfer.
-    /// Both original lifetimes need no extra background watcher or session
-    /// borrow to end a dead attempt.
-    pub(super) async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
+    /// Cancellation, known transport closure or original qualification
+    /// invalidation drops only this round, never another consumer's transfer.
+    pub(super) async fn wait_for_shared(
+        mut self,
+        invalidated: ReplicaInvalidated,
+    ) -> Result<Self, TransportError> {
         let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
             return Err(TransportError::WrongProtocol);
         };
@@ -178,7 +183,7 @@ impl<'c> FetchDriver<'c> {
             .owner;
         owner
             .transport
-            .while_open(async {
+            .while_current(invalidated, async {
                 wait.await;
                 Ok(())
             })

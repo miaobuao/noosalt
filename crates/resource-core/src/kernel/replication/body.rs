@@ -3,7 +3,7 @@ use std::sync::Weak;
 use resource_types::{FactId, ResourceRef};
 
 use super::sessions::SessionGuard;
-use super::{ReplicaIntake, ReplicaView};
+use super::{ReplicaIntake, ReplicaInvalidated, ReplicaView};
 use crate::files::FileContentRef;
 use crate::replication::AuthenticatedConnection;
 use crate::{FileReadHandle, Kernel, RuleError, Subject};
@@ -46,6 +46,15 @@ impl ReplicaFileIntake {
 
     pub fn version(&self) -> FactId {
         self.file.version()
+    }
+
+    /// Original receiving qualification, including the fixed file's genesis
+    /// binding. Ready cancels an attempt; it accepts no bytes and grants no
+    /// rights. Storage and object-repository barriers remain separate.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.intake
+            .invalidated()
+            .with_binding(self.file.binding_invalidated())
     }
 }
 

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId};
 
 use crate::RuleError;
 use crate::authority::WriterAuthorization;
+use crate::lifetime::{Lifetime, Revision};
 
 use super::directory::EntryLineage;
 use super::{OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
@@ -43,7 +43,7 @@ pub(crate) struct ResourceHistory {
 pub(super) struct GenesisBindings {
     pub ids: BTreeSet<FactId>,
     /// Runtime invalidation only, not a winner or an authorization proof.
-    pub revision: Arc<()>,
+    pub lifetime: Lifetime,
 }
 
 impl ResourceHistory {
@@ -63,10 +63,10 @@ impl ResourceHistory {
         &self,
         domain: AccessDomainId,
         resource: ResourceId,
-    ) -> Option<&Arc<()>> {
+    ) -> Option<&Revision> {
         self.genesis
             .get(&(domain, resource))
-            .map(|bindings| &bindings.revision)
+            .map(|bindings| bindings.lifetime.revision())
     }
 
     pub(crate) fn validate(
@@ -131,11 +131,11 @@ impl ResourceHistory {
                 .entry((body.domain, body.resource))
                 .and_modify(|bindings| {
                     bindings.ids.insert(id);
-                    bindings.revision = Arc::new(());
+                    bindings.lifetime = Lifetime::default();
                 })
                 .or_insert_with(|| GenesisBindings {
                     ids: BTreeSet::from([id]),
-                    revision: Arc::new(()),
+                    lifetime: Lifetime::default(),
                 });
         }
         self.resources

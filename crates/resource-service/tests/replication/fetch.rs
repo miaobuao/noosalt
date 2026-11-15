@@ -1,3 +1,8 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Waker};
+
+use resource_core::ReplicaInvalidated;
 use resource_core::objects::ObjectError;
 use resource_core::repository::ObjectRepository;
 use resource_core::retention::{ObjectState, RetentionError};
@@ -26,6 +31,12 @@ mod durable;
 mod intents;
 #[path = "fetch/ranges.rs"]
 mod ranges;
+
+fn is_invalidated(wait: &mut ReplicaInvalidated) -> bool {
+    Pin::new(wait)
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
 
 fn range_body(entropy: &mut Entropy) -> Body {
     use resource_core::objects::{
@@ -810,6 +821,8 @@ fn pending_and_complete_fetches_recheck_connection_namespace_lock_control_and_bi
             receiver.advance(&mut complete, &mut NoEntropy),
             Ok(ReplicaBodyFetchStep::Complete)
         );
+        let mut invalidated = [pending.invalidated(), complete.invalidated()];
+        assert!(!invalidated.iter_mut().any(is_invalidated));
         let wrong = AuthenticatedConnection::new(
             fixtures.actors[1].genesis.device.endpoint,
             fixtures.actors[0].genesis.device.endpoint,
@@ -834,6 +847,7 @@ fn pending_and_complete_fetches_recheck_connection_namespace_lock_control_and_bi
             );
         }
         receiver.objects.inner.inner.namespace = None;
+        assert!(!invalidated.iter_mut().any(is_invalidated));
         match change {
             0 => receiver.session.lock().unwrap(),
             1 => receiver.session.recover(&mut Entropy(0xb0)).unwrap(),
@@ -884,9 +898,11 @@ fn pending_and_complete_fetches_recheck_connection_namespace_lock_control_and_bi
                     .finish_replica_body_fetch(&receiver.objects, &receiver.connection, complete)
                     .unwrap();
                 receiver.session.cancel_replica_body_fetch(pending).unwrap();
+                assert!(!invalidated.iter_mut().any(is_invalidated));
                 continue;
             }
         }
+        assert!(invalidated.iter_mut().all(is_invalidated));
         let before = (
             receiver.objects.inner.reads.get(),
             receiver.objects.inner.inner.publications.get(),

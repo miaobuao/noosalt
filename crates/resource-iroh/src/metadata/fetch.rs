@@ -1,5 +1,5 @@
 use resource_core::repository::Repository;
-use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot, RuleError};
+use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot};
 use resource_crypto::EntropySource;
 use resource_service::{
     ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
@@ -244,15 +244,12 @@ impl<'c> MetadataFetch<'c> {
         let Phase::Network(request) = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
-        let exchange = self.client.exchange(request);
         let (client, response) = if let Some(Work::Facts(round)) = &self.work {
-            tokio::select! {
-                biased;
-                () = round.invalidated() => return Err(RuleError::StaleGeneration.into()),
-                result = exchange => result?,
-            }
+            self.client
+                .exchange_while(request, round.invalidated())
+                .await?
         } else {
-            exchange.await?
+            self.client.exchange(request).await?
         };
         Ok(Self {
             client,

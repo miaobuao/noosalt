@@ -146,15 +146,23 @@ impl<'c> MetadataClient<'c> {
     /// Consuming the channel prevents cancellation from resuming halfway
     /// through a frame or correlating a late reply with another command.
     pub async fn exchange(
+        self,
+        request: ReplicaMetadataRequest,
+    ) -> Result<(Self, ReplicaMetadataResponse), TransportError> {
+        self.exchange_while(request, std::future::pending()).await
+    }
+
+    pub(crate) async fn exchange_while(
         mut self,
         request: ReplicaMetadataRequest,
+        invalidated: impl Future<Output = ()>,
     ) -> Result<(Self, ReplicaMetadataResponse), TransportError> {
         check_command(self.channel.scope, request)?;
         let bytes = self
             .channel
             .owner
             .transport
-            .while_open(async {
+            .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
                     &request.to_canonical_bytes(),

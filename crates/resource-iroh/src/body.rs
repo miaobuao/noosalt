@@ -133,12 +133,19 @@ impl<'c> BodyIncoming<'c> {
 impl<'c> BodyClient<'c> {
     /// Consuming the client makes half-frame cancellation terminal. Replies
     /// can never be correlated with a later request or a different selection.
-    pub async fn next(mut self) -> Result<(Self, ReplicaBodyResponse), TransportError> {
+    pub async fn next(self) -> Result<(Self, ReplicaBodyResponse), TransportError> {
+        self.next_while(std::future::pending()).await
+    }
+
+    pub(crate) async fn next_while(
+        mut self,
+        invalidated: impl Future<Output = ()>,
+    ) -> Result<(Self, ReplicaBodyResponse), TransportError> {
         let bytes = self
             .channel
             .owner
             .transport
-            .while_open(async {
+            .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
                     &ReplicaBodyRequest::Next.to_canonical_bytes(),

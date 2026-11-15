@@ -61,25 +61,37 @@ impl ReplicaIntake {
         };
         ReplicaInvalidated {
             changes: [kernel, control, identities, session, connection],
+            binding: None,
         }
     }
 }
 
-/// One-shot wakeup for the original metadata intake's lock/instance, domain
-/// control, relevant identities, device session and connection. It neither
-/// watches ordinary fact arrival nor validates a candidate or service IO.
+/// One-shot wakeup for the original intake's lock/instance, domain control,
+/// relevant identities, device session and connection. A file intake also
+/// watches its fixed genesis binding. Neither watches ordinary fact arrival
+/// nor validates a candidate, service IO or object-repository namespace.
 #[must_use = "await or drop this disposable qualification notification"]
 pub struct ReplicaInvalidated {
     changes: [Invalidated; 5],
+    binding: Option<Invalidated>,
+}
+
+impl ReplicaInvalidated {
+    pub(super) fn with_binding(mut self, binding: Invalidated) -> Self {
+        self.binding = Some(binding);
+        self
+    }
 }
 
 impl Future for ReplicaInvalidated {
     type Output = ();
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if this
             .changes
             .iter_mut()
+            .chain(this.binding.iter_mut())
             .any(|change| Pin::new(change).poll(cx).is_ready())
         {
             Poll::Ready(())

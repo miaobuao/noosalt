@@ -212,3 +212,60 @@ fn metadata_invalidation_is_scope_exact_passive_and_cannot_keep_original_owners_
 fn control_id(record: &ControlRecord<resource_core::authority::DomainProposal>) -> DomainControlId {
     DomainControlId::from_object_id(record.object_id())
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn fixed_file_invalidation_watches_its_genesis_not_ordinary_versions_or_other_resources() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, _) = setup_members(&alice, &bob);
+    let root = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&root).unwrap();
+    let (connection, session) = device_session(&kernel, &alice, &bob, &mut Entropy(0x90)).unwrap();
+    let metadata = kernel
+        .open_replica_intake(&session, &connection, TARGET)
+        .unwrap();
+    let file_intake = kernel
+        .open_replica_file_intake(
+            kernel
+                .open_replica_intake(&session, &connection, TARGET)
+                .unwrap(),
+            &connection,
+            root.id(),
+            &[],
+        )
+        .unwrap();
+    let mut wait = file_intake.invalidated();
+    fn owned_send_future(_: &(impl Future<Output = ()> + Send + 'static)) {}
+    owned_send_future(&wait);
+    let wakes = Arc::<Wakes>::default();
+    let waker = Waker::from(wakes.clone());
+    assert!(poll(&mut wait, &waker).is_pending());
+    let version = file(&kernel, &alice, vec![root.id()], 2);
+    let other = resource_fact(&kernel, &alice, OTHER, vec![], root.body().metadata.clone());
+    for fact in [&root, &version, &other] {
+        kernel.retain_history_candidate(fact).unwrap();
+        assert!(poll(&mut wait, &waker).is_pending());
+        assert!(
+            kernel
+                .replica_file_intake_content(&file_intake, &connection)
+                .is_ok()
+        );
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
+    }
+    let competing = file(&kernel, &alice, vec![], 3);
+    kernel.retain_history_candidate(&competing).unwrap();
+    let state = (kernel.control_checkpoint(), kernel.retained_fact_count());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(poll(&mut wait, &waker).is_ready());
+    assert!(poll(&mut file_intake.invalidated(), &waker).is_ready());
+    assert!(poll(&mut metadata.invalidated(), &waker).is_pending());
+    assert!(matches!(
+        kernel.replica_file_intake_content(&file_intake, &connection),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert_eq!(
+        (kernel.control_checkpoint(), kernel.retained_fact_count()),
+        state
+    );
+}

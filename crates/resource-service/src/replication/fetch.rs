@@ -2,7 +2,7 @@ use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
-use resource_core::{ReplicaFileIntake, RuleError, Subject};
+use resource_core::{ReplicaFileIntake, ReplicaInvalidated, RuleError, Subject};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{FactId, ObjectId, ResourceRef};
@@ -48,6 +48,12 @@ impl ReplicaBodyRound<'_> {
 
     pub fn selection(&self) -> ReplicaBodySelection {
         self.traversal.selection()
+    }
+
+    /// Original kernel qualification only, including the pinned genesis.
+    /// Not a storage/namespace watch, progress or publication receipt.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.intake.invalidated()
     }
 
     fn transfer_interest(&self) -> Result<&BodyInterest, IntentError> {

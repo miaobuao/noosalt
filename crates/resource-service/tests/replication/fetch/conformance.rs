@@ -11,6 +11,7 @@ type OldRound<'a> = (
     ReplicaBodyRound<'a>,
     AuthenticatedConnection,
     Rc<RefCell<DeviceSession>>,
+    ReplicaInvalidated,
 );
 
 fn version(scenario: usize) -> usize {
@@ -52,6 +53,7 @@ impl EntropySource for MeasuredEntropy {
 struct Replay<'a> {
     receiver: Receiver,
     round: ReplicaBodyRound<'a>,
+    invalidated: ReplicaInvalidated,
     observer: ReplicaFileIntake,
     old: Option<OldRound<'a>>,
     scenario: usize,
@@ -82,12 +84,14 @@ impl<'a> Replay<'a> {
                 .insert(root.id(), root.clone());
         }
         let round = receiver.selected_round(fixtures, version(scenario), selection(scenario));
+        let invalidated = round.invalidated();
         let observer = receiver.intake_at(fixtures, version(scenario));
         receiver.audit.commits.set(0);
         receiver.audit.reads.set(0);
         Self {
             receiver,
             round,
+            invalidated,
             observer,
             old: None,
             scenario,
@@ -308,7 +312,9 @@ impl<'a> Replay<'a> {
                     selection(self.scenario),
                 );
                 let old_round = std::mem::replace(&mut self.round, new_round);
-                self.old = Some((old_round, old_connection, old_device));
+                let invalidated = self.round.invalidated();
+                let old_invalidated = std::mem::replace(&mut self.invalidated, invalidated);
+                self.old = Some((old_round, old_connection, old_device, old_invalidated));
                 self.observer = self.receiver.intake_at(fixtures, version(self.scenario));
                 self.pending = -1;
                 self.completed = false;
@@ -317,7 +323,7 @@ impl<'a> Replay<'a> {
             8 => {
                 let kind = argument(event[1], 2);
                 let root = &self.body(fixtures).root;
-                let (old, connection, _) = self.old.as_mut().unwrap();
+                let (old, connection, _, _) = self.old.as_mut().unwrap();
                 let error = if kind == 0 {
                     self.receiver
                         .session
@@ -370,7 +376,7 @@ impl<'a> Replay<'a> {
         assert!(self.receiver.objects.inner.inner.fault.get().is_none());
     }
 
-    fn observation(&self, fixtures: &Fixtures) -> Observation {
+    fn observation(&mut self, fixtures: &Fixtures) -> Observation {
         let (durable, live, blocked) = match self.receiver.session.kernel() {
             Ok(kernel) => {
                 assert_eq!(kernel.retained_fact_count(), fixtures.versions.len() as u64);
@@ -411,6 +417,12 @@ impl<'a> Replay<'a> {
             self.receiver.objects.inner.reads.get(),
             self.receiver.objects.inner.inner.publications.get(),
         );
+        if !blocked {
+            assert_eq!(is_invalidated(&mut self.invalidated), !live);
+            if let Some((_, _, _, invalidated)) = &mut self.old {
+                assert!(is_invalidated(invalidated));
+            }
+        }
         assert_eq!(
             self.receiver
                 .session

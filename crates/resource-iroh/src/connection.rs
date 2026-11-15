@@ -142,6 +142,16 @@ impl TransportConnection {
         &self,
         operation: impl Future<Output = Result<T, TransportError>>,
     ) -> Result<T, TransportError> {
+        self.while_current(std::future::pending(), operation).await
+    }
+
+    /// Keep physical-close diagnostics first and scope invalidation before
+    /// new network work. The weak signal cancels, never grants authority.
+    pub(crate) async fn while_current<T>(
+        &self,
+        invalidated: impl Future<Output = ()>,
+        operation: impl Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
         let closed = self.connection.weak_handle().closed();
         let observed = self.observation().closed();
         tokio::select! {
@@ -154,6 +164,7 @@ impl TransportConnection {
                 ))
             }
             () = observed => Err(RuleError::StaleGeneration.into()),
+            () = invalidated => Err(RuleError::StaleGeneration.into()),
             result = operation => result,
         }
     }

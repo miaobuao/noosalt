@@ -10,6 +10,8 @@ mod closed;
 mod metadata;
 #[path = "intents/network_closed.rs"]
 mod network_closed;
+#[path = "intents/qualification.rs"]
+mod qualification;
 
 const FETCH: FileFetchId = FileFetchId::from_bytes([0x91; 32]);
 

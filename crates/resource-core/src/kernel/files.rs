@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use resource_crypto::{DeviceSigner, EntropySource, PhaseSecret};
 use resource_types::fact::FactContextV1;
 use resource_types::seal::ResourceSealProof;
@@ -9,6 +7,7 @@ use crate::files::{
     FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceHistoryBasis,
     ResourceMetadata,
 };
+use crate::lifetime::{Invalidated, Revision};
 use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
 
 use super::Generations;
@@ -51,7 +50,7 @@ pub struct FileReadHandle {
     read: ReadQualification,
     version: FactId,
     // Keeping the old allocation alive prevents address reuse from reviving it.
-    binding: Arc<()>,
+    binding: Revision,
 }
 
 impl FileReadHandle {
@@ -68,6 +67,10 @@ impl FileReadHandle {
 
     pub fn version(&self) -> FactId {
         self.version
+    }
+
+    pub(super) fn binding_invalidated(&self) -> Invalidated {
+        self.binding.closed()
     }
 }
 
@@ -120,7 +123,7 @@ impl Kernel {
         if !self
             .files
             .binding_revision(handle.read.domain, handle.read.resource)
-            .is_some_and(|binding| Arc::ptr_eq(binding, &handle.binding))
+            .is_some_and(|binding| binding == &handle.binding)
         {
             return Err(RuleError::StaleGeneration);
         }

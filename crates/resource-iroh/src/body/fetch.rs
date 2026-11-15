@@ -129,15 +129,18 @@ impl BodyFetch<'_, '_> {
 
     /// Owned network wait; no product-session or repository borrow crosses it.
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        self.driver = self.driver.exchange().await?;
+        self.driver = self.driver.exchange(self.round.invalidated()).await?;
         Ok(self)
     }
 
     /// Waking only asks the original round to recheck and authenticate cache.
-    /// Known transport closure or revocation of its trusted observation ends
+    /// Known transport closure or original qualification invalidation ends
     /// this attempt; it never cancels other shared work.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        self.driver = self.driver.wait_for_shared().await?;
+        self.driver = self
+            .driver
+            .wait_for_shared(self.round.invalidated())
+            .await?;
         Ok(self)
     }
 
@@ -189,14 +192,20 @@ impl FileBodyFetch<'_, '_> {
     }
 
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        self.driver = self.driver.exchange().await?;
+        self.driver = self
+            .driver
+            .exchange(self.round.round().invalidated())
+            .await?;
         Ok(self)
     }
 
-    /// Shared publication wakes this round; transport or trusted-observation
-    /// closure ends only the attempt, preserving the wish and other demands.
+    /// Shared publication wakes this round; transport closure or original
+    /// qualification invalidation ends only this attempt, preserving the wish.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        self.driver = self.driver.wait_for_shared().await?;
+        self.driver = self
+            .driver
+            .wait_for_shared(self.round.round().invalidated())
+            .await?;
         Ok(self)
     }
 

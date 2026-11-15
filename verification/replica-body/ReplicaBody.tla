@@ -18,6 +18,8 @@ EXTENDS Integers, FiniteSets
  reconcile its original uncertain transaction but never revive an old round.
  Fair valid delivery and recovery establish only finite runtime acquisition,
  not a cryptographic proof, full Rust refinement, durable save or protection.
+ Rust replay additionally observes original kernel qualification invalidation;
+ service IO barriers and arbitrary executor scheduling remain separate.
 **************************************************************************)
 
 VARIABLES scenario, durable, physical, acknowledged, position, pending, requested,

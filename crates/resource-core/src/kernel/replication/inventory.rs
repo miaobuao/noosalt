@@ -10,6 +10,7 @@ use super::ReplicaView;
 use super::sessions::SessionGuard;
 use crate::files::SignedResourceFact;
 use crate::kernel::reading::ReadQualification;
+use crate::lifetime::Revision;
 use crate::replication::AuthenticatedConnection;
 use crate::{Kernel, RuleError};
 
@@ -29,7 +30,7 @@ use crate::{Kernel, RuleError};
 pub struct ReplicaInventorySnapshot {
     session: Weak<SessionGuard>,
     qualification: ReadQualification,
-    binding: Option<Arc<()>>,
+    binding: Option<Revision>,
     identity: Arc<()>,
     index: InventoryIndex,
 }
@@ -240,7 +241,7 @@ impl Kernel {
         let target = snapshot.target();
         let binding = self.files.binding_revision(target.domain, target.resource);
         let unchanged = match (&snapshot.binding, binding) {
-            (Some(before), Some(now)) => Arc::ptr_eq(before, now),
+            (Some(before), Some(now)) => before == now,
             (None, None) => true,
             _ => false,
         };
