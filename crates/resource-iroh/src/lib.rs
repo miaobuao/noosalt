@@ -20,8 +20,8 @@ pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
 pub use metadata::{
-    MetadataClient, MetadataIncoming, MetadataOpening, MetadataReply, MetadataRequest,
-    MetadataServer,
+    MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
+    MetadataReply, MetadataRequest, MetadataServer,
 };
 pub use resource::ResourceIncoming;
 

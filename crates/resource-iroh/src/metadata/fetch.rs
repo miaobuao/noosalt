@@ -1,0 +1,244 @@
+use resource_core::ReplicaInventorySnapshot;
+use resource_core::repository::Repository;
+use resource_crypto::EntropySource;
+use resource_service::{
+    ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
+    ReplicaMetadataStep, ResourceSession,
+};
+use resource_types::replication::{
+    ReplicaMetadataRequest, ReplicaMetadataResponse, ReplicaMetadataScope,
+};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceRef};
+
+use super::MetadataClient;
+use crate::TransportError;
+
+enum Work {
+    Commitment(ReplicaInventorySnapshot),
+    Inventory(Box<ReplicaInventoryRound>),
+    Facts(ReplicaMetadataRound),
+}
+
+enum Phase {
+    Local,
+    Network(ReplicaMetadataRequest),
+    Response {
+        request: ReplicaMetadataRequest,
+        response: ReplicaMetadataResponse,
+    },
+    Complete,
+}
+
+/// Compared and WaitingDependencies accept no originals. Retained comes only
+/// from the original candidate transaction or its already-retained retry.
+/// Complete covers fixed hints and their dependencies, never global discovery,
+/// current shared eligibility, bodies, keys, saving or independent protection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum MetadataFetchProgress {
+    NeedsNetwork(ReplicaMetadataRequest),
+    Compared,
+    WaitingDependencies(FactId),
+    Retained(FactId),
+    Unavailable(FactId),
+    Complete,
+}
+
+/// Network ownership around the original inventory and causal fetch rounds.
+/// It has no second validator, authority, candidate log or durable task state.
+/// Cancellation loses buffered ciphertext, never already-committed originals.
+#[must_use = "finish or drop the fetch before replacing its stream"]
+pub struct MetadataFetch<'c> {
+    client: MetadataClient<'c>,
+    work: Option<Work>,
+    phase: Phase,
+}
+
+impl<'c> MetadataClient<'c> {
+    /// Fetch explicit untrusted hints through an independently qualified local
+    /// intake. This also works without opening a complete disclosed inventory.
+    pub fn begin_fetch<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+        seeds: &CanonicalSet<FactId>,
+    ) -> Result<MetadataFetch<'c>, TransportError> {
+        let owner = self.channel.owner;
+        let intake = session.kernel()?.open_replica_intake(
+            owner.session(),
+            owner.observation(),
+            self.channel.scope.target(),
+        )?;
+        let round = session.begin_replica_metadata(intake, owner.observation(), seeds)?;
+        Ok(MetadataFetch {
+            client: self,
+            work: Some(Work::Facts(round)),
+            phase: Phase::Local,
+        })
+    }
+
+    /// Pin the ordinary local inventory, compare one remote commitment, then
+    /// feed its remote-only hints to the same causal fetch used by begin_fetch.
+    /// Scope claims and proofs grant neither an intake nor metadata validity.
+    pub fn begin_reconcile<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<MetadataFetch<'c>, TransportError> {
+        let ReplicaMetadataScope::Inventory { target, kind } = self.channel.scope else {
+            return Err(TransportError::WrongProtocol);
+        };
+        let owner = self.channel.owner;
+        let kernel = session.kernel()?;
+        let view =
+            kernel.open_replica_view(owner.session(), owner.observation(), target, proofs)?;
+        let snapshot = kernel.open_replica_inventory_snapshot(&view, owner.observation(), kind)?;
+        Ok(MetadataFetch {
+            client: self,
+            work: Some(Work::Commitment(snapshot)),
+            phase: Phase::Local,
+        })
+    }
+}
+
+impl<'c> MetadataFetch<'c> {
+    pub fn target(&self) -> ResourceRef {
+        self.client.channel.scope.target()
+    }
+
+    /// One original service step, response or phase handoff. On a retryable
+    /// service failure the decoded response stays owned for exact retry; no
+    /// new network request is sent and no second publication path is created.
+    pub fn advance<R: Repository>(
+        &mut self,
+        session: &mut ResourceSession<R>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<MetadataFetchProgress, TransportError> {
+        self.check(session)?;
+        let owner = self.client.channel.owner;
+        let connection = owner.observation();
+        if let Phase::Response { request, response } = &self.phase {
+            let progress = match (self.work.as_mut().unwrap(), request, response) {
+                (
+                    Work::Commitment(_),
+                    ReplicaMetadataRequest::Commitment,
+                    ReplicaMetadataResponse::Commitment(commitment),
+                ) => {
+                    let commitment = *commitment;
+                    let Some(Work::Commitment(snapshot)) = self.work.take() else {
+                        unreachable!()
+                    };
+                    // This non-IO handoff consumes a qualified snapshot. A bad
+                    // claim cannot restore it or be retried as a different root.
+                    self.work = Some(Work::Inventory(Box::new(
+                        session.begin_replica_inventory(snapshot, connection, commitment)?,
+                    )));
+                    MetadataFetchProgress::Compared
+                }
+                (
+                    Work::Inventory(round),
+                    ReplicaMetadataRequest::Probe(prefix),
+                    ReplicaMetadataResponse::Probe(proof),
+                ) => {
+                    let _input =
+                        session.supply_replica_inventory(round, connection, *prefix, proof)?;
+                    MetadataFetchProgress::Compared
+                }
+                (
+                    Work::Facts(round),
+                    ReplicaMetadataRequest::Fact(id),
+                    ReplicaMetadataResponse::Fact(original),
+                ) => match session
+                    .supply_replica_metadata(round, connection, *id, original, entropy)?
+                {
+                    ReplicaMetadataInput::Retained => MetadataFetchProgress::Retained(*id),
+                    ReplicaMetadataInput::WaitingDependencies => {
+                        MetadataFetchProgress::WaitingDependencies(*id)
+                    }
+                },
+                (
+                    Work::Facts(_),
+                    ReplicaMetadataRequest::Fact(id),
+                    ReplicaMetadataResponse::Unavailable,
+                ) => MetadataFetchProgress::Unavailable(*id),
+                _ => return Err(TransportError::UnexpectedReply),
+            };
+            self.phase = Phase::Local;
+            return Ok(progress);
+        }
+        if matches!(self.phase, Phase::Complete) {
+            return Ok(MetadataFetchProgress::Complete);
+        }
+        self.phase = Phase::Local;
+        let target = self.target();
+        let command = match self.work.as_mut().unwrap() {
+            Work::Commitment(_) => ReplicaMetadataRequest::Commitment,
+            Work::Inventory(round) => match session.advance_replica_inventory(round, connection)? {
+                ReplicaInventoryStep::Probe(prefix) => ReplicaMetadataRequest::Probe(prefix),
+                ReplicaInventoryStep::Complete => {
+                    let seeds = session
+                        .replica_inventory_difference(round, connection)?
+                        .unwrap();
+                    let intake = session.kernel()?.open_replica_intake(
+                        owner.session(),
+                        connection,
+                        target,
+                    )?;
+                    let round = session.begin_replica_metadata(intake, connection, seeds)?;
+                    self.work = Some(Work::Facts(round));
+                    return Ok(MetadataFetchProgress::Compared);
+                }
+            },
+            Work::Facts(round) => {
+                match session.advance_replica_metadata(round, connection, entropy)? {
+                    ReplicaMetadataStep::Fetch(id) => ReplicaMetadataRequest::Fact(id),
+                    ReplicaMetadataStep::Retained(id) => {
+                        return Ok(MetadataFetchProgress::Retained(id));
+                    }
+                    ReplicaMetadataStep::Complete => {
+                        self.phase = Phase::Complete;
+                        return Ok(MetadataFetchProgress::Complete);
+                    }
+                }
+            }
+        };
+        self.phase = Phase::Network(command);
+        Ok(MetadataFetchProgress::NeedsNetwork(command))
+    }
+
+    /// No session borrow crosses the wait. Consuming the owner makes errors
+    /// and half-frame cancellation terminal for this stream, not the journal.
+    pub async fn exchange(self) -> Result<Self, TransportError> {
+        let Phase::Network(request) = self.phase else {
+            return Err(TransportError::WrongProtocol);
+        };
+        let (client, response) = self.client.exchange(request).await?;
+        Ok(Self {
+            client,
+            work: self.work,
+            phase: Phase::Response { request, response },
+        })
+    }
+
+    /// Only the original causal receiver can establish selected completion.
+    /// FIN adds neither a remote acknowledgement nor a protection promise.
+    pub fn finish<R: Repository>(self, session: &ResourceSession<R>) -> Result<(), TransportError> {
+        self.check(session)?;
+        if !matches!(self.phase, Phase::Complete) {
+            return Err(TransportError::WrongProtocol);
+        }
+        self.client.finish()
+    }
+
+    fn check<R: Repository>(&self, session: &ResourceSession<R>) -> Result<(), TransportError> {
+        let connection = self.client.channel.owner.observation();
+        match self.work.as_ref().ok_or(TransportError::Finished)? {
+            Work::Commitment(snapshot) => session
+                .kernel()?
+                .check_replica_inventory_snapshot(snapshot, connection)?,
+            Work::Inventory(round) => session.check_replica_inventory_round(round, connection)?,
+            Work::Facts(round) => session.check_replica_metadata_round(round, connection)?,
+        }
+        Ok(())
+    }
+}

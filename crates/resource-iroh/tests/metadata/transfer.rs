@@ -2,9 +2,8 @@ use super::*;
 
 #[cfg(unix)]
 #[tokio::test]
-async fn real_metadata_inventory_and_dependency_rounds_recover_from_the_original_sqlite_journal() {
+async fn real_metadata_reconciliation_driver_recovers_from_the_original_sqlite_journal() {
     use resource_repository::SqliteRepository;
-    use resource_service::ReplicaInventoryStep;
 
     deadline(async {
         let pair = Pair::new().await;
@@ -40,112 +39,46 @@ async fn real_metadata_inventory_and_dependency_rounds_recover_from_the_original
         )
         .await;
         let scope = inventory_scope(ResourceKind::File);
-        let opening = b
-            .begin_metadata(receiver.kernel().unwrap(), scope, RESPONSE_BUDGET)
-            .unwrap();
-        let (client, server) = tokio::join!(opening.open(), accept_metadata(&a));
-        let mut client = client.unwrap();
-        let mut server = server.unwrap().qualify(&sender, &[]).unwrap();
-        let response;
-        (server, client, response) =
-            exchange(&sender, server, client, ReplicaMetadataRequest::Commitment).await;
-        let ReplicaMetadataResponse::Commitment(commitment) = response else {
-            panic!("not a commitment")
-        };
-        let view = receiver
-            .kernel()
-            .unwrap()
-            .open_replica_view(b.session(), b.observation(), target(), &[])
-            .unwrap();
-        let snapshot = receiver
-            .kernel()
-            .unwrap()
-            .open_replica_inventory_snapshot(&view, b.observation(), ResourceKind::File)
-            .unwrap();
-        let mut inventory = receiver
-            .begin_replica_inventory(snapshot, b.observation(), commitment)
-            .unwrap();
-        while let ReplicaInventoryStep::Probe(prefix) = receiver
-            .advance_replica_inventory(&mut inventory, b.observation())
-            .unwrap()
-        {
-            let response;
-            (server, client, response) = exchange(
-                &sender,
-                server,
-                client,
-                ReplicaMetadataRequest::Probe(prefix),
-            )
-            .await;
-            let ReplicaMetadataResponse::Probe(proof) = response else {
-                panic!("not an inventory proof")
-            };
-            let _input = receiver
-                .supply_replica_inventory(&mut inventory, b.observation(), prefix, &proof)
+        for round in 0..3 {
+            let opening = b
+                .begin_metadata(receiver.kernel().unwrap(), scope, RESPONSE_BUDGET)
                 .unwrap();
-        }
-        let missing = receiver
-            .replica_inventory_difference(&inventory, b.observation())
-            .unwrap()
-            .unwrap()
-            .clone();
-        assert_eq!(
-            missing,
-            CanonicalSet::new(facts.iter().map(|fact| fact.id()).collect())
-        );
-        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 0);
-        let intake = receiver
-            .kernel()
-            .unwrap()
-            .open_replica_intake(b.session(), b.observation(), target())
-            .unwrap();
-        // Deliberately start at the child: arrival and QUIC success must not
-        // bypass missing ancestors or the ordinary candidate transaction.
-        let mut round = receiver
-            .begin_replica_metadata(
-                intake,
-                b.observation(),
-                &CanonicalSet::new(vec![facts[2].id()]),
-            )
-            .unwrap();
-        loop {
-            match receiver
-                .advance_replica_metadata(&mut round, b.observation(), &mut Entropy(0x71))
-                .unwrap()
-            {
-                ReplicaMetadataStep::Fetch(id) => {
-                    let response;
-                    (server, client, response) =
-                        exchange(&sender, server, client, ReplicaMetadataRequest::Fact(id)).await;
-                    let ReplicaMetadataResponse::Fact(original) = response else {
-                        panic!("not the requested original")
-                    };
-                    assert_eq!(original.id(), id);
-                    assert_eq!(
-                        original.as_ref(),
-                        facts
-                            .iter()
-                            .find(|fact| fact.id() == id)
-                            .unwrap()
-                            .original()
-                    );
-                    let _input = receiver
-                        .supply_replica_metadata(
-                            &mut round,
-                            b.observation(),
-                            id,
-                            &original,
-                            &mut Entropy(0x72),
-                        )
-                        .unwrap();
-                }
-                ReplicaMetadataStep::Retained(_) => {}
-                ReplicaMetadataStep::Complete => break,
+            let (client, incoming) = tokio::join!(opening.open(), accept_metadata(&a));
+            let server = incoming.unwrap().qualify(&sender, &[]).unwrap();
+            if round == 0 {
+                // Ordinary arrival must not enlarge the already-pinned source.
+                let late = file(
+                    sender.kernel().unwrap(),
+                    &pair.actors[0],
+                    vec![facts[2].id()],
+                    4,
+                );
+                sender
+                    .retain_history_candidate(late.original(), &mut Entropy(0x73))
+                    .unwrap();
+                facts.push(late);
             }
+            let fetch = client.unwrap().begin_reconcile(&receiver, &[]).unwrap();
+            let ((), commands) = tokio::join!(
+                super::fetch::serve(server, &sender),
+                super::fetch::drive(fetch, &mut receiver),
+            );
+            assert_eq!(commands.first(), Some(&ReplicaMetadataRequest::Commitment));
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| matches!(command, ReplicaMetadataRequest::Fact(_)))
+                    .count(),
+                [3, 1, 0][round]
+            );
+            if round == 2 {
+                assert_eq!(commands, vec![ReplicaMetadataRequest::Commitment]);
+            }
+            assert_eq!(
+                receiver.kernel().unwrap().retained_fact_count(),
+                if round == 0 { 3 } else { 4 }
+            );
         }
-        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 3);
-        client.finish().unwrap();
-        assert!(server.receive().await.unwrap().is_none());
         drop(receiver.into_repository());
         let recovered = ResourceSession::open(
             SqliteRepository::open(&path).unwrap(),
@@ -155,7 +88,7 @@ async fn real_metadata_inventory_and_dependency_rounds_recover_from_the_original
         )
         .unwrap();
         let kernel = recovered.kernel().unwrap();
-        assert_eq!(kernel.retained_fact_count(), 3);
+        assert_eq!(kernel.retained_fact_count(), 4);
         let read = kernel
             .open_read(&pair.actors[1].caller(kernel), DOMAIN, RESOURCE, &[])
             .unwrap();

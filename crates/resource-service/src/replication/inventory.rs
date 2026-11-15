@@ -62,6 +62,18 @@ pub enum ReplicaInventoryInput {
 }
 
 impl<R: Repository> ResourceSession<R> {
+    /// Recheck the original local snapshot without hashing, proofs, metadata
+    /// enumeration, IO or permission reconstructed from the peer's claim.
+    pub fn check_replica_inventory_round(
+        &self,
+        round: &ReplicaInventoryRound,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), IntentError> {
+        self.kernel()?
+            .check_replica_inventory_snapshot(&round.snapshot, connection)
+            .map_err(Into::into)
+    }
+
     /// Consume one live local snapshot. Peer claims must have exactly its
     /// profile, target, kind and unique control head before roots are compared.
     /// This performs no repository IO, consumes no entropy and grants no intake.
@@ -105,8 +117,7 @@ impl<R: Repository> ResourceSession<R> {
         round: &mut ReplicaInventoryRound,
         connection: &AuthenticatedConnection,
     ) -> Result<ReplicaInventoryStep, IntentError> {
-        self.kernel()?
-            .replica_inventory_commitment(&round.snapshot, connection)?;
+        self.check_replica_inventory_round(round, connection)?;
         if round.result.is_some() {
             return Ok(ReplicaInventoryStep::Complete);
         }
@@ -144,8 +155,7 @@ impl<R: Repository> ResourceSession<R> {
         expected: InventoryPrefix,
         proof: &InventoryProof,
     ) -> Result<ReplicaInventoryInput, IntentError> {
-        self.kernel()?
-            .replica_inventory_commitment(&round.snapshot, connection)?;
+        self.check_replica_inventory_round(round, connection)?;
         let (probe, duplicate) =
             if let Some(probe) = round.requested.filter(|probe| probe.prefix == expected) {
                 (probe, false)
@@ -159,8 +169,7 @@ impl<R: Repository> ResourceSession<R> {
         }
         // Proof verification may take CPU time while the transport owner closes
         // its connection. Recheck before publishing hints or mutating work.
-        self.kernel()?
-            .replica_inventory_commitment(&round.snapshot, connection)?;
+        self.check_replica_inventory_round(round, connection)?;
         if duplicate {
             return Ok(ReplicaInventoryInput::Duplicate);
         }
@@ -203,8 +212,7 @@ impl<R: Repository> ResourceSession<R> {
         round: &'a ReplicaInventoryRound,
         connection: &AuthenticatedConnection,
     ) -> Result<Option<&'a CanonicalSet<FactId>>, IntentError> {
-        self.kernel()?
-            .replica_inventory_commitment(&round.snapshot, connection)?;
+        self.check_replica_inventory_round(round, connection)?;
         Ok(round.result.as_ref())
     }
 }

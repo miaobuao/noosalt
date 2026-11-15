@@ -353,6 +353,15 @@ impl Replay {
 
     fn observation(&self, fixtures: &Fixtures) -> [i64; 11] {
         let kernel = self.receiver.kernel().unwrap();
+        let io = (self.audit.reads.get(), self.audit.commits.get());
+        assert_eq!(
+            self.receiver
+                .check_replica_inventory_round(&self.round, &self.link.0)
+                .is_ok(),
+            self.live && !self.invalid,
+            "decoded inventory barrier disagrees with the original snapshot",
+        );
+        assert_eq!(io, (self.audit.reads.get(), self.audit.commits.get()));
         assert_eq!(kernel.control_checkpoint(), self.checkpoint);
         assert!(
             fixtures

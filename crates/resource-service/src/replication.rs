@@ -69,6 +69,18 @@ pub enum ReplicaMetadataInput {
 }
 
 impl<R: Repository> ResourceSession<R> {
+    /// Current receiver qualification only; no material IO, dependency walk,
+    /// candidate transaction or progress is implied by a successful check.
+    pub fn check_replica_metadata_round(
+        &self,
+        round: &ReplicaMetadataRound,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), IntentError> {
+        self.kernel()?
+            .check_replica_intake(&round.intake, connection)
+            .map_err(Into::into)
+    }
+
     /// Seeds are untrusted fetch hints, not a complete inventory certificate.
     /// Planning uses retained metadata only, without material IO or entropy.
     pub fn begin_replica_metadata(
@@ -100,8 +112,7 @@ impl<R: Repository> ResourceSession<R> {
         connection: &AuthenticatedConnection,
         entropy: &mut impl EntropySource,
     ) -> Result<ReplicaMetadataStep, IntentError> {
-        self.kernel()?
-            .check_replica_intake(&round.intake, connection)?;
+        self.check_replica_metadata_round(round, connection)?;
         if let Some(id) = round.requested {
             // Another live intake may have retained this original while the
             // network response was in flight. Do not await redundant bytes.
@@ -171,8 +182,7 @@ impl<R: Repository> ResourceSession<R> {
         original: &SignedResourceFact,
         entropy: &mut impl EntropySource,
     ) -> Result<ReplicaMetadataInput, IntentError> {
-        self.kernel()?
-            .check_replica_intake(&round.intake, connection)?;
+        self.check_replica_metadata_round(round, connection)?;
         if !round.requested_ids.contains(&expected) {
             return Err(RuleError::WrongScope.into());
         }

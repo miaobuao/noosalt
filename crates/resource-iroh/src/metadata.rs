@@ -14,6 +14,9 @@ use crate::framing::{FrameWrite, read_frame, write_frame};
 use crate::resource::Channel;
 use crate::{DeviceConnection, TransportError};
 
+mod fetch;
+pub use fetch::{MetadataFetch, MetadataFetchProgress};
+
 /// Only a device qualification and a local receive policy. No resource view,
 /// intake, kernel borrow or permission is retained across opening the stream.
 #[must_use]

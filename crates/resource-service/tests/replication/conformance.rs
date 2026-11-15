@@ -458,6 +458,15 @@ impl Replay {
             Err(IntentError::RecoveryRequired) => (-1, false, true),
             Err(other) => panic!("unexpected replica session status: {other:?}"),
         };
+        let io = (self.audit.reads.get(), self.audit.commits.get());
+        assert_eq!(
+            self.receiver
+                .check_replica_metadata_round(&self.round, &self.link.0)
+                .is_ok(),
+            live,
+            "decoded metadata barrier disagrees with the original intake",
+        );
+        assert_eq!(io, (self.audit.reads.get(), self.audit.commits.get()));
         [
             present,
             self.acknowledged,

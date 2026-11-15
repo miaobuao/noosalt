@@ -78,6 +78,8 @@ fn inventory_scope(kind: ResourceKind) -> ReplicaMetadataScope {
     }
 }
 
+#[path = "metadata/fetch.rs"]
+mod fetch;
 #[path = "metadata/lifecycle.rs"]
 mod lifecycle;
 #[path = "metadata/output.rs"]
