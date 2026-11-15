@@ -16,7 +16,7 @@ test('replica-body replay retains all retry edges and exact response IDs', () =>
 });
 
 test('replica-body parser rejects unknown payloads, action substitutions and vacuity', () => {
-  for (const event of ['1, 2, 0, 0', '2, 2, 0, 0', '2, 0, 2, 0', '2, 0, 1, 1', '4, 0, 1, 0', '8, 2, 0, 0']) {
+  for (const event of ['1, 2, 0, 0', '2, 2, 0, 0', '2, 0, 3, 0', '2, 0, 1, 1', '4, 0, 1, 0', '8, 2, 0, 0']) {
     const action = ['Initial', 'Advance', 'Supply', 'Close', 'ColdProbe', 'Recover', 'ColdRestart', 'FreshRound', 'OldRound'][Number(event[0])];
     assert.throws(() => replayTraces(parseGraph(dot([...roots(), node('1', event), edge('100', '1', action)]))), /argument|payload/);
   }

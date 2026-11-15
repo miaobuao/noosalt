@@ -2,16 +2,18 @@
 EXTENDS Integers, FiniteSets
 
 (**************************************************************************
- One qualified, immutable file: a root and a chunk, or an empty root. Hashes,
+ One qualified, immutable file selection, including nested and empty cases. Hashes,
  AEAD, manifest geometry and source/control evidence are abstract inputs;
  their independent implementations are not proved here. A valid supply only
  stages ciphertext. Ordinary object publication and the original retention
  journal must complete before acknowledgement. Cache hits still authenticate
  actual bytes; unindexed crash bytes do not count as durable cache entries.
 
- Eleven finite workloads cover ordinary/empty bodies, cached roots, physical
+ Fourteen finite workloads cover ordinary/empty bodies, cached roots, physical
  leftovers, one failed object publication, both index-commit failure sides,
- explicit closure, cold reopen, and closure inside object/index publication.
+ explicit closure, cold reopen, closure inside object/index publication,
+ a range selecting three of five nested objects, and empty byte intervals.
+ Objects denotes only the selected closure, not every object in the file.
  One interruption is a workload bound, not a production limit. Recovery may
  reconcile its original uncertain transaction but never revive an old round.
  Fair valid delivery and recovery establish only finite runtime acquisition,
@@ -25,11 +27,13 @@ vars == <<scenario, durable, physical, acknowledged, position, pending, requeste
           retained, blocked, uncertain, change, fresh, sessionOpen, completed,
           commits, event, result, value, expected, expectedValue, observation>>
 
-Scenarios == 0..10
-Count == IF scenario = 1 THEN 1 ELSE 2
+Scenarios == 0..13
+Count == IF scenario \in {12, 13} THEN 0 ELSE IF scenario = 11 THEN 3
+    ELSE IF scenario = 1 THEN 1 ELSE 2
 Objects == 0..(Count - 1)
+FileObjects == IF scenario \in {11, 12, 13} THEN 0..4 ELSE Objects
 Bit(b) == IF b THEN 1 ELSE 0
-Mask(objects) == Bit(0 \in objects) + 2 * Bit(1 \in objects)
+Mask(objects) == Bit(0 \in objects) + 2 * Bit(1 \in objects) + 4 * Bit(2 \in objects)
 RoundLive == sessionOpen /\ (scenario \notin {5, 6, 8} \/ change = 0 \/ fresh)
 Usable == ~blocked /\ RoundLive
 ResponseOK(kind) == kind = 0
@@ -111,7 +115,7 @@ Supply(kind, object) == /\ kind \in {0, 1} /\ object \in Objects
     /\ expected' = ExpectedSupply(kind, object)[1] /\ expectedValue' = ExpectedSupply(kind, object)[2]
     /\ event' = <<2, kind, object, 0>> /\ observation' = Projection'
 
-Close == /\ scenario = 7 /\ change = 0
+Close == /\ scenario \in {7, 13} /\ change = 0
     /\ sessionOpen' = FALSE /\ change' = 1
     /\ UNCHANGED <<scenario, durable, physical, acknowledged, position, pending, requested,
         retained, blocked, uncertain, fresh, completed, commits>>
@@ -154,23 +158,24 @@ OldRound(kind) == /\ fresh /\ kind \in {0, 1}
 
 Deliver == requested \in Objects /\ pending = -1 /\ Supply(0, requested)
 Next == (\E kind \in {0, 1} : Advance(kind) \/ OldRound(kind))
-    \/ (\E kind \in {0, 1}, object \in 0..1 : Supply(kind, object))
+    \/ (\E kind \in {0, 1}, object \in 0..2 : Supply(kind, object))
     \/ Close \/ ColdProbe \/ Recover \/ ColdRestart \/ FreshRound
 Spec == Init /\ [][Next]_vars /\ WF_vars(Advance(0)) /\ WF_vars(Deliver)
     /\ WF_vars(Recover) /\ WF_vars(FreshRound)
 
 TypeOK == /\ scenario \in Scenarios /\ durable \subseteq Objects /\ physical \subseteq Objects
     /\ acknowledged \subseteq Objects /\ position \in 0..Count
-    /\ pending \in {-1} \cup Objects /\ requested \in {-1} \cup Objects
+    /\ pending \in {-1} \cup Objects /\ requested \in {-1} \cup FileObjects
     /\ retained \in {-1} \cup Objects /\ uncertain \in {-1} \cup Objects
     /\ blocked \in BOOLEAN /\ fresh \in BOOLEAN /\ sessionOpen \in BOOLEAN /\ completed \in BOOLEAN
-    /\ change \in {0, 1} /\ commits \in 0..3 /\ result \in -1..10 /\ value \in -1..15
+    /\ change \in {0, 1} /\ commits \in 0..3 /\ result \in -1..10 /\ value \in -1..35
     /\ observation = Projection
 LastResultMatchesOracle == <<result, value>> = <<expected, expectedValue>>
+RequestsStayInSelection == requested = -1 \/ requested \in Objects
 IndexRequiresPublishedBytes == durable \subseteq physical
 AcknowledgementRequiresIndex == acknowledged \subseteq durable
 StagingIsNotAcknowledgement == pending # -1 => pending \notin acknowledged
-CompletionRequiresDurableBody == completed => durable = Objects /\ pending = -1 /\ position = Count
+CompletionRequiresSelectedBody == completed => durable = Objects /\ pending = -1 /\ position = Count
 RejectionsCannotAdvance == [][event'[1] \in {1, 2} /\ result' \in {0, 9, 10}
     => UNCHANGED <<acknowledged, position>>]_vars
 RecoveryReconcilesOriginal == [][event'[1] = 5 => uncertain \in durable']_vars

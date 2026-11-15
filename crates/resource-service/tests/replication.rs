@@ -12,7 +12,7 @@ use resource_core::{
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, ManagementSigningKey,
 };
-use resource_service::{IntentError, ResourceSession};
+use resource_service::{IntentError, ReplicaBodySelection, ResourceSession};
 use resource_types::replication::SessionRole;
 use resource_types::*;
 

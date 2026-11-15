@@ -388,13 +388,27 @@ fn object_io_and_recovery_callbacks_cannot_return_late_ciphertext_or_create_a_le
                     objects.inner.inner.fault.set(Some(Fault::RecoveryBarrier));
                 }
                 assert!(matches!(
-                    sender.open_replica_body(&mut objects, view, &connection, fact.id(), &key),
+                    sender.open_replica_body(
+                        &mut objects,
+                        view,
+                        &connection,
+                        fact.id(),
+                        &key,
+                        ReplicaBodySelection::Full
+                    ),
                     Err(IntentError::Rule(RuleError::StaleGeneration))
                 ));
                 assert_eq!(sender.retention().unwrap().generation(), generation);
             } else {
                 let mut stream = sender
-                    .open_replica_body(&mut objects, view, &connection, fact.id(), &key)
+                    .open_replica_body(
+                        &mut objects,
+                        view,
+                        &connection,
+                        fact.id(),
+                        &key,
+                        ReplicaBodySelection::Full,
+                    )
                     .unwrap();
                 *objects.on_read.borrow_mut() = Some(close);
                 if io_error {

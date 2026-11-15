@@ -15,6 +15,8 @@ mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;
 pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
+mod traversal;
+pub use traversal::ReplicaBodySelection;
 
 /// A bounded-step fetch of explicitly requested metadata and its dependencies.
 /// Pending originals are ciphertext in memory, not accepted metadata. Durable

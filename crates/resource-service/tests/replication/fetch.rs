@@ -3,9 +3,11 @@ use resource_core::repository::ObjectRepository;
 use resource_core::retention::{ObjectState, RetentionError};
 use resource_crypto::DomainIndexKey;
 use resource_service::{
-    FileReadStep, ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound, ReplicaBodyStep,
+    FileContentRef, FileReadStep, ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound,
+    ReplicaBodyStep,
 };
 use resource_types::cipher::CipherObjectV1;
+use resource_types::codec::WireValue;
 
 use super::file_body::{Body, body, cache, retain, selected};
 use super::*;
@@ -15,13 +17,54 @@ use support::objects::CountObjects;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "fetch/conformance.rs"]
 mod conformance;
+#[path = "fetch/ranges.rs"]
+mod ranges;
+
+fn range_body(entropy: &mut Entropy) -> Body {
+    use resource_core::objects::{
+        ChunkDescriptor, MIN_MANIFEST_ENTRIES, ManifestNode, ManifestPosition, seal_chunk,
+        seal_manifest,
+    };
+    let mut children = Vec::new();
+    let mut chunks = Vec::new();
+    for part in [&b"selected\0\xff"[..], &b"unavailable sibling"[..]] {
+        let chunk = seal_chunk(&index(), part, entropy).unwrap();
+        let descriptor = zeroize::Zeroizing::new(chunk.descriptor.to_canonical_bytes());
+        let child = seal_manifest(
+            DOMAIN,
+            &ManifestNode::Leaf(
+                (0..MIN_MANIFEST_ENTRIES)
+                    .map(|_| ChunkDescriptor::from_canonical_bytes(&descriptor).unwrap())
+                    .collect(),
+            ),
+            ManifestPosition::Child,
+            entropy,
+        )
+        .unwrap();
+        children.push(child.descriptor);
+        chunks.push(child.object);
+        chunks.push(chunk.object);
+    }
+    let root = seal_manifest(
+        DOMAIN,
+        &ManifestNode::Branch(children),
+        ManifestPosition::Root,
+        entropy,
+    )
+    .unwrap();
+    Body {
+        content: FileContentRef::new(root.descriptor).unwrap(),
+        root: root.object,
+        chunks,
+    }
+}
 
 struct Fixtures {
     actors: [Actor; 2],
     sender: Session,
     base: TestRepository,
-    bodies: [Body; 2],
-    versions: [FactId; 2],
+    bodies: [Body; 3],
+    versions: [FactId; 3],
     key: DomainIndexKey,
     manager: ManagementSigningKey,
 }
@@ -35,6 +78,7 @@ impl Fixtures {
         let bodies = [
             body(&[b"private\0\xff"], &mut entropy),
             body(&[], &mut entropy),
+            range_body(&mut entropy),
         ];
         let first = retain(
             &mut sender,
@@ -50,13 +94,20 @@ impl Fixtures {
             bodies[1].content.clone(),
             &mut entropy,
         );
+        let third = retain(
+            &mut sender,
+            &actors[0],
+            vec![second.id()],
+            bodies[2].content.clone(),
+            &mut entropy,
+        );
         let (sender, base) = snapshot(sender);
         Self {
             actors,
             sender,
             base,
             bodies,
-            versions: [first.id(), second.id()],
+            versions: [first.id(), second.id(), third.id()],
             key: index(),
             manager,
         }
@@ -179,24 +230,38 @@ impl Receiver {
     }
 
     fn intake(&self, fixtures: &Fixtures, empty: bool) -> resource_core::ReplicaFileIntake {
+        self.intake_at(fixtures, usize::from(empty))
+    }
+
+    fn intake_at(&self, fixtures: &Fixtures, version: usize) -> resource_core::ReplicaFileIntake {
         let kernel = self.session.kernel().unwrap();
         let intake = kernel
             .open_replica_intake(&self.device.borrow(), &self.connection, target())
             .unwrap();
         kernel
-            .open_replica_file_intake(
-                intake,
-                &self.connection,
-                fixtures.versions[usize::from(empty)],
-                &[],
-            )
+            .open_replica_file_intake(intake, &self.connection, fixtures.versions[version], &[])
             .unwrap()
     }
 
     fn round<'a>(&mut self, fixtures: &'a Fixtures, empty: bool) -> ReplicaBodyRound<'a> {
-        let intake = self.intake(fixtures, empty);
+        self.selected_round(fixtures, usize::from(empty), ReplicaBodySelection::Full)
+    }
+
+    fn selected_round<'a>(
+        &mut self,
+        fixtures: &'a Fixtures,
+        version: usize,
+        selection: ReplicaBodySelection,
+    ) -> ReplicaBodyRound<'a> {
+        let intake = self.intake_at(fixtures, version);
         self.session
-            .begin_replica_body(&mut self.objects, intake, &self.connection, &fixtures.key)
+            .begin_replica_body(
+                &mut self.objects,
+                intake,
+                &self.connection,
+                &fixtures.key,
+                selection,
+            )
             .unwrap()
     }
 
@@ -252,6 +317,7 @@ fn qualified_ciphertext_stream_reaches_durable_cache_without_making_a_saved_orig
             &receiver.source.0,
             fixtures.versions[0],
             &fixtures.key,
+            ReplicaBodySelection::Full,
         )
         .unwrap();
     let mut round = receiver.round(&fixtures, false);

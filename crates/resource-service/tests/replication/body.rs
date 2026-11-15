@@ -56,7 +56,14 @@ fn open<'a>(
     let view = sender
         .kernel()?
         .open_replica_view(&link.1, &link.0, target(), &[])?;
-    sender.open_replica_body(objects, view, &link.0, version, key)
+    sender.open_replica_body(
+        objects,
+        view,
+        &link.0,
+        version,
+        key,
+        ReplicaBodySelection::Full,
+    )
 }
 
 fn drain(
@@ -344,31 +351,48 @@ fn matching_object_ids_do_not_bypass_manifest_keys_or_chunk_fingerprints() {
             &mut entropy,
         );
         let link = link(&sender, &alice, &bob);
-        let mut stream = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
-        if invalid != 0 {
+        for selection in [
+            ReplicaBodySelection::Full,
+            ReplicaBodySelection::Range(1..2),
+        ] {
+            let incomplete = if selection == ReplicaBodySelection::Full {
+                ObjectError::IncompleteValidation
+            } else {
+                ObjectError::IncompleteRead
+            };
+            let view = sender
+                .kernel()
+                .unwrap()
+                .open_replica_view(&link.1, &link.0, target(), &[])
+                .unwrap();
+            let mut stream = sender
+                .open_replica_body(&mut objects, view, &link.0, fact.id(), &key, selection)
+                .unwrap();
+            if invalid != 0 {
+                assert_eq!(
+                    sender.read_replica_body(&objects, &link.0, &mut stream),
+                    Ok(ReplicaBodyStep::Object(body.root.clone()))
+                );
+            }
+            for _ in 0..2 {
+                let result = sender.read_replica_body(&objects, &link.0, &mut stream);
+                if invalid == 2 {
+                    assert_eq!(
+                        result,
+                        Err(IntentError::Object(ObjectError::FingerprintMismatch))
+                    );
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(IntentError::Object(ObjectError::Crypto(_)))
+                    ));
+                }
+            }
             assert_eq!(
-                sender.read_replica_body(&objects, &link.0, &mut stream),
-                Ok(ReplicaBodyStep::Object(body.root))
+                sender.finish_replica_body(&objects, &link.0, stream),
+                Err(IntentError::Object(incomplete))
             );
         }
-        for _ in 0..2 {
-            let result = sender.read_replica_body(&objects, &link.0, &mut stream);
-            if invalid == 2 {
-                assert_eq!(
-                    result,
-                    Err(IntentError::Object(ObjectError::FingerprintMismatch))
-                );
-            } else {
-                assert!(matches!(
-                    result,
-                    Err(IntentError::Object(ObjectError::Crypto(_)))
-                ));
-            }
-        }
-        assert_eq!(
-            sender.finish_replica_body(&objects, &link.0, stream),
-            Err(IntentError::Object(ObjectError::IncompleteValidation))
-        );
         parents = vec![fact.id()];
     }
 }

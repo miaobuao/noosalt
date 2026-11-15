@@ -4,7 +4,7 @@ use resource_core::ReplicaFileIntake;
 
 use super::*;
 
-const SCENARIOS: usize = 11;
+const SCENARIOS: usize = 14;
 type Event = [i64; 4];
 type Observation = [i64; 11];
 type OldRound<'a> = (
@@ -12,6 +12,31 @@ type OldRound<'a> = (
     AuthenticatedConnection,
     Rc<RefCell<DeviceSession>>,
 );
+
+fn version(scenario: usize) -> usize {
+    match scenario {
+        1 => 1,
+        11..=13 => 2,
+        _ => 0,
+    }
+}
+
+fn selection(scenario: usize) -> ReplicaBodySelection {
+    match scenario {
+        11 => ReplicaBodySelection::Range(1..2),
+        12 | 13 => ReplicaBodySelection::Range(1..1),
+        _ => ReplicaBodySelection::Full,
+    }
+}
+
+fn selected_count(scenario: usize) -> usize {
+    match scenario {
+        1 => 1,
+        11 => 3,
+        12 | 13 => 0,
+        _ => 2,
+    }
+}
 
 struct MeasuredEntropy {
     inner: Entropy,
@@ -56,8 +81,8 @@ impl<'a> Replay<'a> {
                 .borrow_mut()
                 .insert(root.id(), root.clone());
         }
-        let round = receiver.round(fixtures, scenario == 1);
-        let observer = receiver.intake(fixtures, scenario == 1);
+        let round = receiver.selected_round(fixtures, version(scenario), selection(scenario));
+        let observer = receiver.intake_at(fixtures, version(scenario));
         receiver.audit.commits.set(0);
         receiver.audit.reads.set(0);
         Self {
@@ -76,7 +101,7 @@ impl<'a> Replay<'a> {
     }
 
     fn body<'b>(&self, fixtures: &'b Fixtures) -> &'b Body {
-        &fixtures.bodies[usize::from(self.scenario == 1)]
+        &fixtures.bodies[version(self.scenario)]
     }
 
     fn index(&self, fixtures: &Fixtures, id: ObjectId) -> i64 {
@@ -164,15 +189,15 @@ impl<'a> Replay<'a> {
             }
             2 => {
                 let kind = argument(event[1], 2);
-                let object = argument(event[2], if self.scenario == 1 { 1 } else { 2 });
+                let object = argument(event[2], selected_count(self.scenario));
                 let body = self.body(fixtures);
-                let expected = if object == 0 {
-                    body.root.id()
-                } else {
-                    body.chunks[0].id()
-                };
+                let original = std::iter::once(&body.root)
+                    .chain(&body.chunks)
+                    .nth(object)
+                    .unwrap();
+                let expected = original.id();
                 let supplied = if kind == 0 {
-                    fixtures.object(self.scenario == 1, expected)
+                    original
                 } else if self.scenario == 1 {
                     &fixtures.bodies[0].root
                 } else if object == 0 {
@@ -194,7 +219,8 @@ impl<'a> Replay<'a> {
                 }
             }
             3 => {
-                assert_eq!((self.scenario, self.change), (7, 0));
+                assert!([7, 13].contains(&self.scenario));
+                assert_eq!(self.change, 0);
                 self.receiver.device.borrow_mut().close();
                 self.change = 1;
                 self.result = 5;
@@ -276,10 +302,14 @@ impl<'a> Replay<'a> {
                 let old_connection = std::mem::replace(&mut self.receiver.connection, connection);
                 let old_device =
                     std::mem::replace(&mut self.receiver.device, Rc::new(RefCell::new(device)));
-                let new_round = self.receiver.round(fixtures, self.scenario == 1);
+                let new_round = self.receiver.selected_round(
+                    fixtures,
+                    version(self.scenario),
+                    selection(self.scenario),
+                );
                 let old_round = std::mem::replace(&mut self.round, new_round);
                 self.old = Some((old_round, old_connection, old_device));
-                self.observer = self.receiver.intake(fixtures, self.scenario == 1);
+                self.observer = self.receiver.intake_at(fixtures, version(self.scenario));
                 self.pending = -1;
                 self.completed = false;
                 self.result = 5;
@@ -326,7 +356,7 @@ impl<'a> Replay<'a> {
                 assert_eq!(kernel.control_checkpoint(), before);
             }
         }
-        if [2, 8].contains(&event[0]) {
+        if [2, 8].contains(&event[0]) || ([12, 13].contains(&self.scenario) && event[0] == 1) {
             assert_eq!(
                 (
                     audit.commits.get(),
@@ -343,7 +373,7 @@ impl<'a> Replay<'a> {
     fn observation(&self, fixtures: &Fixtures) -> Observation {
         let (durable, live, blocked) = match self.receiver.session.kernel() {
             Ok(kernel) => {
-                assert_eq!(kernel.retained_fact_count(), 2);
+                assert_eq!(kernel.retained_fact_count(), fixtures.versions.len() as u64);
                 assert!(
                     fixtures
                         .versions
@@ -375,7 +405,7 @@ impl<'a> Replay<'a> {
             Err(IntentError::RecoveryRequired) => (-1, false, true),
             Err(other) => panic!("unexpected body session status: {other:?}"),
         };
-        if live && durable == if self.scenario == 1 { 1 } else { 3 } {
+        if live && durable == (1 << selected_count(self.scenario)) - 1 && self.scenario < 11 {
             assert_eq!(
                 self.receiver
                     .session
@@ -387,6 +417,16 @@ impl<'a> Replay<'a> {
                     .len(),
                 0
             );
+        }
+        if live && durable == 7 && self.scenario == 11 {
+            assert!(matches!(
+                self.receiver
+                    .session
+                    .retention()
+                    .unwrap()
+                    .evaluate(&selected(self.body(fixtures))),
+                Err(RetentionError::IncompleteClosure(_))
+            ));
         }
         [
             durable,

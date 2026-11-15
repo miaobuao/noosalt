@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 
 export { encodeTraces } from '../seal/trace-graph.mjs';
-export const scenarioCount = 11;
+export const scenarioCount = 14;
+const selectedCount = (scenario) => scenario === 11 ? 3 : scenario >= 12 ? 0 : scenario === 1 ? 1 : 2;
 export const actions = ['initial', 'advance', 'supply', 'close', 'cold-probe', 'recover',
   'cold-restart', 'fresh-round', 'old-round'];
 
@@ -17,7 +18,7 @@ export function replayTraces(graph) {
     assert(action >= 0 && action < actions.length, 'unknown replica-body action');
     const count = action === 0 ? scenarioCount : [1, 2, 8].includes(action) ? 2 : 1;
     assert(kind >= 0 && kind < count, 'unknown replica-body argument');
-    assert(extra === 0 && (action === 2 ? object >= 0 && object < 2 : object === 0),
+    assert(extra === 0 && (action === 2 ? object >= 0 && object < 3 : object === 0),
       'unknown replica-body payload');
   }, 'replica-body');
 }
@@ -59,8 +60,14 @@ export function checkCoverage(traces) {
     committedCallbackStillHasNoReceipt: outcome(10, 1, 1, 10, (_, to) => to.observation[0] === 1 && to.observation[1] === 0 && to.observation[10] === 1),
     newAuthenticationCannotReviveOldAdvanceOrSupply: [5, 6, 7, 8, 9, 10].every((scenario) =>
       [0, 1].every((kind) => outcome(scenario, 8, kind, 10))),
-    allWorkloadsReachOnlyIndexedCompletion: Array.from({ length: scenarioCount }, (_, scenario) => outcome(scenario, 1, 0, 4,
-      (_, to) => to.observation[0] === (scenario === 1 ? 1 : 3) && to.observation[7] === -1)),
+    nestedRangeCompletesOnlyItsSelectedObjects: outcome(11, 1, 0, 4,
+      (_, to) => to.observation[0] === 7 && to.observation[10] === 3),
+    emptyIntervalsCompleteWithoutIndexing: [12, 13].every((scenario) => outcome(scenario, 1, 0, 4,
+      (_, to) => to.observation[0] === 0 && to.observation[10] === 0)),
+    emptyCompletedIntervalStillChecksSessionClosure: outcome(13, 3, 0, 5, (from) => from.observation[6] === 1) &&
+      outcome(13, 1, 0, 10) && [0, 1].every((kind) => outcome(13, 8, kind, 10)),
+    allWorkloadsReachOnlySelectedIndexedCompletion: Array.from({ length: scenarioCount }, (_, scenario) => outcome(scenario, 1, 0, 4,
+      (_, to) => to.observation[0] === (1 << selectedCount(scenario)) - 1 && to.observation[7] === -1)),
   };
   for (const [name, covered] of Object.entries(coverage)) assert(covered, `model lost required replica-body witness: ${name}`);
   return coverage;

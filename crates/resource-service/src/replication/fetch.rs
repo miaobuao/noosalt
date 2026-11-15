@@ -1,4 +1,4 @@
-use resource_core::objects::{FileBodyTraversal, ObjectError};
+use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
@@ -9,7 +9,9 @@ use resource_types::{FactId, ObjectId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
-/// One receiver-qualified file traversal. At most one authenticated ciphertext
+use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
+
+/// One receiver-qualified file selection. At most one authenticated ciphertext
 /// waits in memory for ordinary object publication and its original index
 /// transaction. This is not a durable task, saved file or backup receipt.
 /// Cancel/finish explicitly; dropping retains an acquired lease until recovery.
@@ -21,7 +23,7 @@ use crate::{IntentError, ResourceSession};
 #[must_use = "finish or cancel the round to release its runtime lease"]
 pub struct ReplicaBodyRound<'a> {
     intake: ReplicaFileIntake,
-    traversal: FileBodyTraversal<'a>,
+    traversal: ReplicaBodyTraversal<'a>,
     lease: Option<ObjectLease>,
     requested: Option<ObjectId>,
     pending: Option<CipherObjectV1>,
@@ -36,11 +38,16 @@ impl ReplicaBodyRound<'_> {
     pub fn version(&self) -> FactId {
         self.intake.version()
     }
+
+    pub fn selection(&self) -> ReplicaBodySelection {
+        self.traversal.selection()
+    }
 }
 
 /// One scheduler step reads one cached object or publishes one supplied object.
-/// Retained acknowledges only that object. Complete means this runtime round
-/// traversed the body under a collection lease, not durable saving/protection.
+/// Retained acknowledges only that object. Complete covers only this selection,
+/// not other ranges or durable saving/protection. Empty intervals require no
+/// objects or lease; nonempty/full selections hold a collection lease.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[must_use]
 pub enum ReplicaBodyFetchStep {
@@ -66,20 +73,23 @@ impl<R: Repository> ResourceSession<R> {
         intake: ReplicaFileIntake,
         connection: &AuthenticatedConnection,
         index: &'a DomainIndexKey,
+        selection: ReplicaBodySelection,
     ) -> Result<ReplicaBodyRound<'a>, IntentError> {
         let kernel = self.kernel()?;
         let content = kernel.replica_file_intake_content(&intake, connection)?;
         kernel.check_domain_index_key(intake.target().domain, index)?;
         let root = content.root_id();
-        let traversal = FileBodyTraversal::new(content.clone().into_root(), index)?;
+        let traversal = ReplicaBodyTraversal::new(content.clone(), index, selection)?;
         self.check_object_repository(objects)?;
-        if self.retention()?.object_state(root) == ObjectState::Deleting {
-            return Err(RetentionError::ObjectDeleting(root).into());
+        if traversal.requires_lease() {
+            if self.retention()?.object_state(root) == ObjectState::Deleting {
+                return Err(RetentionError::ObjectDeleting(root).into());
+            }
+            let recovered = objects.recover();
+            self.kernel()?
+                .replica_file_intake_content(&intake, connection)?;
+            recovered?;
         }
-        let recovered = objects.recover();
-        self.kernel()?
-            .replica_file_intake_content(&intake, connection)?;
-        recovered?;
         let mut round = ReplicaBodyRound {
             intake,
             traversal,
@@ -121,7 +131,7 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(ReplicaBodyFetchStep::Retained(id));
         }
         let Some(binding) = round.traversal.next_object() else {
-            if round.lease.is_none() {
+            if round.traversal.requires_lease() && round.lease.is_none() {
                 return Err(ObjectError::IncompleteValidation.into());
             }
             return Ok(ReplicaBodyFetchStep::Complete);
@@ -195,14 +205,13 @@ impl<R: Repository> ResourceSession<R> {
         let result = self
             .check_replica_body_round(objects, connection, &round)
             .and_then(|()| {
-                if round.pending.is_some() || round.requested.is_some() || round.lease.is_none() {
+                if round.pending.is_some()
+                    || round.requested.is_some()
+                    || (round.traversal.requires_lease() && round.lease.is_none())
+                {
                     return Err(ObjectError::IncompleteValidation.into());
                 }
-                round
-                    .traversal
-                    .finish()
-                    .map(|_| ())
-                    .map_err(IntentError::from)
+                round.traversal.finish().map_err(IntentError::from)
             });
         let released = match round.lease {
             Some(lease) => self.release_object_lease(lease),
@@ -250,7 +259,7 @@ impl<R: Repository> ResourceSession<R> {
         round: &mut ReplicaBodyRound<'_>,
         connection: &AuthenticatedConnection,
     ) -> Result<(), IntentError> {
-        if round.lease.is_none() {
+        if round.lease.is_none() && round.traversal.requires_lease() {
             let root = self
                 .kernel()?
                 .replica_file_intake_content(&round.intake, connection)?

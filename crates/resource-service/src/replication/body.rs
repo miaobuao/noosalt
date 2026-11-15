@@ -1,4 +1,4 @@
-use resource_core::objects::FileBodyTraversal;
+use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::ObjectLease;
@@ -9,9 +9,11 @@ use resource_types::{FactId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
-/// Ciphertext output for one exact file version and original peer session.
-/// Each object is authenticated by the shared body walker before output; the
-/// private manifest, keys and plaintext never become responses. No raw object
+use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
+
+/// Ciphertext output for one exact file version, selection and peer session.
+/// Each object is authenticated by the existing object walkers before output.
+/// Private manifests, keys and plaintext never become responses. No raw object
 /// ID lookup is exposed. Finish/cancel releases the collection lease; dropping
 /// the stream retains it until host recovery.
 ///
@@ -22,8 +24,8 @@ use crate::{IntentError, ResourceSession};
 #[must_use = "finish or cancel the stream to release its runtime lease"]
 pub struct ReplicaBodyStream<'a> {
     view: ReplicaFileView,
-    lease: ObjectLease,
-    traversal: FileBodyTraversal<'a>,
+    lease: Option<ObjectLease>,
+    traversal: ReplicaBodyTraversal<'a>,
 }
 
 impl ReplicaBodyStream<'_> {
@@ -34,12 +36,18 @@ impl ReplicaBodyStream<'_> {
     pub fn version(&self) -> FactId {
         self.view.version()
     }
+
+    pub fn selection(&self) -> ReplicaBodySelection {
+        self.traversal.selection()
+    }
 }
 
 /// A consuming output step, not a reliable transport queue or remote receipt.
-/// Complete means only this local traversal is exhausted. Failed object reads
-/// or authentication leave the pending context retryable. A new connection
-/// requires fresh qualification and a new stream, never revival of this one.
+/// Complete means only the selected local traversal is exhausted. Empty byte
+/// intervals require no objects or lease, but still recheck qualification.
+/// Failed object reads or authentication leave the pending context retryable.
+/// A new connection requires fresh qualification and a new stream, never
+/// revival of this one.
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
 pub enum ReplicaBodyStep {
@@ -55,19 +63,23 @@ impl<R: Repository> ResourceSession<R> {
         connection: &AuthenticatedConnection,
         version: FactId,
         index: &'a DomainIndexKey,
+        selection: ReplicaBodySelection,
     ) -> Result<ReplicaBodyStream<'a>, IntentError> {
         let kernel = self.kernel()?;
         let view = kernel.open_replica_file_view(view, connection, version)?;
         let content = kernel.replica_file_content(&view, connection)?;
         kernel.check_domain_index_key(view.target().domain, index)?;
-        let traversal = FileBodyTraversal::new(content.clone().into_root(), index)?;
+        let traversal = ReplicaBodyTraversal::new(content.clone(), index, selection)?;
         self.check_object_repository(objects)?;
-        let recovered = objects.recover();
-        // Repository recovery may call a host while the peer closes. It must
-        // not leave a new lease or live stream behind after that revocation.
-        self.kernel()?.replica_file_content(&view, connection)?;
-        recovered?;
-        let lease = self.acquire_replica_file_lease(&view, connection)?;
+        let lease = if traversal.requires_lease() {
+            let recovered = objects.recover();
+            // A recovery callback may close the peer before lease creation.
+            self.kernel()?.replica_file_content(&view, connection)?;
+            recovered?;
+            Some(self.acquire_replica_file_lease(&view, connection)?)
+        } else {
+            None
+        };
         Ok(ReplicaBodyStream {
             view,
             lease,
@@ -106,14 +118,11 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<(), IntentError> {
         let result = self
             .check_replica_body_stream(objects, connection, &stream)
-            .and_then(|()| {
-                stream
-                    .traversal
-                    .finish()
-                    .map(|_| ())
-                    .map_err(IntentError::from)
-            });
-        let released = self.release_object_lease(stream.lease);
+            .and_then(|()| stream.traversal.finish().map_err(IntentError::from));
+        let released = match stream.lease {
+            Some(lease) => self.release_object_lease(lease),
+            None => Ok(()),
+        };
         result.and(released)
     }
 
@@ -121,7 +130,11 @@ impl<R: Repository> ResourceSession<R> {
         &mut self,
         stream: ReplicaBodyStream<'_>,
     ) -> Result<(), IntentError> {
-        self.release_object_lease(stream.lease)
+        self.kernel()?;
+        match stream.lease {
+            Some(lease) => self.release_object_lease(lease),
+            None => Ok(()),
+        }
     }
 
     fn check_replica_body_stream(
@@ -133,7 +146,13 @@ impl<R: Repository> ResourceSession<R> {
         self.kernel()?
             .replica_file_content(&stream.view, connection)?;
         self.check_object_repository(objects)?;
-        self.retention()?.check_lease(&stream.lease)?;
+        match &stream.lease {
+            Some(lease) => self.retention()?.check_lease(lease)?,
+            None if stream.traversal.requires_lease() => {
+                return Err(ObjectError::IncompleteValidation.into());
+            }
+            None => {}
+        }
         Ok(())
     }
 }

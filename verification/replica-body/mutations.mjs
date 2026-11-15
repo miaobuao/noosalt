@@ -1,4 +1,4 @@
-const gates = /Invariant (LastResultMatchesOracle|IndexRequiresPublishedBytes|AcknowledgementRequiresIndex|StagingIsNotAcknowledgement|CompletionRequiresDurableBody) is violated\./;
+const gates = /Invariant (LastResultMatchesOracle|IndexRequiresPublishedBytes|AcknowledgementRequiresIndex|StagingIsNotAcknowledgement|CompletionRequiresSelectedBody) is violated\./;
 
 export const modelMutations = [
   { name: 'body-accept-substituted-object', before: 'ResponseOK(kind) == kind = 0', after: 'ResponseOK(kind) == TRUE', violation: gates },
@@ -11,4 +11,8 @@ export const modelMutations = [
   { name: 'body-forget-uncertain-index', before: "durable' = durable \\cup {uncertain} /\\ blocked' = FALSE", after: "durable' = durable /\\ blocked' = FALSE", violation: /Action property RecoveryReconcilesOriginal is violated\./ },
   { name: 'body-revive-old-round', before: "result' = 10 /\\ value' = -1 /\\ expected' = 10", after: "result' = 4 /\\ value' = -1 /\\ expected' = 10", violation: gates },
   { name: 'body-never-completes', before: 'Advance(kind) == /\\ kind \\in {0, 1}', after: 'Advance(kind) == /\\ ~(position = Count /\\ pending = -1) /\\ kind \\in {0, 1}', violation: /Temporal properties were violated\./ },
+  { name: 'body-range-overfetches', before: 'ELSE IF position = Count THEN 4 ELSE IF position \\in durable THEN 2 ELSE 1',
+    after: 'ELSE IF position = Count THEN IF scenario = 11 THEN 1 ELSE 4 ELSE IF position \\in durable THEN 2 ELSE 1', violation: /Invariant RequestsStayInSelection is violated\./ },
+  { name: 'body-empty-range-skips-qualification', before: 'RoundLive == sessionOpen /\\ (scenario \\notin {5, 6, 8} \\/ change = 0 \\/ fresh)',
+    after: 'RoundLive == (scenario = 13 \\/ sessionOpen) /\\ (scenario \\notin {5, 6, 8} \\/ change = 0 \\/ fresh)', violation: gates },
 ];
