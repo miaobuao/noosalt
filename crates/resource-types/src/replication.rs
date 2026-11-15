@@ -1,4 +1,7 @@
-//! Public session claims, never transport, identity or access credentials.
+//! Public replication data, never transport, identity or access credentials.
+
+mod metadata;
+pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, Subject};

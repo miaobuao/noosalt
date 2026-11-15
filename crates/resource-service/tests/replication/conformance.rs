@@ -2,7 +2,10 @@
 // three valid originals are fixtures, not a network/cryptographic proof.
 use std::collections::BTreeSet;
 
-use resource_service::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep};
+use resource_service::{
+    ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
+};
+use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 
 use super::*;
 
@@ -38,12 +41,17 @@ struct Fixtures {
 impl Fixtures {
     fn new() -> Self {
         let actors = [Actor::new(10), Actor::new(30)];
-        let (sender, receiver, base, _) = sessions(&actors[0], &actors[1], |inner| inner);
+        let (mut sender, receiver, base, _) = sessions(&actors[0], &actors[1], |inner| inner);
         drop(receiver);
         let root = file(sender.kernel().unwrap(), &actors[0], vec![], 1);
         let middle = file(sender.kernel().unwrap(), &actors[0], vec![root.id()], 2);
         let head = file(sender.kernel().unwrap(), &actors[0], vec![middle.id()], 3);
         let facts = [root, middle, head].map(|fact| fact.original().clone());
+        for fact in &facts {
+            sender
+                .retain_history_candidate(fact, &mut Entropy(0xa0))
+                .unwrap();
+        }
         let mut rooted = ResourceSession::open(
             copy_repository(&base),
             STORE,
@@ -90,6 +98,8 @@ struct Replay {
     audit: Audit,
     fault: Rc<Cell<Option<Fault>>>,
     link: Link,
+    provider: Link,
+    source: ReplicaMetadataSource,
     observer: ReplicaIntake,
     round: ReplicaMetadataRound,
     old: Option<(ReplicaMetadataRound, Link)>,
@@ -123,12 +133,13 @@ impl Replay {
             &mut Entropy(0xf4),
         )
         .unwrap();
-        let (_, link) = connect(
+        let (provider, link) = connect(
             fixtures.sender.kernel().unwrap(),
             &fixtures.actors[0],
             receiver.kernel().unwrap(),
             &fixtures.actors[1],
         );
+        let source = source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
         let intake = || {
             receiver
                 .kernel()
@@ -153,6 +164,8 @@ impl Replay {
             audit,
             fault,
             link,
+            provider,
+            source,
             observer,
             round,
             old: None,
@@ -253,12 +266,19 @@ impl Replay {
                     || !self.asked.contains(&fact)
                     || self.waiting.contains(&fact)
                     || was_retained;
-                let original = &fixtures.facts[if kind == 1 { (fact + 1) % 3 } else { fact }];
+                let request = ReplicaMetadataRequest::Fact(
+                    fixtures.facts[if kind == 1 { (fact + 1) % 3 } else { fact }].id(),
+                );
+                let response =
+                    source::exchange(&fixtures.sender, &self.source, &self.provider.0, request);
+                let ReplicaMetadataResponse::Fact(original) = response else {
+                    panic!("source lost replay original")
+                };
                 match self.receiver.supply_replica_metadata(
                     &mut self.round,
                     &self.link.0,
                     fixtures.facts[fact].id(),
-                    original,
+                    &original,
                     &mut entropy,
                 ) {
                     Ok(ReplicaMetadataInput::Retained) => {
@@ -331,7 +351,7 @@ impl Replay {
                 assert_eq!(event[1], 0);
                 assert_eq!(self.change, 1);
                 assert!(self.old.is_none());
-                let (_, link) = connect(
+                let (provider, link) = connect(
                     fixtures.sender.kernel().unwrap(),
                     &fixtures.actors[0],
                     self.receiver.kernel().unwrap(),
@@ -357,6 +377,9 @@ impl Replay {
                     std::mem::replace(&mut self.round, round),
                     std::mem::replace(&mut self.link, link),
                 ));
+                self.source =
+                    source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
+                self.provider = provider;
                 self.observer = observer;
                 self.asked.clear();
                 self.waiting.clear();

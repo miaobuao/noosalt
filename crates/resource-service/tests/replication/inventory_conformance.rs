@@ -1,10 +1,13 @@
 // Finite real-API replay. Four qualified originals occupy the four two-bit
 // prefixes; proofs are immutable data, not transport or metadata credentials.
 use resource_core::{ControlCheckpoint, ReplicaInventorySnapshot};
-use resource_service::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
+use resource_service::{
+    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataSource,
+};
 use resource_types::inventory::{
     InventoryCommitment, InventoryIndex, InventoryNode, InventoryPrefix, InventoryProof,
 };
+use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 
 use super::*;
 
@@ -157,6 +160,8 @@ struct Replay {
     receiver: ResourceSession<AuditedRepository>,
     audit: Audit,
     link: Link,
+    provider: Link,
+    source: ReplicaMetadataSource,
     round: ReplicaInventoryRound,
     checkpoint: ControlCheckpoint,
     scenario: usize,
@@ -187,17 +192,27 @@ impl Replay {
             &mut Entropy(0xf4),
         )
         .unwrap();
-        let (_, link) = connect(
+        let (provider, link) = connect(
             fixtures.sender.kernel().unwrap(),
             &fixtures.actors[0],
             receiver.kernel().unwrap(),
             &fixtures.actors[1],
         );
+        let source = source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
+        let ReplicaMetadataResponse::Commitment(remote) = source::exchange(
+            &fixtures.sender,
+            &source,
+            &provider.0,
+            ReplicaMetadataRequest::Commitment,
+        ) else {
+            panic!("source lost inventory commitment")
+        };
+        assert_eq!(remote, fixtures.commitment);
         let snapshot = inventory(&receiver, &link);
         let commitment = if scenario == 3 {
             InventoryIndex::new(fixtures.commitment.scope, CanonicalSet::new(vec![])).commitment()
         } else {
-            fixtures.commitment
+            remote
         };
         let local = receiver
             .kernel()
@@ -215,6 +230,8 @@ impl Replay {
             receiver,
             audit,
             link,
+            provider,
+            source,
             round,
             checkpoint,
             scenario,
@@ -252,7 +269,17 @@ impl Replay {
                     InventoryIndex::new(fixtures.commitment.scope, CanonicalSet::new(vec![]))
                         .probe(prefix(node))
                 } else {
-                    fixtures.proofs[node].clone()
+                    let response = source::exchange(
+                        &fixtures.sender,
+                        &self.source,
+                        &self.provider.0,
+                        ReplicaMetadataRequest::Probe(prefix(node)),
+                    );
+                    let ReplicaMetadataResponse::Probe(proof) = response else {
+                        panic!("source lost replay proof")
+                    };
+                    assert_eq!(proof, fixtures.proofs[node]);
+                    proof
                 };
                 match event[1] {
                     0 => {}

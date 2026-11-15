@@ -4,6 +4,9 @@ use resource_types::replication::{
 };
 use resource_types::{DeviceId, Ed25519Signature, EndpointId, ProtocolProfileId, Subject, UserId};
 
+#[path = "replication/metadata.rs"]
+mod metadata;
+
 fn party(byte: u8) -> SessionParty {
     SessionParty {
         subject: Subject {

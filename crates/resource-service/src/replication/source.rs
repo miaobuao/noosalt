@@ -1,0 +1,77 @@
+use resource_core::replication::AuthenticatedConnection;
+use resource_core::repository::Repository;
+use resource_core::{ReplicaInventorySnapshot, ReplicaView, RuleError};
+use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
+use resource_types::{ResourceKind, ResourceRef};
+
+use crate::{IntentError, ResourceSession};
+
+/// Output routing for one live peer, resource, kind and pinned inventory. The
+/// transport binds this source to its stream and keeps the issuing device
+/// session alive; this source holds only the original weak qualifications.
+/// It owns no device session, request ledger, plaintext or persistent work.
+///
+/// ```compile_fail
+/// use resource_service::ReplicaMetadataSource;
+/// fn copy(source: &ReplicaMetadataSource) -> ReplicaMetadataSource { source.clone() }
+/// ```
+pub struct ReplicaMetadataSource {
+    snapshot: ReplicaInventorySnapshot,
+}
+
+impl ReplicaMetadataSource {
+    pub fn target(&self) -> ResourceRef {
+        self.snapshot.target()
+    }
+
+    pub fn kind(&self) -> ResourceKind {
+        self.snapshot.kind()
+    }
+}
+
+impl<R: Repository> ResourceSession<R> {
+    /// Consume an independently qualified view, not a remote scope claim.
+    /// New arrivals require a fresh source; they never extend this inventory.
+    pub fn open_replica_metadata_source(
+        &self,
+        view: ReplicaView,
+        connection: &AuthenticatedConnection,
+        kind: ResourceKind,
+    ) -> Result<ReplicaMetadataSource, IntentError> {
+        let snapshot = self
+            .kernel()?
+            .open_replica_inventory_snapshot(&view, connection, kind)?;
+        Ok(ReplicaMetadataSource { snapshot })
+    }
+
+    /// Reply through the original qualified inventory and exact-original
+    /// readers. No material IO, entropy, retention or writes. Object-specific
+    /// misses share one response; a failed live qualification is an internal
+    /// stream failure, never an object-presence reason to send to the peer.
+    pub fn reply_replica_metadata(
+        &self,
+        source: &ReplicaMetadataSource,
+        connection: &AuthenticatedConnection,
+        request: ReplicaMetadataRequest,
+    ) -> Result<ReplicaMetadataResponse, IntentError> {
+        let kernel = self.kernel()?;
+        match request {
+            ReplicaMetadataRequest::Commitment => Ok(ReplicaMetadataResponse::Commitment(
+                kernel.replica_inventory_commitment(&source.snapshot, connection)?,
+            )),
+            ReplicaMetadataRequest::Probe(prefix) => Ok(ReplicaMetadataResponse::Probe(
+                kernel.replica_inventory_probe(&source.snapshot, connection, prefix)?,
+            )),
+            ReplicaMetadataRequest::Fact(id) => {
+                let response = match kernel.replica_inventory_fact(&source.snapshot, connection, id)
+                {
+                    Ok(original) => ReplicaMetadataResponse::Fact(Box::new(original.clone())),
+                    Err(RuleError::NotAuthorized) => ReplicaMetadataResponse::Unavailable,
+                    Err(error) => return Err(error.into()),
+                };
+                kernel.replica_inventory_contains(&source.snapshot, connection, id)?;
+                Ok(response)
+            }
+        }
+    }
+}

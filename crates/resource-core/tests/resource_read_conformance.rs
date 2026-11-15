@@ -748,6 +748,25 @@ impl Replay {
                 );
                 let snapshot = snapshot.unwrap();
                 let connection = &self.replica.as_ref().unwrap().0;
+                for fact in &case.facts {
+                    let expected = canonical.as_slice().binary_search(&fact.id()).is_ok();
+                    let actual =
+                        self.kernel
+                            .replica_inventory_fact(&snapshot, connection, fact.id());
+                    if expected {
+                        assert_eq!(
+                            actual,
+                            Ok(fact.original()),
+                            "snapshot original at line {line}"
+                        );
+                    } else {
+                        assert_eq!(
+                            actual,
+                            Err(RuleError::NotAuthorized),
+                            "snapshot miss at line {line}"
+                        );
+                    }
+                }
                 let commitment = self
                     .kernel
                     .replica_inventory_commitment(&snapshot, connection)

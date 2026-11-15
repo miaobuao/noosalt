@@ -8,6 +8,7 @@ use resource_types::{FactId, ReplicaInventoryId, ResourceKind, ResourceRef};
 
 use super::ReplicaView;
 use super::sessions::SessionGuard;
+use crate::files::SignedResourceFact;
 use crate::kernel::reading::ReadQualification;
 use crate::replication::AuthenticatedConnection;
 use crate::{Kernel, RuleError};
@@ -162,6 +163,25 @@ impl Kernel {
     ) -> Result<bool, RuleError> {
         self.check_inventory_snapshot(snapshot, connection)?;
         Ok(snapshot.index.facts().as_slice().binary_search(&id).is_ok())
+    }
+
+    /// Exact originals from the already-qualified fixed set. Qualification at
+    /// opening checked causal eligibility and every source disclosure; the
+    /// snapshot's live generations and genesis binding guard that result.
+    /// Do not repeat an ancestry traversal for each member of the inventory.
+    pub fn replica_inventory_fact(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+        id: FactId,
+    ) -> Result<&SignedResourceFact, RuleError> {
+        if !self.replica_inventory_contains(snapshot, connection, id)? {
+            return Err(RuleError::NotAuthorized);
+        }
+        self.files
+            .fact(id)
+            .map(|fact| fact.original())
+            .ok_or(RuleError::NotAuthorized)
     }
 
     /// Demand is caller-selected backpressure, not a protocol size limit.

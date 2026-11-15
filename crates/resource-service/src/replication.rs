@@ -18,6 +18,8 @@ mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;
 pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
+mod source;
+pub use source::ReplicaMetadataSource;
 mod traversal;
 pub use traversal::ReplicaBodySelection;
 

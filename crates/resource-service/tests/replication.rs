@@ -40,6 +40,8 @@ mod inventory;
 mod inventory_conformance;
 #[path = "replication/rounds.rs"]
 mod rounds;
+#[path = "replication/source.rs"]
+mod source;
 
 type Session = ResourceSession<TestRepository>;
 type Link = (AuthenticatedConnection, DeviceSession);

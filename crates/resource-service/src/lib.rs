@@ -59,7 +59,7 @@ pub use replication::{
     ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection,
     ReplicaBodyStep, ReplicaBodyStream, ReplicaBodyTransfer, ReplicaInventoryInput,
     ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
-    ReplicaMetadataStep,
+    ReplicaMetadataSource, ReplicaMetadataStep,
 };
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
