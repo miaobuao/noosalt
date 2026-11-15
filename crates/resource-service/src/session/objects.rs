@@ -1,10 +1,11 @@
 use resource_core::files::ResourceMetadata;
+use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
 use resource_core::retention::{
     CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ObjectState, ProtectionRoot,
     Retention, RetentionError, RetentionTransition,
 };
-use resource_core::{FileReadHandle, PreparedAdmission, RuleError};
+use resource_core::{FileReadHandle, PreparedAdmission, ReplicaFileView, RuleError};
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{CanonicalSet, ObjectId, RetentionRootId};
@@ -99,6 +100,16 @@ impl<R: Repository> ResourceSession<R> {
     pub fn release_object_lease(&mut self, lease: ObjectLease) -> Result<(), IntentError> {
         self.check_ready()?;
         Ok(self.retention.release(lease)?)
+    }
+
+    pub(crate) fn acquire_replica_file_lease(
+        &mut self,
+        view: &ReplicaFileView,
+        connection: &AuthenticatedConnection,
+    ) -> Result<ObjectLease, IntentError> {
+        self.check_ready()?;
+        let content = self.kernel.replica_file_content(view, connection)?;
+        Ok(self.retention.acquire(content.root_id())?)
     }
 
     pub(crate) fn acquire_prepared_file_lease(

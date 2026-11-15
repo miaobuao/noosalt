@@ -1,0 +1,139 @@
+use resource_core::objects::FileBodyTraversal;
+use resource_core::replication::AuthenticatedConnection;
+use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::retention::ObjectLease;
+use resource_core::{ReplicaFileView, ReplicaView};
+use resource_crypto::DomainIndexKey;
+use resource_types::cipher::CipherObjectV1;
+use resource_types::{FactId, ResourceRef};
+
+use crate::{IntentError, ResourceSession};
+
+/// Ciphertext output for one exact file version and original peer session.
+/// Each object is authenticated by the shared body walker before output; the
+/// private manifest, keys and plaintext never become responses. No raw object
+/// ID lookup is exposed. Finish/cancel releases the collection lease; dropping
+/// the stream retains it until host recovery.
+///
+/// ```compile_fail
+/// use resource_service::ReplicaBodyStream;
+/// fn copy<'a>(stream: &ReplicaBodyStream<'a>) -> ReplicaBodyStream<'a> { stream.clone() }
+/// ```
+#[must_use = "finish or cancel the stream to release its runtime lease"]
+pub struct ReplicaBodyStream<'a> {
+    view: ReplicaFileView,
+    lease: ObjectLease,
+    traversal: FileBodyTraversal<'a>,
+}
+
+impl ReplicaBodyStream<'_> {
+    pub fn target(&self) -> ResourceRef {
+        self.view.target()
+    }
+
+    pub fn version(&self) -> FactId {
+        self.view.version()
+    }
+}
+
+/// A consuming output step, not a reliable transport queue or remote receipt.
+/// Complete means only this local traversal is exhausted. Failed object reads
+/// or authentication leave the pending context retryable. A new connection
+/// requires fresh qualification and a new stream, never revival of this one.
+#[derive(Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ReplicaBodyStep {
+    Object(CipherObjectV1),
+    Complete,
+}
+
+impl<R: Repository> ResourceSession<R> {
+    pub fn open_replica_body<'a>(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        view: ReplicaView,
+        connection: &AuthenticatedConnection,
+        version: FactId,
+        index: &'a DomainIndexKey,
+    ) -> Result<ReplicaBodyStream<'a>, IntentError> {
+        let kernel = self.kernel()?;
+        let view = kernel.open_replica_file_view(view, connection, version)?;
+        let content = kernel.replica_file_content(&view, connection)?;
+        kernel.check_domain_index_key(view.target().domain, index)?;
+        let traversal = FileBodyTraversal::new(content.clone().into_root(), index)?;
+        self.check_object_repository(objects)?;
+        let recovered = objects.recover();
+        // Repository recovery may call a host while the peer closes. It must
+        // not leave a new lease or live stream behind after that revocation.
+        self.kernel()?.replica_file_content(&view, connection)?;
+        recovered?;
+        let lease = self.acquire_replica_file_lease(&view, connection)?;
+        Ok(ReplicaBodyStream {
+            view,
+            lease,
+            traversal,
+        })
+    }
+
+    /// Read at most one indexed object. Recheck after external IO, including
+    /// failures, before consuming traversal progress or returning ciphertext.
+    /// Empty and completed files still require the original live qualification.
+    pub fn read_replica_body(
+        &self,
+        objects: &impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        stream: &mut ReplicaBodyStream<'_>,
+    ) -> Result<ReplicaBodyStep, IntentError> {
+        self.check_replica_body_stream(objects, connection, stream)?;
+        let Some(binding) = stream.traversal.next_object() else {
+            return Ok(ReplicaBodyStep::Complete);
+        };
+        let object = self.read_indexed_object(objects, binding.object_id);
+        self.check_replica_body_stream(objects, connection, stream)?;
+        let object = object?;
+        stream.traversal.supply(&object)?;
+        self.check_replica_body_stream(objects, connection, stream)?;
+        Ok(ReplicaBodyStep::Object(object))
+    }
+
+    /// Check this local traversal and release its lease even on failure. This
+    /// establishes no remote acceptance, body durability, saving or protection.
+    pub fn finish_replica_body(
+        &mut self,
+        objects: &impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        stream: ReplicaBodyStream<'_>,
+    ) -> Result<(), IntentError> {
+        let result = self
+            .check_replica_body_stream(objects, connection, &stream)
+            .and_then(|()| {
+                stream
+                    .traversal
+                    .finish()
+                    .map(|_| ())
+                    .map_err(IntentError::from)
+            });
+        let released = self.release_object_lease(stream.lease);
+        result.and(released)
+    }
+
+    pub fn cancel_replica_body(
+        &mut self,
+        stream: ReplicaBodyStream<'_>,
+    ) -> Result<(), IntentError> {
+        self.release_object_lease(stream.lease)
+    }
+
+    fn check_replica_body_stream(
+        &self,
+        objects: &impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        stream: &ReplicaBodyStream<'_>,
+    ) -> Result<(), IntentError> {
+        self.kernel()?
+            .replica_file_content(&stream.view, connection)?;
+        self.check_object_repository(objects)?;
+        self.retention()?.check_lease(&stream.lease)?;
+        Ok(())
+    }
+}

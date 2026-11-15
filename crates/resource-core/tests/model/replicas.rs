@@ -138,6 +138,13 @@ fn resource_replication_exports_exact_ciphertext_and_canonical_inventory_not_wor
             kernel.replica_fact(&view, &connection, id),
             Err(RuleError::NotAuthorized)
         );
+        let scope = kernel
+            .open_replica_view(&session, &connection, TARGET, &[])
+            .unwrap();
+        assert!(matches!(
+            kernel.open_replica_file_view(scope, &connection, id),
+            Err(RuleError::NotAuthorized)
+        ));
     }
     assert!(matches!(
         kernel.open_replica_view(
@@ -546,6 +553,10 @@ fn directory_inventory_and_ciphertext_do_not_grant_its_referenced_file() {
         kernel.replica_fact(&view, &connection, file.id()),
         Err(RuleError::NotAuthorized)
     );
+    assert!(matches!(
+        kernel.open_replica_file_view(view, &connection, init.id()),
+        Err(RuleError::NotAuthorized)
+    ));
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]

@@ -14,6 +14,8 @@ mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake};
 mod inventory;
 pub use inventory::{ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot};
+mod body;
+pub use body::ReplicaFileView;
 
 /// Current metadata output for one peer, resource and authenticated session.
 /// It neither grants source secrets nor authenticates arbitrary stored objects.

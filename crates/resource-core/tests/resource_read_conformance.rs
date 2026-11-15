@@ -420,6 +420,7 @@ struct Replay {
     change: i64,
     material: bool,
     handle: Option<FileReadHandle>,
+    peer_file: Option<ReplicaFileView>,
     generation: u64,
     result: i64,
     history: i64,
@@ -445,6 +446,7 @@ impl Replay {
             change: 0,
             material: false,
             handle: None,
+            peer_file: None,
             generation,
             result: -1,
             history: -1,
@@ -618,6 +620,13 @@ impl Replay {
             assert_eq!(original, fact.original());
         }
         if event[0] == 6 {
+            let peer_file = replica.and_then(|view| {
+                self.kernel.open_replica_file_view(
+                    view,
+                    &self.replica.as_ref().unwrap().0,
+                    fact.id(),
+                )
+            });
             let result = self.kernel.open_file_read(
                 &self.caller,
                 FileReadRequest {
@@ -634,13 +643,25 @@ impl Replay {
                 replica_fact.is_some(),
                 "replica file gate at line {line}"
             );
+            assert_eq!(
+                result.is_ok(),
+                peer_file.is_ok(),
+                "replica fixed-version gate at line {line}"
+            );
             return match result {
                 Ok(handle) => {
                     assert_eq!(
                         self.kernel.read_file_version(&handle),
                         Ok(file_version(fact))
                     );
+                    let peer_file = peer_file.unwrap();
+                    assert_eq!(
+                        self.kernel
+                            .replica_file_content(&peer_file, &self.replica.as_ref().unwrap().0),
+                        Ok(&file_version(fact).content)
+                    );
                     self.handle = Some(handle);
+                    self.peer_file = Some(peer_file);
                     1
                 }
                 Err(error) => rejected(error, line),
@@ -850,9 +871,20 @@ impl Replay {
     }
 
     fn fragment_ok(&self) -> bool {
-        self.handle
+        let local = self
+            .handle
             .as_ref()
-            .is_some_and(|handle| self.kernel.read_file_version(handle).is_ok())
+            .is_some_and(|handle| self.kernel.read_file_version(handle).is_ok());
+        let peer = self.peer_file.as_ref().is_some_and(|view| {
+            self.kernel
+                .replica_file_content(view, &self.replica.as_ref().unwrap().0)
+                .is_ok()
+        });
+        assert_eq!(
+            local, peer,
+            "local and peer fixed-version invalidation differ"
+        );
+        local
     }
 
     fn state(&self, case: &Case, actors: &[Actor; 3]) -> [i64; 5] {

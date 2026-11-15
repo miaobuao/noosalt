@@ -9,6 +9,8 @@ use resource_types::{CanonicalSet, FactId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
+mod body;
+pub use body::{ReplicaBodyStep, ReplicaBodyStream};
 mod inventory;
 pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
 

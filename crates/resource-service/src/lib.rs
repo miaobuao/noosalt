@@ -56,8 +56,8 @@ pub use recovery_target::{
     RecoverySetupRequest,
 };
 pub use replication::{
-    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
-    ReplicaMetadataRound, ReplicaMetadataStep,
+    ReplicaBodyStep, ReplicaBodyStream, ReplicaInventoryInput, ReplicaInventoryRound,
+    ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep,
 };
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};

@@ -19,10 +19,15 @@ use resource_types::*;
 mod support;
 use support::*;
 
+#[path = "support/file_body.rs"]
+mod file_body;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "../../../verification/trace-replay.rs"]
 mod trace_replay;
 
+#[path = "replication/body.rs"]
+mod body;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "replication/conformance.rs"]
 mod conformance;

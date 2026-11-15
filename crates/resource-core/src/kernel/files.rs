@@ -85,6 +85,15 @@ impl Kernel {
             proofs,
         } = request;
         let read = self.open_read(caller, target.domain, target.resource, proofs)?;
+        self.pin_file_read(read, version)
+    }
+
+    pub(super) fn pin_file_read(
+        &self,
+        read: super::ReadHandle,
+        version: FactId,
+    ) -> Result<FileReadHandle, RuleError> {
+        let target = read.target();
         let fact = self.read_fact(&read, version)?;
         if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);

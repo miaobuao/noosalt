@@ -1,20 +1,19 @@
 use std::ops::Range;
 
-use resource_core::files::{FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata};
-use resource_core::objects::{
-    ManifestNode, ManifestPosition, ObjectError, seal_chunk, seal_manifest,
-};
-use resource_core::repository::{ObjectRepository, Repository, RepositoryError};
+use resource_core::objects::ObjectError;
+use resource_core::repository::{Repository, RepositoryError};
 use resource_core::retention::{ObjectState, RetentionError};
 use resource_core::{Caller, RuleError};
 use resource_crypto::DomainIndexKey;
 use resource_service::{
-    FileContentRef, FileReadCheckpoint, FileReadStep, FileReadStream, IntentError, ResourceSession,
+    FileReadCheckpoint, FileReadStep, FileReadStream, IntentError, ResourceSession,
 };
-use resource_types::cipher::CipherObjectV1;
-use resource_types::{CanonicalSet, FactId, ObjectId};
+use resource_types::{CanonicalSet, ObjectId};
 
+#[path = "support/file_body.rs"]
+mod file_body;
 mod support;
+use file_body::{body, cache, retain, selected};
 use support::imports::index;
 use support::objects::CountObjects;
 use support::*;
@@ -23,74 +22,6 @@ use support::*;
 mod checkpoint;
 #[path = "file_read/guards.rs"]
 mod guards;
-
-struct Body {
-    content: FileContentRef,
-    chunks: Vec<CipherObjectV1>,
-    root: CipherObjectV1,
-}
-
-fn body(parts: &[&[u8]], entropy: &mut Entropy) -> Body {
-    let mut chunks = Vec::new();
-    let mut descriptors = Vec::new();
-    for part in parts {
-        let chunk = seal_chunk(&index(), part, entropy).unwrap();
-        chunks.push(chunk.object);
-        descriptors.push(chunk.descriptor);
-    }
-    let node = if parts.is_empty() {
-        ManifestNode::EmptyRoot
-    } else {
-        ManifestNode::Leaf(descriptors)
-    };
-    let root = seal_manifest(DOMAIN, &node, ManifestPosition::Root, entropy).unwrap();
-    Body {
-        content: FileContentRef::new(root.descriptor).unwrap(),
-        chunks,
-        root: root.object,
-    }
-}
-
-fn cache(
-    session: &mut ResourceSession<impl Repository>,
-    objects: &mut impl ObjectRepository,
-    body: &Body,
-    entropy: &mut Entropy,
-) {
-    for object in std::iter::once(&body.root).chain(&body.chunks) {
-        session.cache_object(objects, object, entropy).unwrap();
-    }
-}
-
-fn retain(
-    session: &mut ResourceSession<impl Repository>,
-    author: &Actor,
-    parents: Vec<FactId>,
-    content: FileContentRef,
-    entropy: &mut Entropy,
-) -> OpenedResourceFact {
-    let kernel = session.kernel().unwrap();
-    let fact = seal_fact(
-        kernel,
-        author,
-        ResourceFact {
-            domain: DOMAIN,
-            resource: RESOURCE,
-            profile: PROFILE,
-            author: author.reference(kernel),
-            policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
-            parents: CanonicalSet::new(parents),
-            metadata: ResourceMetadata::File(FileVersion {
-                content,
-                adopted_from: None,
-            }),
-        },
-    );
-    session
-        .retain_history_candidate(fact.original(), entropy)
-        .unwrap();
-    fact
-}
 
 fn grant_history(
     session: &mut ResourceSession<impl Repository>,
@@ -139,14 +70,6 @@ fn grant_history(
             &mut entropy,
         )
         .unwrap();
-}
-
-fn selected(body: &Body) -> CanonicalSet<ObjectId> {
-    CanonicalSet::new(
-        std::iter::once(body.root.id())
-            .chain(body.chunks.iter().map(CipherObjectV1::id))
-            .collect(),
-    )
 }
 
 fn drain(
