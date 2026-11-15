@@ -3,6 +3,9 @@ use resource_iroh::{BodyFetch, BodyFetchProgress};
 
 use super::*;
 
+#[path = "fetch/intents.rs"]
+mod intents;
+
 async fn serve<'c, 'k>(mut server: BodyServer<'c, 'k>, sender: &Session, objects: &Objects) {
     while let Some(request) = server.receive().await.unwrap() {
         let mut reply = request.prepare_reply(sender, objects).unwrap();

@@ -1,42 +1,16 @@
 use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::{LocalWorkHandle, ReplicaFileIntake, RuleError};
 use resource_crypto::{DomainIndexKey, EntropySource};
-use resource_service::{
-    ReplicaBodyFetchStep, ReplicaBodyRound, ReplicaBodyTransfer, ReplicaBodyWait, ResourceSession,
-};
-use resource_types::replication::ReplicaBodyResponse;
+use resource_service::{FileFetchRound, FileFetchStatus, ReplicaBodyRound, ResourceSession};
 use resource_types::seal::ResourceSealProof;
-use resource_types::{DomainControlId, FactId, ObjectId, ResourceRef};
+use resource_types::{DomainControlId, FactId, FileFetchId, ResourceRef};
 
 use super::BodyClient;
 use crate::TransportError;
 
-enum Phase {
-    Local,
-    Network(ObjectId),
-    Waiting(ReplicaBodyWait),
-    Response {
-        expected: ObjectId,
-        response: ReplicaBodyResponse,
-    },
-    Ended,
-    Complete,
-    Failed,
-}
-
-/// One bounded receiver step, not a persistent job or a saved-file receipt.
-/// Only Retained comes from the ordinary authenticated cache/publication path.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[must_use]
-pub enum BodyFetchProgress {
-    Retained(ObjectId),
-    Staged(ObjectId),
-    /// Discard a nonmatching ordered-stream object without authenticating it,
-    /// advancing the walker or probing any global cache-membership index.
-    Discarded(ObjectId),
-    NeedsNetwork,
-    WaitingForShared,
-    Complete,
-}
+mod driver;
+pub use driver::BodyFetchProgress;
+use driver::FetchDriver;
 
 /// Thin transport ownership around the original receiver round and shared
 /// demand. There is no second authenticator, publication algorithm or ledger.
@@ -44,13 +18,37 @@ pub enum BodyFetchProgress {
 /// drops its pending bytes, demand and lease, never another consumer's work.
 #[must_use = "finish or cancel the fetch to release its runtime work"]
 pub struct BodyFetch<'c, 'k> {
-    client: Option<BodyClient<'c>>,
+    driver: FetchDriver<'c>,
     round: ReplicaBodyRound<'k>,
-    transfer: Option<ReplicaBodyTransfer>,
-    phase: Phase,
+}
+
+/// The same transport driver around one original persistent-wish round. Drop
+/// or a failed network wait abandons this attempt, never the durable intent.
+/// The host cancels that intent through ResourceSession and drops its owner;
+/// neither cancellation revokes a different consumer's demand or lease.
+#[must_use = "finish or drop the attempt; cancel the persistent intent separately"]
+pub struct FileBodyFetch<'c, 'k> {
+    driver: FetchDriver<'c>,
+    round: FileFetchRound<'k>,
 }
 
 impl<'c> BodyClient<'c> {
+    fn file_intake<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReplicaFileIntake, TransportError> {
+        let channel = &self.channel;
+        let connection = channel.owner.observation();
+        let kernel = session.kernel()?;
+        let intake = kernel.open_replica_intake(
+            channel.owner.session(),
+            connection,
+            channel.scope.target,
+        )?;
+        Ok(kernel.open_replica_file_intake(intake, connection, channel.scope.version, proofs)?)
+    }
+
     /// Independently qualify the local receiver for this exact stream scope.
     /// A peer's output view or decoded reply is not a receiver qualification.
     pub fn begin_fetch<'k, R: Repository>(
@@ -60,33 +58,56 @@ impl<'c> BodyClient<'c> {
         index: &'k DomainIndexKey,
         proofs: &[(DomainControlId, ResourceSealProof)],
     ) -> Result<BodyFetch<'c, 'k>, TransportError> {
-        let channel = &self.channel;
-        let connection = channel.owner.observation();
-        let kernel = session.kernel()?;
-        let intake = kernel.open_replica_intake(
-            channel.owner.session(),
-            connection,
-            channel.scope.target,
-        )?;
-        let intake =
-            kernel.open_replica_file_intake(intake, connection, channel.scope.version, proofs)?;
+        let intake = self.file_intake(session, proofs)?;
         let round = session.begin_replica_body(
             objects,
             intake,
-            connection,
+            self.channel.owner.observation(),
             index,
-            channel.scope.selection.clone(),
+            self.channel.scope.selection.clone(),
         )?;
         Ok(BodyFetch {
-            client: Some(self),
+            driver: FetchDriver::new(self),
             round,
-            transfer: None,
-            phase: Phase::Local,
+        })
+    }
+
+    /// Bind the wire selection to the exact original private wish before
+    /// object IO, then reuse the service's receiver-subject and intake checks.
+    pub fn begin_file_fetch<'k, R: Repository>(
+        self,
+        session: &mut ResourceSession<R>,
+        objects: &mut impl ObjectRepository,
+        handle: &LocalWorkHandle,
+        id: FileFetchId,
+        index: &'k DomainIndexKey,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<FileBodyFetch<'c, 'k>, TransportError> {
+        let status = session.file_fetch_status(handle, id)?;
+        let scope = &self.channel.scope;
+        if status.intent.target != scope.target
+            || status.intent.version != scope.version
+            || status.intent.selection != scope.selection
+        {
+            return Err(RuleError::WrongScope.into());
+        }
+        let intake = self.file_intake(session, proofs)?;
+        let round = session.begin_file_fetch(
+            objects,
+            handle,
+            id,
+            intake,
+            self.channel.owner.observation(),
+            index,
+        )?;
+        Ok(FileBodyFetch {
+            driver: FetchDriver::new(self),
+            round,
         })
     }
 }
 
-impl<'c, 'k> BodyFetch<'c, 'k> {
+impl BodyFetch<'_, '_> {
     pub fn target(&self) -> ResourceRef {
         self.round.target()
     }
@@ -94,129 +115,38 @@ impl<'c, 'k> BodyFetch<'c, 'k> {
         self.round.version()
     }
 
-    /// At most one original service step or one decoded input. Publication
-    /// failure retains the original pending bytes and transfer for retry.
-    /// Cache arrival can supersede a planned exchange without waiting on it.
+    /// At most one original service step or decoded input. Publication failure
+    /// retains its pending bytes; cache arrival can supersede network work.
     pub fn advance<R: Repository>(
         &mut self,
         session: &mut ResourceSession<R>,
         objects: &mut impl ObjectRepository,
         entropy: &mut impl EntropySource,
     ) -> Result<BodyFetchProgress, TransportError> {
-        let owner = self
-            .client
-            .as_ref()
-            .ok_or(TransportError::Finished)?
-            .channel
-            .owner;
-        let connection = owner.observation();
-        session.check_replica_body_round(objects, connection, &self.round)?;
-        let phase = std::mem::replace(&mut self.phase, Phase::Local);
-        match phase {
-            Phase::Response {
-                expected,
-                response: ReplicaBodyResponse::Object(object),
-            } => {
-                let id = object.id();
-                if id != expected {
-                    self.phase = Phase::Network(expected);
-                    return Ok(BodyFetchProgress::Discarded(id));
-                }
-                if let Err(error) =
-                    session.supply_replica_body(connection, &mut self.round, expected, *object)
-                {
-                    self.fail();
-                    return Err(error.into());
-                }
-                return Ok(BodyFetchProgress::Staged(id));
-            }
-            Phase::Response {
-                response: ReplicaBodyResponse::Complete,
-                ..
-            }
-            | Phase::Ended => self.phase = Phase::Ended,
-            Phase::Complete => {
-                self.phase = Phase::Complete;
-                return Ok(BodyFetchProgress::Complete);
-            }
-            Phase::Failed => {
-                self.phase = Phase::Failed;
-                return Err(TransportError::Finished);
-            }
-            Phase::Local | Phase::Network(_) | Phase::Waiting(_) => {}
-        }
-        match session.advance_replica_body(objects, connection, &mut self.round, entropy)? {
-            ReplicaBodyFetchStep::Retained(id) => {
-                self.transfer = None;
-                Ok(BodyFetchProgress::Retained(id))
-            }
-            ReplicaBodyFetchStep::Complete => {
-                self.transfer = None;
-                self.phase = Phase::Complete;
-                Ok(BodyFetchProgress::Complete)
-            }
-            ReplicaBodyFetchStep::Fetch(id) => {
-                if matches!(self.phase, Phase::Ended) {
-                    self.fail();
-                    return Err(TransportError::UnexpectedEnd);
-                }
-                if self.transfer.is_none() {
-                    self.transfer = session.claim_replica_body_transfer(connection, &self.round)?;
-                }
-                if self.transfer.is_some() {
-                    self.phase = Phase::Network(id);
-                    Ok(BodyFetchProgress::NeedsNetwork)
-                } else {
-                    self.phase = Phase::Waiting(
-                        session.wait_replica_body_transfer(connection, &self.round)?,
-                    );
-                    Ok(BodyFetchProgress::WaitingForShared)
-                }
-            }
-        }
+        self.driver
+            .advance(session, objects, &mut self.round, entropy)
     }
 
-    /// Only a round holding the existing shared-demand claim may issue Next.
-    /// No product-session or object-repository borrow crosses the await. A
-    /// cancelled/failed exchange cannot resume its half frame or old intake.
+    /// Owned network wait; no product-session or repository borrow crosses it.
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        let Phase::Network(expected) = self.phase else {
-            return Err(TransportError::WrongProtocol);
-        };
-        if !self
-            .transfer
-            .as_ref()
-            .is_some_and(|transfer| transfer.object_id() == expected && transfer.is_needed())
-        {
-            return Err(TransportError::WrongProtocol);
-        }
-        let client = self.client.take().ok_or(TransportError::Finished)?;
-        let (client, response) = client.next().await?;
-        self.client = Some(client);
-        self.phase = Phase::Response { expected, response };
+        self.driver = self.driver.exchange().await?;
         Ok(self)
     }
 
-    /// Await only a disposable shared-work notification, with no session or
-    /// repository borrow. It claims no transfer and accepts no data; advance
-    /// must recheck the original qualification and authenticate the cache.
-    /// Cancellation drops this round, never another consumer's transfer.
+    /// Waking only asks the original round to recheck and authenticate cache.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
-            return Err(TransportError::WrongProtocol);
-        };
-        wait.await;
+        self.driver = self.driver.wait_for_shared().await?;
         Ok(self)
     }
 
     /// Only the original receiver round can establish selected completion.
-    /// Ending the network stream adds no remote durability or protection claim.
+    /// Ending the stream adds no remote durability or protection claim.
     pub fn finish<R: Repository>(
         self,
         session: &mut ResourceSession<R>,
         objects: &impl ObjectRepository,
     ) -> Result<(), TransportError> {
-        let client = self.client.ok_or(TransportError::Finished)?;
+        let client = self.driver.into_client()?;
         session.finish_replica_body_fetch(
             objects,
             client.channel.owner.observation(),
@@ -232,10 +162,54 @@ impl<'c, 'k> BodyFetch<'c, 'k> {
         session.cancel_replica_body_fetch(self.round)?;
         Ok(())
     }
+}
 
-    fn fail(&mut self) {
-        self.client = None;
-        self.transfer = None;
-        self.phase = Phase::Failed;
+impl FileBodyFetch<'_, '_> {
+    pub fn id(&self) -> FileFetchId {
+        self.round.id()
+    }
+    pub fn target(&self) -> ResourceRef {
+        self.round.round().target()
+    }
+    pub fn version(&self) -> FactId {
+        self.round.round().version()
+    }
+
+    /// Identical bounded receiver step; this does not end the durable intent.
+    pub fn advance<R: Repository>(
+        &mut self,
+        session: &mut ResourceSession<R>,
+        objects: &mut impl ObjectRepository,
+        entropy: &mut impl EntropySource,
+    ) -> Result<BodyFetchProgress, TransportError> {
+        self.driver
+            .advance(session, objects, self.round.round_mut(), entropy)
+    }
+
+    pub async fn exchange(mut self) -> Result<Self, TransportError> {
+        self.driver = self.driver.exchange().await?;
+        Ok(self)
+    }
+
+    pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
+        self.driver = self.driver.wait_for_shared().await?;
+        Ok(self)
+    }
+
+    /// End this stream before committing a local historical result. A failed
+    /// FIN leaves the intent pending; neither FIN nor the peer's Complete is
+    /// acquisition evidence. Original current qualification and body validation
+    /// still run after FIN, through the sole service completion transaction.
+    pub fn finish<R: Repository>(
+        self,
+        session: &mut ResourceSession<R>,
+        objects: &impl ObjectRepository,
+        handle: &LocalWorkHandle,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileFetchStatus, TransportError> {
+        let client = self.driver.into_client()?;
+        let owner = client.channel.owner;
+        client.finish()?;
+        Ok(session.finish_file_fetch(objects, handle, owner.observation(), self.round, entropy)?)
     }
 }

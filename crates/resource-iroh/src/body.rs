@@ -14,7 +14,7 @@ use crate::resource::Channel;
 use crate::{DeviceConnection, TransportError};
 
 mod fetch;
-pub use fetch::{BodyFetch, BodyFetchProgress};
+pub use fetch::{BodyFetch, BodyFetchProgress, FileBodyFetch};
 
 /// Local receive policy and an untrusted file selection, not a file intake.
 #[must_use]
