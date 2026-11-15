@@ -590,12 +590,34 @@ impl Replay {
             "replica incoming diff at line {line}",
         );
         let fact = &case.facts[version(self.scenario)];
-        2 + match self.kernel.check_replica_candidate(
-            &intake,
-            connection,
-            fact.id(),
-            fact.original(),
-        ) {
+        let candidate =
+            self.kernel
+                .check_replica_candidate(&intake, connection, fact.id(), fact.original());
+        let proofs = case.proofs(self, 0);
+        let local = self.kernel.open_file_read(
+            &self.caller,
+            FileReadRequest {
+                target: intake.target(),
+                version: fact.id(),
+                proofs: &proofs,
+            },
+        );
+        let body = self
+            .kernel
+            .open_replica_file_intake(intake, connection, fact.id(), &proofs);
+        assert_eq!(
+            local.is_ok(),
+            body.is_ok(),
+            "replica receiving file gate at line {line}"
+        );
+        if let Ok(local) = local {
+            assert_eq!(
+                self.kernel
+                    .replica_file_intake_content(&body.unwrap(), connection),
+                Ok(&self.kernel.read_file_version(&local).unwrap().content)
+            );
+        }
+        2 + match candidate {
             Ok(status) => {
                 assert_eq!(status, ReplicaCandidateStatus::Retained);
                 1

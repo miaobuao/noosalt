@@ -31,6 +31,8 @@ mod body;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "replication/conformance.rs"]
 mod conformance;
+#[path = "replication/fetch.rs"]
+mod fetch;
 #[path = "replication/inventory.rs"]
 mod inventory;
 #[cfg(not(target_arch = "wasm32"))]
@@ -48,6 +50,7 @@ struct Audit {
     reads: Rc<Cell<usize>>,
     commits: Rc<Cell<usize>>,
     on_read: ReadCallback,
+    on_commit: ReadCallback,
 }
 
 struct AuditedRepository<R = TestRepository> {
@@ -70,7 +73,11 @@ impl<R: Repository> Repository for AuditedRepository<R> {
 
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
         self.audit.commits.set(self.audit.commits.get() + 1);
-        self.inner.commit(transaction)
+        let result = self.inner.commit(transaction);
+        if let Some(callback) = self.audit.on_commit.borrow_mut().take() {
+            callback();
+        }
+        result
     }
 }
 

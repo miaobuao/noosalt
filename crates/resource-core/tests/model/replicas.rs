@@ -40,6 +40,51 @@ fn setup_members(alice: &Actor, bob: &Actor) -> (Kernel, ManagementSigningKey) {
     (kernel, manager)
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn body_receiving_requires_the_local_members_source_not_the_forwarders_source() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, manager) = setup_ready(&[&alice, &bob]);
+    let old = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&old).unwrap();
+    let add = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Viewer),
+        },
+        vec![old.id()],
+        0x60,
+    );
+    apply_sealed_domain(&mut kernel, &add, &seal_facts(&[&old]));
+    make_ready(&mut kernel, &alice, &manager, vec![old.id()]);
+    let (connection, session) = device_session(&kernel, &bob, &alice, &mut Entropy(0x90)).unwrap();
+    let view = kernel
+        .open_replica_view(&session, &connection, TARGET, &[])
+        .unwrap();
+    let sending = kernel
+        .open_replica_file_view(view, &connection, old.id())
+        .unwrap();
+    assert_eq!(
+        kernel
+            .replica_file_content(&sending, &connection)
+            .unwrap()
+            .root_id(),
+        file_version(&old).content.root_id()
+    );
+    let intake = kernel
+        .open_replica_intake(&session, &connection, TARGET)
+        .unwrap();
+    assert!(matches!(
+        kernel.open_replica_file_intake(intake, &connection, old.id(), &[]),
+        Err(RuleError::NotAuthorized)
+    ));
+}
+
 fn assert_closed(
     kernel: &Kernel,
     view: &ReplicaView,

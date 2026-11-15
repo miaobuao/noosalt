@@ -1,0 +1,264 @@
+use resource_core::objects::{FileBodyTraversal, ObjectError};
+use resource_core::replication::AuthenticatedConnection;
+use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
+use resource_core::{ReplicaFileIntake, RuleError};
+use resource_crypto::{DomainIndexKey, EntropySource};
+use resource_types::cipher::CipherObjectV1;
+use resource_types::{FactId, ObjectId, ResourceRef};
+
+use crate::{IntentError, ResourceSession};
+
+/// One receiver-qualified file traversal. At most one authenticated ciphertext
+/// waits in memory for ordinary object publication and its original index
+/// transaction. This is not a durable task, saved file or backup receipt.
+/// Cancel/finish explicitly; dropping retains an acquired lease until recovery.
+///
+/// ```compile_fail
+/// use resource_service::ReplicaBodyRound;
+/// fn copy<'a>(round: &ReplicaBodyRound<'a>) -> ReplicaBodyRound<'a> { round.clone() }
+/// ```
+#[must_use = "finish or cancel the round to release its runtime lease"]
+pub struct ReplicaBodyRound<'a> {
+    intake: ReplicaFileIntake,
+    traversal: FileBodyTraversal<'a>,
+    lease: Option<ObjectLease>,
+    requested: Option<ObjectId>,
+    pending: Option<CipherObjectV1>,
+    retained: Option<ObjectId>,
+}
+
+impl ReplicaBodyRound<'_> {
+    pub fn target(&self) -> ResourceRef {
+        self.intake.target()
+    }
+
+    pub fn version(&self) -> FactId {
+        self.intake.version()
+    }
+}
+
+/// One scheduler step reads one cached object or publishes one supplied object.
+/// Retained acknowledges only that object. Complete means this runtime round
+/// traversed the body under a collection lease, not durable saving/protection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ReplicaBodyFetchStep {
+    Fetch(ObjectId),
+    Retained(ObjectId),
+    Complete,
+}
+
+/// WaitingPublication is authenticated ciphertext in disposable memory, never
+/// a durable acknowledgement. Only the most recent retained response retries
+/// idempotently; older or unsolicited responses are rejected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ReplicaBodyInput {
+    WaitingPublication,
+    Retained,
+}
+
+impl<R: Repository> ResourceSession<R> {
+    pub fn begin_replica_body<'a>(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        intake: ReplicaFileIntake,
+        connection: &AuthenticatedConnection,
+        index: &'a DomainIndexKey,
+    ) -> Result<ReplicaBodyRound<'a>, IntentError> {
+        let kernel = self.kernel()?;
+        let content = kernel.replica_file_intake_content(&intake, connection)?;
+        kernel.check_domain_index_key(intake.target().domain, index)?;
+        let root = content.root_id();
+        let traversal = FileBodyTraversal::new(content.clone().into_root(), index)?;
+        self.check_object_repository(objects)?;
+        if self.retention()?.object_state(root) == ObjectState::Deleting {
+            return Err(RetentionError::ObjectDeleting(root).into());
+        }
+        let recovered = objects.recover();
+        self.kernel()?
+            .replica_file_intake_content(&intake, connection)?;
+        recovered?;
+        let mut round = ReplicaBodyRound {
+            intake,
+            traversal,
+            lease: None,
+            requested: None,
+            pending: None,
+            retained: None,
+        };
+        self.lease_replica_body(&mut round, connection)?;
+        Ok(round)
+    }
+
+    /// Staged bytes cannot be mistaken for a completed traversal. Publication
+    /// rechecks qualification across object recovery, publication and the
+    /// original retention transaction; an uncertain result requires recovery.
+    pub fn advance_replica_body(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        round: &mut ReplicaBodyRound<'_>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaBodyFetchStep, IntentError> {
+        self.check_replica_body_round(objects, connection, round)?;
+        self.lease_replica_body(round, connection)?;
+        if let Some(object) = &round.pending {
+            let id = self.cache_replica_body_object(
+                objects,
+                &round.intake,
+                connection,
+                object,
+                entropy,
+            )?;
+            // A missing root cannot be leased before its first publication.
+            // No collection can interleave with this mutable session step.
+            self.lease_replica_body(round, connection)?;
+            round.pending = None;
+            round.requested = None;
+            round.retained = Some(id);
+            return Ok(ReplicaBodyFetchStep::Retained(id));
+        }
+        let Some(binding) = round.traversal.next_object() else {
+            if round.lease.is_none() {
+                return Err(ObjectError::IncompleteValidation.into());
+            }
+            return Ok(ReplicaBodyFetchStep::Complete);
+        };
+        let id = binding.object_id;
+        match self.retention()?.object_state(id) {
+            ObjectState::Deleting => return Err(RetentionError::ObjectDeleting(id).into()),
+            ObjectState::Present => {
+                let object = self.read_indexed_object(objects, id);
+                self.check_replica_body_round(objects, connection, round)?;
+                match object {
+                    Ok(object) => {
+                        round.traversal.supply(&object)?;
+                        self.check_replica_body_round(objects, connection, round)?;
+                        round.requested = None;
+                        round.retained = Some(id);
+                        return Ok(ReplicaBodyFetchStep::Retained(id));
+                    }
+                    Err(IntentError::MissingFileObject(_)) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            ObjectState::Missing => {}
+        }
+        round.requested = Some(id);
+        Ok(ReplicaBodyFetchStep::Fetch(id))
+    }
+
+    /// Take ownership of one ciphertext frame and authenticate only the exact
+    /// requested context before any storage IO, without copying a chunk buffer.
+    /// Validation may advance the private walker, but pending publication
+    /// fences all further requests, retention receipts and completion.
+    pub fn supply_replica_body(
+        &self,
+        connection: &AuthenticatedConnection,
+        round: &mut ReplicaBodyRound<'_>,
+        expected: ObjectId,
+        object: CipherObjectV1,
+    ) -> Result<ReplicaBodyInput, IntentError> {
+        self.check_replica_body_intake(connection, round)?;
+        if object.id() != expected {
+            return Err(RuleError::WrongScope.into());
+        }
+        if round.pending.is_some() {
+            return if round.requested == Some(expected) {
+                Ok(ReplicaBodyInput::WaitingPublication)
+            } else if round.retained == Some(expected) {
+                Ok(ReplicaBodyInput::Retained)
+            } else {
+                Err(RuleError::WrongScope.into())
+            };
+        }
+        if round.requested == Some(expected) {
+            round.traversal.supply(&object)?;
+            self.check_replica_body_intake(connection, round)?;
+            round.pending = Some(object);
+            return Ok(ReplicaBodyInput::WaitingPublication);
+        }
+        if round.retained == Some(expected) {
+            return Ok(ReplicaBodyInput::Retained);
+        }
+        Err(RuleError::WrongScope.into())
+    }
+
+    pub fn finish_replica_body_fetch(
+        &mut self,
+        objects: &impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        round: ReplicaBodyRound<'_>,
+    ) -> Result<(), IntentError> {
+        let result = self
+            .check_replica_body_round(objects, connection, &round)
+            .and_then(|()| {
+                if round.pending.is_some() || round.requested.is_some() || round.lease.is_none() {
+                    return Err(ObjectError::IncompleteValidation.into());
+                }
+                round
+                    .traversal
+                    .finish()
+                    .map(|_| ())
+                    .map_err(IntentError::from)
+            });
+        let released = match round.lease {
+            Some(lease) => self.release_object_lease(lease),
+            None => Ok(()),
+        };
+        result.and(released)
+    }
+
+    pub fn cancel_replica_body_fetch(
+        &mut self,
+        round: ReplicaBodyRound<'_>,
+    ) -> Result<(), IntentError> {
+        self.kernel()?;
+        match round.lease {
+            Some(lease) => self.release_object_lease(lease),
+            None => Ok(()),
+        }
+    }
+
+    fn check_replica_body_intake(
+        &self,
+        connection: &AuthenticatedConnection,
+        round: &ReplicaBodyRound<'_>,
+    ) -> Result<(), IntentError> {
+        self.kernel()?
+            .replica_file_intake_content(&round.intake, connection)?;
+        if let Some(lease) = &round.lease {
+            self.retention()?.check_lease(lease)?;
+        }
+        Ok(())
+    }
+
+    fn check_replica_body_round(
+        &self,
+        objects: &impl ObjectRepository,
+        connection: &AuthenticatedConnection,
+        round: &ReplicaBodyRound<'_>,
+    ) -> Result<(), IntentError> {
+        self.check_replica_body_intake(connection, round)?;
+        self.check_object_repository(objects)
+    }
+
+    fn lease_replica_body(
+        &mut self,
+        round: &mut ReplicaBodyRound<'_>,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), IntentError> {
+        if round.lease.is_none() {
+            let root = self
+                .kernel()?
+                .replica_file_intake_content(&round.intake, connection)?
+                .root_id();
+            if self.retention()?.object_state(root) != ObjectState::Missing {
+                round.lease = Some(self.acquire_replica_intake_lease(&round.intake, connection)?);
+            }
+        }
+        Ok(())
+    }
+}

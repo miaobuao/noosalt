@@ -5,7 +5,9 @@ use resource_core::retention::{
     CollectionPlan, DeletionTicket, ObjectDescriptor, ObjectLease, ObjectState, ProtectionRoot,
     Retention, RetentionError, RetentionTransition,
 };
-use resource_core::{FileReadHandle, PreparedAdmission, ReplicaFileView, RuleError};
+use resource_core::{
+    FileReadHandle, PreparedAdmission, ReplicaFileIntake, ReplicaFileView, RuleError,
+};
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{CanonicalSet, ObjectId, RetentionRootId};
@@ -112,6 +114,34 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.retention.acquire(content.root_id())?)
     }
 
+    pub(crate) fn acquire_replica_intake_lease(
+        &mut self,
+        intake: &ReplicaFileIntake,
+        connection: &AuthenticatedConnection,
+    ) -> Result<ObjectLease, IntentError> {
+        self.check_ready()?;
+        let content = self
+            .kernel
+            .replica_file_intake_content(intake, connection)?;
+        Ok(self.retention.acquire(content.root_id())?)
+    }
+
+    pub(crate) fn cache_replica_body_object(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        intake: &ReplicaFileIntake,
+        connection: &AuthenticatedConnection,
+        object: &CipherObjectV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ObjectId, IntentError> {
+        self.publish_ciphertext_checked(objects, object, false, entropy, |session| {
+            session
+                .kernel()?
+                .replica_file_intake_content(intake, connection)?;
+            Ok(())
+        })
+    }
+
     pub(crate) fn acquire_prepared_file_lease(
         &mut self,
         prepared: &PreparedAdmission,
@@ -216,7 +246,19 @@ impl<R: Repository> ResourceSession<R> {
         require_protection: bool,
         entropy: &mut impl EntropySource,
     ) -> Result<ObjectId, IntentError> {
+        self.publish_ciphertext_checked(objects, object, require_protection, entropy, |_| Ok(()))
+    }
+
+    fn publish_ciphertext_checked(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        object: &CipherObjectV1,
+        require_protection: bool,
+        entropy: &mut impl EntropySource,
+        check: impl Fn(&Self) -> Result<(), IntentError>,
+    ) -> Result<ObjectId, IntentError> {
         self.check_ready()?;
+        check(self)?;
         self.check_object_repository(objects)?;
         let descriptor = ObjectDescriptor::of(object)?;
         let id = descriptor.id();
@@ -224,11 +266,16 @@ impl<R: Repository> ResourceSession<R> {
         if require_protection && !self.retention.is_protected(id) {
             return Err(IntentError::UnprotectedObject);
         }
-        objects.recover()?;
-        if objects.publish(object)? != id {
+        let recovered = objects.recover();
+        check(self)?;
+        recovered?;
+        let published = objects.publish(object);
+        check(self)?;
+        if published? != id {
             return Err(RepositoryError::Corrupt.into());
         }
         self.apply_retention(RetentionTransition::RecordObject(descriptor), entropy)?;
+        check(self)?;
         Ok(id)
     }
 }

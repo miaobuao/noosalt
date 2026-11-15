@@ -2,8 +2,8 @@ use std::sync::Weak;
 
 use resource_types::{FactId, ResourceRef};
 
-use super::ReplicaView;
 use super::sessions::SessionGuard;
+use super::{ReplicaIntake, ReplicaView};
 use crate::files::FileContentRef;
 use crate::replication::AuthenticatedConnection;
 use crate::{FileReadHandle, Kernel, RuleError};
@@ -18,6 +18,29 @@ use crate::{FileReadHandle, Kernel, RuleError};
 pub struct ReplicaFileView {
     session: Weak<SessionGuard>,
     file: FileReadHandle,
+}
+
+/// A receiver's exact readable version, not the forwarding peer's source
+/// rights. Consuming a metadata intake cannot make undisclosed history or
+/// unavailable ciphertext eligible. This credential is runtime-only.
+///
+/// ```compile_fail
+/// use resource_core::ReplicaFileIntake;
+/// fn copy(intake: &ReplicaFileIntake) -> ReplicaFileIntake { intake.clone() }
+/// ```
+pub struct ReplicaFileIntake {
+    pub(super) intake: ReplicaIntake,
+    pub(super) file: FileReadHandle,
+}
+
+impl ReplicaFileIntake {
+    pub fn target(&self) -> ResourceRef {
+        self.file.target()
+    }
+
+    pub fn version(&self) -> FactId {
+        self.file.version()
+    }
 }
 
 impl ReplicaFileView {
@@ -64,5 +87,17 @@ impl Kernel {
         let session = view.session.upgrade().ok_or(RuleError::StaleGeneration)?;
         self.check_bound_device_session(&session, connection)?;
         Ok(&self.read_file_version(&view.file)?.content)
+    }
+
+    /// Private receiver-side context, including keys; never a wire response.
+    /// Both ordinary members and the local reader's original source rights
+    /// remain required. No body availability or persistence is established.
+    pub fn replica_file_intake_content(
+        &self,
+        intake: &ReplicaFileIntake,
+        connection: &AuthenticatedConnection,
+    ) -> Result<&FileContentRef, RuleError> {
+        self.check_replica_intake(&intake.intake, connection)?;
+        Ok(&self.read_file_version(&intake.file)?.content)
     }
 }

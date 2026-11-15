@@ -1,7 +1,9 @@
 use std::sync::{Arc, Weak};
 
-use resource_types::{CanonicalSet, FactId, ResourceRef};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceRef};
 
+use super::ReplicaFileIntake;
 use super::sessions::SessionGuard;
 use crate::files::SignedResourceFact;
 use crate::kernel::reading::ReadQualification;
@@ -38,6 +40,32 @@ pub enum ReplicaCandidateStatus {
 }
 
 impl Kernel {
+    /// Pin the receiving member's exact metadata version through the same
+    /// local ancestry and source-disclosure gate, without inventing a Caller
+    /// or treating the forwarding member's rights as the receiver's rights.
+    pub fn open_replica_file_intake(
+        &self,
+        intake: ReplicaIntake,
+        connection: &AuthenticatedConnection,
+        version: FactId,
+        proofs: &[(DomainControlId, ResourceSealProof)],
+    ) -> Result<ReplicaFileIntake, RuleError> {
+        self.check_replica_intake(&intake, connection)?;
+        let target = intake.target();
+        let read = self.open_subject_read(
+            intake.qualification.caller,
+            target.domain,
+            target.resource,
+            proofs,
+        )?;
+        let file = self
+            .pin_file_read(read, version)
+            .map_err(|_| RuleError::NotAuthorized)?;
+        let intake = ReplicaFileIntake { intake, file };
+        self.replica_file_intake_content(&intake, connection)?;
+        Ok(intake)
+    }
+
     /// Authenticate both current members without requiring the metadata which
     /// this intake is meant to fetch. No source, seal or output is granted.
     pub fn open_replica_intake(

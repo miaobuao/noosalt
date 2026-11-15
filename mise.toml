@@ -44,6 +44,7 @@ run = [
   "node verification/device-session/check.mjs",
   "node verification/replica-inventory/check.mjs",
   "node verification/replica-metadata/check.mjs",
+  "node verification/replica-body/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -54,4 +55,5 @@ run = [
   "node verification/device-session/check.mjs --mutations",
   "node verification/replica-inventory/check.mjs --mutations",
   "node verification/replica-metadata/check.mjs --mutations",
+  "node verification/replica-body/check.mjs --mutations",
 ]
