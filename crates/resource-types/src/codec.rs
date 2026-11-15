@@ -68,30 +68,78 @@ impl WireValue for SchemaVersion {
     }
 }
 
-#[derive(Default)]
 pub struct Encoder {
-    bytes: Vec<u8>,
+    output: EncoderOutput,
+}
+
+enum EncoderOutput {
+    Bytes(Vec<u8>),
+    // Keep ordinary encoders small; the hash state must not scale with input.
+    Hash(Box<blake3::Hasher>),
+}
+
+impl Default for Encoder {
+    fn default() -> Self {
+        Self {
+            output: EncoderOutput::Bytes(Vec::new()),
+        }
+    }
 }
 
 impl Encoder {
-    fn head(&mut self, major: u8, value: u64) {
-        let major = major << 5;
-        match value {
-            0..=23 => self.bytes.push(major | value as u8),
-            24..=0xff => self.bytes.extend_from_slice(&[major | 24, value as u8]),
-            0x100..=0xffff => {
-                self.bytes.push(major | 25);
-                self.bytes.extend_from_slice(&(value as u16).to_be_bytes());
+    pub(crate) fn hash(value: &impl WireValue, hasher: blake3::Hasher) -> blake3::Hash {
+        let mut encoder = Self {
+            output: EncoderOutput::Hash(Box::new(hasher)),
+        };
+        value.encode(&mut encoder);
+        match encoder.output {
+            EncoderOutput::Hash(hasher) => hasher.finalize(),
+            EncoderOutput::Bytes(_) => unreachable!("hash output is internal and immutable"),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        match &mut self.output {
+            EncoderOutput::Bytes(output) => {
+                #[cfg(test)]
+                tests::BUFFERED_BYTES.with(|count| count.set(count.get() + bytes.len()));
+                output.extend_from_slice(bytes);
             }
-            0x10000..=0xffffffff => {
-                self.bytes.push(major | 26);
-                self.bytes.extend_from_slice(&(value as u32).to_be_bytes());
-            }
-            _ => {
-                self.bytes.push(major | 27);
-                self.bytes.extend_from_slice(&value.to_be_bytes());
+            EncoderOutput::Hash(hasher) => {
+                hasher.update(bytes);
             }
         }
+    }
+
+    fn head(&mut self, major: u8, value: u64) {
+        let major = major << 5;
+        let mut bytes = [0; 9];
+        let length = match value {
+            0..=23 => {
+                bytes[0] = major | value as u8;
+                1
+            }
+            24..=0xff => {
+                bytes[..2].copy_from_slice(&[major | 24, value as u8]);
+                2
+            }
+            0x100..=0xffff => {
+                bytes[0] = major | 25;
+                bytes[1..3].copy_from_slice(&(value as u16).to_be_bytes());
+                3
+            }
+            0x10000..=0xffffffff => {
+                bytes[0] = major | 26;
+                bytes[1..5].copy_from_slice(&(value as u32).to_be_bytes());
+                5
+            }
+            _ => {
+                bytes[0] = major | 27;
+                bytes[1..].copy_from_slice(&value.to_be_bytes());
+                9
+            }
+        };
+        self.write(&bytes[..length]);
     }
 
     pub fn unsigned(&mut self, value: u64) {
@@ -112,26 +160,32 @@ impl Encoder {
 
     pub fn bytes(&mut self, bytes: &[u8]) {
         self.head(2, bytes.len() as u64);
-        self.bytes.extend_from_slice(bytes);
+        self.write(bytes);
     }
 
     pub fn text(&mut self, text: &str) {
         self.head(3, text.len() as u64);
-        self.bytes.extend_from_slice(text.as_bytes());
+        self.write(text.as_bytes());
     }
 
     pub fn boolean(&mut self, value: bool) {
-        self.bytes.push(if value { 0xf5 } else { 0xf4 });
+        self.write(&[if value { 0xf5 } else { 0xf4 }]);
     }
 
     pub fn null(&mut self) {
-        self.bytes.push(0xf6);
+        self.write(&[0xf6]);
     }
 
     pub fn into_bytes(self) -> Vec<u8> {
-        self.bytes
+        match self.output {
+            EncoderOutput::Bytes(bytes) => bytes,
+            EncoderOutput::Hash(_) => unreachable!("hash output is internal"),
+        }
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 pub struct Decoder<'a> {
     remaining: &'a [u8],

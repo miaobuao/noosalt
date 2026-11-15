@@ -140,7 +140,7 @@ impl CipherObjectV1 {
     }
 
     pub fn id(&self) -> ObjectId {
-        ObjectId::for_stored_object(&self.to_canonical_bytes())
+        ObjectId::for_stored_value(self)
     }
 }
 

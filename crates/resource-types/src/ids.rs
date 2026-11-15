@@ -103,11 +103,20 @@ impl LocalBootstrapPlanId {
 }
 
 impl ObjectId {
-    pub fn for_stored_object(canonical_stored_object: &[u8]) -> Self {
+    fn stored_object_hasher() -> blake3::Hasher {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-object-v1");
+        hasher
+    }
+
+    pub fn for_stored_object(canonical_stored_object: &[u8]) -> Self {
+        let mut hasher = Self::stored_object_hasher();
         hasher.update(canonical_stored_object);
         Self(*hasher.finalize().as_bytes())
+    }
+
+    pub(crate) fn for_stored_value(value: &impl WireValue) -> Self {
+        Self(*Encoder::hash(value, Self::stored_object_hasher()).as_bytes())
     }
 }
 

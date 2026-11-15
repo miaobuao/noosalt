@@ -129,7 +129,7 @@ pub struct SignedFactEnvelopeV1 {
 
 impl SignedFactEnvelopeV1 {
     pub fn id(&self) -> FactId {
-        FactId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+        FactId::from_object_id(ObjectId::for_stored_value(self))
     }
 }
 
