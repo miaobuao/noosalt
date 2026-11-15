@@ -34,7 +34,7 @@ fn large_scope_reads_share_one_marker_and_identity_updates_visit_only_dependents
         .collect();
     let current = index.revision(shared).unwrap();
     assert!(outputs.iter().all(|revision| revision == current));
-    assert_eq!(Arc::strong_count(&current.0), 10_002);
+    assert_eq!(current.strong_count(), 10_002);
     assert_eq!(
         index.affected(user(4)).collect::<Vec<_>>(),
         [shared, overlap]

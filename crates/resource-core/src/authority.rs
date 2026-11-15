@@ -521,6 +521,9 @@ impl Authority {
     pub fn generation(&self) -> u64 {
         self.journal.generation()
     }
+    pub(crate) fn revision(&self) -> &crate::lifetime::Revision {
+        self.journal.revision()
+    }
     pub(crate) fn management_suspended(&self) -> bool {
         self.management_suspended
     }

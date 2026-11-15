@@ -11,6 +11,8 @@ use resource_types::*;
 
 use super::support::*;
 
+#[path = "replicas/invalidation.rs"]
+mod invalidation;
 #[path = "replicas/inventory.rs"]
 mod inventory;
 

@@ -5,9 +5,8 @@ use std::sync::{Arc, Weak};
 use resource_types::EndpointId;
 use resource_types::replication::SessionRole;
 
-mod closed;
-use closed::Closure;
-pub use closed::ConnectionClosed;
+pub use crate::lifetime::Invalidated as ConnectionClosed;
+use crate::lifetime::{Invalidated, Lifetime};
 
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///
@@ -30,7 +29,7 @@ pub(crate) struct ConnectionBinding {
     pub local: EndpointId,
     pub peer: EndpointId,
     pub role: SessionRole,
-    closure: Closure,
+    pub(crate) closure: Lifetime,
 }
 
 impl ConnectionBinding {
@@ -73,7 +72,7 @@ impl AuthenticatedConnection {
                 local,
                 peer,
                 role,
-                closure: Closure::default(),
+                closure: Lifetime::default(),
             })),
         }
     }
@@ -96,12 +95,10 @@ impl AuthenticatedConnection {
     /// holds no connection or kernel borrow and grants no access. Readiness
     /// stays latched; dropping the future unregisters only this notification.
     pub fn closed(&self) -> ConnectionClosed {
-        ConnectionClosed::new(
-            self.binding
-                .as_ref()
-                .map(Arc::downgrade)
-                .unwrap_or_default(),
-        )
+        self.binding
+            .as_ref()
+            .map(|binding| binding.closure.closed())
+            .unwrap_or_else(Invalidated::expired)
     }
 
     pub fn close(&mut self) {

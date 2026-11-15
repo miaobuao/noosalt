@@ -3,6 +3,9 @@ use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataScope};
 
 use super::*;
 
+#[path = "metadata/invalidated.rs"]
+mod invalidated;
+
 async fn open_metadata<'c>(
     links: [&'c DeviceConnection; 2],
     sender: &Session,

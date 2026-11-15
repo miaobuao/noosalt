@@ -13,6 +13,7 @@ pub mod identity;
 mod journal;
 mod kernel;
 pub mod keys;
+mod lifetime;
 pub mod objects;
 pub mod replication;
 pub mod repository;
@@ -27,7 +28,7 @@ pub use kernel::{
     HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
     PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
     ReadHandle, ReplicaCandidateStatus, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
-    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView,
-    WorkDisposition,
+    ReplicaInvalidated, ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
+    ReplicaView, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

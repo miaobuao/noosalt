@@ -11,7 +11,7 @@ mod sessions;
 use sessions::SessionGuard;
 pub use sessions::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
 mod intake;
-pub use intake::{ReplicaCandidateStatus, ReplicaIntake};
+pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;
 pub use inventory::{ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot};
 mod body;

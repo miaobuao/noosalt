@@ -4,6 +4,7 @@ use resource_types::ObjectId;
 
 use crate::RuleError;
 use crate::control::next;
+use crate::lifetime::{Lifetime, Revision};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlStatus {
@@ -23,6 +24,7 @@ pub(crate) struct Journal<S> {
     entries: BTreeMap<ObjectId, Entry<S>>,
     heads: BTreeSet<ObjectId>,
     generation: u64,
+    lifetime: Lifetime,
 }
 
 impl<S> Journal<S> {
@@ -39,6 +41,7 @@ impl<S> Journal<S> {
             )]),
             heads: BTreeSet::from([id]),
             generation: 0,
+            lifetime: Lifetime::default(),
         }
     }
 
@@ -51,8 +54,12 @@ impl<S> Journal<S> {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    pub(crate) fn revision(&self) -> &Revision {
+        self.lifetime.revision()
+    }
     pub fn invalidate(&mut self) -> Result<(), RuleError> {
         self.generation = next(self.generation)?;
+        self.lifetime = Lifetime::default();
         Ok(())
     }
 
@@ -110,6 +117,7 @@ impl<S> Journal<S> {
             },
         );
         self.generation = generation;
+        self.lifetime = Lifetime::default();
         Ok(())
     }
 
@@ -120,6 +128,7 @@ impl<S> Journal<S> {
         let generation = next(self.generation)?;
         self.entries.get_mut(&id).unwrap().ready = true;
         self.generation = generation;
+        self.lifetime = Lifetime::default();
         Ok(())
     }
 

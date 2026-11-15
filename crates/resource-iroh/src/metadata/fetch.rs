@@ -1,5 +1,5 @@
 use resource_core::repository::Repository;
-use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot};
+use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot, RuleError};
 use resource_crypto::EntropySource;
 use resource_service::{
     ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
@@ -238,11 +238,22 @@ impl<'c> MetadataFetch<'c> {
 
     /// No session borrow crosses the wait. Consuming the owner makes errors
     /// and half-frame cancellation terminal for this stream, not the journal.
+    /// Facts also stop when their original intake is invalidated. Inventory
+    /// snapshots have a separate barrier, not this intake's lifetime.
     pub async fn exchange(self) -> Result<Self, TransportError> {
         let Phase::Network(request) = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
-        let (client, response) = self.client.exchange(request).await?;
+        let exchange = self.client.exchange(request);
+        let (client, response) = if let Some(Work::Facts(round)) = &self.work {
+            tokio::select! {
+                biased;
+                () = round.invalidated() => return Err(RuleError::StaleGeneration.into()),
+                result = exchange => result?,
+            }
+        } else {
+            exchange.await?
+        };
         Ok(Self {
             client,
             work: self.work,

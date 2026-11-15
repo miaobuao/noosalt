@@ -21,6 +21,8 @@ EXTENDS Integers, FiniteSets, Sequences
  Rust replay derives initial and renewed head seeds from one persistent file
  wish and checks that metadata completion never ends it. That static binding
  is not a model of arbitrary private tasks or combined body/network scheduling.
+ It also observes original kernel-scope invalidation without changing this
+ projection. Service IO barriers and arbitrary executor scheduling are separate.
 
  The bounded workload permits one interruption, not an implementation limit.
  Fair valid delivery and local recovery guarantee metadata completion, never

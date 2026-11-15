@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use resource_core::files::SignedResourceFact;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
-use resource_core::{ReplicaCandidateStatus, ReplicaIntake, RuleError};
+use resource_core::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated, RuleError};
 use resource_crypto::EntropySource;
 use resource_types::{CanonicalSet, FactId, ResourceRef};
 
@@ -45,6 +45,12 @@ struct PendingOriginal {
 impl ReplicaMetadataRound {
     pub fn target(&self) -> ResourceRef {
         self.intake.target()
+    }
+
+    /// Original kernel-scope invalidation, not progress or storage readiness.
+    /// Dropping this wait does not cancel the round or its persistent wish.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.intake.invalidated()
     }
 }
 

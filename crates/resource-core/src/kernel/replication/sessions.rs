@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use resource_crypto::{
@@ -9,6 +8,7 @@ use resource_types::replication::{
 };
 use resource_types::{Ed25519Signature, ProtocolProfileId};
 
+use crate::lifetime::Lifetime;
 use crate::replication::{AuthenticatedConnection, ConnectionBinding};
 use crate::{Caller, Kernel, RuleError, Subject};
 
@@ -19,8 +19,8 @@ pub(super) struct SessionGuard {
     peer: Subject,
     profile: ProtocolProfileId,
     identities: [u64; 2],
-    connection: Weak<ConnectionBinding>,
-    open: AtomicBool,
+    pub(super) connection: Weak<ConnectionBinding>,
+    pub(super) lifetime: Lifetime,
 }
 
 impl SessionGuard {
@@ -73,7 +73,7 @@ impl DeviceSession {
 
     /// Stop all views issued from this session without closing the transport.
     pub fn close(&mut self) {
-        self.guard.open.store(false, Ordering::Release);
+        self.guard.lifetime.close();
     }
 
     pub(super) fn local_subject(&self) -> Subject {
@@ -131,7 +131,7 @@ impl Kernel {
                 profile,
                 identities: self.session_identities(caller.subject, peer)?,
                 connection: Arc::downgrade(binding),
-                open: AtomicBool::new(true),
+                lifetime: Lifetime::default(),
             },
             hello: DeviceSessionHello {
                 profile,
@@ -254,7 +254,7 @@ impl Kernel {
             .connection
             .upgrade()
             .ok_or(RuleError::StaleGeneration)?;
-        if !guard.open.load(Ordering::Acquire)
+        if !guard.lifetime.is_open()
             || !binding.is_open()
             || self.session_identities(guard.local, guard.peer)? != guard.identities
         {

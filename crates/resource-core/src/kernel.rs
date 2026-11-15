@@ -13,6 +13,7 @@ use crate::files::{
     OpenedResourceFact, ResourceHistory, ResourceHistoryBasis, ValidatedResourceFact,
 };
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
+use crate::lifetime::Lifetime;
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
 mod keys;
@@ -36,7 +37,7 @@ mod scopes;
 mod seals;
 pub use replication::{
     DeviceSession, DeviceSessionStart, PendingDeviceSession, ReplicaCandidateStatus,
-    ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInventoryCursor,
+    ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryCursor,
     ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView,
 };
 use scopes::{IdentityRevision, ScopeDependencies};
@@ -87,6 +88,7 @@ pub struct Kernel {
     instance: [u8; 32],
     lock_generation: u64,
     locked: bool,
+    lifetime: Lifetime,
 }
 
 impl Kernel {
@@ -104,6 +106,7 @@ impl Kernel {
             instance,
             lock_generation: 0,
             locked: false,
+            lifetime: Lifetime::default(),
         })
     }
 
@@ -149,6 +152,7 @@ impl Kernel {
 
     pub fn lock(&mut self) -> Result<(), RuleError> {
         self.locked = true;
+        self.lifetime.close();
         self.lock_generation = next(self.lock_generation)?;
         Ok(())
     }
@@ -161,6 +165,7 @@ impl Kernel {
         self.prove_local_subject(subject, signer)?;
         self.lock_generation = next(self.lock_generation)?;
         self.locked = false;
+        self.lifetime = Lifetime::default();
         Ok(Caller {
             subject,
             instance: self.instance,

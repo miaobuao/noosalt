@@ -3,8 +3,11 @@
 // Initial and renewed rounds derive the same head from one persistent file
 // wish; metadata progress must never end or rewrite that independent workflow.
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Waker};
 
-use resource_core::ReplicaView;
+use resource_core::{ReplicaInvalidated, ReplicaView};
 use resource_service::{
     FileFetchIntent, FileFetchPhase, ReplicaBodySelection, ReplicaMetadataInput,
     ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
@@ -145,7 +148,8 @@ struct Replay {
     precise: ReplicaView,
     observer: ReplicaIntake,
     round: ReplicaMetadataRound,
-    old: Option<(ReplicaMetadataRound, Link)>,
+    invalidated: ReplicaInvalidated,
+    old: Option<(ReplicaMetadataRound, Link, ReplicaInvalidated)>,
     caller: resource_core::Caller,
     asked: BTreeSet<usize>,
     waiting: BTreeSet<usize>,
@@ -201,6 +205,7 @@ impl Replay {
         };
         let observer = intake();
         let round = begin_wish_round(&receiver, intake(), &link, fixtures);
+        let invalidated = round.invalidated();
         let caller = fixtures.actors[1].caller(receiver.kernel().unwrap());
         audit.reads.set(0);
         audit.commits.set(0);
@@ -215,6 +220,7 @@ impl Replay {
             precise,
             observer,
             round,
+            invalidated,
             old: None,
             caller,
             asked: BTreeSet::new(),
@@ -420,9 +426,11 @@ impl Replay {
                 };
                 let observer = intake();
                 let round = begin_wish_round(&self.receiver, intake(), &link, fixtures);
+                let invalidated = round.invalidated();
                 self.old = Some((
                     std::mem::replace(&mut self.round, round),
                     std::mem::replace(&mut self.link, link),
+                    std::mem::replace(&mut self.invalidated, invalidated),
                 ));
                 self.source =
                     source::open(&fixtures.sender, &provider, target(), ResourceKind::File);
@@ -437,7 +445,7 @@ impl Replay {
                 5
             }
             8 => {
-                let (round, link) = self.old.as_mut().expect("missing old metadata round");
+                let (round, link, _) = self.old.as_mut().expect("missing old metadata round");
                 let error = if argument(event[1], 2) == 0 {
                     self.receiver
                         .advance_replica_metadata(round, &link.0, &mut NoEntropy)
@@ -485,7 +493,7 @@ impl Replay {
         );
     }
 
-    fn observation(&self, fixtures: &Fixtures) -> Observation {
+    fn observation(&mut self, fixtures: &Fixtures) -> Observation {
         let (present, live, blocked) = match self.receiver.kernel() {
             Ok(kernel) => (
                 fixtures.present(kernel, &self.caller),
@@ -498,6 +506,21 @@ impl Replay {
         let io = (self.audit.reads.get(), self.audit.commits.get());
         if !blocked {
             assert_pending_wish(&self.receiver, fixtures);
+            let mut cx = Context::from_waker(Waker::noop());
+            assert_eq!(
+                Pin::new(&mut self.invalidated).poll(&mut cx).is_ready(),
+                !live
+            );
+            if !live {
+                assert!(
+                    Pin::new(&mut self.observer.invalidated())
+                        .poll(&mut cx)
+                        .is_ready()
+                );
+            }
+            if let Some((_, _, invalidated)) = &mut self.old {
+                assert!(Pin::new(invalidated).poll(&mut cx).is_ready());
+            }
         }
         assert_eq!(
             self.receiver

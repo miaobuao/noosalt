@@ -1,19 +1,7 @@
 use std::sync::atomic::AtomicUsize;
 use std::task::Wake;
 
-use resource_types::EndpointId;
-use resource_types::replication::SessionRole;
-
-use super::super::AuthenticatedConnection;
 use super::*;
-
-fn connection() -> AuthenticatedConnection {
-    AuthenticatedConnection::new(
-        EndpointId::from_bytes([1; 32]),
-        EndpointId::from_bytes([2; 32]),
-        SessionRole::Initiator,
-    )
-}
 
 #[derive(Default)]
 struct Counter(AtomicUsize);
@@ -24,58 +12,58 @@ impl Wake for Counter {
     }
 }
 
-fn poll(closed: &mut ConnectionClosed, counter: &Arc<Counter>) -> Poll<()> {
+fn poll(closed: &mut Invalidated, counter: &Arc<Counter>) -> Poll<()> {
     Pin::new(closed).poll(&mut Context::from_waker(&Waker::from(counter.clone())))
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn close_latches_before_poll_replaces_wakers_and_cancelled_notifications_own_nothing() {
-    let connection = connection();
-    let mut first = connection.closed();
-    let mut unpolled = connection.closed();
-    let cancelled = connection.closed();
-    let binding = connection.binding.as_ref().unwrap();
+    let owner = Lifetime::default();
+    let mut first = owner.closed();
+    let mut unpolled = owner.closed();
+    let cancelled = owner.closed();
+    let binding = &owner.0.0;
     assert_eq!(Arc::strong_count(binding), 1);
-    assert_eq!(binding.closure.waiting.lock().unwrap().len(), 3);
+    assert_eq!(binding.waiting.lock().unwrap().len(), 3);
     drop(cancelled);
     assert!(
         binding.is_open(),
         "cancelling a notification closed its owner"
     );
-    assert_eq!(binding.closure.waiting.lock().unwrap().len(), 2);
+    assert_eq!(binding.waiting.lock().unwrap().len(), 2);
     let old = Arc::<Counter>::default();
     let current = Arc::<Counter>::default();
     assert!(poll(&mut first, &old).is_pending());
     assert!(poll(&mut first, &current).is_pending());
-    drop(connection.close_on_drop());
+    owner.close();
     assert_eq!(old.0.load(Ordering::Relaxed), 0);
     assert_eq!(current.0.load(Ordering::Relaxed), 1);
     assert!(poll(&mut first, &current).is_ready());
     assert!(poll(&mut unpolled, &current).is_ready());
-    let mut late = connection.closed();
+    let mut late = owner.closed();
     assert!(poll(&mut late, &current).is_ready());
-    assert!(binding.closure.waiting.lock().unwrap().is_empty());
-    drop(connection.close_on_drop());
+    assert!(binding.waiting.lock().unwrap().is_empty());
+    owner.close();
     assert_eq!(current.0.load(Ordering::Relaxed), 1);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn owner_drop_wakes_without_keeping_it_alive_or_affecting_a_fresh_connection() {
+fn owner_drop_wakes_without_keeping_it_alive_or_affecting_a_fresh_owner() {
     fn owned_send_future(_: &(impl Future<Output = ()> + Send + 'static)) {}
 
-    let original = connection();
+    let original = Lifetime::default();
     let mut old = original.closed();
     owned_send_future(&old);
-    let binding = old.binding.clone();
+    let binding = old.state.clone();
     let counter = Arc::<Counter>::default();
     assert!(poll(&mut old, &counter).is_pending());
     drop(original);
     assert!(binding.upgrade().is_none());
     assert_eq!(counter.0.load(Ordering::Relaxed), 1);
     assert!(poll(&mut old, &counter).is_ready());
-    let mut fresh = connection();
+    let fresh = Lifetime::default();
     let mut current = fresh.closed();
     assert!(poll(&mut current, &counter).is_pending());
     drop(old);
@@ -91,14 +79,14 @@ fn owner_drop_wakes_without_keeping_it_alive_or_affecting_a_fresh_connection() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn waker_replacement_wake_and_cancellation_callbacks_run_outside_internal_locks() {
     struct Reentrant {
-        binding: Weak<ConnectionBinding>,
+        binding: Weak<State>,
         notification: Weak<Notification>,
         calls: Arc<AtomicUsize>,
     }
     impl Reentrant {
         fn check_unlocked(&self) {
             if let Some(binding) = self.binding.upgrade() {
-                assert!(binding.closure.waiting.try_lock().is_ok());
+                assert!(binding.waiting.try_lock().is_ok());
             }
             if let Some(notification) = self.notification.upgrade() {
                 assert!(notification.0.try_lock().is_ok());
@@ -117,12 +105,12 @@ fn waker_replacement_wake_and_cancellation_callbacks_run_outside_internal_locks(
         }
     }
     for cancel in [false, true] {
-        let connection = connection();
-        let mut closed = connection.closed();
+        let owner = Lifetime::default();
+        let mut closed = owner.closed();
         let calls = Arc::<AtomicUsize>::default();
         let make_waker = || {
             Waker::from(Arc::new(Reentrant {
-                binding: closed.binding.clone(),
+                binding: closed.state.clone(),
                 notification: Arc::downgrade(&closed.notification),
                 calls: calls.clone(),
             }))
@@ -145,9 +133,9 @@ fn waker_replacement_wake_and_cancellation_callbacks_run_outside_internal_locks(
         if cancel {
             drop(closed);
             assert_eq!(calls.load(Ordering::Relaxed), 2);
-            assert!(connection.binding.as_ref().unwrap().is_open());
+            assert!(owner.is_open());
         } else {
-            drop(connection.close_on_drop());
+            owner.close();
             assert_eq!(calls.load(Ordering::Relaxed), 3);
         }
     }
@@ -155,16 +143,16 @@ fn waker_replacement_wake_and_cancellation_callbacks_run_outside_internal_locks(
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn concurrent_poll_and_watcher_cancellation_cannot_lose_the_close() {
-    let connection = connection();
-    let guard = connection.close_on_drop();
-    let mut closed = connection.closed();
+fn concurrent_poll_and_invalidation_cannot_lose_the_close() {
+    let owner = Lifetime::default();
+    let guard = &owner;
+    let mut closed = owner.closed();
     let counter = Arc::<Counter>::default();
     let barrier = std::sync::Barrier::new(2);
     let pending = std::thread::scope(|scope| {
         scope.spawn(|| {
             barrier.wait();
-            drop(guard);
+            guard.close();
         });
         barrier.wait();
         poll(&mut closed, &counter).is_pending()
@@ -173,4 +161,24 @@ fn concurrent_poll_and_watcher_cancellation_cannot_lose_the_close() {
         assert_eq!(counter.0.load(Ordering::Relaxed), 1);
     }
     assert!(poll(&mut closed, &counter).is_ready());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn snapshots_preserve_allocation_identity_but_never_delay_the_owners_invalidation() {
+    let owner = Lifetime::default();
+    let snapshot = owner.revision().clone();
+    let mut closed = snapshot.closed();
+    let counter = Arc::<Counter>::default();
+    assert!(poll(&mut closed, &counter).is_pending());
+    drop(owner);
+    assert_eq!(snapshot.strong_count(), 1);
+    assert_eq!(counter.0.load(Ordering::Relaxed), 1);
+    assert!(poll(&mut closed, &counter).is_ready());
+    assert!(poll(&mut snapshot.closed(), &counter).is_ready());
+    let fresh = Lifetime::default();
+    assert_ne!(&snapshot, fresh.revision());
+    drop(snapshot);
+    assert!(closed.state.upgrade().is_none());
+    assert!(fresh.is_open());
 }

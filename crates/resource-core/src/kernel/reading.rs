@@ -9,6 +9,7 @@ use crate::files::{
     DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistoryBasis,
     ValidatedResourcePath,
 };
+use crate::lifetime::{Invalidated, Revision};
 use crate::{RuleError, Subject};
 
 enum ReadBasis {
@@ -22,6 +23,18 @@ pub(super) struct ReadQualification {
     pub(super) domain: AccessDomainId,
     pub(super) resource: ResourceId,
     generations: Generations,
+    lifetime: Revision,
+    control: Revision,
+}
+
+impl ReadQualification {
+    pub(super) fn invalidations(&self) -> [Invalidated; 3] {
+        [
+            self.lifetime.closed(),
+            self.control.closed(),
+            self.generations.identities.closed(),
+        ]
+    }
 }
 
 /// Runtime qualification for one resource, not a persisted confirmation or a
@@ -129,6 +142,8 @@ impl Kernel {
             domain,
             resource,
             generations: self.generations(domain)?,
+            lifetime: self.lifetime.revision().clone(),
+            control: self.authority(domain)?.revision().clone(),
         })
     }
 

@@ -1,30 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use resource_types::{AccessDomainId, UserId};
 
-/// Runtime-only identity barrier. Live handles keep old allocations alive, so
-/// an invalidated marker cannot compare equal again through address reuse.
-#[derive(Clone, Debug)]
-pub(super) struct IdentityRevision(Arc<()>);
-
-impl IdentityRevision {
-    fn new() -> Self {
-        Self(Arc::new(()))
-    }
-}
-
-impl PartialEq for IdentityRevision {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for IdentityRevision {}
+use crate::lifetime::Lifetime;
+pub(super) use crate::lifetime::Revision as IdentityRevision;
 
 struct Scope {
     users: BTreeSet<UserId>,
-    revision: IdentityRevision,
+    revision: Lifetime,
 }
 
 /// Derived dependencies, never membership or authorization evidence. Unknown
@@ -60,13 +43,15 @@ impl ScopeDependencies {
             domain,
             Scope {
                 users,
-                revision: IdentityRevision::new(),
+                revision: Lifetime::default(),
             },
         );
     }
 
     pub fn revision(&self, domain: AccessDomainId) -> Option<&IdentityRevision> {
-        self.scopes.get(&domain).map(|scope| &scope.revision)
+        self.scopes
+            .get(&domain)
+            .map(|scope| scope.revision.revision())
     }
 
     pub fn affected(&self, user: UserId) -> impl Iterator<Item = AccessDomainId> + '_ {
@@ -76,7 +61,7 @@ impl ScopeDependencies {
     pub fn invalidate(&mut self, user: UserId) {
         if let Some(domains) = self.dependents.get(&user) {
             for domain in domains {
-                self.scopes.get_mut(domain).unwrap().revision = IdentityRevision::new();
+                self.scopes.get_mut(domain).unwrap().revision = Lifetime::default();
             }
         }
     }

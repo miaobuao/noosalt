@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 
 use resource_types::seal::ResourceSealProof;
 use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceRef};
@@ -7,6 +10,7 @@ use super::ReplicaFileIntake;
 use super::sessions::SessionGuard;
 use crate::files::SignedResourceFact;
 use crate::kernel::reading::ReadQualification;
+use crate::lifetime::Invalidated;
 use crate::replication::AuthenticatedConnection;
 use crate::{DeviceSession, Kernel, RuleError, Subject};
 
@@ -34,6 +38,53 @@ impl ReplicaIntake {
         ResourceRef {
             domain: self.qualification.domain,
             resource: self.qualification.resource,
+        }
+    }
+
+    /// Passive invalidation of this original kernel qualification. It holds
+    /// no kernel, session, connection or rights alive. Ready only asks the
+    /// host to abandon/recheck this attempt, never to restore it or accept data.
+    /// Service storage barriers remain independent of these kernel lifetimes.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        let [kernel, control, identities] = self.qualification.invalidations();
+        let (session, connection) = if let Some(session) = self.session.upgrade() {
+            (
+                session.lifetime.closed(),
+                session
+                    .connection
+                    .upgrade()
+                    .map(|binding| binding.closure.closed())
+                    .unwrap_or_else(Invalidated::expired),
+            )
+        } else {
+            (Invalidated::expired(), Invalidated::expired())
+        };
+        ReplicaInvalidated {
+            changes: [kernel, control, identities, session, connection],
+        }
+    }
+}
+
+/// One-shot wakeup for the original metadata intake's lock/instance, domain
+/// control, relevant identities, device session and connection. It neither
+/// watches ordinary fact arrival nor validates a candidate or service IO.
+#[must_use = "await or drop this disposable qualification notification"]
+pub struct ReplicaInvalidated {
+    changes: [Invalidated; 5],
+}
+
+impl Future for ReplicaInvalidated {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self
+            .changes
+            .iter_mut()
+            .any(|change| Pin::new(change).poll(cx).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
     }
 }
