@@ -2,6 +2,9 @@ use std::sync::Arc;
 
 use super::*;
 
+#[path = "output/invalidated.rs"]
+mod invalidated;
+
 #[derive(Clone, Copy, Debug)]
 enum OutputFault {
     Revoke,
@@ -9,6 +12,7 @@ enum OutputFault {
     Recover,
     CloseObservation,
     Conflict,
+    SealedConflict,
 }
 
 async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bool) {
@@ -34,6 +38,18 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
     let (mut sender, manager) = setup(TestRepository::default(), &actors, 0, true);
     let (receiver, _) = setup(TestRepository::default(), &actors, 1, true);
     let original = large_directory(&mut sender, &actors[0]);
+    if matches!(fault, OutputFault::SealedConflict) {
+        let mut sealed = original.body().parents.as_slice().to_vec();
+        sealed.push(original.id());
+        change(
+            &mut sender,
+            &actors[0],
+            &manager,
+            DomainChange::Seal,
+            sealed,
+            0x74,
+        );
+    }
     let (a, b) = tokio::join!(
         endpoints[0].connect(endpoints[1].addr()),
         endpoints[1].accept()
@@ -101,7 +117,7 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
             OutputFault::Lock => sender.lock().unwrap(),
             OutputFault::Recover => sender.recover(&mut Entropy(0x76)).unwrap(),
             OutputFault::CloseObservation => drop(a.observation().close_on_drop()),
-            OutputFault::Conflict => {
+            OutputFault::Conflict | OutputFault::SealedConflict => {
                 let conflict = seal(
                     sender.kernel().unwrap(),
                     &actors[0],
@@ -112,13 +128,27 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
                 sender
                     .retain_history_candidate(conflict.original(), &mut Entropy(0x78))
                     .unwrap();
+                if exact && matches!(fault, OutputFault::SealedConflict) {
+                    let view = sender
+                        .kernel()
+                        .unwrap()
+                        .open_replica_view(a.session(), a.observation(), target(), &[])
+                        .unwrap();
+                    assert!(
+                        sender
+                            .kernel()
+                            .unwrap()
+                            .replica_fact(&view, a.observation(), original.id())
+                            .is_ok()
+                    );
+                }
             }
         }
     }
-    if block_first && matches!(fault, OutputFault::CloseObservation) {
+    if block_first {
         assert!(
             wakes.count() > before,
-            "revocation did not wake the blocked metadata output"
+            "qualification did not wake the blocked metadata output: {fault:?}, exact={exact}"
         );
     }
     let error = match sending
@@ -166,6 +196,7 @@ async fn prepared_and_flow_control_blocked_replies_recheck_original_qualificatio
                 OutputFault::Recover,
                 OutputFault::CloseObservation,
                 OutputFault::Conflict,
+                OutputFault::SealedConflict,
             ] {
                 for block_first in [false, true] {
                     assert_output_boundary(exact, fault, block_first).await;

@@ -35,9 +35,33 @@ impl ReplicaView {
     pub fn target(&self) -> ResourceRef {
         self.read.target()
     }
+
+    /// Original scope only, not qualification of a particular fact. A new
+    /// genesis may change disclosure of an original without closing this view.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        ReplicaInvalidated::new(self.read.invalidations(), &self.session)
+    }
 }
 
 impl Kernel {
+    /// Cancel a prepared output if this present resource's original binding
+    /// changes, even when a sealed winner stays readable. This does not qualify
+    /// any fact or a complete inventory. Actual output must still use the
+    /// original source-disclosure checks, including on every resumed write.
+    pub fn replica_bound_output_invalidated(
+        &self,
+        view: &ReplicaView,
+        connection: &AuthenticatedConnection,
+    ) -> Result<ReplicaInvalidated, RuleError> {
+        self.check_replica_view(view, connection)?;
+        let target = view.target();
+        let binding = self
+            .files
+            .binding_revision(target.domain, target.resource)
+            .ok_or(RuleError::NotAuthorized)?;
+        Ok(view.invalidated().with_binding(binding.closed()))
+    }
+
     /// Ordinary member-to-member metadata replication, not a custodian grant.
     /// Both endpoints must remain admitted readers. Only the peer's own source
     /// disclosure rights may authorize each outgoing fact or complete inventory.

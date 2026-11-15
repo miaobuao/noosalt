@@ -1,5 +1,9 @@
-use resource_core::ReplicaView;
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Waker};
+
 use resource_core::files::{DirectoryChange, ResourceFact, ResourceMetadata};
+use resource_core::{ReplicaInvalidated, ReplicaView};
 use resource_service::{
     ReplicaInventoryInput, ReplicaInventoryStep, ReplicaMetadataSource, ReplicaMetadataStep,
 };
@@ -8,6 +12,12 @@ use resource_types::inventory::InventoryPrefix;
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 
 use super::*;
+
+fn invalidated(wait: &mut ReplicaInvalidated) -> bool {
+    Pin::new(wait)
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
 
 pub(super) fn open(
     session: &ResourceSession<impl Repository>,
@@ -88,6 +98,12 @@ fn exact_original_output_does_not_require_disclosure_of_the_whole_inventory() {
         &bob,
     );
     let precise = view(&sender, &out, target());
+    let mut prepared = sender
+        .kernel()
+        .unwrap()
+        .replica_bound_output_invalidated(&precise, &out.0)
+        .unwrap();
+    assert!(!invalidated(&mut prepared));
     let before = (
         audit.reads.get(),
         audit.commits.get(),
@@ -412,6 +428,16 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
         );
         let source = open(&sender, &out, target(), ResourceKind::File);
         let precise = view(&sender, &out, target());
+        let mut snapshot_wait = source.invalidated();
+        let mut view_wait = precise.invalidated();
+        let mut prepared_wait = sender
+            .kernel()
+            .unwrap()
+            .replica_bound_output_invalidated(&precise, &out.0)
+            .unwrap();
+        assert!(!invalidated(&mut snapshot_wait));
+        assert!(!invalidated(&mut view_wait));
+        assert!(!invalidated(&mut prepared_wait));
         let wrong = AuthenticatedConnection::new(
             bob.genesis.device.endpoint,
             alice.genesis.device.endpoint,
@@ -475,6 +501,9 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
             8 => drop(connection.as_ref().unwrap().close_on_drop()),
             _ => unreachable!(),
         }
+        assert!(invalidated(&mut snapshot_wait));
+        assert_eq!(invalidated(&mut view_wait), mode != 7);
+        assert!(invalidated(&mut prepared_wait));
         let before = (audit.reads.get(), audit.commits.get());
         assert_eq!(
             sender.check_replica_metadata_source(&source, connection.as_ref().unwrap_or(&wrong)),

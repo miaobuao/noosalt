@@ -289,3 +289,62 @@ fn fixed_file_invalidation_watches_its_genesis_not_ordinary_versions_or_other_re
         state
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn prepared_resource_binding_cancels_without_revoking_the_view_or_requalifying_a_sealed_winner() {
+    for sealed in [false, true] {
+        let alice = Actor::new(10);
+        let bob = Actor::new(30);
+        let (mut kernel, manager) = setup_members(&alice, &bob);
+        let root = file(&kernel, &alice, vec![], 1);
+        kernel.retain_history_candidate(&root).unwrap();
+        if sealed {
+            let control = domain_record(
+                &kernel,
+                &alice,
+                &alice,
+                &manager,
+                DomainChange::Seal,
+                vec![root.id()],
+                0x62,
+            );
+            apply_sealed_domain(&mut kernel, &control, &seal_facts(&[&root]));
+        }
+        let (connection, session) =
+            device_session(&kernel, &alice, &bob, &mut Entropy(0x90)).unwrap();
+        let view = kernel
+            .open_replica_view(&session, &connection, TARGET, &[])
+            .unwrap();
+        let mut scope = view.invalidated();
+        let mut prepared = kernel
+            .replica_bound_output_invalidated(&view, &connection)
+            .unwrap();
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(poll(&mut scope, &waker).is_pending());
+        assert!(poll(&mut prepared, &waker).is_pending());
+        let version = file(&kernel, &alice, vec![root.id()], 2);
+        kernel.retain_history_candidate(&version).unwrap();
+        assert!(poll(&mut prepared, &waker).is_pending());
+        let competing = file(&kernel, &alice, vec![], 3);
+        kernel.retain_history_candidate(&competing).unwrap();
+        let state = (kernel.control_checkpoint(), kernel.retained_fact_count());
+        assert!(poll(&mut prepared, &waker).is_ready());
+        assert!(poll(&mut scope, &waker).is_pending());
+        assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+        assert!(kernel.check_replica_view(&view, &connection).is_ok());
+        if sealed {
+            assert!(kernel.replica_fact(&view, &connection, root.id()).is_ok());
+        } else {
+            assert_eq!(
+                kernel.replica_fact(&view, &connection, root.id()),
+                Err(RuleError::NotAuthorized)
+            );
+        }
+        assert_eq!(
+            (kernel.control_checkpoint(), kernel.retained_fact_count()),
+            state
+        );
+    }
+}

@@ -52,7 +52,7 @@ impl ReplicaIntake {
 
 /// One-shot wakeup for the original replication qualification's lock/instance,
 /// domain control, relevant identities, device session and connection. Fixed
-/// file qualifications also watch their genesis binding. This neither watches
+/// resource outputs also watch their genesis binding. This neither watches
 /// ordinary fact arrival nor validates data, service IO or object namespaces.
 #[must_use = "await or drop this disposable qualification notification"]
 pub struct ReplicaInvalidated {

@@ -2,9 +2,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use resource_core::replication::ConnectionClosed;
 use resource_core::repository::Repository;
-use resource_core::{Kernel, ReplicaView};
+use resource_core::{Kernel, ReplicaInvalidated, ReplicaView, RuleError};
 use resource_service::{ReplicaMetadataSource, ResourceSession};
 use resource_types::codec::WireValue;
 use resource_types::replication::{
@@ -47,6 +46,15 @@ enum Source {
     Facts(ReplicaView),
 }
 
+impl Source {
+    fn invalidated(&self) -> ReplicaInvalidated {
+        match self {
+            Self::Inventory(source) => source.invalidated(),
+            Self::Facts(view) => view.invalidated(),
+        }
+    }
+}
+
 /// One source bound to the original device connection and selected resource.
 /// A cancelled receive drops only this stream, never reconstructing its source.
 pub struct MetadataServer<'c> {
@@ -64,7 +72,7 @@ struct ReplyState<'c> {
     server: MetadataServer<'c>,
     frame: FrameWrite,
     disclosed_fact: Option<FactId>,
-    closed: ConnectionClosed,
+    invalidated: ReplicaInvalidated,
 }
 
 /// A prepared ciphertext reply, not permission to send later. Every write poll
@@ -207,10 +215,13 @@ impl<'c> MetadataServer<'c> {
             .channel
             .owner
             .transport
-            .while_open(read_frame(
-                &mut self.channel.streams.recv,
-                ReplicaMetadataRequest::MAX_ENCODED_LEN,
-            ))
+            .while_current(
+                self.source.invalidated(),
+                read_frame(
+                    &mut self.channel.streams.recv,
+                    ReplicaMetadataRequest::MAX_ENCODED_LEN,
+                ),
+            )
             .await?
         else {
             self.channel.streams.finish()?;
@@ -250,9 +261,15 @@ impl<'c> MetadataRequest<'c> {
             (ReplicaMetadataRequest::Fact(id), ReplicaMetadataResponse::Fact(_)) => Some(id),
             _ => None,
         };
+        let invalidated = match (&self.server.source, disclosed_fact) {
+            (Source::Facts(view), Some(_)) => session
+                .kernel()?
+                .replica_bound_output_invalidated(view, connection)?,
+            _ => self.server.source.invalidated(),
+        };
         Ok(MetadataReply {
             state: Some(ReplyState {
-                closed: connection.closed(),
+                invalidated,
                 server: self.server,
                 frame: FrameWrite::new(response.to_canonical_bytes()),
                 disclosed_fact,
@@ -276,29 +293,39 @@ impl<'c> MetadataReply<'c> {
         let owner = state.server.channel.owner;
         let source = &state.server.source;
         let disclosed_fact = state.disclosed_fact;
-        // Subscribe without replacing the original source qualification or
-        // its diagnostic; closure wakes even when QUIC stays flow-controlled.
-        let _ = Pin::new(&mut state.closed).poll(cx);
+        // Keep the original service diagnostic first. A bound prepared frame
+        // also cancels conservatively if its resource binding changed while
+        // the particular fact stayed readable through a sealed winner.
+        let invalidated = Pin::new(&mut state.invalidated).poll(cx).is_ready();
+        let check = || -> Result<(), TransportError> {
+            let connection = owner.observation();
+            match source {
+                Source::Inventory(source) => {
+                    session.check_replica_metadata_source(source, connection)
+                }
+                Source::Facts(view) => session.kernel().and_then(|kernel| {
+                    // A view pins no inventory binding. New conflicting genesis
+                    // can deny this original without invalidating the view itself.
+                    match disclosed_fact {
+                        Some(id) => kernel.replica_fact(view, connection, id).map(|_| ()),
+                        None => kernel.check_replica_view(view, connection).map(|_| ()),
+                    }
+                    .map_err(Into::into)
+                }),
+            }
+            .map_err(Into::into)
+        };
+        if invalidated {
+            let error = check()
+                .err()
+                .unwrap_or_else(|| TransportError::Service(RuleError::StaleGeneration.into()));
+            self.state.take();
+            return Poll::Ready(Err(error));
+        }
         match state
             .frame
-            .poll_send(&mut state.server.channel.streams.send, cx, || {
-                let connection = owner.observation();
-                match source {
-                    Source::Inventory(source) => {
-                        session.check_replica_metadata_source(source, connection)
-                    }
-                    Source::Facts(view) => session.kernel().and_then(|kernel| {
-                        // A view pins no inventory binding. New conflicting genesis
-                        // can deny this original without invalidating the view itself.
-                        match disclosed_fact {
-                            Some(id) => kernel.replica_fact(view, connection, id).map(|_| ()),
-                            None => kernel.check_replica_view(view, connection).map(|_| ()),
-                        }
-                        .map_err(Into::into)
-                    }),
-                }
-                .map_err(Into::into)
-            }) {
+            .poll_send(&mut state.server.channel.streams.send, cx, check)
+        {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(self.state.take().unwrap().server)),
             Poll::Ready(Err(error)) => {

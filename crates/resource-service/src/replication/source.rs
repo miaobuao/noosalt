@@ -1,6 +1,6 @@
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
-use resource_core::{ReplicaInventorySnapshot, ReplicaView, RuleError};
+use resource_core::{ReplicaInvalidated, ReplicaInventorySnapshot, ReplicaView, RuleError};
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 use resource_types::{FactId, ResourceKind, ResourceRef};
 
@@ -26,6 +26,12 @@ impl ReplicaMetadataSource {
 
     pub fn kind(&self) -> ResourceKind {
         self.snapshot.kind()
+    }
+
+    /// Original snapshot qualification, not a storage/progress notification
+    /// or permission to disclose a response after it was prepared.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.snapshot.invalidated()
     }
 }
 

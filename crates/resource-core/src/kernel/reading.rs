@@ -45,6 +45,10 @@ pub struct ReadHandle {
 }
 
 impl ReadHandle {
+    pub(super) fn invalidations(&self) -> [Invalidated; 3] {
+        self.qualification.invalidations()
+    }
+
     pub(super) fn target(&self) -> ResourceRef {
         ResourceRef {
             domain: self.qualification.domain,
