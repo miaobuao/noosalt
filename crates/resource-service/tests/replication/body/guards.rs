@@ -1,4 +1,14 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Waker};
+
 use super::*;
+
+fn invalidated(wait: &mut resource_core::ReplicaInvalidated) -> bool {
+    Pin::new(wait)
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
@@ -102,6 +112,8 @@ fn closing_or_dropping_a_connection_or_session_cannot_be_repaired_by_reauthentic
         let mut pending = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
         let mut completed = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
         drain(&sender, &objects, &link.0, &mut completed);
+        let mut waits = [pending.invalidated(), completed.invalidated()];
+        assert!(!waits.iter_mut().any(invalidated));
         let (connection, session) = link;
         let mut connection = Some(connection);
         let mut session = Some(session);
@@ -124,6 +136,7 @@ fn closing_or_dropping_a_connection_or_session_cannot_be_repaired_by_reauthentic
                 connection.take();
             }
         }
+        assert!(waits.iter_mut().all(invalidated));
         let reads = objects.reads.get();
         if let Some(connection) = &connection {
             for stream in [&mut pending, &mut completed] {
@@ -190,6 +203,8 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
         let mut pending = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
         let mut completed = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
         drain(&sender, &objects, &link.0, &mut completed);
+        let mut waits = [pending.invalidated(), completed.invalidated()];
+        assert!(!waits.iter_mut().any(invalidated));
         objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));
         for stream in [&mut pending, &mut completed] {
             assert_eq!(
@@ -198,6 +213,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
             );
         }
         objects.inner.namespace = None;
+        assert!(!waits.iter_mut().any(invalidated));
         match change {
             0 => sender.lock().unwrap(),
             1 => sender.recover(&mut entropy).unwrap(),
@@ -267,6 +283,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
                     Ok(ReplicaBodyStep::Object(body.root.clone()))
                 );
                 sender.cancel_replica_body(pending).unwrap();
+                assert!(!waits.iter_mut().any(invalidated));
                 // Consuming in the wrong host cannot release the original lease.
                 assert_eq!(
                     sender
@@ -282,6 +299,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
                 continue;
             }
         }
+        assert!(waits.iter_mut().all(invalidated));
         let reads = objects.reads.get();
         for stream in [&mut pending, &mut completed] {
             assert!(matches!(

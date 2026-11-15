@@ -72,6 +72,10 @@ impl FileReadHandle {
     pub(super) fn binding_invalidated(&self) -> Invalidated {
         self.binding.closed()
     }
+
+    pub(super) fn invalidations(&self) -> [Invalidated; 3] {
+        self.read.invalidations()
+    }
 }
 
 impl Kernel {

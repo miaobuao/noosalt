@@ -2,7 +2,7 @@ use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::ObjectLease;
-use resource_core::{ReplicaFileView, ReplicaView};
+use resource_core::{ReplicaFileView, ReplicaInvalidated, ReplicaView};
 use resource_crypto::DomainIndexKey;
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{FactId, ResourceRef};
@@ -39,6 +39,12 @@ impl ReplicaBodyStream<'_> {
 
     pub fn selection(&self) -> ReplicaBodySelection {
         self.traversal.selection()
+    }
+
+    /// Original kernel qualification only, not a storage/namespace watch or
+    /// output grant. No stream, lease or device session is held by this wait.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.view.invalidated()
     }
 }
 

@@ -46,8 +46,26 @@ impl ReplicaIntake {
     /// host to abandon/recheck this attempt, never to restore it or accept data.
     /// Service storage barriers remain independent of these kernel lifetimes.
     pub fn invalidated(&self) -> ReplicaInvalidated {
-        let [kernel, control, identities] = self.qualification.invalidations();
-        let (session, connection) = if let Some(session) = self.session.upgrade() {
+        ReplicaInvalidated::new(self.qualification.invalidations(), &self.session)
+    }
+}
+
+/// One-shot wakeup for the original replication qualification's lock/instance,
+/// domain control, relevant identities, device session and connection. Fixed
+/// file qualifications also watch their genesis binding. This neither watches
+/// ordinary fact arrival nor validates data, service IO or object namespaces.
+#[must_use = "await or drop this disposable qualification notification"]
+pub struct ReplicaInvalidated {
+    changes: [Invalidated; 5],
+    binding: Option<Invalidated>,
+}
+
+impl ReplicaInvalidated {
+    pub(super) fn new(
+        [kernel, control, identities]: [Invalidated; 3],
+        session: &Weak<SessionGuard>,
+    ) -> Self {
+        let (session, connection) = if let Some(session) = session.upgrade() {
             (
                 session.lifetime.closed(),
                 session
@@ -59,24 +77,12 @@ impl ReplicaIntake {
         } else {
             (Invalidated::expired(), Invalidated::expired())
         };
-        ReplicaInvalidated {
+        Self {
             changes: [kernel, control, identities, session, connection],
             binding: None,
         }
     }
-}
 
-/// One-shot wakeup for the original intake's lock/instance, domain control,
-/// relevant identities, device session and connection. A file intake also
-/// watches its fixed genesis binding. Neither watches ordinary fact arrival
-/// nor validates a candidate, service IO or object-repository namespace.
-#[must_use = "await or drop this disposable qualification notification"]
-pub struct ReplicaInvalidated {
-    changes: [Invalidated; 5],
-    binding: Option<Invalidated>,
-}
-
-impl ReplicaInvalidated {
     pub(super) fn with_binding(mut self, binding: Invalidated) -> Self {
         self.binding = Some(binding);
         self

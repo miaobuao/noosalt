@@ -2,9 +2,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use resource_core::Kernel;
-use resource_core::replication::ConnectionClosed;
 use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::{Kernel, ReplicaInvalidated};
 use resource_crypto::DomainIndexKey;
 use resource_service::{ReplicaBodyStep, ReplicaBodyStream, ResourceSession};
 use resource_types::DomainControlId;
@@ -55,7 +54,7 @@ pub struct BodyRequest<'c, 'k> {
 struct ReplyState<'c, 'k> {
     server: BodyServer<'c, 'k>,
     frame: FrameWrite,
-    closed: ConnectionClosed,
+    invalidated: ReplicaInvalidated,
 }
 
 /// At most one prepared object. Each actual write rechecks the original file
@@ -172,10 +171,13 @@ impl<'c, 'k> BodyServer<'c, 'k> {
             .channel
             .owner
             .transport
-            .while_open(read_frame(
-                &mut self.channel.streams.recv,
-                ReplicaBodyRequest::ENCODED_LEN,
-            ))
+            .while_current(
+                self.body.invalidated(),
+                read_frame(
+                    &mut self.channel.streams.recv,
+                    ReplicaBodyRequest::ENCODED_LEN,
+                ),
+            )
             .await?
         else {
             self.channel.streams.finish()?;
@@ -204,7 +206,7 @@ impl<'c, 'k> BodyRequest<'c, 'k> {
         };
         Ok(BodyReply {
             state: Some(ReplyState {
-                closed: self.server.channel.owner.observation().closed(),
+                invalidated: self.server.body.invalidated(),
                 server: self.server,
                 frame: FrameWrite::new(response.to_canonical_bytes()),
             }),
@@ -227,9 +229,9 @@ impl<'c, 'k> BodyReply<'c, 'k> {
         };
         let owner = state.server.channel.owner;
         let body = &state.server.body;
-        // A revoked observation must wake flow-controlled output so its
+        // Invalidation must wake flow-controlled output so its
         // ordinary service qualification can reject and consume the owner.
-        let _ = Pin::new(&mut state.closed).poll(cx);
+        let _ = Pin::new(&mut state.invalidated).poll(cx);
         match state
             .frame
             .poll_send(&mut state.server.channel.streams.send, cx, || {

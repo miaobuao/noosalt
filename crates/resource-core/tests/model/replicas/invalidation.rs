@@ -236,32 +236,52 @@ fn fixed_file_invalidation_watches_its_genesis_not_ordinary_versions_or_other_re
         )
         .unwrap();
     let mut wait = file_intake.invalidated();
+    let file_view = kernel
+        .open_replica_file_view(
+            kernel
+                .open_replica_view(&session, &connection, TARGET, &[])
+                .unwrap(),
+            &connection,
+            root.id(),
+        )
+        .unwrap();
+    let mut output = file_view.invalidated();
     fn owned_send_future(_: &(impl Future<Output = ()> + Send + 'static)) {}
     owned_send_future(&wait);
+    owned_send_future(&output);
     let wakes = Arc::<Wakes>::default();
     let waker = Waker::from(wakes.clone());
     assert!(poll(&mut wait, &waker).is_pending());
+    assert!(poll(&mut output, &waker).is_pending());
     let version = file(&kernel, &alice, vec![root.id()], 2);
     let other = resource_fact(&kernel, &alice, OTHER, vec![], root.body().metadata.clone());
     for fact in [&root, &version, &other] {
         kernel.retain_history_candidate(fact).unwrap();
         assert!(poll(&mut wait, &waker).is_pending());
+        assert!(poll(&mut output, &waker).is_pending());
         assert!(
             kernel
                 .replica_file_intake_content(&file_intake, &connection)
                 .is_ok()
         );
+        assert!(kernel.replica_file_content(&file_view, &connection).is_ok());
         assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     }
     let competing = file(&kernel, &alice, vec![], 3);
     kernel.retain_history_candidate(&competing).unwrap();
     let state = (kernel.control_checkpoint(), kernel.retained_fact_count());
-    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
     assert!(poll(&mut wait, &waker).is_ready());
+    assert!(poll(&mut output, &waker).is_ready());
+    assert!(poll(&mut file_view.invalidated(), &waker).is_ready());
     assert!(poll(&mut file_intake.invalidated(), &waker).is_ready());
     assert!(poll(&mut metadata.invalidated(), &waker).is_pending());
     assert!(matches!(
         kernel.replica_file_intake_content(&file_intake, &connection),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert!(matches!(
+        kernel.replica_file_content(&file_view, &connection),
         Err(RuleError::StaleGeneration)
     ));
     assert_eq!(

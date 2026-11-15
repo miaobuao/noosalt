@@ -66,6 +66,13 @@ impl ReplicaFileView {
     pub fn version(&self) -> FactId {
         self.file.version()
     }
+
+    /// Passive original output-qualification invalidation, not permission to
+    /// send. Actual output still rechecks the file, service and object store.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        ReplicaInvalidated::new(self.file.invalidations(), &self.session)
+            .with_binding(self.file.binding_invalidated())
+    }
 }
 
 impl Kernel {

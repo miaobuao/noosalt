@@ -6,6 +6,9 @@ use resource_iroh::TransportEndpoint;
 
 use super::*;
 
+#[path = "output/invalidated.rs"]
+mod invalidated;
+
 #[derive(Clone, Copy, Debug)]
 enum Fault {
     Revoke,
@@ -112,10 +115,10 @@ async fn output_boundary(fault: Fault, blocked: bool) {
         }
         Fault::Namespace => objects.namespace = LocalStoreId::from_bytes([0xff; 32]),
     }
-    if blocked && matches!(fault, Fault::Close) {
+    if blocked && !matches!(fault, Fault::Namespace) {
         assert!(
             wakes.count() > before,
-            "revocation did not wake the blocked body output"
+            "qualification did not wake the blocked body output: {fault:?}"
         );
     }
     let error = match reply.poll_send(
