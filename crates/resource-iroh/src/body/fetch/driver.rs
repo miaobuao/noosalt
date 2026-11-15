@@ -159,16 +159,34 @@ impl<'c> FetchDriver<'c> {
         Ok(self)
     }
 
-    /// Await only a disposable shared-work notification, with no session or
+    /// Await a disposable shared-work notification, with no session or
     /// repository borrow. It claims no transfer and accepts no data; advance
     /// must recheck the original qualification and authenticate the cache.
-    /// Cancellation drops this round, never another consumer's transfer.
+    /// Cancellation or known connection closure drops only this round, never
+    /// another consumer's transfer. The original weak close future needs no
+    /// background watcher or product-session borrow to end a dead attempt.
     pub(super) async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
         let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
             return Err(TransportError::WrongProtocol);
         };
-        wait.await;
-        Ok(self)
+        let owner = self
+            .client
+            .as_ref()
+            .ok_or(TransportError::Finished)?
+            .channel
+            .owner;
+        let closed = owner.transport.connection.weak_handle().closed();
+        tokio::select! {
+            biased;
+            closed = closed => {
+                owner.observation();
+                Err(closed.map_or(
+                    TransportError::Finished,
+                    |closed| TransportError::Connection(closed.reason),
+                ))
+            }
+            () = wait => Ok(self),
+        }
     }
 
     fn fail(&mut self) {

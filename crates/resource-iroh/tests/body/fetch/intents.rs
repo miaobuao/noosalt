@@ -4,6 +4,8 @@ use resource_service::{FileFetchIntent, FileFetchPhase, FileFetchStatus};
 
 use super::*;
 
+#[path = "intents/closed.rs"]
+mod closed;
 #[path = "intents/metadata.rs"]
 mod metadata;
 

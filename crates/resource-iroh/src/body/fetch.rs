@@ -134,6 +134,8 @@ impl BodyFetch<'_, '_> {
     }
 
     /// Waking only asks the original round to recheck and authenticate cache.
+    /// Known connection closure ends this attempt instead of awaiting a peer
+    /// consumer indefinitely; it never cancels other shared work.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
         self.driver = self.driver.wait_for_shared().await?;
         Ok(self)
@@ -191,6 +193,8 @@ impl FileBodyFetch<'_, '_> {
         Ok(self)
     }
 
+    /// Shared publication wakes this round; known connection closure ends only
+    /// the attempt, preserving the durable wish and other consumers' demand.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
         self.driver = self.driver.wait_for_shared().await?;
         Ok(self)
