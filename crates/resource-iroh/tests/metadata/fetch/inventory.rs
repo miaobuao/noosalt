@@ -189,6 +189,15 @@ async fn forged_inventory_scope_proof_and_unavailable_hints_never_become_accepte
                         fetch.advance(&mut receiver, &mut NoEntropy).unwrap(),
                         MetadataFetchProgress::Unavailable(hint)
                     );
+                    assert_eq!(
+                        fetch.advance(&mut receiver, &mut NoEntropy).unwrap(),
+                        MetadataFetchProgress::Unavailable(hint)
+                    );
+                    fetch.retry_unavailable().unwrap();
+                    assert_eq!(
+                        fetch.advance(&mut receiver, &mut NoEntropy).unwrap(),
+                        MetadataFetchProgress::NeedsNetwork(ReplicaMetadataRequest::Fact(hint))
+                    );
                 }
             }
             assert!(fetch.finish(&receiver).is_err());

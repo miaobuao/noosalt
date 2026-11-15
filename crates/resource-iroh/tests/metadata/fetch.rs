@@ -8,6 +8,8 @@ use super::*;
 
 #[path = "fetch/inventory.rs"]
 mod inventory;
+#[path = "fetch/unavailable.rs"]
+mod unavailable;
 
 pub(super) async fn serve<'c, R: Repository>(
     mut server: MetadataServer<'c>,
@@ -230,9 +232,7 @@ async fn unavailable_substituted_and_late_decoded_originals_never_complete_a_fet
                     );
                     assert_eq!(
                         fetch.advance(&mut receiver, &mut NoEntropy).unwrap(),
-                        MetadataFetchProgress::NeedsNetwork(ReplicaMetadataRequest::Fact(
-                            root.id()
-                        ))
+                        MetadataFetchProgress::Unavailable(root.id())
                     );
                 }
                 1 => assert!(matches!(

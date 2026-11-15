@@ -27,6 +27,7 @@ enum Phase {
         request: ReplicaMetadataRequest,
         response: ReplicaMetadataResponse,
     },
+    Unavailable,
     Complete,
 }
 
@@ -41,6 +42,9 @@ pub enum MetadataFetchProgress {
     Compared,
     WaitingDependencies(FactId),
     Retained(FactId),
+    /// This source did not supply the pending original. Repeated advance only
+    /// rechecks separately retained progress; another network attempt requires
+    /// an explicit retry_unavailable or a fresh independently qualified source.
     Unavailable(FactId),
     Complete,
 }
@@ -198,13 +202,19 @@ impl<'c> MetadataFetch<'c> {
                 ) => MetadataFetchProgress::Unavailable(*id),
                 _ => return Err(TransportError::UnexpectedReply),
             };
-            self.phase = Phase::Local;
+            self.phase = if matches!(progress, MetadataFetchProgress::Unavailable(_)) {
+                Phase::Unavailable
+            } else {
+                Phase::Local
+            };
             return Ok(progress);
         }
         if matches!(self.phase, Phase::Complete) {
             return Ok(MetadataFetchProgress::Complete);
         }
-        self.phase = Phase::Local;
+        if !matches!(self.phase, Phase::Unavailable) {
+            self.phase = Phase::Local;
+        }
         let command = match self.work.as_mut().unwrap() {
             Work::Commitment(_) => ReplicaMetadataRequest::Commitment,
             Work::Inventory(round) => match session.advance_replica_inventory(round, connection)? {
@@ -221,8 +231,14 @@ impl<'c> MetadataFetch<'c> {
             },
             Work::Facts(round) => {
                 match session.advance_replica_metadata(round, connection, entropy)? {
-                    ReplicaMetadataStep::Fetch(id) => ReplicaMetadataRequest::Fact(id),
+                    ReplicaMetadataStep::Fetch(id) => {
+                        if matches!(self.phase, Phase::Unavailable) {
+                            return Ok(MetadataFetchProgress::Unavailable(id));
+                        }
+                        ReplicaMetadataRequest::Fact(id)
+                    }
                     ReplicaMetadataStep::Retained(id) => {
+                        self.phase = Phase::Local;
                         return Ok(MetadataFetchProgress::Retained(id));
                     }
                     ReplicaMetadataStep::Complete => {
@@ -234,6 +250,18 @@ impl<'c> MetadataFetch<'c> {
         };
         self.phase = Phase::Network(command);
         Ok(MetadataFetchProgress::NeedsNetwork(command))
+    }
+
+    /// Let this source be tried again after the host's backoff/source decision.
+    /// No IO, entropy, authority or progress is implied. The next advance still
+    /// uses the original round's current qualification and durable candidates;
+    /// it can skip the request if another intake has already retained it.
+    pub fn retry_unavailable(&mut self) -> Result<(), TransportError> {
+        if !matches!(self.phase, Phase::Unavailable) {
+            return Err(TransportError::WrongProtocol);
+        }
+        self.phase = Phase::Local;
+        Ok(())
     }
 
     /// No session borrow crosses the wait. Consuming the owner makes errors
