@@ -368,82 +368,87 @@ fn object_io_and_recovery_callbacks_cannot_return_late_ciphertext_or_create_a_le
     );
     for recovery in [false, true] {
         for io_error in [false, true] {
-            let (connection, session) = link(&sender, &alice, &bob);
-            let view = sender
-                .kernel()
-                .unwrap()
-                .open_replica_view(&session, &connection, target(), &[])
-                .unwrap();
-            let session = Rc::new(RefCell::new(Some(session)));
-            let close = {
-                let session = Rc::clone(&session);
-                Box::new(move || {
-                    session.borrow_mut().take();
-                }) as Box<dyn FnOnce()>
-            };
-            let generation = sender.retention().unwrap().generation();
-            if recovery {
-                *objects.on_recover.borrow_mut() = Some(close);
-                if io_error {
-                    objects.inner.inner.fault.set(Some(Fault::RecoveryBarrier));
-                }
-                assert!(matches!(
-                    sender.open_replica_body(
-                        &mut objects,
-                        view,
-                        &connection,
-                        fact.id(),
-                        &key,
-                        ReplicaBodySelection::Full
-                    ),
-                    Err(IntentError::Rule(RuleError::StaleGeneration))
-                ));
-                assert_eq!(sender.retention().unwrap().generation(), generation);
-            } else {
-                let mut stream = sender
-                    .open_replica_body(
-                        &mut objects,
-                        view,
-                        &connection,
-                        fact.id(),
-                        &key,
-                        ReplicaBodySelection::Full,
-                    )
+            for transport in [false, true] {
+                let (connection, session) = link(&sender, &alice, &bob);
+                let view = sender
+                    .kernel()
+                    .unwrap()
+                    .open_replica_view(&session, &connection, target(), &[])
                     .unwrap();
-                *objects.on_read.borrow_mut() = Some(close);
-                if io_error {
-                    objects
-                        .inner
-                        .read_error
-                        .set(Some(RepositoryError::Unavailable));
+                let session = Rc::new(RefCell::new(Some(session)));
+                let close = if transport {
+                    let guard = connection.close_on_drop();
+                    Box::new(move || drop(guard)) as Box<dyn FnOnce()>
+                } else {
+                    let session = Rc::clone(&session);
+                    Box::new(move || {
+                        session.borrow_mut().take();
+                    }) as Box<dyn FnOnce()>
+                };
+                let generation = sender.retention().unwrap().generation();
+                if recovery {
+                    *objects.on_recover.borrow_mut() = Some(close);
+                    if io_error {
+                        objects.inner.inner.fault.set(Some(Fault::RecoveryBarrier));
+                    }
+                    assert!(matches!(
+                        sender.open_replica_body(
+                            &mut objects,
+                            view,
+                            &connection,
+                            fact.id(),
+                            &key,
+                            ReplicaBodySelection::Full
+                        ),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    ));
+                    assert_eq!(sender.retention().unwrap().generation(), generation);
+                } else {
+                    let mut stream = sender
+                        .open_replica_body(
+                            &mut objects,
+                            view,
+                            &connection,
+                            fact.id(),
+                            &key,
+                            ReplicaBodySelection::Full,
+                        )
+                        .unwrap();
+                    *objects.on_read.borrow_mut() = Some(close);
+                    if io_error {
+                        objects
+                            .inner
+                            .read_error
+                            .set(Some(RepositoryError::Unavailable));
+                    }
+                    let reads = objects.inner.reads.get();
+                    assert_eq!(
+                        sender.read_replica_body(&objects, &connection, &mut stream),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    );
+                    assert_eq!(objects.inner.reads.get(), reads + 1);
+                    assert_eq!(
+                        sender.read_replica_body(&objects, &connection, &mut stream),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    );
+                    assert_eq!(objects.inner.reads.get(), reads + 1);
+                    assert_eq!(
+                        sender.finish_replica_body(&objects, &connection, stream),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    );
                 }
-                let reads = objects.inner.reads.get();
+                assert_eq!(session.borrow().is_none(), !transport);
                 assert_eq!(
-                    sender.read_replica_body(&objects, &connection, &mut stream),
-                    Err(IntentError::Rule(RuleError::StaleGeneration))
-                );
-                assert_eq!(objects.inner.reads.get(), reads + 1);
-                assert_eq!(
-                    sender.read_replica_body(&objects, &connection, &mut stream),
-                    Err(IntentError::Rule(RuleError::StaleGeneration))
-                );
-                assert_eq!(objects.inner.reads.get(), reads + 1);
-                assert_eq!(
-                    sender.finish_replica_body(&objects, &connection, stream),
-                    Err(IntentError::Rule(RuleError::StaleGeneration))
+                    sender
+                        .retention()
+                        .unwrap()
+                        .evaluate(&selected(&body))
+                        .unwrap()
+                        .objects()
+                        .len(),
+                    2
                 );
             }
-            assert!(session.borrow().is_none());
-            assert_eq!(
-                sender
-                    .retention()
-                    .unwrap()
-                    .evaluate(&selected(&body))
-                    .unwrap()
-                    .objects()
-                    .len(),
-                2
-            );
         }
     }
 }

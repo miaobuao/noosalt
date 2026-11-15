@@ -5,7 +5,7 @@
 use std::cell::Cell;
 
 use resource_core::identity::DeviceChanges;
-use resource_core::replication::AuthenticatedConnection;
+use resource_core::replication::{AuthenticatedConnection, ConnectionCloseGuard};
 use resource_core::*;
 use resource_crypto::{
     CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, EntropySource,
@@ -218,6 +218,7 @@ struct Replay {
     kernel: Kernel,
     caller: Caller,
     connection: AuthenticatedConnection,
+    transport_watcher: Option<ConnectionCloseGuard>,
     other: AuthenticatedConnection,
     start: Option<DeviceSessionStart>,
     pending: Option<PendingDeviceSession>,
@@ -240,10 +241,13 @@ impl Replay {
         } else {
             SessionRole::Initiator
         };
+        let observed = connection(actors, role);
+        let transport_watcher = Some(observed.close_on_drop());
         Self {
             caller: actors[0].caller(&kernel),
             kernel,
-            connection: connection(actors, role),
+            connection: observed,
+            transport_watcher,
             other: connection(actors, role),
             start: None,
             pending: None,
@@ -399,7 +403,9 @@ impl Replay {
                         self.kernel = kernel(actors, 0xf1);
                         self.caller = actors[0].caller(&self.kernel);
                     }
-                    9 => self.connection.close(),
+                    9 => {
+                        self.transport_watcher.take();
+                    }
                     _ => panic!("unknown session disturbance"),
                 }
                 self.change = 1;

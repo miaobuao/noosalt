@@ -603,7 +603,8 @@ fn publication_and_index_failures_keep_the_pending_original_and_never_acknowledg
 fn revoked_recovery_publication_and_commit_callbacks_never_return_a_retained_receipt() {
     let fixtures = Fixtures::new();
     let root = &fixtures.bodies[1].root;
-    for callback in 0..3 {
+    for case in 0..6 {
+        let callback = case % 3;
         let mut receiver = Receiver::new(&fixtures);
         let mut round = receiver.round(&fixtures, true);
         assert_eq!(
@@ -614,7 +615,12 @@ fn revoked_recovery_publication_and_commit_callbacks_never_return_a_retained_rec
             receiver.supply(&mut round, root.id(), root),
             Ok(ReplicaBodyInput::WaitingPublication)
         );
-        let close = Some(receiver.close_callback());
+        let close = Some(if case < 3 {
+            receiver.close_callback()
+        } else {
+            let guard = receiver.connection.close_on_drop();
+            Box::new(move || drop(guard)) as Box<dyn FnOnce()>
+        });
         match callback {
             0 => *receiver.objects.on_recover.borrow_mut() = close,
             1 => *receiver.objects.on_publish.borrow_mut() = close,

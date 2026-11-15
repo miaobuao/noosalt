@@ -103,6 +103,9 @@ impl Kernel {
             .binding
             .as_ref()
             .ok_or(RuleError::StaleGeneration)?;
+        if !binding.is_open() {
+            return Err(RuleError::StaleGeneration);
+        }
         let local = self.current_subject(caller.subject)?;
         let remote = self.current_subject(peer)?;
         if caller.subject == peer || binding.local == binding.peer {
@@ -114,9 +117,11 @@ impl Kernel {
             return Err(RuleError::WrongScope);
         }
         let mut challenge = [0; 32];
-        entropy
-            .fill_256_bits(&mut challenge)
-            .map_err(|_| resource_crypto::CryptoError::EntropyUnavailable)?;
+        let generated = entropy.fill_256_bits(&mut challenge);
+        if !binding.is_open() {
+            return Err(RuleError::StaleGeneration);
+        }
+        generated.map_err(|_| resource_crypto::CryptoError::EntropyUnavailable)?;
         Ok(DeviceSessionStart {
             guard: SessionGuard {
                 instance: self.instance,
@@ -201,6 +206,7 @@ impl Kernel {
             &peer.body_bytes(),
             &peer.signature,
         )?;
+        self.check_session_guard(&pending.guard)?;
         Ok(DeviceSession {
             guard: Arc::new(pending.guard),
         })

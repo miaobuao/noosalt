@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 
 use resource_core::identity::DeviceChanges;
-use resource_core::replication::AuthenticatedConnection;
+use resource_core::replication::{AuthenticatedConnection, ConnectionCloseGuard};
 use resource_core::*;
 use resource_crypto::{
     CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, EntropySource,
@@ -226,6 +226,56 @@ fn session_start_rejects_untrusted_identity_or_transport_before_entropy() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn a_closure_watcher_stops_session_start_before_entropy_and_after_entropy_callbacks() {
+    struct ClosingEntropy {
+        guard: Option<ConnectionCloseGuard>,
+        fail: bool,
+        calls: usize,
+    }
+    impl EntropySource for ClosingEntropy {
+        fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+            self.calls += 1;
+            output.fill(0x91);
+            self.guard.take();
+            if self.fail {
+                Err(EntropyUnavailable)
+            } else {
+                Ok(())
+            }
+        }
+    }
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (kernel, _) = setup(&[&alice, &bob]);
+    let caller = alice.caller(&kernel);
+    for fail in [false, true] {
+        let connection = connection(&alice, &bob, SessionRole::Initiator);
+        let mut entropy = ClosingEntropy {
+            guard: Some(connection.close_on_drop()),
+            fail,
+            calls: 0,
+        };
+        assert!(matches!(
+            kernel.begin_device_session(&caller, &connection, PROFILE, bob.subject(), &mut entropy),
+            Err(RuleError::StaleGeneration)
+        ));
+        assert_eq!(entropy.calls, 1);
+        assert!(entropy.guard.is_none());
+        assert!(matches!(
+            kernel.begin_device_session(
+                &caller,
+                &connection,
+                PROFILE,
+                bob.subject(),
+                &mut NoEntropy
+            ),
+            Err(RuleError::StaleGeneration)
+        ));
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn peer_hello_must_match_trusted_configuration_before_signing() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
@@ -366,7 +416,7 @@ fn peer_proof_cannot_be_reflected_replayed_relabelled_or_signed_for_another_purp
 fn every_handshake_stage_obeys_connection_lock_instance_and_participant_barriers() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    for disturbance in 0..6 {
+    for disturbance in 0..7 {
         let (mut kernel, _) = setup(&[&alice, &bob]);
         let mut a = connection(&alice, &bob, SessionRole::Initiator);
         let b = connection(&bob, &alice, SessionRole::Responder);
@@ -387,11 +437,12 @@ fn every_handshake_stage_obeys_connection_lock_instance_and_participant_barriers
             }
             3 => enroll(&mut kernel, &alice, 0x81),
             4 => enroll(&mut kernel, &bob, 0x82),
-            _ => {
+            5 => {
                 kernel = Kernel::new(&mut Entropy(0xf1)).unwrap();
                 kernel.add_identity(alice.identity()).unwrap();
                 kernel.add_identity(bob.identity()).unwrap();
             }
+            _ => drop(a.close_on_drop()),
         }
         let error = if disturbance == 1 {
             RuleError::Locked

@@ -287,7 +287,7 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
 fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    for mode in 0..8 {
+    for mode in 0..9 {
         let audit = Audit::default();
         let (receiver, mut sender, _, manager) =
             sessions(&alice, &bob, |inner| AuditedRepository {
@@ -355,6 +355,7 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
                     .retain_history_candidate(conflict.original(), &mut Entropy(0x75))
                     .unwrap();
             }
+            8 => drop(connection.as_ref().unwrap().close_on_drop()),
             _ => unreachable!(),
         }
         let before = (audit.reads.get(), audit.commits.get());
@@ -376,7 +377,7 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
             );
         }
         assert_eq!((audit.reads.get(), audit.commits.get()), before);
-        if mode <= 4 {
+        if matches!(mode, 0..=4 | 8) {
             let (fresh, _) = connect(
                 sender.kernel().unwrap(),
                 &bob,
