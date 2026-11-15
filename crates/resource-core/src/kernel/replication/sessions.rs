@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 
 use resource_crypto::{
     DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
@@ -8,7 +11,7 @@ use resource_types::replication::{
 };
 use resource_types::{Ed25519Signature, ProtocolProfileId};
 
-use crate::lifetime::Lifetime;
+use crate::lifetime::{Invalidated, Lifetime, Revision};
 use crate::replication::{AuthenticatedConnection, ConnectionBinding};
 use crate::{Caller, Kernel, RuleError, Subject};
 
@@ -19,6 +22,8 @@ pub(super) struct SessionGuard {
     peer: Subject,
     profile: ProtocolProfileId,
     identities: [u64; 2],
+    kernel: Revision,
+    identity_revisions: [Revision; 2],
     pub(super) connection: Weak<ConnectionBinding>,
     pub(super) lifetime: Lifetime,
 }
@@ -26,6 +31,47 @@ pub(super) struct SessionGuard {
 impl SessionGuard {
     pub(super) fn profile(&self) -> ProtocolProfileId {
         self.profile
+    }
+
+    fn invalidated(&self) -> DeviceSessionInvalidated {
+        DeviceSessionInvalidated {
+            changes: [
+                self.kernel.closed(),
+                self.identity_revisions[0].closed(),
+                self.identity_revisions[1].closed(),
+                self.lifetime.closed(),
+                self.connection
+                    .upgrade()
+                    .map(|binding| binding.closure.closed())
+                    .unwrap_or_else(Invalidated::expired),
+            ],
+        }
+    }
+}
+
+/// Passive cancellation of one original device qualification: its kernel,
+/// lock, both participant identities, session owner and trusted connection.
+/// It retains none of those owners and grants no resource rights. Ready only
+/// asks the host to abandon/recheck the attempt; it cannot restore a session.
+#[must_use = "await or drop this disposable device qualification notification"]
+pub struct DeviceSessionInvalidated {
+    changes: [Invalidated; 5],
+}
+
+impl Future for DeviceSessionInvalidated {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self
+            .get_mut()
+            .changes
+            .iter_mut()
+            .any(|change| Pin::new(change).poll(cx).is_ready())
+        {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -40,6 +86,12 @@ impl DeviceSessionStart {
     pub fn hello(&self) -> &DeviceSessionHello {
         &self.hello
     }
+
+    /// Watches this original attempt, including after successful prove/finish.
+    /// Dropping the notification neither cancels nor keeps the attempt alive.
+    pub fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.guard.invalidated()
+    }
 }
 
 /// The local device has signed both challenges; peer possession is still unproven.
@@ -52,6 +104,10 @@ pub struct PendingDeviceSession {
 impl PendingDeviceSession {
     pub fn proof(&self) -> &DeviceSessionProof {
         &self.proof
+    }
+
+    pub fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.guard.invalidated()
     }
 }
 
@@ -69,6 +125,12 @@ impl DeviceSession {
     /// Bound claim metadata; use Kernel::check_device_session before use.
     pub fn profile(&self) -> ProtocolProfileId {
         self.guard.profile
+    }
+
+    /// Device authentication only, not a domain/control/resource watch.
+    /// Every actual use still requires the original kernel checks.
+    pub fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.guard.invalidated()
     }
 
     /// Stop all views issued from this session without closing the transport.
@@ -122,6 +184,10 @@ impl Kernel {
             return Err(RuleError::StaleGeneration);
         }
         generated.map_err(|_| resource_crypto::CryptoError::EntropyUnavailable)?;
+        let identities = [
+            self.identity(caller.subject.user)?,
+            self.identity(peer.user)?,
+        ];
         Ok(DeviceSessionStart {
             guard: SessionGuard {
                 instance: self.instance,
@@ -129,7 +195,9 @@ impl Kernel {
                 local: caller.subject,
                 peer,
                 profile,
-                identities: self.session_identities(caller.subject, peer)?,
+                identities: identities.map(|identity| identity.generation()),
+                kernel: self.lifetime.revision().clone(),
+                identity_revisions: identities.map(|identity| identity.revision().clone()),
                 connection: Arc::downgrade(binding),
                 lifetime: Lifetime::default(),
             },

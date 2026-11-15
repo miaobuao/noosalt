@@ -391,6 +391,9 @@ impl Identity {
     pub fn generation(&self) -> u64 {
         self.journal.generation()
     }
+    pub(crate) fn revision(&self) -> &crate::lifetime::Revision {
+        self.journal.revision()
+    }
     pub fn status(&self) -> ControlStatus {
         self.journal.status()
     }

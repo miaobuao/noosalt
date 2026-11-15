@@ -14,6 +14,9 @@ use resource_types::*;
 
 use super::support::*;
 
+#[path = "sessions/invalidation.rs"]
+mod invalidation;
+
 fn connection(local: &Actor, peer: &Actor, role: SessionRole) -> AuthenticatedConnection {
     AuthenticatedConnection::new(
         local.genesis.device.endpoint,
@@ -426,6 +429,11 @@ fn every_handshake_stage_obeys_connection_lock_instance_and_participant_barriers
         let peer_proof = peer.proof().clone();
         let [ready, _] = pending(&kernel, [&alice, &bob], [&a, &b], 0x91);
         let ready = kernel.finish_device_session(ready, &peer_proof).unwrap();
+        let mut notifications = [
+            invalidation::Wait::new(unused.invalidated(), unused.invalidated()),
+            invalidation::Wait::new(unfinished.invalidated(), unfinished.invalidated()),
+            invalidation::Wait::new(ready.invalidated(), ready.invalidated()),
+        ];
         match disturbance {
             0 => a.close(),
             1 => {
@@ -444,6 +452,10 @@ fn every_handshake_stage_obeys_connection_lock_instance_and_participant_barriers
             }
             _ => drop(a.close_on_drop()),
         }
+        for notification in &mut notifications {
+            notification.check(true);
+        }
+        assert!(invalidation::ready(ready.invalidated()));
         let error = if disturbance == 1 {
             RuleError::Locked
         } else {
@@ -476,7 +488,9 @@ fn unrelated_identity_changes_do_not_invalidate_session_but_retirement_does() {
     let b = connection(&bob, &alice, SessionRole::Responder);
     let [local, peer] = pending(&kernel, [&alice, &bob], [&a, &b], 0x91);
     let session = kernel.finish_device_session(local, peer.proof()).unwrap();
+    let mut notification = invalidation::Wait::new(session.invalidated(), session.invalidated());
     enroll(&mut kernel, &carol, 0x83);
+    notification.check(false);
     assert_eq!(kernel.check_device_session(&session, &a), Ok(bob.subject()));
     let second = DeviceSigningKey::generate(&mut Entropy(0x84)).unwrap();
     let manager =
@@ -502,6 +516,7 @@ fn unrelated_identity_changes_do_not_invalidate_session_but_retirement_does() {
         0x87,
     );
     kernel.observe_user(&retirement).unwrap();
+    notification.check(true);
     assert_eq!(
         kernel.check_device_session(&session, &a),
         Err(RuleError::StaleGeneration)
@@ -577,6 +592,7 @@ fn personal_devices_authenticate_without_any_domain_and_drop_closes_pending_stat
         .prove_device_session(second, &first_hello, &second_key)
         .unwrap();
     let session = kernel.finish_device_session(first, second.proof()).unwrap();
+    let mut notification = invalidation::Wait::new(session.invalidated(), session.invalidated());
     assert_eq!(kernel.check_device_session(&session, &a), Ok(peer));
     let pending = kernel
         .begin_device_session(
@@ -588,6 +604,7 @@ fn personal_devices_authenticate_without_any_domain_and_drop_closes_pending_stat
         )
         .unwrap();
     drop(a);
+    notification.check(true);
     assert!(matches!(
         kernel.prove_device_session(pending, &peer_hello, &alice.device),
         Err(RuleError::StaleGeneration)

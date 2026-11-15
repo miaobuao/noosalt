@@ -254,15 +254,26 @@ async fn a_delayed_decoded_reply_cannot_revive_a_locked_receivers_old_intake() {
             _ = &mut response => panic!("unexpected early response"),
         };
         let mut reply = request.prepare_reply(&sender).unwrap();
-        receiver.lock().unwrap();
-        receiver
-            .unlock(pair.actors[1].subject, &pair.actors[1].device)
-            .unwrap();
         let (_server, response) =
             tokio::join!(poll_fn(|cx| reply.poll_send(&sender, cx)), response);
         let (_client, ReplicaMetadataResponse::Fact(original)) = response.unwrap() else {
             panic!("not an original")
         };
+        // The host may already hold decoded bytes when its qualification ends.
+        receiver.lock().unwrap();
+        assert_eq!(
+            receiver.supply_replica_metadata(
+                &mut round,
+                b.observation(),
+                fact.id(),
+                &original,
+                &mut NoEntropy
+            ),
+            Err(IntentError::Rule(RuleError::Locked))
+        );
+        receiver
+            .unlock(pair.actors[1].subject, &pair.actors[1].device)
+            .unwrap();
         assert_eq!(
             receiver.supply_replica_metadata(
                 &mut round,

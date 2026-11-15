@@ -157,7 +157,8 @@ impl<'c> MetadataClient<'c> {
         self,
         request: ReplicaMetadataRequest,
     ) -> Result<(Self, ReplicaMetadataResponse), TransportError> {
-        self.exchange_while(request, std::future::pending()).await
+        let invalidated = self.channel.owner.session().invalidated();
+        self.exchange_while(request, invalidated).await
     }
 
     pub(crate) async fn exchange_while(

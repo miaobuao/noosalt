@@ -9,6 +9,9 @@ use resource_types::{AccessDomainId, EndpointId, ProtocolProfileId, ResourceId, 
 mod support;
 use support::*;
 
+#[path = "transport/invalidated.rs"]
+mod invalidated;
+
 #[tokio::test]
 async fn real_tls_endpoints_and_directions_drive_the_original_device_state_machine() {
     deadline(async {
@@ -198,16 +201,15 @@ async fn observation_revocation_wakes_resource_accept_and_prevents_unpolled_stre
 }
 
 #[tokio::test]
-async fn network_waits_do_not_hold_the_kernel_and_late_handshake_outputs_are_rejected() {
+async fn decoded_handshake_outputs_still_require_the_current_kernel() {
     deadline(async {
         for phase in 0..2 {
             let mut pair = Pair::new().await;
             let [(a, _wa), (b, _wb)] = pair.connect().await;
             let starts = pair.begin([a, b]);
             if phase == 0 {
-                let exchange = exchange_hellos(starts);
+                let [hello, _peer] = exchange_hellos(starts).await;
                 pair.kernels[0].lock().unwrap();
-                let [hello, _peer] = exchange.await;
                 pair.kernels[0]
                     .unlock(pair.actors[0].subject, &pair.actors[0].device)
                     .unwrap();
@@ -217,9 +219,8 @@ async fn network_waits_do_not_hold_the_kernel_and_late_handshake_outputs_are_rej
                 ));
             } else {
                 let hellos = exchange_hellos(starts).await;
-                let exchange = exchange_proofs(pair.prove(hellos));
+                let [proof, _peer] = exchange_proofs(pair.prove(hellos)).await;
                 pair.kernels[0].lock().unwrap();
-                let [proof, _peer] = exchange.await;
                 pair.kernels[0]
                     .unlock(pair.actors[0].subject, &pair.actors[0].device)
                     .unwrap();

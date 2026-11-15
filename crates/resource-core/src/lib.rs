@@ -23,12 +23,12 @@ pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequ
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
-    Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionStart,
-    DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan, HistoricalFactEvidence,
-    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
-    PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
-    ReadHandle, ReplicaCandidateStatus, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
-    ReplicaInvalidated, ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
-    ReplicaView, WorkDisposition,
+    Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionInvalidated,
+    DeviceSessionStart, DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan,
+    HistoricalFactEvidence, HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel,
+    KeyPublication, LocalWorkHandle, PendingDeviceSession, PhaseSecretHandle, PreparedAdmission,
+    PreparedKeyDistribution, ReadHandle, ReplicaCandidateStatus, ReplicaFileIntake,
+    ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryCursor,
+    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

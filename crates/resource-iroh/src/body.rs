@@ -133,7 +133,8 @@ impl<'c> BodyClient<'c> {
     /// Consuming the client makes half-frame cancellation terminal. Replies
     /// can never be correlated with a later request or a different selection.
     pub async fn next(self) -> Result<(Self, ReplicaBodyResponse), TransportError> {
-        self.next_while(std::future::pending()).await
+        let invalidated = self.channel.owner.session().invalidated();
+        self.next_while(invalidated).await
     }
 
     pub(crate) async fn next_while(

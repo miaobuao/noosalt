@@ -16,8 +16,10 @@ EXTENDS Integers, FiniteSets
  Established sessions can also close independently of their transport; a new
  successful handshake replaces the modeled credential slot. Resource-view
  lifetimes are checked separately by API tests, not enumerated in this model.
- Rust replay also checks passive closure notification readiness and wakes;
- this does not model arbitrary executor scheduling or identity/control watches.
+ Rust replay also checks passive connection and device-qualification wakes,
+ including consumed failures and successful one-shot state transfers. These
+ use the original kernel/participant lifetimes, not a new authority ledger.
+ This does not model arbitrary executor scheduling or domain-control watches.
  Sign kinds: valid, wrong role, wrong endpoint, wrong profile, signer failure.
  Finish kinds: valid, peer-signed wrong role, old local challenge, substituted
  peer challenge, wrong signing purpose, wrong signing key. Independent byte-

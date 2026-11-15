@@ -232,6 +232,8 @@ struct Replay {
     start: Option<DeviceSessionStart>,
     pending: Option<PendingDeviceSession>,
     session: Option<DeviceSession>,
+    attempt_invalidation: Option<QualificationWait>,
+    session_invalidation: Option<QualificationWait>,
     session_open: bool,
     attempts: usize,
     change: i64,
@@ -248,6 +250,33 @@ struct ClosureWakes(AtomicUsize);
 impl Wake for ClosureWakes {
     fn wake(self: Arc<Self>) {
         self.0.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct QualificationWait {
+    notification: DeviceSessionInvalidated,
+    wakes: Arc<ClosureWakes>,
+}
+
+impl QualificationWait {
+    fn new(notification: DeviceSessionInvalidated) -> Self {
+        let mut wait = Self {
+            notification,
+            wakes: Arc::default(),
+        };
+        wait.check(false);
+        wait
+    }
+
+    fn check(&mut self, invalid: bool) {
+        let waker = Waker::from(self.wakes.clone());
+        assert_eq!(
+            Pin::new(&mut self.notification)
+                .poll(&mut Context::from_waker(&waker))
+                .is_ready(),
+            invalid
+        );
+        assert_eq!(self.wakes.0.load(Ordering::Relaxed) > 0, invalid);
     }
 }
 
@@ -278,6 +307,8 @@ impl Replay {
             start: None,
             pending: None,
             session: None,
+            attempt_invalidation: None,
+            session_invalidation: None,
             session_open: false,
             attempts: 0,
             change: 0,
@@ -309,6 +340,12 @@ impl Replay {
         }
     }
 
+    fn token_current(&self, stamp: i64) -> bool {
+        !(self.scenario == 7 && self.change == 1)
+            && !(self.scenario == 9 && self.change > 0)
+            && stamp == self.epoch()
+    }
+
     fn apply(&mut self, actors: &[Actor; 3], fixtures: &Fixtures, event: Event) {
         assert_eq!(event[2..], [0, 0], "unknown session payload");
         self.result = match event[0] {
@@ -335,6 +372,7 @@ impl Replay {
                     );
                 assert_eq!(entropy.calls, usize::from(used_entropy));
                 if let Ok(start) = result {
+                    self.attempt_invalidation = Some(QualificationWait::new(start.invalidated()));
                     self.start = Some(start);
                     self.attempts += 1;
                     self.stamp = self.epoch();
@@ -367,6 +405,7 @@ impl Replay {
                     self.pending = Some(pending);
                     1
                 } else {
+                    self.attempt_invalidation.take().unwrap().check(true);
                     self.stamp = -1;
                     0
                 }
@@ -380,8 +419,14 @@ impl Replay {
                 if let Ok(session) = result {
                     assert_eq!(session.profile(), PROFILE);
                     self.session = Some(session);
+                    if let Some(mut previous) = self.session_invalidation.take() {
+                        previous.check(true);
+                    }
+                    self.session_invalidation = self.attempt_invalidation.take();
                     self.session_open = true;
                     self.session_stamp = self.stamp;
+                } else {
+                    self.attempt_invalidation.take().unwrap().check(true);
                 }
                 self.stamp = -1;
                 i64::from(accepted)
@@ -479,6 +524,14 @@ impl Replay {
                     .poll(&mut cx)
                     .is_ready()
             );
+        }
+        let attempt_invalid = !self.token_current(self.stamp);
+        if let Some(wait) = &mut self.attempt_invalidation {
+            wait.check(attempt_invalid);
+        }
+        let session_invalid = !self.session_open || !self.token_current(self.session_stamp);
+        if let Some(wait) = &mut self.session_invalidation {
+            wait.check(session_invalid);
         }
         let usable = self.session.as_ref().is_some_and(|session| {
             self.kernel.check_device_session(session, &self.connection) == Ok(peer)

@@ -135,16 +135,6 @@ impl TransportConnection {
         &self.observation
     }
 
-    /// End owned network work when either original lifetime closes. Watcher
-    /// cancellation can revoke the observation while QUIC is still alive.
-    /// This is cancellation, not an identity/control watch or authorization.
-    pub(crate) async fn while_open<T>(
-        &self,
-        operation: impl Future<Output = Result<T, TransportError>>,
-    ) -> Result<T, TransportError> {
-        self.while_current(std::future::pending(), operation).await
-    }
-
     /// Keep physical-close diagnostics first and scope invalidation before
     /// new network work. The weak signal cancels, never grants authority.
     pub(crate) async fn while_current<T>(

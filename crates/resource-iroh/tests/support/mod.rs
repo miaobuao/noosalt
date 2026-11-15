@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use iroh::RelayMode;
 use iroh::endpoint::{Builder, presets};
-use resource_core::identity::{DeviceRegistration, Identity, UserGenesis};
-use resource_core::{Appointment, Caller, Kernel, Subject};
+use resource_core::identity::{DeviceChanges, DeviceRegistration, Identity, UserGenesis};
+use resource_core::{Appointment, Caller, ControlRecord, Kernel, Request, SignedRequest, Subject};
 use resource_crypto::{
     DeviceSigningKey, EntropySource, EntropyUnavailable, HpkeReceivingKey, ManagementSigningKey,
 };
@@ -17,7 +17,9 @@ use resource_iroh::{
 };
 use resource_types::control::ControlScope;
 use resource_types::replication::{DeviceSessionHello, SessionParty, SessionRole};
-use resource_types::{EndpointId, IdentityProfileId, ProtocolProfileId};
+use resource_types::{
+    CanonicalSet, DeviceRef, EndpointId, IdentityProfileId, IntentNonce, ProtocolProfileId,
+};
 
 pub const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc0; 32]);
 pub const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
@@ -83,6 +85,40 @@ impl Actor {
 
     pub fn caller(&self, kernel: &Kernel) -> Caller {
         kernel.authenticate(self.subject, &self.device).unwrap()
+    }
+
+    pub fn enroll(&self, kernel: &mut Kernel, nonce: u8) {
+        let device = DeviceSigningKey::generate(&mut Entropy(nonce)).unwrap();
+        let registration = DeviceRegistration::sign(
+            self.subject.user,
+            EndpointId::from_bytes([nonce; 32]),
+            self.receiving.public_key(),
+            &device,
+        )
+        .unwrap();
+        let reference = DeviceRef {
+            subject: self.subject,
+            control: self.genesis.id(),
+        };
+        let request = Request {
+            scope: ControlScope::User(self.subject.user),
+            predecessor: self.genesis.id(),
+            term: 0,
+            requester: reference,
+            nonce: IntentNonce::from_bytes([nonce; 32]),
+            action: DeviceChanges {
+                enroll: vec![registration],
+                retire: CanonicalSet::new(vec![]),
+                next_manager: None,
+            },
+        };
+        let record = ControlRecord::sign(
+            SignedRequest::sign(request, &self.device).unwrap(),
+            reference,
+            &self.manager,
+        )
+        .unwrap();
+        kernel.observe_user(&record).unwrap();
     }
 }
 

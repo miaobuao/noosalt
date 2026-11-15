@@ -16,7 +16,7 @@ impl<'c, S: WireValue> Channel<'c, S> {
     pub async fn open(owner: &'c DeviceConnection, scope: S) -> Result<Self, TransportError> {
         let streams = owner
             .transport
-            .while_open(async {
+            .while_current(owner.session().invalidated(), async {
                 let (send, recv) = owner
                     .transport
                     .connection
@@ -50,7 +50,7 @@ impl DeviceConnection {
     pub async fn accept_resource(&self) -> Result<ResourceIncoming<'_>, TransportError> {
         let (streams, bytes) = self
             .transport
-            .while_open(async {
+            .while_current(self.session().invalidated(), async {
                 let (send, recv) = self
                     .transport
                     .connection

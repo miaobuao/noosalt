@@ -9,7 +9,9 @@ use crate::{Kernel, ReadHandle, RuleError, Subject};
 
 mod sessions;
 use sessions::SessionGuard;
-pub use sessions::{DeviceSession, DeviceSessionStart, PendingDeviceSession};
+pub use sessions::{
+    DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
+};
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;

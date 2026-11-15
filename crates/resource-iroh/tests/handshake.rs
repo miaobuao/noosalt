@@ -12,6 +12,9 @@ use resource_types::{DeviceId, Ed25519Signature, EndpointId, ProtocolProfileId};
 mod support;
 use support::*;
 
+#[path = "handshake/invalidated.rs"]
+mod invalidated;
+
 struct NoSignature(DeviceId);
 
 #[derive(Clone, Copy)]

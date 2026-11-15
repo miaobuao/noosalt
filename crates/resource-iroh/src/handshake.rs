@@ -54,8 +54,8 @@ pub struct PeerProof {
 /// Owns the original transport and device session, not any resource rights.
 /// Closing, dropping or beginning a fresh authentication invalidates the old
 /// session's views. Reauthentication never creates a new transport observation.
-/// Network waits end on transport or trusted-observation closure, not on an
-/// identity/control watch; those changes still need host-driven cancellation.
+/// Network waits also end when the original kernel, lock or either participant
+/// identity changes. Resource/control qualification remains a separate check.
 ///
 /// ```compile_fail
 /// use resource_iroh::DeviceConnection;
@@ -93,7 +93,7 @@ impl DeviceHandshake {
     pub async fn exchange_hello(self) -> Result<DeviceHello, TransportError> {
         let (peer, send, recv) = self
             .transport
-            .while_open(async {
+            .while_current(self.start.invalidated(), async {
                 let (mut send, mut recv) = match self.transport.role() {
                     SessionRole::Initiator => self.transport.connection.open_bi().await,
                     SessionRole::Responder => self.transport.connection.accept_bi().await,
@@ -154,7 +154,7 @@ impl DeviceProof {
         let encoded = self.pending.proof().to_canonical_bytes();
         let peer = self
             .transport
-            .while_open(async {
+            .while_current(self.pending.invalidated(), async {
                 let (_, received) = tokio::try_join!(
                     async {
                         self.send
