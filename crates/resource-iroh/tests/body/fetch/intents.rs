@@ -12,6 +12,8 @@ mod metadata;
 mod network_closed;
 #[path = "intents/qualification.rs"]
 mod qualification;
+#[path = "intents/sources.rs"]
+mod sources;
 
 const FETCH: FileFetchId = FileFetchId::from_bytes([0x91; 32]);
 

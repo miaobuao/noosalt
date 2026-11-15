@@ -1,0 +1,304 @@
+use std::sync::Arc;
+
+use resource_iroh::TransportEndpoint;
+
+use super::*;
+
+#[tokio::test]
+async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abandoned_source() {
+    deadline(async {
+        let endpoints = [
+            TransportEndpoint::bind(builder()).await.unwrap(),
+            TransportEndpoint::bind(builder()).await.unwrap(),
+            TransportEndpoint::bind(builder()).await.unwrap(),
+        ];
+        let actors = [
+            Actor::new(10, endpoints[0].id()),
+            Actor::new(30, endpoints[1].id()),
+            Actor::new(50, endpoints[2].id()),
+        ];
+        let (mut original, _) = setup(TestRepository::default(), &actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &actors, 1, true);
+        let (mut alternate, _) = setup(TestRepository::default(), &actors, 2, true);
+        let mut original_objects = Objects::default();
+        let mut alternate_objects = Objects::default();
+        let mut received = Objects::default();
+        let body = Body::new(&[
+            b"an authenticated committed prefix",
+            b"the remaining suffix",
+        ]);
+        body.cache(&mut original, &mut original_objects);
+        body.cache(&mut alternate, &mut alternate_objects);
+        let fact = body.retain(&mut original, &actors[0], vec![]);
+        for session in [&mut receiver, &mut alternate] {
+            session
+                .retain_history_candidate(fact.original(), &mut Entropy(0x75))
+                .unwrap();
+        }
+        let original_id = fact.id();
+        let handle = local(&receiver, &actors[1]);
+        let selection = scope(original_id, ReplicaBodySelection::Full);
+        request(&mut receiver, &handle, FETCH, &selection);
+        let (out, incoming) = tokio::join!(
+            endpoints[0].connect(endpoints[1].addr()),
+            endpoints[1].accept(),
+        );
+        let (a, wa) = out.unwrap();
+        let (b, wb) = incoming.unwrap().unwrap();
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate_peers(
+            [a, b],
+            [&actors[0], &actors[1]],
+            [original.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let key = index();
+        let (mut server, client) = open(
+            [&a, &b],
+            &mut original,
+            &mut original_objects,
+            &receiver,
+            &key,
+            selection.clone(),
+        )
+        .await;
+        let mut leader = client
+            .begin_file_fetch(&mut receiver, &mut received, &handle, FETCH, &key, &[])
+            .unwrap();
+        for object in &body.ordered[..2] {
+            assert_eq!(
+                leader
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::NeedsNetwork
+            );
+            let (next, reply) = tokio::join!(leader.exchange(), async {
+                let mut reply = server
+                    .receive()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .prepare_reply(&original, &original_objects)
+                    .unwrap();
+                poll_fn(|cx| reply.poll_send(&original, &original_objects, cx))
+                    .await
+                    .unwrap()
+            });
+            leader = next.unwrap();
+            server = reply;
+            assert_eq!(
+                leader
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::Staged(object.id())
+            );
+            assert_eq!(
+                leader
+                    .advance(&mut receiver, &mut received, &mut Entropy(0x76))
+                    .unwrap(),
+                BodyFetchProgress::Retained(object.id())
+            );
+        }
+        assert_eq!(
+            leader
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::NeedsNetwork
+        );
+        let mut stalled = Box::pin(leader.exchange());
+        let unanswered = tokio::select! {
+            request = server.receive() => request.unwrap().unwrap(),
+            _ = &mut stalled => panic!("old source has not sent its suffix"),
+        };
+        let (out, incoming) = tokio::join!(
+            endpoints[2].connect(endpoints[1].addr()),
+            endpoints[1].accept(),
+        );
+        let (c, wc) = out.unwrap();
+        let (d, wd) = incoming.unwrap().unwrap();
+        let wc = tokio::spawn(wc);
+        let wd = tokio::spawn(wd);
+        let [c, d] = authenticate_peers(
+            [c, d],
+            [&actors[2], &actors[1]],
+            [alternate.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        assert_eq!(
+            receiver
+                .kernel()
+                .unwrap()
+                .check_device_session(d.session(), d.observation()),
+            Ok(actors[2].subject)
+        );
+        let (server, client) = open(
+            [&c, &d],
+            &mut alternate,
+            &mut alternate_objects,
+            &receiver,
+            &key,
+            selection,
+        )
+        .await;
+        let mut waiter = client
+            .begin_file_fetch(&mut receiver, &mut received, &handle, FETCH, &key, &[])
+            .unwrap();
+        for object in &body.ordered[..2] {
+            assert_eq!(
+                waiter
+                    .advance(&mut receiver, &mut received, &mut NoEntropy)
+                    .unwrap(),
+                BodyFetchProgress::Retained(object.id())
+            );
+        }
+        assert_eq!(
+            waiter
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::WaitingForShared
+        );
+        let mut waiting = Box::pin(waiter.wait_for_shared());
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(
+            waiting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let before = (
+            received.bytes.len(),
+            received.reads.get(),
+            received.recoveries,
+        );
+        drop(stalled);
+        assert!(
+            wakes.count() > 0,
+            "old source still owns shared responsibility"
+        );
+        assert_eq!(
+            (
+                received.bytes.len(),
+                received.reads.get(),
+                received.recoveries
+            ),
+            before
+        );
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        let mut waiter = waiting.await.unwrap();
+        assert_eq!(
+            waiter
+                .advance(&mut receiver, &mut received, &mut NoEntropy)
+                .unwrap(),
+            BodyFetchProgress::NeedsNetwork
+        );
+        // Cancelling the old stream does not close either device session.
+        for (link, expected) in [(&b, actors[0].subject), (&d, actors[2].subject)] {
+            assert_eq!(
+                receiver
+                    .kernel()
+                    .unwrap()
+                    .check_device_session(link.session(), link.observation()),
+                Ok(expected)
+            );
+        }
+        let ((), (status, discarded)) =
+            tokio::join!(serve(server, &alternate, &alternate_objects), async {
+                let mut discarded = Vec::new();
+                loop {
+                    match waiter
+                        .advance(&mut receiver, &mut received, &mut Entropy(0x77))
+                        .unwrap()
+                    {
+                        BodyFetchProgress::NeedsNetwork => {
+                            waiter = waiter.exchange().await.unwrap()
+                        }
+                        BodyFetchProgress::Discarded(id) => discarded.push(id),
+                        BodyFetchProgress::Retained(_) | BodyFetchProgress::Staged(_) => {}
+                        BodyFetchProgress::Complete => break,
+                        BodyFetchProgress::WaitingForShared => {
+                            panic!("new source did not acquire the released responsibility")
+                        }
+                    }
+                }
+                (finish(waiter, &mut receiver, &received, &handle), discarded)
+            });
+        assert_eq!(
+            discarded,
+            body.ordered[..2]
+                .iter()
+                .map(|object| object.id())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!((status.id, status.phase), (FETCH, FileFetchPhase::Acquired));
+        assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 1);
+        assert_eq!(received.bytes.len(), body.ordered.len());
+        for object in &body.ordered {
+            assert_eq!(received.bytes.get(&object.id()), Some(object));
+        }
+        assert_eq!(alternate_objects.reads.get(), body.ordered.len());
+        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 1);
+        let read = receiver
+            .kernel()
+            .unwrap()
+            .open_read(
+                &actors[1].caller(receiver.kernel().unwrap()),
+                DOMAIN,
+                RESOURCE,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            receiver
+                .kernel()
+                .unwrap()
+                .read_fact(&read, original_id)
+                .unwrap()
+                .original(),
+            fact.original()
+        );
+        // The peer may learn the reset or merely queue late bytes. Neither
+        // outcome recreates the abandoned receiver or accepts its reply.
+        let before = (
+            received.bytes.len(),
+            received.reads.get(),
+            received.recoveries,
+        );
+        let mut late = unanswered
+            .prepare_reply(&original, &original_objects)
+            .unwrap();
+        drop(late.poll_send(
+            &original,
+            &original_objects,
+            &mut Context::from_waker(Waker::noop()),
+        ));
+        drop(late);
+        assert_eq!(
+            (
+                received.bytes.len(),
+                received.reads.get(),
+                received.recoveries
+            ),
+            before
+        );
+        assert_eq!(receiver.file_fetch_status(&handle, FETCH).unwrap(), &status);
+        assert_eq!(
+            receiver
+                .plan_collection(&body.ids())
+                .unwrap()
+                .objects()
+                .len(),
+            body.ordered.len()
+        );
+        drop((a, b, c, d));
+        wa.await.unwrap();
+        wb.await.unwrap();
+        wc.await.unwrap();
+        wd.await.unwrap();
+    })
+    .await;
+}

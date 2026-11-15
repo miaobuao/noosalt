@@ -101,13 +101,13 @@ pub fn reference(kernel: &Kernel, actor: &Actor) -> DeviceRef {
         .reference()
 }
 
-/// Both sides preinstall the same trusted controls and their own phase key.
+/// Peers preinstall the same trusted controls and their own phase key.
 /// This deliberately does not bootstrap identities, controls or secrets over QUIC.
-pub fn setup<R: Repository>(
+pub fn setup<R: Repository, const N: usize>(
     repository: R,
-    actors: &[Actor; 2],
+    actors: &[Actor; N],
     local: usize,
-    admit_peer: bool,
+    admit_peers: bool,
 ) -> (ResourceSession<R>, ManagementSigningKey) {
     let mut session =
         ResourceSession::create(repository, STORE, store_key(), &mut Entropy(0xf0)).unwrap();
@@ -143,18 +143,20 @@ pub fn setup<R: Repository>(
             &mut Entropy(0xf2),
         )
         .unwrap();
-    if admit_peer {
-        change(
-            &mut session,
-            alice,
-            &manager,
-            DomainChange::SetMember {
-                user: actors[1].subject.user,
-                role: Some(Role::Viewer),
-            },
-            vec![],
-            0x60,
-        );
+    if admit_peers {
+        for (index, actor) in actors[1..].iter().enumerate() {
+            change(
+                &mut session,
+                alice,
+                &manager,
+                DomainChange::SetMember {
+                    user: actor.subject.user,
+                    role: Some(Role::Viewer),
+                },
+                vec![],
+                0x60_u8.wrapping_add(2 * index as u8),
+            );
+        }
     }
     rotate(&mut session, alice, &manager, vec![], 0x61);
     let actor = &actors[local];
@@ -343,6 +345,14 @@ pub fn large_directory(session: &mut Session, actor: &Actor) -> OpenedResourceFa
 pub async fn authenticate(
     transports: [TransportConnection; 2],
     actors: &[Actor; 2],
+    kernels: [&Kernel; 2],
+) -> [DeviceConnection; 2] {
+    authenticate_peers(transports, [&actors[0], &actors[1]], kernels).await
+}
+
+pub async fn authenticate_peers(
+    transports: [TransportConnection; 2],
+    actors: [&Actor; 2],
     kernels: [&Kernel; 2],
 ) -> [DeviceConnection; 2] {
     let [a, b] = transports;

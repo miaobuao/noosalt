@@ -31,6 +31,8 @@ impl Notification {
 
 struct Replay<'a> {
     receiver: Receiver,
+    other: Link,
+    _other_source: Link,
     rounds: [Option<ReplicaBodyRound<'a>>; 2],
     transfers: [Option<ReplicaBodyTransfer>; 2],
     notifications: [Option<Notification>; 2],
@@ -42,16 +44,50 @@ struct Replay<'a> {
 impl<'a> Replay<'a> {
     fn new(fixtures: &'a Fixtures) -> Self {
         let mut receiver = Receiver::new(fixtures);
-        let rounds = std::array::from_fn(|_| {
-            let mut round = receiver.round(fixtures, false);
+        let (other_source, other) = connect(
+            fixtures.sender.kernel().unwrap(),
+            &fixtures.actors[0],
+            receiver.session.kernel().unwrap(),
+            &fixtures.actors[1],
+        );
+        let rounds = std::array::from_fn(|consumer| {
+            let (connection, device) = if consumer == 0 {
+                (&receiver.connection, &*receiver.device.borrow())
+            } else {
+                (&other.0, &other.1)
+            };
+            let kernel = receiver.session.kernel().unwrap();
+            let intake = kernel
+                .open_replica_intake(device, connection, target())
+                .unwrap();
+            let intake = kernel
+                .open_replica_file_intake(intake, connection, fixtures.versions[0], &[])
+                .unwrap();
+            let mut round = receiver
+                .session
+                .begin_replica_body(
+                    &mut receiver.objects,
+                    intake,
+                    connection,
+                    &fixtures.key,
+                    ReplicaBodySelection::Full,
+                )
+                .unwrap();
             assert_eq!(
-                receiver.advance(&mut round, &mut NoEntropy),
+                receiver.session.advance_replica_body(
+                    &mut receiver.objects,
+                    connection,
+                    &mut round,
+                    &mut NoEntropy
+                ),
                 Ok(ReplicaBodyFetchStep::Fetch(fixtures.bodies[0].root.id()))
             );
             Some(round)
         });
         Self {
             receiver,
+            other,
+            _other_source: other_source,
             rounds,
             transfers: [None, None],
             notifications: [None, None],
@@ -103,8 +139,28 @@ impl<'a> Replay<'a> {
         self.value = consumer as i64;
         match action {
             1 => {
+                let connection = if consumer == 0 {
+                    &self.receiver.connection
+                } else {
+                    &self.other.0
+                };
+                let substituted = if consumer == 0 {
+                    &self.other.0
+                } else {
+                    &self.receiver.connection
+                };
+                assert!(
+                    matches!(
+                        self.receiver.session.claim_replica_body_transfer(
+                            substituted,
+                            self.rounds[consumer].as_ref().unwrap()
+                        ),
+                        Err(IntentError::Rule(RuleError::StaleGeneration))
+                    ),
+                    "shared demand must not qualify a different source connection"
+                );
                 match self.receiver.session.claim_replica_body_transfer(
-                    &self.receiver.connection,
+                    connection,
                     self.rounds[consumer].as_ref().unwrap(),
                 ) {
                     Ok(Some(transfer)) => {
@@ -117,7 +173,7 @@ impl<'a> Replay<'a> {
                             .receiver
                             .session
                             .wait_replica_body_transfer(
-                                &self.receiver.connection,
+                                connection,
                                 self.rounds[consumer].as_ref().unwrap(),
                             )
                             .unwrap();

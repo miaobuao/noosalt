@@ -9,6 +9,10 @@ EXTENDS Integers, FiniteSets
  qualification, publication, cryptography and arbitrary thread schedules are
  separate scopes. Fair local claiming promises only scheduling responsibility,
  not delivery, availability, persistence or full Rust refinement.
+ Rust replay binds the two rounds to independent authenticated connection
+ instances and rejects cross-connection substitution before claiming. The
+ shared demand itself remains source-neutral; real distinct-device handoff
+ and transport cancellation have separate network regression coverage.
 **************************************************************************)
 
 VARIABLES owned, flights, changed, event, result, value, expected, observation
