@@ -6,7 +6,7 @@ use super::sessions::SessionGuard;
 use super::{ReplicaIntake, ReplicaView};
 use crate::files::FileContentRef;
 use crate::replication::AuthenticatedConnection;
-use crate::{FileReadHandle, Kernel, RuleError};
+use crate::{FileReadHandle, Kernel, RuleError, Subject};
 
 /// One fixed, qualified file version, weakly bound to its original device
 /// session. It is not a body traversal, object lookup permission or a lease.
@@ -34,6 +34,12 @@ pub struct ReplicaFileIntake {
 }
 
 impl ReplicaFileIntake {
+    /// Bound local receiver, not authority. Check this intake through the
+    /// kernel before using it to associate private host work with a subject.
+    pub fn subject(&self) -> Subject {
+        self.file.subject()
+    }
+
     pub fn target(&self) -> ResourceRef {
         self.file.target()
     }

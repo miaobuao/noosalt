@@ -15,6 +15,7 @@ use crate::PrivateKeyBinding;
 use crate::control_work::{DomainControlWorkIndex, PreparedDomainControl};
 use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
+use crate::fetch::FetchBinding;
 use crate::import::ImportBinding;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
 use crate::secrets::{HistoricalPhaseSecretObservation, PhaseSecretObservation};
@@ -89,6 +90,7 @@ pub(crate) enum SessionEvent {
     UserSetup(UserSetupEvent),
     PrepareDomainControl(Arc<PreparedDomainControl>),
     CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation),
+    FileFetch(FetchBinding),
 }
 
 impl SessionEvent {
@@ -150,6 +152,7 @@ impl SessionEvent {
                 work.complete(binding)?;
             }
             Self::FileImport(binding) => work.update_import(binding)?,
+            Self::FileFetch(binding) => work.fetches.apply(binding)?,
             Self::FileEdit(binding) => {
                 work.validate_edit(binding)?;
                 if binding.status.revision == RecordRevision::FIRST {
@@ -251,6 +254,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(14);
                 observation.encode(encoder);
             }
+            Self::FileFetch(binding) => {
+                encoder.unsigned(15);
+                binding.encode(encoder);
+            }
         }
     }
 
@@ -282,6 +289,7 @@ impl WireValue for SessionEvent {
             14 => Ok(Self::CacheHistoricalPhaseSecret(
                 HistoricalPhaseSecretObservation::decode(decoder)?,
             )),
+            15 => Ok(Self::FileFetch(FetchBinding::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

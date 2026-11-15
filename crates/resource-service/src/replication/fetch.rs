@@ -2,7 +2,7 @@ use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
-use resource_core::{ReplicaFileIntake, RuleError};
+use resource_core::{ReplicaFileIntake, RuleError, Subject};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_types::cipher::CipherObjectV1;
 use resource_types::{FactId, ObjectId, ResourceRef};
@@ -34,6 +34,10 @@ pub struct ReplicaBodyRound<'a> {
 }
 
 impl ReplicaBodyRound<'_> {
+    pub(crate) fn subject(&self) -> Subject {
+        self.intake.subject()
+    }
+
     pub fn target(&self) -> ResourceRef {
         self.intake.target()
     }

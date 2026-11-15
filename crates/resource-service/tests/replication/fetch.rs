@@ -22,6 +22,8 @@ mod demands;
 #[cfg(target_os = "linux")]
 #[path = "fetch/durable.rs"]
 mod durable;
+#[path = "fetch/intents.rs"]
+mod intents;
 #[path = "fetch/ranges.rs"]
 mod ranges;
 

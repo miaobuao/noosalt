@@ -59,7 +59,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
 
     const { output, directory } = tlc(model.name, source);
     assert.match(output, /Model checking completed\. No error has been found\./);
-    assert.match(output, /Finished checking temporal properties/);
+    if (model.progress !== false) assert.match(output, /Finished checking temporal properties/);
     const summary = [...output.matchAll(/([\d,]+) states generated, ([\d,]+) distinct states found, ([\d,]+) states left on queue\./g)].at(-1);
     assert(summary, 'missing TLC state-space summary');
     const count = (value) => Number(value.replaceAll(',', ''));
@@ -92,7 +92,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
     });
     assert.equal(scenarios.reduce((sum, scenario) => sum + scenario.states, 0), graph.nodes.size);
     assert.equal(scenarios.reduce((sum, scenario) => sum + scenario.edges, 0), graph.edges.length);
-    const report = { ...model.dimensions, states: graph.nodes.size, edges: graph.edges.length,
+    const report = { ...model.dimensions, progressChecked: model.progress !== false, states: graph.nodes.size, edges: graph.edges.length,
       traces: traces.length, transitions, scenarios, coverage, rustReplayed: false,
       detectedModelMutations: [] };
     const reportPath = join(artifacts, model.report);
@@ -137,7 +137,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
     for (const model of models) verifyModel(model);
     console.log(args.includes('--model-only')
       ? `${label} models passed; Rust replay explicitly skipped (--model-only).`
-      : `${label} safety, bounded progress and Rust trace conformance passed.`);
+      : `${label} safety${models.every((model) => model.progress !== false) ? ', bounded progress' : ''} and Rust trace conformance passed.`);
   } catch (error) {
     console.error(error);
     console.error(`Verification failed; artifacts retained at ${artifacts}`);

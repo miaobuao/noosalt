@@ -286,6 +286,7 @@ pub(crate) struct WorkIndex {
     pending: BTreeMap<Subject, BTreeSet<ObjectWorkId>>,
     pub imports: ImportIndex,
     pub edits: EditIndex,
+    pub fetches: crate::fetch::FetchIndex,
 }
 
 impl WorkIndex {

@@ -63,6 +63,8 @@ ids!(
     ObjectWorkId,
     /// One private sequential byte import, independent of a shared file fact.
     FileImportId,
+    /// One installation-local acquisition intent, never a read capability.
+    FileFetchId,
     /// One encrypted recovery bundle, not a live device or resource identity.
     BackupId,
     /// A user-approved recovery destination, never a file access capability.

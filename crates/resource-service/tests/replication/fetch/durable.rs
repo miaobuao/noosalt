@@ -7,7 +7,7 @@ use resource_repository::{FileObjectRepository, SqliteRepository};
 use super::*;
 use support::durable::{ExitObjects, ExitRepository, Scratch, assert_no_secrets};
 
-fn seed<R: Repository>(repository: R, fixtures: &Fixtures) -> ResourceSession<R> {
+pub(super) fn seed<R: Repository>(repository: R, fixtures: &Fixtures) -> ResourceSession<R> {
     let actors = &fixtures.actors;
     let (mut session, manager) =
         setup_repository_ready(repository, &[&actors[0], &actors[1]], 0xf0);

@@ -7,6 +7,7 @@ mod domain_index;
 mod editing;
 mod error;
 mod facts;
+mod fetch;
 mod files;
 mod history_grant;
 mod host;
@@ -32,6 +33,7 @@ pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
 pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
+pub use fetch::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus};
 pub use files::{
     FileCommitCheckpoint, FileCommitValidation, FileEditSubmission, FileIntentService,
     FileOperationStage, FileOperationStatus,

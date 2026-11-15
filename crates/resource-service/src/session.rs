@@ -26,6 +26,7 @@ mod body_work;
 mod control_work;
 mod domain_index;
 mod editing;
+mod fetch;
 mod history;
 mod import;
 mod objects;
@@ -316,7 +317,9 @@ impl<R: Repository> ResourceSession<R> {
             && deferred.is_none()
             && !matches!(
                 event,
-                SessionEvent::UserSetup(_) | SessionEvent::PrepareDomainControl(_)
+                SessionEvent::UserSetup(_)
+                    | SessionEvent::PrepareDomainControl(_)
+                    | SessionEvent::FileFetch(_)
             )
         {
             return Ok(());
