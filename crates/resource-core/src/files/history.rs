@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId};
+use resource_types::{AccessDomainId, CanonicalSet, FactId, ResourceId, ResourceRef};
 
 use crate::RuleError;
 use crate::authority::WriterAuthorization;
@@ -12,6 +12,9 @@ use super::{OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
 mod seal;
 pub(crate) use seal::ValidatedResourcePath;
 pub use seal::{ValidatedResourceSeal, ValidatedResourceSealChain, ValidatedSeal};
+mod bindings;
+use bindings::MissingBindings;
+pub(crate) use bindings::ResourceBinding;
 
 #[cfg(test)]
 pub(super) mod test_support;
@@ -34,6 +37,7 @@ pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
     pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+    missing_bindings: MissingBindings,
     #[cfg(test)]
     pub(super) eligibility_visits: std::cell::Cell<usize>,
     #[cfg(test)]
@@ -67,6 +71,12 @@ impl ResourceHistory {
         self.genesis
             .get(&(domain, resource))
             .map(|bindings| bindings.lifetime.revision())
+    }
+
+    pub(crate) fn observe_binding(&self, target: ResourceRef) -> ResourceBinding {
+        self.binding_revision(target.domain, target.resource)
+            .map(|revision| ResourceBinding::Present(revision.clone()))
+            .unwrap_or_else(|| self.missing_bindings.observe(target))
     }
 
     pub(crate) fn validate(
@@ -126,6 +136,10 @@ impl ResourceHistory {
             return;
         }
         let body = validated.fact.body();
+        let new_binding = body.is_genesis().then_some(ResourceRef {
+            domain: body.domain,
+            resource: body.resource,
+        });
         if body.is_genesis() {
             self.genesis
                 .entry((body.domain, body.resource))
@@ -143,6 +157,9 @@ impl ResourceHistory {
             .or_default()
             .insert(id);
         self.facts.insert(id, validated);
+        if let Some(target) = new_binding {
+            self.missing_bindings.retained(target);
+        }
     }
 
     pub(super) fn causal_past(

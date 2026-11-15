@@ -6,11 +6,10 @@ use resource_types::inventory::{
 };
 use resource_types::{FactId, ReplicaInventoryId, ResourceKind, ResourceRef};
 
-use super::ReplicaView;
 use super::sessions::SessionGuard;
-use crate::files::SignedResourceFact;
+use super::{ReplicaInvalidated, ReplicaView};
+use crate::files::{ResourceBinding, SignedResourceFact};
 use crate::kernel::reading::ReadQualification;
-use crate::lifetime::Revision;
 use crate::replication::AuthenticatedConnection;
 use crate::{Kernel, RuleError};
 
@@ -30,7 +29,7 @@ use crate::{Kernel, RuleError};
 pub struct ReplicaInventorySnapshot {
     session: Weak<SessionGuard>,
     qualification: ReadQualification,
-    binding: Option<Revision>,
+    binding: ResourceBinding,
     identity: Arc<()>,
     index: InventoryIndex,
 }
@@ -45,6 +44,14 @@ impl ReplicaInventorySnapshot {
 
     pub fn kind(&self) -> ResourceKind {
         self.index.scope().kind
+    }
+
+    /// Passive original qualification, including first/competing genesis.
+    /// Ordinary new versions do not extend or invalidate this fixed set.
+    /// No history, device session, permission or storage result is retained.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        ReplicaInvalidated::new(self.qualification.invalidations(), &self.session)
+            .with_binding(self.binding.invalidated())
     }
 
     /// Position data only. Copying/replaying a cursor cannot extend the
@@ -114,10 +121,7 @@ impl Kernel {
         Ok(ReplicaInventorySnapshot {
             session: view.session.clone(),
             qualification: self.qualify_subject_read(peer, target.domain, target.resource)?,
-            binding: self
-                .files
-                .binding_revision(target.domain, target.resource)
-                .cloned(),
+            binding: self.files.observe_binding(target),
             identity: Arc::new(()),
             index: InventoryIndex::new(scope, facts),
         })
@@ -240,12 +244,7 @@ impl Kernel {
         self.check_read_qualification(&snapshot.qualification)?;
         let target = snapshot.target();
         let binding = self.files.binding_revision(target.domain, target.resource);
-        let unchanged = match (&snapshot.binding, binding) {
-            (Some(before), Some(now)) => before == now,
-            (None, None) => true,
-            _ => false,
-        };
-        if !unchanged {
+        if !snapshot.binding.matches(binding) {
             return Err(RuleError::StaleGeneration);
         }
         Ok(())

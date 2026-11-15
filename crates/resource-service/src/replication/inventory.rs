@@ -1,6 +1,6 @@
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
-use resource_core::{ReplicaInventorySnapshot, RuleError};
+use resource_core::{ReplicaInvalidated, ReplicaInventorySnapshot, RuleError};
 use resource_types::codec::DecodeError;
 use resource_types::inventory::{
     InventoryCommitment, InventoryNode, InventoryPrefix, InventoryProof,
@@ -38,6 +38,12 @@ pub struct ReplicaInventoryRound {
 impl ReplicaInventoryRound {
     pub fn target(&self) -> ResourceRef {
         self.snapshot.target()
+    }
+
+    /// Original fixed snapshot invalidation, not a comparison/progress or
+    /// storage-readiness notification. Dropping this wait cancels no work.
+    pub fn invalidated(&self) -> ReplicaInvalidated {
+        self.snapshot.invalidated()
     }
 }
 

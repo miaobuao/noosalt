@@ -2,6 +2,9 @@ use resource_types::inventory::{InventoryIndex, InventoryPrefix};
 
 use super::*;
 
+#[path = "inventory/invalidated.rs"]
+mod invalidated;
+
 async fn response<'c>(
     fetch: MetadataFetch<'c>,
     send: &mut iroh::endpoint::SendStream,

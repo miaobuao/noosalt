@@ -24,7 +24,7 @@ enum Change {
 }
 
 #[derive(Default)]
-struct Wakes(AtomicUsize);
+pub(super) struct Wakes(pub(super) AtomicUsize);
 
 impl Wake for Wakes {
     fn wake(self: Arc<Self>) {
@@ -32,7 +32,7 @@ impl Wake for Wakes {
     }
 }
 
-fn poll(wait: &mut ReplicaInvalidated, waker: &Waker) -> Poll<()> {
+pub(super) fn poll(wait: &mut ReplicaInvalidated, waker: &Waker) -> Poll<()> {
     Pin::new(wait).poll(&mut Context::from_waker(waker))
 }
 

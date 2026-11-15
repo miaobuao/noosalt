@@ -1,7 +1,11 @@
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::Waker;
 
 use resource_types::inventory::{InventoryIndex, InventoryNode, InventoryPrefix};
 
+use super::invalidation::{Wakes, poll};
 use super::*;
 
 pub(super) fn page(
@@ -65,9 +69,20 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
         .unwrap();
     assert!(result.complete && result.facts.is_empty());
     assert_eq!(page(&kernel, &empty, &connection, &result.next), Ok(vec![]));
+    let mut empty_wait = empty.invalidated();
+    let wakes = Arc::<Wakes>::default();
+    let waker = Waker::from(wakes.clone());
+    assert!(poll(&mut empty_wait, &waker).is_pending());
 
     let root = file(&kernel, &alice, vec![], 1);
+    let other = resource_fact(&kernel, &alice, OTHER, vec![], root.body().metadata.clone());
+    kernel.retain_history_candidate(&other).unwrap();
+    assert!(poll(&mut empty_wait, &waker).is_pending());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     kernel.retain_history_candidate(&root).unwrap();
+    assert!(poll(&mut empty_wait, &waker).is_ready());
+    assert!(poll(&mut empty.invalidated(), &waker).is_ready());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     assert_eq!(
         page(&kernel, &empty, &connection, &empty_cursor),
         Err(RuleError::StaleGeneration)
@@ -85,6 +100,8 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let identical = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
+    let mut snapshot_wait = snapshot.invalidated();
+    assert!(poll(&mut snapshot_wait, &waker).is_pending());
     let commitment = kernel
         .replica_inventory_commitment(&snapshot, &connection)
         .unwrap();
@@ -124,6 +141,8 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     );
     let late = file(&kernel, &alice, vec![root.id()], 66);
     kernel.retain_history_candidate(&late).unwrap();
+    assert!(poll(&mut snapshot_wait, &waker).is_pending());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     let current = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
@@ -203,6 +222,8 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
 
     let competing = file(&kernel, &alice, vec![], 67);
     kernel.retain_history_candidate(&competing).unwrap();
+    assert!(poll(&mut snapshot_wait, &waker).is_ready());
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
     for snapshot in [&snapshot, &identical, &current] {
         assert_eq!(
             page(&kernel, snapshot, &connection, &snapshot.cursor()),

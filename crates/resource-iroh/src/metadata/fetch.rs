@@ -238,19 +238,18 @@ impl<'c> MetadataFetch<'c> {
 
     /// No session borrow crosses the wait. Consuming the owner makes errors
     /// and half-frame cancellation terminal for this stream, not the journal.
-    /// Facts also stop when their original intake is invalidated. Inventory
-    /// snapshots have a separate barrier, not this intake's lifetime.
+    /// Original intake/snapshot invalidation stops the attempt, including an
+    /// empty inventory's first genesis. Ready never accepts a network reply.
     pub async fn exchange(self) -> Result<Self, TransportError> {
         let Phase::Network(request) = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
-        let (client, response) = if let Some(Work::Facts(round)) = &self.work {
-            self.client
-                .exchange_while(request, round.invalidated())
-                .await?
-        } else {
-            self.client.exchange(request).await?
+        let invalidated = match self.work.as_ref().ok_or(TransportError::Finished)? {
+            Work::Commitment(snapshot) => snapshot.invalidated(),
+            Work::Inventory(round) => round.invalidated(),
+            Work::Facts(round) => round.invalidated(),
         };
+        let (client, response) = self.client.exchange_while(request, invalidated).await?;
         Ok(Self {
             client,
             work: self.work,

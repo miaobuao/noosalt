@@ -1,6 +1,10 @@
 // Finite real-API replay. Four qualified originals occupy the four two-bit
 // prefixes; proofs are immutable data, not transport or metadata credentials.
-use resource_core::{ControlCheckpoint, ReplicaInventorySnapshot};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Waker};
+
+use resource_core::{ControlCheckpoint, ReplicaInvalidated, ReplicaInventorySnapshot};
 use resource_service::{
     ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataSource,
 };
@@ -163,6 +167,7 @@ struct Replay {
     provider: Link,
     source: ReplicaMetadataSource,
     round: ReplicaInventoryRound,
+    invalidated: ReplicaInvalidated,
     checkpoint: ControlCheckpoint,
     scenario: usize,
     live: bool,
@@ -223,6 +228,7 @@ impl Replay {
         let round = receiver
             .begin_replica_inventory(snapshot, &link.0, commitment)
             .unwrap();
+        let invalidated = round.invalidated();
         let checkpoint = receiver.kernel().unwrap().control_checkpoint();
         audit.reads.set(0);
         audit.commits.set(0);
@@ -233,6 +239,7 @@ impl Replay {
             provider,
             source,
             round,
+            invalidated,
             checkpoint,
             scenario,
             live: true,
@@ -351,9 +358,15 @@ impl Replay {
         }
     }
 
-    fn observation(&self, fixtures: &Fixtures) -> [i64; 11] {
+    fn observation(&mut self, fixtures: &Fixtures) -> [i64; 11] {
         let kernel = self.receiver.kernel().unwrap();
         let io = (self.audit.reads.get(), self.audit.commits.get());
+        assert_eq!(
+            Pin::new(&mut self.invalidated)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready(),
+            !self.live || self.invalid,
+        );
         assert_eq!(
             self.receiver
                 .check_replica_inventory_round(&self.round, &self.link.0)
