@@ -6,9 +6,6 @@ use resource_service::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetada
 
 use super::*;
 
-#[path = "../../../../verification/trace-replay.rs"]
-mod trace_replay;
-
 const SCENARIOS: usize = 7;
 type Event = [i64; 4];
 type Observation = [i64; 11];

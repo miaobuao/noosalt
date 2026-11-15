@@ -144,6 +144,7 @@ fn compressed_inventory_matches_independent_layers_and_frozen_blake3_roots() {
             for depth in [0, 1, 7, 8, 9, 63, 127, 128, 129, 254, 255, 256] {
                 let prefix = InventoryPrefix::for_fact(key, depth).unwrap();
                 let proof = index.probe(prefix);
+                assert_eq!(index.subtree_root(prefix), reference.root(prefix));
                 assert_eq!(
                     proof.verify(&commitment, prefix),
                     Ok(reference.root(prefix))

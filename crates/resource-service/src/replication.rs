@@ -9,6 +9,9 @@ use resource_types::{CanonicalSet, FactId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
+mod inventory;
+pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
+
 /// A bounded-step fetch of explicitly requested metadata and its dependencies.
 /// Pending originals are ciphertext in memory, not accepted metadata. Durable
 /// candidates remain solely in the ordinary session journal. A fresh round

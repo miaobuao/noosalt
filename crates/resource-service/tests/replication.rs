@@ -20,8 +20,17 @@ mod support;
 use support::*;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "replication/conformance.rs"]
 mod conformance;
+#[path = "replication/inventory.rs"]
+mod inventory;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "replication/inventory_conformance.rs"]
+mod inventory_conformance;
 #[path = "replication/rounds.rs"]
 mod rounds;
 

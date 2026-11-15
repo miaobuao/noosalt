@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 use resource_types::inventory::{
     InventoryCommitment, InventoryIndex, InventoryPrefix, InventoryProof, InventoryScope,
 };
-use resource_types::{FactId, ResourceKind, ResourceRef};
+use resource_types::{FactId, ReplicaInventoryId, ResourceKind, ResourceRef};
 
 use super::ReplicaView;
 use super::sessions::SessionGuard;
@@ -137,6 +137,31 @@ impl Kernel {
         let proof = snapshot.index.probe(prefix);
         self.check_inventory_snapshot(snapshot, connection)?;
         Ok(proof)
+    }
+
+    /// Qualified local pruning without generating or verifying our own proof.
+    pub fn replica_inventory_subtree_root(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+        prefix: InventoryPrefix,
+    ) -> Result<ReplicaInventoryId, RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)?;
+        let root = snapshot.index.subtree_root(prefix);
+        self.check_inventory_snapshot(snapshot, connection)?;
+        Ok(root)
+    }
+
+    /// Exact membership in this fixed disclosed set, not candidate validity,
+    /// durable availability or current metadata eligibility outside the set.
+    pub fn replica_inventory_contains(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+        id: FactId,
+    ) -> Result<bool, RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)?;
+        Ok(snapshot.index.facts().as_slice().binary_search(&id).is_ok())
     }
 
     /// Demand is caller-selected backpressure, not a protocol size limit.

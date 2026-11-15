@@ -123,6 +123,11 @@ impl InventoryIndex {
         self.tree().probe(prefix)
     }
 
+    /// Local data lookup, not remote proof verification or publication rights.
+    pub fn subtree_root(&self, prefix: InventoryPrefix) -> ReplicaInventoryId {
+        self.tree().root_at(prefix)
+    }
+
     fn tree(&self) -> &Tree {
         self.0
             .tree

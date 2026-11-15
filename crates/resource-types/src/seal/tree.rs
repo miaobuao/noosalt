@@ -148,7 +148,16 @@ mod tests {
         }
         let tree = Tree::new(domain, &claims);
         assert_eq!(tree.0.node_count(), 2 * claims.len() - 1);
+        let (root, hashes) = counted_hashes(|| tree.0.root_at(selected.as_bytes(), 0));
+        assert_eq!(root, tree.root());
+        assert_eq!(
+            hashes, 0,
+            "the cached whole root must not be unfolded again"
+        );
         for resource in claims.keys() {
+            let (root, hashes) = counted_hashes(|| tree.0.root_at(resource.as_bytes(), 256));
+            assert_eq!(root, leaf(domain, *resource, &claims[resource]));
+            assert_eq!(hashes, 0, "local inclusion needs no proof or path hashing");
             let (proof, hashes) = counted_hashes(|| tree.prove(*resource, &claims));
             assert_eq!(hashes, 0, "cached inclusion must not rehash sibling paths");
             assert_eq!(proof.facts, claims[resource]);
@@ -192,6 +201,12 @@ mod tests {
         let tree = Tree::new(domain, &claims);
         let mut absent = [0; 32];
         absent[0] = 0x80;
+        let (root, hashes) = counted_hashes(|| tree.0.root_at(&absent, 256));
+        assert_eq!(root, empty_roots(domain)[256]);
+        assert_eq!(
+            hashes, 0,
+            "local absence must not hash an unused sibling proof"
+        );
         let (proof, hashes) =
             counted_hashes(|| tree.prove(ResourceId::from_bytes(absent), &claims));
         assert_eq!(hashes, 255);

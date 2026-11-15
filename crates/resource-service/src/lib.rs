@@ -55,7 +55,10 @@ pub use recovery_target::{
     RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
     RecoverySetupRequest,
 };
-pub use replication::{ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataStep};
+pub use replication::{
+    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
+    ReplicaMetadataRound, ReplicaMetadataStep,
+};
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;

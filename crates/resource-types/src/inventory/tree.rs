@@ -74,6 +74,10 @@ impl Tree {
         self.0.root()
     }
 
+    pub fn root_at(&self, prefix: InventoryPrefix) -> ReplicaInventoryId {
+        self.0.root_at(prefix.bits(), usize::from(prefix.depth()))
+    }
+
     pub fn probe(&self, prefix: InventoryPrefix) -> InventoryProof {
         let proof = self.0.probe(prefix.bits(), usize::from(prefix.depth()));
         let node = match proof.subtree {

@@ -15,15 +15,26 @@ pub(super) fn page(
         .map(|page| page.facts.to_vec());
     let commitment = kernel.replica_inventory_commitment(snapshot, connection);
     let proof = kernel.replica_inventory_probe(snapshot, connection, InventoryPrefix::root());
+    let subtree =
+        kernel.replica_inventory_subtree_root(snapshot, connection, InventoryPrefix::root());
+    let membership = kernel.replica_inventory_contains(
+        snapshot,
+        connection,
+        FactId::from_object_id(ObjectId::from_bytes([0xff; 32])),
+    );
     match &output {
         Err(error) if *error != RuleError::WrongScope => {
             assert_eq!(commitment, Err(error.clone()));
             assert_eq!(proof, Err(error.clone()));
+            assert_eq!(subtree, Err(error.clone()));
+            assert_eq!(membership, Err(error.clone()));
         }
         _ => {
             let commitment = commitment.unwrap();
             assert_eq!(commitment.scope.target, snapshot.target());
             assert_eq!(commitment.scope.kind, snapshot.kind());
+            assert_eq!(subtree, Ok(commitment.root));
+            assert!(membership.is_ok());
             assert_eq!(
                 proof.unwrap().verify(&commitment, InventoryPrefix::root()),
                 Ok(commitment.root)
@@ -116,6 +127,20 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let current = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
+    for id in ids.as_slice() {
+        assert_eq!(
+            kernel.replica_inventory_contains(&snapshot, &connection, *id),
+            Ok(true)
+        );
+    }
+    assert_eq!(
+        kernel.replica_inventory_contains(&snapshot, &connection, late.id()),
+        Ok(false)
+    );
+    assert_eq!(
+        kernel.replica_inventory_contains(&current, &connection, late.id()),
+        Ok(true)
+    );
     assert_ne!(
         commitment.root,
         kernel

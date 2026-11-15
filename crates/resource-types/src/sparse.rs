@@ -173,26 +173,47 @@ impl<H: Hashing> Tree<H> {
     /// A compressed node for the requested bit prefix, plus only nonempty
     /// ancestor siblings. Prefix validation belongs to the public value type.
     pub fn probe(&self, key: &[u8; 32], depth: usize) -> Proof<H::Hash> {
+        let mut siblings = Vec::new();
+        let subtree = self
+            .lookup(key, depth, Some(&mut siblings))
+            .map_or(Subtree::Empty, Node::subtree);
+        Proof { subtree, siblings }
+    }
+
+    /// Trusted local comparison needs no proof allocation, empty-root rebuild
+    /// or ancestor hashing. Only a query ending inside a compressed edge
+    /// unfolds the necessary suffix of that edge.
+    pub fn root_at(&self, key: &[u8; 32], depth: usize) -> H::Hash {
+        if depth == 0 {
+            return self.root;
+        }
+        self.lookup(key, depth, None)
+            .map_or(self.empty[depth], |node| {
+                node.at(&self.hashing, depth, &self.empty)
+            })
+    }
+
+    fn lookup(
+        &self,
+        key: &[u8; 32],
+        depth: usize,
+        mut siblings: Option<&mut Vec<Sibling<H::Hash>>>,
+    ) -> Option<&Node<H::Hash>> {
         assert!(depth <= 256);
-        let mut proof = Proof {
-            subtree: Subtree::Empty,
-            siblings: Vec::new(),
-        };
-        let Some(mut node) = self.node.as_ref() else {
-            return proof;
-        };
+        let mut node = self.node.as_ref()?;
         loop {
             let different = divergence(key, &node.anchor);
             if different < depth.min(node.depth) {
-                proof.siblings.push(Sibling {
-                    depth: different as u8,
-                    root: node.at(&self.hashing, different + 1, &self.empty),
-                });
-                return proof;
+                if let Some(siblings) = siblings {
+                    siblings.push(Sibling {
+                        depth: different as u8,
+                        root: node.at(&self.hashing, different + 1, &self.empty),
+                    });
+                }
+                return None;
             }
             if depth <= node.depth {
-                proof.subtree = node.subtree();
-                return proof;
+                return Some(node);
             }
             let children = node.children.as_ref().unwrap();
             let (selected, sibling_root) = if bit(key, node.depth) {
@@ -200,10 +221,12 @@ impl<H: Hashing> Tree<H> {
             } else {
                 (&children.left, children.right_root)
             };
-            proof.siblings.push(Sibling {
-                depth: node.depth as u8,
-                root: sibling_root,
-            });
+            if let Some(siblings) = &mut siblings {
+                siblings.push(Sibling {
+                    depth: node.depth as u8,
+                    root: sibling_root,
+                });
+            }
             node = selected;
         }
     }
