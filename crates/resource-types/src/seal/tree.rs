@@ -217,4 +217,66 @@ mod tests {
             Ok(())
         );
     }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn local_subtree_comparison_reuses_cached_compressed_edges_not_just_leaf_roots() {
+        let domain = AccessDomainId::from_bytes([1; 32]);
+        let mut right = [0; 32];
+        right[15] = 1;
+        let mut adjacent = [0; 32];
+        adjacent[31] = 1;
+        let claims: BTreeMap<_, _> = [[0; 32], adjacent, right]
+            .into_iter()
+            .enumerate()
+            .map(|(ordinal, key)| {
+                (
+                    ResourceId::from_bytes(key),
+                    CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
+                        [ordinal as u8; 32],
+                    ))]),
+                )
+            })
+            .collect();
+        let tree = Tree::new(domain, &claims);
+        assert_eq!(tree.0.node_count(), 5);
+        let zero = ResourceId::from_bytes([0; 32]);
+        let proof = tree.prove(zero, &claims);
+        assert_eq!(
+            proof
+                .siblings
+                .iter()
+                .map(|sibling| sibling.depth)
+                .collect::<Vec<_>>(),
+            [127, 255]
+        );
+        let expected_right = proof.siblings[0].root;
+        for _ in 0..3 {
+            let (root, hashes) = counted_hashes(|| tree.0.root_at(&right, 128));
+            assert_eq!(root, expected_right);
+            assert_eq!(hashes, 0, "the cached child edge must not be rehashed");
+        }
+        // Querying inside an edge still unfolds just its necessary suffix;
+        // neither that root nor these query results add retained tree nodes.
+        let (root, hashes) = counted_hashes(|| tree.0.root_at(zero.as_bytes(), 200));
+        assert_eq!(hashes, 55);
+        let mut expected = proof.siblings[1].root;
+        let empty = empty_roots(domain);
+        let hashing = SealHashing(domain);
+        expected = hashing.branch(255, leaf(domain, zero, &claims[&zero]), expected);
+        for depth in (200..255).rev() {
+            expected = hashing.branch(depth, expected, empty[depth + 1]);
+        }
+        assert_eq!(root, expected);
+        for depth in (128..200).rev() {
+            expected = hashing.branch(depth, expected, empty[depth + 1]);
+        }
+        let (root, hashes) = counted_hashes(|| tree.0.root_at(zero.as_bytes(), 128));
+        assert_eq!(root, expected);
+        assert_eq!(
+            hashes, 0,
+            "internal child edges reuse their cached roots too"
+        );
+        assert_eq!(tree.0.node_count(), 5);
+    }
 }

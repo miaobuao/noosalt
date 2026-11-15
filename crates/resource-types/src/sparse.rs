@@ -33,6 +33,12 @@ struct Children<Hash> {
     right_root: Hash,
 }
 
+struct Located<'a, Hash> {
+    node: &'a Node<Hash>,
+    edge_depth: usize,
+    edge_root: Hash,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Sibling<Hash> {
     pub depth: u8,
@@ -176,20 +182,21 @@ impl<H: Hashing> Tree<H> {
         let mut siblings = Vec::new();
         let subtree = self
             .lookup(key, depth, Some(&mut siblings))
-            .map_or(Subtree::Empty, Node::subtree);
+            .map_or(Subtree::Empty, |located| located.node.subtree());
         Proof { subtree, siblings }
     }
 
     /// Trusted local comparison needs no proof allocation, empty-root rebuild
-    /// or ancestor hashing. Only a query ending inside a compressed edge
-    /// unfolds the necessary suffix of that edge.
+    /// or ancestor hashing. Cached edge endpoints need no hashing; only a
+    /// query strictly inside an edge unfolds its necessary suffix.
     pub fn root_at(&self, key: &[u8; 32], depth: usize) -> H::Hash {
-        if depth == 0 {
-            return self.root;
-        }
         self.lookup(key, depth, None)
-            .map_or(self.empty[depth], |node| {
-                node.at(&self.hashing, depth, &self.empty)
+            .map_or(self.empty[depth], |located| {
+                if depth == located.edge_depth {
+                    located.edge_root
+                } else {
+                    located.node.at(&self.hashing, depth, &self.empty)
+                }
             })
     }
 
@@ -198,9 +205,11 @@ impl<H: Hashing> Tree<H> {
         key: &[u8; 32],
         depth: usize,
         mut siblings: Option<&mut Vec<Sibling<H::Hash>>>,
-    ) -> Option<&Node<H::Hash>> {
+    ) -> Option<Located<'_, H::Hash>> {
         assert!(depth <= 256);
         let mut node = self.node.as_ref()?;
+        let mut edge_depth = 0;
+        let mut edge_root = self.root;
         loop {
             let different = divergence(key, &node.anchor);
             if different < depth.min(node.depth) {
@@ -213,13 +222,17 @@ impl<H: Hashing> Tree<H> {
                 return None;
             }
             if depth <= node.depth {
-                return Some(node);
+                return Some(Located {
+                    node,
+                    edge_depth,
+                    edge_root,
+                });
             }
             let children = node.children.as_ref().unwrap();
-            let (selected, sibling_root) = if bit(key, node.depth) {
-                (&children.right, children.left_root)
+            let (selected, selected_root, sibling_root) = if bit(key, node.depth) {
+                (&children.right, children.right_root, children.left_root)
             } else {
-                (&children.left, children.right_root)
+                (&children.left, children.left_root, children.right_root)
             };
             if let Some(siblings) = &mut siblings {
                 siblings.push(Sibling {
@@ -227,6 +240,8 @@ impl<H: Hashing> Tree<H> {
                     root: sibling_root,
                 });
             }
+            edge_depth = node.depth + 1;
+            edge_root = selected_root;
             node = selected;
         }
     }
