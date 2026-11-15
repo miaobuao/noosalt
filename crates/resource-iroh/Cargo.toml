@@ -1,0 +1,22 @@
+[package]
+name = "resource-iroh"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+resource-types.workspace = true
+resource-core.workspace = true
+resource-crypto.workspace = true
+iroh.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+resource-identity.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+tokio = { workspace = true, features = ["rt", "time"] }
+
+[lints]
+workspace = true

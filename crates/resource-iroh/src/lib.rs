@@ -1,0 +1,16 @@
+//! An encrypted transport adapter, not an identity bootstrap or access policy.
+//!
+//! The host configures connectivity and drives each handshake step without
+//! borrowing its kernel across network waits. A completed device connection
+//! still requires ordinary kernel qualifications for every resource operation.
+
+mod connection;
+mod error;
+mod handshake;
+
+pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
+pub use error::TransportError;
+pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
+
+/// The adapter owns a dedicated endpoint and only accepts this protocol.
+pub const ALPN: &[u8] = b"noosalt/replication/1";
