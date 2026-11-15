@@ -1036,7 +1036,7 @@ mod trace_replay;
 fn replays_tlc_resource_read_graph() {
     let path = std::env::var_os("NOOSALT_RESOURCE_READ_TRACES")
         .expect("missing TLC resource-read artifact");
-    let counts = trace_replay::replay(
+    let counts = trace_replay::replay::<_, 11>(
         path,
         || {
             let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];

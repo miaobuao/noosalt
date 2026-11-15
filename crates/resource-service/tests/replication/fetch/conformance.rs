@@ -455,7 +455,7 @@ fn argument(value: i64, count: usize) -> usize {
 fn replays_tlc_replica_body_graph() {
     let path = std::env::var_os("NOOSALT_REPLICA_BODY_TRACES")
         .expect("missing TLC replica-body trace artifact");
-    let counts = trace_replay::replay(path, Fixtures::new, |fixtures, trace| {
+    let counts = trace_replay::replay::<_, 11>(path, Fixtures::new, |fixtures, trace| {
         let mut replay = Replay::new(fixtures, argument(trace[0].event[1], SCENARIOS));
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

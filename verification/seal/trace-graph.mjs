@@ -3,7 +3,7 @@ import { parseGraph as parseAuthorityGraph } from '../authority/graph.mjs';
 
 export { encodeTraces } from '../authority/graph.mjs';
 
-export function parseActionGraph(text, names, scope) {
+export function parseActionGraph(text, names, scope, observationFields = 11) {
   const actions = new Map(names.map((name, index) => [name, index + 1]));
   const labels = [];
   // Preserve the pinned strict DOT parser and bind each named action to the
@@ -15,7 +15,7 @@ export function parseActionGraph(text, names, scope) {
     labels.push([edge[2], actions.get(edge[3])]);
     return line.replace(`label="${edge[3]}"`, 'label="Next"');
   }).join('\n');
-  const graph = parseAuthorityGraph(normalized);
+  const graph = parseAuthorityGraph(normalized, observationFields);
   for (const [to, action] of labels) {
     assert.equal(graph.nodes.get(to).event[0], action, `${scope} label/action mismatch`);
   }

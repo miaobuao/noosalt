@@ -17,6 +17,8 @@ use support::objects::CountObjects;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "fetch/conformance.rs"]
 mod conformance;
+#[path = "fetch/demands.rs"]
+mod demands;
 #[cfg(target_os = "linux")]
 #[path = "fetch/durable.rs"]
 mod durable;

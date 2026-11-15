@@ -13,7 +13,8 @@ function tuple(label, name, length) {
 
 // Deliberately accepts only the pinned TLC DOT dialect. Unknown output fails
 // closed instead of silently dropping states or transitions from replay.
-export function parseGraph(text) {
+export function parseGraph(text, observationFields = 11) {
+  assert(Number.isSafeInteger(observationFields) && observationFields > 0, 'invalid observation shape');
   const lines = text.split('\n').map((line) => line.trim()).filter(Boolean);
   assert.deepEqual(lines.splice(0, 4), [
     'strict digraph DiskGraph {', 'nodesep=0.35;', 'subgraph cluster_graph {', 'color="white";',
@@ -39,7 +40,7 @@ export function parseGraph(text) {
       assert(!nodes.has(node[1]), `duplicate state ${node[1]}`);
       nodes.set(node[1], {
         event: tuple(node[2], 'event', 4),
-        observation: tuple(node[2], 'observation', 11),
+        observation: tuple(node[2], 'observation', observationFields),
         initial: node[3] !== undefined,
       });
       continue;

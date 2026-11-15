@@ -9,6 +9,7 @@ use resource_types::{FactId, ObjectId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
+use super::demands::{BodyInterest, ReplicaBodyTransfer};
 use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
 
 /// One receiver-qualified file selection. At most one authenticated ciphertext
@@ -28,6 +29,7 @@ pub struct ReplicaBodyRound<'a> {
     requested: Option<ObjectId>,
     pending: Option<CipherObjectV1>,
     retained: Option<ObjectId>,
+    interest: Option<BodyInterest>,
 }
 
 impl ReplicaBodyRound<'_> {
@@ -97,6 +99,7 @@ impl<R: Repository> ResourceSession<R> {
             requested: None,
             pending: None,
             retained: None,
+            interest: None,
         };
         self.lease_replica_body(&mut round, connection)?;
         Ok(round)
@@ -128,6 +131,7 @@ impl<R: Repository> ResourceSession<R> {
             round.pending = None;
             round.requested = None;
             round.retained = Some(id);
+            round.interest = None;
             return Ok(ReplicaBodyFetchStep::Retained(id));
         }
         let Some(binding) = round.traversal.next_object() else {
@@ -148,6 +152,7 @@ impl<R: Repository> ResourceSession<R> {
                         self.check_replica_body_round(objects, connection, round)?;
                         round.requested = None;
                         round.retained = Some(id);
+                        round.interest = None;
                         return Ok(ReplicaBodyFetchStep::Retained(id));
                     }
                     Err(IntentError::MissingFileObject(_)) => {}
@@ -157,7 +162,29 @@ impl<R: Repository> ResourceSession<R> {
             ObjectState::Missing => {}
         }
         round.requested = Some(id);
+        if round.interest.is_none() {
+            round.interest = Some(self.body_demands.subscribe(id));
+        }
         Ok(ReplicaBodyFetchStep::Fetch(id))
+    }
+
+    /// Claim at most one transport job for all rounds requesting this exact
+    /// object in this installation session. None joins existing work; callers
+    /// keep driving their own round from the ordinary authenticated cache.
+    /// A cancelled leader does not cancel another consumer's shared request.
+    pub fn claim_replica_body_transfer(
+        &self,
+        connection: &AuthenticatedConnection,
+        round: &ReplicaBodyRound<'_>,
+    ) -> Result<Option<ReplicaBodyTransfer>, IntentError> {
+        self.check_replica_body_intake(connection, round)?;
+        if round.pending.is_some() || round.requested.is_none() {
+            return Err(RuleError::WrongScope.into());
+        }
+        let interest = round.interest.as_ref().ok_or(RuleError::WrongScope)?;
+        let transfer = interest.claim();
+        self.check_replica_body_intake(connection, round)?;
+        Ok(transfer)
     }
 
     /// Take ownership of one ciphertext frame and authenticate only the exact

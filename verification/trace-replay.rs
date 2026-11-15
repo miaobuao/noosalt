@@ -6,10 +6,10 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
-pub struct Step {
+pub struct Step<const N: usize> {
     pub line: usize,
     pub event: [i64; 4],
-    pub observation: [i64; 11],
+    pub observation: [i64; N],
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -19,10 +19,10 @@ pub struct Counts {
     pub workers: usize,
 }
 
-pub fn replay<C>(
+pub fn replay<C, const N: usize>(
     path: impl AsRef<Path>,
     fixtures: impl Fn() -> C + Sync,
-    check: impl Fn(&mut C, &[Step]) + Sync,
+    check: impl Fn(&mut C, &[Step<N>]) + Sync,
 ) -> Counts {
     replay_reader(
         BufReader::new(std::fs::File::open(path).expect("cannot open model trace artifact")),
@@ -32,16 +32,16 @@ pub fn replay<C>(
     )
 }
 
-pub fn replay_reader<C>(
+pub fn replay_reader<C, const N: usize>(
     reader: impl BufRead,
     workers: NonZeroUsize,
     fixtures: impl Fn() -> C + Sync,
-    check: impl Fn(&mut C, &[Step]) + Sync,
+    check: impl Fn(&mut C, &[Step<N>]) + Sync,
 ) -> Counts {
     std::thread::scope(|scope| {
         // Backpressure follows the active CPU workers, never artifact size.
         // At most one queued trace per worker plus the trace being parsed.
-        let (sender, receiver) = mpsc::sync_channel::<Vec<Step>>(workers.get());
+        let (sender, receiver) = mpsc::sync_channel::<Vec<Step<N>>>(workers.get());
         let receiver = Arc::new(Mutex::new(receiver));
         let handles: Vec<_> = (0..workers.get())
             .map(|_| {

@@ -17,6 +17,7 @@ use crate::journal::{
 };
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
+use crate::replication::BodyDemands;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
@@ -46,6 +47,7 @@ pub struct ResourceSession<R: Repository> {
     work: WorkIndex,
     user_setup: UserSetupState,
     control_work: DomainControlWorkIndex,
+    pub(crate) body_demands: BodyDemands,
     recovery_request: Option<Arc<()>>,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
@@ -178,6 +180,7 @@ impl<R: Repository> ResourceSession<R> {
             work: WorkIndex::default(),
             user_setup: UserSetupState::default(),
             control_work: DomainControlWorkIndex::default(),
+            body_demands: BodyDemands::default(),
             recovery_request: None,
             frontier: SessionFrontier::default(),
             pending: None,
@@ -427,6 +430,7 @@ impl<R: Repository> ResourceSession<R> {
     /// narrowing observed before an IO failure is retried, never forgotten.
     pub fn recover(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
         self.recovery_request = None;
+        self.body_demands = BodyDemands::default();
         self.blocked = true;
         self.store.recover()?;
         self.store.begin_session_replay();
@@ -614,6 +618,7 @@ impl<R: Repository> ResourceSession<R> {
         // may reopen IO barriers, never a session the host has since locked.
         self.recovery_request = None;
         self.locked = true;
+        self.body_demands = BodyDemands::default();
         Ok(self.kernel.lock()?)
     }
 

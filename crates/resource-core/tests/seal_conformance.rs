@@ -564,7 +564,7 @@ fn mask(values: impl Iterator<Item = bool>) -> i64 {
 #[ignore = "requires TLC seal graph; run node verification/seal/check.mjs through mise"]
 fn replays_tlc_seal_graph() {
     let path = std::env::var_os("NOOSALT_SEAL_TRACES").expect("missing TLC seal trace artifact");
-    let counts = trace_replay::replay(path, Fixtures::new, |fixtures, trace| {
+    let counts = trace_replay::replay::<_, 11>(path, Fixtures::new, |fixtures, trace| {
         let mut replay = fixtures.reset(argument(trace[0].event[1], SCENARIOS));
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

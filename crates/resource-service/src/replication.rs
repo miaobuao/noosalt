@@ -11,6 +11,9 @@ use crate::{IntentError, ResourceSession};
 
 mod body;
 pub use body::{ReplicaBodyStep, ReplicaBodyStream};
+mod demands;
+pub(crate) use demands::BodyDemands;
+pub use demands::ReplicaBodyTransfer;
 mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;

@@ -369,7 +369,7 @@ impl Replay {
 fn replays_tlc_replica_inventory_graph() {
     let path = std::env::var_os("NOOSALT_REPLICA_INVENTORY_TRACES")
         .expect("missing TLC inventory trace artifact");
-    let counts = trace_replay::replay(path, Fixtures::new, |fixtures, trace| {
+    let counts = trace_replay::replay::<_, 11>(path, Fixtures::new, |fixtures, trace| {
         let scenario = usize::try_from(trace[0].event[1]).unwrap();
         assert!(scenario < SCENARIOS);
         let mut replay = Replay::new(fixtures, scenario);

@@ -35,3 +35,15 @@ test('malformed or incomplete graph output is never silently accepted', () => {
   assert.throws(() => parseGraph(dot([root.replace(observation, '0, garbage'), edge('1', '1')])), /observation/);
   assert.throws(() => parseGraph(dot([root, edge('1', '2')]).slice(0, -2)), /truncated/);
 });
+
+test('model-specific observation widths remain exact instead of accepting variable tuples', () => {
+  const text = dot([
+    node('1', '0, 0, 0, 0', true).replace(observation, '0, 1, 2, 3, 4, 5'),
+    node('2', '1, 0, 0, 0').replace(observation, '5, 4, 3, 2, 1, 0'), edge('1', '2'),
+  ]);
+  assert.equal(parseGraph(text, 6).nodes.get('1').observation.length, 6);
+  assert.throws(() => parseGraph(text), /observation tuple length/);
+  assert.throws(() => parseGraph(text, 5), /observation tuple length/);
+  assert.throws(() => parseGraph(text, 7), /observation tuple length/);
+  for (const shape of [0, -1, 1.5, NaN]) assert.throws(() => parseGraph(text, shape), /observation shape/);
+});

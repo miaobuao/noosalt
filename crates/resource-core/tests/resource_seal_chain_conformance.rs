@@ -667,7 +667,7 @@ mod trace_replay;
 fn replays_tlc_resource_chain_graph() {
     let path = std::env::var_os("NOOSALT_RESOURCE_CHAIN_TRACES")
         .expect("missing TLC resource-chain trace artifact");
-    let counts = trace_replay::replay(
+    let counts = trace_replay::replay::<_, 11>(
         path,
         || {
             let owner = Actor::new(10);

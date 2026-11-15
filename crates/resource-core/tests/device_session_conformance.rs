@@ -461,7 +461,7 @@ mod trace_replay;
 fn replays_tlc_device_session_graph() {
     let path = std::env::var_os("NOOSALT_DEVICE_SESSION_TRACES")
         .expect("missing TLC device-session trace artifact");
-    let counts = trace_replay::replay(
+    let counts = trace_replay::replay::<_, 11>(
         path,
         || {
             let actors = [Actor::new(10), Actor::new(30), Actor::new(50)];

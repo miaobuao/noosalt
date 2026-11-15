@@ -342,7 +342,7 @@ fn replays_tlc_authority_graph() {
         .expect("missing TLC model bound")
         .parse()
         .unwrap();
-    let counts = trace_replay::replay(
+    let counts = trace_replay::replay::<_, 11>(
         path,
         || Fixtures::new(controls),
         |fixtures, trace| {

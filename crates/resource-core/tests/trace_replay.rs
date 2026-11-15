@@ -30,7 +30,7 @@ fn independent_worlds_run_in_parallel_but_every_trace_stays_ordered_and_checked(
         line(1, 1),
         line(2, 1)
     );
-    let counts = trace_replay::replay_reader(
+    let counts = trace_replay::replay_reader::<_, 11>(
         Cursor::new(source),
         NonZeroUsize::new(2).unwrap(),
         || {
@@ -77,7 +77,7 @@ fn malformed_artifacts_and_worker_failures_never_become_success_or_block_the_pro
     ];
     for source in malformed {
         assert!(
-            std::panic::catch_unwind(|| trace_replay::replay_reader(
+            std::panic::catch_unwind(|| trace_replay::replay_reader::<_, 11>(
                 Cursor::new(source),
                 NonZeroUsize::MIN,
                 || (),
@@ -89,7 +89,7 @@ fn malformed_artifacts_and_worker_failures_never_become_success_or_block_the_pro
     // Fill beyond the bounded queue after its sole consumer panics.
     let source: String = (0..32).map(|scenario| line(0, scenario)).collect();
     assert!(
-        std::panic::catch_unwind(|| trace_replay::replay_reader(
+        std::panic::catch_unwind(|| trace_replay::replay_reader::<_, 11>(
             Cursor::new(source),
             NonZeroUsize::MIN,
             || (),
@@ -98,7 +98,7 @@ fn malformed_artifacts_and_worker_failures_never_become_success_or_block_the_pro
         .is_err()
     );
     assert!(
-        std::panic::catch_unwind(|| trace_replay::replay_reader(
+        std::panic::catch_unwind(|| trace_replay::replay_reader::<_, 11>(
             Cursor::new(line(0, 0)),
             NonZeroUsize::MIN,
             || panic!("fixture failure"),
@@ -106,4 +106,31 @@ fn malformed_artifacts_and_worker_failures_never_become_success_or_block_the_pro
         ))
         .is_err()
     );
+}
+
+#[test]
+fn observation_shapes_are_model_specific_and_still_strict() {
+    let source = "0,0,0,0\t1,2,3,4,5,6\n1,0,0,0\t6,5,4,3,2,1\n";
+    let counts = trace_replay::replay_reader::<_, 6>(
+        Cursor::new(source),
+        NonZeroUsize::MIN,
+        || (),
+        |_, steps| {
+            assert_eq!(steps.len(), 2);
+            assert_eq!(steps[0].observation, [1, 2, 3, 4, 5, 6]);
+            assert_eq!(steps[1].observation, [6, 5, 4, 3, 2, 1]);
+        },
+    );
+    assert_eq!((counts.traces, counts.transitions), (1, 1));
+    for source in ["0,0,0,0\t1,2,3,4,5\n", "0,0,0,0\t1,2,3,4,5,6,7\n"] {
+        assert!(
+            std::panic::catch_unwind(|| trace_replay::replay_reader::<_, 6>(
+                Cursor::new(source),
+                NonZeroUsize::MIN,
+                || (),
+                |_, _| {}
+            ))
+            .is_err()
+        );
+    }
 }
