@@ -31,8 +31,8 @@ pub struct FileEditStatus {
 
 /// Runtime qualification only. Progress lives in the encrypted repository;
 /// reopening requalifies the original version, never a newer default. Cancel
-/// or finish explicitly to release the lease. Dropping retains it until
-/// recovery, while durable input/baseline protection survives either cleanup.
+/// or finish explicitly to release the lease. Dropping schedules runtime cleanup
+/// before new leases or collection; durable input/baseline protection survives.
 #[must_use = "finish or cancel the assembly to release its runtime lease"]
 pub struct FileEditAssembly {
     pub(crate) id: FileImportId,

@@ -15,8 +15,8 @@ pub(crate) use guard::FileReadGuard;
 
 /// One exact version and byte interval, guarded by current qualification and a
 /// runtime collection lease. Finish, cancel or suspend explicitly; dropping it
-/// retains its lease until session recovery. Neither completion nor the lease
-/// proves availability outside the selected range, durable saving or backup.
+/// schedules lease cleanup before new leases or collection. Neither completion
+/// nor the lease proves availability outside the selected range, saving or backup.
 ///
 /// ```compile_fail
 /// use resource_service::FileReadStream;

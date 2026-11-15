@@ -15,7 +15,7 @@ use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
 /// Each object is authenticated by the existing object walkers before output.
 /// Private manifests, keys and plaintext never become responses. No raw object
 /// ID lookup is exposed. Finish/cancel releases the collection lease; dropping
-/// the stream retains it until host recovery.
+/// the stream schedules cleanup before new leases or collection.
 ///
 /// ```compile_fail
 /// use resource_service::ReplicaBodyStream;

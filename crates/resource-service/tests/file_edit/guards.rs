@@ -341,9 +341,11 @@ fn a_missing_baseline_piece_retries_the_same_checkpoint_without_losing_private_i
     );
     assert_eq!(session.file_edit_status(&owner, IMPORT).unwrap(), before);
     support::imports::assert_body(&session, &mut objects, &owner, b"XY");
-    session.cancel_file_edit(assembly).unwrap();
-    session.recover(&mut Entropy(0x90)).unwrap();
+    drop(assembly);
     let all = CanonicalSet::new(vec![root, chunk]);
+    assert_eq!(session.plan_collection(&all).unwrap().objects().len(), 0);
+    assert!(session.retention().unwrap().is_protected(root));
+    session.recover(&mut Entropy(0x90)).unwrap();
     assert_eq!(
         session
             .retention()

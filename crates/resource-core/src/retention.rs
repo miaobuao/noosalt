@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::Arc;
 
 use resource_crypto::EntropySource;
 use resource_types::cipher::CipherObjectV1;
@@ -67,13 +68,8 @@ struct ObjectEntry {
     revision: u64,
 }
 
-/// Process-local and deliberately not serializable or Clone. A lease protects
-/// a storage closure; callers still need a kernel handle for each read output.
-pub struct ObjectLease {
-    instance: [u8; 32],
-    id: u64,
-    object: ObjectId,
-}
+mod leases;
+pub use leases::ObjectLease;
 
 pub struct CollectionPlan {
     instance: [u8; 32],
@@ -108,6 +104,7 @@ pub struct Retention {
     objects: BTreeMap<ObjectId, ObjectEntry>,
     roots: BTreeMap<RetentionRootId, ProtectionRoot>,
     leases: BTreeMap<u64, ObjectId>,
+    lease_releases: Arc<leases::LeaseReleases>,
     deleting: BTreeSet<ObjectId>,
     unresolved: BTreeSet<ObjectId>,
     #[cfg(test)]
@@ -126,6 +123,7 @@ impl Retention {
             objects: BTreeMap::new(),
             roots: BTreeMap::new(),
             leases: BTreeMap::new(),
+            lease_releases: Arc::default(),
             deleting: BTreeSet::new(),
             unresolved: BTreeSet::new(),
             #[cfg(test)]
@@ -288,55 +286,8 @@ impl Retention {
         Ok(())
     }
 
-    pub fn acquire(&mut self, object: ObjectId) -> Result<ObjectLease, RetentionError> {
-        if self.object_state(object) == ObjectState::Missing {
-            return Err(RetentionError::MissingObject(object));
-        }
-        let increments = self.prepare_references(&[object])?;
-        let generation = self.next_generation()?;
-        self.add_references(increments, generation);
-        self.leases.insert(generation, object);
-        self.generation = generation;
-        Ok(ObjectLease {
-            instance: self.instance,
-            id: generation,
-            object,
-        })
-    }
-
-    pub fn check_lease(&self, lease: &ObjectLease) -> Result<(), RetentionError> {
-        if lease.instance != self.instance || self.leases.get(&lease.id) != Some(&lease.object) {
-            return Err(RetentionError::StaleLease);
-        }
-        Ok(())
-    }
-
-    pub fn release(&mut self, lease: ObjectLease) -> Result<(), RetentionError> {
-        self.check_lease(&lease)?;
-        let generation = self.next_generation()?;
-        self.leases.remove(&lease.id);
-        let mut pending = vec![lease.object];
-        while let Some(id) = pending.pop() {
-            let entry = self
-                .objects
-                .get_mut(&id)
-                .expect("protected edges have index entries");
-            entry.references = entry
-                .references
-                .checked_sub(1)
-                .expect("each protected edge is released once");
-            entry.revision = generation;
-            if entry.references == 0 {
-                self.unresolved.remove(&id);
-                if let Some(children) = &entry.children {
-                    pending.extend(children.as_slice());
-                }
-            }
-        }
-        self.generation = generation;
-        Ok(())
-    }
-
+    /// A conservative read-only snapshot. Reap dropped runtime leases before
+    /// planning collection to avoid keeping abandoned reads indefinitely.
     pub fn evaluate(
         &self,
         candidates: &CanonicalSet<ObjectId>,
@@ -365,7 +316,11 @@ impl Retention {
         &mut self,
         plan: CollectionPlan,
     ) -> Result<Vec<DeletionTicket>, RetentionError> {
-        if plan.instance != self.instance || !self.unresolved.is_empty() {
+        if plan.instance != self.instance {
+            return Err(RetentionError::StalePlan);
+        }
+        self.reap_dropped_leases()?;
+        if !self.unresolved.is_empty() {
             return Err(RetentionError::StalePlan);
         }
         for (id, revision) in &plan.objects {

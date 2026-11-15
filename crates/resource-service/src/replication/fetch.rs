@@ -15,7 +15,8 @@ use super::traversal::{ReplicaBodySelection, ReplicaBodyTraversal};
 /// One receiver-qualified file selection. At most one authenticated ciphertext
 /// waits in memory for ordinary object publication and its original index
 /// transaction. This is not a durable task, saved file or backup receipt.
-/// Cancel/finish explicitly; dropping retains an acquired lease until recovery.
+/// Cancel/finish explicitly; dropping schedules cleanup of an acquired lease
+/// before new leases or collection.
 ///
 /// ```compile_fail
 /// use resource_service::ReplicaBodyRound;

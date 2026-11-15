@@ -12,8 +12,8 @@ mod checkpoint;
 pub use checkpoint::FileCommitCheckpoint;
 
 /// Runtime-only qualification and collection guard for one exact fixed fact.
-/// Finish, suspend or explicitly cancel it to release the runtime lease; dropping it
-/// retains that lease until session recovery. It is not a persistent save receipt.
+/// Finish, suspend or explicitly cancel it to release the runtime lease; dropping
+/// schedules cleanup before new leases or collection, never a persistent receipt.
 ///
 /// ```compile_fail
 /// use resource_service::FileCommitValidation;

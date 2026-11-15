@@ -154,6 +154,17 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.retention.acquire(file.content.root_id())?)
     }
 
+    /// Release abandoned runtime readers before planning. This is host-only
+    /// collection work: no material IO, journal entry, entropy or read right.
+    pub fn plan_collection(
+        &mut self,
+        candidates: &CanonicalSet<ObjectId>,
+    ) -> Result<CollectionPlan, IntentError> {
+        self.check_ready()?;
+        self.retention.reap_dropped_leases()?;
+        Ok(self.retention.evaluate(candidates)?)
+    }
+
     /// Rechecks the process-local plan, then durably marks its exact selection
     /// before returning any deletion tickets to the host.
     pub fn begin_collection(

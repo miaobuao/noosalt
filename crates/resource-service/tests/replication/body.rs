@@ -399,7 +399,7 @@ fn matching_object_ids_do_not_bypass_manifest_keys_or_chunk_fingerprints() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn file_leases_protect_the_storage_closure_and_release_on_finish_cancel_or_recovery() {
+fn file_leases_protect_the_storage_closure_and_release_on_finish_cancel_drop_or_recovery() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
     let (mut sender, _, _, _) = sender(&alice, &bob);
@@ -416,7 +416,7 @@ fn file_leases_protect_the_storage_closure_and_release_on_finish_cancel_or_recov
         &mut entropy,
     );
     let ids = selected(&body);
-    for outcome in 0..4 {
+    for outcome in 0..5 {
         let link = link(&sender, &alice, &bob);
         let mut stream = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
         assert_eq!(
@@ -441,6 +441,13 @@ fn file_leases_protect_the_storage_closure_and_release_on_finish_cancel_or_recov
                 Err(IntentError::Object(ObjectError::IncompleteValidation))
             ),
             2 => sender.cancel_replica_body(stream).unwrap(),
+            3 => {
+                drop(stream);
+                assert_eq!(
+                    sender.plan_collection(&ids).unwrap().objects().len(),
+                    ids.as_slice().len()
+                );
+            }
             _ => {
                 drop(stream);
                 assert_eq!(

@@ -174,6 +174,157 @@ fn leases_count_shared_dag_edges_once_and_release_neither_other_readers_nor_root
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn dropped_leases_reap_only_their_own_shared_edges_and_invalidate_pre_acquisition_plans() {
+    let shared = object(1, vec![]);
+    let left = object(2, vec![shared.id()]);
+    let right = object(3, vec![shared.id()]);
+    let top = object(4, vec![left.id(), right.id()]);
+    let all = ids(&[&shared, &left, &right, &top]);
+    let mut retention = Retention::new(&mut Entropy(1)).unwrap();
+    for object in [&shared, &left, &right, &top] {
+        retention.record_object(object).unwrap();
+    }
+    let stale = retention.evaluate(&all).unwrap();
+    let reader = retention.acquire(top.id()).unwrap();
+    for _ in 0..1024 {
+        let abandoned = retention.acquire(top.id()).unwrap();
+        assert_eq!(retention.leases.len(), 2);
+        drop(abandoned);
+        assert_eq!(retention.objects[&top.id()].references, 2);
+        assert_eq!(retention.reap_dropped_leases(), Ok(1));
+        retention.check_lease(&reader).unwrap();
+        assert_eq!(retention.objects[&top.id()].references, 1);
+        assert_eq!(retention.objects[&shared.id()].references, 2);
+    }
+    drop(reader);
+    // Dropping only enqueues cleanup. Mutations happen on the original owner.
+    assert_eq!(retention.evaluate(&all).unwrap().objects().len(), 0);
+    assert!(matches!(
+        retention.begin_collection(stale),
+        Err(RetentionError::StalePlan)
+    ));
+    assert!(retention.leases.is_empty());
+    assert_eq!(retention.evaluate(&all).unwrap().objects().len(), 4);
+    let reader = retention.acquire(top.id()).unwrap();
+    retention
+        .protect(root(
+            1,
+            ProtectionReason::RetainedHistory,
+            vec![shared.id()],
+        ))
+        .unwrap();
+    drop(reader);
+    assert_eq!(retention.reap_dropped_leases(), Ok(1));
+    assert_eq!(
+        retention
+            .evaluate(&all)
+            .unwrap()
+            .objects()
+            .collect::<Vec<_>>(),
+        ids(&[&left, &right, &top]).as_slice()
+    );
+    assert_eq!(retention.objects[&shared.id()].references, 1);
+    let generation = retention.generation();
+    assert_eq!(retention.reap_dropped_leases(), Ok(0));
+    assert_eq!(retention.generation(), generation);
+    // Acquiring the next reader drains abandoned guards without scanning the
+    // full live-lease index or requiring a GC/recovery task between reads.
+    drop(retention.acquire(top.id()).unwrap());
+    let next = retention.acquire(top.id()).unwrap();
+    assert_eq!(retention.leases.len(), 1);
+    retention.release(next).unwrap();
+    assert_eq!(retention.reap_dropped_leases(), Ok(0));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn lease_cleanup_stays_with_its_original_owner_and_failed_release_never_loses_pending_work() {
+    let leaf = object(1, vec![]);
+    let mut first = Retention::new(&mut Entropy(1)).unwrap();
+    let mut replacement = Retention::new(&mut Entropy(1)).unwrap();
+    for retention in [&mut first, &mut replacement] {
+        retention.record_object(&leaf).unwrap();
+    }
+    let old = first.acquire(leaf.id()).unwrap();
+    let fresh = replacement.acquire(leaf.id()).unwrap();
+    // Even identical entropy, IDs and generation cannot alias runtime owners.
+    assert_eq!(
+        replacement.check_lease(&old),
+        Err(RetentionError::StaleLease)
+    );
+    drop(first);
+    drop(old);
+    assert_eq!(replacement.reap_dropped_leases(), Ok(0));
+    replacement.check_lease(&fresh).unwrap();
+    let generation = replacement.generation();
+    replacement.generation = u64::MAX;
+    assert_eq!(
+        replacement.release(fresh),
+        Err(RetentionError::CounterExhausted)
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            replacement.reap_dropped_leases(),
+            Err(RetentionError::CounterExhausted)
+        );
+        assert_eq!(replacement.objects[&leaf.id()].references, 1);
+        assert_eq!(replacement.leases.len(), 1);
+    }
+    replacement.generation = generation;
+    assert_eq!(replacement.reap_dropped_leases(), Ok(1));
+    assert_eq!(replacement.reap_dropped_leases(), Ok(0));
+    assert_eq!(
+        replacement
+            .evaluate(&ids(&[&leaf]))
+            .unwrap()
+            .objects()
+            .len(),
+        1
+    );
+    let first = replacement.acquire(leaf.id()).unwrap();
+    let second = replacement.acquire(leaf.id()).unwrap();
+    let generation = replacement.generation();
+    drop((first, second));
+    replacement.generation = u64::MAX - 1;
+    assert_eq!(
+        replacement.reap_dropped_leases(),
+        Err(RetentionError::CounterExhausted)
+    );
+    assert_eq!(replacement.leases.len(), 1);
+    assert_eq!(replacement.objects[&leaf.id()].references, 1);
+    replacement.generation = generation + 1;
+    assert_eq!(replacement.reap_dropped_leases(), Ok(1));
+    assert_eq!(replacement.reap_dropped_leases(), Ok(0));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancellation_can_enqueue_while_the_retention_owner_is_shared_immutably() {
+    let leaf = object(1, vec![]);
+    let mut retention = Retention::new(&mut Entropy(1)).unwrap();
+    retention.record_object(&leaf).unwrap();
+    let active = retention.acquire(leaf.id()).unwrap();
+    let cancelled = (0..64)
+        .map(|_| retention.acquire(leaf.id()).unwrap())
+        .collect::<Vec<_>>();
+    let shared = &retention;
+    std::thread::scope(|scope| {
+        let cancelled = scope.spawn(move || drop(cancelled));
+        shared.check_lease(&active).unwrap();
+        cancelled.join().unwrap();
+    });
+    assert_eq!(retention.reap_dropped_leases(), Ok(64));
+    retention.check_lease(&active).unwrap();
+    assert_eq!(
+        retention.evaluate(&ids(&[&leaf])).unwrap().objects().len(),
+        0
+    );
+    retention.release(active).unwrap();
+    assert_eq!(retention.reap_dropped_leases(), Ok(0));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn collection_rechecks_generations_and_deleting_rejects_new_leases_roots_and_references() {
     let leaf = object(1, vec![]);
     let parent = object(2, vec![leaf.id()]);

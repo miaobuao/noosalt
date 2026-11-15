@@ -721,7 +721,7 @@ fn cached_and_concurrent_arrivals_skip_network_and_transactions_but_not_authenti
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn abandoning_an_incomplete_body_retains_only_a_runtime_lease_until_recovery() {
+fn abandoning_an_incomplete_body_releases_only_its_runtime_lease_without_recovery_or_io() {
     let fixtures = Fixtures::new();
     let root = &fixtures.bodies[0].root;
     let mut receiver = Receiver::new(&fixtures);
@@ -744,17 +744,33 @@ fn abandoning_an_incomplete_body_retains_only_a_runtime_lease_until_recovery() {
         receiver.session.retention().unwrap().evaluate(&candidates),
         Err(RetentionError::IncompleteClosure(_))
     ));
-    receiver.session.recover(&mut Entropy(0xb0)).unwrap();
+    let before = (
+        receiver.audit.reads.get(),
+        receiver.audit.commits.get(),
+        receiver.objects.inner.reads.get(),
+        receiver.objects.inner.inner.publications.get(),
+        receiver.repository.records.borrow().clone(),
+        receiver.session.kernel().unwrap().control_checkpoint(),
+    );
     assert_eq!(
         receiver
             .session
-            .retention()
-            .unwrap()
-            .evaluate(&candidates)
+            .plan_collection(&candidates)
             .unwrap()
             .objects()
             .len(),
         1
+    );
+    assert_eq!(
+        before,
+        (
+            receiver.audit.reads.get(),
+            receiver.audit.commits.get(),
+            receiver.objects.inner.reads.get(),
+            receiver.objects.inner.inner.publications.get(),
+            receiver.repository.records.borrow().clone(),
+            receiver.session.kernel().unwrap().control_checkpoint(),
+        )
     );
 }
 

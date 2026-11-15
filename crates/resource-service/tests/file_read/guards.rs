@@ -85,9 +85,9 @@ fn host_reopen_never_revives_a_plaintext_stream_or_its_old_caller() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_protection() {
+fn incomplete_finish_cancellation_drop_cleanup_and_recovery_release_only_runtime_protection() {
     let alice = Actor::new(10);
-    for cleanup in 0..3 {
+    for cleanup in 0..4 {
         let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
@@ -163,7 +163,11 @@ fn incomplete_finish_cancellation_and_drop_recovery_release_only_their_runtime_p
                         .len(),
                     0
                 );
-                session.recover(&mut entropy).unwrap();
+                if cleanup == 2 {
+                    assert_eq!(session.plan_collection(&all).unwrap().objects().len(), 2);
+                } else {
+                    session.recover(&mut entropy).unwrap();
+                }
             }
         }
         let plan = session.retention().unwrap().evaluate(&all).unwrap();

@@ -44,6 +44,7 @@ run = [
   "node verification/device-session/check.mjs",
   "node verification/replica-inventory/check.mjs",
   "node verification/replica-metadata/check.mjs",
+  "node verification/retention-lease/check.mjs",
   "node verification/replica-body/check.mjs",
   "node verification/replica-demand/check.mjs",
 ]
@@ -56,6 +57,7 @@ run = [
   "node verification/device-session/check.mjs --mutations",
   "node verification/replica-inventory/check.mjs --mutations",
   "node verification/replica-metadata/check.mjs --mutations",
+  "node verification/retention-lease/check.mjs --mutations",
   "node verification/replica-body/check.mjs --mutations",
   "node verification/replica-demand/check.mjs --mutations",
 ]

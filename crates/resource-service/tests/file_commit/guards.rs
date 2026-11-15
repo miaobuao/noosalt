@@ -2,10 +2,9 @@ use super::*;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn cancellation_and_incomplete_commit_release_leases_without_admitting_metadata_or_crossing_deleting()
- {
+fn cancellation_incomplete_commit_and_drop_cleanup_release_only_runtime_leases() {
     let alice = Actor::new(10);
-    for incomplete_commit in [false, true] {
+    for cleanup in 0..3 {
         let (mut session, _) = setup_ready(&[&alice]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
@@ -39,7 +38,7 @@ fn cancellation_and_incomplete_commit_release_leases_without_admitting_metadata_
                 .len(),
             0
         );
-        if incomplete_commit {
+        if cleanup == 1 {
             assert_eq!(
                 service.commit_validated_file(
                     &mut session,
@@ -50,10 +49,17 @@ fn cancellation_and_incomplete_commit_release_leases_without_admitting_metadata_
                 ),
                 Err(IntentError::Object(ObjectError::IncompleteValidation))
             );
-        } else {
+        } else if cleanup == 0 {
             service
                 .cancel_file_commit(&mut session, validation)
                 .unwrap();
+        } else {
+            drop(validation);
+            assert!(session.retention().unwrap().is_protected(root));
+            assert_eq!(
+                session.plan_collection(&selected).unwrap().objects().len(),
+                2
+            );
         }
         assert_eq!(
             service.observe(&session, &caller, OPERATION).unwrap().stage,
