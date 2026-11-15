@@ -86,6 +86,8 @@ async fn next<'c, 'k>(
     (server, client, response)
 }
 
+#[path = "body/fetch.rs"]
+mod fetch;
 #[path = "body/output.rs"]
 mod output;
 #[path = "body/transfer.rs"]

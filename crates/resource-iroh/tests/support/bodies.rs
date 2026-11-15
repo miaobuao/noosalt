@@ -95,6 +95,7 @@ pub struct Objects {
     pub reads: Cell<usize>,
     pub recoveries: usize,
     pub namespace: LocalStoreId,
+    pub publication_error: Option<RepositoryError>,
 }
 
 impl Default for Objects {
@@ -104,6 +105,7 @@ impl Default for Objects {
             reads: Cell::new(0),
             recoveries: 0,
             namespace: STORE,
+            publication_error: None,
         }
     }
 }
@@ -121,6 +123,9 @@ impl ObjectRepository for Objects {
         Ok(self.bytes.get(&id).cloned())
     }
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
+        if let Some(error) = self.publication_error.take() {
+            return Err(error);
+        }
         let id = object.id();
         self.bytes.entry(id).or_insert_with(|| object.clone());
         Ok(id)

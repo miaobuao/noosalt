@@ -405,6 +405,33 @@ impl<'a> Replay<'a> {
             Err(IntentError::RecoveryRequired) => (-1, false, true),
             Err(other) => panic!("unexpected body session status: {other:?}"),
         };
+        let io = (
+            self.receiver.audit.reads.get(),
+            self.receiver.audit.commits.get(),
+            self.receiver.objects.inner.reads.get(),
+            self.receiver.objects.inner.inner.publications.get(),
+        );
+        assert_eq!(
+            self.receiver
+                .session
+                .check_replica_body_round(
+                    &self.receiver.objects,
+                    &self.receiver.connection,
+                    &self.round,
+                )
+                .is_ok(),
+            live,
+            "decoded-reply barrier disagrees with the original intake",
+        );
+        assert_eq!(
+            io,
+            (
+                self.receiver.audit.reads.get(),
+                self.receiver.audit.commits.get(),
+                self.receiver.objects.inner.reads.get(),
+                self.receiver.objects.inner.inner.publications.get(),
+            )
+        );
         if live && durable == (1 << selected_count(self.scenario)) - 1 && self.scenario < 11 {
             assert_eq!(
                 self.receiver

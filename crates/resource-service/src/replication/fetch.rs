@@ -272,7 +272,9 @@ impl<R: Repository> ResourceSession<R> {
         Ok(())
     }
 
-    fn check_replica_body_round(
+    /// Cheap current-qualification barrier for a transport holding a decoded
+    /// reply. It performs no object IO, publication or traversal advancement.
+    pub fn check_replica_body_round(
         &self,
         objects: &impl ObjectRepository,
         connection: &AuthenticatedConnection,

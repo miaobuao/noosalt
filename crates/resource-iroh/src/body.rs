@@ -13,6 +13,9 @@ use crate::framing::{FrameWrite, read_frame, write_frame};
 use crate::resource::Channel;
 use crate::{DeviceConnection, TransportError};
 
+mod fetch;
+pub use fetch::{BodyFetch, BodyFetchProgress};
+
 /// Local receive policy and an untrusted file selection, not a file intake.
 #[must_use]
 pub struct BodyOpening<'c> {

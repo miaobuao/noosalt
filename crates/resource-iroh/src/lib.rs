@@ -12,7 +12,10 @@ mod handshake;
 mod metadata;
 mod resource;
 
-pub use body::{BodyClient, BodyIncoming, BodyOpening, BodyReply, BodyRequest, BodyServer};
+pub use body::{
+    BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyReply, BodyRequest,
+    BodyServer,
+};
 pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
