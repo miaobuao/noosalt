@@ -9,6 +9,7 @@ license.workspace = true
 resource-types.workspace = true
 resource-core.workspace = true
 resource-crypto.workspace = true
+resource-service.workspace = true
 iroh.workspace = true
 tokio.workspace = true
 
@@ -17,6 +18,9 @@ resource-identity.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["rt", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+resource-repository.workspace = true
 
 [lints]
 workspace = true

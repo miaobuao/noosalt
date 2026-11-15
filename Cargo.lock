@@ -2953,6 +2953,8 @@ dependencies = [
  "resource-core",
  "resource-crypto",
  "resource-identity",
+ "resource-repository",
+ "resource-service",
  "resource-types",
  "tokio",
 ]

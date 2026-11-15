@@ -30,6 +30,18 @@ impl ReplicaMetadataSource {
 }
 
 impl<R: Repository> ResourceSession<R> {
+    /// A cheap live output check, including service recovery/lock status. No
+    /// inventory hashing, metadata traversal, material IO or new credentials.
+    pub fn check_replica_metadata_source(
+        &self,
+        source: &ReplicaMetadataSource,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), IntentError> {
+        self.kernel()?
+            .check_replica_inventory_snapshot(&source.snapshot, connection)
+            .map_err(Into::into)
+    }
+
     /// Reply to an exact request through the original view, without requiring
     /// a complete disclosed inventory. A resource may contain other history
     /// the peer cannot enumerate; that does not hide an independently eligible

@@ -38,6 +38,9 @@ pub(super) fn exchange(
     connection: &AuthenticatedConnection,
     request: ReplicaMetadataRequest,
 ) -> ReplicaMetadataResponse {
+    session
+        .check_replica_metadata_source(source, connection)
+        .unwrap();
     let request =
         ReplicaMetadataRequest::from_canonical_bytes(&request.to_canonical_bytes()).unwrap();
     let response = session
@@ -473,6 +476,14 @@ fn every_command_rejects_stale_sources_without_io_or_revival_by_new_sessions() {
             _ => unreachable!(),
         }
         let before = (audit.reads.get(), audit.commits.get());
+        assert_eq!(
+            sender.check_replica_metadata_source(&source, connection.as_ref().unwrap_or(&wrong)),
+            Err(IntentError::Rule(if mode == 5 {
+                RuleError::Locked
+            } else {
+                RuleError::StaleGeneration
+            }))
+        );
         for request in requests {
             let result = sender.reply_replica_metadata(
                 &source,

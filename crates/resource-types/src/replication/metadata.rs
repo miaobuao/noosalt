@@ -1,7 +1,68 @@
-use crate::FactId;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::fact::SignedFactEnvelopeV1;
 use crate::inventory::{InventoryCommitment, InventoryPrefix, InventoryProof};
+use crate::{FactId, ResourceKind, ResourceRef};
+
+/// An untrusted stream selection, never a view or a source-disclosure grant.
+/// Exact originals do not require disclosure of the whole resource inventory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplicaMetadataScope {
+    Inventory {
+        target: ResourceRef,
+        kind: ResourceKind,
+    },
+    Facts {
+        target: ResourceRef,
+    },
+}
+
+impl ReplicaMetadataScope {
+    /// All fields in the current schema have fixed canonical widths.
+    pub const ENCODED_LEN: usize = 73;
+
+    pub fn target(self) -> ResourceRef {
+        match self {
+            Self::Inventory { target, .. } | Self::Facts { target } => target,
+        }
+    }
+}
+
+impl WireValue for ReplicaMetadataScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::Inventory { target, kind } => {
+                encoder.unsigned(0);
+                target.encode(encoder);
+                kind.encode(encoder);
+            }
+            Self::Facts { target } => {
+                encoder.unsigned(1);
+                target.encode(encoder);
+                encoder.null();
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        let tag = decoder.unsigned()?;
+        let target = ResourceRef::decode(decoder)?;
+        match tag {
+            0 => Ok(Self::Inventory {
+                target,
+                kind: ResourceKind::decode(decoder)?,
+            }),
+            1 => {
+                decoder.null()?;
+                Ok(Self::Facts { target })
+            }
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
 
 /// Data commands for one stream already bound to a qualified, fixed resource
 /// inventory. Neither a fact ID nor a decoded command selects another source
@@ -11,6 +72,11 @@ pub enum ReplicaMetadataRequest {
     Commitment,
     Probe(InventoryPrefix),
     Fact(FactId),
+}
+
+impl ReplicaMetadataRequest {
+    /// A full-depth inventory prefix is the largest command in this schema.
+    pub const MAX_ENCODED_LEN: usize = 41;
 }
 
 impl WireValue for ReplicaMetadataRequest {

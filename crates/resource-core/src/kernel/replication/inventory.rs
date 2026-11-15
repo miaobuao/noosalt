@@ -82,6 +82,17 @@ pub struct ReplicaInventoryPage<'a> {
 }
 
 impl Kernel {
+    /// Recheck the original snapshot's live qualifications without building
+    /// a commitment, generating a proof or enumerating facts. In particular,
+    /// a transport must recheck after a suspended write becomes writable.
+    pub fn check_replica_inventory_snapshot(
+        &self,
+        snapshot: &ReplicaInventorySnapshot,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), RuleError> {
+        self.check_inventory_snapshot(snapshot, connection)
+    }
+
     /// Validate and sort the same complete disclosed history as an ordinary
     /// inventory once. No additional authority or candidate index is built.
     pub fn open_replica_inventory_snapshot(

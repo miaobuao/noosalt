@@ -3,7 +3,9 @@ use resource_types::fact::SignedFactEnvelopeV1;
 use resource_types::inventory::{
     InventoryCommitment, InventoryNode, InventoryPrefix, InventoryProof,
 };
-use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
+use resource_types::replication::{
+    ReplicaMetadataRequest, ReplicaMetadataResponse, ReplicaMetadataScope,
+};
 use resource_types::*;
 
 use super::strict;
@@ -157,4 +159,69 @@ fn framing_never_repairs_payloads_or_confuses_absence_with_permission() {
     };
     assert_eq!(original.signature, Ed25519Signature::from_bytes([6; 64]));
     assert_eq!(original.encrypted.ciphertext, [5; 16]);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn metadata_scope_has_independent_fixed_width_schema_one_bytes() {
+    let target = ResourceRef {
+        domain: AccessDomainId::from_bytes([0xa0; 32]),
+        resource: ResourceId::from_bytes([0xb0; 32]),
+    };
+    for (tag, kind, scope) in [
+        (
+            0,
+            0,
+            ReplicaMetadataScope::Inventory {
+                target,
+                kind: ResourceKind::File,
+            },
+        ),
+        (
+            0,
+            1,
+            ReplicaMetadataScope::Inventory {
+                target,
+                kind: ResourceKind::Directory,
+            },
+        ),
+        (1, 0xf6, ReplicaMetadataScope::Facts { target }),
+    ] {
+        let mut bytes = vec![0x84, 1, tag, 0x82];
+        bytes32(&mut bytes, 0xa0);
+        bytes32(&mut bytes, 0xb0);
+        bytes.push(kind);
+        strict(&scope, &bytes);
+        assert_eq!(bytes.len(), ReplicaMetadataScope::ENCODED_LEN);
+        assert_eq!(scope.target(), target);
+        for (offset, bad) in [(0, 0x83), (1, 0), (1, 2), (2, 2), (72, 2)] {
+            let mut corrupt = bytes.clone();
+            corrupt[offset] = bad;
+            assert!(ReplicaMetadataScope::from_canonical_bytes(&corrupt).is_err());
+        }
+        for offset in [1, 2] {
+            let mut corrupt = bytes.clone();
+            corrupt.splice(offset..offset + 1, [0x18, bytes[offset]]);
+            assert_eq!(
+                ReplicaMetadataScope::from_canonical_bytes(&corrupt),
+                Err(DecodeError::NonCanonical)
+            );
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn metadata_command_receive_bound_covers_the_full_identifier_depth() {
+    let (prefix, bytes) = prefix();
+    let bytes = framed(1, &bytes);
+    assert_eq!(bytes.len(), ReplicaMetadataRequest::MAX_ENCODED_LEN);
+    strict(&ReplicaMetadataRequest::Probe(prefix), &bytes);
+    for request in [
+        ReplicaMetadataRequest::Commitment,
+        ReplicaMetadataRequest::Fact(FactId::from_object_id(ObjectId::from_bytes([0xff; 32]))),
+        ReplicaMetadataRequest::Probe(InventoryPrefix::root()),
+    ] {
+        assert!(request.to_canonical_bytes().len() < ReplicaMetadataRequest::MAX_ENCODED_LEN);
+    }
 }

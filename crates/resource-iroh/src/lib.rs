@@ -6,11 +6,17 @@
 
 mod connection;
 mod error;
+mod framing;
 mod handshake;
+mod metadata;
 
 pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
+pub use metadata::{
+    MetadataClient, MetadataIncoming, MetadataOpening, MetadataReply, MetadataRequest,
+    MetadataServer,
+};
 
 /// The adapter owns a dedicated endpoint and only accepts this protocol.
 pub const ALPN: &[u8] = b"noosalt/replication/1";

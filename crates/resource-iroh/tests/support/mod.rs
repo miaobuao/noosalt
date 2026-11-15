@@ -45,6 +45,7 @@ pub struct Actor {
     pub device: DeviceSigningKey,
     pub genesis: UserGenesis,
     pub manager: ManagementSigningKey,
+    pub receiving: HpkeReceivingKey,
 }
 
 impl Actor {
@@ -73,6 +74,7 @@ impl Actor {
             device,
             genesis,
             manager,
+            receiving,
         }
     }
 
