@@ -1,10 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use resource_core::Subject;
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::{FactId, FileFetchId, ResourceRef};
 
 use crate::{IntentError, ReplicaBodyRound, ReplicaBodySelection};
+
+mod pending;
+use pending::PendingFetches;
 
 /// A fixed private wish, not permission to obtain metadata, secrets or bodies.
 /// Reopening must independently qualify this exact version and selection.
@@ -112,7 +115,7 @@ impl WireValue for FetchBinding {
 #[derive(Default)]
 pub(crate) struct FetchIndex {
     entries: BTreeMap<Subject, BTreeMap<FileFetchId, FileFetchStatus>>,
-    pending: BTreeMap<Subject, BTreeSet<FileFetchId>>,
+    pending: BTreeMap<Subject, PendingFetches>,
 }
 
 impl FetchIndex {
@@ -142,7 +145,7 @@ impl FetchIndex {
         if new.phase == FileFetchPhase::Pending {
             pending.insert(new.id);
         } else {
-            pending.remove(&new.id);
+            pending.remove(new.id);
         }
         Ok(())
     }
@@ -158,7 +161,12 @@ impl FetchIndex {
         self.pending
             .get(&subject)
             .into_iter()
-            .flat_map(move |ids| ids.iter().map(move |id| self.get(subject, *id).unwrap()))
+            .flat_map(move |pending| pending.ids().map(move |id| self.get(subject, id).unwrap()))
+    }
+
+    pub fn next(&mut self, subject: Subject) -> Option<&FileFetchStatus> {
+        let id = self.pending.get_mut(&subject)?.next()?;
+        Some(self.get(subject, id).expect("pending fetch status"))
     }
 }
 

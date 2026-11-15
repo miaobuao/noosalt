@@ -19,6 +19,11 @@ fn sqlite_pending_and_terminal_wishes_reopen_without_restoring_body_availability
     session
         .request_file_fetch(&handle, FETCH, wish.clone(), &mut Entropy(0xc0))
         .unwrap();
+    let later = FileFetchId::from_bytes([0xa4; 32]);
+    session
+        .request_file_fetch(&handle, later, wish.clone(), &mut Entropy(0xc0))
+        .unwrap();
+    assert_eq!(session.next_file_fetch(&handle).unwrap().unwrap().id, FETCH);
     cache(
         &mut session,
         &mut objects,
@@ -43,6 +48,12 @@ fn sqlite_pending_and_terminal_wishes_reopen_without_restoring_body_availability
         session.file_fetch_status(&handle, FETCH).unwrap().phase,
         FileFetchPhase::Pending
     );
+    for expected in [FETCH, later] {
+        assert_eq!(
+            session.next_file_fetch(&handle).unwrap().unwrap().id,
+            expected
+        );
+    }
     assert_eq!(
         session
             .plan_collection(&selected(&fixtures.bodies[0]))
@@ -53,6 +64,10 @@ fn sqlite_pending_and_terminal_wishes_reopen_without_restoring_body_availability
     );
     let status = session
         .cancel_file_fetch(&handle, FETCH, &mut Entropy(0xc0))
+        .unwrap();
+    assert_eq!(session.next_file_fetch(&handle).unwrap().unwrap().id, later);
+    session
+        .cancel_file_fetch(&handle, later, &mut Entropy(0xc0))
         .unwrap();
     drop(session.into_repository());
     let session = ResourceSession::open(

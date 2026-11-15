@@ -70,6 +70,21 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.work.fetches.pending(subject))
     }
 
+    /// Select one private pending wish and move it behind the other waiters.
+    /// New wishes append; completion/cancellation removes only that wish.
+    /// Selection is an allocation-free indexed hint: no IO, entropy,
+    /// permission, attempt reservation or change to the durable task phase.
+    /// The host must continue selecting without awaiting one task to finish;
+    /// actual attempts still independently qualify through begin_file_fetch.
+    /// Recovery resets rotation to authenticated journal request order.
+    pub fn next_file_fetch(
+        &mut self,
+        handle: &LocalWorkHandle,
+    ) -> Result<Option<&FileFetchStatus>, IntentError> {
+        let subject = self.kernel()?.local_work_subject(handle)?;
+        Ok(self.work.fetches.next(subject))
+    }
+
     /// Begin from actual cache bytes with a newly qualified exact intake.
     /// Neither a previous attempt nor a persisted result revives credentials.
     pub fn begin_file_fetch<'a>(

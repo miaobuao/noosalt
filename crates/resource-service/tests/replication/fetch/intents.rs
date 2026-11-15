@@ -3,6 +3,9 @@ use resource_service::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetc
 
 use super::*;
 
+#[path = "intents/schedule.rs"]
+mod schedule;
+
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "intents/conformance.rs"]
 mod conformance;

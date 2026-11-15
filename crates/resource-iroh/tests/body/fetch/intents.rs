@@ -410,3 +410,104 @@ async fn cancelling_one_persistent_network_intent_wakes_but_does_not_cancel_the_
     })
     .await;
 }
+
+#[tokio::test]
+async fn failed_source_keeps_its_wish_but_cannot_occupy_the_next_local_turn() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let mut objects = Objects::default();
+        let mut received = Objects::default();
+        let body = Body::new(&[b"one source failure must not block another wish"]);
+        body.cache(&mut sender, &mut objects);
+        let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
+        receiver
+            .retain_history_candidate(fact.original(), &mut Entropy(0x75))
+            .unwrap();
+        let handle = local(&receiver, &pair.actors[1]);
+        let second = FileFetchId::from_bytes([0x01; 32]);
+        request(
+            &mut receiver,
+            &handle,
+            FETCH,
+            &scope(fact.id(), ReplicaBodySelection::Full),
+        );
+        request(
+            &mut receiver,
+            &handle,
+            second,
+            &scope(fact.id(), ReplicaBodySelection::Range(1..2)),
+        );
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let key = index();
+        for expected in [FETCH, second] {
+            let selected = receiver.next_file_fetch(&handle).unwrap().unwrap().clone();
+            assert_eq!(selected.id, expected);
+            let selected_scope = ReplicaBodyScope {
+                target: selected.intent.target,
+                version: selected.intent.version,
+                selection: selected.intent.selection,
+            };
+            let (server, client) = open(
+                [&a, &b],
+                &mut sender,
+                &mut objects,
+                &receiver,
+                &key,
+                selected_scope,
+            )
+            .await;
+            let mut fetch = client
+                .begin_file_fetch(
+                    &mut receiver,
+                    &mut received,
+                    &handle,
+                    selected.id,
+                    &key,
+                    &[],
+                )
+                .unwrap();
+            if selected.id == FETCH {
+                assert_eq!(
+                    fetch
+                        .advance(&mut receiver, &mut received, &mut NoEntropy)
+                        .unwrap(),
+                    BodyFetchProgress::NeedsNetwork
+                );
+                drop(server);
+                assert!(fetch.exchange().await.is_err());
+            } else {
+                let ((), status) = tokio::join!(serve(server, &sender, &objects), async {
+                    let fetch = complete(fetch, &mut receiver, &mut received).await;
+                    finish(fetch, &mut receiver, &received, &handle)
+                });
+                assert_eq!(
+                    (status.id, status.phase),
+                    (second, FileFetchPhase::Acquired)
+                );
+            }
+        }
+        assert_eq!(received.bytes.len(), 2);
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        assert_eq!(
+            receiver.next_file_fetch(&handle).unwrap().unwrap().id,
+            FETCH
+        );
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}
