@@ -14,14 +14,20 @@ pub(crate) struct Channel<'c, S> {
 
 impl<'c, S: WireValue> Channel<'c, S> {
     pub async fn open(owner: &'c DeviceConnection, scope: S) -> Result<Self, TransportError> {
-        let (send, recv) = owner
+        let streams = owner
             .transport
-            .connection
-            .open_bi()
-            .await
-            .map_err(TransportError::Connection)?;
-        let mut streams = StreamPair::new(send, recv);
-        write_frame(&mut streams.send, &scope.to_canonical_bytes()).await?;
+            .while_open(async {
+                let (send, recv) = owner
+                    .transport
+                    .connection
+                    .open_bi()
+                    .await
+                    .map_err(TransportError::Connection)?;
+                let mut streams = StreamPair::new(send, recv);
+                write_frame(&mut streams.send, &scope.to_canonical_bytes()).await?;
+                Ok(streams)
+            })
+            .await?;
         Ok(Self {
             owner,
             scope,
@@ -42,16 +48,22 @@ impl DeviceConnection {
     /// The only resource accept path. Separate metadata/body accept loops
     /// would race to consume one another's streams on the same connection.
     pub async fn accept_resource(&self) -> Result<ResourceIncoming<'_>, TransportError> {
-        let (send, recv) = self
+        let (streams, bytes) = self
             .transport
-            .connection
-            .accept_bi()
-            .await
-            .map_err(TransportError::Connection)?;
-        let mut streams = StreamPair::new(send, recv);
-        let bytes = read_frame(&mut streams.recv, ReplicaResourceScope::MAX_ENCODED_LEN)
-            .await?
-            .ok_or(TransportError::UnexpectedEnd)?;
+            .while_open(async {
+                let (send, recv) = self
+                    .transport
+                    .connection
+                    .accept_bi()
+                    .await
+                    .map_err(TransportError::Connection)?;
+                let mut streams = StreamPair::new(send, recv);
+                let bytes = read_frame(&mut streams.recv, ReplicaResourceScope::MAX_ENCODED_LEN)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)?;
+                Ok((streams, bytes))
+            })
+            .await?;
         match ReplicaResourceScope::from_canonical_bytes(&bytes)? {
             ReplicaResourceScope::Metadata(scope) => {
                 Ok(ResourceIncoming::Metadata(MetadataIncoming::new(Channel {

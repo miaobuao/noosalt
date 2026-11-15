@@ -78,6 +78,8 @@ fn inventory_scope(kind: ResourceKind) -> ReplicaMetadataScope {
     }
 }
 
+#[path = "metadata/closed.rs"]
+mod closed;
 #[path = "metadata/fetch.rs"]
 mod fetch;
 #[path = "metadata/lifecycle.rs"]

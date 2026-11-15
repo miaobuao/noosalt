@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use resource_core::authority::DomainChange;
 use resource_iroh::TransportEndpoint;
@@ -75,17 +76,16 @@ async fn output_boundary(fault: Fault, blocked: bool) {
     let mut reply = request.prepare_reply(&sender.borrow(), &objects).unwrap();
     let reads = objects.reads.get();
     assert_eq!(reads, 2);
+    let wakes = Arc::<Wakes>::default();
+    let waker = Waker::from(wakes.clone());
     if blocked {
         assert!(
             reply
-                .poll_send(
-                    &sender.borrow(),
-                    &objects,
-                    &mut Context::from_waker(Waker::noop())
-                )
+                .poll_send(&sender.borrow(), &objects, &mut Context::from_waker(&waker))
                 .is_pending()
         );
     }
+    let before = wakes.count();
     // No session borrow survives either preparation or the actual Pending poll.
     match fault {
         Fault::Revoke => change(
@@ -111,6 +111,12 @@ async fn output_boundary(fault: Fault, blocked: bool) {
             assert_ne!(conflict.id(), fact.id());
         }
         Fault::Namespace => objects.namespace = LocalStoreId::from_bytes([0xff; 32]),
+    }
+    if blocked && matches!(fault, Fault::Close) {
+        assert!(
+            wakes.count() > before,
+            "revocation did not wake the blocked body output"
+        );
     }
     let error = match reply.poll_send(
         &sender.borrow(),

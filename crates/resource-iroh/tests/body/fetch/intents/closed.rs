@@ -1,17 +1,6 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::Wake;
 
 use super::*;
-
-#[derive(Default)]
-struct Wakes(AtomicUsize);
-
-impl Wake for Wakes {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-}
 
 #[tokio::test]
 async fn closed_connections_end_shared_waits_before_or_after_first_poll_without_ending_wishes() {
@@ -136,7 +125,7 @@ async fn check_shared_wait_closure(close_transport: bool) {
             ));
         }
         assert!(
-            wakes.0.load(Ordering::Relaxed) > 0,
+            wakes.count() > 0,
             "closure did not wake the suspended attempt"
         );
         for mut waiting in waits {

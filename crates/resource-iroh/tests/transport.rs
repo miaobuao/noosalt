@@ -135,6 +135,69 @@ async fn unpolled_and_cancelled_watchers_fail_closed_without_closing_unrelated_l
 }
 
 #[tokio::test]
+async fn observation_revocation_wakes_resource_accept_and_prevents_unpolled_stream_opening() {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    use resource_types::replication::ReplicaMetadataScope;
+
+    deadline(async {
+        let pair = Pair::new().await;
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = pair.authenticate([a, b]).await;
+        let opening = a
+            .begin_metadata(
+                &pair.kernels[0],
+                ReplicaMetadataScope::Facts {
+                    target: ResourceRef {
+                        domain: AccessDomainId::from_bytes([1; 32]),
+                        resource: ResourceId::from_bytes([2; 32]),
+                    },
+                },
+                128,
+            )
+            .unwrap();
+        let mut opening = Box::pin(opening.open());
+        let mut accepting = Box::pin(a.accept_resource());
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(
+            accepting
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        wa.abort();
+        assert!(wa.await.unwrap_err().is_cancelled());
+        assert!(wakes.count() > 0);
+        assert!(matches!(
+            accepting
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(TransportError::Rule(RuleError::StaleGeneration)))
+        ));
+        assert!(matches!(
+            opening
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Ready(Err(TransportError::Rule(RuleError::StaleGeneration)))
+        ));
+        assert!(
+            pair.kernels[1]
+                .check_device_session(b.session(), b.observation())
+                .is_ok()
+        );
+        drop((accepting, opening));
+        drop((a, b));
+        wb.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn network_waits_do_not_hold_the_kernel_and_late_handshake_outputs_are_rejected() {
     deadline(async {
         for phase in 0..2 {

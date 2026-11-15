@@ -1,4 +1,3 @@
-use resource_core::RuleError;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::EntropySource;
 use resource_service::{
@@ -177,20 +176,14 @@ impl<'c> FetchDriver<'c> {
             .ok_or(TransportError::Finished)?
             .channel
             .owner;
-        let closed = owner.transport.connection.weak_handle().closed();
-        let observed = owner.observation().closed();
-        tokio::select! {
-            biased;
-            closed = closed => {
-                owner.observation();
-                Err(closed.map_or(
-                    TransportError::Finished,
-                    |closed| TransportError::Connection(closed.reason),
-                ))
-            }
-            () = observed => Err(RuleError::StaleGeneration.into()),
-            () = wait => Ok(self),
-        }
+        owner
+            .transport
+            .while_open(async {
+                wait.await;
+                Ok(())
+            })
+            .await?;
+        Ok(self)
     }
 
     fn fail(&mut self) {

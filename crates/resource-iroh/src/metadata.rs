@@ -1,5 +1,8 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use resource_core::replication::ConnectionClosed;
 use resource_core::repository::Repository;
 use resource_core::{Kernel, ReplicaView};
 use resource_service::{ReplicaMetadataSource, ResourceSession};
@@ -61,6 +64,7 @@ struct ReplyState<'c> {
     server: MetadataServer<'c>,
     frame: FrameWrite,
     disclosed_fact: Option<FactId>,
+    closed: ConnectionClosed,
 }
 
 /// A prepared ciphertext reply, not permission to send later. Every write poll
@@ -146,14 +150,21 @@ impl<'c> MetadataClient<'c> {
         request: ReplicaMetadataRequest,
     ) -> Result<(Self, ReplicaMetadataResponse), TransportError> {
         check_command(self.channel.scope, request)?;
-        write_frame(
-            &mut self.channel.streams.send,
-            &request.to_canonical_bytes(),
-        )
-        .await?;
-        let bytes = read_frame(&mut self.channel.streams.recv, self.maximum_response)
-            .await?
-            .ok_or(TransportError::UnexpectedEnd)?;
+        let bytes = self
+            .channel
+            .owner
+            .transport
+            .while_open(async {
+                write_frame(
+                    &mut self.channel.streams.send,
+                    &request.to_canonical_bytes(),
+                )
+                .await?;
+                read_frame(&mut self.channel.streams.recv, self.maximum_response)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await?;
         let response = ReplicaMetadataResponse::from_canonical_bytes(&bytes)?;
         if !matches!(
             (request, &response),
@@ -184,11 +195,15 @@ impl<'c> MetadataClient<'c> {
 
 impl<'c> MetadataServer<'c> {
     pub async fn receive(mut self) -> Result<Option<MetadataRequest<'c>>, TransportError> {
-        let Some(bytes) = read_frame(
-            &mut self.channel.streams.recv,
-            ReplicaMetadataRequest::MAX_ENCODED_LEN,
-        )
-        .await?
+        let Some(bytes) = self
+            .channel
+            .owner
+            .transport
+            .while_open(read_frame(
+                &mut self.channel.streams.recv,
+                ReplicaMetadataRequest::MAX_ENCODED_LEN,
+            ))
+            .await?
         else {
             self.channel.streams.finish()?;
             return Ok(None);
@@ -229,6 +244,7 @@ impl<'c> MetadataRequest<'c> {
         };
         Ok(MetadataReply {
             state: Some(ReplyState {
+                closed: connection.closed(),
                 server: self.server,
                 frame: FrameWrite::new(response.to_canonical_bytes()),
                 disclosed_fact,
@@ -252,6 +268,9 @@ impl<'c> MetadataReply<'c> {
         let owner = state.server.channel.owner;
         let source = &state.server.source;
         let disclosed_fact = state.disclosed_fact;
+        // Subscribe without replacing the original source qualification or
+        // its diagnostic; closure wakes even when QUIC stays flow-controlled.
+        let _ = Pin::new(&mut state.closed).poll(cx);
         match state
             .frame
             .poll_send(&mut state.server.channel.streams.send, cx, || {

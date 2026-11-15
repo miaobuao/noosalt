@@ -22,6 +22,9 @@ use resource_types::{EndpointId, IdentityProfileId, ProtocolProfileId};
 pub const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc0; 32]);
 pub const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
 
+mod wakes;
+pub use wakes::Wakes;
+
 pub struct Entropy(pub u8);
 
 impl EntropySource for Entropy {

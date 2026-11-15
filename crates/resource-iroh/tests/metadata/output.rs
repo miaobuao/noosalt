@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +69,8 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
     };
     let mut reply = request.prepare_reply(&sender.borrow()).unwrap();
     let mut sending = Box::pin(poll_fn(|cx| reply.poll_send(&sender.borrow(), cx)));
+    let wakes = Arc::<Wakes>::default();
+    let waker = Waker::from(wakes.clone());
     if block_first {
         // The peer has sent its request but is not polling its
         // receiver. A payload larger than both windows must
@@ -74,10 +78,11 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
         assert!(
             sending
                 .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
+                .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
     }
+    let before = wakes.count();
     // A suspended network operation holds no Ref/Kernel borrow.
     {
         let mut sender = sender.borrow_mut();
@@ -109,6 +114,12 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
                     .unwrap();
             }
         }
+    }
+    if block_first && matches!(fault, OutputFault::CloseObservation) {
+        assert!(
+            wakes.count() > before,
+            "revocation did not wake the blocked metadata output"
+        );
     }
     let error = match sending
         .as_mut()

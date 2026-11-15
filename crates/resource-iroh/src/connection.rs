@@ -4,6 +4,7 @@ use std::task::{Context, Poll};
 
 use iroh::endpoint::{Builder, Connection, Side, VarInt};
 use iroh::{Endpoint, EndpointAddr};
+use resource_core::RuleError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_types::EndpointId;
 use resource_types::replication::SessionRole;
@@ -132,6 +133,29 @@ impl TransportConnection {
             drop(self.observation.close_on_drop());
         }
         &self.observation
+    }
+
+    /// End owned network work when either original lifetime closes. Watcher
+    /// cancellation can revoke the observation while QUIC is still alive.
+    /// This is cancellation, not an identity/control watch or authorization.
+    pub(crate) async fn while_open<T>(
+        &self,
+        operation: impl Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
+        let closed = self.connection.weak_handle().closed();
+        let observed = self.observation().closed();
+        tokio::select! {
+            biased;
+            closed = closed => {
+                self.observation();
+                Err(closed.map_or(
+                    TransportError::Finished,
+                    |closed| TransportError::Connection(closed.reason),
+                ))
+            }
+            () = observed => Err(RuleError::StaleGeneration.into()),
+            result = operation => result,
+        }
     }
 
     /// Local cancellation, not a receipt for delivered application data.

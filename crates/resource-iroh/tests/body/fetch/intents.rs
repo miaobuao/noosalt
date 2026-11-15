@@ -8,6 +8,8 @@ use super::*;
 mod closed;
 #[path = "intents/metadata.rs"]
 mod metadata;
+#[path = "intents/network_closed.rs"]
+mod network_closed;
 
 const FETCH: FileFetchId = FileFetchId::from_bytes([0x91; 32]);
 

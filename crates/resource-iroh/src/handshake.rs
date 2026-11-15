@@ -54,6 +54,8 @@ pub struct PeerProof {
 /// Owns the original transport and device session, not any resource rights.
 /// Closing, dropping or beginning a fresh authentication invalidates the old
 /// session's views. Reauthentication never creates a new transport observation.
+/// Network waits end on transport or trusted-observation closure, not on an
+/// identity/control watch; those changes still need host-driven cancellation.
 ///
 /// ```compile_fail
 /// use resource_iroh::DeviceConnection;
@@ -89,28 +91,34 @@ impl DeviceHandshake {
     /// The transport initiator opens the one authentication stream; the
     /// responder accepts it. Both send before waiting for the peer's hello.
     pub async fn exchange_hello(self) -> Result<DeviceHello, TransportError> {
-        let (mut send, mut recv) = match self.transport.role() {
-            SessionRole::Initiator => self.transport.connection.open_bi().await,
-            SessionRole::Responder => self.transport.connection.accept_bi().await,
-        }
-        .map_err(TransportError::Connection)?;
-        let encoded = self.start.hello().to_canonical_bytes();
-        // Every field in this schema is fixed-width. Derive the receive size
-        // from our own value, never a peer-declared length or allocation hint.
-        let mut received = vec![0; encoded.len()];
-        tokio::try_join!(
-            async {
-                send.write_all(&encoded)
-                    .await
-                    .map_err(TransportError::Write)
-            },
-            async {
-                recv.read_exact(&mut received)
-                    .await
-                    .map_err(TransportError::ReadExact)
-            },
-        )?;
-        let peer = DeviceSessionHello::from_canonical_bytes(&received)?;
+        let (peer, send, recv) = self
+            .transport
+            .while_open(async {
+                let (mut send, mut recv) = match self.transport.role() {
+                    SessionRole::Initiator => self.transport.connection.open_bi().await,
+                    SessionRole::Responder => self.transport.connection.accept_bi().await,
+                }
+                .map_err(TransportError::Connection)?;
+                let encoded = self.start.hello().to_canonical_bytes();
+                // Every field in this schema is fixed-width. Derive the receive size
+                // from our own value, never a peer-declared length or allocation hint.
+                let mut received = vec![0; encoded.len()];
+                tokio::try_join!(
+                    async {
+                        send.write_all(&encoded)
+                            .await
+                            .map_err(TransportError::Write)
+                    },
+                    async {
+                        recv.read_exact(&mut received)
+                            .await
+                            .map_err(TransportError::ReadExact)
+                    },
+                )?;
+                let peer = DeviceSessionHello::from_canonical_bytes(&received)?;
+                Ok((peer, send, recv))
+            })
+            .await?;
         Ok(DeviceHello {
             transport: self.transport,
             start: self.start,
@@ -144,22 +152,27 @@ impl DeviceProof {
     /// Completion here is not device authentication or a delivery receipt.
     pub async fn exchange_proof(mut self) -> Result<PeerProof, TransportError> {
         let encoded = self.pending.proof().to_canonical_bytes();
-        let (_, received) = tokio::try_join!(
-            async {
-                self.send
-                    .write_all(&encoded)
-                    .await
-                    .map_err(TransportError::Write)?;
-                self.send.finish().map_err(TransportError::Finish)
-            },
-            async {
-                self.recv
-                    .read_to_end(encoded.len())
-                    .await
-                    .map_err(TransportError::ReadToEnd)
-            },
-        )?;
-        let peer = DeviceSessionProof::from_canonical_bytes(&received)?;
+        let peer = self
+            .transport
+            .while_open(async {
+                let (_, received) = tokio::try_join!(
+                    async {
+                        self.send
+                            .write_all(&encoded)
+                            .await
+                            .map_err(TransportError::Write)?;
+                        self.send.finish().map_err(TransportError::Finish)
+                    },
+                    async {
+                        self.recv
+                            .read_to_end(encoded.len())
+                            .await
+                            .map_err(TransportError::ReadToEnd)
+                    },
+                )?;
+                Ok(DeviceSessionProof::from_canonical_bytes(&received)?)
+            })
+            .await?;
         Ok(PeerProof {
             transport: self.transport,
             pending: self.pending,

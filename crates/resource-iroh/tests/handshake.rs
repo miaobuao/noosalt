@@ -49,6 +49,71 @@ impl DeviceSigner for NoSignature {
 }
 
 #[tokio::test]
+async fn revoking_a_watcher_wakes_and_ends_both_owned_handshake_network_phases() {
+    use std::future::Future;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Waker};
+
+    deadline(async {
+        for proof_phase in [false, true] {
+            let pair = RawPair::new().await;
+            let (transport, watcher, raw) = pair.connect().await;
+            let watcher = tokio::spawn(watcher);
+            let mut hello = Box::pin(pair.begin(transport).exchange_hello());
+            let (mut send, mut recv) = tokio::select! {
+                streams = raw.accept_bi() => streams.unwrap(),
+                _ = &mut hello => panic!("handshake completed without a remote hello"),
+            };
+            let wakes = Arc::<Wakes>::default();
+            let waker = Waker::from(wakes.clone());
+            if proof_phase {
+                let encoded = pair.hello().to_canonical_bytes();
+                send.write_all(&encoded).await.unwrap();
+                let mut received = vec![0; encoded.len()];
+                recv.read_exact(&mut received).await.unwrap();
+                let proof = hello
+                    .await
+                    .unwrap()
+                    .prove(&pair.kernel, &pair.actors[0].device)
+                    .unwrap();
+                let mut exchanging = Box::pin(proof.exchange_proof());
+                assert!(
+                    exchanging
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                watcher.abort();
+                assert!(watcher.await.unwrap_err().is_cancelled());
+                assert!(wakes.count() > 0);
+                assert!(matches!(
+                    exchanging
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Err(TransportError::Rule(RuleError::StaleGeneration)))
+                ));
+            } else {
+                assert!(
+                    hello
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+                watcher.abort();
+                assert!(watcher.await.unwrap_err().is_cancelled());
+                assert!(wakes.count() > 0);
+                assert!(matches!(
+                    hello.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+                    Poll::Ready(Err(TransportError::Rule(RuleError::StaleGeneration)))
+                ));
+            }
+            raw.closed().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn malformed_or_substituted_hellos_cannot_reach_device_signing() {
     deadline(async {
         for fault in [

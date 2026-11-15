@@ -1,6 +1,9 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use resource_core::Kernel;
+use resource_core::replication::ConnectionClosed;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::DomainIndexKey;
 use resource_service::{ReplicaBodyStep, ReplicaBodyStream, ResourceSession};
@@ -52,6 +55,7 @@ pub struct BodyRequest<'c, 'k> {
 struct ReplyState<'c, 'k> {
     server: BodyServer<'c, 'k>,
     frame: FrameWrite,
+    closed: ConnectionClosed,
 }
 
 /// At most one prepared object. Each actual write rechecks the original file
@@ -130,14 +134,21 @@ impl<'c> BodyClient<'c> {
     /// Consuming the client makes half-frame cancellation terminal. Replies
     /// can never be correlated with a later request or a different selection.
     pub async fn next(mut self) -> Result<(Self, ReplicaBodyResponse), TransportError> {
-        write_frame(
-            &mut self.channel.streams.send,
-            &ReplicaBodyRequest::Next.to_canonical_bytes(),
-        )
-        .await?;
-        let bytes = read_frame(&mut self.channel.streams.recv, self.maximum_response)
-            .await?
-            .ok_or(TransportError::UnexpectedEnd)?;
+        let bytes = self
+            .channel
+            .owner
+            .transport
+            .while_open(async {
+                write_frame(
+                    &mut self.channel.streams.send,
+                    &ReplicaBodyRequest::Next.to_canonical_bytes(),
+                )
+                .await?;
+                read_frame(&mut self.channel.streams.recv, self.maximum_response)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await?;
         let response = ReplicaBodyResponse::from_canonical_bytes(&bytes)?;
         Ok((self, response))
     }
@@ -150,11 +161,15 @@ impl<'c> BodyClient<'c> {
 
 impl<'c, 'k> BodyServer<'c, 'k> {
     pub async fn receive(mut self) -> Result<Option<BodyRequest<'c, 'k>>, TransportError> {
-        let Some(bytes) = read_frame(
-            &mut self.channel.streams.recv,
-            ReplicaBodyRequest::ENCODED_LEN,
-        )
-        .await?
+        let Some(bytes) = self
+            .channel
+            .owner
+            .transport
+            .while_open(read_frame(
+                &mut self.channel.streams.recv,
+                ReplicaBodyRequest::ENCODED_LEN,
+            ))
+            .await?
         else {
             self.channel.streams.finish()?;
             return Ok(None);
@@ -182,6 +197,7 @@ impl<'c, 'k> BodyRequest<'c, 'k> {
         };
         Ok(BodyReply {
             state: Some(ReplyState {
+                closed: self.server.channel.owner.observation().closed(),
                 server: self.server,
                 frame: FrameWrite::new(response.to_canonical_bytes()),
             }),
@@ -204,6 +220,9 @@ impl<'c, 'k> BodyReply<'c, 'k> {
         };
         let owner = state.server.channel.owner;
         let body = &state.server.body;
+        // A revoked observation must wake flow-controlled output so its
+        // ordinary service qualification can reject and consume the owner.
+        let _ = Pin::new(&mut state.closed).poll(cx);
         match state
             .frame
             .poll_send(&mut state.server.channel.streams.send, cx, || {
