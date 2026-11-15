@@ -1,3 +1,6 @@
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
 use iroh::endpoint::{ReadExactError, RecvStream, SendStream, VarInt};
 
 use crate::TransportError;
@@ -106,10 +109,49 @@ impl FrameWrite {
             self.written += count;
         }
     }
+
+    /// Qualification is checked before every actual write and again before
+    /// returning completion, including when a prior poll hit flow control.
+    pub fn poll_send(
+        &mut self,
+        send: &mut SendStream,
+        cx: &mut Context<'_>,
+        qualify: impl FnMut() -> Result<(), TransportError>,
+    ) -> Poll<Result<(), TransportError>> {
+        self.poll_write(cx, qualify, |cx, bytes| {
+            Pin::new(&mut *send)
+                .poll_write(cx, bytes)
+                .map_err(TransportError::Write)
+        })
+    }
+
+    fn poll_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut qualify: impl FnMut() -> Result<(), TransportError>,
+        mut write: impl FnMut(&mut Context<'_>, &[u8]) -> Poll<Result<usize, TransportError>>,
+    ) -> Poll<Result<(), TransportError>> {
+        loop {
+            qualify()?;
+            if self.remaining().is_empty() {
+                return Poll::Ready(Ok(()));
+            }
+            match write(cx, self.remaining()) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(TransportError::WriteZero)),
+                Poll::Ready(Ok(written)) => self.advance(written),
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+            }
+        }
+    }
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
+#[path = "framing/tests.rs"]
+mod tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod network_tests {
     use std::future::Future;
     use std::net::Ipv4Addr;
     use std::task::{Context, Waker};

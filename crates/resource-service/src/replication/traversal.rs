@@ -1,18 +1,9 @@
-use std::ops::Range;
-
 use resource_core::files::FileContentRef;
 use resource_core::objects::{FileBodyTraversal, FileRangeReader, ObjectError};
 use resource_crypto::{DomainIndexKey, ObjectBinding};
 use resource_types::cipher::CipherObjectV1;
 
-/// Local scheduling input, not a capability or proof of body availability.
-/// An empty Range requests no objects; Full still authenticates an empty
-/// file's root. Neither kind establishes durable saving or protection.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReplicaBodySelection {
-    Full,
-    Range(Range<u64>),
-}
+pub use resource_types::replication::ReplicaBodySelection;
 
 pub(super) enum ReplicaBodyTraversal<'a> {
     Full(FileBodyTraversal<'a>),

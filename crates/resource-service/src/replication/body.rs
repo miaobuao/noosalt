@@ -137,7 +137,9 @@ impl<R: Repository> ResourceSession<R> {
         }
     }
 
-    fn check_replica_body_stream(
+    /// Cheap output barrier for transport backpressure. This performs no
+    /// object IO or traversal, and does not issue a new read qualification.
+    pub fn check_replica_body_stream(
         &self,
         objects: &impl ObjectRepository,
         connection: &AuthenticatedConnection,

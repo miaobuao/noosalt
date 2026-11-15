@@ -74,6 +74,24 @@ pub fn target() -> ResourceRef {
     }
 }
 
+pub async fn raw_write(send: &mut iroh::endpoint::SendStream, bytes: &[u8]) {
+    send.write_all(&(bytes.len() as u64).to_be_bytes())
+        .await
+        .unwrap();
+    send.write_all(bytes).await.unwrap();
+}
+
+pub async fn raw_read(recv: &mut iroh::endpoint::RecvStream, maximum: usize) -> Vec<u8> {
+    let mut header = [0; 8];
+    recv.read_exact(&mut header).await.unwrap();
+    let length = usize::try_from(u64::from_be_bytes(header)).unwrap();
+    // This fixture reads only records sent by our local adapter.
+    assert!(length <= maximum);
+    let mut bytes = vec![0; length];
+    recv.read_exact(&mut bytes).await.unwrap();
+    bytes
+}
+
 pub fn reference(kernel: &Kernel, actor: &Actor) -> DeviceRef {
     kernel
         .identity(actor.subject.user)
@@ -413,4 +431,34 @@ pub async fn authenticate_raw(
         recv.read_to_end(385).await.unwrap();
     });
     local.unwrap().finish(kernel).unwrap()
+}
+
+#[cfg(unix)]
+pub struct Scratch(pub std::path::PathBuf);
+
+#[cfg(unix)]
+impl Scratch {
+    pub fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "noosalt-iroh-resource-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
 }

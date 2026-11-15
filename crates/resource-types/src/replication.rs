@@ -1,7 +1,11 @@
 //! Public replication data, never transport, identity or access credentials.
 
 mod metadata;
-pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse, ReplicaMetadataScope};
+pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
+mod body;
+pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
+mod scope;
+pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaResourceScope};
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, Subject};

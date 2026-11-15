@@ -1,23 +1,5 @@
 use super::*;
 
-async fn raw_write(send: &mut iroh::endpoint::SendStream, bytes: &[u8]) {
-    send.write_all(&(bytes.len() as u64).to_be_bytes())
-        .await
-        .unwrap();
-    send.write_all(bytes).await.unwrap();
-}
-
-async fn raw_read(recv: &mut iroh::endpoint::RecvStream) -> Vec<u8> {
-    let mut header = [0; 8];
-    recv.read_exact(&mut header).await.unwrap();
-    let length = usize::try_from(u64::from_be_bytes(header)).unwrap();
-    // This test helper reads only records sent by our local adapter.
-    assert!(length <= RESPONSE_BUDGET);
-    let mut bytes = vec![0; length];
-    recv.read_exact(&mut bytes).await.unwrap();
-    bytes
-}
-
 #[tokio::test]
 async fn incoming_lengths_truncation_schema_and_modes_fail_closed_per_stream() {
     deadline(async {
@@ -32,7 +14,7 @@ async fn incoming_lengths_truncation_schema_and_modes_fail_closed_per_stream() {
         let link = authenticate_raw(transport, &raw, &pair.actors, session.kernel().unwrap()).await;
         let scope = ReplicaMetadataScope::Facts { target: target() };
         for fault in 0..5 {
-            let (result, _streams) = tokio::join!(link.accept_metadata(), async {
+            let (result, _streams) = tokio::join!(accept_metadata(&link), async {
                 let (mut send, recv) = raw.open_bi().await.unwrap();
                 let mut bytes = scope.to_canonical_bytes();
                 match fault {
@@ -59,21 +41,21 @@ async fn incoming_lengths_truncation_schema_and_modes_fail_closed_per_stream() {
                 (send, recv)
             });
             match fault {
-                0 | 4 => assert!(matches!(
+                0 => assert!(matches!(
                     result,
                     Err(TransportError::ReceiveBudget {
-                        maximum: ReplicaMetadataScope::ENCODED_LEN,
+                        maximum: resource_types::replication::ReplicaResourceScope::MAX_ENCODED_LEN,
                         ..
                     })
                 )),
                 1 => assert!(matches!(result, Err(TransportError::ReadExact(_)))),
                 2 => assert!(matches!(result, Err(TransportError::UnexpectedEnd))),
-                3 => assert!(matches!(result, Err(TransportError::Decode(_)))),
+                3 | 4 => assert!(matches!(result, Err(TransportError::Decode(_)))),
                 _ => unreachable!(),
             }
         }
         for fault in 0..4 {
-            let (incoming, streams) = tokio::join!(link.accept_metadata(), async {
+            let (incoming, streams) = tokio::join!(accept_metadata(&link), async {
                 let (mut send, recv) = raw.open_bi().await.unwrap();
                 raw_write(&mut send, &scope.to_canonical_bytes()).await;
                 (send, recv)
@@ -123,7 +105,7 @@ async fn incoming_lengths_truncation_schema_and_modes_fail_closed_per_stream() {
             },
             inventory_scope(ResourceKind::Directory),
         ] {
-            let (incoming, _streams) = tokio::join!(link.accept_metadata(), async {
+            let (incoming, _streams) = tokio::join!(accept_metadata(&link), async {
                 let (mut send, recv) = raw.open_bi().await.unwrap();
                 raw_write(&mut send, &scope.to_canonical_bytes()).await;
                 (send, recv)
@@ -171,11 +153,11 @@ async fn replies_obey_the_local_budget_exact_frames_and_single_flight_variant() 
                 async {
                     let (mut send, mut recv) = raw.accept_bi().await.unwrap();
                     assert_eq!(
-                        raw_read(&mut recv).await,
+                        raw_read(&mut recv, RESPONSE_BUDGET).await,
                         inventory_scope(ResourceKind::File).to_canonical_bytes()
                     );
                     assert_eq!(
-                        raw_read(&mut recv).await,
+                        raw_read(&mut recv, RESPONSE_BUDGET).await,
                         ReplicaMetadataRequest::Commitment.to_canonical_bytes()
                     );
                     match fault {
@@ -254,8 +236,8 @@ async fn cancelling_partial_frames_abandons_the_stream_without_closing_the_devic
             });
             let prefix = async {
                 let (mut send, mut recv) = raw.accept_bi().await.unwrap();
-                let _scope = raw_read(&mut recv).await;
-                let _request = raw_read(&mut recv).await;
+                let _scope = raw_read(&mut recv, RESPONSE_BUDGET).await;
+                let _request = raw_read(&mut recv, RESPONSE_BUDGET).await;
                 send.write_all(&1024_u64.to_be_bytes()[..header_bytes])
                     .await
                     .unwrap();

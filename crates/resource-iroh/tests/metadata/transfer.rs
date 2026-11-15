@@ -43,7 +43,7 @@ async fn real_metadata_inventory_and_dependency_rounds_recover_from_the_original
         let opening = b
             .begin_metadata(receiver.kernel().unwrap(), scope, RESPONSE_BUDGET)
             .unwrap();
-        let (client, server) = tokio::join!(opening.open(), a.accept_metadata());
+        let (client, server) = tokio::join!(opening.open(), accept_metadata(&a));
         let mut client = client.unwrap();
         let mut server = server.unwrap().qualify(&sender, &[]).unwrap();
         let response;
@@ -181,36 +181,6 @@ async fn real_metadata_inventory_and_dependency_rounds_recover_from_the_original
     .await;
 }
 
-#[cfg(unix)]
-struct Scratch(std::path::PathBuf);
-
-#[cfg(unix)]
-impl Scratch {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        loop {
-            let path = std::env::temp_dir().join(format!(
-                "noosalt-iroh-metadata-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self(path),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("{error}"),
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        std::fs::remove_dir_all(&self.0).unwrap();
-    }
-}
-
 #[tokio::test]
 async fn precise_streams_keep_individual_disclosure_without_opening_the_private_inventory() {
     deadline(async {
@@ -257,7 +227,7 @@ async fn precise_streams_keep_individual_disclosure_without_opening_the_private_
                 RESPONSE_BUDGET,
             )
             .unwrap();
-        let (client, incoming) = tokio::join!(opening.open(), a.accept_metadata());
+        let (client, incoming) = tokio::join!(opening.open(), accept_metadata(&a));
         assert!(matches!(
             incoming.unwrap().qualify(&sender, &[]),
             Err(TransportError::Service(IntentError::Rule(
@@ -278,7 +248,7 @@ async fn precise_streams_keep_individual_disclosure_without_opening_the_private_
                 RESPONSE_BUDGET,
             )
             .unwrap();
-        let (client, incoming) = tokio::join!(opening.open(), a.accept_metadata());
+        let (client, incoming) = tokio::join!(opening.open(), accept_metadata(&a));
         let mut server = incoming.unwrap().qualify(&sender, &[]).unwrap();
         let mut client = client.unwrap();
         for (id, expected) in [

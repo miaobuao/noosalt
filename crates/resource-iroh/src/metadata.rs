@@ -1,4 +1,3 @@
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use resource_core::repository::Repository;
@@ -11,14 +10,9 @@ use resource_types::replication::{
 use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FactId};
 
-use crate::framing::{FrameWrite, StreamPair, read_frame, write_frame};
+use crate::framing::{FrameWrite, read_frame, write_frame};
+use crate::resource::Channel;
 use crate::{DeviceConnection, TransportError};
-
-struct Channel<'c> {
-    owner: &'c DeviceConnection,
-    scope: ReplicaMetadataScope,
-    streams: StreamPair,
-}
 
 /// Only a device qualification and a local receive policy. No resource view,
 /// intake, kernel borrow or permission is retained across opening the stream.
@@ -32,14 +26,14 @@ pub struct MetadataOpening<'c> {
 /// One ordered, single-flight request stream. The host supplies decoded data
 /// to its existing inventory/metadata rounds; transport success accepts none.
 pub struct MetadataClient<'c> {
-    channel: Channel<'c>,
+    channel: Channel<'c, ReplicaMetadataScope>,
     maximum_response: usize,
 }
 
 /// An untrusted requested scope, awaiting the ordinary resource qualification.
 #[must_use]
 pub struct MetadataIncoming<'c> {
-    channel: Channel<'c>,
+    channel: Channel<'c, ReplicaMetadataScope>,
 }
 
 enum Source {
@@ -50,7 +44,7 @@ enum Source {
 /// One source bound to the original device connection and selected resource.
 /// A cancelled receive drops only this stream, never reconstructing its source.
 pub struct MetadataServer<'c> {
-    channel: Channel<'c>,
+    channel: Channel<'c, ReplicaMetadataScope>,
     source: Source,
 }
 
@@ -93,27 +87,6 @@ impl DeviceConnection {
             maximum_response: maximum_response_bytes,
         })
     }
-
-    pub async fn accept_metadata(&self) -> Result<MetadataIncoming<'_>, TransportError> {
-        let (send, recv) = self
-            .transport
-            .connection
-            .accept_bi()
-            .await
-            .map_err(TransportError::Connection)?;
-        let mut streams = StreamPair::new(send, recv);
-        let bytes = read_frame(&mut streams.recv, ReplicaMetadataScope::ENCODED_LEN)
-            .await?
-            .ok_or(TransportError::UnexpectedEnd)?;
-        let scope = ReplicaMetadataScope::from_canonical_bytes(&bytes)?;
-        Ok(MetadataIncoming {
-            channel: Channel {
-                owner: self,
-                scope,
-                streams,
-            },
-        })
-    }
 }
 
 impl<'c> MetadataOpening<'c> {
@@ -121,27 +94,18 @@ impl<'c> MetadataOpening<'c> {
     /// qualified a source. Refused scopes and stale qualifications end the
     /// stream without exposing an object-specific rejection reason.
     pub async fn open(self) -> Result<MetadataClient<'c>, TransportError> {
-        let (send, recv) = self
-            .owner
-            .transport
-            .connection
-            .open_bi()
-            .await
-            .map_err(TransportError::Connection)?;
-        let mut streams = StreamPair::new(send, recv);
-        write_frame(&mut streams.send, &self.scope.to_canonical_bytes()).await?;
         Ok(MetadataClient {
-            channel: Channel {
-                owner: self.owner,
-                scope: self.scope,
-                streams,
-            },
+            channel: Channel::open(self.owner, self.scope).await?,
             maximum_response: self.maximum_response,
         })
     }
 }
 
 impl<'c> MetadataIncoming<'c> {
+    pub(crate) fn new(channel: Channel<'c, ReplicaMetadataScope>) -> Self {
+        Self { channel }
+    }
+
     pub fn scope(&self) -> ReplicaMetadataScope {
         self.channel.scope
     }
@@ -282,42 +246,34 @@ impl<'c> MetadataReply<'c> {
         let Some(state) = self.state.as_mut() else {
             return Poll::Ready(Err(TransportError::Finished));
         };
-        loop {
-            let connection = state.server.channel.owner.observation();
-            let checked = match &state.server.source {
-                Source::Inventory(source) => {
-                    session.check_replica_metadata_source(source, connection)
-                }
-                Source::Facts(view) => session.kernel().and_then(|kernel| {
-                    // A view pins no inventory binding. New conflicting genesis
-                    // can deny this original without invalidating the view itself.
-                    match state.disclosed_fact {
-                        Some(id) => kernel.replica_fact(view, connection, id).map(|_| ()),
-                        None => kernel.check_replica_view(view, connection).map(|_| ()),
+        let owner = state.server.channel.owner;
+        let source = &state.server.source;
+        let disclosed_fact = state.disclosed_fact;
+        match state
+            .frame
+            .poll_send(&mut state.server.channel.streams.send, cx, || {
+                let connection = owner.observation();
+                match source {
+                    Source::Inventory(source) => {
+                        session.check_replica_metadata_source(source, connection)
                     }
-                    .map_err(Into::into)
-                }),
-            };
-            if let Err(error) = checked {
+                    Source::Facts(view) => session.kernel().and_then(|kernel| {
+                        // A view pins no inventory binding. New conflicting genesis
+                        // can deny this original without invalidating the view itself.
+                        match disclosed_fact {
+                            Some(id) => kernel.replica_fact(view, connection, id).map(|_| ()),
+                            None => kernel.check_replica_view(view, connection).map(|_| ()),
+                        }
+                        .map_err(Into::into)
+                    }),
+                }
+                .map_err(Into::into)
+            }) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.state.take().unwrap().server)),
+            Poll::Ready(Err(error)) => {
                 self.state.take();
-                return Poll::Ready(Err(error.into()));
-            }
-            if state.frame.remaining().is_empty() {
-                return Poll::Ready(Ok(self.state.take().unwrap().server));
-            }
-            match Pin::new(&mut state.server.channel.streams.send)
-                .poll_write(cx, state.frame.remaining())
-            {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(0)) => {
-                    self.state.take();
-                    return Poll::Ready(Err(TransportError::WriteZero));
-                }
-                Poll::Ready(Ok(written)) => state.frame.advance(written),
-                Poll::Ready(Err(error)) => {
-                    self.state.take();
-                    return Poll::Ready(Err(TransportError::Write(error)));
-                }
+                Poll::Ready(Err(error))
             }
         }
     }

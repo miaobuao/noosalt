@@ -7,7 +7,10 @@ use std::task::{Context, Poll, Waker};
 
 use resource_core::authority::{DomainChange, Role};
 use resource_core::{RuleError, repository::Repository};
-use resource_iroh::{DeviceConnection, MetadataClient, MetadataServer, TransportError};
+use resource_iroh::{
+    DeviceConnection, MetadataClient, MetadataIncoming, MetadataServer, ResourceIncoming,
+    TransportError,
+};
 use resource_service::{IntentError, ReplicaMetadataStep, ResourceSession};
 use resource_types::codec::WireValue;
 use resource_types::replication::{
@@ -23,6 +26,13 @@ use support::*;
 
 const RESPONSE_BUDGET: usize = 64 * 1024;
 
+async fn accept_metadata(link: &DeviceConnection) -> Result<MetadataIncoming<'_>, TransportError> {
+    match link.accept_resource().await? {
+        ResourceIncoming::Metadata(incoming) => Ok(incoming),
+        ResourceIncoming::Body(_) => Err(TransportError::WrongProtocol),
+    }
+}
+
 async fn open<'c, R: Repository>(
     links: [&'c DeviceConnection; 2],
     sender: &ResourceSession<R>,
@@ -32,7 +42,7 @@ async fn open<'c, R: Repository>(
     let opening = links[1]
         .begin_metadata(receiver.kernel().unwrap(), scope, RESPONSE_BUDGET)
         .unwrap();
-    let (client, server) = tokio::join!(opening.open(), links[0].accept_metadata());
+    let (client, server) = tokio::join!(opening.open(), accept_metadata(links[0]));
     let server = server.unwrap();
     assert_eq!(server.scope(), scope);
     (server.qualify(sender, &[]).unwrap(), client.unwrap())

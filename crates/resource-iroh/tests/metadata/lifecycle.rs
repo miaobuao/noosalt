@@ -23,7 +23,7 @@ async fn cancelling_pending_stream_operations_never_reuses_a_partial_exchange() 
                 .unwrap()
                 .open(),
         );
-        drop(a.accept_metadata());
+        drop(accept_metadata(&a));
         for operation in 0..2 {
             let (server, client) = open([&a, &b], &sender, &receiver, scope).await;
             if operation == 0 {

@@ -55,7 +55,7 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
     let opening = b
         .begin_metadata(receiver.kernel().unwrap(), scope, RESPONSE_BUDGET)
         .unwrap();
-    let (client, incoming) = tokio::join!(opening.open(), a.accept_metadata());
+    let (client, incoming) = tokio::join!(opening.open(), accept_metadata(&a));
     let server = incoming.unwrap().qualify(&sender.borrow(), &[]).unwrap();
     let response = client
         .unwrap()

@@ -4,6 +4,8 @@ use resource_types::replication::{
 };
 use resource_types::{DeviceId, Ed25519Signature, EndpointId, ProtocolProfileId, Subject, UserId};
 
+#[path = "replication/body.rs"]
+mod body;
 #[path = "replication/metadata.rs"]
 mod metadata;
 
