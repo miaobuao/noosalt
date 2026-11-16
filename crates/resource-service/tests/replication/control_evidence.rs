@@ -4,6 +4,9 @@ use resource_types::replication::ReplicaUserControlRequest;
 
 use super::*;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "control_evidence/conformance.rs"]
+mod conformance;
 #[path = "control_evidence/intake.rs"]
 mod intake;
 
