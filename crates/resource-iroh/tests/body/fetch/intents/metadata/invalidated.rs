@@ -104,9 +104,39 @@ async fn original_metadata_qualification_wakes_network_waits_without_ending_the_
                 fetch.advance(&mut receiver, &mut NoEntropy).unwrap(),
                 MetadataFetchProgress::NeedsNetwork(ReplicaMetadataRequest::Fact(fact.id()))
             );
+            // A paused file attempt must observe the same intake boundary as
+            // the unanswered network round, without waiting for its timer.
+            let key = index();
+            let delayed = b
+                .begin_file_fetch(&receiver, &handle, FETCH, &key, RESPONSE_BUDGET)
+                .unwrap();
+            let (delayed, delayed_incoming) = tokio::join!(delayed.exchange(), a.accept_resource());
+            let mut delayed = delayed.unwrap();
+            let delayed_incoming = delayed_incoming.unwrap();
+            assert_eq!(
+                delayed
+                    .advance(&mut receiver, &mut Objects::default(), &[], &mut NoEntropy)
+                    .unwrap(),
+                FileFetchProgress::Progressed
+            );
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            let mut delays = FileFetchWaits::new();
+            delays.resume_after(delayed, async move {
+                wake.await.unwrap();
+            });
             let mut exchange = Box::pin(fetch.exchange());
             let wakes = Arc::<Wakes>::default();
             let waker = Waker::from(wakes.clone());
+            let delay_wakes = Arc::<Wakes>::default();
+            let delay_waker = Waker::from(delay_wakes.clone());
+            if !matches!(change, Change::LockBeforePoll) {
+                assert!(
+                    pin!(delays.next())
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&delay_waker))
+                        .is_pending()
+                );
+            }
             let (unanswered, idle) = if matches!(change, Change::LockBeforePoll) {
                 (None, Some(server))
             } else {
@@ -123,6 +153,7 @@ async fn original_metadata_qualification_wakes_network_waits_without_ending_the_
                 (Some(request), None)
             };
             let before = wakes.count();
+            let delay_before = delay_wakes.count();
             match change {
                 Change::Control => resources::change(
                     &mut receiver,
@@ -162,6 +193,30 @@ async fn original_metadata_qualification_wakes_network_waits_without_ending_the_
                 receiver.kernel().unwrap().control_checkpoint(),
                 receiver.kernel().unwrap().retained_fact_count(),
             );
+            if stale {
+                if !matches!(change, Change::LockBeforePoll) {
+                    assert!(
+                        delay_wakes.count() > delay_before,
+                        "lost delay qualification wake: {change:?}"
+                    );
+                }
+                assert!(matches!(
+                    delays.next().await.unwrap().into_result(),
+                    Err(TransportError::Rule(RuleError::StaleGeneration))
+                ));
+                assert!(timer.is_closed());
+            } else {
+                assert!(
+                    pin!(delays.next())
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&delay_waker))
+                        .is_pending()
+                );
+                timer.send(()).unwrap();
+                drop(delays.next().await.unwrap().into_result().unwrap());
+            }
+            assert!(delays.is_empty());
+            drop((delays, delayed_incoming));
             if stale {
                 if !matches!(change, Change::LockBeforePoll) {
                     assert!(

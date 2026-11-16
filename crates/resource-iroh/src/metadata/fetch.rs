@@ -1,5 +1,5 @@
 use resource_core::repository::Repository;
-use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInventorySnapshot};
+use resource_core::{LocalWorkHandle, ReplicaIntake, ReplicaInvalidated, ReplicaInventorySnapshot};
 use resource_crypto::EntropySource;
 use resource_service::{
     ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound,
@@ -272,16 +272,20 @@ impl<'c> MetadataFetch<'c> {
         let Phase::Network(request) = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
-        let invalidated = match self.work.as_ref().ok_or(TransportError::Finished)? {
-            Work::Commitment(snapshot) => snapshot.invalidated(),
-            Work::Inventory(round) => round.invalidated(),
-            Work::Facts(round) => round.invalidated(),
-        };
+        let invalidated = self.invalidated()?;
         let (client, response) = self.client.exchange_while(request, invalidated).await?;
         Ok(Self {
             client,
             work: self.work,
             phase: Phase::Response { request, response },
+        })
+    }
+
+    pub(crate) fn invalidated(&self) -> Result<ReplicaInvalidated, TransportError> {
+        Ok(match self.work.as_ref().ok_or(TransportError::Finished)? {
+            Work::Commitment(snapshot) => snapshot.invalidated(),
+            Work::Inventory(round) => round.invalidated(),
+            Work::Facts(round) => round.invalidated(),
         })
     }
 

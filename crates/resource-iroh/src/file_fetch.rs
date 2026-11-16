@@ -1,5 +1,6 @@
+use futures_util::future::Either;
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::{LocalWorkHandle, RuleError};
+use resource_core::{DeviceSessionInvalidated, LocalWorkHandle, ReplicaInvalidated, RuleError};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_service::{FileFetchPhase, FileFetchStatus, IntentError, ResourceSession};
 use resource_types::replication::{ReplicaBodyScope, ReplicaMetadataScope};
@@ -125,6 +126,19 @@ impl<'c, 'k> FileFetchAttempt<'c, 'k> {
 impl FileFetchAttempt<'_, '_> {
     pub fn id(&self) -> FileFetchId {
         self.id
+    }
+
+    fn invalidated(
+        &self,
+    ) -> Result<Either<ReplicaInvalidated, DeviceSessionInvalidated>, TransportError> {
+        match self.phase.as_ref().ok_or(TransportError::Finished)? {
+            Phase::Metadata(fetch) => fetch.invalidated().map(Either::Left),
+            Phase::Body(fetch) => Ok(Either::Left(fetch.invalidated())),
+            Phase::MetadataOpening(_)
+            | Phase::MetadataClient(_)
+            | Phase::BodyOpening(_)
+            | Phase::BodyClient(_) => Ok(Either::Right(self.owner.session().invalidated())),
+        }
     }
 
     /// One existing driver step or local phase handoff. Proofs are used only

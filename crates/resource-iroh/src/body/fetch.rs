@@ -170,6 +170,10 @@ impl BodyFetch<'_, '_> {
 }
 
 impl FileBodyFetch<'_, '_> {
+    pub(crate) fn invalidated(&self) -> resource_core::ReplicaInvalidated {
+        self.round.round().invalidated()
+    }
+
     pub fn id(&self) -> FileFetchId {
         self.round.id()
     }
@@ -192,20 +196,16 @@ impl FileBodyFetch<'_, '_> {
     }
 
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        self.driver = self
-            .driver
-            .exchange(self.round.round().invalidated())
-            .await?;
+        let invalidated = self.invalidated();
+        self.driver = self.driver.exchange(invalidated).await?;
         Ok(self)
     }
 
     /// Shared publication wakes this round; transport closure or original
     /// qualification invalidation ends only this attempt, preserving the wish.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        self.driver = self
-            .driver
-            .wait_for_shared(self.round.round().invalidated())
-            .await?;
+        let invalidated = self.invalidated();
+        self.driver = self.driver.wait_for_shared(invalidated).await?;
         Ok(self)
     }
 

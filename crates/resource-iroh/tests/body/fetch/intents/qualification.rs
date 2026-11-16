@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use resource_iroh::{FileFetchAttempt, FileFetchProgress, FileFetchWaits};
+
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
@@ -20,6 +22,46 @@ fn assert_stale<T>(attempt: impl Future<Output = Result<T, TransportError>>, cha
         ),
         "old attempt survived: {change:?}"
     );
+}
+
+async fn open_composed_body<'a>(
+    links: [&'a DeviceConnection; 2],
+    sender: &Session,
+    receiver: &mut Session,
+    received: &mut Objects,
+    handle: &'a LocalWorkHandle,
+    id: FileFetchId,
+    key: &'a DomainIndexKey,
+) -> FileFetchAttempt<'a, 'a> {
+    let attempt = links[1]
+        .begin_file_fetch(receiver, handle, id, key, RESPONSE_BUDGET)
+        .unwrap();
+    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_resource());
+    let mut attempt = attempt.unwrap();
+    let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+        panic!("expected metadata");
+    };
+    let metadata = incoming.qualify(sender, &[]).unwrap();
+    // The original fact is already retained, so both handoffs are local.
+    for _ in 0..2 {
+        assert_eq!(
+            attempt
+                .advance(receiver, received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Progressed
+        );
+    }
+    assert!(metadata.receive().await.unwrap().is_none());
+    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_resource());
+    assert!(matches!(incoming.unwrap(), ResourceIncoming::Body(_)));
+    let mut attempt = attempt.unwrap();
+    assert_eq!(
+        attempt
+            .advance(receiver, received, &[], &mut NoEntropy)
+            .unwrap(),
+        FileFetchProgress::Progressed
+    );
+    attempt
 }
 
 #[tokio::test]
@@ -147,6 +189,40 @@ async fn qualification_invalidation_ends_network_and_shared_body_attempts_and_re
             // This ordinary attempt is invalidated before its first wait poll.
             let unpolled = ordinary.wait_for_shared();
             drop(server);
+            let mut delayed = open_composed_body(
+                [&a, &b],
+                &sender,
+                &mut receiver,
+                &mut received,
+                &handle,
+                ids[1],
+                &key,
+            )
+            .await;
+            for expected in [
+                FileFetchProgress::Body(BodyFetchProgress::Retained(root.id())),
+                FileFetchProgress::WaitingForShared,
+            ] {
+                assert_eq!(
+                    delayed
+                        .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                        .unwrap(),
+                    expected
+                );
+            }
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            let mut delays = FileFetchWaits::new();
+            delays.resume_after(delayed, async move {
+                wake.await.unwrap();
+            });
+            let delay_wakes = Arc::<Wakes>::default();
+            let delay_waker = Waker::from(delay_wakes.clone());
+            assert!(
+                pin!(delays.next())
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&delay_waker))
+                    .is_pending()
+            );
             assert!(matches!(
                 receiver.plan_collection(&root_ids),
                 Err(IntentError::Retention(
@@ -154,6 +230,7 @@ async fn qualification_invalidation_ends_network_and_shared_body_attempts_and_re
                 ))
             ));
             let before = wakes.count();
+            let delay_before = delay_wakes.count();
             match change {
                 Change::Control => resources::change(
                     &mut receiver,
@@ -186,6 +263,14 @@ async fn qualification_invalidation_ends_network_and_shared_body_attempts_and_re
             assert_stale(exchange, change);
             assert_stale(wait, change);
             assert_stale(unpolled, change);
+            assert!(
+                delay_wakes.count() > delay_before,
+                "qualification did not wake the paused body: {change:?}"
+            );
+            assert_stale(async { delays.next().await.unwrap().into_result() }, change);
+            assert!(timer.is_closed());
+            assert!(delays.is_empty());
+            drop(delays);
             assert_eq!(
                 (
                     received.recoveries,

@@ -401,22 +401,19 @@ async fn delayed_attempt_wakeup_cannot_restore_a_cancelled_wish_or_locked_sessio
                 receiver.lock().unwrap();
             }
             timer.send(()).unwrap();
-            let mut attempt = waits.next().await.unwrap().into_result().unwrap();
-            let result = attempt.advance(&mut receiver, &mut objects, &[], &mut NoEntropy);
+            let ready = waits.next().await.unwrap();
             if id == FETCH {
+                let mut attempt = ready.into_result().unwrap();
                 assert!(matches!(
-                    result,
+                    attempt.advance(&mut receiver, &mut objects, &[], &mut NoEntropy),
                     Err(TransportError::Service(IntentError::InvalidFileFetch))
                 ));
             } else {
                 assert!(matches!(
-                    result,
-                    Err(TransportError::Service(IntentError::Rule(
-                        RuleError::Locked
-                    )))
+                    ready.into_result(),
+                    Err(TransportError::Rule(RuleError::StaleGeneration))
                 ));
             }
-            drop(attempt);
             assert!(waits.is_empty());
         }
         assert_eq!(

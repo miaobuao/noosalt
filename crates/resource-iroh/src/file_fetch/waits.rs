@@ -133,8 +133,9 @@ impl<'a> FileFetchWaits<'a> {
     /// state explicitly and advance through the original eligibility checks.
     /// For a consuming failure, begin a fresh attempt before deferring it.
     /// Cancel/drop releases both the wake future and owner immediately.
-    /// The timer does not observe wish or session changes; the host must
-    /// cancel affected owners when handling those independent events.
+    /// Known closure or original qualification invalidation ends the attempt
+    /// before a simultaneous timer wake. The host still cancels individual
+    /// wishes explicitly; this wait does not subscribe to their changes.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn resume_after(
         &mut self,
@@ -151,8 +152,9 @@ impl<'a> FileFetchWaits<'a> {
     /// jitter. Waking performs no IO or advancement and grants no eligibility;
     /// handle unavailable state explicitly before original advancement.
     /// A consuming failure needs a fresh attempt before deferral.
-    /// Cancel/drop releases the timer and owner immediately. The timer does
-    /// not observe wish or session changes; cancel affected owners separately.
+    /// Cancel/drop releases the timer and owner immediately. Known closure or
+    /// original qualification invalidation ends the attempt before a
+    /// simultaneous timer wake. Cancel individual wishes separately.
     #[cfg(target_arch = "wasm32")]
     pub fn resume_after(
         &mut self,
@@ -276,6 +278,13 @@ async fn delay<'a>(
     attempt: FileFetchAttempt<'a, 'a>,
     wake: impl Future<Output = ()>,
 ) -> Outcome<'a> {
-    wake.await;
+    attempt
+        .owner
+        .transport
+        .while_current(attempt.invalidated()?, async {
+            wake.await;
+            Ok(())
+        })
+        .await?;
     Ok(attempt)
 }

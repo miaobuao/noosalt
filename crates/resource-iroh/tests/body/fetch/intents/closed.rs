@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use resource_iroh::FileFetchWaits;
+
 use super::*;
 
 #[tokio::test]
@@ -98,6 +100,28 @@ async fn check_shared_wait_closure(close_transport: bool) {
             waits.push(waiting);
             drop(server);
         }
+        let delay_wakes = Arc::<Wakes>::default();
+        let delay_waker = Waker::from(delay_wakes.clone());
+        let mut delays = Vec::new();
+        for before_poll in [false, true] {
+            let attempt = b
+                .begin_file_fetch(&receiver, &handle, FETCH, &key, RESPONSE_BUDGET)
+                .unwrap();
+            let mut queue = FileFetchWaits::new();
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            queue.resume_after(attempt, async move {
+                wake.await.unwrap();
+            });
+            if !before_poll {
+                assert!(
+                    pin!(queue.next())
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&delay_waker))
+                        .is_pending()
+                );
+            }
+            delays.push((queue, timer));
+        }
         let before = (
             received.recoveries,
             received.reads.get(),
@@ -128,6 +152,27 @@ async fn check_shared_wait_closure(close_transport: bool) {
             wakes.count() > 0,
             "closure did not wake the suspended attempt"
         );
+        assert!(
+            delay_wakes.count() > 0,
+            "closure did not wake the suspended timer"
+        );
+        for (mut queue, timer) in delays {
+            let ready = queue.next().await.unwrap();
+            assert_eq!(ready.id, FETCH);
+            if close_transport {
+                assert!(matches!(
+                    ready.into_result(),
+                    Err(TransportError::Connection(_))
+                ));
+            } else {
+                assert!(matches!(
+                    ready.into_result(),
+                    Err(TransportError::Rule(RuleError::StaleGeneration))
+                ));
+            }
+            assert!(timer.is_closed());
+            assert!(queue.is_empty());
+        }
         for mut waiting in waits {
             let result = waiting
                 .as_mut()
