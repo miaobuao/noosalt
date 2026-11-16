@@ -120,8 +120,9 @@ impl<'a> FileFetchDriver<'a> {
         .await
     }
 
-    /// Execute one returned action. Changed rearms before cleanup and starts
-    /// a fresh finite scan. Scan selects at most one original pair, skipping
+    /// Execute one returned action. Changed rearms before cleanup and requests
+    /// a full pass after the current source sweep. Scan selects at most one original
+    /// pair, skipping
     /// active admission without spinning over the remainder. Ready uses the
     /// original one-step dispatch and its original completion transaction.
     ///
@@ -181,8 +182,10 @@ impl<'a> FileFetchDriver<'a> {
         }
     }
 
-    /// Explicitly reconsider current pending pairs after an independent host
-    /// event or retry decision, such as new metadata or key material. Active
+    /// Reconsider all current pending pairs after the unfinished source sweep.
+    /// Repeated requests replace the finite pass without extending that sweep
+    /// or accumulating more passes. Use this after an independent host event,
+    /// such as new metadata, key material or an explicit retry decision. Active
     /// admission still skips existing owners. A stale handle requires a new
     /// driver after recovery; rescanning cannot refresh its authority.
     pub fn rescan(&mut self) {

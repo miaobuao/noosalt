@@ -96,11 +96,13 @@ impl<'h> FileFetchSchedule<'h> {
     }
 
     pub(super) fn restart_scan(&mut self) -> ScanCursor {
-        // A change can add wishes during a partial source sweep. Start fresh
-        // from the original queues so the old count cannot exclude arrivals.
-        self.source = None;
-        self.remaining = 0;
-        ScanCursor::new(self)
+        // Finish the current finite sweep before starting a full new pass.
+        // Resetting it on each change can rotate wishes and sources in
+        // lockstep, permanently skipping pairs. The extra prefix preserves
+        // its progress; the full pass also includes later arrivals there.
+        let mut cursor = ScanCursor::new(self);
+        cursor.sources_left += usize::from(self.remaining > 0);
+        cursor
     }
 
     pub fn insert(

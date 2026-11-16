@@ -110,9 +110,10 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 FileFetchAction::Changed => panic!("no change during the finite pass"),
             }
         }
-        // Three individual selections (including the occupied FETCH), then
-        // one exhaustion observation. A single scan cannot drain the pass.
-        assert_eq!(scans, 4);
+        // Finish the original sweep's one remaining selection, then visit
+        // all three current wishes and observe exhaustion. Each selection
+        // still takes its own turn, including already admitted pairs.
+        assert_eq!(scans, 5);
         assert_eq!(paused.len(), 3);
         let first = paused.iter().position(|attempt| attempt.id() == FETCH).unwrap();
         driver.waits_mut().resume(paused.swap_remove(first));
@@ -310,131 +311,6 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         }
         drop(unanswered);
         drop((driver, attempts, connection, a));
-        wa.await.unwrap();
-        wb.await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn continuous_changes_yield_to_ready_work_and_scans_without_bypassing_cancellation() {
-    deadline(async {
-        let pair = Pair::new().await;
-        let (sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
-        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
-        let handle = local(&receiver, &pair.actors[1]);
-        let scope = scope(
-            FactId::from_object_id(ObjectId::from_bytes([0xb1; 32])),
-            ReplicaBodySelection::Full,
-        );
-        request(&mut receiver, &handle, FETCH, &scope);
-        let [(a, wa), (b, wb)] = pair.connect().await;
-        let wa = tokio::spawn(wa);
-        let wb = tokio::spawn(wb);
-        let [a, b] = authenticate(
-            [a, b],
-            &pair.actors,
-            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
-        )
-        .await;
-        let source = Arc::new(b);
-        let key = index();
-        let mut objects = Objects::default();
-        let mut driver = FileFetchDriver::new(
-            &receiver,
-            &handle,
-            &key,
-            DeviceSourceQueue::new(),
-            RESPONSE_BUDGET,
-        )
-        .unwrap();
-        driver
-            .insert_source(receiver.kernel().unwrap(), source.clone())
-            .unwrap();
-        let action = driver.next().await;
-        assert!(matches!(action, FileFetchAction::Scan));
-        assert!(
-            driver
-                .advance(action, &mut receiver, &mut objects, &[], &mut NoEntropy,)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(driver.waits_mut().len(), 1);
-
-        // Every host turn brings a real journaled arrival and cancellation.
-        // The stable wish stays ready; observing it does not open a stream.
-        for turn in 0..17u8 {
-            let mut bytes = [0xa3; 32];
-            bytes[0] = turn;
-            let transient = FileFetchId::from_bytes(bytes);
-            request(&mut receiver, &handle, transient, &scope);
-            receiver
-                .cancel_file_fetch(&handle, transient, &mut Entropy(0x7b))
-                .unwrap();
-            let action = driver.next().await;
-            match turn % 4 {
-                0 | 2 => {
-                    assert!(matches!(action, FileFetchAction::Changed));
-                    assert!(
-                        driver
-                            .advance(action, &mut receiver, &mut objects, &[], &mut NoEntropy,)
-                            .unwrap()
-                            .is_none()
-                    );
-                }
-                1 => {
-                    let FileFetchAction::Ready(ready) = action else {
-                        panic!("continuous changes starved ready work");
-                    };
-                    assert_eq!(ready.id, FETCH);
-                    driver.waits_mut().resume(ready.into_result().unwrap());
-                }
-                3 => {
-                    assert!(matches!(action, FileFetchAction::Scan));
-                    assert!(
-                        driver
-                            .advance(action, &mut receiver, &mut objects, &[], &mut NoEntropy,)
-                            .unwrap()
-                            .is_none()
-                    );
-                }
-                _ => unreachable!(),
-            }
-            assert_eq!(driver.waits_mut().len(), 1);
-            assert_eq!(receiver.pending_file_fetch_count(&handle).unwrap(), 1);
-        }
-        // A fresh cancellation is deliberately deferred behind one ready
-        // turn. Dispatch must still reject it before entropy or object IO.
-        receiver
-            .cancel_file_fetch(&handle, FETCH, &mut Entropy(0x7c))
-            .unwrap();
-        let action = driver.next().await;
-        assert!(matches!(action, FileFetchAction::Ready(_)));
-        let report = driver
-            .advance(action, &mut receiver, &mut objects, &[], &mut NoEntropy)
-            .unwrap()
-            .unwrap();
-        assert_eq!(report.id, FETCH);
-        assert!(matches!(
-            report.into_outcome(),
-            FileFetchOutcome::Failed {
-                error: TransportError::Service(IntentError::InvalidFileFetch),
-                attempt: Some(_),
-            }
-        ));
-        let action = driver.next().await;
-        assert!(matches!(action, FileFetchAction::Changed));
-        assert!(
-            driver
-                .advance(action, &mut receiver, &mut objects, &[], &mut NoEntropy,)
-                .unwrap()
-                .is_none()
-        );
-        assert!(driver.waits_mut().is_empty());
-        assert_eq!(objects.reads.get(), 0);
-        assert_eq!(objects.recoveries, 0);
-        assert!(objects.bytes.is_empty());
-        drop((driver, source, a));
         wa.await.unwrap();
         wb.await.unwrap();
     })

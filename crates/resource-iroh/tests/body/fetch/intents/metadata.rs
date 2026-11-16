@@ -12,6 +12,8 @@ mod backoff;
 mod dispatch;
 #[path = "metadata/events.rs"]
 mod events;
+#[path = "metadata/fairness.rs"]
+mod fairness;
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
 #[path = "metadata/shared.rs"]

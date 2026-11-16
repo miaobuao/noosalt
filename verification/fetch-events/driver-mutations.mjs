@@ -36,10 +36,10 @@ export const modelMutations = [
     violation: /RemovedSourceReleasesOwners/,
   },
   {
-    name: 'driver-change-keeps-partial-sweep',
-    before: "/\\ ready' = SelectSeq(ready, LAMBDA w : phases[w] = 1)\n    /\\ active' = TRUE /\\ counted' = FALSE /\\ remaining' = 0",
-    after: "/\\ ready' = SelectSeq(ready, LAMBDA w : phases[w] = 1)\n    /\\ active' = TRUE /\\ counted' = counted /\\ remaining' = remaining",
-    violation: /FreshPassCoversPending/,
+    name: 'driver-change-discards-partial-sweep',
+    before: "/\\ ready' = SelectSeq(ready, LAMBDA w : phases[w] = 1)\n    /\\ active' = TRUE\n    /\\ prefix' = (counted /\\ remaining > 0)\n    /\\ counted' = prefix'\n    /\\ remaining' = (IF prefix' THEN remaining ELSE 0)",
+    after: "/\\ ready' = SelectSeq(ready, LAMBDA w : phases[w] = 1)\n    /\\ active' = TRUE\n    /\\ prefix' = FALSE\n    /\\ counted' = FALSE\n    /\\ remaining' = 0",
+    violation: /ChangedPreservesSourceSweep/,
   },
   {
     name: 'driver-change-keeps-ended-owner',
