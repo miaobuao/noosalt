@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use resource_iroh::FileFetchTurn;
+use resource_iroh::{FileFetchAttempts, FileFetchTurn};
 use resource_service::IntentError;
 
 use super::*;
@@ -30,6 +30,7 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
             .await;
             let connection = Arc::new(b);
             let observed = Arc::downgrade(&connection);
+            let attempts = FileFetchAttempts::new(&handle);
             let key = index();
             let other = local(&receiver, &pair.actors[0]);
             request(&mut receiver, &other, FETCH, &scope);
@@ -62,12 +63,29 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
                 stale.begin(&receiver, &handle, &key, RESPONSE_BUDGET),
                 Err(TransportError::Service(IntentError::InvalidFileFetch))
             ));
-            let mut fetch = FileFetchTurn {
-                id: FETCH,
-                connection,
+            // Rejected starts must release admission as well as the owner.
+            for _ in 0..2 {
+                assert!(matches!(
+                    attempts.begin(
+                        turn(cancelled, &connection),
+                        &receiver,
+                        &key,
+                        RESPONSE_BUDGET,
+                    ),
+                    Err(TransportError::Service(IntentError::InvalidFileFetch))
+                ));
             }
-            .begin(&receiver, &handle, &key, RESPONSE_BUDGET)
-            .unwrap();
+            let mut fetch = attempts
+                .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .unwrap();
+            assert!(
+                attempts
+                    .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET,)
+                    .unwrap()
+                    .is_none()
+            );
+            drop(connection);
             let mut objects = Objects::default();
             let server = if before_poll {
                 None
@@ -102,10 +120,20 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
             };
             assert!(observed.upgrade().is_some());
             receiver.lock().unwrap();
+            let retained = observed.upgrade().unwrap();
             assert!(matches!(
                 waiting.await,
                 Err(TransportError::Rule(RuleError::StaleGeneration))
             ));
+            // An errored wait has released the slot: a fresh start reaches
+            // the original stale-handle check instead of being deduplicated.
+            assert!(matches!(
+                attempts.begin(turn(FETCH, &retained), &receiver, &key, RESPONSE_BUDGET),
+                Err(TransportError::Service(IntentError::Rule(
+                    RuleError::Locked
+                )))
+            ));
+            drop(retained);
             assert!(observed.upgrade().is_none());
             assert_eq!(
                 (objects.recoveries, objects.reads.get(), objects.bytes.len()),
@@ -123,6 +151,76 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
             drop(a);
             wa.await.unwrap();
             wb.await.unwrap();
+        }
+    })
+    .await;
+}
+
+fn turn(id: FileFetchId, connection: &Arc<DeviceConnection>) -> FileFetchTurn {
+    FileFetchTurn {
+        id,
+        connection: connection.clone(),
+    }
+}
+
+#[tokio::test]
+async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releases_on_drop() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let handle = local(&receiver, &pair.actors[1]);
+        let scope = scope(
+            file(sender.kernel().unwrap(), &pair.actors[0], vec![], 1).id(),
+            ReplicaBodySelection::Full,
+        );
+        let other = FileFetchId::from_bytes([0x93; 32]);
+        for id in [FETCH, other] {
+            request(&mut receiver, &handle, id, &scope);
+        }
+        let attempts = FileFetchAttempts::new(&handle);
+        let key = index();
+        let mut remotes = Vec::new();
+        let mut connections = Vec::new();
+        let mut watchers = Vec::new();
+        for _ in 0..2 {
+            let [(a, wa), (b, wb)] = pair.connect().await;
+            watchers.extend([tokio::spawn(wa), tokio::spawn(wb)]);
+            let [a, b] = authenticate(
+                [a, b],
+                &pair.actors,
+                [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+            )
+            .await;
+            remotes.push(a);
+            connections.push(Arc::new(b));
+        }
+        let begin = |id, connection: &Arc<DeviceConnection>| {
+            attempts
+                .begin(turn(id, connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+        };
+        let first = begin(FETCH, &connections[0]).unwrap();
+        assert!(begin(FETCH, &connections[0]).is_none());
+        let another_wish = begin(other, &connections[0]).unwrap();
+        // A replacement connection to the same endpoint is a distinct owner.
+        let replacement = begin(FETCH, &connections[1]).unwrap();
+        assert!(begin(FETCH, &connections[1]).is_none());
+        drop(first);
+        let retry = begin(FETCH, &connections[0]).unwrap();
+        assert!(begin(other, &connections[0]).is_none());
+        assert!(begin(FETCH, &connections[1]).is_none());
+        drop((retry, another_wish, replacement));
+        let retry = begin(FETCH, &connections[0]).unwrap();
+        let observed = Arc::downgrade(&connections[0]);
+        drop(attempts);
+        drop(connections);
+        assert!(observed.upgrade().is_some());
+        drop(retry);
+        assert!(observed.upgrade().is_none());
+        drop(remotes);
+        for watcher in watchers {
+            watcher.await.unwrap();
         }
     })
     .await;

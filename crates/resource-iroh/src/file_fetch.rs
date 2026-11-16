@@ -14,6 +14,9 @@ use crate::{
 
 mod schedule;
 pub use schedule::{FileFetchSchedule, FileFetchTurn};
+mod attempts;
+use attempts::AttemptSlot;
+pub use attempts::FileFetchAttempts;
 
 enum Phase<'c, 'k> {
     MetadataOpening(MetadataOpening<'c>),
@@ -55,6 +58,8 @@ pub struct FileFetchAttempt<'c, 'k> {
     index: &'k DomainIndexKey,
     maximum_response: usize,
     phase: Option<Phase<'c, 'k>>,
+    // Release admission after dropping the attempt's streams and driver work.
+    slot: Option<AttemptSlot>,
 }
 
 impl DeviceConnection {
@@ -104,6 +109,7 @@ impl<'c, 'k> FileFetchAttempt<'c, 'k> {
             return Err(RuleError::WrongSubject.into());
         }
         Ok(FileFetchAttempt {
+            slot: None,
             owner,
             handle,
             id,

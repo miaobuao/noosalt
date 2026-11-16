@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use resource_iroh::{DeviceSourceQueue, FileFetchSchedule};
+use resource_iroh::{DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, FileFetchTurn};
 use resource_repository::{FileObjectRepository, SqliteRepository};
+use resource_service::IntentError;
 
 use super::*;
 
@@ -52,8 +53,10 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
             let mut schedule = FileFetchSchedule::new(&handle, sources);
             let turn = schedule.next(&mut receiver).unwrap().unwrap();
             assert_eq!(turn.id, FETCH);
-            let mut fetch = turn
-                .begin(&receiver, &handle, &key, RESPONSE_BUDGET)
+            let attempts = FileFetchAttempts::new(&handle);
+            let mut fetch = attempts
+                .begin(turn, &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
                 .unwrap();
             // Neither the queue nor an external connection owner is needed
             // across metadata/body handoff or consuming network waits.
@@ -122,11 +125,25 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
                             | FileFetchProgress::Progressed => {}
                             FileFetchProgress::Complete => {
                                 assert_eq!(attempt, 1);
-                                return Some(
-                                    fetch
-                                        .finish(&mut receiver, &received, &mut Entropy(0x7a))
-                                        .unwrap(),
-                                );
+                                let connection = observed.upgrade().unwrap();
+                                let status = fetch
+                                    .finish(&mut receiver, &received, &mut Entropy(0x7a))
+                                    .unwrap();
+                                // Finish releases admission. A retry reaches
+                                // the durable terminal-state check, not None.
+                                assert!(matches!(
+                                    attempts.begin(
+                                        FileFetchTurn {
+                                            id: FETCH,
+                                            connection
+                                        },
+                                        &receiver,
+                                        &key,
+                                        RESPONSE_BUDGET,
+                                    ),
+                                    Err(TransportError::Service(IntentError::InvalidFileFetch))
+                                ));
+                                return Some(status);
                             }
                             other => panic!("unexpected persistent attempt step: {other:?}"),
                         }
