@@ -1,5 +1,6 @@
 use resource_iroh::{
-    FileFetchProgress, MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataServer,
+    FileFetchProgress, FileFetchWaits, MetadataClient, MetadataFetch, MetadataFetchProgress,
+    MetadataServer,
 };
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataScope};
 
@@ -358,6 +359,41 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
                 .phase,
             FileFetchPhase::Pending
         );
+        let mut waits = FileFetchWaits::new();
+        let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+        waits.resume_after(fetch, async move {
+            wake.await.unwrap();
+        });
+        let mut incoming = Box::pin(server.receive());
+        for pending in [
+            pin!(waits.next())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+            incoming
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending(),
+        ] {
+            assert!(pending);
+        }
+        timer.send(()).unwrap();
+        let ready = waits.next().await.unwrap();
+        assert_eq!(ready.id, unavailable);
+        let mut fetch = ready.into_result().unwrap();
+        // Finishing the delay does not open the original retry latch.
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Metadata(MetadataFetchProgress::Unavailable(missing))
+        );
+        assert!(
+            incoming
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
         fetch.retry_unavailable().unwrap();
         assert_eq!(
             fetch
@@ -365,11 +401,37 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
                 .unwrap(),
             FileFetchProgress::NeedsNetwork
         );
+        let (fetch, server) = tokio::join!(fetch.exchange(), async {
+            let mut reply = incoming
+                .await
+                .unwrap()
+                .unwrap()
+                .prepare_reply(&sender)
+                .unwrap();
+            poll_fn(|cx| reply.poll_send(&sender, cx)).await.unwrap()
+        });
+        let mut fetch = fetch.unwrap();
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Metadata(MetadataFetchProgress::Unavailable(missing))
+        );
+        assert_eq!(
+            (
+                received.recoveries,
+                received.reads.get(),
+                received.bytes.len()
+            ),
+            before
+        );
+        assert!(waits.is_empty());
         assert!(matches!(
             fetch.finish(&mut receiver, &received, &mut NoEntropy),
             Err(TransportError::WrongProtocol)
         ));
         assert!(server.receive().await.is_err());
+        drop(waits);
         drop((a, b));
         wa.await.unwrap();
         wb.await.unwrap();
