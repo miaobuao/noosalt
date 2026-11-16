@@ -65,7 +65,8 @@ ExpectedSupply(kind, object) == IF blocked THEN <<9, -1>> ELSE IF ~ExpectedLive 
     ELSE IF object = retained THEN <<2, object>> ELSE <<0, -1>>
 
 Projection == <<IF blocked THEN -1 ELSE Mask(durable), Mask(acknowledged), Bit(blocked),
-    Bit(Usable), change, Bit(fresh), Bit(completed), pending, result, value, commits>>
+    Bit(Usable), change, Bit(fresh), Bit(completed), pending, result, value, commits,
+    IF pending = -1 /\ requested # -1 THEN position ELSE -1>>
 
 Init == /\ scenario \in Scenarios
     /\ durable = (IF scenario = 2 THEN {0} ELSE {})

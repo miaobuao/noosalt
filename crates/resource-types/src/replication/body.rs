@@ -44,29 +44,45 @@ impl WireValue for ReplicaBodySelection {
     }
 }
 
-/// Pull one object from the already selected, ordered file traversal. There
-/// is deliberately no bare object ID or random-address download command.
+/// Pull from the already selected, ordered file traversal. These scheduling
+/// hints grant no qualification, prove no retained progress and never query a
+/// bare object ID. Sources authenticate skipped contexts through the same walk.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplicaBodyRequest {
     Next,
+    /// Zero-based authentication step within this exact Full/Range selection,
+    /// not a byte offset. Full deduplicates identical private contexts; Range
+    /// counts every selected logical occurrence. Only forward movement is valid.
+    At {
+        ordinal: u64,
+    },
 }
 
 impl ReplicaBodyRequest {
-    pub const ENCODED_LEN: usize = 3;
+    pub const MAX_ENCODED_LEN: usize = 12;
 }
 
 impl WireValue for ReplicaBodyRequest {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
+        encoder.array(if matches!(self, Self::Next) { 2 } else { 3 });
         SchemaVersion.encode(encoder);
-        encoder.unsigned(0);
+        match self {
+            Self::Next => encoder.unsigned(0),
+            Self::At { ordinal } => {
+                encoder.unsigned(1);
+                encoder.unsigned(*ordinal);
+            }
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        let fields = decoder.array_len()?;
         SchemaVersion::decode(decoder)?;
-        match decoder.unsigned()? {
-            0 => Ok(Self::Next),
+        match (fields, decoder.unsigned()?) {
+            (2, 0) => Ok(Self::Next),
+            (3, 1) => Ok(Self::At {
+                ordinal: decoder.unsigned()?,
+            }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

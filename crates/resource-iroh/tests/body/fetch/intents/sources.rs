@@ -74,13 +74,11 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                 BodyFetchProgress::NeedsNetwork
             );
             let (next, reply) = tokio::join!(leader.exchange(), async {
-                let mut reply = server
-                    .receive()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .prepare_reply(&original, &original_objects)
-                    .unwrap();
+                let mut reply = prepare(
+                    server.receive().await.unwrap().unwrap(),
+                    &original,
+                    &original_objects,
+                );
                 poll_fn(|cx| reply.poll_send(&original, &original_objects, cx))
                     .await
                     .unwrap()
@@ -206,16 +204,18 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                 Ok(expected)
             );
         }
-        let ((), (status, discarded)) =
+        let ((), (status, discarded, exchanges)) =
             tokio::join!(serve(server, &alternate, &alternate_objects), async {
                 let mut discarded = Vec::new();
+                let mut exchanges = 0;
                 loop {
                     match waiter
                         .advance(&mut receiver, &mut received, &mut Entropy(0x77))
                         .unwrap()
                     {
                         BodyFetchProgress::NeedsNetwork => {
-                            waiter = waiter.exchange().await.unwrap()
+                            waiter = waiter.exchange().await.unwrap();
+                            exchanges += 1;
                         }
                         BodyFetchProgress::Discarded(id) => discarded.push(id),
                         BodyFetchProgress::Retained(_) | BodyFetchProgress::Staged(_) => {}
@@ -225,14 +225,16 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                         }
                     }
                 }
-                (finish(waiter, &mut receiver, &received, &handle), discarded)
+                (
+                    finish(waiter, &mut receiver, &received, &handle),
+                    discarded,
+                    exchanges,
+                )
             });
+        assert!(discarded.is_empty());
         assert_eq!(
-            discarded,
-            body.ordered[..2]
-                .iter()
-                .map(|object| object.id())
-                .collect::<Vec<_>>()
+            exchanges, 1,
+            "the new source must send only the missing suffix"
         );
         assert_eq!((status.id, status.phase), (FETCH, FileFetchPhase::Acquired));
         assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 1);
@@ -268,9 +270,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             received.reads.get(),
             received.recoveries,
         );
-        let mut late = unanswered
-            .prepare_reply(&original, &original_objects)
-            .unwrap();
+        let mut late = prepare(unanswered, &original, &original_objects);
         drop(late.poll_send(
             &original,
             &original_objects,

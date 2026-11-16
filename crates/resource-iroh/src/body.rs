@@ -49,6 +49,15 @@ pub struct BodyServer<'c, 'k> {
 #[must_use]
 pub struct BodyRequest<'c, 'k> {
     server: BodyServer<'c, 'k>,
+    request: ReplicaBodyRequest,
+}
+
+/// One local preparation step. Pending owns the same request and stream;
+/// schedule it again later without holding a host borrow or doing network IO.
+#[must_use]
+pub enum BodyPreparation<'c, 'k> {
+    Pending(BodyRequest<'c, 'k>),
+    Ready(BodyReply<'c, 'k>),
 }
 
 struct ReplyState<'c, 'k> {
@@ -134,11 +143,21 @@ impl<'c> BodyClient<'c> {
     /// can never be correlated with a later request or a different selection.
     pub async fn next(self) -> Result<(Self, ReplicaBodyResponse), TransportError> {
         let invalidated = self.channel.owner.session().invalidated();
-        self.next_while(invalidated).await
+        self.request_while(ReplicaBodyRequest::Next, invalidated)
+            .await
     }
 
-    pub(crate) async fn next_while(
+    /// A forward-only hint inside this stream's original fixed selection.
+    /// The receiver must still authenticate and publish the returned object.
+    pub async fn at(self, ordinal: u64) -> Result<(Self, ReplicaBodyResponse), TransportError> {
+        let invalidated = self.channel.owner.session().invalidated();
+        self.request_while(ReplicaBodyRequest::At { ordinal }, invalidated)
+            .await
+    }
+
+    pub(crate) async fn request_while(
         mut self,
+        request: ReplicaBodyRequest,
         invalidated: impl Future<Output = ()>,
     ) -> Result<(Self, ReplicaBodyResponse), TransportError> {
         let bytes = self
@@ -148,7 +167,7 @@ impl<'c> BodyClient<'c> {
             .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
-                    &ReplicaBodyRequest::Next.to_canonical_bytes(),
+                    &request.to_canonical_bytes(),
                 )
                 .await?;
                 read_frame(&mut self.channel.streams.recv, self.maximum_response)
@@ -176,7 +195,7 @@ impl<'c, 'k> BodyServer<'c, 'k> {
                 self.body.invalidated(),
                 read_frame(
                     &mut self.channel.streams.recv,
-                    ReplicaBodyRequest::ENCODED_LEN,
+                    ReplicaBodyRequest::MAX_ENCODED_LEN,
                 ),
             )
             .await?
@@ -184,8 +203,11 @@ impl<'c, 'k> BodyServer<'c, 'k> {
             self.channel.streams.finish()?;
             return Ok(None);
         };
-        ReplicaBodyRequest::from_canonical_bytes(&bytes)?;
-        Ok(Some(BodyRequest { server: self }))
+        let request = ReplicaBodyRequest::from_canonical_bytes(&bytes)?;
+        Ok(Some(BodyRequest {
+            server: self,
+            request,
+        }))
     }
 }
 
@@ -196,22 +218,24 @@ impl<'c, 'k> BodyRequest<'c, 'k> {
         mut self,
         session: &ResourceSession<R>,
         objects: &impl ObjectRepository,
-    ) -> Result<BodyReply<'c, 'k>, TransportError> {
+    ) -> Result<BodyPreparation<'c, 'k>, TransportError> {
         let response = match session.read_replica_body(
             objects,
             self.server.channel.owner.observation(),
             &mut self.server.body,
+            self.request,
         )? {
+            ReplicaBodyStep::Skipped => return Ok(BodyPreparation::Pending(self)),
             ReplicaBodyStep::Object(object) => ReplicaBodyResponse::Object(Box::new(object)),
             ReplicaBodyStep::Complete => ReplicaBodyResponse::Complete,
         };
-        Ok(BodyReply {
+        Ok(BodyPreparation::Ready(BodyReply {
             state: Some(ReplyState {
                 invalidated: self.server.body.invalidated(),
                 server: self.server,
                 frame: FrameWrite::new(response.to_canonical_bytes()),
             }),
-        })
+        }))
     }
 }
 

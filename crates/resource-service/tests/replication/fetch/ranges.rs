@@ -51,7 +51,12 @@ fn nested_range_transfers_only_intersecting_objects_and_does_not_complete_the_fi
             ReplicaBodyFetchStep::Fetch(id) => {
                 let ReplicaBodyStep::Object(object) = fixtures
                     .sender
-                    .read_replica_body(&objects, &receiver.source.0, &mut stream)
+                    .read_replica_body(
+                        &objects,
+                        &receiver.source.0,
+                        &mut stream,
+                        ReplicaBodyRequest::Next,
+                    )
                     .unwrap()
                 else {
                     panic!("source omitted a selected object");
@@ -75,9 +80,12 @@ fn nested_range_transfers_only_intersecting_objects_and_does_not_complete_the_fi
     );
     assert_eq!(objects.reads.get(), 3);
     assert_eq!(
-        fixtures
-            .sender
-            .read_replica_body(&objects, &receiver.source.0, &mut stream),
+        fixtures.sender.read_replica_body(
+            &objects,
+            &receiver.source.0,
+            &mut stream,
+            ReplicaBodyRequest::Next
+        ),
         Ok(ReplicaBodyStep::Complete)
     );
     for excluded in &fixtures.bodies[2].chunks[2..] {
@@ -179,9 +187,12 @@ fn empty_intervals_use_no_object_io_but_keep_session_and_namespace_fences() {
             Ok(ReplicaBodyFetchStep::Complete)
         );
         assert_eq!(
-            fixtures
-                .sender
-                .read_replica_body(&objects, &receiver.source.0, &mut stream),
+            fixtures.sender.read_replica_body(
+                &objects,
+                &receiver.source.0,
+                &mut stream,
+                ReplicaBodyRequest::Next
+            ),
             Ok(ReplicaBodyStep::Complete)
         );
         let root = &fixtures.bodies[version].root;
@@ -202,9 +213,12 @@ fn empty_intervals_use_no_object_io_but_keep_session_and_namespace_fences() {
             Err(IntentError::Rule(RuleError::StaleGeneration))
         );
         assert_eq!(
-            fixtures
-                .sender
-                .read_replica_body(&objects, &receiver.source.0, &mut stream),
+            fixtures.sender.read_replica_body(
+                &objects,
+                &receiver.source.0,
+                &mut stream,
+                ReplicaBodyRequest::Next
+            ),
             Err(IntentError::Rule(RuleError::StaleGeneration))
         );
         assert_eq!(

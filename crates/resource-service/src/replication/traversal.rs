@@ -5,9 +5,14 @@ use resource_types::cipher::CipherObjectV1;
 
 pub use resource_types::replication::ReplicaBodySelection;
 
-pub(super) enum ReplicaBodyTraversal<'a> {
+enum Traversal<'a> {
     Full(FileBodyTraversal<'a>),
     Range(FileRangeReader<'a>),
+}
+
+pub(super) struct ReplicaBodyTraversal<'a> {
+    traversal: Traversal<'a>,
+    ordinal: u64,
 }
 
 impl<'a> ReplicaBodyTraversal<'a> {
@@ -16,50 +21,64 @@ impl<'a> ReplicaBodyTraversal<'a> {
         index: &'a DomainIndexKey,
         selection: ReplicaBodySelection,
     ) -> Result<Self, ObjectError> {
-        Ok(match selection {
+        let traversal = match selection {
             ReplicaBodySelection::Full => {
-                Self::Full(FileBodyTraversal::new(content.into_root(), index)?)
+                Traversal::Full(FileBodyTraversal::new(content.into_root(), index)?)
             }
             ReplicaBodySelection::Range(range) => {
-                Self::Range(FileRangeReader::new(content.into_root(), index, range)?)
+                Traversal::Range(FileRangeReader::new(content.into_root(), index, range)?)
             }
+        };
+        Ok(Self {
+            traversal,
+            ordinal: 0,
         })
     }
 
+    pub fn ordinal(&self) -> u64 {
+        self.ordinal
+    }
+
     pub fn selection(&self) -> ReplicaBodySelection {
-        match self {
-            Self::Full(_) => ReplicaBodySelection::Full,
-            Self::Range(reader) => ReplicaBodySelection::Range(reader.range()),
+        match &self.traversal {
+            Traversal::Full(_) => ReplicaBodySelection::Full,
+            Traversal::Range(reader) => ReplicaBodySelection::Range(reader.range()),
         }
     }
 
     pub fn requires_lease(&self) -> bool {
-        match self {
-            Self::Full(_) => true,
-            Self::Range(reader) => !reader.range().is_empty(),
+        match &self.traversal {
+            Traversal::Full(_) => true,
+            Traversal::Range(reader) => !reader.range().is_empty(),
         }
     }
 
     pub fn next_object(&mut self) -> Option<ObjectBinding> {
-        match self {
-            Self::Full(traversal) => traversal.next_object(),
-            Self::Range(reader) => reader.next_object(),
+        match &mut self.traversal {
+            Traversal::Full(traversal) => traversal.next_object(),
+            Traversal::Range(reader) => reader.next_object(),
         }
     }
 
     pub fn supply(&mut self, object: &CipherObjectV1) -> Result<(), ObjectError> {
-        match self {
-            Self::Full(traversal) => traversal.supply(object),
+        let next = self
+            .ordinal
+            .checked_add(1)
+            .ok_or(ObjectError::LengthOverflow)?;
+        match &mut self.traversal {
+            Traversal::Full(traversal) => traversal.supply(object),
             // Only raw ciphertext leaves the replication service. The local
             // range reader's authenticated plaintext is immediately zeroized.
-            Self::Range(reader) => reader.supply(object).map(drop),
-        }
+            Traversal::Range(reader) => reader.supply(object).map(drop),
+        }?;
+        self.ordinal = next;
+        Ok(())
     }
 
     pub fn finish(self) -> Result<(), ObjectError> {
-        match self {
-            Self::Full(traversal) => traversal.finish().map(drop),
-            Self::Range(reader) => reader.finish(),
+        match self.traversal {
+            Traversal::Full(traversal) => traversal.finish().map(drop),
+            Traversal::Range(reader) => reader.finish(),
         }
     }
 }

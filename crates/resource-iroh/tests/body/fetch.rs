@@ -8,7 +8,7 @@ mod intents;
 
 async fn serve<'c, 'k>(mut server: BodyServer<'c, 'k>, sender: &Session, objects: &Objects) {
     while let Some(request) = server.receive().await.unwrap() {
-        let mut reply = request.prepare_reply(sender, objects).unwrap();
+        let mut reply = prepare(request, sender, objects);
         server = poll_fn(|cx| reply.poll_send(sender, objects, cx))
             .await
             .unwrap();
@@ -128,7 +128,7 @@ async fn receiver_driver_reuses_indexed_prefix_and_retries_publication_without_n
                 serve(server, &sender, &objects),
                 drive(fetch, &mut receiver, &mut received, !cached)
             );
-            assert_eq!((exchanges, discarded), if cached { (0, 0) } else { (3, 1) });
+            assert_eq!((exchanges, discarded), if cached { (0, 0) } else { (2, 0) });
             assert_eq!(objects.reads.get() - before, if cached { 0 } else { 3 });
         }
         for object in &body.ordered {
@@ -359,13 +359,11 @@ async fn durable_shared_publication_wakes_a_waiter_without_any_duplicate_network
         assert!(waiting.as_mut().poll(&mut cx).is_pending());
         let (server_a, result) = tokio::join!(
             async {
-                let mut reply = server_a
-                    .receive()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .prepare_reply(&sender, &objects)
-                    .unwrap();
+                let mut reply = prepare(
+                    server_a.receive().await.unwrap().unwrap(),
+                    &sender,
+                    &objects,
+                );
                 poll_fn(|cx| reply.poll_send(&sender, &objects, cx))
                     .await
                     .unwrap()
@@ -454,7 +452,7 @@ async fn early_completion_and_late_ciphertext_never_complete_the_receiver() {
                 BodyFetchProgress::NeedsNetwork
             );
             let (result, ()) = tokio::join!(fetch.exchange(), async {
-                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x82, 1, 0]);
+                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x83, 1, 1, 0]);
                 let response = if late {
                     ReplicaBodyResponse::Object(Box::new(body.ordered[0].clone()))
                 } else {
@@ -548,7 +546,7 @@ async fn nonmatching_replies_do_not_probe_other_file_cache_membership_or_advance
             let reads = received.reads.get();
             let bytes = received.bytes.clone();
             let (result, ()) = tokio::join!(fetch.exchange(), async {
-                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x82, 1, 0]);
+                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x83, 1, 1, 0]);
                 raw_write(
                     &mut send,
                     &ReplicaBodyResponse::Object(Box::new(wrong.clone())).to_canonical_bytes(),
@@ -569,7 +567,7 @@ async fn nonmatching_replies_do_not_probe_other_file_cache_membership_or_advance
                 BodyFetchProgress::NeedsNetwork
             );
             let (result, ()) = tokio::join!(fetch.exchange(), async {
-                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x82, 1, 0]);
+                assert_eq!(raw_read(&mut recv, RESPONSE_BUDGET).await, [0x83, 1, 1, 0]);
                 raw_write(
                     &mut send,
                     &ReplicaBodyResponse::Complete.to_canonical_bytes(),

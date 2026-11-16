@@ -76,7 +76,7 @@ async fn output_boundary(fault: Fault, blocked: bool) {
     let mut response = pin!(response);
     let request = tokio::select! { request = server.receive() => request.unwrap().unwrap(), _ = &mut response => panic!("reply before preparation") };
     let sender = RefCell::new(sender);
-    let mut reply = request.prepare_reply(&sender.borrow(), &objects).unwrap();
+    let mut reply = prepare(request, &sender.borrow(), &objects);
     let reads = objects.reads.get();
     assert_eq!(reads, 2);
     let wakes = Arc::<Wakes>::default();
@@ -215,7 +215,7 @@ async fn cancellation_of_each_stream_owner_reclaims_only_its_runtime_lease() {
                     drop(request);
                     assert!(response.await.is_err());
                 } else if operation == 2 {
-                    drop(request.prepare_reply(&sender, &objects).unwrap());
+                    drop(prepare(request, &sender, &objects));
                     assert!(response.await.is_err());
                 } else {
                     drop(response);
@@ -234,7 +234,7 @@ async fn cancellation_of_each_stream_owner_reclaims_only_its_runtime_lease() {
         let response = client.next(); let mut response = pin!(response);
         let request = tokio::select! { request = server.receive() => request.unwrap().unwrap(), _ = &mut response => panic!("unexpected reply") };
         let reads = objects.reads.get();
-        let mut reply = request.prepare_reply(&sender, &objects).unwrap();
+        let mut reply = prepare(request, &sender, &objects);
         sender.lock().unwrap();
         assert!(matches!(reply.poll_send(&sender, &objects, &mut Context::from_waker(Waker::noop())), Poll::Ready(Err(TransportError::Service(IntentError::Rule(RuleError::Locked))))));
         assert_eq!(objects.reads.get(), reads);

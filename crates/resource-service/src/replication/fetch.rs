@@ -5,6 +5,7 @@ use resource_core::retention::{ObjectLease, ObjectState, RetentionError};
 use resource_core::{ReplicaFileIntake, ReplicaInvalidated, RuleError, Subject};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_types::cipher::CipherObjectV1;
+use resource_types::replication::ReplicaBodyRequest;
 use resource_types::{FactId, ObjectId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
@@ -48,6 +49,15 @@ impl ReplicaBodyRound<'_> {
 
     pub fn selection(&self) -> ReplicaBodySelection {
         self.traversal.selection()
+    }
+
+    /// Disposable scheduling hint for the current missing context, not a
+    /// capability or retained-progress receipt. Staged publication fences it.
+    /// A new round derives its position by authenticating the actual cache.
+    pub fn request(&self) -> Option<ReplicaBodyRequest> {
+        (self.pending.is_none() && self.requested.is_some()).then(|| ReplicaBodyRequest::At {
+            ordinal: self.traversal.ordinal(),
+        })
     }
 
     /// Original kernel qualification only, including the pinned genesis.

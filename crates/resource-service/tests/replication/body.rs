@@ -7,6 +7,7 @@ use resource_crypto::DomainIndexKey;
 use resource_service::{FileContentRef, ReplicaBodyStep, ReplicaBodyStream};
 use resource_types::cipher::CipherObjectV1;
 use resource_types::codec::WireValue;
+use resource_types::replication::ReplicaBodyRequest;
 
 use super::file_body::{Body, body, cache, retain, selected};
 use super::*;
@@ -76,9 +77,10 @@ fn drain(
     loop {
         let reads = objects.reads.get();
         match sender
-            .read_replica_body(objects, connection, stream)
+            .read_replica_body(objects, connection, stream, ReplicaBodyRequest::Next)
             .unwrap()
         {
+            ReplicaBodyStep::Skipped => panic!("Next must not skip a selected context"),
             ReplicaBodyStep::Object(object) => {
                 assert_eq!(objects.reads.get(), reads + 1);
                 output.push(object);
@@ -114,7 +116,7 @@ fn ciphertext_output_pins_the_exact_version_and_never_writes_metadata_or_plainte
     assert_eq!(stream.target(), target());
     assert_eq!(stream.version(), first.id());
     assert_eq!(
-        sender.read_replica_body(&objects, &link.0, &mut stream),
+        sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
         Ok(ReplicaBodyStep::Object(original.root.clone()))
     );
     let replacement = body(&[b"replacement"], &mut entropy);
@@ -139,7 +141,7 @@ fn ciphertext_output_pins_the_exact_version_and_never_writes_metadata_or_plainte
         original.chunks
     );
     assert_eq!(
-        sender.read_replica_body(&objects, &link.0, &mut stream),
+        sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
         Ok(ReplicaBodyStep::Complete)
     );
     sender
@@ -253,24 +255,24 @@ fn missing_failed_and_substituted_objects_do_not_consume_a_pending_output() {
         let id = object.id();
         objects.inner.bytes.borrow_mut().remove(&id);
         assert_eq!(
-            sender.read_replica_body(&objects, &link.0, &mut stream),
+            sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
             Err(IntentError::MissingFileObject(id))
         );
         objects.read_error.set(Some(RepositoryError::Unavailable));
         assert_eq!(
-            sender.read_replica_body(&objects, &link.0, &mut stream),
+            sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
             Err(IntentError::Repository(RepositoryError::Unavailable))
         );
         let mut corrupt = object.clone();
         corrupt.ciphertext[0] ^= 1;
         objects.inner.bytes.borrow_mut().insert(id, corrupt);
         assert!(matches!(
-            sender.read_replica_body(&objects, &link.0, &mut stream),
+            sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
             Err(IntentError::Object(_))
         ));
         objects.inner.bytes.borrow_mut().insert(id, object.clone());
         assert_eq!(
-            sender.read_replica_body(&objects, &link.0, &mut stream),
+            sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
             Ok(ReplicaBodyStep::Object(object.clone()))
         );
     }
@@ -370,12 +372,22 @@ fn matching_object_ids_do_not_bypass_manifest_keys_or_chunk_fingerprints() {
                 .unwrap();
             if invalid != 0 {
                 assert_eq!(
-                    sender.read_replica_body(&objects, &link.0, &mut stream),
+                    sender.read_replica_body(
+                        &objects,
+                        &link.0,
+                        &mut stream,
+                        ReplicaBodyRequest::Next
+                    ),
                     Ok(ReplicaBodyStep::Object(body.root.clone()))
                 );
             }
             for _ in 0..2 {
-                let result = sender.read_replica_body(&objects, &link.0, &mut stream);
+                let result = sender.read_replica_body(
+                    &objects,
+                    &link.0,
+                    &mut stream,
+                    ReplicaBodyRequest::Next,
+                );
                 if invalid == 2 {
                     assert_eq!(
                         result,
@@ -517,12 +529,12 @@ fn unindexed_crash_bytes_are_not_sent_and_later_publication_joins_the_existing_l
     let link = link(&sender, &alice, &bob);
     let mut stream = open(&mut sender, &mut objects, &link, fact.id(), &key).unwrap();
     assert_eq!(
-        sender.read_replica_body(&objects, &link.0, &mut stream),
+        sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
         Ok(ReplicaBodyStep::Object(body.root.clone()))
     );
     let reads = objects.reads.get();
     assert_eq!(
-        sender.read_replica_body(&objects, &link.0, &mut stream),
+        sender.read_replica_body(&objects, &link.0, &mut stream, ReplicaBodyRequest::Next),
         Err(IntentError::Retention(RetentionError::MissingObject(
             chunk.id()
         )))

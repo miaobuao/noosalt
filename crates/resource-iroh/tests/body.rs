@@ -8,7 +8,8 @@ use resource_core::RuleError;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::DomainIndexKey;
 use resource_iroh::{
-    BodyClient, BodyIncoming, BodyServer, DeviceConnection, ResourceIncoming, TransportError,
+    BodyClient, BodyIncoming, BodyPreparation, BodyReply, BodyRequest, BodyServer,
+    DeviceConnection, ResourceIncoming, TransportError,
 };
 use resource_service::{IntentError, ResourceSession};
 use resource_types::codec::WireValue;
@@ -69,13 +70,7 @@ async fn next<'c, 'k>(
 ) -> (BodyServer<'c, 'k>, BodyClient<'c>, ReplicaBodyResponse) {
     let (server, response) = tokio::join!(
         async {
-            let mut reply = server
-                .receive()
-                .await
-                .unwrap()
-                .unwrap()
-                .prepare_reply(session, objects)
-                .unwrap();
+            let mut reply = prepare(server.receive().await.unwrap().unwrap(), session, objects);
             poll_fn(|cx| reply.poll_send(session, objects, cx))
                 .await
                 .unwrap()
@@ -86,10 +81,25 @@ async fn next<'c, 'k>(
     (server, client, response)
 }
 
+fn prepare<'c, 'k>(
+    mut request: BodyRequest<'c, 'k>,
+    session: &ResourceSession<impl Repository>,
+    objects: &impl ObjectRepository,
+) -> BodyReply<'c, 'k> {
+    loop {
+        match request.prepare_reply(session, objects).unwrap() {
+            BodyPreparation::Pending(next) => request = next,
+            BodyPreparation::Ready(reply) => return reply,
+        }
+    }
+}
+
 #[path = "body/fetch.rs"]
 mod fetch;
 #[path = "body/output.rs"]
 mod output;
+#[path = "body/positions.rs"]
+mod positions;
 #[path = "body/transfer.rs"]
 mod transfer;
 #[path = "body/wire.rs"]

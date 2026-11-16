@@ -13,8 +13,8 @@ mod metadata;
 mod resource;
 
 pub use body::{
-    BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyReply, BodyRequest,
-    BodyServer, FileBodyFetch,
+    BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyPreparation,
+    BodyReply, BodyRequest, BodyServer, FileBodyFetch,
 };
 pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;

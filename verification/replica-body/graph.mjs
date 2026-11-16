@@ -9,7 +9,7 @@ export const actions = ['initial', 'advance', 'supply', 'close', 'cold-probe', '
 
 export function parseGraph(text) {
   return parseActionGraph(text, ['Advance', 'Supply', 'Close', 'ColdProbe', 'Recover',
-    'ColdRestart', 'FreshRound', 'OldRound'], 'replica-body');
+    'ColdRestart', 'FreshRound', 'OldRound'], 'replica-body', 12);
 }
 
 export function replayTraces(graph) {
@@ -37,6 +37,9 @@ export function checkCoverage(traces) {
       from.observation[8] === 1 && from.observation[9] === to.observation[9] && from.observation[10] === to.observation[10]),
     lastStagedObjectCannotComplete: outcome(1, 2, 0, 3, (_, to) => to.observation[0] === 0 &&
       to.observation[1] === 0 && to.observation[6] === 0 && to.observation[7] === 0 && to.observation[10] === 0),
+    stagedCiphertextHasNoPositionRequest: outcome(0, 2, 0, 3, (_, to) => to.observation[11] === -1),
+    cachedPrefixDerivesNextAuthenticationPosition: outcome(2, 1, 0, 1,
+      (_, to) => to.observation[9] === 1 && to.observation[11] === 1),
     pendingRetriesAreNotReceipts: outcome(0, 2, 0, 3, (from, to) => from.event[0] === 2 &&
       from.observation[8] === 3 && from.observation[10] === to.observation[10]),
     latestRetainedRetriesDoNotCommit: outcome(0, 2, 0, 2, (from, to) => from.event[0] === 1 &&

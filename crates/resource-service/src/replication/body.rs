@@ -2,9 +2,10 @@ use resource_core::objects::ObjectError;
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::retention::ObjectLease;
-use resource_core::{ReplicaFileView, ReplicaInvalidated, ReplicaView};
+use resource_core::{ReplicaFileView, ReplicaInvalidated, ReplicaView, RuleError};
 use resource_crypto::DomainIndexKey;
 use resource_types::cipher::CipherObjectV1;
+use resource_types::replication::ReplicaBodyRequest;
 use resource_types::{FactId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
@@ -57,6 +58,9 @@ impl ReplicaBodyStream<'_> {
 #[derive(Debug, Eq, PartialEq)]
 #[must_use]
 pub enum ReplicaBodyStep {
+    /// One prefix context authenticated without output. Continue the same
+    /// request in a later host step; this never skips validation or object IO.
+    Skipped,
     Object(CipherObjectV1),
     Complete,
 }
@@ -101,8 +105,18 @@ impl<R: Repository> ResourceSession<R> {
         objects: &impl ObjectRepository,
         connection: &AuthenticatedConnection,
         stream: &mut ReplicaBodyStream<'_>,
+        request: ReplicaBodyRequest,
     ) -> Result<ReplicaBodyStep, IntentError> {
         self.check_replica_body_stream(objects, connection, stream)?;
+        let skip = match request {
+            ReplicaBodyRequest::Next => false,
+            ReplicaBodyRequest::At { ordinal } => {
+                if ordinal < stream.traversal.ordinal() {
+                    return Err(RuleError::WrongScope.into());
+                }
+                ordinal > stream.traversal.ordinal()
+            }
+        };
         let Some(binding) = stream.traversal.next_object() else {
             return Ok(ReplicaBodyStep::Complete);
         };
@@ -111,7 +125,11 @@ impl<R: Repository> ResourceSession<R> {
         let object = object?;
         stream.traversal.supply(&object)?;
         self.check_replica_body_stream(objects, connection, stream)?;
-        Ok(ReplicaBodyStep::Object(object))
+        Ok(if skip {
+            ReplicaBodyStep::Skipped
+        } else {
+            ReplicaBodyStep::Object(object)
+        })
     }
 
     /// Check this local traversal and release its lease even on failure. This

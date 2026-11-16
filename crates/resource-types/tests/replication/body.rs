@@ -101,7 +101,7 @@ fn resource_dispatch_preserves_metadata_and_binds_exact_body_selection_without_k
 fn body_commands_and_ciphertext_have_independent_schema_one_bytes_not_durable_receipts() {
     let command = [0x82, 1, 0];
     strict(&ReplicaBodyRequest::Next, &command);
-    assert_eq!(command.len(), ReplicaBodyRequest::ENCODED_LEN);
+    assert!(command.len() <= ReplicaBodyRequest::MAX_ENCODED_LEN);
     for bytes in [[0x82, 2, 0], [0x82, 1, 1], [0x82, 1, 0xf6]] {
         assert!(ReplicaBodyRequest::from_canonical_bytes(&bytes).is_err());
     }
@@ -131,5 +131,44 @@ fn body_commands_and_ciphertext_have_independent_schema_one_bytes_not_durable_re
     strict(&ReplicaBodyResponse::Complete, &[0x83, 1, 1, 0xf6]);
     for bytes in [[0x83, 1, 1, 0], [0x83, 2, 1, 0xf6], [0x83, 1, 2, 0xf6]] {
         assert!(ReplicaBodyResponse::from_canonical_bytes(&bytes).is_err());
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn body_position_hints_preserve_next_bytes_and_bind_canonical_u64_ordinals() {
+    for (ordinal, suffix) in [
+        (0, vec![0]),
+        (23, vec![23]),
+        (24, vec![0x18, 24]),
+        (256, vec![0x19, 1, 0]),
+        (
+            u64::MAX,
+            vec![0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+    ] {
+        let mut bytes = vec![0x83, 1, 1];
+        bytes.extend(suffix);
+        strict(&ReplicaBodyRequest::At { ordinal }, &bytes);
+        assert!(bytes.len() <= ReplicaBodyRequest::MAX_ENCODED_LEN);
+        if ordinal == u64::MAX {
+            assert_eq!(bytes.len(), ReplicaBodyRequest::MAX_ENCODED_LEN);
+        }
+    }
+    for bytes in [
+        &[0x83, 1, 0, 0][..],
+        &[0x83, 2, 1, 0],
+        &[0x83, 1, 2, 0],
+        &[0x83, 1, 1, 0x20],
+        &[0x83, 1, 1, 0xf6],
+        &[0x84, 1, 1, 0, 0],
+    ] {
+        assert!(ReplicaBodyRequest::from_canonical_bytes(bytes).is_err());
+    }
+    for bytes in [&[0x83, 0x18, 1, 1, 0][..], &[0x83, 1, 1, 0x18, 0]] {
+        assert_eq!(
+            ReplicaBodyRequest::from_canonical_bytes(bytes),
+            Err(DecodeError::NonCanonical)
+        );
     }
 }

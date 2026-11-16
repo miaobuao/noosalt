@@ -118,13 +118,8 @@ async fn paused_network_intent_reopens_the_exact_version_from_cache_with_fresh_c
         );
         let (server, ()) = tokio::join!(
             async {
-                let mut reply = server
-                    .receive()
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .prepare_reply(&sender, &objects)
-                    .unwrap();
+                let mut reply =
+                    prepare(server.receive().await.unwrap().unwrap(), &sender, &objects);
                 poll_fn(|cx| reply.poll_send(&sender, &objects, cx))
                     .await
                     .unwrap()

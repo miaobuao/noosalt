@@ -123,7 +123,7 @@ fn closing_or_dropping_a_connection_or_session_cannot_be_repaired_by_reauthentic
             SessionRole::Initiator,
         );
         assert_eq!(
-            sender.read_replica_body(&objects, &wrong, &mut pending),
+            sender.read_replica_body(&objects, &wrong, &mut pending, ReplicaBodyRequest::Next),
             Err(IntentError::Rule(RuleError::StaleGeneration))
         );
         match mode {
@@ -141,7 +141,12 @@ fn closing_or_dropping_a_connection_or_session_cannot_be_repaired_by_reauthentic
         if let Some(connection) = &connection {
             for stream in [&mut pending, &mut completed] {
                 assert_eq!(
-                    sender.read_replica_body(&objects, connection, stream),
+                    sender.read_replica_body(
+                        &objects,
+                        connection,
+                        stream,
+                        ReplicaBodyRequest::Next
+                    ),
                     Err(IntentError::Rule(RuleError::StaleGeneration))
                 );
             }
@@ -149,7 +154,7 @@ fn closing_or_dropping_a_connection_or_session_cannot_be_repaired_by_reauthentic
         let fresh = self::link(&sender, &alice, &bob);
         for stream in [&mut pending, &mut completed] {
             assert_eq!(
-                sender.read_replica_body(&objects, &fresh.0, stream),
+                sender.read_replica_body(&objects, &fresh.0, stream, ReplicaBodyRequest::Next),
                 Err(IntentError::Rule(RuleError::StaleGeneration))
             );
         }
@@ -208,7 +213,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
         objects.inner.namespace = Some(LocalStoreId::from_bytes([0xff; 32]));
         for stream in [&mut pending, &mut completed] {
             assert_eq!(
-                sender.read_replica_body(&objects, &link.0, stream),
+                sender.read_replica_body(&objects, &link.0, stream, ReplicaBodyRequest::Next),
                 Err(IntentError::InvalidStore)
             );
         }
@@ -271,7 +276,12 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
             _ => {
                 let mut foreign = self::sender(&alice, &bob).0;
                 assert_eq!(
-                    foreign.read_replica_body(&objects, &link.0, &mut pending),
+                    foreign.read_replica_body(
+                        &objects,
+                        &link.0,
+                        &mut pending,
+                        ReplicaBodyRequest::Next
+                    ),
                     Err(IntentError::Rule(RuleError::StaleGeneration))
                 );
                 assert_eq!(
@@ -279,7 +289,12 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
                     Err(IntentError::Rule(RuleError::StaleGeneration))
                 );
                 assert_eq!(
-                    sender.read_replica_body(&objects, &link.0, &mut pending),
+                    sender.read_replica_body(
+                        &objects,
+                        &link.0,
+                        &mut pending,
+                        ReplicaBodyRequest::Next
+                    ),
                     Ok(ReplicaBodyStep::Object(body.root.clone()))
                 );
                 sender.cancel_replica_body(pending).unwrap();
@@ -303,7 +318,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
         let reads = objects.reads.get();
         for stream in [&mut pending, &mut completed] {
             assert!(matches!(
-                sender.read_replica_body(&objects, &link.0, stream),
+                sender.read_replica_body(&objects, &link.0, stream, ReplicaBodyRequest::Next),
                 Err(IntentError::Rule(
                     RuleError::Locked | RuleError::StaleGeneration
                 ))
@@ -441,12 +456,22 @@ fn object_io_and_recovery_callbacks_cannot_return_late_ciphertext_or_create_a_le
                     }
                     let reads = objects.inner.reads.get();
                     assert_eq!(
-                        sender.read_replica_body(&objects, &connection, &mut stream),
+                        sender.read_replica_body(
+                            &objects,
+                            &connection,
+                            &mut stream,
+                            ReplicaBodyRequest::Next
+                        ),
                         Err(IntentError::Rule(RuleError::StaleGeneration))
                     );
                     assert_eq!(objects.inner.reads.get(), reads + 1);
                     assert_eq!(
-                        sender.read_replica_body(&objects, &connection, &mut stream),
+                        sender.read_replica_body(
+                            &objects,
+                            &connection,
+                            &mut stream,
+                            ReplicaBodyRequest::Next
+                        ),
                         Err(IntentError::Rule(RuleError::StaleGeneration))
                     );
                     assert_eq!(objects.inner.reads.get(), reads + 1);

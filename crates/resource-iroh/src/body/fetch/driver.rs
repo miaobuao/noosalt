@@ -5,17 +5,21 @@ use resource_service::{
     ReplicaBodyFetchStep, ReplicaBodyRound, ReplicaBodyTransfer, ReplicaBodyWait, ResourceSession,
 };
 use resource_types::ObjectId;
-use resource_types::replication::ReplicaBodyResponse;
+use resource_types::replication::{ReplicaBodyRequest, ReplicaBodyResponse};
 
 use super::super::BodyClient;
 use crate::TransportError;
 
 enum Phase {
     Local,
-    Network(ObjectId),
+    Network {
+        expected: ObjectId,
+        request: ReplicaBodyRequest,
+    },
     Waiting(ReplicaBodyWait),
     Response {
         expected: ObjectId,
+        request: ReplicaBodyRequest,
         response: ReplicaBodyResponse,
     },
     Ended,
@@ -79,11 +83,12 @@ impl<'c> FetchDriver<'c> {
         match phase {
             Phase::Response {
                 expected,
+                request,
                 response: ReplicaBodyResponse::Object(object),
             } => {
                 let id = object.id();
                 if id != expected {
-                    self.phase = Phase::Network(expected);
+                    self.phase = Phase::Network { expected, request };
                     return Ok(BodyFetchProgress::Discarded(id));
                 }
                 if let Err(error) =
@@ -107,7 +112,7 @@ impl<'c> FetchDriver<'c> {
                 self.phase = Phase::Failed;
                 return Err(TransportError::Finished);
             }
-            Phase::Local | Phase::Network(_) | Phase::Waiting(_) => {}
+            Phase::Local | Phase::Network { .. } | Phase::Waiting(_) => {}
         }
         match session.advance_replica_body(objects, connection, round, entropy)? {
             ReplicaBodyFetchStep::Retained(id) => {
@@ -128,7 +133,10 @@ impl<'c> FetchDriver<'c> {
                     self.transfer = session.claim_replica_body_transfer(connection, round)?;
                 }
                 if self.transfer.is_some() {
-                    self.phase = Phase::Network(id);
+                    self.phase = Phase::Network {
+                        expected: id,
+                        request: round.request().ok_or(TransportError::WrongProtocol)?,
+                    };
                     Ok(BodyFetchProgress::NeedsNetwork)
                 } else {
                     self.phase =
@@ -139,14 +147,15 @@ impl<'c> FetchDriver<'c> {
         }
     }
 
-    /// Only a round holding the existing shared-demand claim may issue Next.
+    /// Only a round holding the existing shared-demand claim may issue its
+    /// exact traversal-position hint, never a bare object-ID lookup.
     /// No product-session or object-repository borrow crosses the await. A
     /// cancelled/failed exchange cannot resume its half frame or old intake.
     pub(super) async fn exchange(
         mut self,
         invalidated: ReplicaInvalidated,
     ) -> Result<Self, TransportError> {
-        let Phase::Network(expected) = self.phase else {
+        let Phase::Network { expected, request } = self.phase else {
             return Err(TransportError::WrongProtocol);
         };
         if !self
@@ -157,9 +166,13 @@ impl<'c> FetchDriver<'c> {
             return Err(TransportError::WrongProtocol);
         }
         let client = self.client.take().ok_or(TransportError::Finished)?;
-        let (client, response) = client.next_while(invalidated).await?;
+        let (client, response) = client.request_while(request, invalidated).await?;
         self.client = Some(client);
-        self.phase = Phase::Response { expected, response };
+        self.phase = Phase::Response {
+            expected,
+            request,
+            response,
+        };
         Ok(self)
     }
 

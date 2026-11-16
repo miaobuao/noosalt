@@ -6,7 +6,7 @@ use super::*;
 
 const SCENARIOS: usize = 14;
 type Event = [i64; 4];
-type Observation = [i64; 11];
+type Observation = [i64; 12];
 type OldRound<'a> = (
     ReplicaBodyRound<'a>,
     AuthenticatedConnection,
@@ -417,6 +417,11 @@ impl<'a> Replay<'a> {
             self.receiver.objects.inner.reads.get(),
             self.receiver.objects.inner.inner.publications.get(),
         );
+        let request = match self.round.request() {
+            Some(ReplicaBodyRequest::At { ordinal }) => i64::try_from(ordinal).unwrap(),
+            None => -1,
+            Some(ReplicaBodyRequest::Next) => panic!("a receiver must bind its exact position"),
+        };
         if !blocked {
             assert_eq!(is_invalidated(&mut self.invalidated), !live);
             if let Some((_, _, _, invalidated)) = &mut self.old {
@@ -479,6 +484,7 @@ impl<'a> Replay<'a> {
             self.result,
             self.value,
             self.receiver.audit.commits.get() as i64,
+            request,
         ]
     }
 }
@@ -494,7 +500,7 @@ fn argument(value: i64, count: usize) -> usize {
 fn replays_tlc_replica_body_graph() {
     let path = std::env::var_os("NOOSALT_REPLICA_BODY_TRACES")
         .expect("missing TLC replica-body trace artifact");
-    let counts = trace_replay::replay::<_, 11>(path, Fixtures::new, |fixtures, trace| {
+    let counts = trace_replay::replay::<_, 12>(path, Fixtures::new, |fixtures, trace| {
         let mut replay = Replay::new(fixtures, argument(trace[0].event[1], SCENARIOS));
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

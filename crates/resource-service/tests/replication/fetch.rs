@@ -13,6 +13,7 @@ use resource_service::{
 };
 use resource_types::cipher::CipherObjectV1;
 use resource_types::codec::WireValue;
+use resource_types::replication::ReplicaBodyRequest;
 
 use super::file_body::{Body, body, cache, retain, selected};
 use super::*;
@@ -29,8 +30,13 @@ mod demands;
 mod durable;
 #[path = "fetch/intents.rs"]
 mod intents;
+#[path = "fetch/positions.rs"]
+mod positions;
 #[path = "fetch/ranges.rs"]
 mod ranges;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "fetch/source_conformance.rs"]
+mod source_conformance;
 
 fn is_invalidated(wait: &mut ReplicaInvalidated) -> bool {
     Pin::new(wait)
@@ -348,7 +354,12 @@ fn qualified_ciphertext_stream_reaches_durable_cache_without_making_a_saved_orig
             ReplicaBodyFetchStep::Fetch(id) => {
                 let ReplicaBodyStep::Object(object) = fixtures
                     .sender
-                    .read_replica_body(&source_objects, &receiver.source.0, &mut source)
+                    .read_replica_body(
+                        &source_objects,
+                        &receiver.source.0,
+                        &mut source,
+                        ReplicaBodyRequest::Next,
+                    )
                     .unwrap()
                 else {
                     panic!("sender completed early")
@@ -403,9 +414,12 @@ fn qualified_ciphertext_stream_reaches_durable_cache_without_making_a_saved_orig
         0
     );
     assert_eq!(
-        fixtures
-            .sender
-            .read_replica_body(&source_objects, &receiver.source.0, &mut source),
+        fixtures.sender.read_replica_body(
+            &source_objects,
+            &receiver.source.0,
+            &mut source,
+            ReplicaBodyRequest::Next
+        ),
         Ok(ReplicaBodyStep::Complete)
     );
     receiver
