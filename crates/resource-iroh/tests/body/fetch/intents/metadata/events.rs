@@ -240,3 +240,6 @@ fn replays_tlc_fetch_events_graph() {
         counts.traces, counts.transitions, counts.workers
     );
 }
+
+#[path = "events/driver.rs"]
+mod driver;
