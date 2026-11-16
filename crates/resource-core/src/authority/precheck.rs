@@ -1,0 +1,559 @@
+use super::*;
+
+impl Authority {
+    pub(crate) fn clone_snapshot(&self) -> Self {
+        let mut latches: BTreeMap<usize, Arc<OnceLock<()>>> = BTreeMap::new();
+        let journal = self.journal.map_snapshot(|state| {
+            let members = state
+                .members
+                .iter()
+                .map(|(&user, member)| {
+                    let key = Arc::as_ptr(&member.admitted) as usize;
+                    let admitted = latches
+                        .entry(key)
+                        .or_insert_with(|| {
+                            Arc::new(if member.admitted.get().is_some() {
+                                OnceLock::from(())
+                            } else {
+                                OnceLock::new()
+                            })
+                        })
+                        .clone();
+                    (
+                        user,
+                        DomainMember {
+                            role: member.role,
+                            admitted,
+                        },
+                    )
+                })
+                .collect();
+            DomainState {
+                members,
+                manager: state.manager.clone(),
+                management_keys: state.management_keys.clone(),
+                phase: state.phase,
+                phase_policies: state.phase_policies.clone(),
+                keys: state.keys.clone(),
+            }
+        });
+        Self {
+            domain: self.domain,
+            index: self.index.clone(),
+            journal,
+            domain_control: crate::lifetime::Lifetime::default(),
+            participants: self.participants.clone(),
+            pending: self.pending.clone(),
+            selected_history: self.selected_history.clone(),
+            history_grants: self.history_grants.clone(),
+            history_readers: self.history_readers.clone(),
+            confirmations: self.confirmations.clone(),
+            management_suspended: self.management_suspended,
+        }
+    }
+
+    /// Stateless structural and cryptographic precheck of a bootstrap domain
+    /// genesis against its explicitly approved domain and genesis hash.
+    pub fn precheck_genesis(
+        genesis: &DomainGenesis,
+        expected_domain: AccessDomainId,
+        expected_genesis: DomainControlId,
+    ) -> Result<(), RuleError> {
+        if genesis.domain != expected_domain || genesis.id() != expected_genesis {
+            return Err(RuleError::WrongScope);
+        }
+        if genesis.owner.subject.user != genesis.host.subject.user
+            || genesis.manager.host != genesis.host.subject
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        genesis
+            .manager
+            .verify(ControlScope::Domain(expected_domain), 0)?;
+        verify_ed25519_signature(
+            genesis.owner.subject.device.as_bytes(),
+            SigningDomain::DomainRequest,
+            &genesis.body_bytes(),
+            &genesis.signature,
+        )?;
+        Ok(())
+    }
+
+    /// Stateless structural and requester-signature precheck for a queued
+    /// domain control before missing domain or identity ancestors arrive.
+    pub fn precheck_control(
+        record: &ControlRecord<DomainProposal>,
+        expected_domain: AccessDomainId,
+    ) -> Result<(), RuleError> {
+        let request = &record.request.body;
+        if request.scope != ControlScope::Domain(expected_domain) {
+            return Err(RuleError::WrongScope);
+        }
+        record.request.verify()?;
+        match &request.action.change {
+            DomainChange::Seal => {
+                if request.action.seal.is_empty(expected_domain) {
+                    return Err(RuleError::NotAuthorized);
+                }
+            }
+            DomainChange::SetMember { role, .. } => {
+                if *role == Some(Role::Owner) {
+                    return Err(RuleError::InvalidChange);
+                }
+            }
+            DomainChange::Handoff { manager, host } => {
+                if manager.term == 0 {
+                    return Err(RuleError::WrongTerm);
+                }
+                manager.verify(ControlScope::Domain(expected_domain), manager.term)?;
+                if manager.host != host.subject {
+                    return Err(RuleError::WrongSubject);
+                }
+            }
+            DomainChange::TransferOwnership { to, manager, host } => {
+                if *to == request.requester.subject.user || host.subject.user != *to {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if manager.term == 0 {
+                    return Err(RuleError::WrongTerm);
+                }
+                manager.verify(ControlScope::Domain(expected_domain), manager.term)?;
+                if manager.host != host.subject {
+                    return Err(RuleError::WrongSubject);
+                }
+            }
+            DomainChange::RotateSecret { distribution } => {
+                let plan = &distribution.plan;
+                if plan.domain != expected_domain
+                    || plan.base != request.predecessor
+                    || plan.phase == 0
+                {
+                    return Err(RuleError::WrongScope);
+                }
+                if !plan
+                    .recipients
+                    .iter()
+                    .eq(distribution.envelopes.iter().map(|e| &e.recipient))
+                    || !plan
+                        .recipients
+                        .iter()
+                        .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+            DomainChange::GrantHistory { grant } => {
+                let plan = &grant.plan.recipients;
+                if plan.domain != expected_domain || plan.base != request.predecessor {
+                    return Err(RuleError::WrongScope);
+                }
+                if plan.identities.is_empty() {
+                    return Err(RuleError::InvalidChange);
+                }
+                if !plan
+                    .recipients
+                    .iter()
+                    .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Stateless structural and owner-root-signature precheck for a queued
+    /// domain recovery before missing domain or host-identity ancestors arrive.
+    pub fn precheck_recovery(
+        recovery: &DomainRecovery,
+        expected_domain: AccessDomainId,
+    ) -> Result<(), RuleError> {
+        if recovery.domain != expected_domain {
+            return Err(RuleError::WrongScope);
+        }
+        verify_ed25519_signature(
+            recovery.owner.as_bytes(),
+            SigningDomain::DomainRecovery,
+            &recovery.body_bytes(),
+            &recovery.signature,
+        )?;
+        if recovery.parents.as_slice().is_empty() {
+            return Err(RuleError::StaleRecovery);
+        }
+        if recovery.manager.term == 0 {
+            return Err(RuleError::WrongTerm);
+        }
+        recovery
+            .manager
+            .verify(ControlScope::Domain(expected_domain), recovery.manager.term)?;
+        if recovery.manager.host != recovery.host.subject {
+            return Err(RuleError::WrongSubject);
+        }
+        Ok(())
+    }
+
+    /// Validate domain ancestry, manager counter-signature, role constraints,
+    /// and recipient member lists against `self` before querying `Identity`.
+    pub(crate) fn precheck_observe(
+        &self,
+        record: &ControlRecord<DomainProposal>,
+    ) -> Result<(), RuleError> {
+        if self.journal.contains(record.object_id()) {
+            return Ok(());
+        }
+        let request = &record.request.body;
+        let previous = self.check_domain_request_structure(request)?;
+        record.verify(&previous.state.manager)?;
+        match &request.action.change {
+            DomainChange::RotateSecret { distribution } => {
+                let plan = &distribution.plan;
+                let members = self.control_members_at(plan.base)?;
+                if members != plan.identities.keys().copied().collect::<Vec<_>>()
+                    || !plan
+                        .recipients
+                        .iter()
+                        .eq(distribution.envelopes.iter().map(|e| &e.recipient))
+                    || !plan
+                        .recipients
+                        .iter()
+                        .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+            DomainChange::GrantHistory { grant } => {
+                let plan = &grant.plan.recipients;
+                if !plan
+                    .recipients
+                    .iter()
+                    .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+            _ => {}
+        }
+        self.apply_transition(
+            &previous.state,
+            request.requester.subject.user,
+            &request.action,
+            HostVerification::Precheck,
+        )?;
+        Ok(())
+    }
+
+    /// Validate domain recovery rules and verify that any pending controls on
+    /// `seal_boundary_plan(recovery.selected)` carry empty seals, returning
+    /// them in topological order without querying `Identity` or mutating `self`.
+    pub(crate) fn precheck_recover(
+        &self,
+        recovery: &DomainRecovery,
+    ) -> Result<Vec<DomainControlId>, RuleError> {
+        if self.journal.contains(recovery.id().object_id()) {
+            return Ok(Vec::new());
+        }
+        if recovery.domain != self.domain {
+            return Err(RuleError::WrongScope);
+        }
+        verify_ed25519_signature(
+            recovery.owner.as_bytes(),
+            SigningDomain::DomainRecovery,
+            &recovery.body_bytes(),
+            &recovery.signature,
+        )?;
+        let parents: BTreeSet<ObjectId> = recovery
+            .parents
+            .as_slice()
+            .iter()
+            .map(|id| id.object_id())
+            .collect();
+        if parents.is_empty() {
+            return Err(RuleError::StaleRecovery);
+        }
+        self.journal.get(recovery.selected.object_id())?;
+        let original_cut = self.journal.pending_cut(&parents)?;
+        if !original_cut.contains(&recovery.selected.object_id()) {
+            return Err(RuleError::StaleRecovery);
+        }
+        let plan = self.seal_boundary_plan(recovery.selected)?;
+        for control in plan.controls() {
+            let pending = self.pending(*control).ok_or(RuleError::ClosedPhase)?;
+            if !pending.request.body.action.seal.is_empty(self.domain) {
+                return Err(RuleError::WaitingSeal);
+            }
+        }
+        let mut simulated = self.clone_snapshot();
+        for control in plan.controls() {
+            simulated.journal.mark_ready(control.object_id())?;
+            simulated.pending.remove(&control.object_id());
+        }
+        simulated.prepare_recovery(recovery, HostVerification::Precheck)?;
+        Ok(plan.controls().to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::{DeviceRegistration, Identity, UserGenesis};
+    use resource_crypto::{
+        DeviceSigner, DeviceSigningKey, DomainIndexKey, EntropyUnavailable, ManagementSigningKey,
+    };
+    use resource_identity::RecoveryPhrase;
+    use resource_types::{CanonicalSet, EndpointId, HistorySealId, IdentityProfileId, IntentNonce};
+
+    #[derive(Clone, Copy)]
+    struct TestEntropy(u8);
+
+    impl resource_crypto::EntropySource for TestEntropy {
+        fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+            output.fill(self.0);
+            self.0 = self.0.wrapping_add(1);
+            Ok(())
+        }
+    }
+
+    struct TestActor {
+        root: RecoveryPhrase,
+        device: DeviceSigningKey,
+        user: UserId,
+        genesis: UserGenesis,
+    }
+
+    impl TestActor {
+        fn new(seed: u8) -> Self {
+            let mut entropy = TestEntropy(seed);
+            let root = RecoveryPhrase::generate(&mut entropy).unwrap();
+            let user = root.user_id();
+            let device = DeviceSigningKey::generate(&mut entropy).unwrap();
+            let subject = Subject {
+                user,
+                device: device.device_id(),
+            };
+            let manager =
+                ManagementSigningKey::generate(ControlScope::User(user), &mut entropy).unwrap();
+            let registration = DeviceRegistration::sign(
+                user,
+                EndpointId::from_bytes([seed + 3; 32]),
+                [seed + 4; 32],
+                &device,
+            )
+            .unwrap();
+            let genesis = UserGenesis::sign(
+                IdentityProfileId::from_bytes([0xa1; 32]),
+                registration,
+                Appointment::new(0, subject, &manager).unwrap(),
+                root.recovery_public_key(),
+                &root,
+            )
+            .unwrap();
+            Self {
+                root,
+                device,
+                user,
+                genesis,
+            }
+        }
+
+        fn identity(&self) -> Identity {
+            Identity::initialize(
+                &self.genesis,
+                self.user,
+                IdentityProfileId::from_bytes([0xa1; 32]),
+            )
+            .unwrap()
+        }
+
+        fn device_ref(&self) -> DeviceRef {
+            DeviceRef {
+                subject: Subject {
+                    user: self.user,
+                    device: self.device.device_id(),
+                },
+                control: self.genesis.id(),
+            }
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn clone_snapshot_isolates_admission_latches_and_prechecks_enforce_boundaries() {
+        let domain = AccessDomainId::from_bytes([0xb0; 32]);
+        let other_domain = AccessDomainId::from_bytes([0xb1; 32]);
+        let alice = TestActor::new(10);
+        let bob = TestActor::new(40);
+        let alice_id = alice.identity();
+        let alice_ver = alice_id.current_device(alice.device.device_id()).unwrap();
+        let dom_mgr =
+            ManagementSigningKey::generate(ControlScope::Domain(domain), &mut TestEntropy(90))
+                .unwrap();
+        let dom_gen = DomainGenesis::sign(
+            domain,
+            alice.device_ref(),
+            Appointment::new(0, alice.device_ref().subject, &dom_mgr).unwrap(),
+            alice.device_ref(),
+            DomainIndexKey::from_bytes(domain, [0xc1; 32]).commitment(),
+            IntentNonce::from_bytes([1; 32]),
+            &alice.device,
+        )
+        .unwrap();
+        Authority::precheck_genesis(&dom_gen, domain, dom_gen.id()).unwrap();
+        assert_eq!(
+            Authority::precheck_genesis(&dom_gen, other_domain, dom_gen.id()),
+            Err(RuleError::WrongScope)
+        );
+        assert_eq!(
+            Authority::precheck_genesis(
+                &dom_gen,
+                domain,
+                DomainControlId::from_object_id(ObjectId::from_bytes([0xff; 32])),
+            ),
+            Err(RuleError::WrongScope)
+        );
+
+        let mut live = Authority::initialize(&dom_gen, &alice_ver, &alice_ver).unwrap();
+
+        let add_bob = ControlRecord::sign(
+            SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(domain),
+                    predecessor: dom_gen.id(),
+                    term: 0,
+                    requester: alice.device_ref(),
+                    nonce: IntentNonce::from_bytes([2; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::SetMember {
+                            user: bob.user,
+                            role: Some(Role::Editor),
+                        },
+                        seal: HistorySeal::empty(domain),
+                    },
+                },
+                &alice.device,
+            )
+            .unwrap(),
+            alice.device_ref(),
+            &dom_mgr,
+        )
+        .unwrap();
+        Authority::precheck_control(&add_bob, domain).unwrap();
+        live.precheck_observe(&add_bob).unwrap();
+        let add_bob_id = live
+            .observe(&add_bob, &alice_ver, &alice_ver, None)
+            .unwrap();
+
+        let bob_view = ControlRecord::sign(
+            SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(domain),
+                    predecessor: add_bob_id,
+                    term: 0,
+                    requester: alice.device_ref(),
+                    nonce: IntentNonce::from_bytes([3; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::SetMember {
+                            user: bob.user,
+                            role: Some(Role::Viewer),
+                        },
+                        seal: HistorySeal::empty(domain),
+                    },
+                },
+                &alice.device,
+            )
+            .unwrap(),
+            alice.device_ref(),
+            &dom_mgr,
+        )
+        .unwrap();
+        live.precheck_observe(&bob_view).unwrap();
+        let bob_view_id = live
+            .observe(&bob_view, &alice_ver, &alice_ver, None)
+            .unwrap();
+
+        // Bad manager signature is caught by precheck_observe without any Identity lookup.
+        let wrong_mgr =
+            ManagementSigningKey::generate(ControlScope::Domain(domain), &mut TestEntropy(91))
+                .unwrap();
+        let forged =
+            ControlRecord::sign(bob_view.request.clone(), alice.device_ref(), &wrong_mgr).unwrap();
+        assert!(live.precheck_observe(&forged).is_err());
+
+        // Clone snapshot and verify intra-snapshot episode settlement doesn't touch live Authority.
+        let mut snap = live.clone_snapshot();
+        snap.journal.mark_ready(add_bob_id.object_id()).unwrap();
+        snap.journal
+            .get(add_bob_id.object_id())
+            .unwrap()
+            .state
+            .members[&bob.user]
+            .admitted
+            .get_or_init(|| ());
+        assert_eq!(snap.can_read(bob.user), Ok(()));
+        assert_eq!(live.can_read(bob.user), Err(RuleError::NotAuthorized));
+
+        // Empty-seal recovery settlement planning vs non-empty seal rejection.
+        let fork_branch = ControlRecord::sign(
+            SignedRequest::sign(
+                Request {
+                    scope: ControlScope::Domain(domain),
+                    predecessor: add_bob_id,
+                    term: 0,
+                    requester: alice.device_ref(),
+                    nonce: IntentNonce::from_bytes([4; 32]),
+                    action: DomainProposal {
+                        change: DomainChange::Seal,
+                        seal: HistorySeal {
+                            root: HistorySealId::from_bytes([0xee; 32]),
+                        },
+                    },
+                },
+                &alice.device,
+            )
+            .unwrap(),
+            alice.device_ref(),
+            &dom_mgr,
+        )
+        .unwrap();
+        let fork_id = live
+            .observe(&fork_branch, &alice_ver, &alice_ver, None)
+            .unwrap();
+        let rec_key =
+            ManagementSigningKey::generate(ControlScope::Domain(domain), &mut TestEntropy(92))
+                .unwrap();
+        let settle_empty = DomainRecovery::sign(
+            DomainRecovery {
+                domain,
+                owner: alice.user,
+                parents: CanonicalSet::new(vec![bob_view_id, fork_id]),
+                selected: add_bob_id,
+                manager: Appointment::new(1, alice.device_ref().subject, &rec_key).unwrap(),
+                host: alice.device_ref(),
+                nonce: IntentNonce::from_bytes([5; 32]),
+                signature: Ed25519Signature::from_bytes([0; 64]),
+            },
+            &alice.root,
+        )
+        .unwrap();
+        Authority::precheck_recovery(&settle_empty, domain).unwrap();
+        assert_eq!(live.precheck_recover(&settle_empty), Ok(vec![add_bob_id]));
+
+        let non_empty_rec = DomainRecovery::sign(
+            DomainRecovery {
+                domain,
+                owner: alice.user,
+                parents: CanonicalSet::new(vec![bob_view_id, fork_id]),
+                selected: fork_id,
+                manager: Appointment::new(1, alice.device_ref().subject, &rec_key).unwrap(),
+                host: alice.device_ref(),
+                nonce: IntentNonce::from_bytes([6; 32]),
+                signature: Ed25519Signature::from_bytes([0; 64]),
+            },
+            &alice.root,
+        )
+        .unwrap();
+        assert_eq!(
+            live.precheck_recover(&non_empty_rec),
+            Err(RuleError::WaitingSeal)
+        );
+    }
+}

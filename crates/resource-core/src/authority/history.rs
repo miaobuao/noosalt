@@ -4,10 +4,12 @@ use super::*;
 
 /// Derived selected-state ancestry, not another control journal. Binary jumps
 /// are built only on control changes; grant checks do not scan lifetime history.
+#[derive(Clone)]
 pub(super) struct SelectedHistory {
     entries: BTreeMap<DomainControlId, SelectedControl>,
 }
 
+#[derive(Clone)]
 pub(super) struct SelectedControl {
     depth: u64,
     ancestors: Vec<DomainControlId>,

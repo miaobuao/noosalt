@@ -24,6 +24,22 @@ pub struct DomainUserControlOpening<'c> {
     maximum_response: usize,
 }
 
+impl<'c> DomainUserControlOpening<'c> {
+    pub(crate) fn from_owner(
+        owner: ConnectionOwner<'c>,
+        domain: AccessDomainId,
+        user: UserId,
+        maximum_response: usize,
+    ) -> Self {
+        Self {
+            owner,
+            domain,
+            user,
+            maximum_response,
+        }
+    }
+}
+
 /// A single-flight domain-participant user-control exchange. Returned records
 /// are untrusted signed originals and head hints; acceptance must verify
 /// root/profile anchors and ancestry through `ResourceSession`.
@@ -80,12 +96,12 @@ impl DeviceConnection {
         maximum_response_bytes: usize,
     ) -> Result<DomainUserControlOpening<'_>, TransportError> {
         kernel.check_device_session(self.session(), self.observation())?;
-        Ok(DomainUserControlOpening {
-            owner: ConnectionOwner::Borrowed(self),
+        Ok(DomainUserControlOpening::from_owner(
+            ConnectionOwner::Borrowed(self),
             domain,
             user,
-            maximum_response: maximum_response_bytes,
-        })
+            maximum_response_bytes,
+        ))
     }
 }
 

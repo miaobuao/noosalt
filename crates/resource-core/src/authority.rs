@@ -427,6 +427,7 @@ pub struct Authority {
     domain: AccessDomainId,
     index: DomainIndexBinding,
     journal: Journal<DomainState>,
+    domain_control: crate::lifetime::Lifetime,
     participants: BTreeSet<UserId>,
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
     selected_history: history::SelectedHistory,
@@ -504,6 +505,7 @@ impl Authority {
                 commitment: genesis.index_commitment,
             },
             journal: Journal::new(genesis.id().object_id(), state),
+            domain_control: crate::lifetime::Lifetime::default(),
             participants: BTreeSet::from([genesis.owner.subject.user]),
             pending: BTreeMap::new(),
             selected_history: history::SelectedHistory::new(genesis.id()),
@@ -525,6 +527,9 @@ impl Authority {
     }
     pub(crate) fn revision(&self) -> &crate::lifetime::Revision {
         self.journal.revision()
+    }
+    pub(crate) fn control_revision(&self) -> &crate::lifetime::Revision {
+        self.domain_control.revision()
     }
     pub(crate) fn management_suspended(&self) -> bool {
         self.management_suspended
@@ -756,6 +761,7 @@ impl Authority {
             false,
             false,
         )?;
+        self.domain_control = crate::lifetime::Lifetime::default();
         if let DomainChange::SetMember {
             user,
             role: Some(_),
@@ -794,6 +800,22 @@ impl Authority {
         host: &VerifiedDevice,
         next_host: Option<&VerifiedDevice>,
     ) -> Result<DomainState, RuleError> {
+        let previous = self.check_domain_request_structure(request)?;
+        if requester.reference() != request.requester || host.reference() != reference {
+            return Err(RuleError::WrongSubject);
+        }
+        self.apply_transition(
+            &previous.state,
+            request.requester.subject.user,
+            &request.action,
+            HostVerification::Verified(next_host),
+        )
+    }
+
+    fn check_domain_request_structure(
+        &self,
+        request: &Request<DomainProposal>,
+    ) -> Result<&Entry<DomainState>, RuleError> {
         let previous = self.control_predecessor(request)?;
         if let DomainChange::RotateSecret { distribution } = &request.action.change
             && (distribution.plan.base != request.predecessor
@@ -808,15 +830,7 @@ impl Authority {
                 return Err(RuleError::WrongScope);
             }
         }
-        if requester.reference() != request.requester || host.reference() != reference {
-            return Err(RuleError::WrongSubject);
-        }
-        self.apply(
-            &previous.state,
-            request.requester.subject.user,
-            &request.action,
-            next_host,
-        )
+        Ok(previous)
     }
 
     fn control_predecessor(
@@ -864,6 +878,7 @@ impl Authority {
         }
         self.confirmations.check(validated)?;
         self.journal.mark_ready(id.object_id())?;
+        self.domain_control = crate::lifetime::Lifetime::default();
         if let DomainChange::SetMember {
             user,
             role: Some(_),
@@ -888,6 +903,27 @@ impl Authority {
         if self.journal.contains(id.object_id()) {
             return Ok(id);
         }
+        let (parents, cut, state) =
+            self.prepare_recovery(recovery, HostVerification::Verified(Some(host)))?;
+        let selected = self.selected_history.successor(recovery.selected)?;
+        self.journal
+            .insert(id.object_id(), parents, state, true, true)?;
+        self.domain_control = crate::lifetime::Lifetime::default();
+        self.selected_history.insert(id, selected);
+        for parent in &cut {
+            self.pending.remove(parent);
+        }
+        self.management_suspended = false;
+        self.rebuild_history_readers();
+        Ok(id)
+    }
+
+    fn prepare_recovery(
+        &self,
+        recovery: &DomainRecovery,
+        host_check: HostVerification<'_>,
+    ) -> Result<(BTreeSet<ObjectId>, BTreeSet<ObjectId>, DomainState), RuleError> {
+        let id = recovery.id();
         if recovery.domain != self.domain {
             return Err(RuleError::WrongScope);
         }
@@ -940,11 +976,11 @@ impl Authority {
                 }
             });
         }
-        self.verify_host(
+        self.verify_host_checked(
             &state,
             &recovery.manager,
             recovery.host,
-            Some(host),
+            host_check,
             recovery.manager.term,
         )?;
         if !state.management_keys.insert(recovery.manager.public_key) {
@@ -954,24 +990,15 @@ impl Authority {
         state.phase = next(phase)?;
         state.keys = None;
         state.phase_policies = BTreeSet::from([id]);
-        let selected = self.selected_history.successor(recovery.selected)?;
-        self.journal
-            .insert(id.object_id(), parents.clone(), state, true, true)?;
-        self.selected_history.insert(id, selected);
-        for parent in &cut {
-            self.pending.remove(parent);
-        }
-        self.management_suspended = false;
-        self.rebuild_history_readers();
-        Ok(id)
+        Ok((parents, cut, state))
     }
 
-    fn apply(
+    fn apply_transition(
         &self,
         previous: &DomainState,
         requester: UserId,
         proposal: &DomainProposal,
-        next_host: Option<&VerifiedDevice>,
+        host_check: HostVerification<'_>,
     ) -> Result<DomainState, RuleError> {
         let role = previous
             .members
@@ -1029,11 +1056,11 @@ impl Authority {
                 if role != Role::Owner {
                     return Err(RuleError::NotAuthorized);
                 }
-                self.verify_host(
+                self.verify_host_checked(
                     &state,
                     manager,
                     *host,
-                    next_host,
+                    host_check,
                     next(previous.manager.term)?,
                 )?;
                 if !state.management_keys.insert(manager.public_key) {
@@ -1051,11 +1078,11 @@ impl Authority {
                 }
                 state.members.get_mut(&requester).unwrap().role = Role::Editor;
                 state.members.get_mut(to).unwrap().role = Role::Owner;
-                self.verify_host(
+                self.verify_host_checked(
                     &state,
                     manager,
                     *host,
-                    next_host,
+                    host_check,
                     next(previous.manager.term)?,
                 )?;
                 if !state.management_keys.insert(manager.public_key) {
@@ -1077,17 +1104,20 @@ impl Authority {
         Ok(state)
     }
 
-    fn verify_host(
+    fn verify_host_checked(
         &self,
         state: &DomainState,
         appointment: &Appointment,
         reference: DeviceRef,
-        verified: Option<&VerifiedDevice>,
+        host_check: HostVerification<'_>,
         term: u64,
     ) -> Result<(), RuleError> {
         appointment.verify(ControlScope::Domain(self.domain), term)?;
-        if verified.map(VerifiedDevice::reference) != Some(reference)
-            || appointment.host != reference.subject
+        if appointment.host != reference.subject {
+            return Err(RuleError::WrongSubject);
+        }
+        if let HostVerification::Verified(verified) = host_check
+            && verified.map(VerifiedDevice::reference) != Some(reference)
         {
             return Err(RuleError::WrongSubject);
         }
@@ -1102,6 +1132,12 @@ impl Authority {
     }
 }
 
+#[derive(Clone, Copy)]
+enum HostVerification<'a> {
+    Precheck,
+    Verified(Option<&'a VerifiedDevice>),
+}
+
 fn owner_of(state: &DomainState) -> UserId {
     *state
         .members
@@ -1112,6 +1148,7 @@ fn owner_of(state: &DomainState) -> UserId {
 }
 
 mod history;
+mod precheck;
 mod seals;
 #[cfg(test)]
 pub(crate) use seals::TestSealBasis;

@@ -433,7 +433,11 @@ impl<R: Repository> ResourceSession<R> {
         )
     }
 
-    fn has_retained_user_control(&self, user: UserId, id: UserControlId) -> bool {
+    pub(in crate::replication) fn has_retained_user_control(
+        &self,
+        user: UserId,
+        id: UserControlId,
+    ) -> bool {
         self.kernel().is_ok_and(|kernel| {
             kernel
                 .identity(user)

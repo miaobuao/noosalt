@@ -36,8 +36,9 @@ mod replication;
 mod scopes;
 mod seals;
 pub use replication::{
-    DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
-    RecoverySession, RecoverySessionInvalidated, RecoverySessionStart, ReplicaCandidateStatus,
+    DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, DomainControlIntakeInvalidated,
+    DomainControlPreviewStep, PendingDeviceSession, RecoverySession, RecoverySessionInvalidated,
+    RecoverySessionStart, ReplicaCandidateStatus, ReplicaDomainControlIntake,
     ReplicaDomainControlView, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
     ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
     ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
@@ -92,6 +93,7 @@ pub struct Kernel {
     locked: bool,
     lifetime: Lifetime,
     user_bootstrap: Lifetime,
+    domain_bootstrap: Lifetime,
 }
 
 impl Kernel {
@@ -111,6 +113,7 @@ impl Kernel {
             locked: false,
             lifetime: Lifetime::default(),
             user_bootstrap: Lifetime::default(),
+            domain_bootstrap: Lifetime::default(),
         })
     }
 
@@ -198,6 +201,7 @@ impl Kernel {
         let host = self.current_bound(genesis.host)?;
         let authority = Authority::initialize(genesis, &owner, &host)?;
         self.domains.insert(genesis.domain, authority);
+        self.domain_bootstrap = Lifetime::default();
         self.refresh_scope_dependencies(genesis.domain);
         Ok(())
     }

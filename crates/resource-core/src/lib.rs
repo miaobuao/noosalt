@@ -24,12 +24,13 @@ pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
     Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionInvalidated,
-    DeviceSessionStart, DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan,
-    HistoricalFactEvidence, HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel,
-    KeyPublication, LocalWorkHandle, PendingDeviceSession, PhaseSecretHandle, PreparedAdmission,
-    PreparedKeyDistribution, ReadHandle, RecoverySession, RecoverySessionInvalidated,
-    RecoverySessionStart, ReplicaCandidateStatus, ReplicaDomainControlView, ReplicaFileIntake,
-    ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
+    DeviceSessionStart, DomainControlIntakeInvalidated, DomainControlPreviewStep,
+    DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan, HistoricalFactEvidence,
+    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
+    PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
+    ReadHandle, RecoverySession, RecoverySessionInvalidated, RecoverySessionStart,
+    ReplicaCandidateStatus, ReplicaDomainControlIntake, ReplicaDomainControlView,
+    ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
     ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
     ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated, WorkDisposition,
 };

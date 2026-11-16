@@ -14,6 +14,11 @@ pub use body::{ReplicaBodyStep, ReplicaBodyStream};
 mod demands;
 pub(crate) use demands::BodyDemands;
 pub use demands::{ReplicaBodyTransfer, ReplicaBodyWait};
+mod domain_control;
+pub use domain_control::{
+    DomainControlDiscovery, ReplicaDomainControlRound, ReplicaDomainControlRoundInput,
+    ReplicaDomainControlStep,
+};
 mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;

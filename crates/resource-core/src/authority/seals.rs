@@ -2,6 +2,7 @@ use super::history::SelectedHistory;
 use super::*;
 use resource_types::seal::ResourceSealProof;
 
+#[derive(Clone)]
 struct Confirmation {
     resource: ResourceId,
     controls: BTreeSet<DomainControlId>,
@@ -9,7 +10,7 @@ struct Confirmation {
 
 /// Derived only from metadata proofs accepted by the original control journal.
 /// Selected ancestry chooses the baseline; pending signed claims are absent.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Confirmations {
     facts: BTreeMap<FactId, Confirmation>,
 }

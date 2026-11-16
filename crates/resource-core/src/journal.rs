@@ -53,8 +53,27 @@ impl<S> Journal<S> {
     where
         S: Clone,
     {
-        Self {
-            entries: self.entries.clone(),
+        self.map_snapshot(Clone::clone)
+    }
+
+    pub(crate) fn map_snapshot<T>(&self, mut map_state: impl FnMut(&S) -> T) -> Journal<T> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|(id, entry)| {
+                (
+                    *id,
+                    Entry {
+                        state: map_state(&entry.state),
+                        parents: entry.parents.clone(),
+                        ready: entry.ready,
+                        recovery: entry.recovery,
+                    },
+                )
+            })
+            .collect();
+        Journal {
+            entries,
             heads: self.heads.clone(),
             generation: self.generation,
             lifetime: Lifetime::default(),

@@ -23,6 +23,8 @@ use support::*;
 
 #[path = "user_control/domain_control.rs"]
 mod domain_control;
+#[path = "user_control/domain_control_fetch.rs"]
+mod domain_control_fetch;
 #[path = "user_control/domain_user_control.rs"]
 mod domain_user_control;
 #[path = "user_control/fetch.rs"]

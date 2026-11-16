@@ -20,6 +20,11 @@ mod conformance;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "control_evidence/domain_conformance.rs"]
 mod domain_conformance;
+#[path = "control_evidence/domain_round.rs"]
+mod domain_round;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "control_evidence/domain_round_conformance.rs"]
+mod domain_round_conformance;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "control_evidence/domain_user_conformance.rs"]
 mod domain_user_conformance;

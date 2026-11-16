@@ -13,6 +13,9 @@ use crate::framing::{FrameWrite, read_frame, write_frame};
 use crate::streams::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
+mod fetch;
+pub use fetch::{DomainControlFetch, DomainControlFetchProgress};
+
 #[must_use]
 pub struct DomainControlOpening<'c> {
     owner: ConnectionOwner<'c>,

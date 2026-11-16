@@ -27,8 +27,8 @@ pub use connection::{
     ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming,
 };
 pub use domain_control::{
-    DomainControlClient, DomainControlIncoming, DomainControlOpening, DomainControlReply,
-    DomainControlRequest, DomainControlServer,
+    DomainControlClient, DomainControlFetch, DomainControlFetchProgress, DomainControlIncoming,
+    DomainControlOpening, DomainControlReply, DomainControlRequest, DomainControlServer,
 };
 pub use domain_user_control::{
     DomainUserControlClient, DomainUserControlFetch, DomainUserControlFetchProgress,

@@ -11,6 +11,7 @@ use resource_types::{
 };
 
 use super::{Caller, Generations, Kernel};
+use crate::authority::Authority;
 use crate::control::next;
 use crate::identity::VerifiedDevice;
 use crate::keys::{
@@ -378,13 +379,14 @@ impl Kernel {
         envelope_for(&publication.source.distribution.index_envelopes, recipient)
     }
 
-    pub(super) fn validate_key_distribution(
+    pub(super) fn validate_key_distribution_at(
         &self,
-        domain: AccessDomainId,
+        authority: &Authority,
         distribution: &KeyDistribution,
     ) -> Result<(), RuleError> {
+        let domain = authority.domain();
         let plan = &distribution.plan;
-        let members = self.authority(domain)?.control_members_at(plan.base)?;
+        let members = authority.control_members_at(plan.base)?;
         if plan.domain != domain
             || members != plan.identities.keys().copied().collect::<Vec<_>>()
             || self.recipients_at(&plan.identities)? != plan.recipients

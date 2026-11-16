@@ -63,12 +63,13 @@ pub use recovery_target::{
     RecoverySetupRequest,
 };
 pub use replication::{
-    DomainUserControlDiscovery, RecoveryUserControlDiscovery, ReplicaBodyFetchStep,
-    ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection, ReplicaBodyStep, ReplicaBodyStream,
-    ReplicaBodyTransfer, ReplicaBodyWait, ReplicaInventoryInput, ReplicaInventoryRound,
-    ReplicaInventoryStep, ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource,
-    ReplicaMetadataStep, ReplicaUserControlInput, ReplicaUserControlRound,
-    ReplicaUserControlRoundInput, ReplicaUserControlStep,
+    DomainControlDiscovery, DomainUserControlDiscovery, RecoveryUserControlDiscovery,
+    ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection,
+    ReplicaBodyStep, ReplicaBodyStream, ReplicaBodyTransfer, ReplicaBodyWait,
+    ReplicaDomainControlRound, ReplicaDomainControlRoundInput, ReplicaDomainControlStep,
+    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
+    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep, ReplicaUserControlInput,
+    ReplicaUserControlRound, ReplicaUserControlRoundInput, ReplicaUserControlStep,
 };
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};

@@ -18,6 +18,10 @@ pub use sessions::{
 };
 mod domain_control;
 pub use domain_control::ReplicaDomainControlView;
+mod domain_control_intake;
+pub use domain_control_intake::{
+    DomainControlIntakeInvalidated, DomainControlPreviewStep, ReplicaDomainControlIntake,
+};
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;

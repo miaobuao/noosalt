@@ -3,7 +3,7 @@ use resource_types::control::ControlScope;
 use resource_types::{AccessDomainId, ManagementKeyId, ObjectId};
 
 use super::{Caller, Kernel};
-use crate::authority::{DomainChange, DomainProposal};
+use crate::authority::{Authority, DomainChange, DomainProposal};
 use crate::identity::{DeviceChanges, VerifiedDevice};
 use crate::{ControlRecord, DeviceRef, Request, RuleError, SignedRequest, Subject};
 
@@ -116,6 +116,15 @@ impl Kernel {
         request: &Request<DomainProposal>,
         host: DeviceRef,
     ) -> Result<ControlDevices, RuleError> {
+        self.domain_control_devices_at(self.authority(domain)?, request, host)
+    }
+
+    pub(super) fn domain_control_devices_at(
+        &self,
+        authority: &Authority,
+        request: &Request<DomainProposal>,
+        host: DeviceRef,
+    ) -> Result<ControlDevices, RuleError> {
         let requester = self.current_bound(request.requester)?;
         let host = self
             .current_bound(host)
@@ -127,10 +136,10 @@ impl Kernel {
             .map(|reference| self.current_bound(reference))
             .transpose()?;
         if let DomainChange::RotateSecret { distribution } = &request.action.change {
-            self.validate_key_distribution(domain, distribution)?;
+            self.validate_key_distribution_at(authority, distribution)?;
         }
         if let DomainChange::GrantHistory { grant } = &request.action.change {
-            self.validate_history_key_grant(domain, grant)?;
+            self.validate_history_key_grant(authority.domain(), grant)?;
         }
         Ok(ControlDevices {
             requester,
