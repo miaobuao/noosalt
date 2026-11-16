@@ -16,6 +16,7 @@ mod intent;
 mod journal;
 mod keyhost;
 mod management;
+mod notification;
 mod onboarding;
 mod operation;
 mod private_keys;
@@ -33,7 +34,9 @@ pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
 pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
-pub use fetch::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus};
+pub use fetch::{
+    FileFetchChanged, FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus,
+};
 pub use files::{
     FileCommitCheckpoint, FileCommitValidation, FileEditSubmission, FileIntentService,
     FileOperationStage, FileOperationStatus,

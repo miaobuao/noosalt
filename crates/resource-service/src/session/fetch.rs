@@ -6,7 +6,8 @@ use resource_types::{CanonicalSet, FileFetchId};
 
 use crate::fetch::FetchBinding;
 use crate::{
-    FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus, ReplicaMetadataRound,
+    FileFetchChanged, FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetchStatus,
+    ReplicaMetadataRound,
 };
 
 use super::{IntentError, ResourceSession, SessionEvent};
@@ -77,6 +78,17 @@ impl<R: Repository> ResourceSession<R> {
     pub fn pending_file_fetch_count(&self, handle: &LocalWorkHandle) -> Result<usize, IntentError> {
         let subject = self.kernel()?.local_work_subject(handle)?;
         Ok(self.work.fetches.pending_count(subject))
+    }
+
+    /// Register before inspecting pending work to avoid a lost wake between
+    /// the empty check and sleep. Ready only asks the host to recheck through
+    /// this service; uncertain writes and session invalidation also wake it.
+    pub fn file_fetch_changed(
+        &self,
+        handle: &LocalWorkHandle,
+    ) -> Result<FileFetchChanged, IntentError> {
+        let subject = self.kernel()?.local_work_subject(handle)?;
+        Ok(self.fetch_changes.subscribe(subject))
     }
 
     /// Select one private pending wish and move it behind the other waiters.
@@ -211,7 +223,10 @@ impl<R: Repository> ResourceSession<R> {
         self.work.fetches.apply(&binding)?;
         self.blocked = true;
         let status = binding.status.clone();
-        self.persist_event(SessionEvent::FileFetch(binding), Vec::new(), entropy)?;
+        let subject = binding.subject;
+        let result = self.persist_event(SessionEvent::FileFetch(binding), Vec::new(), entropy);
+        self.fetch_changes.changed(subject);
+        result?;
         Ok(status)
     }
 }

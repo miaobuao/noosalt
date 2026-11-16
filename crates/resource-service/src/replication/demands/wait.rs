@@ -1,55 +1,12 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
-use std::task::{Context, Poll, Waker};
+use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 
 use resource_types::ObjectId;
 
 use super::{Registry, Request};
-
-#[derive(Default)]
-pub(super) struct Notification(Mutex<NotificationState>);
-
-#[derive(Default)]
-struct NotificationState {
-    ready: bool,
-    waker: Option<Waker>,
-}
-
-impl Notification {
-    fn poll(&self, cx: &mut Context<'_>) -> Poll<()> {
-        // Waker callbacks, including clone/drop, must run outside our locks.
-        let replacement = cx.waker().clone();
-        let previous = {
-            let mut state = self.0.lock().expect("body-demand notification poisoned");
-            if state.ready {
-                return Poll::Ready(());
-            }
-            state.waker.replace(replacement)
-        };
-        drop(previous);
-        Poll::Pending
-    }
-
-    fn notify(&self) {
-        let waker = {
-            let mut state = self.0.lock().expect("body-demand notification poisoned");
-            state.ready = true;
-            state.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
-    }
-}
-
-pub(super) fn notify_all(waiting: impl IntoIterator<Item = Weak<Notification>>) {
-    for notification in waiting {
-        if let Some(notification) = notification.upgrade() {
-            notification.notify();
-        }
-    }
-}
+use crate::notification::Notification;
 
 /// One disposable change notification for an already requested object. Ready
 /// means retry the original receiver step, never that data exists, is valid,

@@ -3,6 +3,8 @@ use resource_service::{FileFetchIntent, FileFetchPhase, FileFetchRound, FileFetc
 
 use super::*;
 
+#[path = "intents/changes.rs"]
+mod changes;
 #[path = "intents/metadata.rs"]
 mod metadata;
 #[path = "intents/schedule.rs"]
@@ -599,6 +601,8 @@ fn request_completion_and_cancel_journal_failures_recover_only_the_exact_origina
                 remaining: budget,
                 inner: Entropy(0xc0),
             };
+            let mut changed = receiver.session.file_fetch_changed(&handle).unwrap();
+            assert!(!changes::ready(&mut changed));
             let result = match stage {
                 0 => receiver.session.request_file_fetch(
                     &handle,
@@ -616,6 +620,7 @@ fn request_completion_and_cancel_journal_failures_recover_only_the_exact_origina
                 Err(IntentError::Repository(_)
                     | IntentError::Crypto(resource_crypto::CryptoError::EntropyUnavailable))
             ));
+            assert!(changes::ready(&mut changed));
             assert_eq!(
                 receiver.session.file_fetch_status(&handle, FETCH),
                 Err(IntentError::RecoveryRequired)

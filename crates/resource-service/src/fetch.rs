@@ -8,6 +8,9 @@ use crate::{IntentError, ReplicaBodyRound, ReplicaBodySelection};
 
 mod pending;
 use pending::PendingFetches;
+mod changes;
+pub(crate) use changes::FetchChanges;
+pub use changes::FileFetchChanged;
 
 /// A fixed private wish, not permission to obtain metadata, secrets or bodies.
 /// Reopening must independently qualify this exact version and selection.

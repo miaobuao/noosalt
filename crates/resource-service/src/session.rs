@@ -11,6 +11,7 @@ use resource_types::seal::HistorySealIndex;
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
 use crate::control_work::DomainControlWorkIndex;
+use crate::fetch::FetchChanges;
 use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
@@ -49,6 +50,7 @@ pub struct ResourceSession<R: Repository> {
     user_setup: UserSetupState,
     control_work: DomainControlWorkIndex,
     pub(crate) body_demands: BodyDemands,
+    fetch_changes: FetchChanges,
     recovery_request: Option<Arc<()>>,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
@@ -182,6 +184,7 @@ impl<R: Repository> ResourceSession<R> {
             user_setup: UserSetupState::default(),
             control_work: DomainControlWorkIndex::default(),
             body_demands: BodyDemands::default(),
+            fetch_changes: FetchChanges::default(),
             recovery_request: None,
             frontier: SessionFrontier::default(),
             pending: None,
@@ -433,6 +436,7 @@ impl<R: Repository> ResourceSession<R> {
     /// narrowing observed before an IO failure is retried, never forgotten.
     pub fn recover(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
         self.recovery_request = None;
+        self.fetch_changes = FetchChanges::default();
         self.body_demands = BodyDemands::default();
         self.blocked = true;
         self.store.recover()?;
@@ -621,6 +625,7 @@ impl<R: Repository> ResourceSession<R> {
         // may reopen IO barriers, never a session the host has since locked.
         self.recovery_request = None;
         self.locked = true;
+        self.fetch_changes = FetchChanges::default();
         self.body_demands = BodyDemands::default();
         Ok(self.kernel.lock()?)
     }

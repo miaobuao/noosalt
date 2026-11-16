@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex, Weak};
 use resource_types::ObjectId;
 
 mod wait;
+use crate::notification::{Notification, notify_all};
 pub use wait::ReplicaBodyWait;
-use wait::{Notification, notify_all};
 
 type Registry = Mutex<BTreeMap<ObjectId, Entry>>;
 

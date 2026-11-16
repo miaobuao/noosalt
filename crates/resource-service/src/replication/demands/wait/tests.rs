@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::Wake;
+use std::task::{Wake, Waker};
 
 use super::super::BodyDemands;
 use super::*;
@@ -139,10 +139,7 @@ fn wake_callbacks_can_reenter_both_notification_and_demand_state() {
                 assert!(registry.try_lock().is_ok(), "wake holds registry lock");
             }
             if let Some(notification) = self.notification.upgrade() {
-                assert!(
-                    notification.0.try_lock().is_ok(),
-                    "wake holds notification lock"
-                );
+                assert!(notification.is_unlocked(), "wake holds notification lock");
             }
         }
     }

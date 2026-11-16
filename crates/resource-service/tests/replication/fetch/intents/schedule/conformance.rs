@@ -79,6 +79,8 @@ impl Replay {
             task == 0
         });
         let handle = local(&self.receiver.session, &fixtures.actors[1]);
+        let mut changed = self.receiver.session.file_fetch_changed(&handle).unwrap();
+        assert!(!super::super::changes::ready(&mut changed));
         let reads = self.receiver.audit.reads.get();
         let commits = self.receiver.audit.commits.get();
         let object_io = (
@@ -157,6 +159,11 @@ impl Replay {
             }
             _ => panic!("unknown fetch-schedule action"),
         }
+        assert_eq!(
+            super::super::changes::ready(&mut changed),
+            action == 5 || self.receiver.audit.commits.get() != commits,
+            "wish notification disagrees with the original transition"
+        );
         assert_eq!(
             (
                 self.receiver.objects.inner.reads.get(),
