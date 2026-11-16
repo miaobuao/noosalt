@@ -71,7 +71,7 @@ impl<'c> FetchDriver<'c> {
         round: &mut ReplicaBodyRound<'_>,
         entropy: &mut impl EntropySource,
     ) -> Result<BodyFetchProgress, TransportError> {
-        let owner = self
+        let owner = &self
             .client
             .as_ref()
             .ok_or(TransportError::Finished)?
@@ -188,7 +188,7 @@ impl<'c> FetchDriver<'c> {
         let Phase::Waiting(wait) = std::mem::replace(&mut self.phase, Phase::Local) else {
             return Err(TransportError::WrongProtocol);
         };
-        let owner = self
+        let owner = &self
             .client
             .as_ref()
             .ok_or(TransportError::Finished)?

@@ -1,11 +1,12 @@
-use resource_core::LocalWorkHandle;
 use resource_core::repository::{ObjectRepository, Repository};
+use resource_core::{LocalWorkHandle, RuleError};
 use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_service::{FileFetchPhase, FileFetchStatus, IntentError, ResourceSession};
 use resource_types::replication::{ReplicaBodyScope, ReplicaMetadataScope};
 use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FileFetchId};
 
+use crate::resource::ConnectionOwner;
 use crate::{
     BodyClient, BodyFetchProgress, BodyOpening, DeviceConnection, FileBodyFetch, MetadataClient,
     MetadataFetch, MetadataFetchProgress, MetadataOpening, TransportError,
@@ -48,7 +49,7 @@ pub enum FileFetchProgress {
 /// prerequisites, not a second workflow in this adapter.
 #[must_use = "finish or drop the attempt; cancel the persistent intent separately"]
 pub struct FileFetchAttempt<'c, 'k> {
-    owner: &'c DeviceConnection,
+    owner: ConnectionOwner<'c>,
     handle: &'c LocalWorkHandle,
     id: FileFetchId,
     index: &'k DomainIndexKey,
@@ -67,19 +68,43 @@ impl DeviceConnection {
         index: &'k DomainIndexKey,
         maximum_response_bytes: usize,
     ) -> Result<FileFetchAttempt<'c, 'k>, TransportError> {
+        FileFetchAttempt::begin(
+            ConnectionOwner::Borrowed(self),
+            session,
+            handle,
+            id,
+            index,
+            maximum_response_bytes,
+        )
+    }
+}
+
+impl<'c, 'k> FileFetchAttempt<'c, 'k> {
+    pub(super) fn begin<R: Repository>(
+        owner: ConnectionOwner<'c>,
+        session: &ResourceSession<R>,
+        handle: &'c LocalWorkHandle,
+        id: FileFetchId,
+        index: &'k DomainIndexKey,
+        maximum_response_bytes: usize,
+    ) -> Result<Self, TransportError> {
         let status = session.file_fetch_status(handle, id)?;
         if status.phase != FileFetchPhase::Pending {
             return Err(IntentError::InvalidFileFetch.into());
         }
-        let opening = self.begin_metadata(
+        let opening = owner.clone().begin_metadata(
             session.kernel()?,
             ReplicaMetadataScope::Facts {
                 target: status.intent.target,
             },
             maximum_response_bytes,
         )?;
+        // The opening has checked the device claim but has sent no scope.
+        if owner.session().local_subject() != session.kernel()?.local_work_subject(handle)? {
+            return Err(RuleError::WrongSubject.into());
+        }
         Ok(FileFetchAttempt {
-            owner: self,
+            owner,
             handle,
             id,
             index,
@@ -141,7 +166,7 @@ impl FileFetchAttempt<'_, '_> {
                 Phase::Metadata(fetch) => {
                     fetch.finish(session)?;
                     let intent = &session.file_fetch_status(self.handle, self.id)?.intent;
-                    Phase::BodyOpening(self.owner.begin_body(
+                    Phase::BodyOpening(self.owner.clone().begin_body(
                         session.kernel()?,
                         ReplicaBodyScope {
                             target: intent.target,

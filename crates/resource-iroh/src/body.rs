@@ -12,7 +12,7 @@ use resource_types::replication::{ReplicaBodyRequest, ReplicaBodyResponse, Repli
 use resource_types::seal::ResourceSealProof;
 
 use crate::framing::{FrameWrite, read_frame, write_frame};
-use crate::resource::Channel;
+use crate::resource::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
 mod fetch;
@@ -21,7 +21,7 @@ pub use fetch::{BodyFetch, BodyFetchProgress, FileBodyFetch};
 /// Local receive policy and an untrusted file selection, not a file intake.
 #[must_use]
 pub struct BodyOpening<'c> {
-    owner: &'c DeviceConnection,
+    owner: ConnectionOwner<'c>,
     scope: ReplicaBodyScope,
     maximum_response: usize,
 }
@@ -81,6 +81,17 @@ impl DeviceConnection {
         scope: ReplicaBodyScope,
         maximum_response_bytes: usize,
     ) -> Result<BodyOpening<'_>, TransportError> {
+        ConnectionOwner::Borrowed(self).begin_body(kernel, scope, maximum_response_bytes)
+    }
+}
+
+impl<'c> ConnectionOwner<'c> {
+    pub(crate) fn begin_body(
+        self,
+        kernel: &Kernel,
+        scope: ReplicaBodyScope,
+        maximum_response_bytes: usize,
+    ) -> Result<BodyOpening<'c>, TransportError> {
         kernel.check_device_session(self.session(), self.observation())?;
         Ok(BodyOpening {
             owner: self,
@@ -252,7 +263,7 @@ impl<'c, 'k> BodyReply<'c, 'k> {
         let Some(state) = self.state.as_mut() else {
             return Poll::Ready(Err(TransportError::Finished));
         };
-        let owner = state.server.channel.owner;
+        let owner = &state.server.channel.owner;
         let body = &state.server.body;
         // Invalidation must wake flow-controlled output so its
         // ordinary service qualification can reject and consume the owner.

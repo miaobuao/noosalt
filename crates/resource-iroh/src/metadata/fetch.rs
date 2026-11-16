@@ -64,7 +64,7 @@ impl<'c> MetadataClient<'c> {
         &self,
         session: &ResourceSession<R>,
     ) -> Result<ReplicaIntake, TransportError> {
-        let owner = self.channel.owner;
+        let owner = &self.channel.owner;
         Ok(session.kernel()?.open_replica_intake(
             owner.session(),
             owner.observation(),
@@ -127,7 +127,7 @@ impl<'c> MetadataClient<'c> {
         let ReplicaMetadataScope::Inventory { target, kind } = self.channel.scope else {
             return Err(TransportError::WrongProtocol);
         };
-        let owner = self.channel.owner;
+        let owner = &self.channel.owner;
         let kernel = session.kernel()?;
         let view =
             kernel.open_replica_view(owner.session(), owner.observation(), target, proofs)?;
@@ -154,7 +154,7 @@ impl<'c> MetadataFetch<'c> {
         entropy: &mut impl EntropySource,
     ) -> Result<MetadataFetchProgress, TransportError> {
         self.check(session)?;
-        let owner = self.client.channel.owner;
+        let owner = &self.client.channel.owner;
         let connection = owner.observation();
         if let Phase::Response { request, response } = &self.phase {
             let progress = match (self.work.as_mut().unwrap(), request, response) {

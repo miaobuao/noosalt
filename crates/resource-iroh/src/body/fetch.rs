@@ -221,7 +221,7 @@ impl FileBodyFetch<'_, '_> {
         entropy: &mut impl EntropySource,
     ) -> Result<FileFetchStatus, TransportError> {
         let client = self.driver.into_client()?;
-        let owner = client.channel.owner;
+        let owner = client.channel.owner.clone();
         client.finish()?;
         Ok(session.finish_file_fetch(objects, handle, owner.observation(), self.round, entropy)?)
     }

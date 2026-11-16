@@ -13,7 +13,7 @@ use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FactId};
 
 use crate::framing::{FrameWrite, read_frame, write_frame};
-use crate::resource::Channel;
+use crate::resource::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
 mod fetch;
@@ -23,7 +23,7 @@ pub use fetch::{MetadataFetch, MetadataFetchProgress};
 /// intake, kernel borrow or permission is retained across opening the stream.
 #[must_use]
 pub struct MetadataOpening<'c> {
-    owner: &'c DeviceConnection,
+    owner: ConnectionOwner<'c>,
     scope: ReplicaMetadataScope,
     maximum_response: usize,
 }
@@ -95,6 +95,17 @@ impl DeviceConnection {
         scope: ReplicaMetadataScope,
         maximum_response_bytes: usize,
     ) -> Result<MetadataOpening<'_>, TransportError> {
+        ConnectionOwner::Borrowed(self).begin_metadata(kernel, scope, maximum_response_bytes)
+    }
+}
+
+impl<'c> ConnectionOwner<'c> {
+    pub(crate) fn begin_metadata(
+        self,
+        kernel: &Kernel,
+        scope: ReplicaMetadataScope,
+        maximum_response_bytes: usize,
+    ) -> Result<MetadataOpening<'c>, TransportError> {
         kernel.check_device_session(self.session(), self.observation())?;
         Ok(MetadataOpening {
             owner: self,
@@ -291,7 +302,7 @@ impl<'c> MetadataReply<'c> {
         let Some(state) = self.state.as_mut() else {
             return Poll::Ready(Err(TransportError::Finished));
         };
-        let owner = state.server.channel.owner;
+        let owner = &state.server.channel.owner;
         let source = &state.server.source;
         let disclosed_fact = state.disclosed_fact;
         // Keep the original service diagnostic first. A bound prepared frame

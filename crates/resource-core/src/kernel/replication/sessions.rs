@@ -138,7 +138,9 @@ impl DeviceSession {
         self.guard.lifetime.close();
     }
 
-    pub(super) fn local_subject(&self) -> Subject {
+    /// Bound local claim, not current authority. Check this device session
+    /// against its original kernel and connection before using the claim.
+    pub fn local_subject(&self) -> Subject {
         self.guard.local
     }
 }

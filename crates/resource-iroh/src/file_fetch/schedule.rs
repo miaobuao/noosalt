@@ -2,16 +2,42 @@ use std::sync::Arc;
 
 use resource_core::repository::Repository;
 use resource_core::{Kernel, LocalWorkHandle};
+use resource_crypto::DomainIndexKey;
 use resource_service::ResourceSession;
 use resource_types::FileFetchId;
 
+use crate::resource::ConnectionOwner;
 use crate::{DeviceConnection, DeviceSourceQueue, TransportError};
+
+use super::FileFetchAttempt;
 
 /// One disposable host scheduling hint. Opening an attempt still rechecks
 /// the original wish, device session and independent resource qualifications.
 pub struct FileFetchTurn {
     pub id: FileFetchId,
     pub connection: Arc<DeviceConnection>,
+}
+
+impl FileFetchTurn {
+    /// Consume the hint into an independently owned source attempt. The
+    /// original wish and device session are checked again before any IO.
+    /// Removing its source from the schedule does not cancel this owner.
+    pub fn begin<'h, 'k, R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+        handle: &'h LocalWorkHandle,
+        index: &'k DomainIndexKey,
+        maximum_response_bytes: usize,
+    ) -> Result<FileFetchAttempt<'h, 'k>, TransportError> {
+        FileFetchAttempt::begin(
+            ConnectionOwner::Shared(self.connection),
+            session,
+            handle,
+            self.id,
+            index,
+            maximum_response_bytes,
+        )
+    }
 }
 
 /// Give each source a finite sweep of the original pending FIFO. Advancing

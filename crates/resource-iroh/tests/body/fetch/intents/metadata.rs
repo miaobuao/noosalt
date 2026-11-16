@@ -7,6 +7,8 @@ use super::*;
 
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
+#[path = "metadata/shared.rs"]
+mod shared;
 
 #[cfg(unix)]
 #[path = "metadata/persistence.rs"]

@@ -1,3 +1,6 @@
+use std::ops::Deref;
+use std::sync::Arc;
+
 use resource_types::codec::WireValue;
 use resource_types::replication::ReplicaResourceScope;
 
@@ -6,14 +9,33 @@ use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::metadata::MetadataIncoming;
 use crate::{DeviceConnection, TransportError};
 
+/// One original device session, whether borrowed by a scoped caller or held
+/// independently by a host-scheduled attempt. Neither form adds qualification.
+#[derive(Clone)]
+pub(crate) enum ConnectionOwner<'c> {
+    Borrowed(&'c DeviceConnection),
+    Shared(Arc<DeviceConnection>),
+}
+
+impl Deref for ConnectionOwner<'_> {
+    type Target = DeviceConnection;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(connection) => connection,
+            Self::Shared(connection) => connection,
+        }
+    }
+}
+
 pub(crate) struct Channel<'c, S> {
-    pub owner: &'c DeviceConnection,
+    pub owner: ConnectionOwner<'c>,
     pub scope: S,
     pub streams: StreamPair,
 }
 
 impl<'c, S: WireValue> Channel<'c, S> {
-    pub async fn open(owner: &'c DeviceConnection, scope: S) -> Result<Self, TransportError> {
+    pub async fn open(owner: ConnectionOwner<'c>, scope: S) -> Result<Self, TransportError> {
         let streams = owner
             .transport
             .while_current(owner.session().invalidated(), async {
@@ -67,14 +89,14 @@ impl DeviceConnection {
         match ReplicaResourceScope::from_canonical_bytes(&bytes)? {
             ReplicaResourceScope::Metadata(scope) => {
                 Ok(ResourceIncoming::Metadata(MetadataIncoming::new(Channel {
-                    owner: self,
+                    owner: ConnectionOwner::Borrowed(self),
                     scope,
                     streams,
                 })))
             }
             ReplicaResourceScope::Body(scope) => {
                 Ok(ResourceIncoming::Body(BodyIncoming::new(Channel {
-                    owner: self,
+                    owner: ConnectionOwner::Borrowed(self),
                     scope,
                     streams,
                 })))

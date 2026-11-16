@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use resource_iroh::{DeviceSourceQueue, FileFetchSchedule};
 use resource_repository::{FileObjectRepository, SqliteRepository};
 
 use super::*;
@@ -40,9 +43,23 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
                 [sender.kernel().unwrap(), receiver.kernel().unwrap()],
             )
             .await;
-            let mut fetch = b
-                .begin_file_fetch(&receiver, &handle, FETCH, &key, RESPONSE_BUDGET)
+            let connection = Arc::new(b);
+            let observed = Arc::downgrade(&connection);
+            let mut sources = DeviceSourceQueue::new();
+            sources
+                .insert(receiver.kernel().unwrap(), connection.clone())
                 .unwrap();
+            let mut schedule = FileFetchSchedule::new(&handle, sources);
+            let turn = schedule.next(&mut receiver).unwrap().unwrap();
+            assert_eq!(turn.id, FETCH);
+            let mut fetch = turn
+                .begin(&receiver, &handle, &key, RESPONSE_BUDGET)
+                .unwrap();
+            // Neither the queue nor an external connection owner is needed
+            // across metadata/body handoff or consuming network waits.
+            assert!(schedule.remove(&connection));
+            drop((schedule, connection));
+            assert!(observed.upgrade().is_some());
             let ((server, exchanges), status) = tokio::join!(
                 async {
                     let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
@@ -56,7 +73,17 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
                         .qualify(&mut sender, &mut objects, &key, &[])
                         .unwrap();
                     let mut exchanges = 0;
-                    while let Some(request) = server.receive().await.unwrap() {
+                    loop {
+                        let request = match server.receive().await {
+                            Ok(Some(request)) => request,
+                            Ok(None) => break,
+                            // Completion releases the receiver's last connection
+                            // owner; its close may arrive before the stream FIN.
+                            Err(TransportError::Connection(
+                                iroh::endpoint::ConnectionError::ApplicationClosed(_),
+                            )) if attempt == 1 => break,
+                            Err(error) => panic!("unexpected source receive error: {error:?}"),
+                        };
                         let mut reply = prepare(request, &sender, &objects);
                         server = poll_fn(|cx| reply.poll_send(&sender, &objects, cx))
                             .await
@@ -106,6 +133,7 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
                     }
                 }
             );
+            assert!(observed.upgrade().is_none());
             // The second connection transmits only the missing chunk: its
             // original receiver authenticates the persisted root from disk.
             assert_eq!(exchanges, 1);
@@ -124,7 +152,7 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
                 receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
                 expected
             );
-            drop((a, b));
+            drop(a);
             wa.await.unwrap();
             wb.await.unwrap();
 
