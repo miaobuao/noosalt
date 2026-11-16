@@ -17,6 +17,8 @@ pub use schedule::{FileFetchSchedule, FileFetchTurn};
 mod attempts;
 use attempts::AttemptSlot;
 pub use attempts::FileFetchAttempts;
+mod waits;
+pub use waits::{FileFetchReady, FileFetchWaits};
 
 enum Phase<'c, 'k> {
     MetadataOpening(MetadataOpening<'c>),

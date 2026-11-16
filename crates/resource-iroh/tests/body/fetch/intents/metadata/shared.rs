@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use resource_iroh::{FileFetchAttempts, FileFetchTurn};
+use resource_iroh::{FileFetchAttempts, FileFetchTurn, FileFetchWaits};
 use resource_service::IntentError;
 
 use super::*;
@@ -109,7 +109,9 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
                 );
                 Some(incoming.qualify(&sender, &[]).unwrap())
             };
-            let mut waiting = Box::pin(fetch.exchange());
+            let mut waits = FileFetchWaits::new();
+            waits.exchange(fetch);
+            let mut waiting = Box::pin(waits.next());
             let unanswered = if let Some(server) = server {
                 Some(tokio::select! {
                     request = server.receive() => request.unwrap().unwrap(),
@@ -121,10 +123,15 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
             assert!(observed.upgrade().is_some());
             receiver.lock().unwrap();
             let retained = observed.upgrade().unwrap();
+            let ready = waiting.await.unwrap();
+            assert_eq!(ready.id, FETCH);
+            assert!(std::ptr::eq(ready.connection(), &*retained));
             assert!(matches!(
-                waiting.await,
+                ready.into_result(),
                 Err(TransportError::Rule(RuleError::StaleGeneration))
             ));
+            assert!(waits.is_empty());
+            assert!(waits.next().await.is_none());
             // An errored wait has released the slot: a fresh start reaches
             // the original stale-handle check instead of being deduplicated.
             assert!(matches!(
@@ -206,17 +213,39 @@ async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releas
         // A replacement connection to the same endpoint is a distinct owner.
         let replacement = begin(FETCH, &connections[1]).unwrap();
         assert!(begin(FETCH, &connections[1]).is_none());
-        drop(first);
+        let mut waits = FileFetchWaits::new();
+        waits.exchange(first);
+        waits.exchange(another_wish);
+        waits.exchange(replacement);
+        assert_eq!(waits.len(), 3);
+        // Cancellation before first poll drops original owners immediately,
+        // while a new connection to the same endpoint keeps its own slot.
+        assert_eq!(waits.cancel_connection(&connections[0]), 2);
+        assert_eq!(waits.len(), 1);
+        assert_eq!(waits.cancel_connection(&connections[0]), 0);
         let retry = begin(FETCH, &connections[0]).unwrap();
-        assert!(begin(other, &connections[0]).is_none());
+        drop(begin(other, &connections[0]).unwrap());
         assert!(begin(FETCH, &connections[1]).is_none());
-        drop((retry, another_wish, replacement));
+        let (ready, incoming) = tokio::join!(waits.next(), remotes[1].accept_resource());
+        let ready = ready.unwrap();
+        assert_eq!(ready.id, FETCH);
+        assert!(std::ptr::eq(ready.connection(), &*connections[1]));
+        let replacement = ready.into_result().unwrap();
+        drop(incoming.unwrap());
+        assert!(waits.is_empty());
+        waits.exchange(replacement);
+        assert_eq!(waits.cancel(FETCH), 1);
+        assert!(waits.is_empty());
+        assert_eq!(waits.cancel(FETCH), 0);
+        assert!(waits.next().await.is_none());
+        drop(retry);
         let retry = begin(FETCH, &connections[0]).unwrap();
         let observed = Arc::downgrade(&connections[0]);
         drop(attempts);
         drop(connections);
         assert!(observed.upgrade().is_some());
-        drop(retry);
+        waits.exchange(retry);
+        drop(waits);
         assert!(observed.upgrade().is_none());
         drop(remotes);
         for watcher in watchers {

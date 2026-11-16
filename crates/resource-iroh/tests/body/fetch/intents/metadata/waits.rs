@@ -1,0 +1,301 @@
+use std::sync::Arc;
+
+use resource_iroh::{FileFetchAttempts, FileFetchTurn, FileFetchWaits};
+
+use super::*;
+
+#[tokio::test]
+async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admission() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let mut objects = Objects::default();
+        let mut received = Objects::default();
+        let body = Body::new(&[b"multiplex\0the original encrypted body"]);
+        body.cache(&mut sender, &mut objects);
+        let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
+        let scope = scope(fact.id(), ReplicaBodySelection::Full);
+        let other = FileFetchId::from_bytes([0x94; 32]);
+        let handle = local(&receiver, &pair.actors[1]);
+        for id in [FETCH, other] {
+            request(&mut receiver, &handle, id, &scope);
+        }
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let connection = Arc::new(b);
+        let attempts = FileFetchAttempts::new(&handle);
+        let key = index();
+        let first = attempts
+            .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET)
+            .unwrap()
+            .unwrap();
+        let (first, incoming) = tokio::join!(first.exchange(), a.accept_resource());
+        let mut first = first.unwrap();
+        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+            panic!("expected the original metadata phase");
+        };
+        let server = incoming.qualify(&sender, &[]).unwrap();
+        for expected in [
+            FileFetchProgress::Progressed,
+            FileFetchProgress::NeedsNetwork,
+        ] {
+            assert_eq!(
+                first
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                expected
+            );
+        }
+        let mut waits = FileFetchWaits::new();
+        // The native queue can move between executor threads without spawning
+        // tasks or borrowing the resource session across network waits.
+        fn is_send(_: &impl Send) {}
+        is_send(&waits);
+        waits.exchange(first);
+        let unanswered = tokio::select! {
+            request = server.receive() => request.unwrap().unwrap(),
+            _ = waits.next() => panic!("the first source has not replied"),
+        };
+        assert_eq!(waits.len(), 1);
+        // Dropping this observation must preserve the original in-flight IO.
+        assert!(
+            pin!(waits.next())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(waits.len(), 1);
+        let second = attempts
+            .begin(turn(other, &connection), &receiver, &key, RESPONSE_BUDGET)
+            .unwrap()
+            .unwrap();
+        waits.exchange(second);
+        let ((), status) = tokio::join!(
+            async {
+                let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
+                else {
+                    panic!("expected the second metadata phase");
+                };
+                serve_metadata(incoming.qualify(&sender, &[]).unwrap(), &sender).await;
+                let incoming = accept_body(&a).await.unwrap();
+                assert_eq!(incoming.scope(), &scope);
+                let server = incoming
+                    .qualify(&mut sender, &mut objects, &key, &[])
+                    .unwrap();
+                serve(server, &sender, &objects).await;
+            },
+            async {
+                loop {
+                    let ready = waits.next().await.unwrap();
+                    assert_eq!(ready.id, other);
+                    assert!(std::ptr::eq(ready.connection(), &*connection));
+                    let mut attempt = ready.into_result().unwrap();
+                    loop {
+                        match attempt
+                            .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
+                            .unwrap()
+                        {
+                            FileFetchProgress::NeedsNetwork => {
+                                waits.exchange(attempt);
+                                break;
+                            }
+                            FileFetchProgress::WaitingForShared => {
+                                waits.wait_for_shared(attempt);
+                                break;
+                            }
+                            FileFetchProgress::Complete => {
+                                return attempt
+                                    .finish(&mut receiver, &received, &mut Entropy(0x7a))
+                                    .unwrap();
+                            }
+                            FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
+                            | FileFetchProgress::Body(_)
+                            | FileFetchProgress::Progressed => {}
+                            other => panic!("unexpected multiplexed progress: {other:?}"),
+                        }
+                    }
+                }
+            }
+        );
+        assert_eq!((status.id, status.phase), (other, FileFetchPhase::Acquired));
+        for object in &body.ordered {
+            assert_eq!(
+                received.bytes.get(&object.id()),
+                objects.bytes.get(&object.id())
+            );
+        }
+        assert_eq!(waits.len(), 1);
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        // Runtime cancellation reclaims the original slot before any next
+        // poll and leaves the durable wish unchanged and immediately retryable.
+        assert_eq!(waits.cancel(FETCH), 1);
+        assert!(waits.is_empty());
+        assert!(waits.next().await.is_none());
+        let retry = attempts
+            .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET)
+            .unwrap()
+            .unwrap();
+        drop(retry);
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        drop(unanswered);
+        drop((waits, attempts, connection, a));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}
+
+fn turn(id: FileFetchId, connection: &Arc<DeviceConnection>) -> FileFetchTurn {
+    FileFetchTurn {
+        id,
+        connection: connection.clone(),
+    }
+}
+
+#[tokio::test]
+async fn multiplexed_shared_wait_reclaims_a_cancelled_leaders_transfer_and_completes() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let mut objects = Objects::default();
+        let mut received = Objects::default();
+        let body = Body::new(&[b"one original transfer after leader cancellation"]);
+        body.cache(&mut sender, &mut objects);
+        let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
+        receiver
+            .retain_history_candidate(fact.original(), &mut Entropy(0x75))
+            .unwrap();
+        let scope = scope(fact.id(), ReplicaBodySelection::Full);
+        let other = FileFetchId::from_bytes([0x95; 32]);
+        let handle = local(&receiver, &pair.actors[1]);
+        for id in [FETCH, other] {
+            request(&mut receiver, &handle, id, &scope);
+        }
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let key = index();
+        let mut opened = Vec::new();
+        for id in [FETCH, other] {
+            let attempt = b
+                .begin_file_fetch(&receiver, &handle, id, &key, RESPONSE_BUDGET)
+                .unwrap();
+            let (attempt, incoming) = tokio::join!(attempt.exchange(), a.accept_resource());
+            let mut attempt = attempt.unwrap();
+            let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+                panic!("expected metadata");
+            };
+            let metadata = incoming.qualify(&sender, &[]).unwrap();
+            // Already retained metadata takes the original local handoff,
+            // without a request or a second completion record.
+            for _ in 0..2 {
+                assert_eq!(
+                    attempt
+                        .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                        .unwrap(),
+                    FileFetchProgress::Progressed
+                );
+            }
+            assert!(metadata.receive().await.unwrap().is_none());
+            let (attempt, incoming) = tokio::join!(attempt.exchange(), accept_body(&a));
+            let mut attempt = attempt.unwrap();
+            let server = incoming
+                .unwrap()
+                .qualify(&mut sender, &mut objects, &key, &[])
+                .unwrap();
+            assert_eq!(
+                attempt
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                FileFetchProgress::Progressed
+            );
+            opened.push((server, attempt));
+        }
+        let (server_b, mut waiter) = opened.pop().unwrap();
+        let (server_a, mut leader) = opened.pop().unwrap();
+        drop(opened);
+        for (attempt, expected) in [
+            (&mut leader, FileFetchProgress::NeedsNetwork),
+            (&mut waiter, FileFetchProgress::WaitingForShared),
+        ] {
+            assert_eq!(
+                attempt
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                expected
+            );
+        }
+        let mut waits = FileFetchWaits::new();
+        waits.wait_for_shared(waiter);
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(
+            pin!(waits.next())
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        receiver
+            .cancel_file_fetch(&handle, FETCH, &mut Entropy(0x77))
+            .unwrap();
+        let before = wakes.count();
+        drop(leader);
+        assert!(wakes.count() > before);
+        assert!(server_a.receive().await.is_err());
+        let ready = waits.next().await.unwrap();
+        assert_eq!(ready.id, other);
+        let mut waiter = ready.into_result().unwrap();
+        let ((), status) = tokio::join!(serve(server_b, &sender, &objects), async {
+            loop {
+                match waiter
+                    .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
+                    .unwrap()
+                {
+                    FileFetchProgress::NeedsNetwork => waits.exchange(waiter),
+                    FileFetchProgress::Complete => {
+                        return waiter
+                            .finish(&mut receiver, &received, &mut Entropy(0x7a))
+                            .unwrap();
+                    }
+                    FileFetchProgress::Body(_) => continue,
+                    progress => panic!("unexpected shared takeover: {progress:?}"),
+                }
+                let ready = waits.next().await.unwrap();
+                assert_eq!(ready.id, other);
+                waiter = ready.into_result().unwrap();
+            }
+        });
+        assert_eq!((status.id, status.phase), (other, FileFetchPhase::Acquired));
+        assert!(waits.is_empty());
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Cancelled
+        );
+        drop(waits);
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}

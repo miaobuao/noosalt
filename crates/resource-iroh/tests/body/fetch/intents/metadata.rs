@@ -9,6 +9,8 @@ use super::*;
 mod invalidated;
 #[path = "metadata/shared.rs"]
 mod shared;
+#[path = "metadata/waits.rs"]
+mod waits;
 
 #[cfg(unix)]
 #[path = "metadata/persistence.rs"]

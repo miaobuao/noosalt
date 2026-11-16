@@ -16,6 +16,7 @@ resource-repository = { path = "crates/resource-repository" }
 resource-service = { path = "crates/resource-service" }
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 tokio = { version = "=1.54.1", features = ["macros"] }
+futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled"] }

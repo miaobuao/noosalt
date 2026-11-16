@@ -12,6 +12,7 @@ resource-crypto.workspace = true
 resource-service.workspace = true
 iroh.workspace = true
 tokio.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 resource-identity.workspace = true
