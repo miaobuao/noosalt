@@ -20,7 +20,8 @@ pub use manifest::{
 pub use manifest::{open_manifest, seal_manifest};
 mod validation;
 pub use validation::{
-    BodyValidationCheckpoint, FileBodyTraversal, FileBodyValidation, ValidatedFileBody,
+    BodyValidationCheckpoint, FileBodyClosureValidation, FileBodyTraversal, FileBodyValidation,
+    ValidatedFileBody, ValidatedFileBodyClosure,
 };
 mod reading;
 mod request;

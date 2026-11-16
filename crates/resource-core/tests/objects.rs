@@ -12,6 +12,9 @@ use zeroize::Zeroizing;
 
 const DOMAIN: AccessDomainId = AccessDomainId::from_bytes([0x22; 32]);
 
+#[path = "objects/closure.rs"]
+mod closure;
+
 struct Entropy(u8);
 impl EntropySource for Entropy {
     fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
@@ -589,13 +592,18 @@ fn enormous_logical_files_validate_shared_subtrees_once_without_materializing_th
     .unwrap();
     assert_eq!(root.descriptor.content_length(), 1_u64 << 61);
     objects.insert(root.object.id(), root.object);
-    let mut validation = FileBodyValidation::new(root.descriptor, &index).unwrap();
+    let mut validation = FileBodyClosureValidation::new(root.descriptor, &index).unwrap();
     let mut supplied = 0;
     while let Some(expected) = validation.next_object() {
         validation.supply(&objects[&expected.object_id]).unwrap();
         supplied += 1;
     }
-    let proof = validation.finish().unwrap();
+    let closure = validation.finish().unwrap();
+    assert_eq!(
+        closure.objects().as_slice(),
+        objects.keys().copied().collect::<Vec<_>>()
+    );
+    let proof = closure.body();
     assert_eq!(supplied, objects.len());
     assert_eq!(proof.validated_contexts(), 12);
     assert_eq!(proof.root().content_length(), 1_u64 << 61);

@@ -20,6 +20,8 @@ use support::*;
 
 #[path = "file_read/checkpoint.rs"]
 mod checkpoint;
+#[path = "file_read/closure.rs"]
+mod closure;
 #[path = "file_read/guards.rs"]
 mod guards;
 

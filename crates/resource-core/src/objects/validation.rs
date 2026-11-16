@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use resource_crypto::{ChunkFingerprint, DomainIndexKey, ObjectBinding};
+use resource_types::ObjectId;
 use resource_types::cipher::CipherObjectV1;
 
 use super::request::ObjectRequest;
@@ -10,6 +11,8 @@ use super::{
 };
 
 mod checkpoint;
+mod closure;
+pub use closure::{FileBodyClosureValidation, ValidatedFileBodyClosure};
 
 /// Private traversal data, never a body proof. Decoding cannot establish that
 /// its frontier came from the root or that claimed contexts were authenticated.
@@ -87,6 +90,10 @@ impl<'a> FileBodyTraversal<'a> {
 
     /// An invalid supply changes no validation state and exposes no bytes.
     pub fn supply(&mut self, object: &CipherObjectV1) -> Result<(), ObjectError> {
+        self.supply_object(object).map(drop)
+    }
+
+    fn supply_object(&mut self, object: &CipherObjectV1) -> Result<ObjectId, ObjectError> {
         self.skip_verified();
         let pending = self
             .state
@@ -105,6 +112,7 @@ impl<'a> FileBodyTraversal<'a> {
                 Some(open_manifest(object, descriptor, ManifestPosition::Root)?.into_node())
             }
         };
+        let id = pending.binding().object_id;
         self.state.verified.insert(pending.context());
         let completed = self.state.pending.pop().unwrap();
         if matches!(completed, ObjectRequest::Root(_)) {
@@ -123,7 +131,7 @@ impl<'a> FileBodyTraversal<'a> {
             }
             Some(ManifestNode::EmptyRoot) | None => {}
         }
-        Ok(())
+        Ok(id)
     }
 
     /// Return only completed traversal data, not deserialized body evidence.
