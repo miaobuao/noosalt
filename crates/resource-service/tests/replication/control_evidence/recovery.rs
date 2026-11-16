@@ -1,7 +1,8 @@
 use resource_core::RecoverySession;
+use resource_core::replication::RecoveryUserControlResponse;
 use resource_crypto::{RecoverySigner, RecoverySigningPurpose};
 use resource_service::ControlEvidence;
-use resource_types::replication::RecoverySessionProof;
+use resource_types::replication::{RecoverySessionProof, RecoveryUserControlRequest};
 
 use super::*;
 
@@ -197,4 +198,132 @@ fn root_original_reads_recheck_connection_and_storage_recovery_barriers() {
             assert_eq!(audit.reads.get(), before);
         }
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn root_heads_and_typed_responses_cover_forked_and_retired_identities_with_zero_extra_io() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let audit = Audit::default();
+    let fault = Rc::new(Cell::new(None));
+    let (mut source, _) = setup_repository(
+        AuditedRepository {
+            inner: FaultRepository {
+                inner: TestRepository::default(),
+                fault: fault.clone(),
+            },
+            audit: audit.clone(),
+        },
+        &[&alice, &bob],
+        0xf0,
+    );
+    let link = connection();
+    let device = DeviceSigningKey::generate(&mut Entropy(0x72)).unwrap();
+    let peer_subject = Subject {
+        user: bob.subject.user,
+        device: device.device_id(),
+    };
+    let next_manager = ManagementSigningKey::generate(
+        resource_types::control::ControlScope::User(bob.subject.user),
+        &mut Entropy(0x71),
+    )
+    .unwrap();
+    let changes = DeviceChanges {
+        enroll: vec![
+            DeviceRegistration::sign(
+                bob.subject.user,
+                EndpointId::from_bytes([0x73; 32]),
+                [0x74; 32],
+                &device,
+            )
+            .unwrap(),
+        ],
+        retire: CanonicalSet::new(vec![bob.device.device_id()]),
+        next_manager: Some(Appointment::new(1, peer_subject, &next_manager).unwrap()),
+    };
+    let a = user_record(&bob, bob.genesis.id(), changes.clone(), 1);
+    let b = user_record(&bob, bob.genesis.id(), changes, 2);
+    for record in [&a, &b] {
+        source
+            .apply_control(
+                ControlTransition::ObserveUser(Box::new(record.clone())),
+                &mut Entropy(0x70),
+            )
+            .unwrap();
+    }
+    let id_a = UserControlId::from_object_id(a.object_id());
+    let id_b = UserControlId::from_object_id(b.object_id());
+    let expected_heads = CanonicalSet::new(vec![id_a, id_b]);
+    let session = recovery(&source, &bob, &link, 0x60);
+
+    let before = audit.reads.get();
+    let commits = audit.commits.get();
+    assert_eq!(
+        source.recovery_user_control_heads(&session, &link),
+        Ok(expected_heads.clone())
+    );
+    assert_eq!(
+        source.recovery_user_control_response(&session, &link, RecoveryUserControlRequest::Heads),
+        Ok(RecoveryUserControlResponse::Heads(expected_heads))
+    );
+    assert_eq!(audit.reads.get(), before);
+
+    for (id, expected) in [
+        (
+            bob.genesis.id(),
+            RecoveryUserControlResponse::Genesis(Box::new(bob.genesis.clone())),
+        ),
+        (id_a, RecoveryUserControlResponse::Control(Box::new(a))),
+        (id_b, RecoveryUserControlResponse::Control(Box::new(b))),
+    ] {
+        assert_eq!(
+            source.recovery_user_control_response(
+                &session,
+                &link,
+                RecoveryUserControlRequest::Original(id),
+            ),
+            Ok(expected)
+        );
+    }
+    assert_eq!(audit.reads.get(), before + 3);
+    for unknown in [
+        alice.genesis.id(),
+        UserControlId::from_object_id(ObjectId::from_bytes([0xff; 32])),
+    ] {
+        assert_eq!(
+            source.recovery_user_control_response(
+                &session,
+                &link,
+                RecoveryUserControlRequest::Original(unknown),
+            ),
+            Ok(RecoveryUserControlResponse::Unavailable)
+        );
+    }
+    assert_eq!(audit.reads.get(), before + 3);
+    assert_eq!(audit.commits.get(), commits);
+
+    let charlie = Actor::new(50);
+    fault.set(Some(Fault::BeforeCommit));
+    assert!(
+        source
+            .apply_control(
+                ControlTransition::InitializeUser {
+                    genesis: Box::new(charlie.genesis.clone()),
+                    expected_user: charlie.subject.user,
+                    expected_profile: IDENTITY_PROFILE,
+                },
+                &mut Entropy(0x75)
+            )
+            .is_err()
+    );
+    assert_eq!(
+        source.recovery_user_control_heads(&session, &link),
+        Err(IntentError::RecoveryRequired)
+    );
+    assert_eq!(
+        source.recovery_user_control_response(&session, &link, RecoveryUserControlRequest::Heads),
+        Err(IntentError::RecoveryRequired)
+    );
+    assert_eq!(audit.reads.get(), before + 3);
 }

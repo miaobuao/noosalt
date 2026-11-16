@@ -3,11 +3,11 @@ import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 
 export { encodeTraces } from '../seal/trace-graph.mjs';
 export const scenarioCount = 2;
-export const actions = ['initial', 'begin', 'finish', 'read', 'invalidate', 'unlock'];
-const counts = [scenarioCount, 1, 11, 4, 6, 1];
+export const actions = ['initial', 'begin', 'finish', 'read', 'invalidate', 'unlock', 'heads'];
+const counts = [scenarioCount, 1, 11, 4, 6, 1, 2];
 
 export function parseGraph(text) {
-  return parseActionGraph(text, ['Begin', 'Finish', 'Read', 'Invalidate', 'Unlock'], 'recovery-session');
+  return parseActionGraph(text, ['Begin', 'Finish', 'Read', 'Invalidate', 'Unlock', 'Heads'], 'recovery-session');
 }
 
 export function replayTraces(graph) {
@@ -39,6 +39,11 @@ export function checkCoverage(traces) {
       has(1, 2, 0, 0, (from) => from[3] === disturbed)),
     staleSessionCannotRead: [2, 3, 4, 5, 6].every((disturbed) =>
       has(1, 3, 0, 0, (from) => from[3] === disturbed)),
+    healthyAndForkedHeadsMatch: has(0, 6, 0, 1, (_, to) => to[8] === 1) &&
+      has(1, 6, 0, 1, (_, to) => to[8] === 2) &&
+      [0, 1].every((scenario) => has(scenario, 6, 1, 0, (_, to) => to[8] === 0)),
+    staleSessionCannotQueryHeads: [2, 3, 4, 5, 6].every((disturbed) =>
+      has(1, 6, 0, 0, (from, to) => from[3] === disturbed && to[8] === 0)),
     unlockDoesNotRevive: has(1, 5, 0, 1, (_, to) => to[2] === 0 && to[1] === 0 && to[6] === 1),
   };
   for (const [name, covered] of Object.entries(coverage)) {

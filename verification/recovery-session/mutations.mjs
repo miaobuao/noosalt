@@ -1,4 +1,4 @@
-const violation = /Action property (OnlyExactRootProofQualifies|EveryFinishConsumesChallenge|OwnOriginalOnly|ReadNeverChangesQualification|InvalidationEndsQualification|OldQualificationNeverRevives) is violated\./;
+const violation = /Action property (OnlyExactRootProofQualifies|EveryFinishConsumesChallenge|OwnOriginalOnly|ReadNeverChangesQualification|HeadsMatchesLiveIdentity|HeadsNeverChangesQualification|InvalidationEndsQualification|OldQualificationNeverRevives) is violated\./;
 
 export const modelMutations = [
   { name: 'accept-substituted-claim', before: 'accepted == Live /\\ kind = 0',
@@ -17,4 +17,8 @@ export const modelMutations = [
     after: "result' = Bit(kind = 0)", violation },
   { name: 'unlock-revives-qualification', before: '/\\ UNCHANGED <<scenario, stage, disturbed>>',
     after: "/\\ disturbed' = 0\n    /\\ UNCHANGED <<scenario, stage>>", violation },
+  { name: 'heads-through-invalidation', before: 'LET ok == Live /\\ kind = 0',
+    after: 'LET ok == kind = 0', violation },
+  { name: 'fork-hides-branch', before: "heads' = (IF ok THEN (IF scenario = 0 THEN 1 ELSE 2) ELSE 0)",
+    after: "heads' = (IF ok THEN 1 ELSE 0)", violation },
 ];

@@ -2,14 +2,19 @@
 
 use std::sync::{Arc, Weak};
 
-use resource_types::EndpointId;
-use resource_types::replication::SessionRole;
+use resource_crypto::{
+    RecoverySigner, RecoverySigningPurpose, SigningDomain, verify_ed25519_signature,
+};
+use resource_types::codec::WireValue;
+use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof, SessionRole};
+use resource_types::{EndpointId, ProtocolProfileId};
 
+use crate::RuleError;
 pub use crate::lifetime::Invalidated as ConnectionClosed;
 use crate::lifetime::{Invalidated, Lifetime};
 
 mod user_control;
-pub use user_control::ReplicaUserControlResponse;
+pub use user_control::{RecoveryUserControlResponse, ReplicaUserControlResponse};
 
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///
@@ -115,6 +120,50 @@ impl AuthenticatedConnection {
 
 #[cfg(test)]
 mod tests;
+
+/// Sign a verifier's recovery challenge only after checking that it binds to
+/// this open, non-loopback connection, expected profile and root signer.
+/// Requires neither a kernel nor a registered device.
+pub fn prove_recovery_session(
+    connection: &AuthenticatedConnection,
+    expected_profile: ProtocolProfileId,
+    challenge: &RecoverySessionChallenge,
+    signer: &impl RecoverySigner,
+) -> Result<RecoverySessionProof, RuleError> {
+    let binding = connection
+        .binding
+        .as_ref()
+        .filter(|binding| binding.is_open())
+        .ok_or(RuleError::StaleGeneration)?;
+    if binding.local == binding.peer {
+        return Err(RuleError::WrongSubject);
+    }
+    if challenge.user != signer.user_id() {
+        return Err(RuleError::WrongSubject);
+    }
+    if challenge.profile != expected_profile
+        || challenge.prover != binding.local
+        || challenge.verifier != binding.peer
+        || challenge.verifier_role != binding.role.peer()
+    {
+        return Err(RuleError::WrongScope);
+    }
+    let body = challenge.to_canonical_bytes();
+    let signature = signer.sign_recovery(RecoverySigningPurpose::SessionAuthentication, &body)?;
+    verify_ed25519_signature(
+        challenge.user.as_bytes(),
+        SigningDomain::RecoveryAuthentication,
+        &body,
+        &signature,
+    )?;
+    if !binding.is_open() {
+        return Err(RuleError::StaleGeneration);
+    }
+    Ok(RecoverySessionProof {
+        challenge: challenge.clone(),
+        signature,
+    })
+}
 
 impl Drop for AuthenticatedConnection {
     fn drop(&mut self) {

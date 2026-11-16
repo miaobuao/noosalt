@@ -1,16 +1,72 @@
-use resource_core::replication::{AuthenticatedConnection, ReplicaUserControlResponse};
+use resource_core::identity::{DeviceChanges, UserGenesis, UserRecovery};
+use resource_core::replication::{
+    AuthenticatedConnection, RecoveryUserControlResponse, ReplicaUserControlResponse,
+};
 use resource_core::repository::Repository;
-use resource_core::{DeviceSession, RecoverySession, RuleError};
+use resource_core::{ControlRecord, DeviceSession, RecoverySession, RuleError};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
-use resource_types::replication::ReplicaUserControlRequest;
-use resource_types::{UserControlId, UserId};
+use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
+use resource_types::{CanonicalSet, UserControlId, UserId};
 
 use super::ResourceSession;
 use crate::control_evidence::ControlEvidenceIndex;
 use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
+fn map_user_original<T>(
+    result: Result<ControlEvidence, IntentError>,
+    genesis: impl FnOnce(Box<UserGenesis>) -> T,
+    control: impl FnOnce(Box<ControlRecord<DeviceChanges>>) -> T,
+    recovery: impl FnOnce(Box<UserRecovery>) -> T,
+    unavailable: T,
+) -> Result<T, IntentError> {
+    match result {
+        Ok(ControlEvidence::UserGenesis(value)) => Ok(genesis(value)),
+        Ok(ControlEvidence::UserControl(value)) => Ok(control(value)),
+        Ok(ControlEvidence::UserRecovery(value)) => Ok(recovery(value)),
+        Ok(_) => Err(IntentError::InvalidSessionState),
+        Err(IntentError::Rule(RuleError::NotAuthorized)) => Ok(unavailable),
+        Err(error) => Err(error),
+    }
+}
+
 impl<R: Repository> ResourceSession<R> {
+    /// Root-qualified own-user heads, including forked branches, from the
+    /// original kernel without repository IO. Storage uncertainty still blocks.
+    pub fn recovery_user_control_heads(
+        &self,
+        session: &RecoverySession,
+        connection: &AuthenticatedConnection,
+    ) -> Result<CanonicalSet<UserControlId>, IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .recovery_user_control_heads(session, connection)?)
+    }
+
+    /// Prepare a typed root-qualified own-user response through the same
+    /// qualification and original-read path. Storage uncertainty blocks output.
+    pub fn recovery_user_control_response(
+        &self,
+        session: &RecoverySession,
+        connection: &AuthenticatedConnection,
+        request: RecoveryUserControlRequest,
+    ) -> Result<RecoveryUserControlResponse, IntentError> {
+        let user = self.kernel()?.check_recovery_session(session, connection)?;
+        match request {
+            RecoveryUserControlRequest::Heads => Ok(RecoveryUserControlResponse::Heads(
+                self.recovery_user_control_heads(session, connection)?,
+            )),
+            RecoveryUserControlRequest::Original(id) => map_user_original(
+                self.recovery_user_control(session, connection, user, id),
+                RecoveryUserControlResponse::Genesis,
+                RecoveryUserControlResponse::Control,
+                RecoveryUserControlResponse::Recovery,
+                RecoveryUserControlResponse::Unavailable,
+            ),
+        }
+    }
+
     /// Root-qualified own-user original through the same committed journal.
     /// The host must recheck before each actual network write.
     pub fn recovery_user_control(
@@ -56,24 +112,13 @@ impl<R: Repository> ResourceSession<R> {
             ReplicaUserControlRequest::Head => Ok(ReplicaUserControlResponse::Head(
                 self.replica_user_control_head(session, connection)?,
             )),
-            ReplicaUserControlRequest::Original(id) => {
-                match self.replica_user_control(session, connection, peer.user, id) {
-                    Ok(ControlEvidence::UserGenesis(value)) => {
-                        Ok(ReplicaUserControlResponse::Genesis(value))
-                    }
-                    Ok(ControlEvidence::UserControl(value)) => {
-                        Ok(ReplicaUserControlResponse::Control(value))
-                    }
-                    Ok(ControlEvidence::UserRecovery(value)) => {
-                        Ok(ReplicaUserControlResponse::Recovery(value))
-                    }
-                    Ok(_) => Err(IntentError::InvalidSessionState),
-                    Err(IntentError::Rule(RuleError::NotAuthorized)) => {
-                        Ok(ReplicaUserControlResponse::Unavailable)
-                    }
-                    Err(error) => Err(error),
-                }
-            }
+            ReplicaUserControlRequest::Original(id) => map_user_original(
+                self.replica_user_control(session, connection, peer.user, id),
+                ReplicaUserControlResponse::Genesis,
+                ReplicaUserControlResponse::Control,
+                ReplicaUserControlResponse::Recovery,
+                ReplicaUserControlResponse::Unavailable,
+            ),
         }
     }
 

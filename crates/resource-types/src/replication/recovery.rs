@@ -1,5 +1,5 @@
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, UserId};
+use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, UserControlId, UserId};
 
 use super::SessionRole;
 
@@ -15,6 +15,10 @@ pub struct RecoverySessionChallenge {
     pub prover: EndpointId,
     pub verifier_role: SessionRole,
     pub challenge: [u8; 32],
+}
+
+impl RecoverySessionChallenge {
+    pub const ENCODED_LEN: usize = 173;
 }
 
 impl WireValue for RecoverySessionChallenge {
@@ -52,6 +56,8 @@ pub struct RecoverySessionProof {
 }
 
 impl RecoverySessionProof {
+    pub const ENCODED_LEN: usize = 242;
+
     pub fn body_bytes(&self) -> Vec<u8> {
         self.challenge.to_canonical_bytes()
     }
@@ -70,5 +76,47 @@ impl WireValue for RecoverySessionProof {
             challenge: RecoverySessionChallenge::from_canonical_bytes(decoder.bytes()?)?,
             signature: Ed25519Signature::decode(decoder)?,
         })
+    }
+}
+
+/// Commands scoped to the root-authenticated user's own control history, never
+/// a caller-supplied user or domain. Decoding does not authenticate a session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryUserControlRequest {
+    Heads,
+    Original(UserControlId),
+}
+
+impl RecoveryUserControlRequest {
+    pub const MAX_ENCODED_LEN: usize = 37;
+}
+
+impl WireValue for RecoveryUserControlRequest {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::Heads => {
+                encoder.unsigned(0);
+                encoder.null();
+            }
+            Self::Original(id) => {
+                encoder.unsigned(1);
+                id.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => {
+                decoder.null()?;
+                Ok(Self::Heads)
+            }
+            1 => Ok(Self::Original(UserControlId::decode(decoder)?)),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
     }
 }

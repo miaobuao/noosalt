@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 
 use resource_core::identity::DeviceChanges;
-use resource_core::replication::AuthenticatedConnection;
+use resource_core::replication::{AuthenticatedConnection, prove_recovery_session};
 use resource_core::*;
 use resource_crypto::{
-    DeviceSigningKey, EntropySource, EntropyUnavailable, RecoverySigner, RecoverySigningPurpose,
+    CryptoError, DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, RecoverySigner,
+    RecoverySigningPurpose,
 };
 use resource_types::replication::{RecoverySessionProof, SessionRole};
 use resource_types::*;
@@ -277,5 +278,176 @@ fn invalid_challenge_inputs_fail_before_entropy() {
         kernel
             .begin_recovery_session(&connection(), PROFILE, alice.user, &mut NoEntropy)
             .is_err()
+    );
+}
+
+struct NoRecoverySignature(UserId);
+impl RecoverySigner for NoRecoverySignature {
+    fn user_id(&self) -> UserId {
+        self.0
+    }
+
+    fn sign_recovery(
+        &self,
+        _: RecoverySigningPurpose,
+        _: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError> {
+        panic!("invalid recovery challenge reached the root signer");
+    }
+}
+
+struct BadRootSigner<'a, S>(&'a S);
+impl<S: RecoverySigner> RecoverySigner for BadRootSigner<'_, S> {
+    fn user_id(&self) -> UserId {
+        self.0.user_id()
+    }
+
+    fn sign_recovery(
+        &self,
+        _: RecoverySigningPurpose,
+        _: &[u8],
+    ) -> Result<Ed25519Signature, CryptoError> {
+        Ok(Ed25519Signature::from_bytes([0; 64]))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn prover_binds_connection_profile_and_root_without_needing_a_kernel_or_enrolled_device() {
+    use resource_core::identity::DeviceRegistration;
+    use resource_crypto::ManagementSigningKey;
+    use resource_types::control::ControlScope;
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let mut kernel = kernel(&alice, 0xf0);
+    let verifier_link = connection();
+    let mut prover_link = AuthenticatedConnection::new(
+        EndpointId::from_bytes([0xa2; 32]),
+        EndpointId::from_bytes([0xa1; 32]),
+        SessionRole::Initiator,
+    );
+    // Retire alice's original device while transferring management to a peer
+    // device so no DeviceSession can be opened locally with alice's old device.
+    let peer_device = DeviceSigningKey::generate(&mut Entropy(0x71)).unwrap();
+    let peer_subject = Subject {
+        user: alice.user,
+        device: peer_device.device_id(),
+    };
+    let next_manager =
+        ManagementSigningKey::generate(ControlScope::User(alice.user), &mut Entropy(0x72)).unwrap();
+    let retire = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![
+                DeviceRegistration::sign(
+                    alice.user,
+                    EndpointId::from_bytes([0x73; 32]),
+                    [0x74; 32],
+                    &peer_device,
+                )
+                .unwrap(),
+            ],
+            retire: CanonicalSet::new(vec![alice.subject().device]),
+            next_manager: Some(Appointment::new(1, peer_subject, &next_manager).unwrap()),
+        },
+        0x75,
+    );
+    let retired_head = kernel.observe_user(&retire).unwrap();
+    assert!(kernel.authenticate(alice.subject(), &alice.device).is_err());
+    let attempt = start(&kernel, &alice, &verifier_link, 0x60);
+    let challenge = attempt.challenge().clone();
+    let proof = prove_recovery_session(&prover_link, PROFILE, &challenge, &alice.root).unwrap();
+    let session = kernel.finish_recovery_session(attempt, &proof).unwrap();
+    assert_eq!(
+        kernel.recovery_user_control_heads(&session, &verifier_link),
+        Ok(CanonicalSet::new(vec![retired_head]))
+    );
+
+    // Every mismatched claim must reject before invoking the root signer.
+    let no_sign = NoRecoverySignature(alice.user);
+    for field in 0..5 {
+        let mut wrong = challenge.clone();
+        let expected = match field {
+            0 => {
+                wrong.profile = ProtocolProfileId::from_bytes([9; 32]);
+                RuleError::WrongScope
+            }
+            1 => {
+                wrong.user = bob.user;
+                RuleError::WrongSubject
+            }
+            2 => {
+                wrong.prover = EndpointId::from_bytes([9; 32]);
+                RuleError::WrongScope
+            }
+            3 => {
+                wrong.verifier = EndpointId::from_bytes([9; 32]);
+                RuleError::WrongScope
+            }
+            _ => {
+                wrong.verifier_role = SessionRole::Initiator;
+                RuleError::WrongScope
+            }
+        };
+        assert_eq!(
+            prove_recovery_session(&prover_link, PROFILE, &wrong, &no_sign),
+            Err(expected)
+        );
+    }
+    let loopback = AuthenticatedConnection::new(
+        EndpointId::from_bytes([1; 32]),
+        EndpointId::from_bytes([1; 32]),
+        SessionRole::Initiator,
+    );
+    assert_eq!(
+        prove_recovery_session(&loopback, PROFILE, &challenge, &no_sign),
+        Err(RuleError::WrongSubject)
+    );
+    assert!(matches!(
+        prove_recovery_session(
+            &prover_link,
+            PROFILE,
+            &challenge,
+            &BadRootSigner(&alice.root)
+        ),
+        Err(RuleError::Crypto(CryptoError::InvalidSignature))
+    ));
+    // Closing the connection during signing fails closed after sign_recovery.
+    struct CloseDuringSign<'a, S> {
+        signer: &'a S,
+        guard: std::cell::RefCell<Option<resource_core::replication::ConnectionCloseGuard>>,
+    }
+    impl<S: RecoverySigner> RecoverySigner for CloseDuringSign<'_, S> {
+        fn user_id(&self) -> UserId {
+            self.signer.user_id()
+        }
+        fn sign_recovery(
+            &self,
+            purpose: RecoverySigningPurpose,
+            body: &[u8],
+        ) -> Result<Ed25519Signature, CryptoError> {
+            drop(self.guard.borrow_mut().take());
+            self.signer.sign_recovery(purpose, body)
+        }
+    }
+    let guard = prover_link.close_on_drop();
+    assert_eq!(
+        prove_recovery_session(
+            &prover_link,
+            PROFILE,
+            &challenge,
+            &CloseDuringSign {
+                signer: &alice.root,
+                guard: std::cell::RefCell::new(Some(guard)),
+            },
+        ),
+        Err(RuleError::StaleGeneration)
+    );
+    prover_link.close();
+    assert_eq!(
+        prove_recovery_session(&prover_link, PROFILE, &challenge, &no_sign),
+        Err(RuleError::StaleGeneration)
     );
 }

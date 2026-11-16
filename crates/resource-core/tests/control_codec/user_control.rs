@@ -1,6 +1,6 @@
 use resource_core::identity::Identity;
-use resource_core::replication::ReplicaUserControlResponse;
-use resource_types::replication::ReplicaUserControlRequest;
+use resource_core::replication::{RecoveryUserControlResponse, ReplicaUserControlResponse};
+use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
 
 use super::*;
 
@@ -140,4 +140,91 @@ fn response_correlation_binds_user_and_id_without_authenticating_claims() {
     );
     assert!(response.matches_request(request, original.user));
     assert!(Identity::initialize(&original, original.user, original.profile).is_err());
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_responses_share_original_encodings_and_reject_empty_heads_or_mismatched_unavailable() {
+    let second = UserControlId::from_object_id(ObjectId::from_bytes([0xfe; 32]));
+    let heads = CanonicalSet::new(vec![reference().control, second]);
+    let [_, genesis, control, recovery, unavailable] = responses();
+    let to_recovery = |value: ReplicaUserControlResponse| match value {
+        ReplicaUserControlResponse::Head(_) => unreachable!(),
+        ReplicaUserControlResponse::Genesis(v) => RecoveryUserControlResponse::Genesis(v),
+        ReplicaUserControlResponse::Control(v) => RecoveryUserControlResponse::Control(v),
+        ReplicaUserControlResponse::Recovery(v) => RecoveryUserControlResponse::Recovery(v),
+        ReplicaUserControlResponse::Unavailable => RecoveryUserControlResponse::Unavailable,
+    };
+    let values = [
+        RecoveryUserControlResponse::Heads(heads.clone()),
+        to_recovery(genesis),
+        to_recovery(control),
+        to_recovery(recovery),
+        to_recovery(unavailable),
+    ];
+    for (tag, value) in values.iter().enumerate() {
+        let mut expected = vec![0x83, 1, tag as u8];
+        match value {
+            RecoveryUserControlResponse::Heads(ids) => {
+                expected.push(0x82);
+                for id in ids.as_slice() {
+                    expected.extend([0x58, 0x20]);
+                    expected.extend(id.object_id().as_bytes());
+                }
+            }
+            RecoveryUserControlResponse::Genesis(original) => {
+                expected.extend(original.to_canonical_bytes());
+            }
+            RecoveryUserControlResponse::Control(original) => {
+                expected.extend(original.to_canonical_bytes());
+            }
+            RecoveryUserControlResponse::Recovery(original) => {
+                expected.extend(original.to_canonical_bytes());
+            }
+            RecoveryUserControlResponse::Unavailable => expected.push(0xf6),
+        }
+        assert_eq!(value.to_canonical_bytes(), expected);
+        assert_eq!(
+            RecoveryUserControlResponse::from_canonical_bytes(&expected),
+            Ok(value.clone())
+        );
+        for end in 0..expected.len() {
+            assert!(RecoveryUserControlResponse::from_canonical_bytes(&expected[..end]).is_err());
+        }
+        for (offset, byte) in [(0, 0x84), (1, 0), (1, 2), (2, 5)] {
+            let mut changed = expected.clone();
+            changed[offset] = byte;
+            assert!(RecoveryUserControlResponse::from_canonical_bytes(&changed).is_err());
+        }
+        expected.push(0);
+        assert_eq!(
+            RecoveryUserControlResponse::from_canonical_bytes(&expected),
+            Err(DecodeError::TrailingData)
+        );
+    }
+    // Empty heads fail decoding and request correlation; Unavailable is invalid for Heads.
+    assert_eq!(
+        RecoveryUserControlResponse::from_canonical_bytes(&[0x83, 1, 0, 0x80]),
+        Err(DecodeError::InvalidValue)
+    );
+    assert!(
+        !RecoveryUserControlResponse::Heads(CanonicalSet::new(vec![]))
+            .matches_request(RecoveryUserControlRequest::Heads, subject().user)
+    );
+    assert!(
+        !RecoveryUserControlResponse::Unavailable
+            .matches_request(RecoveryUserControlRequest::Heads, subject().user)
+    );
+    assert!(
+        RecoveryUserControlResponse::Heads(heads.clone())
+            .matches_request(RecoveryUserControlRequest::Heads, subject().user)
+    );
+    assert!(
+        !RecoveryUserControlResponse::Heads(heads)
+            .matches_request(RecoveryUserControlRequest::Original(second), subject().user)
+    );
+    assert!(
+        RecoveryUserControlResponse::Unavailable
+            .matches_request(RecoveryUserControlRequest::Original(second), subject().user)
+    );
 }

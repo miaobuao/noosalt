@@ -5,7 +5,7 @@ use std::task::{Context, Poll};
 
 use resource_crypto::{EntropySource, SigningDomain, verify_ed25519_signature};
 use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof};
-use resource_types::{ProtocolProfileId, UserControlId, UserId};
+use resource_types::{CanonicalSet, ProtocolProfileId, UserControlId, UserId};
 
 use crate::lifetime::{Invalidated, Lifetime, Revision};
 use crate::replication::{AuthenticatedConnection, ConnectionBinding};
@@ -192,6 +192,17 @@ impl Kernel {
             return Err(RuleError::StaleGeneration);
         }
         Ok(session.guard.user)
+    }
+
+    /// All currently known identity heads, including forked branches.
+    /// Grants neither later output qualification nor control acceptance.
+    pub fn recovery_user_control_heads(
+        &self,
+        session: &RecoverySession,
+        connection: &AuthenticatedConnection,
+    ) -> Result<CanonicalSet<UserControlId>, RuleError> {
+        let user = self.check_recovery_session(session, connection)?;
+        Ok(self.identity(user)?.heads())
     }
 
     /// Recheck before every actual output, including after IO/backpressure.

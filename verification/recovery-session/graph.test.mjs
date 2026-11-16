@@ -11,10 +11,11 @@ const dot = (lines) => ['strict digraph DiskGraph {', 'nodesep=0.35;',
 
 test('recovery graph preserves rejected proofs and repeated reads', () => {
   const traces = replayTraces(parseGraph(dot([...roots(), node('1', '3, 1, 0, 0'),
-    edge('101', '1', 'Read'), edge('1', '1', 'Read')])));
-  assert.equal(traces.length, 4);
+    node('2', '6, 0, 0, 0'), edge('101', '1', 'Read'), edge('1', '1', 'Read'),
+    edge('1', '2', 'Heads')])));
+  assert.equal(traces.length, 5);
   assert.deepEqual(traces.at(-1).map(({ event }) => event),
-    [[0, 1, 0, 0], [3, 1, 0, 0], [3, 1, 0, 0]]);
+    [[0, 1, 0, 0], [3, 1, 0, 0], [6, 0, 0, 0]]);
 });
 
 test('recovery graph rejects unknown inputs, mislabeled edges and missing coverage', () => {

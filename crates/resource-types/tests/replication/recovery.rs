@@ -1,4 +1,7 @@
-use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof};
+use resource_types::replication::{
+    RecoverySessionChallenge, RecoverySessionProof, RecoveryUserControlRequest,
+};
+use resource_types::{ObjectId, UserControlId};
 
 use super::*;
 
@@ -62,4 +65,68 @@ fn recovery_claims_have_independent_strict_schema_one_vectors() {
             Err(DecodeError::TrailingData)
         );
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_user_control_requests_have_fixed_strict_schema_one_vectors() {
+    assert_eq!(
+        RecoverySessionChallenge {
+            profile: ProtocolProfileId::from_bytes([1; 32]),
+            user: UserId::from_bytes([2; 32]),
+            verifier: EndpointId::from_bytes([3; 32]),
+            prover: EndpointId::from_bytes([4; 32]),
+            verifier_role: SessionRole::Initiator,
+            challenge: [5; 32],
+        }
+        .to_canonical_bytes()
+        .len(),
+        RecoverySessionChallenge::ENCODED_LEN
+    );
+    assert_eq!(
+        RecoverySessionProof {
+            challenge: RecoverySessionChallenge {
+                profile: ProtocolProfileId::from_bytes([1; 32]),
+                user: UserId::from_bytes([2; 32]),
+                verifier: EndpointId::from_bytes([3; 32]),
+                prover: EndpointId::from_bytes([4; 32]),
+                verifier_role: SessionRole::Responder,
+                challenge: [5; 32],
+            },
+            signature: Ed25519Signature::from_bytes([6; 64]),
+        }
+        .to_canonical_bytes()
+        .len(),
+        RecoverySessionProof::ENCODED_LEN
+    );
+
+    let heads_bytes = [0x83, 1, 0, 0xf6];
+    strict(&RecoveryUserControlRequest::Heads, &heads_bytes);
+
+    let id = UserControlId::from_object_id(ObjectId::from_bytes([0xab; 32]));
+    let mut original_bytes = vec![0x83, 1, 1, 0x58, 0x20];
+    original_bytes.extend([0xab; 32]);
+    assert_eq!(
+        original_bytes.len(),
+        RecoveryUserControlRequest::MAX_ENCODED_LEN
+    );
+    strict(&RecoveryUserControlRequest::Original(id), &original_bytes);
+
+    for (offset, byte) in [(0, 0x84), (1, 0), (1, 2), (2, 2), (3, 0)] {
+        let mut bad = heads_bytes.to_vec();
+        bad[offset] = byte;
+        assert!(RecoveryUserControlRequest::from_canonical_bytes(&bad).is_err());
+    }
+    let mut overlong = heads_bytes.to_vec();
+    overlong.splice(1..2, [0x18, 1]);
+    assert_eq!(
+        RecoveryUserControlRequest::from_canonical_bytes(&overlong),
+        Err(DecodeError::NonCanonical)
+    );
+    let mut trailing = original_bytes;
+    trailing.push(0);
+    assert_eq!(
+        RecoveryUserControlRequest::from_canonical_bytes(&trailing),
+        Err(DecodeError::TrailingData)
+    );
 }

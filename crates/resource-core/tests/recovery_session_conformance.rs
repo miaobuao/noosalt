@@ -121,6 +121,7 @@ struct Replay {
     disturbed: i64,
     locked: bool,
     result: i64,
+    heads: i64,
     scenario: i64,
 }
 
@@ -149,6 +150,7 @@ impl Replay {
             disturbed: 0,
             locked: false,
             result: -1,
+            heads: 0,
             scenario,
         }
     }
@@ -160,6 +162,7 @@ impl Replay {
     fn apply(&mut self, fixtures: &Fixtures, event: [i64; 4]) {
         assert_eq!(event[2..], [0, 0]);
         let kind = usize::try_from(event[1]).unwrap();
+        self.heads = 0;
         match event[0] {
             1 => {
                 assert_eq!(kind, 0);
@@ -252,6 +255,37 @@ impl Replay {
                 self.locked = false;
                 self.result = 1;
             }
+            6 => {
+                assert!(kind < 2);
+                let other = connection();
+                let link = if kind == 1 {
+                    &other
+                } else {
+                    self.link.as_ref().unwrap_or(&other)
+                };
+                match self
+                    .kernel()
+                    .recovery_user_control_heads(self.session.as_ref().unwrap(), link)
+                {
+                    Ok(heads) => {
+                        if self.scenario == 0 {
+                            assert_eq!(heads.as_slice(), &[fixtures.actors[0].genesis.id()]);
+                        } else {
+                            let expected = CanonicalSet::new(vec![
+                                UserControlId::from_object_id(fixtures.controls[0].object_id()),
+                                UserControlId::from_object_id(fixtures.controls[1].object_id()),
+                            ]);
+                            assert_eq!(heads, expected);
+                        }
+                        self.heads = i64::try_from(heads.as_slice().len()).unwrap();
+                        self.result = 1;
+                    }
+                    Err(_) => {
+                        self.heads = 0;
+                        self.result = 0;
+                    }
+                }
+            }
             _ => panic!("unknown recovery-session action"),
         }
     }
@@ -276,7 +310,7 @@ impl Replay {
             self.scenario,
             i64::from(expired),
             self.result,
-            0,
+            self.heads,
             0,
             0,
         ]
