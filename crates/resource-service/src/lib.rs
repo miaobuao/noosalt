@@ -1,6 +1,7 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
+mod control_evidence;
 mod control_work;
 mod crypto_ready;
 mod domain_index;
@@ -30,6 +31,7 @@ mod startup;
 mod store;
 mod work;
 
+pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
 pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
 pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};

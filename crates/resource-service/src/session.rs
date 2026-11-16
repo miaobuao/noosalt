@@ -10,6 +10,7 @@ use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::seal::HistorySealIndex;
 use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
+use crate::control_evidence::ControlEvidenceIndex;
 use crate::control_work::DomainControlWorkIndex;
 use crate::fetch::FetchChanges;
 use crate::journal::{
@@ -24,6 +25,7 @@ use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 
 mod body_work;
+mod control_evidence;
 mod control_work;
 mod domain_index;
 mod editing;
@@ -49,6 +51,7 @@ pub struct ResourceSession<R: Repository> {
     work: WorkIndex,
     user_setup: UserSetupState,
     control_work: DomainControlWorkIndex,
+    control_evidence: ControlEvidenceIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
     recovery_request: Option<Arc<()>>,
@@ -183,6 +186,7 @@ impl<R: Repository> ResourceSession<R> {
             work: WorkIndex::default(),
             user_setup: UserSetupState::default(),
             control_work: DomainControlWorkIndex::default(),
+            control_evidence: ControlEvidenceIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
             recovery_request: None,
@@ -393,9 +397,10 @@ impl<R: Repository> ResourceSession<R> {
             .count
             .checked_add(1)
             .ok_or(RepositoryError::CounterExhausted)?;
+        let entry_id = entry.id();
         let frontier = SessionFrontier {
             count,
-            tail: Some(entry.id()),
+            tail: Some(entry_id),
             checkpoint: pending.checkpoint.clone(),
         };
         let revision = RecordRevision::from_u64(count).ok_or(IntentError::InvalidSessionState)?;
@@ -425,6 +430,7 @@ impl<R: Repository> ResourceSession<R> {
         self.store.commit(writes)?;
         self.user_setup
             .observe_local_initialization(&entry, &self.store)?;
+        self.control_evidence.observe(count, entry_id, &entry.event);
         self.frontier = frontier;
         self.pending = None;
         self.blocked = false;
@@ -456,6 +462,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut work = WorkIndex::default();
         let mut user_setup = UserSetupState::default();
         let mut control_work = DomainControlWorkIndex::default();
+        let mut control_evidence = ControlEvidenceIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
@@ -482,10 +489,12 @@ impl<R: Repository> ResourceSession<R> {
             // Later metadata may need this immutable material. Confirm its
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;
+            let entry_id = entry.id();
+            control_evidence.observe(sequence, entry_id, &entry.event);
             retention_events = retention_events
                 .checked_add(u64::from(entry.event.has_retention_effect()))
                 .ok_or(RepositoryError::CounterExhausted)?;
-            previous = Some(entry.id());
+            previous = Some(entry_id);
             effects.extend(entry.effects);
         }
         if previous != frontier.tail {
@@ -536,6 +545,7 @@ impl<R: Repository> ResourceSession<R> {
         self.work = work;
         self.user_setup = user_setup;
         self.control_work = control_work;
+        self.control_evidence = control_evidence;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)

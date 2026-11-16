@@ -9,7 +9,7 @@ use resource_core::{
 };
 use resource_crypto::{CryptoError, DeviceSigner, DeviceSigningKey, ManagementSigningKey};
 use resource_service::FileWriteIntent;
-use resource_service::{IntentError, ResourceSession};
+use resource_service::{ControlEvidence, ControlEvidenceKey, IntentError, ResourceSession};
 use resource_types::codec::{Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::local::{LocalRecordBinding, LocalRecordPurpose};
@@ -221,6 +221,11 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
         },
         3,
     );
+    let original = ControlEvidence::UserControl(Box::new(retire.clone()));
+    let original_key = ControlEvidenceKey::User(
+        bob.subject.user,
+        UserControlId::from_object_id(retire.object_id()),
+    );
     session
         .apply_control(
             ControlTransition::ObserveUser(Box::new(retire)),
@@ -229,6 +234,10 @@ fn seal_validation_closure_replays_before_retirement_without_restoring_the_histo
         .unwrap();
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let session = reopen(session, 0x90);
+    assert_eq!(
+        session.local_control_evidence(original_key),
+        Ok(Some(original))
+    );
     let kernel = session.kernel().unwrap();
     assert_eq!(kernel.control_checkpoint(), checkpoint);
     assert!(matches!(
@@ -337,6 +346,8 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         &alice.root,
     )
     .unwrap();
+    let user_original = ControlEvidence::UserRecovery(Box::new(recovery.clone()));
+    let user_key = ControlEvidenceKey::User(subject.user, recovery.id());
     session
         .apply_control(
             ControlTransition::RecoverUser(Box::new(recovery)),
@@ -345,6 +356,10 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         .unwrap();
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let mut session = reopen(session, 0xa0);
+    assert_eq!(
+        session.local_control_evidence(user_key),
+        Ok(Some(user_original))
+    );
     let kernel = session.kernel().unwrap();
     assert_eq!(kernel.control_checkpoint(), checkpoint);
     assert_eq!(
@@ -383,6 +398,8 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         &alice.root,
     )
     .unwrap();
+    let domain_original = ControlEvidence::DomainRecovery(Box::new(recovery.clone()));
+    let domain_key = ControlEvidenceKey::Domain(DOMAIN, recovery.id());
     session
         .apply_control(
             ControlTransition::RecoverDomain(Box::new(recovery)),
@@ -390,6 +407,10 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         )
         .unwrap();
     let session = reopen(session, 0xb0);
+    assert_eq!(
+        session.local_control_evidence(domain_key),
+        Ok(Some(domain_original))
+    );
     let kernel = session.kernel().unwrap();
     let caller = kernel.authenticate(subject, &device).unwrap();
     assert!(kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).is_ok());
@@ -433,11 +454,24 @@ fn control_and_recovery_forks_survive_restarts_without_an_arrival_winner() {
         2,
     );
     let selected = DomainControlId::from_object_id(left.object_id());
+    let originals = [left.clone(), right.clone()];
     let mut entropy = Entropy(0x60);
     apply_domain(&mut session, left, vec![], &mut entropy);
     apply_domain(&mut session, right, vec![], &mut entropy);
     let checkpoint = session.kernel().unwrap().control_checkpoint();
     let mut session = reopen(session, 0x90);
+    for original in &originals {
+        let key = ControlEvidenceKey::Domain(
+            DOMAIN,
+            DomainControlId::from_object_id(original.object_id()),
+        );
+        assert_eq!(
+            session.local_control_evidence(key),
+            Ok(Some(ControlEvidence::DomainControl(Box::new(
+                original.clone()
+            ))))
+        );
+    }
     let kernel = session.kernel().unwrap();
     assert_eq!(kernel.control_checkpoint(), checkpoint);
     assert_eq!(
@@ -563,6 +597,11 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
             2,
         );
         let before = repository.records.borrow().len();
+        let evidence_key = ControlEvidenceKey::Domain(
+            DOMAIN,
+            DomainControlId::from_object_id(removal.object_id()),
+        );
+        let original = ControlEvidence::DomainControl(Box::new(removal.clone()));
         fault.set(Some(if committed {
             Fault::AfterCommit
         } else {
@@ -587,6 +626,15 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
             session.kernel(),
             Err(IntentError::RecoveryRequired)
         ));
+        for key in [
+            evidence_key,
+            ControlEvidenceKey::User(alice.subject.user, alice.genesis.id()),
+        ] {
+            assert_eq!(
+                session.local_control_evidence(key),
+                Err(IntentError::RecoveryRequired)
+            );
+        }
         assert_eq!(
             service.observe(&session, &caller, operation),
             Err(IntentError::RecoveryRequired)
@@ -601,6 +649,10 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
             Err(IntentError::RecoveryRequired)
         ));
         session.recover(&mut entropy).unwrap();
+        assert_eq!(
+            session.local_control_evidence(evidence_key),
+            Ok(Some(original.clone()))
+        );
         assert_eq!(repository.records.borrow().len(), before + 1);
         assert_eq!(
             session.commit_admission(old_admission, &mut Entropy(0x51)),
@@ -619,6 +671,10 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
             .unwrap();
         assert_eq!(session.kernel().unwrap().control_checkpoint(), checkpoint);
         let session = reopen(session, 0xb0);
+        assert_eq!(
+            session.local_control_evidence(evidence_key),
+            Ok(Some(original))
+        );
         let caller = bob.caller(session.kernel().unwrap());
         assert_eq!(
             service.observe(&session, &caller, operation),
