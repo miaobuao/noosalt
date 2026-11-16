@@ -11,9 +11,11 @@ use crate::{IntentError, ResourceSession};
 mod checkpoint;
 mod closure;
 mod guard;
+mod recovery;
 pub use checkpoint::FileReadCheckpoint;
 pub use closure::{FileBodyCheck, ValidatedFileContentClosure};
 pub(crate) use guard::FileReadGuard;
+pub use recovery::{FilePhaseRecoveryMaterial, ValidatedFileRecoveryMaterial};
 
 /// One exact version and byte interval, guarded by current qualification and a
 /// runtime collection lease. Finish, cancel or suspend explicitly; dropping it

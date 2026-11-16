@@ -8,8 +8,10 @@ EXTENDS Integers, FiniteSets
  authentication is abstracted to its tested result. Reads can fail or return
  corrupted bytes; retries do not advance. A competing genesis invalidates read
  qualification without releasing the lease. One recovery invalidates both.
- Body finish needs current-version access; content finish also needs disclosure
- of its old ancestor. Finish/cancel consume their check; drop only queues
+ Body finish needs current-version access; content/material finish also needs
+ disclosure of its old ancestor. Original committed key material is available;
+ protected-store errors are covered by service regressions, not this model.
+ Finish/cancel consume their check; drop only queues
  original-owner cleanup. No resume, upload, receipt, arbitrary metadata DAG,
  control/identity/material closure, physical durability or arbitrary
  DAG/concurrent Rust execution is proved. Returned evidence records past
@@ -49,7 +51,7 @@ Step(mode) == /\ owned /\ mode \in 0..2
     /\ UNCHANGED <<scenario, owned, tracked, pending, status, proof, issued>>
     /\ observation' = Projection'
 
-Finish(mode) == /\ owned /\ mode \in 0..1
+Finish(mode) == /\ owned /\ mode \in 0..2
     /\ LET accepted == Qualified /\ Complete /\ (mode = 0 \/ scenario # 3)
        IN /\ proof' = IF accepted THEN Mask ELSE 0
           /\ issued' = IF accepted THEN status ELSE -1
@@ -94,7 +96,7 @@ Recover == /\ status # 2 /\ status' = 2 /\ tracked' = FALSE /\ pending' = FALSE
     /\ UNCHANGED <<scenario, owned, position, expectedPosition, proof, issued>>
     /\ observation' = Projection'
 
-Next == (\E mode \in 0..2 : Step(mode)) \/ (\E mode \in 0..1 : Finish(mode))
+Next == (\E mode \in 0..2 : Step(mode)) \/ (\E mode \in 0..2 : Finish(mode))
         \/ Cancel \/ Drop \/ Reap \/ Revoke \/ Recover
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reap) /\ WF_vars(Step(0))
 TypeOK == /\ scenario \in 0..3 /\ owned \in BOOLEAN /\ position \in 0..Count

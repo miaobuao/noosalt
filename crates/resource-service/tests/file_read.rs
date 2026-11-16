@@ -24,6 +24,8 @@ mod checkpoint;
 mod closure;
 #[path = "file_read/guards.rs"]
 mod guards;
+#[path = "file_read/recovery.rs"]
+mod recovery;
 
 fn grant_history(
     session: &mut ResourceSession<impl Repository>,

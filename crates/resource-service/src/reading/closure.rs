@@ -124,22 +124,30 @@ impl<R: Repository> ResourceSession<R> {
         check: FileBodyCheck<'_>,
     ) -> Result<ValidatedFileContentClosure, IntentError> {
         self.finish_file_body_check_with(objects, caller, check, |session, version, body| {
-            let facts = session
-                .kernel()?
-                .read_file_version_facts(version)?
-                .into_iter()
-                .map(|fact| fact.original().clone())
-                .collect();
-            Ok(ValidatedFileContentClosure {
-                target: version.target(),
-                version: version.version(),
-                facts,
-                body,
-            })
+            session.file_content_closure(version, body)
         })
     }
 
-    fn finish_file_body_check_with<T>(
+    pub(super) fn file_content_closure(
+        &self,
+        version: &FileReadHandle,
+        body: ValidatedFileBodyClosure,
+    ) -> Result<ValidatedFileContentClosure, IntentError> {
+        let facts = self
+            .kernel()?
+            .read_file_version_facts(version)?
+            .into_iter()
+            .map(|fact| fact.original().clone())
+            .collect();
+        Ok(ValidatedFileContentClosure {
+            target: version.target(),
+            version: version.version(),
+            facts,
+            body,
+        })
+    }
+
+    pub(super) fn finish_file_body_check_with<T>(
         &mut self,
         objects: &impl ObjectRepository,
         caller: &Caller,

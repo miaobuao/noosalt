@@ -14,7 +14,7 @@ test('body-check traces preserve rejected reads and loops in every scenario', ()
 });
 
 test('body-check parser rejects unknown payloads, label mismatch and vacuous coverage', () => {
-  for (const [event, action] of [['1, 3, 0, 0', 'Step'], ['2, 2, 0, 0', 'Finish'], ['7, 0, 1, 0', 'Recover']]) {
+  for (const [event, action] of [['1, 3, 0, 0', 'Step'], ['2, 3, 0, 0', 'Finish'], ['7, 0, 1, 0', 'Recover']]) {
     assert.throws(() => replayTraces(parseGraph(dot([...roots, node('4', event), edge('0', '4', action)]))), /payload/);
   }
   assert.throws(() => parseGraph(dot([...roots, node('4', '4, 0, 0, 0'), edge('0', '4', 'Cancel')])), /label\/action mismatch/);

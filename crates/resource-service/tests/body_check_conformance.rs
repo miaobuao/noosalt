@@ -8,7 +8,9 @@ use resource_core::objects::{
 use resource_core::repository::RepositoryError;
 use resource_core::{Caller, FileReadRequest};
 use resource_crypto::{DomainIndexKey, ObjectKey};
-use resource_service::{FileBodyCheck, ResourceSession, ValidatedFileContentClosure};
+use resource_service::{
+    FileBodyCheck, ResourceSession, ValidatedFileContentClosure, ValidatedFileRecoveryMaterial,
+};
 use resource_types::{FactId, ObjectId, ResourceRef};
 
 #[path = "support/file_body.rs"]
@@ -132,6 +134,10 @@ impl Fixtures {
             facts.push(version.original().clone());
             let version = version.id();
             facts.sort_by_key(|original| original.id());
+            let caller = actor.caller(session.kernel().unwrap());
+            session
+                .cache_current_domain_index_key(&caller, DOMAIN, &actor.receiving, &mut entropy)
+                .unwrap();
             let snapshot = TestRepository::default();
             *snapshot.records.borrow_mut() = repository.records.borrow().clone();
             let replacement = file_body::body(&[], &mut entropy);
@@ -165,6 +171,7 @@ impl Fixtures {
 enum Evidence {
     Body(ValidatedFileBodyClosure),
     Content(ValidatedFileContentClosure),
+    Material(ValidatedFileRecoveryMaterial),
 }
 
 impl Evidence {
@@ -172,6 +179,7 @@ impl Evidence {
         match self {
             Self::Body(body) => body,
             Self::Content(content) => content.body(),
+            Self::Material(material) => material.content().body(),
         }
     }
 }
@@ -305,24 +313,49 @@ impl<'a> Replay<'a> {
                     self.session
                         .finish_file_body_check(&self.objects, &self.caller, check)
                         .map(Evidence::Body)
-                } else {
+                } else if kind == 1 {
                     self.session
                         .finish_file_content_check(&self.objects, &self.caller, check)
-                        .map(|content| {
-                            assert_eq!(content.version(), scenario.version);
-                            assert_eq!(
-                                content.target(),
-                                ResourceRef {
-                                    domain: DOMAIN,
-                                    resource: RESOURCE,
-                                }
-                            );
-                            assert_eq!(content.facts(), scenario.facts);
-                            Evidence::Content(content)
-                        })
+                        .map(Evidence::Content)
+                } else {
+                    self.session
+                        .finish_file_recovery_material_check(&self.objects, &self.caller, check)
+                        .map(Evidence::Material)
                 };
                 self.result = i64::from(result.is_ok());
                 if let Ok(proof) = result {
+                    let content = match &proof {
+                        Evidence::Body(_) => None,
+                        Evidence::Content(content) => Some(content),
+                        Evidence::Material(material) => {
+                            assert_eq!(material.index().expose_secret(), index().expose_secret());
+                            // These bounded fixtures use one source in every
+                            // accepted closure; rotations are tested separately.
+                            assert_eq!(material.phases().len(), 1);
+                            for original in material.content().facts() {
+                                let phase = &material.phases()[0];
+                                let opened = resource_core::files::OpenedResourceFact::open(
+                                    original.clone(),
+                                    phase.binding(),
+                                    phase.secret(),
+                                )
+                                .unwrap();
+                                assert_eq!(opened.original(), original);
+                            }
+                            Some(material.content())
+                        }
+                    };
+                    if let Some(content) = content {
+                        assert_eq!(content.version(), scenario.version);
+                        assert_eq!(
+                            content.target(),
+                            ResourceRef {
+                                domain: DOMAIN,
+                                resource: RESOURCE,
+                            }
+                        );
+                        assert_eq!(content.facts(), scenario.facts);
+                    }
                     let body = proof.body();
                     assert_eq!(
                         body.body().root().binding(),
