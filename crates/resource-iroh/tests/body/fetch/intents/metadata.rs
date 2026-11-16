@@ -6,6 +6,8 @@ use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataScope};
 
 use super::*;
 
+#[path = "metadata/backoff.rs"]
+mod backoff;
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
 #[path = "metadata/shared.rs"]
