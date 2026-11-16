@@ -74,10 +74,32 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     kernel.retain_history_candidate(&other).unwrap();
 
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
+    assert_eq!(kernel.read_file_version_facts(&reader).unwrap(), [&first]);
+    let left = file(&kernel, &alice, vec![second.id()], 9);
+    let right = file(&kernel, &alice, vec![second.id()], 10);
+    for fact in [&left, &right] {
+        kernel.retain_history_candidate(fact).unwrap();
+    }
+    let merged = file(&kernel, &alice, vec![left.id(), right.id()], 11);
+    kernel.retain_history_candidate(&merged).unwrap();
+    let merged_reader = kernel
+        .open_file_read(
+            &caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: merged.id(),
+                proofs: &[],
+            },
+        )
+        .unwrap();
+    let closure = kernel.read_file_version_facts(&merged_reader).unwrap();
+    let mut expected = vec![&first, &second, &left, &right, &merged];
+    expected.sort_by_key(|fact| fact.id());
+    assert_eq!(closure, expected);
     let latest = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(
         kernel.file_history(&latest).unwrap().current(),
-        Some(second.id())
+        Some(merged.id())
     );
 
     let competing = file(&kernel, &alice, vec![], 7);
@@ -88,6 +110,10 @@ fn selected_versions_survive_duplicates_successors_and_unrelated_genesis_not_bin
     kernel.retain_history_candidate(&competing).unwrap();
     assert_eq!(
         kernel.read_file_version(&reader),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(
+        kernel.read_file_version_facts(&merged_reader),
         Err(RuleError::StaleGeneration)
     );
     assert!(matches!(
@@ -219,6 +245,10 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
     ));
     kernel.lock().unwrap();
     assert_eq!(kernel.read_file_version(&reader), Err(RuleError::Locked));
+    assert_eq!(
+        kernel.read_file_version_facts(&reader),
+        Err(RuleError::Locked)
+    );
     kernel.unlock(alice.subject(), &alice.device).unwrap();
     assert_eq!(
         kernel.read_file_version(&reader),
@@ -272,6 +302,7 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
         )
         .unwrap();
     assert_eq!(kernel.read_file_version(&reader), Ok(file_version(&first)));
+    assert_eq!(kernel.read_file_version_facts(&reader).unwrap(), [&first]);
     kernel.retain_history_candidate(&competing).unwrap();
     assert!(kernel.read_file_version(&reader).is_ok());
     assert!(matches!(
@@ -285,4 +316,40 @@ fn a_sealed_binding_can_be_reopened_after_late_genesis_without_serving_the_compe
         ),
         Err(RuleError::ClosedPhase)
     ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn exporting_a_sealed_version_includes_its_verified_ancestors() {
+    let alice = Actor::new(10);
+    let (mut kernel, manager) = setup(&[&alice]);
+    let first = file(&kernel, &alice, vec![], 1);
+    kernel.retain_history_candidate(&first).unwrap();
+    let second = file(&kernel, &alice, vec![first.id()], 2);
+    kernel.retain_history_candidate(&second).unwrap();
+    let ids = vec![first.id(), second.id()];
+    let index = seal_index(&kernel, DOMAIN, ids.clone());
+    let seal = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::Seal,
+        ids,
+        1,
+    );
+    apply_sealed_domain(&mut kernel, &seal, &index);
+    let reader = kernel
+        .open_file_read(
+            &alice.caller(&kernel),
+            resource_core::FileReadRequest {
+                target: target(),
+                version: second.id(),
+                proofs: &[],
+            },
+        )
+        .unwrap();
+    let mut expected = vec![&first, &second];
+    expected.sort_by_key(|fact| fact.id());
+    assert_eq!(kernel.read_file_version_facts(&reader).unwrap(), expected);
 }

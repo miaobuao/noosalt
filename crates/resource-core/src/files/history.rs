@@ -178,7 +178,7 @@ impl ResourceHistory {
         }
     }
 
-    pub(super) fn causal_past(
+    pub(crate) fn causal_past(
         &self,
         parents: &CanonicalSet<FactId>,
     ) -> Result<BTreeSet<FactId>, RuleError> {

@@ -1,7 +1,7 @@
 use resource_crypto::{DeviceSigner, EntropySource, PhaseSecret};
 use resource_types::fact::FactContextV1;
 use resource_types::seal::ResourceSealProof;
-use resource_types::{DomainControlId, FactId, ResourceKind, ResourceRef};
+use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceKind, ResourceRef};
 
 use crate::files::{
     FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceHistoryBasis,
@@ -139,6 +139,33 @@ impl Kernel {
             return Err(RuleError::WrongResourceKind);
         };
         Ok(version)
+    }
+
+    /// Exact selected version and all its content-fact ancestors, once each,
+    /// in canonical fact-ID order. Every source must be currently disclosable;
+    /// failure returns no partial closure. Unrelated versions are not visited.
+    ///
+    /// These signed originals are not a runtime capability or a complete
+    /// recovery bundle: control, identity, key material and body objects are
+    /// separate dependencies. Recheck qualification before subsequent output.
+    pub fn read_file_version_facts(
+        &self,
+        handle: &FileReadHandle,
+    ) -> Result<Vec<&OpenedResourceFact>, RuleError> {
+        self.read_file_version(handle)?;
+        let authority = self.authority(handle.read.domain)?;
+        // Qualification may stop at a verified seal. Original export must
+        // include those ancestors too, through the existing complete DAG walk.
+        let ids = self
+            .files
+            .causal_past(&CanonicalSet::new(vec![handle.version]))?;
+        let mut facts = Vec::with_capacity(ids.len());
+        for id in ids {
+            let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
+            authority.can_disclose_source(handle.read.caller.user, fact.body().policy)?;
+            facts.push(fact);
+        }
+        Ok(facts)
     }
 
     /// Restored workflow data has no generations. Reauthorize the exact fixed

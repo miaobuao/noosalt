@@ -131,6 +131,11 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         kernel.read_file_version(&version),
         Ok(file_version(&latest))
     );
+    // Reading a new version's bytes does not disclose its old signed parents.
+    assert_eq!(
+        kernel.read_file_version_facts(&version),
+        Err(RuleError::NotAuthorized)
+    );
     let unrelated = kernel
         .open_file_read(
             &bob_caller,
@@ -142,6 +147,10 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         )
         .unwrap();
     assert!(kernel.read_file_version(&unrelated).is_ok());
+    assert_eq!(
+        kernel.read_file_version_facts(&unrelated).unwrap(),
+        [&fresh]
+    );
     let grant = prepare(&kernel, &alice, &bob, policy, &secret);
     let record = ControlRecord::sign(
         request(&kernel, &alice, grant),
@@ -183,6 +192,19 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         kernel.file_history(&reader).unwrap().versions(),
         &[old[0].id(), latest.id()]
     );
+    let version = kernel
+        .open_file_read(
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(RESOURCE),
+                version: latest.id(),
+                proofs: &[],
+            },
+        )
+        .unwrap();
+    let mut expected = vec![&old[0], &latest];
+    expected.sort_by_key(|fact| fact.id());
+    assert_eq!(kernel.read_file_version_facts(&version).unwrap(), expected);
     let directory = kernel
         .open_read(&bob_caller, DOMAIN, DIRECTORY, &[])
         .unwrap();

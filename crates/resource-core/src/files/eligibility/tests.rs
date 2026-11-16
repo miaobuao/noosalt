@@ -17,6 +17,12 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
         selected = retain(&mut history, &template, ordinal, 0, &[root], Some(root));
     }
     assert_eq!(history.fact_count(), 10_001);
+    assert_eq!(
+        history
+            .causal_past(&resource_types::CanonicalSet::new(vec![selected]))
+            .unwrap(),
+        BTreeSet::from([root, selected])
+    );
     let sealed = BTreeSet::from([root]);
     let policies = BTreeSet::from([policy(0)]);
     let evidence = TestSealBasis::new(
@@ -61,6 +67,33 @@ fn known_version_qualification_checks_two_facts_not_ten_thousand_unrelated_versi
     );
     assert_eq!(history.eligibility_visits.get(), 1);
     assert_eq!(author_visits.get(), 0);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn full_causal_export_handles_deep_shared_ancestry_without_recursion() {
+    let mut history = ResourceHistory::default();
+    let template = template();
+    let root = retain(&mut history, &template, 0, 0, &[], None);
+    let mut tip = root;
+    let mut expected = BTreeSet::from([root]);
+    for ordinal in 1..=10_000 {
+        tip = retain(
+            &mut history,
+            &template,
+            ordinal,
+            0,
+            &[root, tip],
+            Some(root),
+        );
+        expected.insert(tip);
+    }
+    assert_eq!(
+        history
+            .causal_past(&resource_types::CanonicalSet::new(vec![tip]))
+            .unwrap(),
+        expected
+    );
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
