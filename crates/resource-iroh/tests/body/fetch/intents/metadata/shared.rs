@@ -272,18 +272,160 @@ async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releas
         assert_eq!(mixed.cancel(other), 2);
         assert!(mixed.is_empty());
         assert!(mixed.next().await.is_none());
+        for before_poll in [true, false] {
+            let mut delayed = FileFetchWaits::new();
+            let mut timers = Vec::new();
+            for connection in &connections {
+                let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+                timers.push(timer);
+                delayed.resume_after(begin(FETCH, connection).unwrap(), async move {
+                    wake.await.unwrap();
+                });
+                assert!(begin(FETCH, connection).is_none());
+            }
+            assert_eq!(delayed.len(), 2);
+            if before_poll {
+                assert_eq!(delayed.cancel_connection(&connections[0]), 1);
+                assert!(timers.remove(0).is_closed());
+                let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+                timers.insert(0, timer);
+                delayed.resume_after(begin(FETCH, &connections[0]).unwrap(), async move {
+                    wake.await.unwrap();
+                });
+            }
+            // A paused pair blocks neither another wish nor a replacement
+            // connection's independently completed timer.
+            delayed.resume(begin(other, &connections[0]).unwrap());
+            let ready = delayed.next().await.unwrap();
+            assert_eq!(ready.id, other);
+            drop(ready.into_result().unwrap());
+            let wakes = Arc::<Wakes>::default();
+            let waker = Waker::from(wakes.clone());
+            if !before_poll {
+                assert!(
+                    pin!(delayed.next())
+                        .as_mut()
+                        .poll(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            let first = timers.remove(0);
+            let before = wakes.count();
+            timers.pop().unwrap().send(()).unwrap();
+            if !before_poll {
+                assert!(wakes.count() > before);
+            }
+            let ready = delayed.next().await.unwrap();
+            assert_eq!(ready.id, FETCH);
+            assert!(std::ptr::eq(ready.connection(), &*connections[1]));
+            drop(ready.into_result().unwrap());
+            assert!(begin(FETCH, &connections[0]).is_none());
+            drop(begin(FETCH, &connections[1]).unwrap());
+            assert_eq!(delayed.len(), 1);
+            assert_eq!(delayed.cancel_connection(&connections[1]), 0);
+            assert_eq!(delayed.cancel(FETCH), 1);
+            assert!(first.is_closed());
+            assert!(delayed.is_empty());
+            assert!(delayed.next().await.is_none());
+            drop(begin(FETCH, &connections[0]).unwrap());
+        }
         let retry = begin(FETCH, &connections[0]).unwrap();
         let observed = Arc::downgrade(&connections[0]);
         drop(attempts);
         drop(connections);
         assert!(observed.upgrade().is_some());
-        waits.resume(retry);
+        let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+        waits.resume_after(retry, async move {
+            wake.await.unwrap();
+        });
         drop(waits);
+        assert!(timer.is_closed());
         assert!(observed.upgrade().is_none());
         drop(remotes);
         for watcher in watchers {
             watcher.await.unwrap();
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delayed_attempt_wakeup_cannot_restore_a_cancelled_wish_or_locked_session() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let handle = local(&receiver, &pair.actors[1]);
+        let scope = scope(
+            file(sender.kernel().unwrap(), &pair.actors[0], vec![], 1).id(),
+            ReplicaBodySelection::Full,
+        );
+        let other = FileFetchId::from_bytes([0x98; 32]);
+        for id in [FETCH, other] {
+            request(&mut receiver, &handle, id, &scope);
+        }
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let connection = Arc::new(b);
+        let attempts = FileFetchAttempts::new(&handle);
+        let key = index();
+        let mut waits = FileFetchWaits::new();
+        let mut objects = Objects::default();
+        for id in [FETCH, other] {
+            let attempt = attempts
+                .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .unwrap();
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            waits.resume_after(attempt, async move {
+                wake.await.unwrap();
+            });
+            assert!(
+                pin!(waits.next())
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            if id == FETCH {
+                receiver
+                    .cancel_file_fetch(&handle, id, &mut Entropy(0x7d))
+                    .unwrap();
+            } else {
+                receiver.lock().unwrap();
+            }
+            timer.send(()).unwrap();
+            let mut attempt = waits.next().await.unwrap().into_result().unwrap();
+            let result = attempt.advance(&mut receiver, &mut objects, &[], &mut NoEntropy);
+            if id == FETCH {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Service(IntentError::InvalidFileFetch))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(TransportError::Service(IntentError::Rule(
+                        RuleError::Locked
+                    )))
+                ));
+            }
+            drop(attempt);
+            assert!(waits.is_empty());
+        }
+        assert_eq!(
+            (objects.recoveries, objects.reads.get(), objects.bytes.len()),
+            (0, 0, 0)
+        );
+        drop((waits, attempts, connection, a));
+        wa.await.unwrap();
+        wb.await.unwrap();
     })
     .await;
 }

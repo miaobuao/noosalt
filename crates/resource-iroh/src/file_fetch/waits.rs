@@ -15,11 +15,11 @@ use super::FileFetchAttempt;
 type Outcome<'a> = Result<FileFetchAttempt<'a, 'a>, TransportError>;
 
 #[cfg(not(target_arch = "wasm32"))]
-type NetworkWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + Send + 'a>>;
+type OwnerWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
-type NetworkWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + 'a>>;
+type OwnerWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + 'a>>;
 
-/// One ready owner or completed network wait, identified even when a wait
+/// One ready owner or completed wait, identified even when a wait
 /// failed and consumed the attempt. The connection identifies its exact source
 /// instance; it grants no current qualification. Owners need ordinary advancement.
 #[must_use = "advance the returned attempt or handle its failure"]
@@ -43,7 +43,7 @@ impl<'a> FileFetchReady<'a> {
 struct WaitingState<'a> {
     id: FileFetchId,
     connection: ConnectionOwner<'a>,
-    future: NetworkWait<'a>,
+    future: OwnerWait<'a>,
 }
 
 struct Waiting<'a> {
@@ -76,8 +76,8 @@ impl<'a> Future for Waiting<'a> {
     }
 }
 
-/// Own independent network/shared waits and yielded local owners without
-/// borrowing the resource session or object store. Network readiness follows
+/// Own independent network/shared/delay waits and yielded local owners without
+/// borrowing the resource session or object store. Wait readiness follows
 /// actual wakeups, not a scan of every sleeping attempt. Local owners rotate
 /// FIFO; when both kinds are ready, each gets every other dispatch.
 ///
@@ -124,6 +124,46 @@ impl<'a> FileFetchWaits<'a> {
         self.local.push_back(attempt);
     }
 
+    /// Park an owner until the host's wake future completes. The host chooses
+    /// retry classification, delay and jitter using its platform's timer.
+    /// No IO or advancement happens here; the original admission slot stays
+    /// occupied, so another source remains independently runnable.
+    ///
+    /// Waking only returns the owner. The host must still handle unavailable
+    /// state explicitly and advance through the original eligibility checks.
+    /// For a consuming failure, begin a fresh attempt before deferring it.
+    /// Cancel/drop releases both the wake future and owner immediately.
+    /// The timer does not observe wish or session changes; the host must
+    /// cancel affected owners when handling those independent events.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn resume_after(
+        &mut self,
+        attempt: FileFetchAttempt<'a, 'a>,
+        wake: impl Future<Output = ()> + Send + 'a,
+    ) {
+        let id = attempt.id();
+        let connection = attempt.owner.clone();
+        self.push(id, connection, Box::pin(delay(attempt, wake)));
+    }
+
+    /// Park an owner until the host's platform wake future completes, keeping
+    /// its admission slot. The host chooses retry classification, delay and
+    /// jitter. Waking performs no IO or advancement and grants no eligibility;
+    /// handle unavailable state explicitly before original advancement.
+    /// A consuming failure needs a fresh attempt before deferral.
+    /// Cancel/drop releases the timer and owner immediately. The timer does
+    /// not observe wish or session changes; cancel affected owners separately.
+    #[cfg(target_arch = "wasm32")]
+    pub fn resume_after(
+        &mut self,
+        attempt: FileFetchAttempt<'a, 'a>,
+        wake: impl Future<Output = ()> + 'a,
+    ) {
+        let id = attempt.id();
+        let connection = attempt.owner.clone();
+        self.push(id, connection, Box::pin(delay(attempt, wake)));
+    }
+
     /// Move an owner into its original stream-open or request/reply wait.
     pub fn exchange(&mut self, attempt: FileFetchAttempt<'a, 'a>) {
         let id = attempt.id();
@@ -138,7 +178,7 @@ impl<'a> FileFetchWaits<'a> {
         self.push(id, connection, Box::pin(attempt.wait_for_shared()));
     }
 
-    fn push(&mut self, id: FileFetchId, connection: ConnectionOwner<'a>, future: NetworkWait<'a>) {
+    fn push(&mut self, id: FileFetchId, connection: ConnectionOwner<'a>, future: OwnerWait<'a>) {
         self.waiting.push(Waiting {
             state: Some(WaitingState {
                 id,
@@ -230,4 +270,12 @@ impl<'a> FileFetchWaits<'a> {
             .retain(|attempt| !matches(attempt.id(), &attempt.owner));
         cancelled + local_before - self.local.len()
     }
+}
+
+async fn delay<'a>(
+    attempt: FileFetchAttempt<'a, 'a>,
+    wake: impl Future<Output = ()>,
+) -> Outcome<'a> {
+    wake.await;
+    Ok(attempt)
 }
