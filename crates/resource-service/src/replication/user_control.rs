@@ -1,7 +1,7 @@
 mod round;
 pub use round::{
-    RecoveryUserControlDiscovery, ReplicaUserControlRound, ReplicaUserControlRoundInput,
-    ReplicaUserControlStep,
+    DomainUserControlDiscovery, RecoveryUserControlDiscovery, ReplicaUserControlRound,
+    ReplicaUserControlRoundInput, ReplicaUserControlStep,
 };
 
 use resource_core::replication::{AuthenticatedConnection, ReplicaUserControlResponse};

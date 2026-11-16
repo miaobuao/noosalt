@@ -22,8 +22,8 @@ mod source;
 pub use source::ReplicaMetadataSource;
 mod user_control;
 pub use user_control::{
-    RecoveryUserControlDiscovery, ReplicaUserControlInput, ReplicaUserControlRound,
-    ReplicaUserControlRoundInput, ReplicaUserControlStep,
+    DomainUserControlDiscovery, RecoveryUserControlDiscovery, ReplicaUserControlInput,
+    ReplicaUserControlRound, ReplicaUserControlRoundInput, ReplicaUserControlStep,
 };
 mod traversal;
 pub use traversal::ReplicaBodySelection;

@@ -3,7 +3,7 @@
 mod body;
 pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
 mod domain_control;
-pub use domain_control::ReplicaDomainControlRequest;
+pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRequest};
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;

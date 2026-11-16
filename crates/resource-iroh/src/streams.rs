@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 
@@ -6,6 +7,7 @@ use resource_types::replication::ReplicaStreamScope;
 
 use crate::body::BodyIncoming;
 use crate::domain_control::DomainControlIncoming;
+use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::metadata::MetadataIncoming;
 use crate::user_control::UserControlIncoming;
@@ -58,6 +60,40 @@ impl<'c, S: WireValue> Channel<'c, S> {
             streams,
         })
     }
+
+    pub(crate) async fn exchange_frame(
+        &mut self,
+        request: &[u8],
+        maximum_response: usize,
+        invalidated: impl Future<Output = ()>,
+    ) -> Result<Vec<u8>, TransportError> {
+        self.owner
+            .transport
+            .while_current(invalidated, async {
+                write_frame(&mut self.streams.send, request).await?;
+                read_frame(&mut self.streams.recv, maximum_response)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await
+    }
+
+    pub(crate) async fn receive_frame(
+        &mut self,
+        maximum: usize,
+        invalidated: impl Future<Output = ()>,
+    ) -> Result<Option<Vec<u8>>, TransportError> {
+        let Some(bytes) = self
+            .owner
+            .transport
+            .while_current(invalidated, read_frame(&mut self.streams.recv, maximum))
+            .await?
+        else {
+            self.streams.finish()?;
+            return Ok(None);
+        };
+        Ok(Some(bytes))
+    }
 }
 
 /// Untrusted, typed dispatch only. Each incoming stream must independently
@@ -68,6 +104,7 @@ pub enum ReplicaIncoming<'c> {
     Body(BodyIncoming<'c>),
     UserControl(UserControlIncoming<'c>),
     DomainControl(DomainControlIncoming<'c>),
+    DomainUserControl(DomainUserControlIncoming<'c>),
 }
 
 /// One accepted replication stream awaiting its untrusted selection frame. It
@@ -155,6 +192,17 @@ impl<'c> ReplicaStream<'c> {
                     domain,
                 )))
             }
+            ReplicaStreamScope::DomainUserControl { domain, user } => Ok(
+                ReplicaIncoming::DomainUserControl(DomainUserControlIncoming::new(
+                    Channel {
+                        owner: self.owner,
+                        scope: ReplicaStreamScope::DomainUserControl { domain, user },
+                        streams: self.streams,
+                    },
+                    domain,
+                    user,
+                )),
+            ),
         }
     }
 }

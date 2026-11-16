@@ -1,6 +1,8 @@
 use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
+use resource_types::replication::{
+    RecoveryUserControlRequest, ReplicaDomainUserControlRequest, ReplicaUserControlRequest,
+};
 use resource_types::{CanonicalSet, UserControlId, UserId};
 
 use super::{decode_control_envelope_tag, encode_control_envelope};
@@ -179,15 +181,26 @@ impl RecoveryUserControlResponse {
     }
 }
 
+fn encode_user_heads(encoder: &mut Encoder, heads: &CanonicalSet<UserControlId>, label: &str) {
+    assert!(!heads.as_slice().is_empty(), "{label}");
+    encode_control_envelope(encoder, 0, |encoder| heads.encode(encoder));
+}
+
+fn decode_user_heads(
+    decoder: &mut Decoder<'_>,
+) -> Result<CanonicalSet<UserControlId>, DecodeError> {
+    let heads = CanonicalSet::<UserControlId>::decode(decoder)?;
+    if heads.as_slice().is_empty() {
+        return Err(DecodeError::InvalidValue);
+    }
+    Ok(heads)
+}
+
 impl WireValue for RecoveryUserControlResponse {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Heads(heads) => {
-                assert!(
-                    !heads.as_slice().is_empty(),
-                    "recovery heads cannot be empty"
-                );
-                encode_control_envelope(encoder, 0, |encoder| heads.encode(encoder));
+                encode_user_heads(encoder, heads, "recovery heads cannot be empty")
             }
             other => encode_user_original(encoder, other.as_original().unwrap()),
         }
@@ -195,13 +208,71 @@ impl WireValue for RecoveryUserControlResponse {
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match decode_control_envelope_tag(decoder)? {
-            0 => {
-                let heads = CanonicalSet::<UserControlId>::decode(decoder)?;
-                if heads.as_slice().is_empty() {
-                    return Err(DecodeError::InvalidValue);
-                }
-                Ok(Self::Heads(heads))
+            0 => Ok(Self::Heads(decode_user_heads(decoder)?)),
+            tag => match decode_user_original(tag, decoder)? {
+                DecodedUserOriginal::Genesis(value) => Ok(Self::Genesis(value)),
+                DecodedUserOriginal::Control(value) => Ok(Self::Control(value)),
+                DecodedUserOriginal::Recovery(value) => Ok(Self::Recovery(value)),
+                DecodedUserOriginal::Unavailable => Ok(Self::Unavailable),
+            },
+        }
+    }
+}
+
+/// Unverified domain-participant user heads and signed user originals. Heads must
+/// be non-empty when present; Unavailable is valid for both Heads and Original.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ReplicaDomainUserControlResponse {
+    Heads(CanonicalSet<UserControlId>),
+    Genesis(Box<UserGenesis>),
+    Control(Box<ControlRecord<DeviceChanges>>),
+    Recovery(Box<UserRecovery>),
+    Unavailable,
+}
+
+impl ReplicaDomainUserControlResponse {
+    /// Correlate one single-flight participant response without verifying signatures,
+    /// ancestry, domain admission, or participant scope.
+    pub fn matches_request(&self, request: ReplicaDomainUserControlRequest, user: UserId) -> bool {
+        match (request, self) {
+            (_, Self::Unavailable) => true,
+            (ReplicaDomainUserControlRequest::Heads, Self::Heads(heads)) => {
+                !heads.as_slice().is_empty()
             }
+            (ReplicaDomainUserControlRequest::Original(id), original) => {
+                let Some(original) = original.as_original() else {
+                    return false;
+                };
+                matches_user_original(original, id, user)
+            }
+            _ => false,
+        }
+    }
+
+    fn as_original(&self) -> Option<UserOriginalEnvelope<'_>> {
+        match self {
+            Self::Heads(_) => None,
+            Self::Genesis(value) => Some(UserOriginalEnvelope::Genesis(value)),
+            Self::Control(value) => Some(UserOriginalEnvelope::Control(value)),
+            Self::Recovery(value) => Some(UserOriginalEnvelope::Recovery(value)),
+            Self::Unavailable => Some(UserOriginalEnvelope::Unavailable),
+        }
+    }
+}
+
+impl WireValue for ReplicaDomainUserControlResponse {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Heads(heads) => {
+                encode_user_heads(encoder, heads, "domain participant heads cannot be empty")
+            }
+            other => encode_user_original(encoder, other.as_original().unwrap()),
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decode_control_envelope_tag(decoder)? {
+            0 => Ok(Self::Heads(decode_user_heads(decoder)?)),
             tag => match decode_user_original(tag, decoder)? {
                 DecodedUserOriginal::Genesis(value) => Ok(Self::Genesis(value)),
                 DecodedUserOriginal::Control(value) => Ok(Self::Control(value)),

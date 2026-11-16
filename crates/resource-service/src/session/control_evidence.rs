@@ -2,7 +2,7 @@ use resource_core::authority::{DomainGenesis, DomainProposal, DomainRecovery};
 use resource_core::identity::{DeviceChanges, UserGenesis, UserRecovery};
 use resource_core::replication::{
     AuthenticatedConnection, RecoveryUserControlResponse, ReplicaDomainControlResponse,
-    ReplicaUserControlResponse,
+    ReplicaDomainUserControlResponse, ReplicaUserControlResponse,
 };
 use resource_core::repository::Repository;
 use resource_core::{
@@ -10,7 +10,8 @@ use resource_core::{
 };
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::replication::{
-    RecoveryUserControlRequest, ReplicaDomainControlRequest, ReplicaUserControlRequest,
+    RecoveryUserControlRequest, ReplicaDomainControlRequest, ReplicaDomainUserControlRequest,
+    ReplicaUserControlRequest,
 };
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
@@ -268,6 +269,85 @@ impl<R: Repository> ResourceSession<R> {
                 ReplicaDomainControlResponse::Control,
                 ReplicaDomainControlResponse::Recovery,
                 ReplicaDomainControlResponse::Unavailable,
+            ),
+        }
+    }
+
+    /// Discover all live user-control heads (including `ControlStatus::Fork`) for
+    /// one participant in the view's domain without repository IO.
+    pub fn replica_domain_user_control_heads(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+    ) -> Result<CanonicalSet<UserControlId>, IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .replica_domain_user_control_heads(view, connection, user)?)
+    }
+
+    /// Recheck domain participant user-control output eligibility without IO.
+    pub fn check_replica_domain_user_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .check_replica_domain_user_control(view, connection, user, control)?)
+    }
+
+    /// Retrieve one signed user-control original for a domain participant through
+    /// the committed journal, rechecking qualification before and after IO.
+    pub fn replica_domain_user_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<ControlEvidence, IntentError> {
+        self.check_replica_domain_user_control(view, connection, user, control)?;
+        let original = self
+            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .ok_or(RuleError::NotAuthorized)?;
+        self.check_replica_domain_user_control(view, connection, user, control)?;
+        Ok(original)
+    }
+
+    /// Prepare a typed domain-participant user-control response through the view's
+    /// qualification and journal-read path. Lock, storage uncertainty, fork,
+    /// suspended management, and stale views fail with an error rather than
+    /// `Unavailable`; non-participants yield `Unavailable` without repository IO.
+    pub fn replica_domain_user_control_response(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        request: ReplicaDomainUserControlRequest,
+    ) -> Result<ReplicaDomainUserControlResponse, IntentError> {
+        self.check_ready()?;
+        self.kernel
+            .check_replica_domain_control_view(view, connection)?;
+        match request {
+            ReplicaDomainUserControlRequest::Heads => {
+                match self.replica_domain_user_control_heads(view, connection, user) {
+                    Ok(heads) => Ok(ReplicaDomainUserControlResponse::Heads(heads)),
+                    Err(IntentError::Rule(RuleError::NotAuthorized)) => {
+                        Ok(ReplicaDomainUserControlResponse::Unavailable)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            ReplicaDomainUserControlRequest::Original(id) => map_user_original(
+                self.replica_domain_user_control(view, connection, user, id),
+                ReplicaDomainUserControlResponse::Genesis,
+                ReplicaDomainUserControlResponse::Control,
+                ReplicaDomainUserControlResponse::Recovery,
+                ReplicaDomainUserControlResponse::Unavailable,
             ),
         }
     }

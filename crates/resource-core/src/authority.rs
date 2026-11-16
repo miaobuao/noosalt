@@ -427,6 +427,7 @@ pub struct Authority {
     domain: AccessDomainId,
     index: DomainIndexBinding,
     journal: Journal<DomainState>,
+    participants: BTreeSet<UserId>,
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
     selected_history: history::SelectedHistory,
     history_grants: BTreeMap<DomainControlId, Arc<HistoryGrantSource>>,
@@ -503,6 +504,7 @@ impl Authority {
                 commitment: genesis.index_commitment,
             },
             journal: Journal::new(genesis.id().object_id(), state),
+            participants: BTreeSet::from([genesis.owner.subject.user]),
             pending: BTreeMap::new(),
             selected_history: history::SelectedHistory::new(genesis.id()),
             history_grants: BTreeMap::new(),
@@ -529,6 +531,11 @@ impl Authority {
     }
     pub fn has_control(&self, id: DomainControlId) -> bool {
         self.journal.contains(id.object_id())
+    }
+    /// Users ever introduced by genesis or a committed/pending member grant.
+    /// Retained even after removal so historical authors remain verifiable.
+    pub fn has_participant(&self, user: UserId) -> bool {
+        self.participants.contains(&user)
     }
     pub fn is_control_ready(&self, id: DomainControlId) -> Result<bool, RuleError> {
         Ok(self.journal.get(id.object_id())?.ready)
@@ -749,6 +756,13 @@ impl Authority {
             false,
             false,
         )?;
+        if let DomainChange::SetMember {
+            user,
+            role: Some(_),
+        } = &request.action.change
+        {
+            self.participants.insert(*user);
+        }
         self.pending.insert(id, record.clone());
         let control = DomainControlId::from_object_id(id);
         self.selected_history.insert(control, selected);

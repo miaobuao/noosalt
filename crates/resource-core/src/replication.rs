@@ -16,7 +16,9 @@ use crate::lifetime::{Invalidated, Lifetime};
 mod domain_control;
 pub use domain_control::ReplicaDomainControlResponse;
 mod user_control;
-pub use user_control::{RecoveryUserControlResponse, ReplicaUserControlResponse};
+pub use user_control::{
+    RecoveryUserControlResponse, ReplicaDomainUserControlResponse, ReplicaUserControlResponse,
+};
 
 pub(super) fn encode_control_envelope(
     encoder: &mut Encoder,

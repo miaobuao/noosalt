@@ -354,6 +354,16 @@ impl Identity {
         if genesis.recovery_public_key != expected_recovery_public_key {
             return Err(RuleError::WrongScope);
         }
+        Self::precheck_foreign_genesis(genesis, expected_user, expected_profile)
+    }
+
+    /// Validate a foreign participant's signed root genesis anchored only by
+    /// expected user identity (`UserId` binds Ed25519 root key) and profile.
+    pub fn precheck_foreign_genesis(
+        genesis: &UserGenesis,
+        expected_user: UserId,
+        expected_profile: IdentityProfileId,
+    ) -> Result<(), RuleError> {
         Self::check_genesis(genesis, expected_user, expected_profile)
     }
 

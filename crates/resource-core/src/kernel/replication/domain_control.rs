@@ -1,6 +1,6 @@
 use std::sync::{Arc, Weak};
 
-use resource_types::{AccessDomainId, DomainControlId};
+use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
 use super::sessions::SessionGuard;
 use super::{ReplicaInvalidated, authenticated_device};
@@ -86,6 +86,40 @@ impl Kernel {
     ) -> Result<(), RuleError> {
         self.check_replica_domain_control_view(view, connection)?;
         if !self.authority(view.domain())?.has_control(control) {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
+    /// Return all live user-control heads (including `ControlStatus::Fork`) for
+    /// a user who has participated in the view's domain. Rejects non-participants
+    /// and absent identities uniformly with `NotAuthorized`.
+    pub fn replica_domain_user_control_heads(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+    ) -> Result<CanonicalSet<UserControlId>, RuleError> {
+        self.check_replica_domain_control_view(view, connection)?;
+        if !self.authority(view.domain())?.has_participant(user) {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(self.identity(user)?.heads())
+    }
+
+    /// Recheck original domain view qualification, domain participant scope, and
+    /// retention of `control` before reading or disclosing the signed original.
+    pub fn check_replica_domain_user_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<(), RuleError> {
+        self.check_replica_domain_control_view(view, connection)?;
+        if !self.authority(view.domain())?.has_participant(user)
+            || !self.identity(user)?.has_control(control)
+        {
             return Err(RuleError::NotAuthorized);
         }
         Ok(())

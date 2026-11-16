@@ -8,6 +8,7 @@ mod body;
 mod connection;
 mod control_fetch;
 mod domain_control;
+mod domain_user_control;
 mod error;
 mod file_fetch;
 mod framing;
@@ -28,6 +29,11 @@ pub use connection::{
 pub use domain_control::{
     DomainControlClient, DomainControlIncoming, DomainControlOpening, DomainControlReply,
     DomainControlRequest, DomainControlServer,
+};
+pub use domain_user_control::{
+    DomainUserControlClient, DomainUserControlFetch, DomainUserControlFetchProgress,
+    DomainUserControlIncoming, DomainUserControlOpening, DomainUserControlReply,
+    DomainUserControlRequest, DomainUserControlServer,
 };
 pub use error::TransportError;
 pub use file_fetch::{

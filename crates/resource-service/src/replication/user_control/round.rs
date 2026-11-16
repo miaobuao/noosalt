@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use resource_core::identity::{DeviceChanges, Identity, UserGenesis, UserRecovery};
 use resource_core::replication::{
-    AuthenticatedConnection, RecoveryUserControlResponse, ReplicaUserControlResponse,
+    AuthenticatedConnection, RecoveryUserControlResponse, ReplicaDomainUserControlResponse,
+    ReplicaUserControlResponse,
 };
 use resource_core::repository::Repository;
 use resource_core::{
@@ -11,9 +12,12 @@ use resource_core::{
 };
 use resource_crypto::{EntropySource, VerifiedRecoveryMaterial};
 use resource_types::codec::WireValue;
-use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
+use resource_types::replication::{
+    RecoveryUserControlRequest, ReplicaDomainUserControlRequest, ReplicaUserControlRequest,
+};
 use resource_types::{
-    CanonicalSet, IdentityProfileId, UserControlId, UserId, recovery::RecoveryPublicKey,
+    AccessDomainId, CanonicalSet, IdentityProfileId, UserControlId, UserId,
+    recovery::RecoveryPublicKey,
 };
 
 use crate::{IntentError, ResourceSession};
@@ -31,6 +35,32 @@ pub struct RecoveryUserControlDiscovery {
 }
 
 impl RecoveryUserControlDiscovery {
+    pub fn user(&self) -> UserId {
+        self.intake.user()
+    }
+
+    pub fn invalidated(&self) -> UserControlIntakeInvalidated {
+        self.intake.invalidated()
+    }
+}
+
+/// Before ReplicaDomainUserControlResponse::Heads arrives, captures domain
+/// participant reconciliation qualification without mutating Kernel.
+///
+/// ```compile_fail
+/// use resource_service::DomainUserControlDiscovery;
+/// fn copy(d: &DomainUserControlDiscovery) -> DomainUserControlDiscovery { d.clone() }
+/// ```
+#[must_use = "supply discovered domain-participant heads or drop this discovery handle"]
+pub struct DomainUserControlDiscovery {
+    intake: ReplicaUserControlIntake,
+}
+
+impl DomainUserControlDiscovery {
+    pub fn domain(&self) -> AccessDomainId {
+        self.intake.domain().expect("domain participant discovery")
+    }
+
     pub fn user(&self) -> UserId {
         self.intake.user()
     }
@@ -83,6 +113,10 @@ pub struct ReplicaUserControlRound {
 }
 
 impl ReplicaUserControlRound {
+    pub fn domain(&self) -> Option<AccessDomainId> {
+        self.intake.domain()
+    }
+
     pub fn user(&self) -> UserId {
         self.intake.user()
     }
@@ -122,6 +156,10 @@ enum OriginalInput {
 enum RoundMode<'a> {
     Device(&'a DeviceSession),
     Recovery,
+    DomainParticipant {
+        session: &'a DeviceSession,
+        domain: AccessDomainId,
+    },
 }
 
 impl<R: Repository> ResourceSession<R> {
@@ -189,6 +227,73 @@ impl<R: Repository> ResourceSession<R> {
         self.start_recovery_user_control_round(discovery, connection, seeds)
     }
 
+    pub fn begin_domain_user_control_discovery(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        user: UserId,
+    ) -> Result<DomainUserControlDiscovery, IntentError> {
+        let kernel = self.kernel()?;
+        let intake = kernel.open_domain_user_control_intake(session, connection, domain, user)?;
+        if intake.is_bootstrap()
+            && self
+                .user_setup_status()?
+                .is_some_and(|status| status.identity.is_none())
+        {
+            return Err(IntentError::UserSetupConflict);
+        }
+        Ok(DomainUserControlDiscovery { intake })
+    }
+
+    pub fn check_domain_user_control_discovery(
+        &self,
+        discovery: &DomainUserControlDiscovery,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+    ) -> Result<(), IntentError> {
+        let kernel = self.kernel()?;
+        kernel.check_domain_user_control_intake(&discovery.intake, session, connection, domain)?;
+        if discovery.intake.is_bootstrap()
+            && self
+                .user_setup_status()?
+                .is_some_and(|status| status.identity.is_none())
+        {
+            return Err(IntentError::UserSetupConflict);
+        }
+        Ok(())
+    }
+
+    pub fn start_domain_user_control_round(
+        &self,
+        discovery: DomainUserControlDiscovery,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        seeds: &CanonicalSet<UserControlId>,
+    ) -> Result<ReplicaUserControlRound, IntentError> {
+        self.check_domain_user_control_discovery(&discovery, session, connection, domain)?;
+        if discovery.intake.is_bootstrap() && seeds.as_slice().is_empty() {
+            return Err(RuleError::InvalidChange.into());
+        }
+        let stack = seed_stack(self, discovery.intake.user(), seeds);
+        Ok(ReplicaUserControlRound::new(discovery.intake, stack))
+    }
+
+    pub fn begin_domain_user_control_round(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        user: UserId,
+        seeds: &CanonicalSet<UserControlId>,
+    ) -> Result<ReplicaUserControlRound, IntentError> {
+        let discovery =
+            self.begin_domain_user_control_discovery(session, connection, domain, user)?;
+        self.start_domain_user_control_round(discovery, session, connection, domain, seeds)
+    }
+
     pub fn check_replica_user_control_round(
         &self,
         round: &ReplicaUserControlRound,
@@ -204,6 +309,20 @@ impl<R: Repository> ResourceSession<R> {
         connection: &AuthenticatedConnection,
     ) -> Result<(), IntentError> {
         self.check_round(round, RoundMode::Recovery, connection)
+    }
+
+    pub fn check_domain_user_control_round(
+        &self,
+        round: &ReplicaUserControlRound,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+    ) -> Result<(), IntentError> {
+        self.check_round(
+            round,
+            RoundMode::DomainParticipant { session, domain },
+            connection,
+        )
     }
 
     pub fn supply_replica_user_control(
@@ -249,6 +368,36 @@ impl<R: Repository> ResourceSession<R> {
         self.supply_round_original(round, expected, input)
     }
 
+    pub fn supply_domain_user_control(
+        &self,
+        round: &mut ReplicaUserControlRound,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        expected: UserControlId,
+        response: ReplicaDomainUserControlResponse,
+    ) -> Result<ReplicaUserControlRoundInput, IntentError> {
+        self.check_round(
+            round,
+            RoundMode::DomainParticipant { session, domain },
+            connection,
+        )?;
+        if !response.matches_request(
+            ReplicaDomainUserControlRequest::Original(expected),
+            round.user(),
+        ) {
+            return Err(RuleError::WrongScope.into());
+        }
+        let input = match response {
+            ReplicaDomainUserControlResponse::Genesis(value) => OriginalInput::Genesis(value),
+            ReplicaDomainUserControlResponse::Control(value) => OriginalInput::Control(value),
+            ReplicaDomainUserControlResponse::Recovery(value) => OriginalInput::Recovery(value),
+            ReplicaDomainUserControlResponse::Unavailable => OriginalInput::Unavailable,
+            ReplicaDomainUserControlResponse::Heads(_) => return Err(RuleError::WrongScope.into()),
+        };
+        self.supply_round_original(round, expected, input)
+    }
+
     pub fn advance_replica_user_control(
         &mut self,
         round: &mut ReplicaUserControlRound,
@@ -266,6 +415,22 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<ReplicaUserControlStep, IntentError> {
         self.advance_round(round, RoundMode::Recovery, connection, entropy)
+    }
+
+    pub fn advance_domain_user_control(
+        &mut self,
+        round: &mut ReplicaUserControlRound,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaUserControlStep, IntentError> {
+        self.advance_round(
+            round,
+            RoundMode::DomainParticipant { session, domain },
+            connection,
+            entropy,
+        )
     }
 
     fn has_retained_user_control(&self, user: UserId, id: UserControlId) -> bool {
@@ -290,6 +455,8 @@ impl<R: Repository> ResourceSession<R> {
             RoundMode::Recovery => {
                 kernel.check_recovery_user_control_intake(&round.intake, connection)?
             }
+            RoundMode::DomainParticipant { session, domain } => kernel
+                .check_domain_user_control_intake(&round.intake, session, connection, domain)?,
         }
         Ok(())
     }
@@ -302,10 +469,28 @@ impl<R: Repository> ResourceSession<R> {
         if let Some(binding) = round.intake.expected_recovery_binding() {
             return Some(binding);
         }
-        if round.bootstrap_anchor == Some(expected)
+        if round.intake.domain().is_none()
+            && round.bootstrap_anchor == Some(expected)
             && let Ok(identity) = self.kernel().and_then(|k| Ok(k.identity(round.user())?))
         {
             return Some((identity.profile(), identity.recovery_public_key()));
+        }
+        None
+    }
+
+    fn foreign_genesis_profile(
+        &self,
+        round: &ReplicaUserControlRound,
+        expected: UserControlId,
+    ) -> Option<IdentityProfileId> {
+        if let Some(profile) = round.intake.expected_foreign_profile() {
+            return Some(profile);
+        }
+        if round.intake.domain().is_some()
+            && round.bootstrap_anchor == Some(expected)
+            && let Ok(identity) = self.kernel().and_then(|k| Ok(k.identity(round.user())?))
+        {
+            return Some(identity.profile());
         }
         None
     }
@@ -320,15 +505,24 @@ impl<R: Repository> ResourceSession<R> {
         let user = round.user();
         match input {
             OriginalInput::Genesis(genesis) => {
-                let binding = if allow_retained_bootstrap_genesis {
-                    self.recovery_genesis_binding(round, expected)
+                let profile = if let Some((profile, public_key)) =
+                    if allow_retained_bootstrap_genesis {
+                        self.recovery_genesis_binding(round, expected)
+                    } else {
+                        round.intake.expected_recovery_binding()
+                    } {
+                    Identity::precheck_genesis(genesis, user, profile, public_key)?;
+                    profile
+                } else if let Some(profile) = if allow_retained_bootstrap_genesis {
+                    self.foreign_genesis_profile(round, expected)
                 } else {
-                    round.intake.expected_recovery_binding()
-                };
-                let Some((profile, public_key)) = binding else {
+                    round.intake.expected_foreign_profile()
+                } {
+                    Identity::precheck_foreign_genesis(genesis, user, profile)?;
+                    profile
+                } else {
                     return Err(RuleError::NotAuthorized.into());
                 };
-                Identity::precheck_genesis(genesis, user, profile, public_key)?;
                 if round
                     .bootstrap_anchor
                     .is_some_and(|anchor| anchor != expected)
@@ -521,7 +715,8 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(ReplicaUserControlStep::Retained(id));
         }
         if matches!(transition, ControlTransition::InitializeUser { .. })
-            && self.user_setup_status()?.is_some()
+            && let Some(setup) = self.user_setup_status()?
+            && (round.intake.is_recovery_bootstrap() || setup.identity.is_none())
         {
             return Err(IntentError::UserSetupConflict);
         }
