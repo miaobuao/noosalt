@@ -1,7 +1,8 @@
-use resource_core::replication::AuthenticatedConnection;
+use resource_core::replication::{AuthenticatedConnection, ReplicaUserControlResponse};
 use resource_core::repository::Repository;
 use resource_core::{DeviceSession, RuleError};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::replication::ReplicaUserControlRequest;
 use resource_types::{UserControlId, UserId};
 
 use super::ResourceSession;
@@ -10,6 +11,41 @@ use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    /// Prepare a typed own-user response through the same qualification and
+    /// original-read path. No domain evidence or local approval is serializable
+    /// through this response. Hosts must recheck before actual network output.
+    pub fn replica_user_control_response(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        request: ReplicaUserControlRequest,
+    ) -> Result<ReplicaUserControlResponse, IntentError> {
+        let peer = self.kernel()?.check_device_session(session, connection)?;
+        match request {
+            ReplicaUserControlRequest::Head => Ok(ReplicaUserControlResponse::Head(
+                self.replica_user_control_head(session, connection)?,
+            )),
+            ReplicaUserControlRequest::Original(id) => {
+                match self.replica_user_control(session, connection, peer.user, id) {
+                    Ok(ControlEvidence::UserGenesis(value)) => {
+                        Ok(ReplicaUserControlResponse::Genesis(value))
+                    }
+                    Ok(ControlEvidence::UserControl(value)) => {
+                        Ok(ReplicaUserControlResponse::Control(value))
+                    }
+                    Ok(ControlEvidence::UserRecovery(value)) => {
+                        Ok(ReplicaUserControlResponse::Recovery(value))
+                    }
+                    Ok(_) => Err(IntentError::InvalidSessionState),
+                    Err(IntentError::Rule(RuleError::NotAuthorized)) => {
+                        Ok(ReplicaUserControlResponse::Unavailable)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+        }
+    }
+
     /// The peer's own current identity head, derived from the original kernel
     /// without repository IO. Storage uncertainty still blocks discovery.
     /// This hint grants no later output or control-acceptance qualification.

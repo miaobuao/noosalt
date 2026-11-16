@@ -15,6 +15,9 @@ use resource_types::envelope::{
 };
 use resource_types::*;
 
+#[path = "control_codec/user_control.rs"]
+mod user_control;
+
 fn subject() -> Subject {
     Subject {
         user: UserId::from_bytes([1; 32]),

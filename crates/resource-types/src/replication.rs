@@ -6,6 +6,8 @@ mod body;
 pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
 mod scope;
 pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaResourceScope};
+mod user_control;
+pub use user_control::ReplicaUserControlRequest;
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, Subject};

@@ -8,6 +8,9 @@ use resource_types::replication::SessionRole;
 pub use crate::lifetime::Invalidated as ConnectionClosed;
 use crate::lifetime::{Invalidated, Lifetime};
 
+mod user_control;
+pub use user_control::ReplicaUserControlResponse;
+
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///
 /// Construct once per real connection, from its actual endpoints and direction,
