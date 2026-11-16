@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use resource_iroh::{FileFetchAttempts, FileFetchTurn, FileFetchWaits};
+use resource_iroh::{FileFetchAttempts, FileFetchEvent, FileFetchTurn, FileFetchWaits};
 use resource_service::IntentError;
 
 use super::*;
@@ -477,18 +477,39 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
             });
             timers.push(timer);
         }
-        let changed = receiver.file_fetch_changed(&handle).unwrap();
+        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
+        let FileFetchEvent::Ready(ready) = waits.next_or_changed(&mut changed).await else {
+            panic!("moving owners must not notify private-wish observers");
+        };
+        assert_eq!(ready.id, cancelled_local);
+        waits.resume(ready.into_result().unwrap());
         for id in [FETCH, cancelled_local] {
             receiver
                 .cancel_file_fetch(&handle, id, &mut Entropy(0x7e))
                 .unwrap();
         }
-        changed.await;
+        // A notification wins over a simultaneously runnable local owner.
+        assert!(matches!(
+            waits.next_or_changed(&mut changed).await,
+            FileFetchEvent::Changed
+        ));
+        assert_eq!(waits.len(), 3);
+        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
         assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 2);
         assert_eq!(waits.len(), 1);
         assert!(timers[0].is_closed());
         assert!(!timers[1].is_closed());
         assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 0);
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(
+            pin!(waits.next_or_changed(&mut changed))
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(!timers[1].is_closed());
+        assert_eq!(waits.len(), 1);
         assert!(
             attempts
                 .begin(turn(pending, &connection), &receiver, &key, RESPONSE_BUDGET)
@@ -502,8 +523,27 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
                 Err(TransportError::Service(IntentError::InvalidFileFetch))
             ));
         }
-        drop((waits, attempts, connection, a));
+        assert_eq!(waits.cancel(pending), 1);
         assert!(timers[1].is_closed());
+        assert!(
+            pin!(waits.next_or_changed(&mut changed))
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let before = wakes.count();
+        request(
+            &mut receiver,
+            &handle,
+            FileFetchId::from_bytes([0x9b; 32]),
+            &scope,
+        );
+        assert!(wakes.count() > before);
+        assert!(matches!(
+            waits.next_or_changed(&mut changed).await,
+            FileFetchEvent::Changed
+        ));
+        drop((waits, attempts, connection, a));
         wa.await.unwrap();
         wb.await.unwrap();
     })

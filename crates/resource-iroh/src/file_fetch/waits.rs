@@ -7,7 +7,7 @@ use futures_util::Stream;
 use futures_util::stream::FuturesUnordered;
 use resource_core::LocalWorkHandle;
 use resource_core::repository::Repository;
-use resource_service::{FileFetchPhase, IntentError, ResourceSession};
+use resource_service::{FileFetchChanged, FileFetchPhase, IntentError, ResourceSession};
 use resource_types::FileFetchId;
 
 use crate::resource::ConnectionOwner;
@@ -41,6 +41,18 @@ impl<'a> FileFetchReady<'a> {
     pub fn into_result(self) -> Outcome<'a> {
         self.result
     }
+}
+
+/// One host wake. A private-wish notification asks for original service
+/// rechecks; a ready owner still needs ordinary advancement or cleanup.
+#[must_use = "recheck changed wishes or dispatch the ready owner"]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the original ready owner inline without allocating for every dispatch"
+)]
+pub enum FileFetchEvent<'a> {
+    Changed,
+    Ready(FileFetchReady<'a>),
 }
 
 struct WaitingState<'a> {
@@ -214,30 +226,55 @@ impl<'a> FileFetchWaits<'a> {
     /// its owners. None means the container is currently empty; later
     /// insertions are allowed. Errors affect only their original owner.
     pub async fn next(&mut self) -> Option<FileFetchReady<'a>> {
+        poll_fn(|cx| self.poll_next(cx)).await
+    }
+
+    /// Wait for either a private-wish notification or one ready owner. An
+    /// empty container stays pending instead of waking an idle host in a loop.
+    /// The notification wins when both are ready, so the host can clean up
+    /// ended wishes before dispatching another owner.
+    ///
+    /// Subscribe before checking/cleaning/scanning work. After Changed, rearm
+    /// before rechecking original service state. This borrowed observation
+    /// preserves both queued owners and the subscription when cancelled;
+    /// Ready does not consume a pending notification. The host still selects
+    /// independent source, key, recovery and platform events and yields between
+    /// dispatches. This method does not subscribe or change durable work.
+    pub async fn next_or_changed(&mut self, changed: &mut FileFetchChanged) -> FileFetchEvent<'a> {
         poll_fn(|cx| {
-            if self.prefer_local
-                && let Some(ready) = self.pop_local()
-            {
-                return Poll::Ready(Some(ready));
+            if Pin::new(&mut *changed).poll(cx).is_ready() {
+                return Poll::Ready(FileFetchEvent::Changed);
             }
-            loop {
-                match Pin::new(&mut self.waiting).poll_next(cx) {
-                    Poll::Ready(Some(Some(ready))) => {
-                        self.active_waits -= 1;
-                        self.prefer_local = true;
-                        return Poll::Ready(Some(ready));
-                    }
-                    Poll::Ready(Some(None)) => {}
-                    Poll::Ready(None) => return Poll::Ready(self.pop_local()),
-                    Poll::Pending => {
-                        return self
-                            .pop_local()
-                            .map_or(Poll::Pending, |ready| Poll::Ready(Some(ready)));
-                    }
-                }
+            match self.poll_next(cx) {
+                Poll::Ready(Some(ready)) => Poll::Ready(FileFetchEvent::Ready(ready)),
+                Poll::Ready(None) | Poll::Pending => Poll::Pending,
             }
         })
         .await
+    }
+
+    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<FileFetchReady<'a>>> {
+        if self.prefer_local
+            && let Some(ready) = self.pop_local()
+        {
+            return Poll::Ready(Some(ready));
+        }
+        loop {
+            match Pin::new(&mut self.waiting).poll_next(cx) {
+                Poll::Ready(Some(Some(ready))) => {
+                    self.active_waits -= 1;
+                    self.prefer_local = true;
+                    return Poll::Ready(Some(ready));
+                }
+                Poll::Ready(Some(None)) => {}
+                Poll::Ready(None) => return Poll::Ready(self.pop_local()),
+                Poll::Pending => {
+                    return self
+                        .pop_local()
+                        .map_or(Poll::Pending, |ready| Poll::Ready(Some(ready)));
+                }
+            }
+        }
     }
 
     fn pop_local(&mut self) -> Option<FileFetchReady<'a>> {

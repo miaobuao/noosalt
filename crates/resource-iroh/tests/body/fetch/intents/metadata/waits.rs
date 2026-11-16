@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
 use resource_iroh::{
-    DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, FileFetchTurn, FileFetchWaits,
+    DeviceSourceQueue, FileFetchAttempts, FileFetchEvent, FileFetchSchedule, FileFetchTurn,
+    FileFetchWaits,
 };
 
 use super::*;
@@ -85,7 +86,7 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         assert_eq!(waits.len(), 1);
         // Subscribe before inspecting work. Every pair is already admitted,
         // so a finite scan ends and the host can wait without spinning.
-        let changed = receiver.file_fetch_changed(&handle).unwrap();
+        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
         let mut scan = schedule.scan();
         let duplicate = scan.next(&mut receiver).unwrap().unwrap();
         assert!(
@@ -99,10 +100,10 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         // Arrival before the first poll must remain visible. Losing the
         // select's network observation must preserve its unanswered owner.
         request(&mut receiver, &handle, other, &scope);
-        tokio::select! {
-            () = changed => {}
-            _ = waits.next() => panic!("the first source has not replied"),
-        }
+        assert!(matches!(
+            waits.next_or_changed(&mut changed).await,
+            FileFetchEvent::Changed
+        ));
         assert_eq!(waits.len(), 1);
         let mut scan = schedule.scan();
         let duplicate = scan.next(&mut receiver).unwrap().unwrap();
@@ -136,6 +137,7 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
             );
         }
         let completed = receiver.file_fetch_changed(&handle).unwrap();
+        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
         let ((), status) = tokio::join!(
             async {
                 let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
@@ -156,7 +158,10 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                     // The host yields between bounded service steps so other
                     // event-loop branches and the executor can run too.
                     tokio::task::yield_now().await;
-                    let ready = waits.next().await.unwrap();
+                    let FileFetchEvent::Ready(ready) = waits.next_or_changed(&mut changed).await
+                    else {
+                        panic!("the pending wishes have not changed");
+                    };
                     if local_ids.contains(&ready.id) {
                         assert_eq!(ready.id, local_ids[local_turns % local_ids.len()]);
                         local_turns += 1;

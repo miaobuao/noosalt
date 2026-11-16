@@ -19,7 +19,7 @@ mod attempts;
 use attempts::AttemptSlot;
 pub use attempts::FileFetchAttempts;
 mod waits;
-pub use waits::{FileFetchReady, FileFetchWaits};
+pub use waits::{FileFetchEvent, FileFetchReady, FileFetchWaits};
 mod dispatch;
 pub use dispatch::{FileFetchDispatch, FileFetchOutcome};
 
