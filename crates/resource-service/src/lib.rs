@@ -57,7 +57,9 @@ pub use onboarding::{
     RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupIdentity, UserSetupStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
-pub use reading::{FileBodyCheck, FileReadCheckpoint, FileReadStep, FileReadStream};
+pub use reading::{
+    FileBodyCheck, FileReadCheckpoint, FileReadStep, FileReadStream, ValidatedFileContentClosure,
+};
 pub use recovery_target::{
     RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
     RecoverySetupRequest,

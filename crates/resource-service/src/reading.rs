@@ -12,7 +12,7 @@ mod checkpoint;
 mod closure;
 mod guard;
 pub use checkpoint::FileReadCheckpoint;
-pub use closure::FileBodyCheck;
+pub use closure::{FileBodyCheck, ValidatedFileContentClosure};
 pub(crate) use guard::FileReadGuard;
 
 /// One exact version and byte interval, guarded by current qualification and a

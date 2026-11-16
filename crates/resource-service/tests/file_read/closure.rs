@@ -121,7 +121,10 @@ fn body_checks_read_actual_complete_closures_with_retry_and_no_persistent_read_s
 fn body_check_failures_cancellation_and_drop_release_only_their_lease() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    for change in 0..6 {
+    for (change, content) in (0..6)
+        .map(|change| (change, false))
+        .chain([0, 3, 4, 5].map(|change| (change, true)))
+    {
         let (mut session, _) = setup_ready(&[&alice, &bob]);
         let mut objects = CountObjects::default();
         let mut entropy = Entropy(0x60);
@@ -161,10 +164,21 @@ fn body_check_failures_cancellation_and_drop_release_only_their_lease() {
         objects.inner.namespace = None;
         assert_eq!(objects.reads.get(), 0);
         match change {
-            0 => assert!(matches!(
-                session.finish_file_body_check(&objects, &caller, check),
-                Err(IntentError::Object(ObjectError::IncompleteValidation))
-            )),
+            0 => {
+                let result = if content {
+                    session
+                        .finish_file_content_check(&objects, &caller, check)
+                        .map(drop)
+                } else {
+                    session
+                        .finish_file_body_check(&objects, &caller, check)
+                        .map(drop)
+                };
+                assert!(matches!(
+                    result,
+                    Err(IntentError::Object(ObjectError::IncompleteValidation))
+                ));
+            }
             1 => session.cancel_file_body_check(check).unwrap(),
             2 => {
                 drop(check);
@@ -201,11 +215,16 @@ fn body_check_failures_cancellation_and_drop_release_only_their_lease() {
                         .check_file_body(&objects, &caller, &mut check)
                         .is_err()
                 );
-                assert!(
+                let result = if content {
+                    session
+                        .finish_file_content_check(&objects, &caller, check)
+                        .map(drop)
+                } else {
                     session
                         .finish_file_body_check(&objects, &caller, check)
-                        .is_err()
-                );
+                        .map(drop)
+                };
+                assert!(result.is_err());
                 assert_eq!(objects.reads.get(), reads);
                 if change == 5 {
                     session.recover(&mut entropy).unwrap();
@@ -221,6 +240,108 @@ fn body_check_failures_cancellation_and_drop_release_only_their_lease() {
                 .objects()
                 .len(),
             1
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn content_checks_bind_exact_facts_and_body_without_exporting_ungranted_ancestors() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let repository = TestRepository::default();
+    let (mut session, manager) = setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
+    let mut objects = CountObjects::default();
+    let mut entropy = Entropy(0x60);
+    let key = index();
+    // Old body bytes are not needed to validate this selected version.
+    let old_body = body(&[b"old"], &mut entropy);
+    let old = retain(&mut session, &alice, vec![], old_body.content, &mut entropy);
+    set_member_ready(
+        &mut session,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(resource_core::authority::Role::Viewer),
+        vec![old.id()],
+        1,
+    );
+    let body = body(&[b"selected", b"selected"], &mut entropy);
+    cache(&mut session, &mut objects, &body, &mut entropy);
+    let fact = retain(
+        &mut session,
+        &alice,
+        vec![old.id()],
+        body.content.clone(),
+        &mut entropy,
+    );
+    let successor = retain(
+        &mut session,
+        &alice,
+        vec![fact.id()],
+        body.content.clone(),
+        &mut entropy,
+    );
+    for allowed in [false, true] {
+        if allowed {
+            grant_history(&mut session, &alice, &manager, &bob, old.body().policy);
+        }
+        let caller = bob.caller(session.kernel().unwrap());
+        let records = repository.records.borrow().clone();
+        let mut check = session
+            .open_file_body_check(
+                &mut objects,
+                &caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: fact.id(),
+                    proofs: &[],
+                },
+                &key,
+            )
+            .unwrap();
+        while session
+            .check_file_body(&objects, &caller, &mut check)
+            .unwrap()
+            .is_some()
+        {}
+        let reads = objects.reads.get();
+        let result = session.finish_file_content_check(&objects, &caller, check);
+        if allowed {
+            let closure = result.unwrap();
+            assert_eq!(closure.target(), target());
+            assert_eq!(closure.version(), fact.id());
+            let mut expected = vec![old.original().clone(), fact.original().clone()];
+            expected.sort_by_key(|original| original.id());
+            assert_eq!(closure.facts(), expected);
+            assert!(
+                closure
+                    .facts()
+                    .iter()
+                    .all(|original| original.id() != successor.id())
+            );
+            assert_eq!(closure.body().objects(), &selected(&body));
+            assert_eq!(
+                closure.body().body().root().key().expose_secret(),
+                body.content.root().key().expose_secret()
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(IntentError::Rule(RuleError::NotAuthorized))
+            ));
+        }
+        assert_eq!(objects.reads.get(), reads);
+        assert_eq!(*repository.records.borrow(), records);
+        assert_eq!(
+            session
+                .retention()
+                .unwrap()
+                .evaluate(&selected(&body))
+                .unwrap()
+                .objects()
+                .len(),
+            selected(&body).as_slice().len()
         );
     }
 }

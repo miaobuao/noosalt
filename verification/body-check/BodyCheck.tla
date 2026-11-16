@@ -3,12 +3,15 @@ EXTENDS Integers, FiniteSets
 
 (***************************************************************************
  One fresh service body check: an encrypted empty root, a root with a repeated
- valid chunk, or a root repeating that chunk with a wrong private key. Object
+ valid chunk, a root repeating that chunk with a wrong private key, or a valid
+ current version with an undisclosed old content-fact ancestor. Object
  authentication is abstracted to its tested result. Reads can fail or return
  corrupted bytes; retries do not advance. A competing genesis invalidates read
  qualification without releasing the lease. One recovery invalidates both.
- Finish/cancel consume their check; drop only queues original-owner cleanup.
- No resume, upload, receipt, metadata closure, physical durability or arbitrary
+ Body finish needs current-version access; content finish also needs disclosure
+ of its old ancestor. Finish/cancel consume their check; drop only queues
+ original-owner cleanup. No resume, upload, receipt, arbitrary metadata DAG,
+ control/identity/material closure, physical durability or arbitrary
  DAG/concurrent Rust execution is proved. Returned evidence records past
  validation and may survive later invalidation; it is not ongoing authority.
 ***************************************************************************)
@@ -25,7 +28,7 @@ Complete == position = Count /\ scenario # 2
 Projection == <<Bit(owned), position, IF tracked THEN 0 ELSE Mask,
                 result, value, reads, proof, status>>
 
-Init == /\ scenario \in 0..2
+Init == /\ scenario \in 0..3
     /\ owned = TRUE /\ position = 0 /\ expectedPosition = 0 /\ tracked = TRUE /\ pending = FALSE
     /\ status = 0 /\ proof = 0 /\ issued = -1
     /\ result = -1 /\ expected = -1 /\ value = -1
@@ -46,15 +49,15 @@ Step(mode) == /\ owned /\ mode \in 0..2
     /\ UNCHANGED <<scenario, owned, tracked, pending, status, proof, issued>>
     /\ observation' = Projection'
 
-Finish == /\ owned
-    /\ LET accepted == Qualified /\ Complete
+Finish(mode) == /\ owned /\ mode \in 0..1
+    /\ LET accepted == Qualified /\ Complete /\ (mode = 0 \/ scenario # 3)
        IN /\ proof' = IF accepted THEN Mask ELSE 0
           /\ issued' = IF accepted THEN status ELSE -1
           /\ result' = Bit(accepted)
           /\ value' = IF accepted THEN Mask ELSE -1
-    /\ expected' = Bit(status = 0 /\ position = Count /\ scenario # 2)
+    /\ expected' = Bit(status = 0 /\ position = Count /\ scenario # 2 /\ (mode = 0 \/ scenario # 3))
     /\ owned' = FALSE /\ tracked' = FALSE /\ pending' = FALSE
-    /\ reads' = 0 /\ expectedReads' = 0 /\ event' = <<2, 0, 0, 0>>
+    /\ reads' = 0 /\ expectedReads' = 0 /\ event' = <<2, mode, 0, 0>>
     /\ UNCHANGED <<scenario, position, expectedPosition, status>>
     /\ observation' = Projection'
 
@@ -91,9 +94,10 @@ Recover == /\ status # 2 /\ status' = 2 /\ tracked' = FALSE /\ pending' = FALSE
     /\ UNCHANGED <<scenario, owned, position, expectedPosition, proof, issued>>
     /\ observation' = Projection'
 
-Next == (\E mode \in 0..2 : Step(mode)) \/ Finish \/ Cancel \/ Drop \/ Reap \/ Revoke \/ Recover
+Next == (\E mode \in 0..2 : Step(mode)) \/ (\E mode \in 0..1 : Finish(mode))
+        \/ Cancel \/ Drop \/ Reap \/ Revoke \/ Recover
 Spec == Init /\ [][Next]_vars /\ WF_vars(Reap) /\ WF_vars(Step(0))
-TypeOK == /\ scenario \in 0..2 /\ owned \in BOOLEAN /\ position \in 0..Count
+TypeOK == /\ scenario \in 0..3 /\ owned \in BOOLEAN /\ position \in 0..Count
     /\ tracked \in BOOLEAN /\ pending \in BOOLEAN /\ status \in 0..2
     /\ proof \in {0, Mask} /\ issued \in -1..2
     /\ result \in -1..1 /\ expected \in -1..1 /\ value \in -1..3

@@ -1,6 +1,7 @@
+use resource_core::files::SignedResourceFact;
 use resource_core::objects::{FileBodyClosureValidation, ValidatedFileBodyClosure};
 use resource_core::repository::{ObjectRepository, Repository};
-use resource_core::{Caller, FileReadRequest};
+use resource_core::{Caller, FileReadHandle, FileReadRequest};
 use resource_crypto::DomainIndexKey;
 use resource_types::{FactId, ObjectId, ResourceRef};
 
@@ -23,6 +24,44 @@ impl FileBodyCheck<'_> {
 
     pub fn version(&self) -> FactId {
         self.guard.version.version()
+    }
+}
+
+/// Fresh body inventory bound to one exact version and its signed content-fact
+/// ancestry. The inventory covers only the selected version's body, not older
+/// bodies. This excludes control/identity originals and recovery key material.
+/// It proves neither ongoing access, continued availability nor durable custody.
+///
+/// ```compile_fail
+/// use resource_service::ValidatedFileContentClosure;
+/// use resource_types::codec::WireValue;
+/// fn revive(bytes: &[u8]) -> ValidatedFileContentClosure {
+///     ValidatedFileContentClosure::from_canonical_bytes(bytes).unwrap()
+/// }
+/// ```
+pub struct ValidatedFileContentClosure {
+    target: ResourceRef,
+    version: FactId,
+    facts: Vec<SignedResourceFact>,
+    body: ValidatedFileBodyClosure,
+}
+
+impl ValidatedFileContentClosure {
+    pub fn target(&self) -> ResourceRef {
+        self.target
+    }
+
+    pub fn version(&self) -> FactId {
+        self.version
+    }
+
+    /// Selected version and ancestors, once each in canonical fact-ID order.
+    pub fn facts(&self) -> &[SignedResourceFact] {
+        &self.facts
+    }
+
+    pub fn body(&self) -> &ValidatedFileBodyClosure {
+        &self.body
     }
 }
 
@@ -72,9 +111,45 @@ impl<R: Repository> ResourceSession<R> {
         caller: &Caller,
         check: FileBodyCheck<'_>,
     ) -> Result<ValidatedFileBodyClosure, IntentError> {
+        self.finish_file_body_check_with(objects, caller, check, |_, _, body| Ok(body))
+    }
+
+    /// Bind the original check's validated body to its exact signed metadata
+    /// ancestry. Rechecks disclosure for every source; current-version access
+    /// alone cannot export old metadata. Always releases this check's lease.
+    pub fn finish_file_content_check(
+        &mut self,
+        objects: &impl ObjectRepository,
+        caller: &Caller,
+        check: FileBodyCheck<'_>,
+    ) -> Result<ValidatedFileContentClosure, IntentError> {
+        self.finish_file_body_check_with(objects, caller, check, |session, version, body| {
+            let facts = session
+                .kernel()?
+                .read_file_version_facts(version)?
+                .into_iter()
+                .map(|fact| fact.original().clone())
+                .collect();
+            Ok(ValidatedFileContentClosure {
+                target: version.target(),
+                version: version.version(),
+                facts,
+                body,
+            })
+        })
+    }
+
+    fn finish_file_body_check_with<T>(
+        &mut self,
+        objects: &impl ObjectRepository,
+        caller: &Caller,
+        check: FileBodyCheck<'_>,
+        finish: impl FnOnce(&Self, &FileReadHandle, ValidatedFileBodyClosure) -> Result<T, IntentError>,
+    ) -> Result<T, IntentError> {
         let result = self
             .check_file_read_guard(objects, caller, &check.guard)
-            .and_then(|()| check.validation.finish().map_err(IntentError::from));
+            .and_then(|()| check.validation.finish().map_err(IntentError::from))
+            .and_then(|body| finish(self, &check.guard.version, body));
         let released = self.release_object_lease(check.guard.lease);
         result.and_then(|body| released.map(|()| body))
     }

@@ -8,7 +8,7 @@ use resource_core::objects::{
 use resource_core::repository::RepositoryError;
 use resource_core::{Caller, FileReadRequest};
 use resource_crypto::{DomainIndexKey, ObjectKey};
-use resource_service::{FileBodyCheck, ResourceSession};
+use resource_service::{FileBodyCheck, ResourceSession, ValidatedFileContentClosure};
 use resource_types::{FactId, ObjectId, ResourceRef};
 
 #[path = "support/file_body.rs"]
@@ -27,6 +27,8 @@ struct Scenario {
     version: FactId,
     competing: SignedResourceFact,
     repository: TestRepository,
+    private_history: bool,
+    facts: Vec<SignedResourceFact>,
 }
 
 impl Scenario {
@@ -52,6 +54,7 @@ impl Scenario {
 
 struct Fixtures {
     actor: Actor,
+    reader: Actor,
     key: DomainIndexKey,
     scenarios: Vec<Scenario>,
 }
@@ -59,24 +62,40 @@ struct Fixtures {
 impl Fixtures {
     fn new() -> Self {
         let actor = Actor::new(10);
-        let (session, _) = setup_ready(&[&actor]);
+        let reader = Actor::new(30);
+        let (session, manager) = setup_ready(&[&actor, &reader]);
         let base = session.into_repository();
         let key = index();
         let mut entropy = Entropy(0x60);
         let mut scenarios = Vec::new();
-        for scenario in 0..3 {
+        for scenario in 0..4 {
             let repository = TestRepository::default();
             *repository.records.borrow_mut() = base.records.borrow().clone();
             let mut session =
                 ResourceSession::open(repository.clone(), STORE, store_key(), &mut entropy)
                     .unwrap();
+            let mut facts = Vec::new();
+            if scenario == 3 {
+                let old_body = file_body::body(&[], &mut entropy);
+                let old = retain(&mut session, &actor, vec![], old_body.content, &mut entropy);
+                set_member_ready(
+                    &mut session,
+                    &actor,
+                    &manager,
+                    reader.subject.user,
+                    Some(resource_core::authority::Role::Viewer),
+                    vec![old.id()],
+                    1,
+                );
+                facts.push(old.original().clone());
+            }
             let body = if scenario == 0 {
                 file_body::body(&[], &mut entropy)
             } else {
                 let chunk = seal_chunk(&key, b"\0\xffbody", &mut entropy).unwrap();
                 let second = ChunkDescriptor::new(
                     chunk.descriptor.binding(),
-                    ObjectKey::from_bytes(if scenario == 1 {
+                    ObjectKey::from_bytes(if scenario != 2 {
                         *chunk.descriptor.key().expose_secret()
                     } else {
                         [0xff; 32]
@@ -106,11 +125,13 @@ impl Fixtures {
             let version = retain(
                 &mut session,
                 &actor,
-                vec![],
+                facts.iter().map(|original| original.id()).collect(),
                 body.content.clone(),
                 &mut entropy,
-            )
-            .id();
+            );
+            facts.push(version.original().clone());
+            let version = version.id();
+            facts.sort_by_key(|original| original.id());
             let snapshot = TestRepository::default();
             *snapshot.records.borrow_mut() = repository.records.borrow().clone();
             let replacement = file_body::body(&[], &mut entropy);
@@ -128,12 +149,29 @@ impl Fixtures {
                 version,
                 competing,
                 repository: snapshot,
+                private_history: scenario == 3,
+                facts,
             });
         }
         Self {
             actor,
+            reader,
             key,
             scenarios,
+        }
+    }
+}
+
+enum Evidence {
+    Body(ValidatedFileBodyClosure),
+    Content(ValidatedFileContentClosure),
+}
+
+impl Evidence {
+    fn body(&self) -> &ValidatedFileBodyClosure {
+        match self {
+            Self::Body(body) => body,
+            Self::Content(content) => content.body(),
         }
     }
 }
@@ -148,7 +186,7 @@ struct Replay<'a> {
     result: i64,
     value: i64,
     reads: i64,
-    proof: Option<ValidatedFileBodyClosure>,
+    proof: Option<Evidence>,
     status: i64,
 }
 
@@ -167,7 +205,12 @@ impl<'a> Replay<'a> {
                 .borrow_mut()
                 .insert(object.id(), object.clone());
         }
-        let caller = fixtures.actor.caller(session.kernel().unwrap());
+        let actor = if scenario.private_history {
+            &fixtures.reader
+        } else {
+            &fixtures.actor
+        };
+        let caller = actor.caller(session.kernel().unwrap());
         let check = session
             .open_file_body_check(
                 &mut objects,
@@ -213,7 +256,7 @@ impl<'a> Replay<'a> {
             self.value,
             self.reads,
             self.proof.as_ref().map_or(0, |proof| {
-                scenario.mask(proof.objects().as_slice().iter().copied())
+                scenario.mask(proof.body().objects().as_slice().iter().copied())
             }),
             self.status,
         ]
@@ -257,23 +300,40 @@ impl<'a> Replay<'a> {
                 }
             }
             2 => {
-                let result = self.session.finish_file_body_check(
-                    &self.objects,
-                    &self.caller,
-                    self.check.take().unwrap(),
-                );
+                let check = self.check.take().unwrap();
+                let result = if kind == 0 {
+                    self.session
+                        .finish_file_body_check(&self.objects, &self.caller, check)
+                        .map(Evidence::Body)
+                } else {
+                    self.session
+                        .finish_file_content_check(&self.objects, &self.caller, check)
+                        .map(|content| {
+                            assert_eq!(content.version(), scenario.version);
+                            assert_eq!(
+                                content.target(),
+                                ResourceRef {
+                                    domain: DOMAIN,
+                                    resource: RESOURCE,
+                                }
+                            );
+                            assert_eq!(content.facts(), scenario.facts);
+                            Evidence::Content(content)
+                        })
+                };
                 self.result = i64::from(result.is_ok());
                 if let Ok(proof) = result {
+                    let body = proof.body();
                     assert_eq!(
-                        proof.body().root().binding(),
+                        body.body().root().binding(),
                         scenario.body.content.root().binding()
                     );
-                    assert_eq!(proof.objects(), &selected(&scenario.body));
+                    assert_eq!(body.objects(), &selected(&scenario.body));
                     assert_eq!(
-                        proof.body().validated_contexts(),
+                        body.body().validated_contexts(),
                         scenario.ids().len() as u64
                     );
-                    self.value = scenario.mask(proof.objects().as_slice().iter().copied());
+                    self.value = scenario.mask(body.objects().as_slice().iter().copied());
                     self.proof = Some(proof);
                 }
             }

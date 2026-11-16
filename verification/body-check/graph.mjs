@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 
 export { encodeTraces } from '../seal/trace-graph.mjs';
-export const scenarioCount = 3;
+export const scenarioCount = 4;
 export const actions = ['initial', 'step', 'finish', 'cancel', 'drop', 'reap', 'revoke', 'recover'];
 
 export function parseGraph(text) {
@@ -12,7 +12,8 @@ export function parseGraph(text) {
 export function replayTraces(graph) {
   return edgeCoveringTraces(graph, scenarioCount, ([action, kind, extra, reserved]) => {
     assert(action >= 0 && action < actions.length, 'unknown body-check action');
-    assert(kind >= 0 && kind < (action <= 1 ? 3 : 1), 'unknown body-check payload');
+    const kinds = [scenarioCount, 3, 2, 1, 1, 1, 1, 1];
+    assert(kind >= 0 && kind < kinds[action], 'unknown body-check payload');
     assert(extra === 0 && reserved === 0, 'unknown body-check payload');
   }, 'body-check');
 }
@@ -27,6 +28,10 @@ export function checkCoverage(traces) {
     emptyBodyNeedsActualRoot: witness(2, 0, (from, to, scenario) => scenario === 0 && from.observation[1] === 0 && from.observation[7] === 0),
     emptyRootCompletes: witness(2, 1, (from, to, scenario) => scenario === 0 && to.observation[6] === 1),
     sharedChunkCompletes: witness(2, 1, (from, to, scenario) => scenario === 1 && to.observation[6] === 3),
+    contentFinishBindsFactsAndBody: witness(2, 1, (from, to, scenario) => scenario === 1 && to.event[1] === 1 && to.observation[6] === 3),
+    privateAncestorDoesNotBlockBody: witness(2, 1, (from, to, scenario) => scenario === 3 && to.event[1] === 0),
+    privateAncestorPreventsContentExport: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 1 && from.observation[1] === 2 && from.observation[7] === 0),
+    deniedContentExportReleasesLease: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 1 && from.observation[2] === 0 && to.observation[2] === 3),
     wrongPrivateKeyNeverCompletes: witness(2, 0, (from, to, scenario) => scenario === 2 && from.observation[1] === 2 && from.observation[7] === 0),
     unavailableReadDoesNotAdvance: witness(1, 0, (from, to) => to.event[1] === 1 && to.observation[5] === 1 && from.observation[1] === to.observation[1]),
     corruptedReadDoesNotAdvance: witness(1, 0, (from, to) => to.event[1] === 2 && to.observation[5] === 1 && from.observation[1] === to.observation[1]),
