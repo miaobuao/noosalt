@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use iroh::endpoint::{Builder, Connection, Side, VarInt};
+use iroh::endpoint::{Builder, Connection, Incoming, Side, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 use resource_core::RuleError;
 use resource_core::replication::AuthenticatedConnection;
@@ -50,30 +50,81 @@ impl TransportEndpoint {
             .connect(peer, ALPN)
             .await
             .map_err(TransportError::Connect)?;
-        self.observe(connection)
+        TransportConnection::observe(self.id(), connection)
     }
 
-    /// None means the endpoint was closed. One failed incoming handshake does
-    /// not close the endpoint or prevent accepting a later connection.
+    /// Receive one untrusted attempt without waiting for its TLS handshake.
+    /// Finish each owned attempt independently of subsequent receives. None
+    /// means the endpoint is closed. No attempt is removed until Ready.
+    pub async fn accept_incoming(&self) -> Option<TransportIncoming> {
+        self.endpoint
+            .accept()
+            .await
+            .map(|incoming| TransportIncoming {
+                incoming,
+                local: self.id(),
+            })
+    }
+
+    /// Receive and finish one TLS handshake. Hosts accepting concurrent peers
+    /// use accept_incoming and schedule each finish independently instead.
+    /// A failed handshake leaves the endpoint available for later attempts.
     pub async fn accept(
         &self,
     ) -> Result<Option<(TransportConnection, ConnectionWatcher)>, TransportError> {
-        let Some(incoming) = self.endpoint.accept().await else {
+        let Some(incoming) = self.accept_incoming().await else {
             return Ok(None);
         };
-        let connection = incoming.await.map_err(TransportError::Accept)?;
-        self.observe(connection).map(Some)
+        incoming.finish().await.map(Some)
     }
 
+    pub async fn close(&self) {
+        self.endpoint.close().await;
+    }
+}
+
+/// An owned, untrusted incoming attempt. Only a completed TLS gate produces a
+/// transport observation; device and resource qualification remain separate.
+/// The host can keep accepting while independently finishing other attempts;
+/// no task or handshake concurrency policy is installed by this owner.
+#[must_use = "finish the handshake or drop to refuse the incoming attempt"]
+pub struct TransportIncoming {
+    incoming: Incoming,
+    local: EndpointId,
+}
+
+impl TransportIncoming {
+    /// Complete TLS through the same ALPN and observation path as connect.
+    /// Schedule the returned watcher before using the connection. Dropping
+    /// an unstarted finish refuses the attempt, as dropping this owner does.
+    pub async fn finish(self) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
+        let connection = self.incoming.await.map_err(TransportError::Accept)?;
+        TransportConnection::observe(self.local, connection)
+    }
+}
+
+/// One actual TLS connection and its one non-cloneable kernel observation.
+/// Dropping it closes both, even if in-flight streams still exist.
+///
+/// ```compile_fail
+/// use resource_iroh::TransportConnection;
+/// fn copy(link: &TransportConnection) -> TransportConnection { link.clone() }
+/// ```
+pub struct TransportConnection {
+    pub(crate) connection: Connection,
+    local: EndpointId,
+    observation: AuthenticatedConnection,
+}
+
+impl TransportConnection {
     fn observe(
-        &self,
+        local: EndpointId,
         connection: Connection,
     ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
         if connection.alpn() != ALPN {
             connection.close(VarInt::from_u32(0), b"");
             return Err(TransportError::WrongProtocol);
         }
-        let local = self.id();
         let observation = AuthenticatedConnection::new(
             local,
             EndpointId::from_bytes(*connection.remote_id().as_bytes()),
@@ -97,25 +148,6 @@ impl TransportEndpoint {
         Ok((transport, watcher))
     }
 
-    pub async fn close(&self) {
-        self.endpoint.close().await;
-    }
-}
-
-/// One actual TLS connection and its one non-cloneable kernel observation.
-/// Dropping it closes both, even if in-flight streams still exist.
-///
-/// ```compile_fail
-/// use resource_iroh::TransportConnection;
-/// fn copy(link: &TransportConnection) -> TransportConnection { link.clone() }
-/// ```
-pub struct TransportConnection {
-    pub(crate) connection: Connection,
-    local: EndpointId,
-    observation: AuthenticatedConnection,
-}
-
-impl TransportConnection {
     pub fn local_endpoint(&self) -> EndpointId {
         self.local
     }

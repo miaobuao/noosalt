@@ -12,6 +12,9 @@ use support::*;
 #[path = "transport/invalidated.rs"]
 mod invalidated;
 
+#[path = "transport/incoming.rs"]
+mod incoming;
+
 #[tokio::test]
 async fn real_tls_endpoints_and_directions_drive_the_original_device_state_machine() {
     deadline(async {
@@ -330,6 +333,7 @@ async fn endpoint_close_and_reauthentication_keep_the_original_transport_lifetim
                 Err(RuleError::StaleGeneration)
             );
         }
+        assert!(pair.endpoints[0].accept_incoming().await.is_none());
         assert!(pair.endpoints[0].accept().await.unwrap().is_none());
     })
     .await;

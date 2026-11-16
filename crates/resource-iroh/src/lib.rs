@@ -18,7 +18,9 @@ pub use body::{
     BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyPreparation,
     BodyReply, BodyRequest, BodyServer, FileBodyFetch,
 };
-pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
+pub use connection::{
+    ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming,
+};
 pub use error::TransportError;
 pub use file_fetch::{
     FileFetchAction, FileFetchAttempt, FileFetchAttempts, FileFetchDispatch, FileFetchDriver,
