@@ -172,6 +172,23 @@ impl FileFetchAttempt<'_, '_> {
         }
     }
 
+    /// Locate a buffered metadata response's policy without reading secrets.
+    /// This is only a source hint for the host's ordinary material receiver;
+    /// it neither requests private keys nor qualifies output. Cancellation and
+    /// the original intake are rechecked even after an advancement error.
+    pub fn pending_phase_material_policy<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+    ) -> Result<Option<DomainControlId>, TransportError> {
+        if session.file_fetch_status(self.handle, self.id)?.phase != FileFetchPhase::Pending {
+            return Err(IntentError::InvalidFileFetch.into());
+        }
+        match self.phase.as_ref().ok_or(TransportError::Finished)? {
+            Phase::Metadata(fetch) => fetch.pending_phase_material_policy(session),
+            _ => Ok(None),
+        }
+    }
+
     /// One existing driver step or local phase handoff. For pending local seals,
     /// this attempt obtains and pins its own proofs. Otherwise the supplied
     /// proofs qualify the body receiver through the original validator.

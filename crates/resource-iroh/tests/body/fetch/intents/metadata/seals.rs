@@ -1,12 +1,11 @@
 use resource_core::ControlTransition;
-use resource_core::authority::DomainChange;
 use resource_service::{ControlEvidence, ControlEvidenceKey};
 use resource_types::seal::HistorySealIndex;
 
 use super::*;
 
 #[tokio::test]
-async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() {
+async fn pending_seals_resume_missing_ancestor_material_before_the_original_body() {
     deadline(async {
         let pair = Pair::new().await;
         let (mut sender, manager) = setup(TestRepository::default(), &pair.actors, 0, true);
@@ -30,11 +29,10 @@ async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() 
                         .id(),
                 );
             }
-            change(
+            rotate(
                 &mut sender,
                 &pair.actors[0],
                 &manager,
-                DomainChange::Seal,
                 vec![*facts.last().unwrap()],
                 0x81 + nonce,
             );
@@ -57,6 +55,16 @@ async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() 
                 .unwrap();
             controls.push(control);
         }
+        // Receiving the newest envelope does not supply the intermediate
+        // phase needed to validate the extra sealed descendant.
+        receiver
+            .cache_current_phase_material(
+                &pair.actors[1].caller(receiver.kernel().unwrap()),
+                DOMAIN,
+                &pair.actors[1].receiving,
+                &mut Entropy(0x88),
+            )
+            .unwrap();
         let key = index();
         let [(a, wa), (b, wb)] = pair.connect().await;
         let wa = tokio::spawn(wa);
@@ -94,6 +102,10 @@ async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() 
         receiver
             .cancel_file_fetch(&handle, cancelled, &mut Entropy(0x87))
             .unwrap();
+        assert!(matches!(
+            abandoned.pending_phase_material_policy(&receiver),
+            Err(TransportError::Service(IntentError::InvalidFileFetch))
+        ));
         assert!(matches!(
             abandoned.advance(&mut receiver, &mut received, &[], &mut NoEntropy),
             Err(TransportError::Service(
@@ -144,16 +156,68 @@ async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() 
                 serve(server, &sender, &objects).await;
             },
             async {
+                let mut received_material = false;
+                assert_eq!(
+                    fetch.pending_phase_material_policy(&receiver).unwrap(),
+                    None
+                );
                 loop {
-                    match fetch
-                        .advance(
-                            &mut receiver,
-                            &mut received,
-                            &substituted,
-                            &mut Entropy(0x85),
-                        )
-                        .unwrap()
-                    {
+                    let result = fetch.advance(
+                        &mut receiver,
+                        &mut received,
+                        &substituted,
+                        &mut Entropy(0x85),
+                    );
+                    if matches!(
+                        result,
+                        Err(TransportError::Service(IntentError::UnknownPhaseSecret))
+                    ) {
+                        assert!(!received_material);
+                        assert_eq!(
+                            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+                            FileFetchPhase::Pending
+                        );
+                        assert_eq!(
+                            (
+                                received.recoveries,
+                                received.reads.get(),
+                                received.bytes.len()
+                            ),
+                            (0, 0, 0)
+                        );
+                        let policy = fetch
+                            .pending_phase_material_policy(&receiver)
+                            .unwrap()
+                            .unwrap();
+                        assert_eq!(policy, controls[0]);
+                        // A repeated local attempt keeps the exact buffered reply;
+                        // it neither requests bytes again nor consumes entropy.
+                        assert!(matches!(
+                            fetch.advance(
+                                &mut receiver,
+                                &mut received,
+                                &substituted,
+                                &mut NoEntropy
+                            ),
+                            Err(TransportError::Service(IntentError::UnknownPhaseSecret))
+                        ));
+                        assert_eq!(
+                            fetch.pending_phase_material_policy(&receiver).unwrap(),
+                            Some(policy)
+                        );
+                        receiver
+                            .cache_phase_material_at(
+                                &pair.actors[1].caller(receiver.kernel().unwrap()),
+                                DOMAIN,
+                                policy,
+                                &pair.actors[1].receiving,
+                                &mut Entropy(0x89),
+                            )
+                            .unwrap();
+                        received_material = true;
+                        continue;
+                    }
+                    match result.unwrap() {
                         FileFetchProgress::NeedsNetwork => fetch = fetch.exchange().await.unwrap(),
                         FileFetchProgress::WaitingForShared => {
                             fetch = fetch.wait_for_shared().await.unwrap()
@@ -165,6 +229,11 @@ async fn pending_seals_fetch_exact_resource_metadata_before_the_original_body() 
                         _ => {}
                     }
                 }
+                assert!(received_material);
+                assert_eq!(
+                    fetch.pending_phase_material_policy(&receiver).unwrap(),
+                    None
+                );
                 fetch
                     .finish(&mut receiver, &received, &mut Entropy(0x86))
                     .unwrap()

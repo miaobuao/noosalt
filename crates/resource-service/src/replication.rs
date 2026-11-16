@@ -5,7 +5,7 @@ use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
 use resource_core::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated, RuleError};
 use resource_crypto::EntropySource;
-use resource_types::{CanonicalSet, FactId, ResourceRef};
+use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceRef};
 
 use crate::{IntentError, ResourceSession};
 
@@ -98,6 +98,32 @@ impl<R: Repository> ResourceSession<R> {
         self.kernel()?
             .check_replica_intake(&round.intake, connection)
             .map_err(Into::into)
+    }
+
+    /// Locate the policy named by this round's exact outstanding response,
+    /// without reading material or accepting metadata. The policy is a fetch
+    /// hint: receiving its envelope still requires independent current caller,
+    /// selected ancestry and recipient checks. Already retained facts need no
+    /// material and return None.
+    pub fn replica_metadata_candidate_policy(
+        &self,
+        round: &ReplicaMetadataRound,
+        connection: &AuthenticatedConnection,
+        expected: FactId,
+        original: &SignedResourceFact,
+    ) -> Result<Option<DomainControlId>, IntentError> {
+        self.check_replica_metadata_round(round, connection)?;
+        if round.requested != Some(expected) {
+            return Err(RuleError::WrongScope.into());
+        }
+        let status = self.kernel()?.check_replica_candidate(
+            &round.intake,
+            connection,
+            expected,
+            original,
+        )?;
+        Ok((status == ReplicaCandidateStatus::Missing)
+            .then_some(original.encrypted.header.context.policy))
     }
 
     /// Seeds are untrusted fetch hints, not a complete inventory certificate.

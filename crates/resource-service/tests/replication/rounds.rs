@@ -6,6 +6,78 @@ use super::*;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn material_policy_hints_require_the_exact_live_request_without_material_io() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let audit = Audit::default();
+    let (sender, mut receiver, _, _) = sessions(&alice, &bob, |inner| AuditedRepository {
+        inner,
+        audit: audit.clone(),
+    });
+    let fact = file(sender.kernel().unwrap(), &alice, vec![], 1);
+    let other = file(sender.kernel().unwrap(), &alice, vec![], 2);
+    let (_, link) = connect(
+        sender.kernel().unwrap(),
+        &alice,
+        receiver.kernel().unwrap(),
+        &bob,
+    );
+    let intake = receiver
+        .kernel()
+        .unwrap()
+        .open_replica_intake(&link.1, &link.0, target())
+        .unwrap();
+    let concurrent = receiver
+        .kernel()
+        .unwrap()
+        .open_replica_intake(&link.1, &link.0, target())
+        .unwrap();
+    let mut round = receiver
+        .begin_replica_metadata(intake, &link.0, &CanonicalSet::new(vec![fact.id()]))
+        .unwrap();
+    let before = (audit.reads.get(), audit.commits.get());
+    assert_eq!(
+        receiver.replica_metadata_candidate_policy(&round, &link.0, fact.id(), fact.original()),
+        Err(IntentError::Rule(RuleError::WrongScope))
+    );
+    assert_eq!(
+        receiver.advance_replica_metadata(&mut round, &link.0, &mut NoEntropy),
+        Ok(ReplicaMetadataStep::Fetch(fact.id()))
+    );
+    for (id, original) in [
+        (other.id(), other.original()),
+        (fact.id(), other.original()),
+    ] {
+        assert_eq!(
+            receiver.replica_metadata_candidate_policy(&round, &link.0, id, original),
+            Err(IntentError::Rule(RuleError::WrongScope))
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            receiver.replica_metadata_candidate_policy(&round, &link.0, fact.id(), fact.original()),
+            Ok(Some(fact.body().policy))
+        );
+    }
+    assert_eq!((audit.reads.get(), audit.commits.get()), before);
+    assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 0);
+    receive(&mut receiver, &concurrent, &link, fact.original()).unwrap();
+    let before = (audit.reads.get(), audit.commits.get());
+    assert_eq!(
+        receiver.replica_metadata_candidate_policy(&round, &link.0, fact.id(), fact.original()),
+        Ok(None)
+    );
+    assert_eq!((audit.reads.get(), audit.commits.get()), before);
+    receiver.lock().unwrap();
+    assert_eq!(
+        receiver.replica_metadata_candidate_policy(&round, &link.0, fact.id(), fact.original()),
+        Err(IntentError::Rule(RuleError::Locked))
+    );
+    assert_eq!((audit.reads.get(), audit.commits.get()), before);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn an_in_flight_request_can_finish_from_another_intakes_durable_original() {
     let alice = Actor::new(10);
     let bob = Actor::new(30);

@@ -145,6 +145,33 @@ impl<'c> MetadataFetch<'c> {
         self.client.channel.scope.target()
     }
 
+    /// Policy hint from the exact buffered fact response, useful after a
+    /// missing-material error. Rechecks the original live intake and scope;
+    /// performs no material IO and does not establish metadata validity or
+    /// permission to receive an envelope. The host uses the ordinary material
+    /// receiver, then retries advance on this same buffered response.
+    pub fn pending_phase_material_policy<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+    ) -> Result<Option<DomainControlId>, TransportError> {
+        self.check(session)?;
+        match (self.work.as_ref(), &self.phase) {
+            (
+                Some(Work::Facts(round)),
+                Phase::Response {
+                    request: ReplicaMetadataRequest::Fact(id),
+                    response: ReplicaMetadataResponse::Fact(original),
+                },
+            ) => Ok(session.replica_metadata_candidate_policy(
+                round,
+                self.client.channel.owner.observation(),
+                *id,
+                original,
+            )?),
+            _ => Ok(None),
+        }
+    }
+
     /// One original service step, response or phase handoff. On a retryable
     /// service failure the decoded response stays owned for exact retry; no
     /// new network request is sent and no second publication path is created.
