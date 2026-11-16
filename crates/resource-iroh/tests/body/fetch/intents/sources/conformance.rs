@@ -227,6 +227,48 @@ impl World {
             self.receiver.pending_file_fetch_count(&handle).unwrap() as i64,
             final_state[2]
         );
+        // Perturb each reached state inside one borrowed scan. Source edits
+        // are excluded by the borrow; wish arrival/cancellation is legal.
+        // This is an implementation probe, not an extension of the TLC graph.
+        let mut pending: [bool; 2] = std::array::from_fn(|task| final_state[task] == 1);
+        let mut scan = schedule.scan();
+        let already_exhausted = scan.next(&mut self.receiver).unwrap().is_none();
+        for (task, id) in ids.iter().enumerate() {
+            if final_state[task] == 0 {
+                request(
+                    &mut self.receiver,
+                    &handle,
+                    *id,
+                    &scope(
+                        FactId::from_object_id(ObjectId::from_bytes([0xb1; 32])),
+                        ReplicaBodySelection::Full,
+                    ),
+                );
+                pending[task] = true;
+            }
+        }
+        let cancelled = usize::from(self.trace & 1 != 0);
+        if pending[cancelled] {
+            self.receiver
+                .cancel_file_fetch(&handle, ids[cancelled], &mut Entropy(0x7c))
+                .unwrap();
+            pending[cancelled] = false;
+        }
+        let bound = ids.len() * present.len();
+        let mut exhausted = false;
+        for step in 0..=bound {
+            let Some(turn) = scan.next(&mut self.receiver).unwrap() else {
+                exhausted = true;
+                break;
+            };
+            assert!(!already_exhausted, "arrival revived an exhausted scan");
+            assert!(step < bound, "wish changes extended a scan indefinitely");
+            let task = ids.iter().position(|id| *id == turn.id).unwrap();
+            assert!(pending[task], "scan selected a cancelled wish");
+        }
+        assert!(exhausted);
+        assert!(scan.next(&mut self.receiver).unwrap().is_none());
+        drop(scan);
         for id in ids {
             match self
                 .receiver
