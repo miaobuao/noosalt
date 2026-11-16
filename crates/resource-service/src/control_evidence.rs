@@ -87,7 +87,10 @@ pub(crate) struct EvidenceLocation {
 /// Derived only from committed, replay-verified entries. No control state,
 /// membership, completion, trust anchor or decrypted original is cached here.
 #[derive(Default)]
-pub(crate) struct ControlEvidenceIndex(BTreeMap<ControlEvidenceKey, EvidenceLocation>);
+pub(crate) struct ControlEvidenceIndex {
+    originals: BTreeMap<ControlEvidenceKey, EvidenceLocation>,
+    seals: BTreeMap<(AccessDomainId, DomainControlId), EvidenceLocation>,
+}
 
 impl ControlEvidenceIndex {
     pub fn observe(&mut self, sequence: u64, entry: ObjectId, event: &SessionEvent) {
@@ -96,14 +99,31 @@ impl ControlEvidenceIndex {
         };
         if let Some(key) = transition_key(transition) {
             // Exact retries retain the first authenticated location.
-            self.0
+            self.originals
                 .entry(key)
+                .or_insert(EvidenceLocation { sequence, entry });
+        }
+        if let ControlTransition::FinishDomain {
+            domain, control, ..
+        } = transition
+        {
+            // A ready retry carries no additions; retain the original completion.
+            self.seals
+                .entry((*domain, *control))
                 .or_insert(EvidenceLocation { sequence, entry });
         }
     }
 
     pub fn get(&self, key: ControlEvidenceKey) -> Option<EvidenceLocation> {
-        self.0.get(&key).copied()
+        self.originals.get(&key).copied()
+    }
+
+    pub fn seal(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+    ) -> Option<EvidenceLocation> {
+        self.seals.get(&(domain, control)).copied()
     }
 
     pub fn matches(key: ControlEvidenceKey, transition: &ControlTransition) -> bool {

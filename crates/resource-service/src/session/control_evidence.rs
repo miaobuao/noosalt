@@ -16,7 +16,7 @@ use resource_types::replication::{
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
 use super::ResourceSession;
-use crate::control_evidence::ControlEvidenceIndex;
+use crate::control_evidence::{ControlEvidenceIndex, EvidenceLocation};
 use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
@@ -367,6 +367,19 @@ impl<R: Repository> ResourceSession<R> {
         let Some(location) = self.control_evidence.get(key) else {
             return Ok(None);
         };
+        let transition = self.read_control_evidence(location)?;
+        if !ControlEvidenceIndex::matches(key, &transition) {
+            return Err(IntentError::InvalidSessionState);
+        }
+        ControlEvidence::from_transition(transition)
+            .map(Some)
+            .ok_or(IntentError::InvalidSessionState)
+    }
+
+    pub(super) fn read_control_evidence(
+        &self,
+        location: EvidenceLocation,
+    ) -> Result<resource_core::ControlTransition, IntentError> {
         let record_key = self.store.record_key(
             LocalRecordPurpose::SessionEntry,
             &location.sequence.to_be_bytes(),
@@ -381,11 +394,6 @@ impl<R: Repository> ResourceSession<R> {
         let SessionEvent::Control(transition) = entry.event else {
             return Err(IntentError::InvalidSessionState);
         };
-        if !ControlEvidenceIndex::matches(key, &transition) {
-            return Err(IntentError::InvalidSessionState);
-        }
-        ControlEvidence::from_transition(transition)
-            .map(Some)
-            .ok_or(IntentError::InvalidSessionState)
+        Ok(transition)
     }
 }

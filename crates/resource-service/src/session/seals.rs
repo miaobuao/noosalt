@@ -1,13 +1,63 @@
+use std::collections::BTreeMap;
+
 use resource_core::files::{SignedResourceFact, ValidatedResourceSeal, ValidatedResourceSealChain};
 use resource_core::repository::Repository;
+use resource_core::{ControlTransition, RuleError};
 use resource_crypto::EntropySource;
-use resource_types::seal::ResourceSealProof;
-use resource_types::{AccessDomainId, DomainControlId, ResourceId};
+use resource_types::seal::{HistorySealIndex, ResourceSealProof};
+use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, ResourceId};
 
 use super::ResourceSession;
 use crate::IntentError;
 
 impl<R: Repository> ResourceSession<R> {
+    /// Reconstruct exact additions from the first committed completion. This
+    /// trusted local read grants no peer disclosure or completion qualification.
+    /// The derived locator reads one authenticated journal entry; claims and
+    /// proof trees are not persisted as another authority ledger.
+    pub fn local_history_seal_index(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+    ) -> Result<Option<HistorySealIndex>, IntentError> {
+        self.check_ready()?;
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let Some(location) = self.control_evidence.seal(domain, control) else {
+            return Ok(None);
+        };
+        let ControlTransition::FinishDomain {
+            domain: stored_domain,
+            control: stored_control,
+            facts,
+        } = self.read_control_evidence(location)?
+        else {
+            return Err(IntentError::InvalidSessionState);
+        };
+        if (stored_domain, stored_control) != (domain, control) {
+            return Err(IntentError::InvalidSessionState);
+        }
+        // These originals were validated on commit/replay. Project their public
+        // resource partition without reinterpreting current membership or basis.
+        let mut claims: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for fact in facts {
+            claims
+                .entry(fact.encrypted.header.context.resource)
+                .or_default()
+                .push(fact.id());
+        }
+        HistorySealIndex::new(
+            domain,
+            claims
+                .into_iter()
+                .map(|(resource, ids)| (resource, CanonicalSet::new(ids)))
+                .collect(),
+        )
+        .map(Some)
+        .map_err(|_| IntentError::InvalidSessionState)
+    }
+
     /// Authenticate one exact leaf before material IO, then retain supplied
     /// originals in causal order through the normal candidate journal. Already
     /// retained originals may be omitted. Each new original has its own
