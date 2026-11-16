@@ -677,16 +677,35 @@ fn pending_seal_metadata_is_received_without_requiring_or_completing_a_replica_v
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn uncertain_candidate_transactions_recover_through_the_original_journal_and_fresh_authentication()
 {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Waker};
+
+    fn ready(wait: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+        Pin::new(wait)
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_ready()
+    }
+
     let alice = Actor::new(10);
     let bob = Actor::new(30);
-    for committed in [false, true] {
+    for (committed, seeded) in [(false, false), (true, false), (false, true), (true, true)] {
         let fault = Rc::new(Cell::new(None));
         let (sender, mut receiver, repository, _) =
             sessions(&alice, &bob, |inner| FaultRepository {
                 inner,
                 fault: fault.clone(),
             });
-        let fact = file(sender.kernel().unwrap(), &alice, vec![], 1);
+        let root = file(sender.kernel().unwrap(), &alice, vec![], 1);
+        let fact = if seeded {
+            receiver
+                .retain_history_candidate(root.original(), &mut Entropy(0x71))
+                .unwrap();
+            file(sender.kernel().unwrap(), &alice, vec![root.id()], 2)
+        } else {
+            root
+        };
+        let basis = u64::from(seeded);
         let (_, incoming) = connect(
             sender.kernel().unwrap(),
             &alice,
@@ -698,6 +717,11 @@ fn uncertain_candidate_transactions_recover_through_the_original_journal_and_fre
             .unwrap()
             .open_replica_intake(&incoming.1, &incoming.0, target())
             .unwrap();
+        let source = source::open(&receiver, &incoming, target(), ResourceKind::File);
+        let mut changed = source.changed();
+        let mut invalidated = source.invalidated();
+        assert!(!ready(&mut changed));
+        assert!(!ready(&mut invalidated));
         fault.set(Some(if committed {
             Fault::AfterCommit
         } else {
@@ -715,11 +739,23 @@ fn uncertain_candidate_transactions_recover_through_the_original_journal_and_fre
             receiver.kernel(),
             Err(IntentError::RecoveryRequired)
         ));
+        // Retention wakes local work before its transaction outcome is known.
+        // A wake cannot authorize output through the blocked service.
+        assert!(ready(&mut changed));
+        assert_eq!(ready(&mut invalidated), !seeded);
+        assert_eq!(
+            receiver.reply_replica_metadata(
+                &source,
+                &incoming.0,
+                resource_types::replication::ReplicaMetadataRequest::Commitment,
+            ),
+            Err(IntentError::RecoveryRequired)
+        );
         let mut recovered =
             ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0xf3)).unwrap();
         assert_eq!(
             recovered.kernel().unwrap().retained_fact_count(),
-            u64::from(committed)
+            basis + u64::from(committed)
         );
         let (_, fresh) = connect(
             sender.kernel().unwrap(),
@@ -732,10 +768,24 @@ fn uncertain_candidate_transactions_recover_through_the_original_journal_and_fre
             .unwrap()
             .open_replica_intake(&fresh.1, &fresh.0, target())
             .unwrap();
+        let fresh_source = source::open(&recovered, &fresh, target(), ResourceKind::File);
+        let mut fresh_changed = fresh_source.changed();
+        assert!(!ready(&mut fresh_changed));
+        assert_eq!(
+            recovered.check_replica_metadata_source(&source, &fresh.0),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        );
         receive(&mut recovered, &fresh_intake, &fresh, fact.original()).unwrap();
-        assert_eq!(recovered.kernel().unwrap().retained_fact_count(), 1);
+        assert_eq!(ready(&mut fresh_changed), !committed);
+        assert_eq!(recovered.kernel().unwrap().retained_fact_count(), basis + 1);
         receiver.recover(&mut Entropy(0xf4)).unwrap();
-        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 1);
+        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), basis + 1);
+        assert!(ready(&mut changed));
+        assert!(ready(&mut invalidated));
+        assert_eq!(
+            receiver.check_replica_metadata_source(&source, &incoming.0),
+            Err(IntentError::Rule(RuleError::StaleGeneration))
+        );
         assert_eq!(
             receive(&mut receiver, &intake, &incoming, fact.original()),
             Err(IntentError::Rule(RuleError::StaleGeneration))
