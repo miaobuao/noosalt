@@ -13,7 +13,7 @@ use crate::{
 };
 
 mod schedule;
-pub use schedule::{FileFetchSchedule, FileFetchTurn};
+pub use schedule::{FileFetchScan, FileFetchSchedule, FileFetchTurn};
 mod attempts;
 use attempts::AttemptSlot;
 pub use attempts::FileFetchAttempts;

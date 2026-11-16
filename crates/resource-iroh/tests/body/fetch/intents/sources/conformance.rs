@@ -190,6 +190,43 @@ impl World {
                 step.line
             );
         }
+        // Probe the finite adapter from every model-reached state. A first
+        // scan may resume a partial source; the next complete scan must cover
+        // the entire stable pending/source product without spinning forever.
+        let final_state = trace.last().unwrap().observation;
+        let expected: BTreeSet<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|(task, _)| final_state[*task] == 1)
+            .flat_map(|(_, id)| present.iter().map(move |source| (*id, *source)))
+            .collect();
+        let mut seen = BTreeSet::new();
+        for _ in 0..2 {
+            let mut scan = schedule.scan();
+            let bound = ids.len() * present.len();
+            let mut exhausted = false;
+            for step in 0..=bound {
+                let Some(turn) = scan.next(&mut self.receiver).unwrap() else {
+                    exhausted = true;
+                    break;
+                };
+                assert!(step < bound, "finite source scan exceeded the model bound");
+                let source = self
+                    .sources
+                    .iter()
+                    .position(|source| Arc::ptr_eq(source, &turn.connection))
+                    .unwrap();
+                assert!(expected.contains(&(turn.id, source)));
+                seen.insert((turn.id, source));
+            }
+            assert!(exhausted);
+            assert!(scan.next(&mut self.receiver).unwrap().is_none());
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(
+            self.receiver.pending_file_fetch_count(&handle).unwrap() as i64,
+            final_state[2]
+        );
         for id in ids {
             match self
                 .receiver

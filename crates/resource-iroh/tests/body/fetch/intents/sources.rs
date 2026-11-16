@@ -152,6 +152,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
         let arrival = FileFetchId::from_bytes([0x93; 32]);
         request(&mut receiver, &handle, other, &selection);
         let mut schedule = FileFetchSchedule::new(&handle, sources);
+        let mut scan = schedule.scan();
         let mut second_source = None;
         // A late wish cannot extend the current source's finite sweep. All
         // original wishes visit both sources, even while the first awaits IO.
@@ -165,7 +166,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
         .into_iter()
         .enumerate()
         {
-            let turn = schedule.next(&mut receiver).unwrap().unwrap();
+            let turn = scan.next(&mut receiver).unwrap().unwrap();
             assert_eq!(turn.id, id);
             assert!(Arc::ptr_eq(&turn.connection, expected));
             if position == 0 {
@@ -175,6 +176,34 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                 second_source = Some(turn.connection);
             }
         }
+        // Exhaustion is latched even though all three wishes remain pending.
+        // It adds no durable result and lets the host await actual events.
+        assert_eq!(receiver.pending_file_fetch_count(&handle).unwrap(), 3);
+        for _ in 0..2 {
+            assert!(scan.next(&mut receiver).unwrap().is_none());
+        }
+        drop(scan);
+        let mut scan = schedule.scan();
+        let turn = scan.next(&mut receiver).unwrap().unwrap();
+        assert_eq!(turn.id, FETCH);
+        assert!(Arc::ptr_eq(&turn.connection, &b));
+        drop(scan);
+        // Restarting midway includes the unfinished source exactly once,
+        // preserving both the source cursor and original pending FIFO.
+        let mut scan = schedule.scan();
+        for (id, expected) in [
+            (arrival, &b),
+            (other, &b),
+            (FETCH, &d),
+            (arrival, &d),
+            (other, &d),
+        ] {
+            let turn = scan.next(&mut receiver).unwrap().unwrap();
+            assert_eq!(turn.id, id);
+            assert!(Arc::ptr_eq(&turn.connection, expected));
+        }
+        assert!(scan.next(&mut receiver).unwrap().is_none());
+        drop(scan);
         for id in [other, arrival] {
             receiver
                 .cancel_file_fetch(&handle, id, &mut Entropy(0x7c))
@@ -392,9 +421,24 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
         ));
         drop(d.observation().close_on_drop());
         drop(f.observation().close_on_drop());
-        assert!(sources.next(receiver.kernel().unwrap()).is_err());
-        assert!(sources.next(receiver.kernel().unwrap()).is_err());
-        assert!(sources.next(receiver.kernel().unwrap()).unwrap().is_none());
+        let mut schedule = FileFetchSchedule::new(&handle, sources);
+        let cleanup = FileFetchId::from_bytes([0x94; 32]);
+        request(
+            &mut receiver,
+            &handle,
+            cleanup,
+            &scope(original_id, ReplicaBodySelection::Full),
+        );
+        let mut scan = schedule.scan();
+        assert!(scan.next(&mut receiver).is_err());
+        assert!(scan.next(&mut receiver).is_err());
+        assert!(scan.next(&mut receiver).unwrap().is_none());
+        drop(scan);
+        assert_eq!(
+            receiver.file_fetch_status(&handle, cleanup).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        let mut sources = schedule.into_sources();
         assert!(
             sources
                 .insert(receiver.kernel().unwrap(), f.clone())

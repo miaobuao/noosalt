@@ -26,6 +26,10 @@ impl DeviceSourceQueue {
         Self::default()
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.connections.len()
+    }
+
     /// A peer gets one position. New peers join behind all existing waiters;
     /// reconnecting peers require explicit removal of their previous owner.
     pub fn insert(

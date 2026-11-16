@@ -57,6 +57,22 @@ pub struct FileFetchSchedule<'h> {
     remaining: usize,
 }
 
+/// A finite pass over the schedule's current sources. Each source gets only
+/// its original finite wish sweep; new wishes cannot extend that sweep.
+/// Dropping a partial scan preserves the original schedule's cursor.
+///
+/// After None, a host can wait for an in-flight attempt or an independently
+/// subscribed change instead of spinning over already admitted pairs.
+/// Exhaustion says nothing about acquisition, availability or future work.
+/// Source insertion/removal waits until this local scan is dropped; network
+/// waits remain independently owned and must not block local scheduling.
+#[must_use = "drive the finite scan or drop it to resume the schedule"]
+pub struct FileFetchScan<'s, 'h> {
+    schedule: &'s mut FileFetchSchedule<'h>,
+    sources_left: usize,
+    current_counted: bool,
+}
+
 impl<'h> FileFetchSchedule<'h> {
     pub fn new(handle: &'h LocalWorkHandle, sources: DeviceSourceQueue) -> Self {
         Self {
@@ -64,6 +80,15 @@ impl<'h> FileFetchSchedule<'h> {
             sources,
             source: None,
             remaining: 0,
+        }
+    }
+
+    pub fn scan(&mut self) -> FileFetchScan<'_, 'h> {
+        let sources_left = self.sources.len();
+        FileFetchScan {
+            schedule: self,
+            sources_left,
+            current_counted: false,
         }
     }
 
@@ -133,5 +158,30 @@ impl<'h> FileFetchSchedule<'h> {
 
     pub fn into_sources(self) -> DeviceSourceQueue {
         self.sources
+    }
+}
+
+impl FileFetchScan<'_, '_> {
+    /// Select one ordinary turn, or end this scan. Invalid sources consume
+    /// their place and return the original error; later calls can continue.
+    /// No task list, history scan, IO, entropy or persistent cursor is added.
+    pub fn next<R: Repository>(
+        &mut self,
+        session: &mut ResourceSession<R>,
+    ) -> Result<Option<FileFetchTurn>, TransportError> {
+        if !self.current_counted || self.schedule.remaining == 0 {
+            if self.sources_left == 0 {
+                session.pending_file_fetch_count(self.schedule.handle)?;
+                return Ok(None);
+            }
+            self.sources_left -= 1;
+            self.current_counted = true;
+        }
+        let next = self.schedule.next(session);
+        if matches!(next, Ok(None)) {
+            self.sources_left = 0;
+            self.current_counted = false;
+        }
+        next
     }
 }
