@@ -104,7 +104,6 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
             _ = waits.next() => panic!("the first source has not replied"),
         }
         assert_eq!(waits.len(), 1);
-        let completed = receiver.file_fetch_changed(&handle).unwrap();
         let mut scan = schedule.scan();
         let duplicate = scan.next(&mut receiver).unwrap().unwrap();
         assert_eq!(duplicate.id, FETCH);
@@ -123,6 +122,20 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         assert!(scan.next(&mut receiver).unwrap().is_none());
         drop(scan);
         waits.exchange(second);
+        let local_ids = [
+            FileFetchId::from_bytes([0x96; 32]),
+            FileFetchId::from_bytes([0x97; 32]),
+        ];
+        for id in local_ids {
+            request(&mut receiver, &handle, id, &scope);
+            waits.resume(
+                attempts
+                    .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
+                    .unwrap()
+                    .unwrap(),
+            );
+        }
+        let completed = receiver.file_fetch_changed(&handle).unwrap();
         let ((), status) = tokio::join!(
             async {
                 let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
@@ -138,34 +151,39 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 serve(server, &sender, &objects).await;
             },
             async {
+                let mut local_turns = 0;
                 loop {
+                    // The host yields between bounded service steps so other
+                    // event-loop branches and the executor can run too.
+                    tokio::task::yield_now().await;
                     let ready = waits.next().await.unwrap();
+                    if local_ids.contains(&ready.id) {
+                        assert_eq!(ready.id, local_ids[local_turns % local_ids.len()]);
+                        local_turns += 1;
+                        // Keep local work continuously ready without opening
+                        // additional streams; network work must still finish.
+                        waits.resume(ready.into_result().unwrap());
+                        continue;
+                    }
                     assert_eq!(ready.id, other);
                     assert!(std::ptr::eq(ready.connection(), &*connection));
                     let mut attempt = ready.into_result().unwrap();
-                    loop {
-                        match attempt
-                            .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
-                            .unwrap()
-                        {
-                            FileFetchProgress::NeedsNetwork => {
-                                waits.exchange(attempt);
-                                break;
-                            }
-                            FileFetchProgress::WaitingForShared => {
-                                waits.wait_for_shared(attempt);
-                                break;
-                            }
-                            FileFetchProgress::Complete => {
-                                return attempt
-                                    .finish(&mut receiver, &received, &mut Entropy(0x7a))
-                                    .unwrap();
-                            }
-                            FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
-                            | FileFetchProgress::Body(_)
-                            | FileFetchProgress::Progressed => {}
-                            other => panic!("unexpected multiplexed progress: {other:?}"),
+                    match attempt
+                        .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
+                        .unwrap()
+                    {
+                        FileFetchProgress::NeedsNetwork => waits.exchange(attempt),
+                        FileFetchProgress::WaitingForShared => waits.wait_for_shared(attempt),
+                        FileFetchProgress::Complete => {
+                            assert!(local_turns >= local_ids.len());
+                            return attempt
+                                .finish(&mut receiver, &received, &mut Entropy(0x7a))
+                                .unwrap();
                         }
+                        FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
+                        | FileFetchProgress::Body(_)
+                        | FileFetchProgress::Progressed => waits.resume(attempt),
+                        other => panic!("unexpected multiplexed progress: {other:?}"),
                     }
                 }
             }
@@ -183,25 +201,29 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 objects.bytes.get(&object.id())
             );
         }
-        assert_eq!(waits.len(), 1);
+        assert_eq!(waits.len(), 3);
         assert_eq!(
             receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
             FileFetchPhase::Pending
         );
         // Runtime cancellation reclaims the original slot before any next
         // poll and leaves the durable wish unchanged and immediately retryable.
+        assert_eq!(waits.cancel(local_ids[0]), 1);
         assert_eq!(waits.cancel(FETCH), 1);
+        assert_eq!(waits.cancel_connection(&connection), 1);
         assert!(waits.is_empty());
         assert!(waits.next().await.is_none());
-        let retry = attempts
-            .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET)
-            .unwrap()
-            .unwrap();
-        drop(retry);
-        assert_eq!(
-            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
-            FileFetchPhase::Pending
-        );
+        for id in [FETCH, local_ids[0], local_ids[1]] {
+            let retry = attempts
+                .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .unwrap();
+            drop(retry);
+            assert_eq!(
+                receiver.file_fetch_status(&handle, id).unwrap().phase,
+                FileFetchPhase::Pending
+            );
+        }
         drop(unanswered);
         drop((waits, attempts, schedule, connection, a));
         wa.await.unwrap();

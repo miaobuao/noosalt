@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -18,9 +19,9 @@ type NetworkWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + Send + 'a>>;
 #[cfg(target_arch = "wasm32")]
 type NetworkWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + 'a>>;
 
-/// One completed network wait, identified even when it failed and consumed
-/// the attempt. The connection identifies its exact source instance; it grants
-/// no current qualification. Successful owners still need ordinary advancement.
+/// One ready owner or completed network wait, identified even when a wait
+/// failed and consumed the attempt. The connection identifies its exact source
+/// instance; it grants no current qualification. Owners need ordinary advancement.
 #[must_use = "advance the returned attempt or handle its failure"]
 pub struct FileFetchReady<'a> {
     pub id: FileFetchId,
@@ -75,24 +76,30 @@ impl<'a> Future for Waiting<'a> {
     }
 }
 
-/// Own independent network/shared waits without borrowing the resource
-/// session or object store. Readiness follows actual wakeups, not a scan of
-/// every sleeping attempt. No background tasks or concurrency limit are added.
+/// Own independent network/shared waits and yielded local owners without
+/// borrowing the resource session or object store. Network readiness follows
+/// actual wakeups, not a scan of every sleeping attempt. Local owners rotate
+/// FIFO; when both kinds are ready, each gets every other dispatch.
 ///
-/// The host drives local steps separately, enqueues only NeedsNetwork or
-/// WaitingForShared owners, and awaits next while also observing private wish
-/// changes. Dropping a next future leaves all attempts here; explicit cancel
-/// or dropping this container releases them immediately. Other connection
+/// The host drives one original advance per dispatch, then uses exchange,
+/// wait_for_shared or resume as appropriate. Unavailable owners and errors
+/// need an explicit host retry decision; blindly resuming them can spin.
+/// Observe private wish changes and other host events between dispatches.
+/// Dropping a next future leaves all attempts here; explicit cancel or
+/// dropping this container releases them immediately. Other connection
 /// owners remain independent; dropping the last owner may close its connection.
 /// Cancellation never cancels a durable wish or records acquisition.
 ///
 /// Handles and index keys retain their original borrowed lifetimes. This is
-/// wait multiplexing, not provider discovery, retry policy or a complete host.
+/// readiness scheduling, not provider discovery, retry policy or a complete
+/// host. No background tasks, persistent state or concurrency limit are added.
 #[must_use = "poll next to drive waits; cancel or drop to abandon them"]
 #[derive(Default)]
 pub struct FileFetchWaits<'a> {
     waiting: FuturesUnordered<Waiting<'a>>,
-    active: usize,
+    active_waits: usize,
+    local: VecDeque<FileFetchAttempt<'a, 'a>>,
+    prefer_local: bool,
 }
 
 impl<'a> FileFetchWaits<'a> {
@@ -101,11 +108,20 @@ impl<'a> FileFetchWaits<'a> {
     }
 
     pub fn len(&self) -> usize {
-        self.active
+        self.active_waits + self.local.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.active == 0
+        self.active_waits == 0 && self.local.is_empty()
+    }
+
+    /// Yield a locally runnable owner to the FIFO tail after one advance.
+    /// No advance, validation, IO or future allocation happens here. Readiness
+    /// is only a scheduling hint; the next advance rechecks current eligibility.
+    /// Do not resume Complete, Unavailable or failed owners without handling
+    /// their original finish, source/retry or recovery decision first.
+    pub fn resume(&mut self, attempt: FileFetchAttempt<'a, 'a>) {
+        self.local.push_back(attempt);
     }
 
     /// Move an owner into its original stream-open or request/reply wait.
@@ -131,27 +147,48 @@ impl<'a> FileFetchWaits<'a> {
             }),
             waker: None,
         });
-        self.active += 1;
+        self.active_waits += 1;
     }
 
-    /// Complete any ready wait. Cancelling this borrowed future never
-    /// discards its owners. None means the container currently has no waits;
-    /// later insertions are allowed. Errors affect only their original owner.
+    /// Dispatch one local owner or completed wait, alternating preference
+    /// when both are runnable. Cancelling this borrowed future never discards
+    /// its owners. None means the container is currently empty; later
+    /// insertions are allowed. Errors affect only their original owner.
     pub async fn next(&mut self) -> Option<FileFetchReady<'a>> {
         poll_fn(|cx| {
+            if self.prefer_local
+                && let Some(ready) = self.pop_local()
+            {
+                return Poll::Ready(Some(ready));
+            }
             loop {
                 match Pin::new(&mut self.waiting).poll_next(cx) {
                     Poll::Ready(Some(Some(ready))) => {
-                        self.active -= 1;
+                        self.active_waits -= 1;
+                        self.prefer_local = true;
                         return Poll::Ready(Some(ready));
                     }
                     Poll::Ready(Some(None)) => {}
-                    Poll::Ready(None) => return Poll::Ready(None),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(None) => return Poll::Ready(self.pop_local()),
+                    Poll::Pending => {
+                        return self
+                            .pop_local()
+                            .map_or(Poll::Pending, |ready| Poll::Ready(Some(ready)));
+                    }
                 }
             }
         })
         .await
+    }
+
+    fn pop_local(&mut self) -> Option<FileFetchReady<'a>> {
+        let attempt = self.local.pop_front()?;
+        self.prefer_local = false;
+        Some(FileFetchReady {
+            id: attempt.id(),
+            connection: attempt.owner.clone(),
+            result: Ok(attempt),
+        })
     }
 
     /// Drop all waiting owners for this wish, including their buffered
@@ -159,19 +196,23 @@ impl<'a> FileFetchWaits<'a> {
     /// Ready attempts already returned to the host must be dropped separately.
     /// Explicit cancellation scans the current waits; normal wakeup does not.
     pub fn cancel(&mut self, id: FileFetchId) -> usize {
-        self.cancel_where(|state| state.id == id)
+        self.cancel_where(|candidate, _| candidate == id)
     }
 
     /// Cancel only this exact connection instance, preserving replacements
     /// to the same endpoint. This does not remove it from a source schedule.
     pub fn cancel_connection(&mut self, connection: &DeviceConnection) -> usize {
-        self.cancel_where(|state| std::ptr::eq(&*state.connection, connection))
+        self.cancel_where(|_, candidate| std::ptr::eq(candidate, connection))
     }
 
-    fn cancel_where(&mut self, matches: impl Fn(&WaitingState<'a>) -> bool) -> usize {
+    fn cancel_where(&mut self, matches: impl Fn(FileFetchId, &DeviceConnection) -> bool) -> usize {
         let mut cancelled = 0;
         for wait in self.waiting.iter_mut() {
-            if wait.state.as_ref().is_some_and(&matches) {
+            if wait
+                .state
+                .as_ref()
+                .is_some_and(|state| matches(state.id, &state.connection))
+            {
                 drop(wait.state.take());
                 if let Some(waker) = wait.waker.take() {
                     waker.wake();
@@ -179,11 +220,14 @@ impl<'a> FileFetchWaits<'a> {
                 cancelled += 1;
             }
         }
-        self.active -= cancelled;
-        if self.active == 0 {
+        self.active_waits -= cancelled;
+        if self.active_waits == 0 {
             // Remove inert queue nodes even if the host will not poll again.
             self.waiting = FuturesUnordered::new();
         }
-        cancelled
+        let local_before = self.local.len();
+        self.local
+            .retain(|attempt| !matches(attempt.id(), &attempt.owner));
+        cancelled + local_before - self.local.len()
     }
 }

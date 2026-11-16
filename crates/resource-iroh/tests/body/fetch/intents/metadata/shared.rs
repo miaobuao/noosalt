@@ -215,7 +215,7 @@ async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releas
         assert!(begin(FETCH, &connections[1]).is_none());
         let mut waits = FileFetchWaits::new();
         waits.exchange(first);
-        waits.exchange(another_wish);
+        waits.resume(another_wish);
         waits.exchange(replacement);
         assert_eq!(waits.len(), 3);
         // Cancellation before first poll drops original owners immediately,
@@ -233,18 +233,51 @@ async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releas
         let replacement = ready.into_result().unwrap();
         drop(incoming.unwrap());
         assert!(waits.is_empty());
-        waits.exchange(replacement);
+        waits.resume(replacement);
         assert_eq!(waits.cancel(FETCH), 1);
         assert!(waits.is_empty());
         assert_eq!(waits.cancel(FETCH), 0);
         assert!(waits.next().await.is_none());
         drop(retry);
+        // Wrong-phase shared waits fail immediately, making network and local
+        // readiness simultaneous without timing or a second remote exchange.
+        // Keep both local owners ready to check alternation in both directions.
+        let mut mixed = FileFetchWaits::new();
+        for connection in &connections {
+            mixed.wait_for_shared(begin(FETCH, connection).unwrap());
+            mixed.resume(begin(other, connection).unwrap());
+        }
+        let mut local = 0;
+        for expected in [FETCH, other, FETCH, other] {
+            let ready = mixed.next().await.unwrap();
+            assert_eq!(ready.id, expected);
+            if expected == FETCH {
+                assert!(matches!(
+                    ready.into_result(),
+                    Err(TransportError::WrongProtocol)
+                ));
+            } else {
+                assert!(std::ptr::eq(ready.connection(), &*connections[local]));
+                local += 1;
+                mixed.resume(ready.into_result().unwrap());
+            }
+        }
+        for connection in &connections {
+            let ready = mixed.next().await.unwrap();
+            assert_eq!(ready.id, other);
+            assert!(std::ptr::eq(ready.connection(), &**connection));
+            mixed.resume(ready.into_result().unwrap());
+        }
+        assert_eq!(mixed.len(), 2);
+        assert_eq!(mixed.cancel(other), 2);
+        assert!(mixed.is_empty());
+        assert!(mixed.next().await.is_none());
         let retry = begin(FETCH, &connections[0]).unwrap();
         let observed = Arc::downgrade(&connections[0]);
         drop(attempts);
         drop(connections);
         assert!(observed.upgrade().is_some());
-        waits.exchange(retry);
+        waits.resume(retry);
         drop(waits);
         assert!(observed.upgrade().is_none());
         drop(remotes);
