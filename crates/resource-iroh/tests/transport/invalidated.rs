@@ -70,6 +70,11 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
             let (client, incoming_body) = tokio::join!(opening.open(), b.accept_resource());
             let incoming_body = incoming_body.unwrap();
             let mut next = Box::pin(client.unwrap().next());
+            let opening = b.begin_metadata(&pair.kernels[1], metadata, 128).unwrap();
+            let (unread_client, unread_scope) =
+                tokio::join!(opening.open(), a.accept_resource_stream());
+            let unread_client = unread_client.unwrap();
+            let unread_scope = unread_scope.unwrap();
             let opening_metadata = a
                 .begin_metadata(&pair.kernels[0], metadata, 128)
                 .unwrap()
@@ -140,6 +145,9 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
                 "device qualification did not wake: {change:?}"
             );
             assert_stale(accepting, change);
+            // Even a fully buffered selection cannot bypass a device change
+            // between accepting its stream and first parsing the scope.
+            assert_stale(unread_scope.receive_scope(), change);
             assert_stale(exchange, change);
             assert_stale(next, change);
             assert_stale(opening_metadata, change);
@@ -164,7 +172,7 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
                         .is_err()
                 );
             }
-            drop((incoming_metadata, incoming_body));
+            drop((incoming_metadata, incoming_body, unread_client));
             drop((a, b));
             wa.await.unwrap();
             wb.await.unwrap();

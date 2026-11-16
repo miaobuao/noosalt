@@ -32,7 +32,7 @@ pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
 };
-pub use resource::ResourceIncoming;
+pub use resource::{ResourceIncoming, ResourceStream};
 pub use sources::DeviceSourceQueue;
 
 /// The adapter owns a dedicated endpoint and only accepts this protocol.
