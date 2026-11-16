@@ -1,6 +1,8 @@
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
-use resource_core::{ReplicaInvalidated, ReplicaInventorySnapshot, RuleError};
+use resource_core::{
+    ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventorySnapshot, RuleError,
+};
 use resource_types::codec::DecodeError;
 use resource_types::inventory::{
     InventoryCommitment, InventoryNode, InventoryPrefix, InventoryProof,
@@ -44,6 +46,12 @@ impl ReplicaInventoryRound {
     /// storage-readiness notification. Dropping this wait cancels no work.
     pub fn invalidated(&self) -> ReplicaInvalidated {
         self.snapshot.invalidated()
+    }
+
+    /// Local hint that the pinned inventory may need a fresh comparison.
+    /// It neither changes this round nor reports newly disclosed facts.
+    pub fn changed(&self) -> ReplicaInventoryChanged {
+        self.snapshot.changed()
     }
 }
 

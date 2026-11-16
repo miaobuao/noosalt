@@ -73,16 +73,25 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let wakes = Arc::<Wakes>::default();
     let waker = Waker::from(wakes.clone());
     assert!(poll(&mut empty_wait, &waker).is_pending());
+    let changes = Arc::<Wakes>::default();
+    let change_waker = Waker::from(changes.clone());
+    let mut empty_changed = empty.changed();
+    assert!(poll(&mut empty_changed, &change_waker).is_pending());
 
     let root = file(&kernel, &alice, vec![], 1);
     let other = resource_fact(&kernel, &alice, OTHER, vec![], root.body().metadata.clone());
     kernel.retain_history_candidate(&other).unwrap();
     assert!(poll(&mut empty_wait, &waker).is_pending());
+    assert!(poll(&mut empty_changed, &change_waker).is_pending());
+    assert_eq!(changes.0.load(Ordering::Relaxed), 0);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 0);
     kernel.retain_history_candidate(&root).unwrap();
     assert!(poll(&mut empty_wait, &waker).is_ready());
     assert!(poll(&mut empty.invalidated(), &waker).is_ready());
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(poll(&mut empty_changed, &change_waker).is_ready());
+    assert!(poll(&mut empty.changed(), &change_waker).is_ready());
+    assert!(changes.0.load(Ordering::Relaxed) > 0);
     assert_eq!(
         page(&kernel, &empty, &connection, &empty_cursor),
         Err(RuleError::StaleGeneration)
@@ -102,6 +111,15 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
         .unwrap();
     let mut snapshot_wait = snapshot.invalidated();
     assert!(poll(&mut snapshot_wait, &waker).is_pending());
+    let mut snapshot_changed = snapshot.changed();
+    assert!(poll(&mut snapshot_changed, &change_waker).is_pending());
+    let mut cancelled = snapshot.changed();
+    assert!(poll(&mut cancelled, &change_waker).is_pending());
+    drop(cancelled);
+    let before_change = changes.0.load(Ordering::Relaxed);
+    kernel.retain_history_candidate(&root).unwrap();
+    assert!(poll(&mut snapshot_changed, &change_waker).is_pending());
+    assert_eq!(changes.0.load(Ordering::Relaxed), before_change);
     let commitment = kernel
         .replica_inventory_commitment(&snapshot, &connection)
         .unwrap();
@@ -142,10 +160,18 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
     let late = file(&kernel, &alice, vec![root.id()], 66);
     kernel.retain_history_candidate(&late).unwrap();
     assert!(poll(&mut snapshot_wait, &waker).is_pending());
+    assert!(poll(&mut snapshot_changed, &change_waker).is_ready());
+    assert!(poll(&mut snapshot.changed(), &change_waker).is_ready());
+    assert_eq!(changes.0.load(Ordering::Relaxed), before_change + 1);
     assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
     let current = kernel
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
+    let mut current_changed = current.changed();
+    assert!(poll(&mut current_changed, &change_waker).is_pending());
+    kernel.retain_history_candidate(&late).unwrap();
+    assert!(poll(&mut current_changed, &change_waker).is_pending());
+    assert_eq!(changes.0.load(Ordering::Relaxed), before_change + 1);
     for id in ids.as_slice() {
         assert_eq!(
             kernel.replica_inventory_contains(&snapshot, &connection, *id),
@@ -222,6 +248,7 @@ fn paged_inventory_pins_one_canonical_set_and_rejects_even_identical_snapshot_cu
 
     let competing = file(&kernel, &alice, vec![], 67);
     kernel.retain_history_candidate(&competing).unwrap();
+    assert!(poll(&mut current_changed, &change_waker).is_ready());
     assert!(poll(&mut snapshot_wait, &waker).is_ready());
     assert_eq!(wakes.0.load(Ordering::Relaxed), 2);
     for snapshot in [&snapshot, &identical, &current] {
@@ -348,6 +375,15 @@ fn scoped_merkle_probes_find_sparse_differences_without_exporting_the_full_inven
         (local.control_checkpoint(), remote.control_checkpoint()),
         checkpoints
     );
+    let mut changed = fresh.changed();
+    let wakes = Arc::<Wakes>::default();
+    let waker = Waker::from(wakes.clone());
+    assert!(poll(&mut changed, &waker).is_pending());
+    drop((fresh, here));
+    assert!(poll(&mut changed, &waker).is_pending());
+    drop(local);
+    assert!(poll(&mut changed, &waker).is_ready());
+    assert!(wakes.0.load(Ordering::Relaxed) > 0);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -367,6 +403,10 @@ fn final_inventory_pages_never_outlive_their_session_scope_lock_or_kernel_instan
         let snapshot = kernel
             .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
             .unwrap();
+        let mut changed = snapshot.changed();
+        let wakes = Arc::<Wakes>::default();
+        let waker = Waker::from(wakes.clone());
+        assert!(poll(&mut changed, &waker).is_pending());
         let last = kernel
             .replica_inventory_page(
                 &snapshot,
@@ -384,6 +424,8 @@ fn final_inventory_pages_never_outlive_their_session_scope_lock_or_kernel_instan
             2 => connection.as_mut().unwrap().close(),
             _ => drop(connection.take()),
         }
+        assert!(poll(&mut changed, &waker).is_ready());
+        assert!(wakes.0.load(Ordering::Relaxed) > 0);
         let (fresh_connection, fresh_session) =
             device_session(&kernel, &alice, &bob, &mut Entropy(0xa0 + close * 2)).unwrap();
         for connection in connection.iter().chain([&fresh_connection]) {
@@ -406,12 +448,16 @@ fn final_inventory_pages_never_outlive_their_session_scope_lock_or_kernel_instan
         .open_replica_inventory_snapshot(&view, &connection, ResourceKind::File)
         .unwrap();
     let cursor = snapshot.cursor();
+    let mut changed = snapshot.changed();
+    let waker = Waker::noop();
+    assert!(poll(&mut changed, waker).is_pending());
     let foreign = Kernel::new(&mut Entropy(0xf1)).unwrap();
     assert_eq!(
         page(&foreign, &snapshot, &connection, &cursor),
         Err(RuleError::StaleGeneration)
     );
     kernel.lock().unwrap();
+    assert!(poll(&mut changed, waker).is_ready());
     assert_eq!(
         page(&kernel, &snapshot, &connection, &cursor),
         Err(RuleError::Locked)
@@ -458,6 +504,7 @@ fn final_inventory_pages_never_outlive_their_session_scope_lock_or_kernel_instan
     kernel.observe_domain(DOMAIN, &removal).unwrap();
     assert!(kernel.check_device_session(&session, &connection).is_ok());
     for snapshot in snapshots {
+        assert!(poll(&mut snapshot.changed(), waker).is_ready());
         assert_eq!(
             page(&kernel, &snapshot, &connection, &snapshot.cursor()),
             Err(RuleError::StaleGeneration)

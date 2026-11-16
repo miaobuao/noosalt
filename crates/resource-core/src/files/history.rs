@@ -48,6 +48,8 @@ pub(super) struct GenesisBindings {
     pub ids: BTreeSet<FactId>,
     /// Runtime invalidation only, not a winner or an authorization proof.
     pub lifetime: Lifetime,
+    /// Any newly retained fact, independent of fixed-set qualification.
+    pub changed: Lifetime,
 }
 
 impl ResourceHistory {
@@ -76,6 +78,13 @@ impl ResourceHistory {
     pub(crate) fn observe_binding(&self, target: ResourceRef) -> ResourceBinding {
         self.binding_revision(target.domain, target.resource)
             .map(|revision| ResourceBinding::Present(revision.clone()))
+            .unwrap_or_else(|| self.missing_bindings.observe(target))
+    }
+
+    pub(crate) fn observe_metadata(&self, target: ResourceRef) -> ResourceBinding {
+        self.genesis
+            .get(&(target.domain, target.resource))
+            .map(|bindings| ResourceBinding::Present(bindings.changed.revision().clone()))
             .unwrap_or_else(|| self.missing_bindings.observe(target))
     }
 
@@ -136,6 +145,10 @@ impl ResourceHistory {
             return;
         }
         let body = validated.fact.body();
+        let previous_change = self
+            .genesis
+            .get_mut(&(body.domain, body.resource))
+            .map(|bindings| std::mem::take(&mut bindings.changed));
         let new_binding = body.is_genesis().then_some(ResourceRef {
             domain: body.domain,
             resource: body.resource,
@@ -150,6 +163,7 @@ impl ResourceHistory {
                 .or_insert_with(|| GenesisBindings {
                     ids: BTreeSet::from([id]),
                     lifetime: Lifetime::default(),
+                    changed: Lifetime::default(),
                 });
         }
         self.resources
@@ -157,6 +171,8 @@ impl ResourceHistory {
             .or_default()
             .insert(id);
         self.facts.insert(id, validated);
+        // Wake only after both the resource index and original are visible.
+        drop(previous_change);
         if let Some(target) = new_binding {
             self.missing_bindings.retained(target);
         }

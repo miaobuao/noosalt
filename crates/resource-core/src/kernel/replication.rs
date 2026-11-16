@@ -15,7 +15,9 @@ pub use sessions::{
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;
-pub use inventory::{ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot};
+pub use inventory::{
+    ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
+};
 mod body;
 pub use body::{ReplicaFileIntake, ReplicaFileView};
 

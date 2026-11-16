@@ -14,8 +14,9 @@ EXTENDS Integers, FiniteSets, Sequences
  contains fetch hints, never metadata acceptance, availability or durability.
 
  Public Rust replay uses real snapshot roots/proofs and an audited repository.
- It also observes original snapshot invalidation, including an empty binding;
- arbitrary executor scheduling and service IO barriers remain separate.
+ It also observes original snapshot invalidation, including an empty binding,
+ and a local change hint on arrival without changing the pinned comparison.
+ Arbitrary executor scheduling and service IO barriers remain separate.
  Cryptographic tree vectors, exact scope substitution and further runtime
  barriers are separate API tests. Fair delivery completes this finite pinned
  comparison, not arbitrary network synchronization or full Rust refinement.

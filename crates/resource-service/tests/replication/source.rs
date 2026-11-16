@@ -2,8 +2,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
+use resource_core::ReplicaView;
 use resource_core::files::{DirectoryChange, ResourceFact, ResourceMetadata};
-use resource_core::{ReplicaInvalidated, ReplicaView};
 use resource_service::{
     ReplicaInventoryInput, ReplicaInventoryStep, ReplicaMetadataSource, ReplicaMetadataStep,
 };
@@ -13,7 +13,7 @@ use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataRespons
 
 use super::*;
 
-fn invalidated(wait: &mut ReplicaInvalidated) -> bool {
+fn invalidated(wait: &mut (impl Future<Output = ()> + Unpin)) -> bool {
     Pin::new(wait)
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_ready()
@@ -306,12 +306,16 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
         &alice,
     );
     let source = open(&sender, &out, target(), ResourceKind::File);
+    let mut changed = source.changed();
+    assert!(!invalidated(&mut changed));
     let precise = view(&sender, &out, target());
     let claim = exchange(&sender, &source, &out.0, ReplicaMetadataRequest::Commitment);
     let later = file(sender.kernel().unwrap(), &alice, vec![root.id()], 2);
     sender
         .retain_history_candidate(later.original(), &mut Entropy(0x71))
         .unwrap();
+    assert!(invalidated(&mut changed));
+    assert!(!invalidated(&mut source.invalidated()));
     let private = file(sender.kernel().unwrap(), &alice, vec![later.id()], 3);
     let directory_target = ResourceRef {
         resource: ResourceId::from_bytes([0xfd; 32]),
@@ -364,6 +368,7 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
         claim
     );
     let fresh = open(&sender, &out, target(), ResourceKind::File);
+    assert!(!invalidated(&mut fresh.changed()));
     assert_eq!(
         exchange(
             &sender,

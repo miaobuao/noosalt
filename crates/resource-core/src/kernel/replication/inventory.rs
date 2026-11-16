@@ -1,5 +1,8 @@
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
+use std::task::{Context, Poll};
 
 use resource_types::inventory::{
     InventoryCommitment, InventoryIndex, InventoryPrefix, InventoryProof, InventoryScope,
@@ -10,6 +13,7 @@ use super::sessions::SessionGuard;
 use super::{ReplicaInvalidated, ReplicaView};
 use crate::files::{ResourceBinding, SignedResourceFact};
 use crate::kernel::reading::ReadQualification;
+use crate::lifetime::Invalidated;
 use crate::replication::AuthenticatedConnection;
 use crate::{Kernel, RuleError};
 
@@ -30,6 +34,7 @@ pub struct ReplicaInventorySnapshot {
     session: Weak<SessionGuard>,
     qualification: ReadQualification,
     binding: ResourceBinding,
+    metadata: ResourceBinding,
     identity: Arc<()>,
     index: InventoryIndex,
 }
@@ -54,12 +59,50 @@ impl ReplicaInventorySnapshot {
             .with_binding(self.binding.invalidated())
     }
 
+    /// A local scheduling hint when this resource gains a retained candidate
+    /// or the original qualification ends. Subscribe before comparing work.
+    /// Ordinary arrivals leave this fixed snapshot valid and unchanged;
+    /// reopen through the original qualification to compare a fresh set.
+    ///
+    /// This can include candidates excluded from disclosed history. Never
+    /// forward the wake to a peer as evidence of changed inventory: qualify
+    /// and compare first. It proves neither persistence nor availability.
+    /// Repeated subscriptions to an old, changed snapshot stay ready.
+    pub fn changed(&self) -> ReplicaInventoryChanged {
+        ReplicaInventoryChanged {
+            invalidated: self.invalidated(),
+            metadata: self.metadata.invalidated(),
+        }
+    }
+
     /// Position data only. Copying/replaying a cursor cannot extend the
     /// snapshot's qualification or resume it after reconnect/restart.
     pub fn cursor(&self) -> ReplicaInventoryCursor {
         ReplicaInventoryCursor {
             snapshot: self.identity.clone(),
             position: 0,
+        }
+    }
+}
+
+/// One disposable local wake, not a wire watch or an inventory result.
+/// It retains no snapshot, history, kernel, device session or permission.
+/// Dropping it unregisters only this wait and cannot cancel other work.
+#[must_use = "await or drop this disposable inventory change notification"]
+pub struct ReplicaInventoryChanged {
+    invalidated: ReplicaInvalidated,
+    metadata: Invalidated,
+}
+
+impl Future for ReplicaInventoryChanged {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.get_mut();
+        if Pin::new(&mut this.invalidated).poll(cx).is_ready() {
+            Poll::Ready(())
+        } else {
+            Pin::new(&mut this.metadata).poll(cx)
         }
     }
 }
@@ -122,6 +165,7 @@ impl Kernel {
             session: view.session.clone(),
             qualification: self.qualify_subject_read(peer, target.domain, target.resource)?,
             binding: self.files.observe_binding(target),
+            metadata: self.files.observe_metadata(target),
             identity: Arc::new(()),
             index: InventoryIndex::new(scope, facts),
         })

@@ -32,7 +32,7 @@ impl Wake for Wakes {
     }
 }
 
-pub(super) fn poll(wait: &mut ReplicaInvalidated, waker: &Waker) -> Poll<()> {
+pub(super) fn poll(wait: &mut (impl Future<Output = ()> + Unpin), waker: &Waker) -> Poll<()> {
     Pin::new(wait).poll(&mut Context::from_waker(waker))
 }
 

@@ -4,7 +4,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
-use resource_core::{ControlCheckpoint, ReplicaInvalidated, ReplicaInventorySnapshot};
+use resource_core::{
+    ControlCheckpoint, ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventorySnapshot,
+};
 use resource_service::{
     ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataSource,
 };
@@ -168,6 +170,7 @@ struct Replay {
     source: ReplicaMetadataSource,
     round: ReplicaInventoryRound,
     invalidated: ReplicaInvalidated,
+    changed: ReplicaInventoryChanged,
     checkpoint: ControlCheckpoint,
     scenario: usize,
     live: bool,
@@ -229,6 +232,7 @@ impl Replay {
             .begin_replica_inventory(snapshot, &link.0, commitment)
             .unwrap();
         let invalidated = round.invalidated();
+        let changed = round.changed();
         let checkpoint = receiver.kernel().unwrap().control_checkpoint();
         audit.reads.set(0);
         audit.commits.set(0);
@@ -240,6 +244,7 @@ impl Replay {
             source,
             round,
             invalidated,
+            changed,
             checkpoint,
             scenario,
             live: true,
@@ -366,6 +371,13 @@ impl Replay {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_ready(),
             !self.live || self.invalid,
+        );
+        assert_eq!(
+            Pin::new(&mut self.changed)
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready(),
+            !self.live || self.invalid || self.arrived,
+            "local arrival must wake re-comparison without invalidating the fixed set",
         );
         assert_eq!(
             self.receiver

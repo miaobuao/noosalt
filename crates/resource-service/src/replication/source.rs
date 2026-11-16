@@ -1,6 +1,8 @@
 use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
-use resource_core::{ReplicaInvalidated, ReplicaInventorySnapshot, ReplicaView, RuleError};
+use resource_core::{
+    ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventorySnapshot, ReplicaView, RuleError,
+};
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 use resource_types::{FactId, ResourceKind, ResourceRef};
 
@@ -32,6 +34,12 @@ impl ReplicaMetadataSource {
     /// or permission to disclose a response after it was prepared.
     pub fn invalidated(&self) -> ReplicaInvalidated {
         self.snapshot.invalidated()
+    }
+
+    /// Local hint to requalify and compare a fresh inventory. This source
+    /// stays fixed; never disclose the wake itself as a remote change event.
+    pub fn changed(&self) -> ReplicaInventoryChanged {
+        self.snapshot.changed()
     }
 }
 

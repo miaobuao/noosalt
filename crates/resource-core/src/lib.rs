@@ -28,7 +28,8 @@ pub use kernel::{
     HistoricalFactEvidence, HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel,
     KeyPublication, LocalWorkHandle, PendingDeviceSession, PhaseSecretHandle, PreparedAdmission,
     PreparedKeyDistribution, ReadHandle, ReplicaCandidateStatus, ReplicaFileIntake,
-    ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryCursor,
-    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView, WorkDisposition,
+    ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
+    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView,
+    WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};
