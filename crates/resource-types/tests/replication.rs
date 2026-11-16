@@ -12,6 +12,8 @@ mod domain_control;
 mod metadata;
 #[path = "replication/recovery.rs"]
 mod recovery;
+#[path = "replication/resource_seal.rs"]
+mod resource_seal;
 #[path = "replication/user_control.rs"]
 mod user_control;
 

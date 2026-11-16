@@ -15,6 +15,7 @@ mod framing;
 mod handshake;
 mod metadata;
 mod recovery;
+mod resource_seal;
 mod sources;
 mod streams;
 mod user_control;
@@ -52,6 +53,10 @@ pub use recovery::{
     RecoveryControlServer, RecoveryIncoming, RecoveryPeerProof, RecoveryProverConnection,
     RecoveryProverHandshake, RecoveryProverProof, RecoveryStream, RecoveryVerifierConnection,
     RecoveryVerifierHandshake,
+};
+pub use resource_seal::{
+    ResourceSealClient, ResourceSealIncoming, ResourceSealOpening, ResourceSealReply,
+    ResourceSealRequest,
 };
 pub use sources::DeviceSourceQueue;
 pub use streams::{ReplicaIncoming, ReplicaStream};

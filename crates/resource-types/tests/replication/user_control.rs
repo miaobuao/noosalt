@@ -29,7 +29,7 @@ fn own_user_stream_cannot_select_a_user_or_resource() {
             assert!(ReplicaStreamScope::from_canonical_bytes(&changed).is_err());
         }
     }
-    for (index, value) in [(1, 0), (1, 2), (2, 6)] {
+    for (index, value) in [(1, 0), (1, 2), (2, 7)] {
         let mut changed = bytes;
         changed[index] = value;
         assert_eq!(

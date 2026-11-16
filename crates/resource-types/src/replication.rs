@@ -7,7 +7,9 @@ pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRe
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;
-pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaStreamScope};
+pub use scope::{
+    ReplicaBodyScope, ReplicaMetadataScope, ReplicaResourceSealScope, ReplicaStreamScope,
+};
 mod user_control;
 pub use user_control::ReplicaUserControlRequest;
 mod recovery;

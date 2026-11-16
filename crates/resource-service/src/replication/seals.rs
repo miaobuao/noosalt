@@ -81,13 +81,18 @@ impl<R: Repository> ResourceSession<R> {
     }
 
     /// Wake a blocked output on the original session/resource invalidation,
-    /// including changed genesis bindings. The wait grants no output right.
+    /// including changed genesis bindings for nonempty leaves. An absence
+    /// authenticates no metadata binding, including for an unknown resource.
+    /// The wait grants no output right.
     pub fn replica_resource_seal_source_invalidated(
         &self,
         source: &ReplicaResourceSealSource,
         connection: &AuthenticatedConnection,
     ) -> Result<ReplicaInvalidated, IntentError> {
         self.check_replica_resource_seal_source(source, connection)?;
+        if source.proof.facts.as_slice().is_empty() {
+            return Ok(source.view.invalidated());
+        }
         Ok(self
             .kernel()?
             .replica_bound_output_invalidated(&source.view, connection)?)

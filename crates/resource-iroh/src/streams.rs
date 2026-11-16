@@ -10,6 +10,7 @@ use crate::domain_control::DomainControlIncoming;
 use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::metadata::MetadataIncoming;
+use crate::resource_seal::ResourceSealIncoming;
 use crate::user_control::UserControlIncoming;
 use crate::{DeviceConnection, TransportError};
 
@@ -100,6 +101,7 @@ impl<'c, S: WireValue> Channel<'c, S> {
 /// qualify against its original device connection before any output.
 #[must_use]
 pub enum ReplicaIncoming<'c> {
+    ResourceSeal(ResourceSealIncoming<'c>),
     Metadata(MetadataIncoming<'c>),
     Body(BodyIncoming<'c>),
     UserControl(UserControlIncoming<'c>),
@@ -161,6 +163,13 @@ impl<'c> ReplicaStream<'c> {
             })
             .await?;
         match ReplicaStreamScope::from_canonical_bytes(&bytes)? {
+            ReplicaStreamScope::ResourceSeal(scope) => Ok(ReplicaIncoming::ResourceSeal(
+                ResourceSealIncoming::new(Channel {
+                    owner: self.owner,
+                    scope,
+                    streams: self.streams,
+                }),
+            )),
             ReplicaStreamScope::Metadata(scope) => {
                 Ok(ReplicaIncoming::Metadata(MetadataIncoming::new(Channel {
                     owner: self.owner,

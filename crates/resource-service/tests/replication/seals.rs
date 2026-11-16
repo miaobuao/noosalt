@@ -103,6 +103,24 @@ fn seal_output_requires_each_exact_sources_disclosure_without_full_inventory_acc
         assert_eq!(audit.reads.get(), reads);
     }
     let reads = audit.reads.get();
+    let unknown_target = ResourceRef {
+        domain: DOMAIN,
+        resource: ResourceId::from_bytes([0xfe; 32]),
+    };
+    let absence = sender
+        .open_replica_resource_seal_source(
+            source::view(&sender, &out, unknown_target),
+            &out.0,
+            shared_boundary,
+        )
+        .unwrap();
+    assert!(absence.proof().facts.as_slice().is_empty());
+    assert!(!source::invalidated(
+        &mut sender
+            .replica_resource_seal_source_invalidated(&absence, &out.0)
+            .unwrap()
+    ));
+    let reads = reads + 1;
     let unknown = DomainControlId::from_object_id(ObjectId::from_bytes([0xff; 32]));
     assert!(matches!(
         sender.open_replica_resource_seal_source(
