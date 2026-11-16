@@ -1,6 +1,9 @@
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{BackupId, ProtocolProfileId, UserId};
 
+mod bundle;
+pub use bundle::EncryptedRecoveryBundleV1;
+
 /// Recovery-only HPKE public bytes. Decoding does not establish their identity
 /// binding or suitability; neither a signing key nor a device receiving key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

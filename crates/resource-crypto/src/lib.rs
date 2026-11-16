@@ -10,6 +10,7 @@ mod metadata;
 mod object;
 mod ports;
 mod private_keys;
+mod recovery;
 mod signature;
 
 pub use device::{
@@ -34,4 +35,5 @@ pub use object::{
 };
 pub use ports::{EntropySource, EntropyUnavailable};
 pub use private_keys::ProtectablePrivateKey;
+pub use recovery::{open_recovery_bundle, seal_recovery_bundle};
 pub use signature::{SigningDomain, verify_ed25519_signature};

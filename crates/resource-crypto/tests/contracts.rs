@@ -12,6 +12,8 @@ mod object;
 mod private_keys;
 #[path = "contracts/recovery.rs"]
 mod recovery;
+#[path = "contracts/recovery_bundle.rs"]
+mod recovery_bundle;
 #[path = "contracts/signatures.rs"]
 mod signatures;
 #[path = "contracts/support.rs"]
