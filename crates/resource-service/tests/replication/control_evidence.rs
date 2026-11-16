@@ -60,6 +60,11 @@ fn authenticated_devices_only_receive_their_own_user_originals_without_domain_me
     );
     audit.reads.set(0);
     let commits = audit.commits.get();
+    assert_eq!(
+        source.replica_user_control_head(&out.1, &out.0),
+        Ok(control)
+    );
+    assert_eq!(audit.reads.get(), 0);
     for (id, expected) in [
         (
             bob.genesis.id(),
@@ -92,6 +97,10 @@ fn authenticated_devices_only_receive_their_own_user_originals_without_domain_me
         .unwrap();
     assert_eq!(audit.reads.get(), 2);
     out.1.close();
+    assert_eq!(
+        source.replica_user_control_head(&out.1, &out.0),
+        Err(IntentError::Rule(RuleError::StaleGeneration))
+    );
     assert_eq!(
         source.replica_user_control(&out.1, &out.0, bob.subject.user, control),
         Err(IntentError::Rule(RuleError::StaleGeneration))
@@ -152,6 +161,11 @@ fn user_original_io_rechecks_transport_and_uncertain_storage_blocks_even_live_se
             );
             assert_eq!(
                 source.replica_user_control(&out.1, &out.0, bob.subject.user, bob.genesis.id()),
+                Err(IntentError::RecoveryRequired)
+            );
+            assert_eq!(audit.reads.get(), before);
+            assert_eq!(
+                source.replica_user_control_head(&out.1, &out.0),
                 Err(IntentError::RecoveryRequired)
             );
             assert_eq!(audit.reads.get(), before);

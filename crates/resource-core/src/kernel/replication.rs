@@ -50,6 +50,19 @@ impl ReplicaView {
 }
 
 impl Kernel {
+    /// Discover the authenticated peer's own current identity head without
+    /// enumerating history. Signed originals carry the predecessor links.
+    /// This is a local head hint, not proof of complete remote history.
+    /// Recheck the original session before each actual output.
+    pub fn replica_user_control_head(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+    ) -> Result<UserControlId, RuleError> {
+        let peer = self.check_device_session(session, connection)?;
+        self.identity(peer.user)?.current_control()
+    }
+
     /// A currently authenticated device may retrieve its own user's signed
     /// identity history. This grants no other user's history, domain control,
     /// resource, key or bootstrap approval. Retired/unregistered devices must

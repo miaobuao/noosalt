@@ -57,6 +57,7 @@ struct Fixtures {
     enrollments: [ControlRecord<DeviceChanges>; 3],
     retirements: [ControlRecord<DeviceChanges>; 2],
     genesis_ids: [UserControlId; 3],
+    peer_enrollment_id: UserControlId,
 }
 
 impl Fixtures {
@@ -159,11 +160,13 @@ impl Fixtures {
                 })
                 .collect()
         });
+        let peer_enrollment_id = UserControlId::from_object_id(enrollments[1].object_id());
         Self {
             attempts,
             enrollments,
             retirements,
             genesis_ids: std::array::from_fn(|index| actors[index].genesis.id()),
+            peer_enrollment_id,
         }
     }
 }
@@ -506,11 +509,7 @@ impl Replay {
         };
     }
 
-    fn observation(
-        &mut self,
-        actors: &[Actor; 3],
-        genesis_ids: &[UserControlId; 3],
-    ) -> Observation {
+    fn observation(&mut self, actors: &[Actor; 3], fixtures: &Fixtures) -> Observation {
         let peer = actors[1].subject();
         // Passive transport-observation notifications must not change the
         // modeled authentication projection or wake for identity/session edits.
@@ -545,6 +544,17 @@ impl Replay {
         });
         if let Some(session) = &self.session {
             for (connection, same) in [(&self.connection, true), (&self.other, false)] {
+                let head = self.kernel.replica_user_control_head(session, connection);
+                if !session_invalid && same {
+                    let expected = if self.scenario == 3 && self.change > 0 {
+                        fixtures.peer_enrollment_id
+                    } else {
+                        fixtures.genesis_ids[1]
+                    };
+                    assert_eq!(head, Ok(expected), "identity head escaped its session");
+                } else {
+                    assert!(head.is_err(), "stale session disclosed an identity head");
+                }
                 for (index, actor) in actors.iter().enumerate() {
                     let allowed = !session_invalid && same && index == 1;
                     assert_eq!(
@@ -553,7 +563,7 @@ impl Replay {
                                 session,
                                 connection,
                                 actor.user,
-                                genesis_ids[index],
+                                fixtures.genesis_ids[index],
                             )
                             .is_ok(),
                         allowed,
@@ -616,7 +626,7 @@ fn replays_tlc_device_session_graph() {
                     replay.apply(actors, fixtures, step.event);
                 }
                 assert_eq!(
-                    replay.observation(actors, &fixtures.genesis_ids),
+                    replay.observation(actors, fixtures),
                     step.observation,
                     "session observation mismatch at line {}",
                     step.line

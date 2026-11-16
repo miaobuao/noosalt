@@ -10,6 +10,18 @@ use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    /// The peer's own current identity head, derived from the original kernel
+    /// without repository IO. Storage uncertainty still blocks discovery.
+    /// This hint grants no later output or control-acceptance qualification.
+    pub fn replica_user_control_head(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+    ) -> Result<UserControlId, IntentError> {
+        self.check_ready()?;
+        Ok(self.kernel.replica_user_control_head(session, connection)?)
+    }
+
     /// Retrieve the authenticated peer's own signed identity original through
     /// the committed journal. Recheck the original device qualification after
     /// repository callbacks. Returned data does not authorize later sends;
