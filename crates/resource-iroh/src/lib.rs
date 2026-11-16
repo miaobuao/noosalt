@@ -21,8 +21,8 @@ pub use body::{
 pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;
 pub use file_fetch::{
-    FileFetchAttempt, FileFetchAttempts, FileFetchProgress, FileFetchReady, FileFetchScan,
-    FileFetchSchedule, FileFetchTurn, FileFetchWaits,
+    FileFetchAttempt, FileFetchAttempts, FileFetchDispatch, FileFetchOutcome, FileFetchProgress,
+    FileFetchReady, FileFetchScan, FileFetchSchedule, FileFetchTurn, FileFetchWaits,
 };
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
 pub use metadata::{

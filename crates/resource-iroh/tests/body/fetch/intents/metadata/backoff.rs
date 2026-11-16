@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use resource_core::repository::RepositoryError;
 use resource_iroh::{
-    DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, FileFetchTurn, TransportEndpoint,
+    DeviceSourceQueue, FileFetchAttempts, FileFetchOutcome, FileFetchSchedule, FileFetchTurn,
+    TransportEndpoint,
 };
 use resource_types::replication::ReplicaBodyRequest;
 
@@ -98,16 +99,26 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                     .unwrap();
                 poll_fn(|cx| reply.poll_send(&missing, cx)).await.unwrap()
             });
-            let mut attempt = attempt.unwrap();
-            assert_eq!(
-                attempt
-                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
-                    .unwrap(),
-                FileFetchProgress::Metadata(MetadataFetchProgress::Unavailable(fact.id()))
-            );
+            let independent_handle = local(&receiver, &actors[1]);
+            let independent_attempts = FileFetchAttempts::new(&independent_handle);
             let mut waits = FileFetchWaits::new();
+            waits.resume(attempt.unwrap());
+            let ready = waits.next().await.unwrap();
+            let report = waits.dispatch(ready, &mut receiver, &mut received, &[], &mut NoEntropy);
+            assert_eq!(report.id, FETCH);
+            assert!(std::ptr::eq(report.connection(), &*missing_connection));
+            let FileFetchOutcome::Unavailable {
+                fact: unavailable,
+                attempt,
+            } = report.into_outcome()
+            else {
+                panic!("expected the first source's explicit unavailable decision");
+            };
+            assert_eq!(unavailable, fact.id());
+            assert!(waits.is_empty());
             let (timer, wake) = tokio::sync::oneshot::channel::<()>();
-            waits.resume_after(attempt, async move {
+            let mut timer = Some(timer);
+            waits.resume_after(*attempt, async move {
                 wake.await.unwrap();
             });
             assert!(
@@ -137,6 +148,46 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
             );
             assert!(scan.next(&mut receiver).unwrap().is_none());
             drop(scan);
+            let other = FileFetchId::from_bytes([0x98; 32]);
+            request(&mut receiver, &handle, other, &selection);
+            let (other_timer, other_wake) = tokio::sync::oneshot::channel::<()>();
+            waits.resume_after(
+                attempts
+                    .begin(
+                        FileFetchTurn {
+                            id: other,
+                            connection: available_connection.clone(),
+                        },
+                        &receiver,
+                        &key,
+                        RESPONSE_BUDGET,
+                    )
+                    .unwrap()
+                    .unwrap(),
+                async move {
+                    other_wake.await.unwrap();
+                },
+            );
+            // This container may also carry independently coordinated work.
+            // An equal private ID under another handle is not ours to cancel.
+            let (independent_timer, independent_wake) = tokio::sync::oneshot::channel::<()>();
+            waits.resume_after(
+                independent_attempts
+                    .begin(
+                        FileFetchTurn {
+                            id: FETCH,
+                            connection: missing_connection.clone(),
+                        },
+                        &receiver,
+                        &key,
+                        RESPONSE_BUDGET,
+                    )
+                    .unwrap()
+                    .unwrap(),
+                async move {
+                    independent_wake.await.unwrap();
+                },
+            );
             let ((), status) = tokio::join!(
                 async {
                     let ResourceIncoming::Metadata(incoming) =
@@ -160,24 +211,49 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                         let ready = waits.next().await.unwrap();
                         assert_eq!(ready.id, FETCH);
                         assert!(std::ptr::eq(ready.connection(), &*available_connection));
-                        let mut attempt = ready.into_result().unwrap();
-                        let progress = match attempt.advance(
+                        // Expire the old source immediately before the final
+                        // local completion dispatch, without dispatching it.
+                        if timer_ready
+                            && received.bytes.len() == body.ordered.len()
+                            && let Some(timer) = timer.take()
+                        {
+                            timer.send(()).unwrap();
+                        }
+                        let report = waits.dispatch(
+                            ready,
                             &mut receiver,
                             &mut received,
                             &[],
                             &mut Entropy(0x78),
-                        ) {
-                            Ok(progress) => progress,
-                            Err(TransportError::Service(IntentError::Repository(
-                                RepositoryError::Unavailable,
-                            ))) => {
+                        );
+                        let progress = match report.into_outcome() {
+                            FileFetchOutcome::Progressed(progress) => progress,
+                            FileFetchOutcome::Failed {
+                                error:
+                                    TransportError::Service(IntentError::Repository(
+                                        RepositoryError::Unavailable,
+                                    )),
+                                attempt: Some(attempt),
+                            } => {
                                 assert!(!publication_failed);
                                 assert!(retry_object.is_some());
                                 publication_failed = true;
-                                waits.resume_after(attempt, async {});
+                                // Dispatch preserves the exact staged bytes
+                                // and does not choose a retry or timer.
+                                assert_eq!(waits.len(), 3);
+                                waits.resume_after(*attempt, async {});
                                 continue;
                             }
-                            Err(error) => panic!("unexpected alternate failure: {error:?}"),
+                            FileFetchOutcome::Failed { error, .. } => {
+                                panic!("unexpected alternate failure: {error:?}");
+                            }
+                            FileFetchOutcome::Acquired(status) => {
+                                assert!(publication_failed);
+                                break status;
+                            }
+                            FileFetchOutcome::Unavailable { .. } => {
+                                panic!("the alternate source has all originals");
+                            }
                         };
                         if publication_failed && let Some(id) = retry_object.take() {
                             // A delayed local retry keeps the staged ciphertext
@@ -188,24 +264,17 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                             );
                         }
                         match progress {
-                            FileFetchProgress::NeedsNetwork => waits.exchange(attempt),
-                            FileFetchProgress::WaitingForShared => waits.wait_for_shared(attempt),
                             FileFetchProgress::Body(BodyFetchProgress::Staged(id))
                                 if !publication_failed =>
                             {
                                 retry_object = Some(id);
                                 received.publication_error = Some(RepositoryError::Unavailable);
-                                waits.resume(attempt);
                             }
-                            FileFetchProgress::Progressed
+                            FileFetchProgress::NeedsNetwork
+                            | FileFetchProgress::WaitingForShared
+                            | FileFetchProgress::Progressed
                             | FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
-                            | FileFetchProgress::Body(_) => waits.resume(attempt),
-                            FileFetchProgress::Complete => {
-                                assert!(publication_failed);
-                                break attempt
-                                    .finish(&mut receiver, &received, &mut Entropy(0x7a))
-                                    .unwrap();
-                            }
+                            | FileFetchProgress::Body(_) => {}
                             progress => panic!("unexpected alternate progress: {progress:?}"),
                         }
                     }
@@ -218,19 +287,41 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_ready()
             );
-            assert_eq!(waits.len(), 1);
-            // Even an expired delay must be discarded when the completion
-            // event removes the need for this source. Do not retry it first.
-            if timer_ready {
-                timer.send(()).unwrap();
-            } else {
-                assert!(!timer.is_closed());
-                assert_eq!(waits.cancel(FETCH), 1);
+            // Successful original finish discarded the old source before
+            // returning the event, even when its delay had already expired.
+            if let Some(timer) = timer {
                 assert!(timer.is_closed());
+            } else {
+                assert!(timer_ready);
             }
-            if timer_ready {
-                assert_eq!(waits.cancel(FETCH), 1);
-            }
+            assert_eq!(waits.len(), 2);
+            assert!(!independent_timer.is_closed());
+            assert_eq!(waits.cancel(FETCH), 1);
+            assert!(independent_timer.is_closed());
+            drop(independent_attempts);
+            assert!(!other_timer.is_closed());
+            assert_eq!(
+                receiver.file_fetch_status(&handle, other).unwrap().phase,
+                FileFetchPhase::Pending
+            );
+            let other_turn = || FileFetchTurn {
+                id: other,
+                connection: available_connection.clone(),
+            };
+            assert!(
+                attempts
+                    .begin(other_turn(), &receiver, &key, RESPONSE_BUDGET)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(waits.cancel(other), 1);
+            assert!(other_timer.is_closed());
+            drop(
+                attempts
+                    .begin(other_turn(), &receiver, &key, RESPONSE_BUDGET)
+                    .unwrap()
+                    .unwrap(),
+            );
             assert!(waits.is_empty());
             assert!(waits.next().await.is_none());
             assert!(missing_request.await.is_err());
@@ -242,8 +333,8 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                 attempts.begin(stale, &receiver, &key, RESPONSE_BUDGET),
                 Err(TransportError::Service(IntentError::InvalidFileFetch))
             ));
-            assert_eq!(receiver.pending_file_fetch_count(&handle).unwrap(), 0);
-            assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 1);
+            assert_eq!(receiver.pending_file_fetch_count(&handle).unwrap(), 1);
+            assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 2);
             assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 1);
             assert_eq!(missing.kernel().unwrap().retained_fact_count(), 0);
             assert_eq!(received.bytes.len(), body.ordered.len());
@@ -382,7 +473,16 @@ async fn a_terminated_body_driver_cannot_keep_its_lease_and_admission_during_a_d
         let ready = waits.next().await.unwrap();
         assert_eq!(ready.id, FETCH);
         assert!(std::ptr::eq(ready.connection(), &*link));
-        assert!(matches!(ready.into_result(), Err(TransportError::Finished)));
+        let report = waits.dispatch(ready, &mut receiver, &mut received, &[], &mut NoEntropy);
+        assert_eq!(report.id, FETCH);
+        assert!(std::ptr::eq(report.connection(), &*link));
+        assert!(matches!(
+            report.into_outcome(),
+            FileFetchOutcome::Failed {
+                error: TransportError::Finished,
+                attempt: None,
+            }
+        ));
         assert!(timer.is_closed());
         assert!(waits.is_empty());
         assert_eq!(

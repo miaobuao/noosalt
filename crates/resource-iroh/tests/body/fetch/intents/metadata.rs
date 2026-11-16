@@ -8,6 +8,8 @@ use super::*;
 
 #[path = "metadata/backoff.rs"]
 mod backoff;
+#[path = "metadata/dispatch.rs"]
+mod dispatch;
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
 #[path = "metadata/shared.rs"]

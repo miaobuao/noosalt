@@ -5,6 +5,7 @@ use std::task::{Context, Poll, Waker};
 
 use futures_util::Stream;
 use futures_util::stream::FuturesUnordered;
+use resource_core::LocalWorkHandle;
 use resource_types::FileFetchId;
 
 use crate::resource::ConnectionOwner;
@@ -25,8 +26,8 @@ type OwnerWait<'a> = Pin<Box<dyn Future<Output = Outcome<'a>> + 'a>>;
 #[must_use = "advance the returned attempt or handle its failure"]
 pub struct FileFetchReady<'a> {
     pub id: FileFetchId,
-    result: Outcome<'a>,
-    connection: ConnectionOwner<'a>,
+    pub(super) result: Outcome<'a>,
+    pub(super) connection: ConnectionOwner<'a>,
 }
 
 impl<'a> FileFetchReady<'a> {
@@ -42,6 +43,7 @@ impl<'a> FileFetchReady<'a> {
 
 struct WaitingState<'a> {
     id: FileFetchId,
+    handle: &'a LocalWorkHandle,
     connection: ConnectionOwner<'a>,
     future: OwnerWait<'a>,
 }
@@ -144,8 +146,9 @@ impl<'a> FileFetchWaits<'a> {
         wake: impl Future<Output = ()> + Send + 'a,
     ) {
         let id = attempt.id();
+        let handle = attempt.handle;
         let connection = attempt.owner.clone();
-        self.push(id, connection, Box::pin(delay(attempt, wake)));
+        self.push(id, handle, connection, Box::pin(delay(attempt, wake)));
     }
 
     /// Park an owner until the host's platform wake future completes, keeping
@@ -164,28 +167,38 @@ impl<'a> FileFetchWaits<'a> {
         wake: impl Future<Output = ()> + 'a,
     ) {
         let id = attempt.id();
+        let handle = attempt.handle;
         let connection = attempt.owner.clone();
-        self.push(id, connection, Box::pin(delay(attempt, wake)));
+        self.push(id, handle, connection, Box::pin(delay(attempt, wake)));
     }
 
     /// Move an owner into its original stream-open or request/reply wait.
     pub fn exchange(&mut self, attempt: FileFetchAttempt<'a, 'a>) {
         let id = attempt.id();
+        let handle = attempt.handle;
         let connection = attempt.owner.clone();
-        self.push(id, connection, Box::pin(attempt.exchange()));
+        self.push(id, handle, connection, Box::pin(attempt.exchange()));
     }
 
     /// Move an owner into its original shared-body/qualification wait.
     pub fn wait_for_shared(&mut self, attempt: FileFetchAttempt<'a, 'a>) {
         let id = attempt.id();
+        let handle = attempt.handle;
         let connection = attempt.owner.clone();
-        self.push(id, connection, Box::pin(attempt.wait_for_shared()));
+        self.push(id, handle, connection, Box::pin(attempt.wait_for_shared()));
     }
 
-    fn push(&mut self, id: FileFetchId, connection: ConnectionOwner<'a>, future: OwnerWait<'a>) {
+    fn push(
+        &mut self,
+        id: FileFetchId,
+        handle: &'a LocalWorkHandle,
+        connection: ConnectionOwner<'a>,
+        future: OwnerWait<'a>,
+    ) {
         self.waiting.push(Waiting {
             state: Some(WaitingState {
                 id,
+                handle,
                 connection,
                 future,
             }),
@@ -240,22 +253,31 @@ impl<'a> FileFetchWaits<'a> {
     /// Ready attempts already returned to the host must be dropped separately.
     /// Explicit cancellation scans the current waits; normal wakeup does not.
     pub fn cancel(&mut self, id: FileFetchId) -> usize {
-        self.cancel_where(|candidate, _| candidate == id)
+        self.cancel_where(|candidate, _, _| candidate == id)
     }
 
     /// Cancel only this exact connection instance, preserving replacements
     /// to the same endpoint. This does not remove it from a source schedule.
     pub fn cancel_connection(&mut self, connection: &DeviceConnection) -> usize {
-        self.cancel_where(|_, candidate| std::ptr::eq(candidate, connection))
+        self.cancel_where(|_, candidate, _| std::ptr::eq(candidate, connection))
     }
 
-    fn cancel_where(&mut self, matches: impl Fn(FileFetchId, &DeviceConnection) -> bool) -> usize {
+    pub(super) fn cancel_for(&mut self, handle: &LocalWorkHandle, id: FileFetchId) -> usize {
+        self.cancel_where(|candidate, _, candidate_handle| {
+            candidate == id && std::ptr::eq(candidate_handle, handle)
+        })
+    }
+
+    fn cancel_where(
+        &mut self,
+        matches: impl Fn(FileFetchId, &DeviceConnection, &LocalWorkHandle) -> bool,
+    ) -> usize {
         let mut cancelled = 0;
         for wait in self.waiting.iter_mut() {
             if wait
                 .state
                 .as_ref()
-                .is_some_and(|state| matches(state.id, &state.connection))
+                .is_some_and(|state| matches(state.id, &state.connection, state.handle))
             {
                 drop(wait.state.take());
                 if let Some(waker) = wait.waker.take() {
@@ -271,7 +293,7 @@ impl<'a> FileFetchWaits<'a> {
         }
         let local_before = self.local.len();
         self.local
-            .retain(|attempt| !matches(attempt.id(), &attempt.owner));
+            .retain(|attempt| !matches(attempt.id(), &attempt.owner, attempt.handle));
         cancelled + local_before - self.local.len()
     }
 }
