@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -305,7 +305,8 @@ impl<'a> FileFetchWaits<'a> {
     /// ended wishes for this exact work-handle instance. Subscribe before
     /// inspecting work to avoid a lost wake; the notification proves no result.
     ///
-    /// Only active owners are inspected, not the historical task list. All
+    /// Only active owners are inspected, not the historical task list. Each
+    /// distinct wish is queried once, even with multiple source owners. All
     /// lookups must succeed before any owner is cancelled; locking, recovery
     /// or a stale handle leaves this container unchanged for explicit host
     /// cleanup. No repository IO, entropy or durable mutation is performed.
@@ -316,13 +317,14 @@ impl<'a> FileFetchWaits<'a> {
         handle: &LocalWorkHandle,
     ) -> Result<usize, IntentError> {
         session.pending_file_fetch_count(handle)?;
-        let mut ended = BTreeSet::new();
+        let mut ended = BTreeMap::new();
         let mut consider = |candidate_handle: &LocalWorkHandle, id: FileFetchId| {
             if std::ptr::eq(candidate_handle, handle)
-                && !ended.contains(&id)
-                && session.file_fetch_status(handle, id)?.phase != FileFetchPhase::Pending
+                && let Entry::Vacant(entry) = ended.entry(id)
             {
-                ended.insert(id);
+                entry.insert(
+                    session.file_fetch_status(handle, id)?.phase != FileFetchPhase::Pending,
+                );
             }
             Ok::<_, IntentError>(())
         };
@@ -334,11 +336,11 @@ impl<'a> FileFetchWaits<'a> {
         for attempt in &self.local {
             consider(attempt.handle, attempt.id())?;
         }
-        if ended.is_empty() {
+        if !ended.values().any(|ended| *ended) {
             return Ok(0);
         }
         Ok(self.cancel_where(|id, _, candidate_handle| {
-            std::ptr::eq(candidate_handle, handle) && ended.contains(&id)
+            std::ptr::eq(candidate_handle, handle) && ended.get(&id) == Some(&true)
         }))
     }
 

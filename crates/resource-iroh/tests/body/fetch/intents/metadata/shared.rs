@@ -477,6 +477,22 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
             });
             timers.push(timer);
         }
+        // Independently opened owners may share a wish without using this
+        // admission index. Cleanup must inspect a wish once and drop every
+        // ended owner, while preserving all pending owners and their timers.
+        for id in [FETCH, pending] {
+            let attempt = turn(id, &connection)
+                .begin(&receiver, &handle, &key, RESPONSE_BUDGET)
+                .unwrap();
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            waits.resume_after(attempt, async move {
+                wake.await.unwrap();
+            });
+            timers.push(timer);
+        }
+        assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 0);
+        assert_eq!(waits.len(), 5);
+        assert!(timers.iter().all(|timer| !timer.is_closed()));
         let mut changed = receiver.file_fetch_changed(&handle).unwrap();
         let FileFetchEvent::Ready(ready) = waits.next_or_changed(&mut changed).await else {
             panic!("moving owners must not notify private-wish observers");
@@ -493,12 +509,14 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
             waits.next_or_changed(&mut changed).await,
             FileFetchEvent::Changed
         ));
-        assert_eq!(waits.len(), 3);
+        assert_eq!(waits.len(), 5);
         let mut changed = receiver.file_fetch_changed(&handle).unwrap();
-        assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 2);
-        assert_eq!(waits.len(), 1);
+        assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 3);
+        assert_eq!(waits.len(), 2);
         assert!(timers[0].is_closed());
         assert!(!timers[1].is_closed());
+        assert!(timers[2].is_closed());
+        assert!(!timers[3].is_closed());
         assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 0);
         let wakes = Arc::<Wakes>::default();
         let waker = Waker::from(wakes.clone());
@@ -509,7 +527,7 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
                 .is_pending()
         );
         assert!(!timers[1].is_closed());
-        assert_eq!(waits.len(), 1);
+        assert_eq!(waits.len(), 2);
         assert!(
             attempts
                 .begin(turn(pending, &connection), &receiver, &key, RESPONSE_BUDGET)
@@ -523,8 +541,9 @@ async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
                 Err(TransportError::Service(IntentError::InvalidFileFetch))
             ));
         }
-        assert_eq!(waits.cancel(pending), 1);
+        assert_eq!(waits.cancel(pending), 2);
         assert!(timers[1].is_closed());
+        assert!(timers[3].is_closed());
         assert!(
             pin!(waits.next_or_changed(&mut changed))
                 .as_mut()
