@@ -44,7 +44,7 @@ async fn incoming_lengths_truncation_schema_and_modes_fail_closed_per_stream() {
                 0 => assert!(matches!(
                     result,
                     Err(TransportError::ReceiveBudget {
-                        maximum: resource_types::replication::ReplicaResourceScope::MAX_ENCODED_LEN,
+                        maximum: resource_types::replication::ReplicaStreamScope::MAX_ENCODED_LEN,
                         ..
                     })
                 )),
@@ -266,7 +266,7 @@ async fn cancelling_partial_frames_abandons_the_stream_without_closing_the_devic
         let scope = ReplicaMetadataScope::Facts { target: target() };
         let encoded = scope.to_canonical_bytes();
         for header_bytes in [4, 8] {
-            let (stream, (send, _recv)) = tokio::join!(link.accept_resource_stream(), async {
+            let (stream, (send, _recv)) = tokio::join!(link.accept_replica_stream(), async {
                 let (mut send, recv) = raw.open_bi().await.unwrap();
                 send.write_all(&(encoded.len() as u64).to_be_bytes()[..header_bytes])
                     .await

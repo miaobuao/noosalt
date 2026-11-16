@@ -5,6 +5,42 @@ use super::*;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
+fn own_user_stream_cannot_select_a_user_or_resource() {
+    use resource_types::replication::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaStreamScope};
+
+    let bytes = [0x84, 1, 3, 0xf6, 0xf6];
+    strict(&ReplicaStreamScope::UserControl, &bytes);
+    assert_eq!(
+        ReplicaMetadataScope::from_canonical_bytes(&bytes),
+        Err(DecodeError::UnsupportedProfile)
+    );
+    assert_eq!(
+        ReplicaBodyScope::from_canonical_bytes(&bytes),
+        Err(DecodeError::UnsupportedProfile)
+    );
+    for index in [3, 4] {
+        for replacement in [vec![0], vec![0x80], {
+            let mut id = vec![0x58, 0x20];
+            id.extend([0xff; 32]);
+            id
+        }] {
+            let mut changed = bytes.to_vec();
+            changed.splice(index..=index, replacement);
+            assert!(ReplicaStreamScope::from_canonical_bytes(&changed).is_err());
+        }
+    }
+    for (index, value) in [(1, 0), (1, 2), (2, 4)] {
+        let mut changed = bytes;
+        changed[index] = value;
+        assert_eq!(
+            ReplicaStreamScope::from_canonical_bytes(&changed),
+            Err(DecodeError::UnsupportedProfile)
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
 fn own_user_requests_have_fixed_strict_schema_one_vectors() {
     let id = UserControlId::from_object_id(ObjectId::from_bytes([0xff; 32]));
     for (request, expected) in [

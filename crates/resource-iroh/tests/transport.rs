@@ -167,7 +167,7 @@ async fn observation_revocation_wakes_resource_accept_and_prevents_unpolled_stre
             )
             .unwrap();
         let mut opening = Box::pin(opening.open());
-        let mut accepting = Box::pin(a.accept_resource());
+        let mut accepting = Box::pin(a.accept_replica());
         let wakes = Arc::<Wakes>::default();
         let waker = Waker::from(wakes.clone());
         assert!(

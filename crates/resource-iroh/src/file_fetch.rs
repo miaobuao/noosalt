@@ -7,7 +7,7 @@ use resource_types::replication::{ReplicaBodyScope, ReplicaMetadataScope};
 use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FileFetchId};
 
-use crate::resource::ConnectionOwner;
+use crate::streams::ConnectionOwner;
 use crate::{
     BodyClient, BodyFetchProgress, BodyOpening, DeviceConnection, FileBodyFetch, MetadataClient,
     MetadataFetch, MetadataFetchProgress, MetadataOpening, TransportError,

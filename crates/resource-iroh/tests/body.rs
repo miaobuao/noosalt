@@ -9,7 +9,7 @@ use resource_core::repository::{ObjectRepository, Repository};
 use resource_crypto::DomainIndexKey;
 use resource_iroh::{
     BodyClient, BodyIncoming, BodyPreparation, BodyReply, BodyRequest, BodyServer,
-    DeviceConnection, ResourceIncoming, TransportError,
+    DeviceConnection, ReplicaIncoming, TransportError,
 };
 use resource_service::{IntentError, ResourceSession};
 use resource_types::codec::WireValue;
@@ -38,9 +38,11 @@ fn scope(version: FactId, selection: ReplicaBodySelection) -> ReplicaBodyScope {
 }
 
 async fn accept_body(link: &DeviceConnection) -> Result<BodyIncoming<'_>, TransportError> {
-    match link.accept_resource().await? {
-        ResourceIncoming::Body(incoming) => Ok(incoming),
-        ResourceIncoming::Metadata(_) => Err(TransportError::WrongProtocol),
+    match link.accept_replica().await? {
+        ReplicaIncoming::Body(incoming) => Ok(incoming),
+        ReplicaIncoming::Metadata(_) | ReplicaIncoming::UserControl(_) => {
+            Err(TransportError::WrongProtocol)
+        }
     }
 }
 

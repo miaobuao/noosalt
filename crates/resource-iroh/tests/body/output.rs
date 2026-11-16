@@ -200,7 +200,7 @@ async fn cancellation_of_each_stream_owner_reclaims_only_its_runtime_lease() {
         let key = index();
         let selection = scope(fact.id(), ReplicaBodySelection::Full);
         drop(b.begin_body(receiver.kernel().unwrap(), selection.clone(), RESPONSE_BUDGET).unwrap().open());
-        drop(a.accept_resource());
+        drop(a.accept_replica());
         for operation in 0..4 {
             let (server, client) = open([&a, &b], &mut sender, &mut objects, &receiver, &key, selection.clone()).await;
             if operation == 0 {

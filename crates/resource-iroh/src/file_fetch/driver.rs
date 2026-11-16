@@ -10,7 +10,7 @@ use resource_service::{FileFetchChanged, ResourceSession};
 use resource_types::DomainControlId;
 use resource_types::seal::ResourceSealProof;
 
-use crate::resource::ConnectionOwner;
+use crate::streams::ConnectionOwner;
 use crate::{DeviceConnection, DeviceSourceQueue, TransportError};
 
 use super::schedule::ScanCursor;

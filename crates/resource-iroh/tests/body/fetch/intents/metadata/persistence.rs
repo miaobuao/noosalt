@@ -65,7 +65,7 @@ async fn automatic_acquisition_reopens_the_sqlite_wish_and_file_cache_after_a_pu
             assert!(observed.upgrade().is_some());
             let ((server, exchanges), status) = tokio::join!(
                 async {
-                    let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
+                    let ReplicaIncoming::Metadata(incoming) = a.accept_replica().await.unwrap()
                     else {
                         panic!("expected the original metadata phase");
                     };

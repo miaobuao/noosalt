@@ -4,7 +4,7 @@ use resource_service::{FileFetchStatus, ResourceSession};
 use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FactId, FileFetchId};
 
-use crate::resource::ConnectionOwner;
+use crate::streams::ConnectionOwner;
 use crate::{DeviceConnection, MetadataFetchProgress, TransportError};
 
 use super::{FileFetchAttempt, FileFetchProgress, FileFetchReady, FileFetchWaits};

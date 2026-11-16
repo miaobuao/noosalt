@@ -10,7 +10,7 @@ use resource_core::repository::Repository;
 use resource_service::{FileFetchChanged, FileFetchPhase, IntentError, ResourceSession};
 use resource_types::FileFetchId;
 
-use crate::resource::ConnectionOwner;
+use crate::streams::ConnectionOwner;
 use crate::{DeviceConnection, TransportError};
 
 use super::FileFetchAttempt;

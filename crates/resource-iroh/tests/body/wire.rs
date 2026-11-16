@@ -15,7 +15,7 @@ async fn malformed_body_headers_commands_and_qualification_fail_per_stream_witho
         let link = authenticate_raw(transport, &raw, &pair.actors, sender.kernel().unwrap()).await;
         let selection = scope(fact.id(), ReplicaBodySelection::Full);
         for fault in 0..5 {
-            let (result, _streams) = tokio::join!(link.accept_resource(), async {
+            let (result, _streams) = tokio::join!(link.accept_replica(), async {
                 let (mut send, recv) = raw.open_bi().await.unwrap();
                 let mut bytes = selection.to_canonical_bytes();
                 match fault {

@@ -8,7 +8,7 @@ use std::task::{Context, Poll, Waker};
 use resource_core::authority::{DomainChange, Role};
 use resource_core::{RuleError, repository::Repository};
 use resource_iroh::{
-    DeviceConnection, MetadataClient, MetadataIncoming, MetadataServer, ResourceIncoming,
+    DeviceConnection, MetadataClient, MetadataIncoming, MetadataServer, ReplicaIncoming,
     TransportError,
 };
 use resource_service::{IntentError, ReplicaMetadataStep, ResourceSession};
@@ -27,9 +27,11 @@ use support::*;
 const RESPONSE_BUDGET: usize = 64 * 1024;
 
 async fn accept_metadata(link: &DeviceConnection) -> Result<MetadataIncoming<'_>, TransportError> {
-    match link.accept_resource().await? {
-        ResourceIncoming::Metadata(incoming) => Ok(incoming),
-        ResourceIncoming::Body(_) => Err(TransportError::WrongProtocol),
+    match link.accept_replica().await? {
+        ReplicaIncoming::Metadata(incoming) => Ok(incoming),
+        ReplicaIncoming::Body(_) | ReplicaIncoming::UserControl(_) => {
+            Err(TransportError::WrongProtocol)
+        }
     }
 }
 

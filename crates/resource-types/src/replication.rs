@@ -5,7 +5,7 @@ pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod body;
 pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
 mod scope;
-pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaResourceScope};
+pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaStreamScope};
 mod user_control;
 pub use user_control::ReplicaUserControlRequest;
 

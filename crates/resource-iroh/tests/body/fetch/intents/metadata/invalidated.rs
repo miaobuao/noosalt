@@ -110,7 +110,7 @@ async fn original_metadata_qualification_wakes_network_waits_without_ending_the_
             let delayed = b
                 .begin_file_fetch(&receiver, &handle, FETCH, &key, RESPONSE_BUDGET)
                 .unwrap();
-            let (delayed, delayed_incoming) = tokio::join!(delayed.exchange(), a.accept_resource());
+            let (delayed, delayed_incoming) = tokio::join!(delayed.exchange(), a.accept_replica());
             let mut delayed = delayed.unwrap();
             let delayed_incoming = delayed_incoming.unwrap();
             assert_eq!(

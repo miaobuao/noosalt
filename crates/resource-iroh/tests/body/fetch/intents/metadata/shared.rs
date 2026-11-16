@@ -90,9 +90,9 @@ async fn shared_attempts_recheck_hints_and_release_connections_on_original_inval
             let server = if before_poll {
                 None
             } else {
-                let (opened, incoming) = tokio::join!(fetch.exchange(), a.accept_resource());
+                let (opened, incoming) = tokio::join!(fetch.exchange(), a.accept_replica());
                 fetch = opened.unwrap();
-                let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+                let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
                     panic!("expected metadata");
                 };
                 assert_eq!(
@@ -226,7 +226,7 @@ async fn attempt_admission_distinguishes_wishes_and_exact_connections_and_releas
         let retry = begin(FETCH, &connections[0]).unwrap();
         drop(begin(other, &connections[0]).unwrap());
         assert!(begin(FETCH, &connections[1]).is_none());
-        let (ready, incoming) = tokio::join!(waits.next(), remotes[1].accept_resource());
+        let (ready, incoming) = tokio::join!(waits.next(), remotes[1].accept_replica());
         let ready = ready.unwrap();
         assert_eq!(ready.id, FETCH);
         assert!(std::ptr::eq(ready.connection(), &*connections[1]));

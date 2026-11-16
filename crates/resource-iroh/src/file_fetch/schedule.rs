@@ -6,7 +6,7 @@ use resource_crypto::DomainIndexKey;
 use resource_service::ResourceSession;
 use resource_types::FileFetchId;
 
-use crate::resource::ConnectionOwner;
+use crate::streams::ConnectionOwner;
 use crate::{DeviceConnection, DeviceSourceQueue, TransportError};
 
 use super::FileFetchAttempt;

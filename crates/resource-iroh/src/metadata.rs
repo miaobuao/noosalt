@@ -13,7 +13,7 @@ use resource_types::seal::ResourceSealProof;
 use resource_types::{DomainControlId, FactId};
 
 use crate::framing::{FrameWrite, read_frame, write_frame};
-use crate::resource::{Channel, ConnectionOwner};
+use crate::streams::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
 mod fetch;

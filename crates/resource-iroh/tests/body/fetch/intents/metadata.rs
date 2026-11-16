@@ -35,8 +35,8 @@ async fn open_metadata<'c>(
             RESPONSE_BUDGET,
         )
         .unwrap();
-    let (client, incoming) = tokio::join!(opening.open(), links[0].accept_resource());
-    let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+    let (client, incoming) = tokio::join!(opening.open(), links[0].accept_replica());
+    let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
         panic!("expected the original exact-fact stream");
     };
     (incoming.qualify(sender, &[]).unwrap(), client.unwrap())
@@ -112,7 +112,7 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
                 RESPONSE_BUDGET,
             )
             .unwrap();
-        let (client, incoming) = tokio::join!(inventory.open(), a.accept_resource());
+        let (client, incoming) = tokio::join!(inventory.open(), a.accept_replica());
         assert!(matches!(
             client.unwrap().begin_file_fetch(&receiver, &handle, FETCH),
             Err(TransportError::WrongProtocol)
@@ -179,8 +179,7 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
         assert_eq!(fetch.id(), FETCH);
         let ((), (status, retained)) = tokio::join!(
             async {
-                let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
-                else {
+                let ReplicaIncoming::Metadata(incoming) = a.accept_replica().await.unwrap() else {
                     panic!("metadata must precede the body");
                 };
                 serve_metadata(incoming.qualify(&sender, &[]).unwrap(), &sender).await;
@@ -254,9 +253,9 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
         let mut fetch = b
             .begin_file_fetch(&receiver, &handle, cancelled, &key, RESPONSE_BUDGET)
             .unwrap();
-        let (fetch_result, incoming) = tokio::join!(fetch.exchange(), a.accept_resource());
+        let (fetch_result, incoming) = tokio::join!(fetch.exchange(), a.accept_replica());
         fetch = fetch_result.unwrap();
-        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+        let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
             panic!("expected metadata");
         };
         let server = incoming.qualify(&sender, &[]).unwrap();
@@ -313,9 +312,9 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
         let fetch = b
             .begin_file_fetch(&receiver, &handle, unavailable, &key, RESPONSE_BUDGET)
             .unwrap();
-        let (fetch, incoming) = tokio::join!(fetch.exchange(), a.accept_resource());
+        let (fetch, incoming) = tokio::join!(fetch.exchange(), a.accept_replica());
         let mut fetch = fetch.unwrap();
-        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+        let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
             panic!("expected metadata");
         };
         let server = incoming.qualify(&sender, &[]).unwrap();

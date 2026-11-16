@@ -34,24 +34,32 @@ pub struct ReplicaBodyScope {
     pub selection: ReplicaBodySelection,
 }
 
-/// All resource streams share one dispatch header and one accepting path.
-/// Metadata keeps its original schema-one bytes; body uses the next mode tag.
+/// All replication streams share one dispatch header and one accepting path.
+/// A user-control stream has no caller-supplied user or resource scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub enum ReplicaResourceScope {
+pub enum ReplicaStreamScope {
     Metadata(ReplicaMetadataScope),
     Body(ReplicaBodyScope),
+    UserControl,
 }
 
-impl ReplicaResourceScope {
+impl ReplicaStreamScope {
     /// The largest header contains two full-width unsigned range endpoints.
     pub const MAX_ENCODED_LEN: usize = 127;
 }
 
-impl WireValue for ReplicaResourceScope {
+impl WireValue for ReplicaStreamScope {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Metadata(scope) => scope.encode(encoder),
             Self::Body(scope) => scope.encode(encoder),
+            Self::UserControl => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                encoder.null();
+                encoder.null();
+            }
         }
     }
 
@@ -59,23 +67,29 @@ impl WireValue for ReplicaResourceScope {
         decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
-        let target = ResourceRef::decode(decoder)?;
         match tag {
             0 => Ok(Self::Metadata(ReplicaMetadataScope::Inventory {
-                target,
+                target: ResourceRef::decode(decoder)?,
                 kind: ResourceKind::decode(decoder)?,
             })),
             1 => {
+                let target = ResourceRef::decode(decoder)?;
                 decoder.null()?;
                 Ok(Self::Metadata(ReplicaMetadataScope::Facts { target }))
             }
             2 => {
+                let target = ResourceRef::decode(decoder)?;
                 decoder.array(2)?;
                 Ok(Self::Body(ReplicaBodyScope {
                     target,
                     version: FactId::decode(decoder)?,
                     selection: ReplicaBodySelection::decode(decoder)?,
                 }))
+            }
+            3 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::UserControl)
             }
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -101,9 +115,11 @@ impl WireValue for ReplicaMetadataScope {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        match ReplicaResourceScope::decode(decoder)? {
-            ReplicaResourceScope::Metadata(scope) => Ok(scope),
-            ReplicaResourceScope::Body(_) => Err(DecodeError::UnsupportedProfile),
+        match ReplicaStreamScope::decode(decoder)? {
+            ReplicaStreamScope::Metadata(scope) => Ok(scope),
+            ReplicaStreamScope::Body(_) | ReplicaStreamScope::UserControl => {
+                Err(DecodeError::UnsupportedProfile)
+            }
         }
     }
 }
@@ -120,9 +136,11 @@ impl WireValue for ReplicaBodyScope {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        match ReplicaResourceScope::decode(decoder)? {
-            ReplicaResourceScope::Body(scope) => Ok(scope),
-            ReplicaResourceScope::Metadata(_) => Err(DecodeError::UnsupportedProfile),
+        match ReplicaStreamScope::decode(decoder)? {
+            ReplicaStreamScope::Body(scope) => Ok(scope),
+            ReplicaStreamScope::Metadata(_) | ReplicaStreamScope::UserControl => {
+                Err(DecodeError::UnsupportedProfile)
+            }
         }
     }
 }

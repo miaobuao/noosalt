@@ -59,7 +59,7 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
             // Dispatch is not a resource qualification. Keep both incoming
             // streams alive without granting output rights or replying.
             let opening = a.begin_metadata(&pair.kernels[0], metadata, 128).unwrap();
-            let (client, incoming_metadata) = tokio::join!(opening.open(), b.accept_resource());
+            let (client, incoming_metadata) = tokio::join!(opening.open(), b.accept_replica());
             let incoming_metadata = incoming_metadata.unwrap();
             let mut exchange = Box::pin(
                 client
@@ -67,12 +67,12 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
                     .exchange(ReplicaMetadataRequest::Fact(version)),
             );
             let opening = a.begin_body(&pair.kernels[0], body.clone(), 128).unwrap();
-            let (client, incoming_body) = tokio::join!(opening.open(), b.accept_resource());
+            let (client, incoming_body) = tokio::join!(opening.open(), b.accept_replica());
             let incoming_body = incoming_body.unwrap();
             let mut next = Box::pin(client.unwrap().next());
             let opening = b.begin_metadata(&pair.kernels[1], metadata, 128).unwrap();
             let (unread_client, unread_scope) =
-                tokio::join!(opening.open(), a.accept_resource_stream());
+                tokio::join!(opening.open(), a.accept_replica_stream());
             let unread_client = unread_client.unwrap();
             let unread_scope = unread_scope.unwrap();
             let opening_metadata = a
@@ -80,7 +80,7 @@ async fn device_qualification_cancels_resource_accept_open_and_unanswered_unqual
                 .unwrap()
                 .open();
             let opening_body = a.begin_body(&pair.kernels[0], body, 128).unwrap().open();
-            let mut accepting = Box::pin(a.accept_resource());
+            let mut accepting = Box::pin(a.accept_replica());
             let wakes = Arc::<Wakes>::default();
             let waker = Waker::from(wakes.clone());
             assert!(

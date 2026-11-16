@@ -72,9 +72,9 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                 .unwrap()
                 .unwrap();
             let (attempt, incoming) =
-                tokio::join!(attempt.exchange(), missing_peer.accept_resource());
+                tokio::join!(attempt.exchange(), missing_peer.accept_replica());
             let mut attempt = attempt.unwrap();
-            let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+            let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
                 panic!("expected exact metadata from the first source");
             };
             let server = incoming.qualify(&missing, &[]).unwrap();
@@ -190,8 +190,8 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
             );
             let ((), status) = tokio::join!(
                 async {
-                    let ResourceIncoming::Metadata(incoming) =
-                        available_peer.accept_resource().await.unwrap()
+                    let ReplicaIncoming::Metadata(incoming) =
+                        available_peer.accept_replica().await.unwrap()
                     else {
                         panic!("expected exact metadata from the alternate source");
                     };

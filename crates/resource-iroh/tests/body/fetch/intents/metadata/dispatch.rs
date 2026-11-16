@@ -72,7 +72,7 @@ async fn failed_finish_dispatch_does_not_report_acquisition_or_cancel_another_so
         });
         let ((), ()) = tokio::join!(
             async {
-                let ResourceIncoming::Metadata(incoming) = peer.accept_resource().await.unwrap()
+                let ReplicaIncoming::Metadata(incoming) = peer.accept_replica().await.unwrap()
                 else {
                     panic!("expected metadata");
                 };

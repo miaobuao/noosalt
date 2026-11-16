@@ -4,7 +4,7 @@ use resource_types::cipher::{
 use resource_types::codec::{DecodeError, WireValue};
 use resource_types::replication::{
     ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodyScope, ReplicaBodySelection,
-    ReplicaMetadataScope, ReplicaResourceScope,
+    ReplicaMetadataScope, ReplicaStreamScope,
 };
 use resource_types::*;
 
@@ -53,22 +53,22 @@ fn resource_dispatch_preserves_metadata_and_binds_exact_body_selection_without_k
         let scope = scope(selection);
         let bytes = scope_bytes(&encoded);
         strict(&scope, &bytes);
-        strict(&ReplicaResourceScope::Body(scope.clone()), &bytes);
-        assert!(bytes.len() <= ReplicaResourceScope::MAX_ENCODED_LEN);
+        strict(&ReplicaStreamScope::Body(scope.clone()), &bytes);
+        assert!(bytes.len() <= ReplicaStreamScope::MAX_ENCODED_LEN);
         if encoded.len() == 20 {
-            assert_eq!(bytes.len(), ReplicaResourceScope::MAX_ENCODED_LEN);
+            assert_eq!(bytes.len(), ReplicaStreamScope::MAX_ENCODED_LEN);
         }
         assert!(ReplicaMetadataScope::from_canonical_bytes(&bytes).is_err());
         for (offset, bad) in [(0, 0x83), (1, 0), (1, 2), (2, 3), (72, 0x81)] {
             let mut changed = bytes.clone();
             changed[offset] = bad;
-            assert!(ReplicaResourceScope::from_canonical_bytes(&changed).is_err());
+            assert!(ReplicaStreamScope::from_canonical_bytes(&changed).is_err());
         }
         for offset in [1, 2] {
             let mut changed = bytes.clone();
             changed.splice(offset..offset + 1, [0x18, bytes[offset]]);
             assert_eq!(
-                ReplicaResourceScope::from_canonical_bytes(&changed),
+                ReplicaStreamScope::from_canonical_bytes(&changed),
                 Err(DecodeError::NonCanonical)
             );
         }
@@ -83,7 +83,7 @@ fn resource_dispatch_preserves_metadata_and_binds_exact_body_selection_without_k
         },
     ] {
         let bytes = metadata.to_canonical_bytes();
-        strict(&ReplicaResourceScope::Metadata(metadata), &bytes);
+        strict(&ReplicaStreamScope::Metadata(metadata), &bytes);
         assert_eq!(bytes.len(), ReplicaMetadataScope::ENCODED_LEN);
         assert!(ReplicaBodyScope::from_canonical_bytes(&bytes).is_err());
     }

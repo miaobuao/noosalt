@@ -36,9 +36,9 @@ async fn open_composed_body<'a>(
     let attempt = links[1]
         .begin_file_fetch(receiver, handle, id, key, RESPONSE_BUDGET)
         .unwrap();
-    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_resource());
+    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_replica());
     let mut attempt = attempt.unwrap();
-    let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+    let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
         panic!("expected metadata");
     };
     let metadata = incoming.qualify(sender, &[]).unwrap();
@@ -52,8 +52,8 @@ async fn open_composed_body<'a>(
         );
     }
     assert!(metadata.receive().await.unwrap().is_none());
-    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_resource());
-    assert!(matches!(incoming.unwrap(), ResourceIncoming::Body(_)));
+    let (attempt, incoming) = tokio::join!(attempt.exchange(), links[0].accept_replica());
+    assert!(matches!(incoming.unwrap(), ReplicaIncoming::Body(_)));
     let mut attempt = attempt.unwrap();
     assert_eq!(
         attempt

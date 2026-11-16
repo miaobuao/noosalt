@@ -11,8 +11,9 @@ mod file_fetch;
 mod framing;
 mod handshake;
 mod metadata;
-mod resource;
 mod sources;
+mod streams;
+mod user_control;
 
 pub use body::{
     BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyPreparation,
@@ -32,8 +33,12 @@ pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
 };
-pub use resource::{ResourceIncoming, ResourceStream};
 pub use sources::DeviceSourceQueue;
+pub use streams::{ReplicaIncoming, ReplicaStream};
+pub use user_control::{
+    UserControlClient, UserControlIncoming, UserControlOpening, UserControlReply,
+    UserControlRequest, UserControlServer,
+};
 
 /// The adapter owns a dedicated endpoint and only accepts this protocol.
 pub const ALPN: &[u8] = b"noosalt/replication/1";

@@ -120,7 +120,7 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         fn is_send(_: &impl Send) {}
         is_send(&driver);
         let server = async {
-            let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap() else {
+            let ReplicaIncoming::Metadata(incoming) = a.accept_replica().await.unwrap() else {
                 panic!("expected the original metadata phase");
             };
             incoming.qualify(&sender, &[]).unwrap().receive().await.unwrap().unwrap()
@@ -160,7 +160,7 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         let ((), statuses) = tokio::join!(
             async {
                 for _ in 0..2 {
-                    let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
+                    let ReplicaIncoming::Metadata(incoming) = a.accept_replica().await.unwrap()
                     else {
                         panic!("expected metadata from the next pending wish");
                     };
@@ -358,9 +358,9 @@ async fn multiplexed_shared_wait_reclaims_a_cancelled_leaders_transfer_and_compl
             let attempt = b
                 .begin_file_fetch(&receiver, &handle, id, &key, RESPONSE_BUDGET)
                 .unwrap();
-            let (attempt, incoming) = tokio::join!(attempt.exchange(), a.accept_resource());
+            let (attempt, incoming) = tokio::join!(attempt.exchange(), a.accept_replica());
             let mut attempt = attempt.unwrap();
-            let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+            let ReplicaIncoming::Metadata(incoming) = incoming.unwrap() else {
                 panic!("expected metadata");
             };
             let metadata = incoming.qualify(&sender, &[]).unwrap();

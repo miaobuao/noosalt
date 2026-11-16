@@ -313,14 +313,14 @@ async fn metadata_and_body_share_one_dispatcher_without_changing_the_pinned_file
             async { tokio::join!(body.open(), metadata.open()) },
             async {
                 (
-                    a.accept_resource().await.unwrap(),
-                    a.accept_resource().await.unwrap(),
+                    a.accept_replica().await.unwrap(),
+                    a.accept_replica().await.unwrap(),
                 )
             }
         );
         let (incoming, metadata) = match (one, two) {
-            (ResourceIncoming::Body(body), ResourceIncoming::Metadata(metadata))
-            | (ResourceIncoming::Metadata(metadata), ResourceIncoming::Body(body)) => {
+            (ReplicaIncoming::Body(body), ReplicaIncoming::Metadata(metadata))
+            | (ReplicaIncoming::Metadata(metadata), ReplicaIncoming::Body(body)) => {
                 (body, metadata)
             }
             _ => panic!("dispatcher lost a stream mode"),

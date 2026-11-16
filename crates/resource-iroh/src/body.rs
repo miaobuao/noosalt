@@ -12,7 +12,7 @@ use resource_types::replication::{ReplicaBodyRequest, ReplicaBodyResponse, Repli
 use resource_types::seal::ResourceSealProof;
 
 use crate::framing::{FrameWrite, read_frame, write_frame};
-use crate::resource::{Channel, ConnectionOwner};
+use crate::streams::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
 mod fetch;
