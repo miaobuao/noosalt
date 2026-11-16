@@ -4,11 +4,13 @@ import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 export { encodeTraces } from '../seal/trace-graph.mjs';
 export const scenarioCount = 16;
 export const actions = ['initial', 'retain-b', 'advance', 'cache-material', 'finish-first',
-  'finish-second', 'open', 'fact', 'history', 'fragment', 'disturb', 'unlock', 'secret', 'intake'];
+  'finish-second', 'open', 'fact', 'history', 'fragment', 'disturb', 'unlock', 'secret', 'intake',
+  'current-material'];
 
 export function parseGraph(text) {
   return parseActionGraph(text, ['RetainB', 'Advance', 'CacheMaterial', 'FinishFirst',
-    'FinishSecond', 'Open', 'Fact', 'History', 'Fragment', 'Disturb', 'Unlock', 'Secret', 'Intake'],
+    'FinishSecond', 'Open', 'Fact', 'History', 'Fragment', 'Disturb', 'Unlock', 'Secret', 'Intake',
+    'CurrentMaterial'],
   'resource-read');
 }
 
@@ -60,6 +62,11 @@ export function checkCoverage(traces) {
     intakeDoesNotRequireFullSeal: outcome(0, 13, 0, 3, (o) => o[2] === 0 && o[1] === 3),
     intakeRequiresOriginalSource: outcome(1, 13, 0, 2, (o) => o[2] === 0),
     cachedMaterialDoesNotAuthorizeIntake: outcome(1, 13, 0, 2, (o) => o[3] === 1 && o[2] === 0),
+    currentMaterialBeforeFullSeal: outcome(3, 14, 0, 1, (o, to) => o[2] === 0 && to[3] === 1),
+    currentMaterialDoesNotOpenSecret: outcome(3, 12, 0, 0, (o) => o[2] === 0 && o[3] === 1),
+    currentMaterialDoesNotSurviveMissingDistribution: outcome(3, 14, 0, 0, (o) => o[0] === 2 && o[3] === 1),
+    cachedCurrentMaterialDoesNotBypassRecipientChanges: [14, 15].every((scenario) =>
+      outcome(scenario, 14, 0, 0, (o) => o[4] === 1 && o[3] === 1)),
     intakeRequiresAdmittedMember: outcome(2, 13, 0, 0, (o) => o[2] === 0),
     intakeCanPreserveClosedCandidate: outcome(3, 13, 0, 3, (o) => o[0] === 2),
     completedSourceGrantAuthorizesIntake: outcome(1, 13, 0, 3, (o) => o[2] === 1),

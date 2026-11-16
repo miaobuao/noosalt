@@ -42,6 +42,7 @@ struct Case {
     records: [ControlRecord<DomainProposal>; 2],
     indexes: [HistorySealIndex; 2],
     original_secret: PhaseSecret,
+    current_secret: PhaseSecret,
     extension: ControlRecord<DomainProposal>,
     fork: ControlRecord<DomainProposal>,
     recovery: Option<DomainRecovery>,
@@ -124,6 +125,7 @@ impl Case {
         );
         apply_sealed_domain(&mut remote, &add_member, &member_index);
         let current = rotation(&mut remote, owner, &manager);
+        let current_secret = phase_secret(&remote, owner);
         assert_eq!(remote.authority(DOMAIN).unwrap().current_phase(), Ok(3));
         let next = file(&remote, owner, vec![root.id()], 2);
         let mut unsealed = file(&remote, owner, vec![root.id()], 3);
@@ -271,6 +273,7 @@ impl Case {
             records: [first, second],
             indexes: [first_index, second_index],
             original_secret,
+            current_secret,
             extension,
             fork,
             recovery: None,
@@ -526,12 +529,30 @@ impl Replay {
                 Err(error) => rejected(error, line),
             },
             13 => self.intake(case, actors, line),
+            14 => match self.kernel.phase_material_evidence(&self.caller, DOMAIN) {
+                Ok(evidence) => {
+                    let source = evidence.binding.clone();
+                    let secret = evidence
+                        .decrypt(&actors[actor(self.scenario)].receiving)
+                        .unwrap();
+                    assert!(secret.same_secret(&case.current_secret));
+                    self.kernel
+                        .check_phase_material_observation(
+                            actors[actor(self.scenario)].subject(),
+                            &source,
+                        )
+                        .unwrap();
+                    self.material = true;
+                    1
+                }
+                Err(error) => rejected(error, line),
+            },
             _ => panic!("unknown resource-read event {event:?}"),
         };
         if ![6, 7, 8].contains(&event[0]) {
             assert_eq!(event[1], 0, "unknown read argument");
         }
-        if [6, 7, 8, 9, 12, 13].contains(&event[0]) || self.result == 0 {
+        if [6, 7, 8, 9, 12, 13, 14].contains(&event[0]) || self.result == 0 {
             assert_eq!(
                 self.kernel.control_checkpoint(),
                 checkpoint,
