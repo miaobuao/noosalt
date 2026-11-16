@@ -188,6 +188,32 @@ pub struct PhaseSecretBinding {
     pub distribution: ObjectId,
 }
 
+/// Original signed envelope data for this device, not a read, publication or
+/// secret-store capability. Receipt cannot complete a metadata seal.
+pub struct PhaseMaterialEvidence<'a> {
+    pub binding: &'a PhaseSecretBinding,
+    pub recipient: EnvelopeRecipientV1,
+    pub envelope: &'a KeyEnvelopeV1,
+}
+
+impl PhaseMaterialEvidence<'_> {
+    pub fn decrypt(
+        &self,
+        receiving: &resource_crypto::HpkeReceivingKey,
+    ) -> Result<resource_crypto::PhaseSecret, crate::RuleError> {
+        let secret = resource_crypto::open_key_envelope(
+            &self.binding.context,
+            &self.recipient,
+            receiving,
+            self.envelope,
+        )?;
+        if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
+            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        Ok(secret)
+    }
+}
+
 /// Shared by policies in one accepted phase. Only immutable public data is
 /// cached here; current qualification remains the kernel's responsibility.
 pub(crate) struct PhaseKeySource {

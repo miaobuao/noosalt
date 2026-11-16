@@ -103,6 +103,89 @@ fn sqlite_process_exits_keep_material_and_original_observation_together_without_
 }
 
 #[test]
+fn sqlite_pending_material_receipt_keeps_output_closed_across_process_exits() {
+    let alice = Actor::new(10);
+    for committed in [false, true] {
+        let scratch = Scratch::new("pending-phase-secret");
+        let database = scratch.0.join("repository.sqlite");
+        let (mut session, manager) = setup_repository_ready(
+            SqliteRepository::create(&database).unwrap(),
+            &[&alice],
+            0xf0,
+        );
+        let expected = pending::pending_rotation(&mut session, &alice, &manager);
+        let binding = session
+            .kernel()
+            .unwrap()
+            .phase_material_evidence(&alice.caller(session.kernel().unwrap()), DOMAIN)
+            .unwrap()
+            .binding
+            .clone();
+        drop(session.into_repository());
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "durable::phase_secret_crash_worker",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("NOOSALT_TEST_PHASE_DATABASE", &database)
+            .env("NOOSALT_TEST_PHASE_PENDING", "1")
+            .env(
+                "NOOSALT_TEST_PHASE_COMMITTED",
+                if committed { "1" } else { "0" },
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let repository = SqliteRepository::open(&database).unwrap();
+        assert_eq!(
+            repository.read(material_key(&binding)).unwrap().is_some(),
+            committed
+        );
+        let mut session =
+            ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x90)).unwrap();
+        pending::assert_output_blocked(&session, &alice);
+        let caller = alice.caller(session.kernel().unwrap());
+        if committed {
+            session
+                .cache_current_phase_material(
+                    &caller,
+                    DOMAIN,
+                    &alice.receiving,
+                    &mut FailAfter(0, Entropy(0)),
+                )
+                .unwrap();
+        } else {
+            session
+                .cache_current_phase_material(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
+                .unwrap();
+        }
+        drop(session.into_repository());
+        let session = ResourceSession::open(
+            SqliteRepository::open(&database).unwrap(),
+            STORE,
+            store_key(),
+            &mut Entropy(0x91),
+        )
+        .unwrap();
+        pending::assert_output_blocked(&session, &alice);
+        assert_no_secrets(
+            &scratch.0,
+            &[
+                &*expected,
+                store_key().expose_secret(),
+                &binding.to_canonical_bytes(),
+            ],
+        );
+    }
+}
+
+#[test]
 #[ignore = "subprocess helper exits without destructors"]
 fn phase_secret_crash_worker() {
     let database = PathBuf::from(std::env::var_os("NOOSALT_TEST_PHASE_DATABASE").unwrap());
@@ -116,8 +199,14 @@ fn phase_secret_crash_worker() {
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x90)).unwrap();
     let alice = Actor::new(10);
     let caller = alice.caller(session.kernel().unwrap());
-    session
-        .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
-        .unwrap();
+    if std::env::var("NOOSALT_TEST_PHASE_PENDING").as_deref() == Ok("1") {
+        session
+            .cache_current_phase_material(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
+            .unwrap();
+    } else {
+        session
+            .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
+            .unwrap();
+    }
     panic!("expected process exit before returning the material status")
 }

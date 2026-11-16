@@ -673,6 +673,19 @@ impl Authority {
         Ok(entry.state.members.keys().copied().collect())
     }
 
+    /// Public material for a current signed recipient, without completing the
+    /// head's metadata or admitting a proposed member. Output uses key_source.
+    pub(crate) fn material_key_source(
+        &self,
+        user: UserId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        let head = self.qualified_head()?;
+        if !head.state.members.contains_key(&user) {
+            return Err(RuleError::NotAuthorized);
+        }
+        head.state.keys.as_ref().ok_or(RuleError::WaitingKeys)
+    }
+
     pub(crate) fn key_source(&self) -> Result<&Arc<PhaseKeySource>, RuleError> {
         self.require_management()?;
         self.journal

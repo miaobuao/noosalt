@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use resource_crypto::{
     DomainIndexKey, EntropySource, HpkeReceivingKey, PhaseSecret, open_index_envelope,
-    open_key_envelope, seal_index_envelope, seal_key_envelope,
+    seal_index_envelope, seal_key_envelope,
 };
 use resource_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
 use resource_types::{
@@ -15,7 +15,8 @@ use crate::authority::Authority;
 use crate::control::next;
 use crate::identity::VerifiedDevice;
 use crate::keys::{
-    DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseSecretBinding, RecipientPlan,
+    DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseMaterialEvidence, PhaseSecretBinding,
+    RecipientPlan,
 };
 use crate::{RuleError, Subject};
 
@@ -241,13 +242,57 @@ impl Kernel {
     ) -> Result<PhaseSecret, RuleError> {
         let binding = self.phase_secret_binding(handle)?;
         let source = self.authority(binding.context.domain)?.key_source()?;
-        let expected = recipient(&self.current_subject(handle.caller)?);
-        let envelope = envelope_for(&source.distribution.envelopes, handle.caller)?;
-        let secret = open_key_envelope(&binding.context, &expected, key, envelope)?;
-        if !secret.verify_commitment(&binding.context, binding.commitment) {
-            return Err(resource_crypto::CryptoError::SecretCommitmentMismatch.into());
+        PhaseMaterialEvidence {
+            binding,
+            recipient: recipient(&self.current_subject(handle.caller)?),
+            envelope: envelope_for(&source.distribution.envelopes, handle.caller)?,
         }
-        Ok(secret)
+        .decrypt(key)
+    }
+
+    /// Receive only this current device's original signed phase envelope. The
+    /// selected head may still await metadata seals; no output handle is opened.
+    pub fn phase_material_evidence(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
+        self.check_caller(caller)?;
+        let source = self.phase_material_source(caller.subject, domain)?;
+        Ok(PhaseMaterialEvidence {
+            binding: source.binding(),
+            recipient: recipient(&self.current_subject(caller.subject)?),
+            envelope: envelope_for(&source.distribution.envelopes, caller.subject)?,
+        })
+    }
+
+    /// Recheck receipt evidence at its original journal frontier. This cannot
+    /// restore a live secret handle or confirm a domain-index observation.
+    pub fn check_phase_material_observation(
+        &self,
+        subject: Subject,
+        binding: &PhaseSecretBinding,
+    ) -> Result<(), RuleError> {
+        if self
+            .phase_material_source(subject, binding.context.domain)?
+            .binding()
+            != binding
+        {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(())
+    }
+
+    fn phase_material_source(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        self.current_subject(subject)?;
+        let source = self.authority(domain)?.material_key_source(subject.user)?;
+        self.require_current_recipients(&source.distribution.plan)?;
+        envelope_for(&source.distribution.envelopes, subject)?;
+        Ok(source)
     }
 
     pub fn open_domain_index_handle(

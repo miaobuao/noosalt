@@ -161,7 +161,8 @@ impl SessionEvent {
                 work.edits.record(*binding);
             }
             Self::CachePhaseSecret(observation) => {
-                kernel.check_phase_secret_observation(observation.subject, &observation.binding)?;
+                kernel
+                    .check_phase_material_observation(observation.subject, &observation.binding)?;
             }
             Self::CacheHistoricalPhaseSecret(observation) => kernel
                 .check_historical_phase_secret_observation(

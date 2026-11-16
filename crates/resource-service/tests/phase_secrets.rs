@@ -24,6 +24,9 @@ use support::*;
 #[path = "phase_secrets/durable.rs"]
 mod durable;
 
+#[path = "phase_secrets/pending.rs"]
+mod pending;
+
 struct CountRepository {
     inner: TestRepository,
     reads: Rc<Cell<usize>>,
@@ -541,6 +544,12 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
             CryptoError::SecretCommitmentMismatch
         )))
     );
+    assert_eq!(
+        session.cache_current_phase_material(&other, DOMAIN, &bob.receiving, &mut Entropy(0x85)),
+        Err(IntentError::Rule(RuleError::Crypto(
+            CryptoError::SecretCommitmentMismatch
+        )))
+    );
     assert_eq!(*repository.records.borrow(), before);
     let status = session
         .cache_current_phase_secret(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
@@ -548,6 +557,12 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
     let before = repository.records.borrow().clone();
     assert_eq!(
         session.cache_current_phase_secret(&other, DOMAIN, &bob.receiving, &mut Entropy(0x86)),
+        Err(IntentError::Rule(RuleError::Crypto(
+            CryptoError::SecretCommitmentMismatch
+        )))
+    );
+    assert_eq!(
+        session.cache_current_phase_material(&other, DOMAIN, &bob.receiving, &mut Entropy(0x86)),
         Err(IntentError::Rule(RuleError::Crypto(
             CryptoError::SecretCommitmentMismatch
         )))
@@ -572,6 +587,13 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
                 .kernel()
                 .unwrap()
                 .check_phase_secret_observation(alice.subject, &bad)
+                .is_err()
+        );
+        assert!(
+            session
+                .kernel()
+                .unwrap()
+                .check_phase_material_observation(alice.subject, &bad)
                 .is_err()
         );
     }

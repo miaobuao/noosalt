@@ -61,6 +61,33 @@ impl<R: Repository> ResourceSession<R> {
         self.cache_received_phase_secret(handle.subject(), binding, secret, None, entropy)
     }
 
+    pub fn cache_current_phase_material_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        self.kernel()?.phase_material_evidence(caller, domain)?;
+        let receiving = self.local_receiving_key(caller)?;
+        self.cache_current_phase_material(caller, domain, &receiving, entropy)
+    }
+
+    /// Install this device's signed material for metadata validation while the
+    /// current head may await seals. Ordinary handles and CryptoReady keep their
+    /// original completion checks; this returns only a protected-record status.
+    pub fn cache_current_phase_material(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        receiving: &HpkeReceivingKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        let evidence = self.kernel()?.phase_material_evidence(caller, domain)?;
+        let binding = evidence.binding.clone();
+        let secret = evidence.decrypt(receiving)?;
+        self.cache_received_phase_secret(caller.subject(), binding, secret, None, entropy)
+    }
+
     pub(super) fn cache_received_phase_secret(
         &mut self,
         subject: Subject,
