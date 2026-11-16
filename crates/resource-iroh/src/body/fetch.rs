@@ -129,7 +129,8 @@ impl BodyFetch<'_, '_> {
 
     /// Owned network wait; no product-session or repository borrow crosses it.
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        self.driver = self.driver.exchange(self.round.invalidated()).await?;
+        let invalidated = self.driver.invalidated(&self.round)?;
+        self.driver = self.driver.exchange(invalidated).await?;
         Ok(self)
     }
 
@@ -137,10 +138,8 @@ impl BodyFetch<'_, '_> {
     /// Known transport closure or original qualification invalidation ends
     /// this attempt; it never cancels other shared work.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        self.driver = self
-            .driver
-            .wait_for_shared(self.round.invalidated())
-            .await?;
+        let invalidated = self.driver.invalidated(&self.round)?;
+        self.driver = self.driver.wait_for_shared(invalidated).await?;
         Ok(self)
     }
 
@@ -170,8 +169,8 @@ impl BodyFetch<'_, '_> {
 }
 
 impl FileBodyFetch<'_, '_> {
-    pub(crate) fn invalidated(&self) -> resource_core::ReplicaInvalidated {
-        self.round.round().invalidated()
+    pub(crate) fn invalidated(&self) -> Result<resource_core::ReplicaInvalidated, TransportError> {
+        self.driver.invalidated(self.round.round())
     }
 
     pub fn id(&self) -> FileFetchId {
@@ -196,7 +195,7 @@ impl FileBodyFetch<'_, '_> {
     }
 
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
-        let invalidated = self.invalidated();
+        let invalidated = self.invalidated()?;
         self.driver = self.driver.exchange(invalidated).await?;
         Ok(self)
     }
@@ -204,7 +203,7 @@ impl FileBodyFetch<'_, '_> {
     /// Shared publication wakes this round; transport closure or original
     /// qualification invalidation ends only this attempt, preserving the wish.
     pub async fn wait_for_shared(mut self) -> Result<Self, TransportError> {
-        let invalidated = self.invalidated();
+        let invalidated = self.invalidated()?;
         self.driver = self.driver.wait_for_shared(invalidated).await?;
         Ok(self)
     }

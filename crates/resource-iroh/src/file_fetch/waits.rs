@@ -136,6 +136,7 @@ impl<'a> FileFetchWaits<'a> {
     /// Known closure or original qualification invalidation ends the attempt
     /// before a simultaneous timer wake. The host still cancels individual
     /// wishes explicitly; this wait does not subscribe to their changes.
+    /// An already terminated driver returns Finished without waiting.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn resume_after(
         &mut self,
@@ -155,6 +156,7 @@ impl<'a> FileFetchWaits<'a> {
     /// Cancel/drop releases the timer and owner immediately. Known closure or
     /// original qualification invalidation ends the attempt before a
     /// simultaneous timer wake. Cancel individual wishes separately.
+    /// An already terminated driver returns Finished without waiting.
     #[cfg(target_arch = "wasm32")]
     pub fn resume_after(
         &mut self,

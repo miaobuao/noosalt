@@ -61,6 +61,14 @@ impl<'c> FetchDriver<'c> {
         self.client.ok_or(TransportError::Finished)
     }
 
+    pub(super) fn invalidated(
+        &self,
+        round: &ReplicaBodyRound<'_>,
+    ) -> Result<ReplicaInvalidated, TransportError> {
+        self.client.as_ref().ok_or(TransportError::Finished)?;
+        Ok(round.invalidated())
+    }
+
     /// At most one original service step or one decoded input. Publication
     /// failure retains the original pending bytes and transfer for retry.
     /// Cache arrival can supersede a planned exchange without waiting on it.

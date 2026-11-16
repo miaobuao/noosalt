@@ -133,7 +133,7 @@ impl FileFetchAttempt<'_, '_> {
     ) -> Result<Either<ReplicaInvalidated, DeviceSessionInvalidated>, TransportError> {
         match self.phase.as_ref().ok_or(TransportError::Finished)? {
             Phase::Metadata(fetch) => fetch.invalidated().map(Either::Left),
-            Phase::Body(fetch) => Ok(Either::Left(fetch.invalidated())),
+            Phase::Body(fetch) => fetch.invalidated().map(Either::Left),
             Phase::MetadataOpening(_)
             | Phase::MetadataClient(_)
             | Phase::BodyOpening(_)

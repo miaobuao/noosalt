@@ -1,6 +1,10 @@
 use std::sync::Arc;
 
-use resource_iroh::{DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, TransportEndpoint};
+use resource_core::repository::RepositoryError;
+use resource_iroh::{
+    DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, FileFetchTurn, TransportEndpoint,
+};
+use resource_types::replication::ReplicaBodyRequest;
 
 use super::*;
 
@@ -149,22 +153,55 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                     serve(server, &available, &objects).await;
                 },
                 async {
+                    let mut publication_failed = false;
+                    let mut retry_object = None;
                     loop {
                         tokio::task::yield_now().await;
                         let ready = waits.next().await.unwrap();
                         assert_eq!(ready.id, FETCH);
                         assert!(std::ptr::eq(ready.connection(), &*available_connection));
                         let mut attempt = ready.into_result().unwrap();
-                        match attempt
-                            .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
-                            .unwrap()
-                        {
+                        let progress = match attempt.advance(
+                            &mut receiver,
+                            &mut received,
+                            &[],
+                            &mut Entropy(0x78),
+                        ) {
+                            Ok(progress) => progress,
+                            Err(TransportError::Service(IntentError::Repository(
+                                RepositoryError::Unavailable,
+                            ))) => {
+                                assert!(!publication_failed);
+                                assert!(retry_object.is_some());
+                                publication_failed = true;
+                                waits.resume_after(attempt, async {});
+                                continue;
+                            }
+                            Err(error) => panic!("unexpected alternate failure: {error:?}"),
+                        };
+                        if publication_failed && let Some(id) = retry_object.take() {
+                            // A delayed local retry keeps the staged ciphertext
+                            // and original transfer; it needs no new exchange.
+                            assert_eq!(
+                                progress,
+                                FileFetchProgress::Body(BodyFetchProgress::Retained(id))
+                            );
+                        }
+                        match progress {
                             FileFetchProgress::NeedsNetwork => waits.exchange(attempt),
                             FileFetchProgress::WaitingForShared => waits.wait_for_shared(attempt),
+                            FileFetchProgress::Body(BodyFetchProgress::Staged(id))
+                                if !publication_failed =>
+                            {
+                                retry_object = Some(id);
+                                received.publication_error = Some(RepositoryError::Unavailable);
+                                waits.resume(attempt);
+                            }
                             FileFetchProgress::Progressed
                             | FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
                             | FileFetchProgress::Body(_) => waits.resume(attempt),
                             FileFetchProgress::Complete => {
+                                assert!(publication_failed);
                                 break attempt
                                     .finish(&mut receiver, &received, &mut Entropy(0x7a))
                                     .unwrap();
@@ -232,6 +269,150 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
                 watcher.await.unwrap();
             }
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_terminated_body_driver_cannot_keep_its_lease_and_admission_during_a_delay() {
+    deadline(async {
+        let pair = RawPair::new().await;
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let mut received = Objects::default();
+        let body = Body::new(&[b"the peer ends before this block arrives"]);
+        let fact = body.retain(&mut receiver, &pair.actors[0], vec![]);
+        let root = &body.ordered[0];
+        receiver
+            .cache_object(&mut received, root, &mut Entropy(0x76))
+            .unwrap();
+        let roots = CanonicalSet::new(vec![root.id()]);
+        let handle = local(&receiver, &pair.actors[0]);
+        let selection = scope(fact.id(), ReplicaBodySelection::Full);
+        request(&mut receiver, &handle, FETCH, &selection);
+        let (transport, watcher, raw) = pair.connect().await;
+        let watcher = tokio::spawn(watcher);
+        let link = Arc::new(
+            authenticate_raw(transport, &raw, &pair.actors, receiver.kernel().unwrap()).await,
+        );
+        let attempts = FileFetchAttempts::new(&handle);
+        let key = index();
+        let turn = || FileFetchTurn {
+            id: FETCH,
+            connection: link.clone(),
+        };
+        let attempt = attempts
+            .begin(turn(), &receiver, &key, RESPONSE_BUDGET)
+            .unwrap()
+            .unwrap();
+        let (attempt, (metadata_send, mut metadata_recv)) =
+            tokio::join!(attempt.exchange(), async {
+                let (send, mut recv) = raw.accept_bi().await.unwrap();
+                assert_eq!(
+                    raw_read(&mut recv, RESPONSE_BUDGET).await,
+                    ReplicaMetadataScope::Facts { target: target() }.to_canonical_bytes()
+                );
+                (send, recv)
+            });
+        let mut attempt = attempt.unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                attempt
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                FileFetchProgress::Progressed
+            );
+        }
+        assert!(metadata_recv.read_to_end(0).await.unwrap().is_empty());
+        drop((metadata_send, metadata_recv));
+        let (attempt, (mut send, mut recv)) = tokio::join!(attempt.exchange(), async {
+            let (send, mut recv) = raw.accept_bi().await.unwrap();
+            assert_eq!(
+                raw_read(&mut recv, RESPONSE_BUDGET).await,
+                selection.to_canonical_bytes()
+            );
+            (send, recv)
+        });
+        let mut attempt = attempt.unwrap();
+        for expected in [
+            FileFetchProgress::Progressed,
+            FileFetchProgress::Body(BodyFetchProgress::Retained(root.id())),
+            FileFetchProgress::NeedsNetwork,
+        ] {
+            assert_eq!(
+                attempt
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                expected
+            );
+        }
+        let (attempt, ()) = tokio::join!(attempt.exchange(), async {
+            assert_eq!(
+                raw_read(&mut recv, RESPONSE_BUDGET).await,
+                ReplicaBodyRequest::At { ordinal: 1 }.to_canonical_bytes()
+            );
+            raw_write(
+                &mut send,
+                &ReplicaBodyResponse::Complete.to_canonical_bytes(),
+            )
+            .await;
+        });
+        let mut attempt = attempt.unwrap();
+        assert!(matches!(
+            attempt.advance(&mut receiver, &mut received, &[], &mut NoEntropy),
+            Err(TransportError::UnexpectedEnd)
+        ));
+        assert!(matches!(
+            receiver.plan_collection(&roots),
+            Err(IntentError::Retention(
+                resource_core::retention::RetentionError::IncompleteClosure(id)
+            )) if id == body.ordered[1].id()
+        ));
+        let before = (
+            received.recoveries,
+            received.reads.get(),
+            received.bytes.len(),
+        );
+        let mut waits = FileFetchWaits::new();
+        let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+        waits.resume_after(attempt, async move {
+            wake.await.unwrap();
+        });
+        // No timer wake or lifecycle change is needed: this driver's stream
+        // has already failed, so a delay cannot preserve usable buffered work.
+        let ready = waits.next().await.unwrap();
+        assert_eq!(ready.id, FETCH);
+        assert!(std::ptr::eq(ready.connection(), &*link));
+        assert!(matches!(ready.into_result(), Err(TransportError::Finished)));
+        assert!(timer.is_closed());
+        assert!(waits.is_empty());
+        assert_eq!(
+            (
+                received.recoveries,
+                received.reads.get(),
+                received.bytes.len(),
+            ),
+            before
+        );
+        assert!(
+            receiver
+                .plan_collection(&roots)
+                .unwrap()
+                .objects()
+                .eq([root.id()])
+        );
+        assert_eq!(
+            receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+            FileFetchPhase::Pending
+        );
+        // The original pair is immediately available to a fresh attempt.
+        drop(
+            attempts
+                .begin(turn(), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .unwrap(),
+        );
+        drop((waits, attempts, link, send, recv));
+        watcher.await.unwrap();
     })
     .await;
 }
