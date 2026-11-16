@@ -37,7 +37,7 @@ pub struct RecoveryControlOpening<'c> {
 /// A single-flight root-authenticated user-control exchange. Returned claims
 /// are unverified data until accepted under independently approved anchors.
 pub struct RecoveryControlClient<'c> {
-    connection: &'c RecoveryProverConnection,
+    pub(super) connection: &'c RecoveryProverConnection,
     streams: StreamPair,
     maximum_response: usize,
 }
@@ -164,13 +164,21 @@ impl<'c> RecoveryControlOpening<'c> {
 
 impl<'c> RecoveryControlClient<'c> {
     pub async fn exchange(
+        self,
+        request: RecoveryUserControlRequest,
+    ) -> Result<(Self, RecoveryUserControlResponse), TransportError> {
+        self.exchange_while(request, std::future::pending()).await
+    }
+
+    pub(crate) async fn exchange_while(
         mut self,
         request: RecoveryUserControlRequest,
+        invalidated: impl Future<Output = ()>,
     ) -> Result<(Self, RecoveryUserControlResponse), TransportError> {
         let bytes = self
             .connection
             .transport
-            .while_current(std::future::pending(), async {
+            .while_current(invalidated, async {
                 write_frame(&mut self.streams.send, &request.to_canonical_bytes()).await?;
                 read_frame(&mut self.streams.recv, self.maximum_response)
                     .await?

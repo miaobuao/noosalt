@@ -152,21 +152,28 @@ impl<R: Repository> ResourceSession<R> {
         Ok(RecoveryUserControlDiscovery { intake })
     }
 
+    pub fn check_recovery_user_control_discovery(
+        &self,
+        discovery: &RecoveryUserControlDiscovery,
+        connection: &AuthenticatedConnection,
+    ) -> Result<(), IntentError> {
+        let kernel = self.kernel()?;
+        kernel.check_recovery_user_control_intake(&discovery.intake, connection)?;
+        if discovery.intake.is_recovery_bootstrap() && self.user_setup_status()?.is_some() {
+            return Err(IntentError::UserSetupConflict);
+        }
+        Ok(())
+    }
+
     pub fn start_recovery_user_control_round(
         &self,
         discovery: RecoveryUserControlDiscovery,
         connection: &AuthenticatedConnection,
         seeds: &CanonicalSet<UserControlId>,
     ) -> Result<ReplicaUserControlRound, IntentError> {
-        let kernel = self.kernel()?;
-        kernel.check_recovery_user_control_intake(&discovery.intake, connection)?;
-        if discovery.intake.is_recovery_bootstrap() {
-            if self.user_setup_status()?.is_some() {
-                return Err(IntentError::UserSetupConflict);
-            }
-            if seeds.as_slice().is_empty() {
-                return Err(RuleError::InvalidChange.into());
-            }
+        self.check_recovery_user_control_discovery(&discovery, connection)?;
+        if discovery.intake.is_recovery_bootstrap() && seeds.as_slice().is_empty() {
+            return Err(RuleError::InvalidChange.into());
         }
         let stack = seed_stack(self, discovery.intake.user(), seeds);
         Ok(ReplicaUserControlRound::new(discovery.intake, stack))

@@ -14,6 +14,9 @@ use crate::framing::{FrameWrite, read_frame, write_frame};
 use crate::streams::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
+mod fetch;
+pub use fetch::{UserControlFetch, UserControlFetchProgress};
+
 #[must_use]
 pub struct UserControlOpening<'c> {
     owner: ConnectionOwner<'c>,
@@ -101,13 +104,22 @@ impl<'c> UserControlClient<'c> {
     /// Consuming the channel prevents a cancelled partial frame or late reply
     /// from being reused as the result of a later command.
     pub async fn exchange(
+        self,
+        request: ReplicaUserControlRequest,
+    ) -> Result<(Self, ReplicaUserControlResponse), TransportError> {
+        let invalidated = self.channel.owner.session().invalidated();
+        self.exchange_while(request, invalidated).await
+    }
+
+    pub(crate) async fn exchange_while(
         mut self,
         request: ReplicaUserControlRequest,
+        invalidated: impl Future<Output = ()>,
     ) -> Result<(Self, ReplicaUserControlResponse), TransportError> {
         let owner = &self.channel.owner;
         let bytes = owner
             .transport
-            .while_current(owner.session().invalidated(), async {
+            .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
                     &request.to_canonical_bytes(),

@@ -6,6 +6,7 @@
 
 mod body;
 mod connection;
+mod control_fetch;
 mod error;
 mod file_fetch;
 mod framing;
@@ -35,16 +36,17 @@ pub use metadata::{
     MetadataReply, MetadataRequest, MetadataServer,
 };
 pub use recovery::{
-    RecoveryChallenge, RecoveryControlClient, RecoveryControlIncoming, RecoveryControlOpening,
-    RecoveryControlReply, RecoveryControlRequest, RecoveryControlServer, RecoveryIncoming,
-    RecoveryPeerProof, RecoveryProverConnection, RecoveryProverHandshake, RecoveryProverProof,
-    RecoveryStream, RecoveryVerifierConnection, RecoveryVerifierHandshake,
+    RecoveryChallenge, RecoveryControlClient, RecoveryControlFetch, RecoveryControlFetchProgress,
+    RecoveryControlIncoming, RecoveryControlOpening, RecoveryControlReply, RecoveryControlRequest,
+    RecoveryControlServer, RecoveryIncoming, RecoveryPeerProof, RecoveryProverConnection,
+    RecoveryProverHandshake, RecoveryProverProof, RecoveryStream, RecoveryVerifierConnection,
+    RecoveryVerifierHandshake,
 };
 pub use sources::DeviceSourceQueue;
 pub use streams::{ReplicaIncoming, ReplicaStream};
 pub use user_control::{
-    UserControlClient, UserControlIncoming, UserControlOpening, UserControlReply,
-    UserControlRequest, UserControlServer,
+    UserControlClient, UserControlFetch, UserControlFetchProgress, UserControlIncoming,
+    UserControlOpening, UserControlReply, UserControlRequest, UserControlServer,
 };
 
 /// The adapter owns a dedicated endpoint and only accepts this protocol.

@@ -21,6 +21,8 @@ mod support;
 use resources::*;
 use support::*;
 
+#[path = "user_control/fetch.rs"]
+mod fetch;
 #[path = "user_control/recovery.rs"]
 mod recovery;
 
