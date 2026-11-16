@@ -10,6 +10,8 @@ use super::*;
 mod backoff;
 #[path = "metadata/dispatch.rs"]
 mod dispatch;
+#[path = "metadata/events.rs"]
+mod events;
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
 #[path = "metadata/shared.rs"]
