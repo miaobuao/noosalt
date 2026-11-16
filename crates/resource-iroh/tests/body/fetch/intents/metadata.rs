@@ -1,4 +1,6 @@
-use resource_iroh::{MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataServer};
+use resource_iroh::{
+    FileFetchProgress, MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataServer,
+};
 use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataScope};
 
 use super::*;
@@ -155,34 +157,72 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
             [sender.kernel().unwrap(), receiver.kernel().unwrap()],
         )
         .await;
-        let (server, client) = open_metadata([&a, &b], &sender, &receiver).await;
-        let fetch = client.begin_file_fetch(&receiver, &handle, FETCH).unwrap();
-        let ((), requested) = tokio::join!(
-            serve_metadata(server, &sender),
-            drive_metadata(fetch, &mut receiver, &handle)
-        );
-        assert_eq!(requested, vec![head.id(), root.id()]);
-        assert!(!requested.contains(&later.id()));
-        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 2);
-        assert_eq!(
-            (
-                received.recoveries,
-                received.reads.get(),
-                received.bytes.len()
-            ),
-            (0, 0, 0)
-        );
-
         let key = index();
-        let (server, client) =
-            open([&a, &b], &mut sender, &mut objects, &receiver, &key, scope).await;
-        let fetch = client
-            .begin_file_fetch(&mut receiver, &mut received, &handle, FETCH, &key, &[])
+        let mut fetch = b
+            .begin_file_fetch(&receiver, &handle, FETCH, &key, RESPONSE_BUDGET)
             .unwrap();
-        let ((), status) = tokio::join!(serve(server, &sender, &objects), async {
-            let fetch = complete(fetch, &mut receiver, &mut received).await;
-            finish(fetch, &mut receiver, &received, &handle)
-        });
+        assert_eq!(fetch.id(), FETCH);
+        let ((), (status, retained)) = tokio::join!(
+            async {
+                let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
+                else {
+                    panic!("metadata must precede the body");
+                };
+                serve_metadata(incoming.qualify(&sender, &[]).unwrap(), &sender).await;
+                let incoming = accept_body(&a).await.unwrap();
+                assert_eq!(incoming.scope(), &scope);
+                let server = incoming
+                    .qualify(&mut sender, &mut objects, &key, &[])
+                    .unwrap();
+                serve(server, &sender, &objects).await;
+            },
+            async {
+                let mut retained = Vec::new();
+                loop {
+                    let progress = fetch
+                        .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
+                        .unwrap();
+                    assert_eq!(
+                        receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
+                        FileFetchPhase::Pending
+                    );
+                    match progress {
+                        FileFetchProgress::NeedsNetwork => {
+                            fetch = fetch.exchange().await.unwrap();
+                        }
+                        FileFetchProgress::WaitingForShared => {
+                            fetch = fetch.wait_for_shared().await.unwrap();
+                        }
+                        FileFetchProgress::Metadata(MetadataFetchProgress::Retained(id)) => {
+                            retained.push(id);
+                            // Retaining metadata never touches the body cache.
+                            assert_eq!(
+                                (
+                                    received.recoveries,
+                                    received.reads.get(),
+                                    received.bytes.len()
+                                ),
+                                (0, 0, 0)
+                            );
+                        }
+                        FileFetchProgress::Metadata(
+                            MetadataFetchProgress::WaitingDependencies(_),
+                        )
+                        | FileFetchProgress::Body(_)
+                        | FileFetchProgress::Progressed => {}
+                        FileFetchProgress::Complete => break,
+                        other => panic!("unexpected attempt progress: {other:?}"),
+                    }
+                }
+                let status = fetch
+                    .finish(&mut receiver, &received, &mut Entropy(0x7a))
+                    .unwrap();
+                (status, retained)
+            }
+        );
+        assert_eq!(retained, vec![root.id(), head.id()]);
+        assert!(!retained.contains(&later.id()));
+        assert_eq!(receiver.kernel().unwrap().retained_fact_count(), 2);
         assert_eq!(
             (status.id, status.intent.version, status.phase),
             (FETCH, head.id(), FileFetchPhase::Acquired)
@@ -190,6 +230,138 @@ async fn one_durable_wish_reopens_missing_metadata_and_then_acquires_only_its_or
         assert_eq!(status.intent.selection, ReplicaBodySelection::Range(0..2));
         assert_eq!(received.bytes.len(), 2);
         assert!(!received.bytes.contains_key(&body.ordered[2].id()));
+
+        // A new pending wish over the retained metadata still cannot open a
+        // body after cancellation at the handoff. Reuse these connections and
+        // ciphertext instead of building another cryptographic fixture.
+        let cancelled = FileFetchId::from_bytes([0x92; 32]);
+        request(&mut receiver, &handle, cancelled, &scope);
+        let mut fetch = b
+            .begin_file_fetch(&receiver, &handle, cancelled, &key, RESPONSE_BUDGET)
+            .unwrap();
+        let (fetch_result, incoming) = tokio::join!(fetch.exchange(), a.accept_resource());
+        fetch = fetch_result.unwrap();
+        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+            panic!("expected metadata");
+        };
+        let server = incoming.qualify(&sender, &[]).unwrap();
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Progressed
+        );
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Progressed
+        );
+        assert!(server.receive().await.unwrap().is_none());
+        receiver
+            .cancel_file_fetch(&handle, cancelled, &mut Entropy(0x7b))
+            .unwrap();
+        let before = (
+            received.recoveries,
+            received.reads.get(),
+            received.bytes.len(),
+        );
+        assert!(matches!(
+            fetch.advance(&mut receiver, &mut received, &[], &mut NoEntropy),
+            Err(TransportError::Service(IntentError::InvalidFileFetch))
+        ));
+        assert_eq!(
+            (
+                received.recoveries,
+                received.reads.get(),
+                received.bytes.len()
+            ),
+            before
+        );
+        assert!(matches!(
+            fetch.finish(&mut receiver, &received, &mut NoEntropy),
+            Err(TransportError::WrongProtocol)
+        ));
+
+        let unavailable = FileFetchId::from_bytes([0x93; 32]);
+        let missing = FactId::from_object_id(ObjectId::from_bytes([0x94; 32]));
+        request(
+            &mut receiver,
+            &handle,
+            unavailable,
+            &ReplicaBodyScope {
+                target: scope.target,
+                version: missing,
+                selection: ReplicaBodySelection::Full,
+            },
+        );
+        let fetch = b
+            .begin_file_fetch(&receiver, &handle, unavailable, &key, RESPONSE_BUDGET)
+            .unwrap();
+        let (fetch, incoming) = tokio::join!(fetch.exchange(), a.accept_resource());
+        let mut fetch = fetch.unwrap();
+        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
+            panic!("expected metadata");
+        };
+        let server = incoming.qualify(&sender, &[]).unwrap();
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::Progressed
+        );
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::NeedsNetwork
+        );
+        let (fetch, server) = tokio::join!(fetch.exchange(), async {
+            let mut reply = server
+                .receive()
+                .await
+                .unwrap()
+                .unwrap()
+                .prepare_reply(&sender)
+                .unwrap();
+            poll_fn(|cx| reply.poll_send(&sender, cx)).await.unwrap()
+        });
+        let mut fetch = fetch.unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                fetch
+                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                    .unwrap(),
+                FileFetchProgress::Metadata(MetadataFetchProgress::Unavailable(missing))
+            );
+        }
+        assert_eq!(
+            (
+                received.recoveries,
+                received.reads.get(),
+                received.bytes.len()
+            ),
+            before
+        );
+        assert_eq!(
+            receiver
+                .file_fetch_status(&handle, unavailable)
+                .unwrap()
+                .phase,
+            FileFetchPhase::Pending
+        );
+        fetch.retry_unavailable().unwrap();
+        assert_eq!(
+            fetch
+                .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap(),
+            FileFetchProgress::NeedsNetwork
+        );
+        assert!(matches!(
+            fetch.finish(&mut receiver, &received, &mut NoEntropy),
+            Err(TransportError::WrongProtocol)
+        ));
+        assert!(server.receive().await.is_err());
         drop((a, b));
         wa.await.unwrap();
         wb.await.unwrap();

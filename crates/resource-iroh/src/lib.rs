@@ -7,6 +7,7 @@
 mod body;
 mod connection;
 mod error;
+mod file_fetch;
 mod framing;
 mod handshake;
 mod metadata;
@@ -18,6 +19,7 @@ pub use body::{
 };
 pub use connection::{ConnectionWatcher, TransportConnection, TransportEndpoint};
 pub use error::TransportError;
+pub use file_fetch::{FileFetchAttempt, FileFetchProgress};
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
 pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
