@@ -4,6 +4,9 @@ use resource_types::replication::ReplicaUserControlRequest;
 
 use super::*;
 
+#[path = "control_evidence/intake.rs"]
+mod intake;
+
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn authenticated_devices_only_receive_their_own_user_originals_without_domain_membership() {

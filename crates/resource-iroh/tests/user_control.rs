@@ -387,3 +387,119 @@ async fn substituted_originals_and_malformed_frames_fail_only_the_current_stream
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_received_control_uses_the_original_transaction_and_ends_the_old_local_session() {
+    use resource_core::identity::{DeviceChanges, DeviceRegistration};
+    use resource_core::{ControlRecord, Request, SignedRequest};
+    use resource_crypto::DeviceSigningKey;
+    use resource_service::ReplicaUserControlInput;
+    use resource_types::control::ControlScope;
+    use resource_types::{CanonicalSet, DeviceRef, EndpointId, IntentNonce};
+
+    deadline(async {
+        let pair = Pair::new().await;
+        let mut sender = session(&pair.actors);
+        let mut receiver = session(&pair.actors);
+        let bob = &pair.actors[1];
+        let reference = DeviceRef {
+            subject: bob.subject,
+            control: bob.genesis.id(),
+        };
+        let device = DeviceSigningKey::generate(&mut Entropy(0x60)).unwrap();
+        let record = ControlRecord::sign(
+            SignedRequest::sign(
+                Request {
+                    scope: ControlScope::User(bob.subject.user),
+                    predecessor: bob.genesis.id(),
+                    term: 0,
+                    requester: reference,
+                    nonce: IntentNonce::from_bytes([0x61; 32]),
+                    action: DeviceChanges {
+                        enroll: vec![
+                            DeviceRegistration::sign(
+                                bob.subject.user,
+                                EndpointId::from_bytes([0x62; 32]),
+                                [0x63; 32],
+                                &device,
+                            )
+                            .unwrap(),
+                        ],
+                        retire: CanonicalSet::new(vec![]),
+                        next_manager: None,
+                    },
+                },
+                &bob.device,
+            )
+            .unwrap(),
+            reference,
+            &bob.manager,
+        )
+        .unwrap();
+        let id = UserControlId::from_object_id(record.object_id());
+        sender
+            .apply_control(
+                ControlTransition::ObserveUser(Box::new(record)),
+                &mut Entropy(0x70),
+            )
+            .unwrap();
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let (server, client) = open(&a, &b, &sender, &receiver).await;
+        let (server, client, response) =
+            exchange(&sender, server, client, ReplicaUserControlRequest::Head).await;
+        assert_eq!(response, ReplicaUserControlResponse::Head(id));
+        let (server, client, response) = exchange(
+            &sender,
+            server,
+            client,
+            ReplicaUserControlRequest::Original(id),
+        )
+        .await;
+        assert_eq!(
+            receiver
+                .kernel()
+                .unwrap()
+                .identity(bob.subject.user)
+                .unwrap()
+                .current_control(),
+            Ok(bob.genesis.id())
+        );
+        assert_eq!(
+            receiver.receive_replica_user_control(
+                b.session(),
+                b.observation(),
+                id,
+                response,
+                &mut Entropy(0x71)
+            ),
+            Ok(ReplicaUserControlInput::Retained)
+        );
+        assert_eq!(
+            receiver
+                .kernel()
+                .unwrap()
+                .identity(bob.subject.user)
+                .unwrap()
+                .current_control(),
+            Ok(id)
+        );
+        assert!(matches!(
+            b.begin_user_control(receiver.kernel().unwrap(), BUDGET),
+            Err(TransportError::Rule(RuleError::StaleGeneration))
+        ));
+        client.finish().unwrap();
+        assert!(server.receive().await.unwrap().is_none());
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}

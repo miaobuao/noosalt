@@ -20,6 +20,8 @@ mod inventory;
 pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
 mod source;
 pub use source::ReplicaMetadataSource;
+mod user_control;
+pub use user_control::ReplicaUserControlInput;
 mod traversal;
 pub use traversal::ReplicaBodySelection;
 
