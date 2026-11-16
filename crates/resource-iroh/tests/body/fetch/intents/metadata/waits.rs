@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
-use resource_iroh::{FileFetchAttempts, FileFetchTurn, FileFetchWaits};
+use resource_iroh::{
+    DeviceSourceQueue, FileFetchAttempts, FileFetchSchedule, FileFetchTurn, FileFetchWaits,
+};
 
 use super::*;
 
 #[tokio::test]
-async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admission() {
+async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() {
     deadline(async {
         let pair = Pair::new().await;
         let (mut sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
@@ -18,9 +20,7 @@ async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admi
         let scope = scope(fact.id(), ReplicaBodySelection::Full);
         let other = FileFetchId::from_bytes([0x94; 32]);
         let handle = local(&receiver, &pair.actors[1]);
-        for id in [FETCH, other] {
-            request(&mut receiver, &handle, id, &scope);
-        }
+        request(&mut receiver, &handle, FETCH, &scope);
         let [(a, wa), (b, wb)] = pair.connect().await;
         let wa = tokio::spawn(wa);
         let wb = tokio::spawn(wb);
@@ -32,11 +32,21 @@ async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admi
         .await;
         let connection = Arc::new(b);
         let attempts = FileFetchAttempts::new(&handle);
+        let mut sources = DeviceSourceQueue::new();
+        sources
+            .insert(receiver.kernel().unwrap(), connection.clone())
+            .unwrap();
+        let mut schedule = FileFetchSchedule::new(&handle, sources);
         let key = index();
+        let mut scan = schedule.scan();
+        let first_turn = scan.next(&mut receiver).unwrap().unwrap();
+        assert_eq!(first_turn.id, FETCH);
         let first = attempts
-            .begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET)
+            .begin(first_turn, &receiver, &key, RESPONSE_BUDGET)
             .unwrap()
             .unwrap();
+        assert!(scan.next(&mut receiver).unwrap().is_none());
+        drop(scan);
         let (first, incoming) = tokio::join!(first.exchange(), a.accept_resource());
         let mut first = first.unwrap();
         let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
@@ -73,10 +83,45 @@ async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admi
                 .is_pending()
         );
         assert_eq!(waits.len(), 1);
+        // Subscribe before inspecting work. Every pair is already admitted,
+        // so a finite scan ends and the host can wait without spinning.
+        let changed = receiver.file_fetch_changed(&handle).unwrap();
+        let mut scan = schedule.scan();
+        let duplicate = scan.next(&mut receiver).unwrap().unwrap();
+        assert!(
+            attempts
+                .begin(duplicate, &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        assert!(scan.next(&mut receiver).unwrap().is_none());
+        drop(scan);
+        // Arrival before the first poll must remain visible. Losing the
+        // select's network observation must preserve its unanswered owner.
+        request(&mut receiver, &handle, other, &scope);
+        tokio::select! {
+            () = changed => {}
+            _ = waits.next() => panic!("the first source has not replied"),
+        }
+        assert_eq!(waits.len(), 1);
+        let completed = receiver.file_fetch_changed(&handle).unwrap();
+        let mut scan = schedule.scan();
+        let duplicate = scan.next(&mut receiver).unwrap().unwrap();
+        assert_eq!(duplicate.id, FETCH);
+        assert!(
+            attempts
+                .begin(duplicate, &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        let second_turn = scan.next(&mut receiver).unwrap().unwrap();
+        assert_eq!(second_turn.id, other);
         let second = attempts
-            .begin(turn(other, &connection), &receiver, &key, RESPONSE_BUDGET)
+            .begin(second_turn, &receiver, &key, RESPONSE_BUDGET)
             .unwrap()
             .unwrap();
+        assert!(scan.next(&mut receiver).unwrap().is_none());
+        drop(scan);
         waits.exchange(second);
         let ((), status) = tokio::join!(
             async {
@@ -126,6 +171,12 @@ async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admi
             }
         );
         assert_eq!((status.id, status.phase), (other, FileFetchPhase::Acquired));
+        assert!(
+            pin!(completed)
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        );
         for object in &body.ordered {
             assert_eq!(
                 received.bytes.get(&object.id()),
@@ -152,7 +203,7 @@ async fn an_unanswered_wait_does_not_block_another_wish_and_cancel_releases_admi
             FileFetchPhase::Pending
         );
         drop(unanswered);
-        drop((waits, attempts, connection, a));
+        drop((waits, attempts, schedule, connection, a));
         wa.await.unwrap();
         wb.await.unwrap();
     })
