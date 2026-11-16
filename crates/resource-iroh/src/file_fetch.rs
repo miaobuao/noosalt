@@ -5,12 +5,13 @@ use resource_crypto::{DomainIndexKey, EntropySource};
 use resource_service::{FileFetchPhase, FileFetchStatus, IntentError, ResourceSession};
 use resource_types::replication::{ReplicaBodyScope, ReplicaMetadataScope};
 use resource_types::seal::ResourceSealProof;
-use resource_types::{DomainControlId, FileFetchId};
+use resource_types::{CanonicalSet, DomainControlId, FactId, FileFetchId};
 
 use crate::streams::ConnectionOwner;
 use crate::{
     BodyClient, BodyFetchProgress, BodyOpening, DeviceConnection, FileBodyFetch, MetadataClient,
-    MetadataFetch, MetadataFetchProgress, MetadataOpening, TransportError,
+    MetadataFetch, MetadataFetchProgress, MetadataOpening, ResourceSealFetch,
+    ResourceSealFetchProgress, TransportError,
 };
 
 mod schedule;
@@ -26,6 +27,7 @@ mod dispatch;
 pub use dispatch::{FileFetchDispatch, FileFetchOutcome};
 
 enum Phase<'c, 'k> {
+    ResourceSeal(Box<ResourceSealFetch<'c>>),
     MetadataOpening(MetadataOpening<'c>),
     MetadataClient(MetadataClient<'c>),
     Metadata(Box<MetadataFetch<'c>>),
@@ -52,7 +54,10 @@ pub enum FileFetchProgress {
 /// one private wish. Metadata completion opens exactly that wish's body scope;
 /// it grants no body qualification. Drop abandons only runtime work.
 ///
-/// The host selects the connection, supplies keys/proofs and schedules bounded
+/// Pending local seals are fetched before opening metadata. Their exact missing
+/// originals join the wish seed in the original causal receiver. The fetched
+/// proofs remain fixed for this attempt and qualify no output by themselves.
+/// The host selects the connection, supplies keys and schedules bounded
 /// advance calls. Network waits own the attempt without borrowing its session
 /// or repositories. Cancellation of the durable wish also requires the host
 /// to drop this attempt. Source discovery, backoff and key bootstrap are host
@@ -64,6 +69,8 @@ pub struct FileFetchAttempt<'c, 'k> {
     id: FileFetchId,
     index: &'k DomainIndexKey,
     maximum_response: usize,
+    proofs: Option<Vec<(DomainControlId, ResourceSealProof)>>,
+    metadata_seeds: Option<CanonicalSet<FactId>>,
     phase: Option<Phase<'c, 'k>>,
     // Release admission after dropping the attempt's streams and driver work.
     slot: Option<AttemptSlot>,
@@ -104,17 +111,34 @@ impl<'c, 'k> FileFetchAttempt<'c, 'k> {
         if status.phase != FileFetchPhase::Pending {
             return Err(IntentError::InvalidFileFetch.into());
         }
-        let opening = owner.clone().begin_metadata(
-            session.kernel()?,
-            ReplicaMetadataScope::Facts {
-                target: status.intent.target,
-            },
-            maximum_response_bytes,
-        )?;
-        // The opening has checked the device claim but has sent no scope.
-        if owner.session().local_subject() != session.kernel()?.local_work_subject(handle)? {
+        let kernel = session.kernel()?;
+        kernel.check_device_session(owner.session(), owner.observation())?;
+        if owner.session().local_subject() != kernel.local_work_subject(handle)? {
             return Err(RuleError::WrongSubject.into());
         }
+        let authority = kernel.authority(status.intent.target.domain)?;
+        let heads = authority.heads();
+        let [through] = heads.as_slice() else {
+            return Err(RuleError::ControlFork.into());
+        };
+        let through = *through;
+        let phase = if authority.seal_boundary_plan(through)?.controls().is_empty() {
+            Phase::MetadataOpening(owner.clone().begin_metadata(
+                kernel,
+                ReplicaMetadataScope::Facts {
+                    target: status.intent.target,
+                },
+                maximum_response_bytes,
+            )?)
+        } else {
+            Phase::ResourceSeal(Box::new(ResourceSealFetch::begin(
+                owner.clone(),
+                kernel,
+                status.intent.target,
+                through,
+                maximum_response_bytes,
+            )?))
+        };
         Ok(FileFetchAttempt {
             slot: None,
             owner,
@@ -122,7 +146,9 @@ impl<'c, 'k> FileFetchAttempt<'c, 'k> {
             id,
             index,
             maximum_response: maximum_response_bytes,
-            phase: Some(Phase::MetadataOpening(opening)),
+            proofs: None,
+            metadata_seeds: None,
+            phase: Some(phase),
         })
     }
 }
@@ -136,6 +162,7 @@ impl FileFetchAttempt<'_, '_> {
         &self,
     ) -> Result<Either<ReplicaInvalidated, DeviceSessionInvalidated>, TransportError> {
         match self.phase.as_ref().ok_or(TransportError::Finished)? {
+            Phase::ResourceSeal(fetch) => Ok(Either::Left(fetch.invalidated())),
             Phase::Metadata(fetch) => fetch.invalidated().map(Either::Left),
             Phase::Body(fetch) => fetch.invalidated().map(Either::Left),
             Phase::MetadataOpening(_)
@@ -145,8 +172,9 @@ impl FileFetchAttempt<'_, '_> {
         }
     }
 
-    /// One existing driver step or local phase handoff. Proofs are used only
-    /// when independently qualifying the body receiver after opening its stream.
+    /// One existing driver step or local phase handoff. For pending local seals,
+    /// this attempt obtains and pins its own proofs. Otherwise the supplied
+    /// proofs qualify the body receiver through the original validator.
     /// Retryable driver errors preserve its original buffered publication work;
     /// failed stream handoffs consume the attempt, leaving the wish unchanged.
     pub fn advance<R: Repository>(
@@ -160,7 +188,18 @@ impl FileFetchAttempt<'_, '_> {
         if status.phase != FileFetchPhase::Pending {
             return Err(IntentError::InvalidFileFetch.into());
         }
+        let target = status.intent.target;
+        let version = status.intent.version;
         match self.phase.as_mut().ok_or(TransportError::Finished)? {
+            Phase::ResourceSeal(fetch) => match fetch.advance(session)? {
+                ResourceSealFetchProgress::NeedsNetwork(_) => {
+                    return Ok(FileFetchProgress::NeedsNetwork);
+                }
+                ResourceSealFetchProgress::Authenticated(_) => {
+                    return Ok(FileFetchProgress::Progressed);
+                }
+                ResourceSealFetchProgress::Complete => {}
+            },
             Phase::MetadataOpening(_) | Phase::BodyOpening(_) => {
                 return Ok(FileFetchProgress::NeedsNetwork);
             }
@@ -184,34 +223,53 @@ impl FileFetchAttempt<'_, '_> {
             }
             Phase::MetadataClient(_) | Phase::BodyClient(_) => {}
         }
-        self.phase =
-            Some(match self.phase.take().ok_or(TransportError::Finished)? {
-                Phase::MetadataClient(client) => Phase::Metadata(Box::new(
-                    client.begin_file_fetch(session, self.handle, self.id)?,
-                )),
-                Phase::Metadata(fetch) => {
-                    fetch.finish(session)?;
-                    let intent = &session.file_fetch_status(self.handle, self.id)?.intent;
-                    Phase::BodyOpening(self.owner.clone().begin_body(
-                        session.kernel()?,
-                        ReplicaBodyScope {
-                            target: intent.target,
-                            version: intent.version,
-                            selection: intent.selection.clone(),
-                        },
-                        self.maximum_response,
-                    )?)
-                }
-                Phase::BodyClient(client) => Phase::Body(Box::new(client.begin_file_fetch(
-                    session,
-                    objects,
-                    self.handle,
-                    self.id,
-                    self.index,
-                    proofs,
-                )?)),
-                _ => unreachable!(),
-            });
+        self.phase = Some(match self.phase.take().ok_or(TransportError::Finished)? {
+            Phase::ResourceSeal(fetch) => {
+                let proofs = fetch.finish(session)?;
+                let missing = session.kernel()?.missing_resource_seal_chain_facts(
+                    target.domain,
+                    target.resource,
+                    &proofs,
+                )?;
+                let mut seeds = missing.as_slice().to_vec();
+                seeds.push(version);
+                self.metadata_seeds = Some(CanonicalSet::new(seeds));
+                self.proofs = Some(proofs);
+                Phase::MetadataOpening(self.owner.clone().begin_metadata(
+                    session.kernel()?,
+                    ReplicaMetadataScope::Facts { target },
+                    self.maximum_response,
+                )?)
+            }
+            Phase::MetadataClient(client) => {
+                Phase::Metadata(Box::new(match self.metadata_seeds.take() {
+                    Some(seeds) => client.begin_fetch(session, &seeds)?,
+                    None => client.begin_file_fetch(session, self.handle, self.id)?,
+                }))
+            }
+            Phase::Metadata(fetch) => {
+                fetch.finish(session)?;
+                let intent = &session.file_fetch_status(self.handle, self.id)?.intent;
+                Phase::BodyOpening(self.owner.clone().begin_body(
+                    session.kernel()?,
+                    ReplicaBodyScope {
+                        target: intent.target,
+                        version: intent.version,
+                        selection: intent.selection.clone(),
+                    },
+                    self.maximum_response,
+                )?)
+            }
+            Phase::BodyClient(client) => Phase::Body(Box::new(client.begin_file_fetch(
+                session,
+                objects,
+                self.handle,
+                self.id,
+                self.index,
+                self.proofs.as_deref().unwrap_or(proofs),
+            )?)),
+            _ => unreachable!(),
+        });
         Ok(FileFetchProgress::Progressed)
     }
 
@@ -219,6 +277,10 @@ impl FileFetchAttempt<'_, '_> {
     /// Cancellation or error drops the stream; no half frame is reusable.
     pub async fn exchange(mut self) -> Result<Self, TransportError> {
         self.phase = Some(match self.phase.take().ok_or(TransportError::Finished)? {
+            Phase::ResourceSeal(mut fetch) => {
+                *fetch = fetch.exchange().await?;
+                Phase::ResourceSeal(fetch)
+            }
             Phase::MetadataOpening(opening) => Phase::MetadataClient(opening.open().await?),
             Phase::Metadata(mut fetch) => {
                 // Reuse the driver's allocation across consuming network waits.

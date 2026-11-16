@@ -19,6 +19,9 @@ mod shared;
 #[path = "metadata/waits.rs"]
 mod waits;
 
+#[path = "metadata/seals.rs"]
+mod seals;
+
 #[cfg(unix)]
 #[path = "metadata/persistence.rs"]
 mod persistence;

@@ -1,6 +1,6 @@
 use resource_core::authority::SealBoundaryPlan;
 use resource_core::repository::Repository;
-use resource_core::{Kernel, ReplicaIntake};
+use resource_core::{Kernel, ReplicaIntake, ReplicaInvalidated};
 use resource_service::ResourceSession;
 use resource_types::replication::ReplicaResourceSealScope;
 use resource_types::seal::ResourceSealProof;
@@ -56,12 +56,30 @@ impl DeviceConnection {
         through: DomainControlId,
         maximum_response_bytes: usize,
     ) -> Result<ResourceSealFetch<'_>, TransportError> {
-        let intake = kernel.open_replica_intake(self.session(), self.observation(), target)?;
+        ResourceSealFetch::begin(
+            ConnectionOwner::Borrowed(self),
+            kernel,
+            target,
+            through,
+            maximum_response_bytes,
+        )
+    }
+}
+
+impl<'c> ResourceSealFetch<'c> {
+    pub(crate) fn begin(
+        owner: ConnectionOwner<'c>,
+        kernel: &Kernel,
+        target: ResourceRef,
+        through: DomainControlId,
+        maximum_response_bytes: usize,
+    ) -> Result<Self, TransportError> {
+        let intake = kernel.open_replica_intake(owner.session(), owner.observation(), target)?;
         let plan = kernel
             .authority(target.domain)?
             .seal_boundary_plan(through)?;
-        Ok(ResourceSealFetch {
-            owner: ConnectionOwner::Borrowed(self),
+        Ok(Self {
+            owner,
             intake,
             plan,
             proofs: Vec::new(),
@@ -69,9 +87,11 @@ impl DeviceConnection {
             phase: Phase::Local,
         })
     }
-}
 
-impl ResourceSealFetch<'_> {
+    pub(crate) fn invalidated(&self) -> ReplicaInvalidated {
+        self.intake.invalidated()
+    }
+
     pub fn target(&self) -> ResourceRef {
         self.intake.target()
     }
