@@ -1,6 +1,8 @@
-use resource_core::RuleError;
+use resource_core::replication::AuthenticatedConnection;
 use resource_core::repository::Repository;
+use resource_core::{DeviceSession, RuleError};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
+use resource_types::{UserControlId, UserId};
 
 use super::ResourceSession;
 use crate::control_evidence::ControlEvidenceIndex;
@@ -8,6 +10,40 @@ use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    /// Retrieve the authenticated peer's own signed identity original through
+    /// the committed journal. Recheck the original device qualification after
+    /// repository callbacks. Returned data does not authorize later sends;
+    /// hosts must repeat check_replica_user_control before each actual write.
+    pub fn replica_user_control(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<ControlEvidence, IntentError> {
+        self.check_replica_user_control(session, connection, user, control)?;
+        let original = self
+            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .ok_or(RuleError::NotAuthorized)?;
+        self.check_replica_user_control(session, connection, user, control)?;
+        Ok(original)
+    }
+
+    /// No repository IO or enumeration. Storage uncertainty remains an
+    /// independent barrier even while the original device session is live.
+    pub fn check_replica_user_control(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .check_replica_user_control(session, connection, user, control)?)
+    }
+
     /// Read one committed original for the trusted local host. This is not a
     /// peer-output API: possession of a key or original grants no disclosure,
     /// bootstrap approval, membership or seal-completion qualification.

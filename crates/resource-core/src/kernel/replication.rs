@@ -1,7 +1,9 @@
 use std::sync::{Arc, Weak};
 
 use resource_types::seal::ResourceSealProof;
-use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceKind, ResourceRef};
+use resource_types::{
+    CanonicalSet, DomainControlId, FactId, ResourceKind, ResourceRef, UserControlId, UserId,
+};
 
 use crate::files::SignedResourceFact;
 use crate::replication::AuthenticatedConnection;
@@ -48,6 +50,27 @@ impl ReplicaView {
 }
 
 impl Kernel {
+    /// A currently authenticated device may retrieve its own user's signed
+    /// identity history. This grants no other user's history, domain control,
+    /// resource, key or bootstrap approval. Retired/unregistered devices must
+    /// use a separately qualified recovery/bootstrap path.
+    ///
+    /// Recheck before every actual output, including after IO or backpressure.
+    /// The original session's invalidation notification covers this scope.
+    pub fn check_replica_user_control(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<(), RuleError> {
+        let peer = self.check_device_session(session, connection)?;
+        if peer.user != user || !self.identity(user)?.has_control(control) {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
     /// Cancel a prepared output if this present resource's original binding
     /// changes, even when a sealed winner stays readable. This does not qualify
     /// any fact or a complete inventory. Actual output must still use the

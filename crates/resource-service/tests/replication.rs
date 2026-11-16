@@ -31,6 +31,8 @@ mod body;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "replication/conformance.rs"]
 mod conformance;
+#[path = "replication/control_evidence.rs"]
+mod control_evidence;
 #[path = "replication/fetch.rs"]
 mod fetch;
 #[path = "replication/inventory.rs"]

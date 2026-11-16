@@ -56,6 +56,7 @@ struct Fixtures {
     attempts: [Vec<Attempt>; 2],
     enrollments: [ControlRecord<DeviceChanges>; 3],
     retirements: [ControlRecord<DeviceChanges>; 2],
+    genesis_ids: [UserControlId; 3],
 }
 
 impl Fixtures {
@@ -162,6 +163,7 @@ impl Fixtures {
             attempts,
             enrollments,
             retirements,
+            genesis_ids: std::array::from_fn(|index| actors[index].genesis.id()),
         }
     }
 }
@@ -504,7 +506,12 @@ impl Replay {
         };
     }
 
-    fn observation(&mut self, peer: Subject) -> Observation {
+    fn observation(
+        &mut self,
+        actors: &[Actor; 3],
+        genesis_ids: &[UserControlId; 3],
+    ) -> Observation {
+        let peer = actors[1].subject();
         // Passive transport-observation notifications must not change the
         // modeled authentication projection or wake for identity/session edits.
         let closed = self.scenario == 9 && self.change > 0;
@@ -536,6 +543,35 @@ impl Replay {
         let usable = self.session.as_ref().is_some_and(|session| {
             self.kernel.check_device_session(session, &self.connection) == Ok(peer)
         });
+        if let Some(session) = &self.session {
+            for (connection, same) in [(&self.connection, true), (&self.other, false)] {
+                for (index, actor) in actors.iter().enumerate() {
+                    let allowed = !session_invalid && same && index == 1;
+                    assert_eq!(
+                        self.kernel
+                            .check_replica_user_control(
+                                session,
+                                connection,
+                                actor.user,
+                                genesis_ids[index],
+                            )
+                            .is_ok(),
+                        allowed,
+                        "identity original escaped its device-session scope"
+                    );
+                }
+                assert!(
+                    self.kernel
+                        .check_replica_user_control(
+                            session,
+                            connection,
+                            peer.user,
+                            UserControlId::from_object_id(ObjectId::from_bytes([0xff; 32])),
+                        )
+                        .is_err()
+                );
+            }
+        }
         [
             self.stage(),
             self.attempts as i64,
@@ -580,7 +616,7 @@ fn replays_tlc_device_session_graph() {
                     replay.apply(actors, fixtures, step.event);
                 }
                 assert_eq!(
-                    replay.observation(actors[1].subject()),
+                    replay.observation(actors, &fixtures.genesis_ids),
                     step.observation,
                     "session observation mismatch at line {}",
                     step.line
