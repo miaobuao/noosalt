@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
+  appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,20 +17,24 @@ mkdirSync(artifactRoot, { recursive: true });
 const artifacts = mkdtempSync(join(artifactRoot, 'check-'));
 console.log(`Authority verification artifacts: ${artifacts}`);
 
-function run(name, executable, args, { cwd = root, env = {}, failure = false } = {}) {
+function run(name, executable, args, { cwd = root, env = {}, failure = false, captureStdout = false } = {}) {
   console.log(`Checking ${name}...`);
   const log = join(artifacts, `${name}.log`);
   const fd = openSync(log, 'w');
   let result;
+  let stdout = '';
   try {
     result = spawnSync(executable, args, {
       cwd,
       env: { ...process.env, LC_ALL: 'C', CARGO_TERM_COLOR: 'never', NO_COLOR: '1', ...env },
-      stdio: ['ignore', fd, fd],
+      stdio: captureStdout ? ['ignore', 'pipe', fd] : ['ignore', fd, fd],
+      encoding: captureStdout ? 'utf8' : undefined,
     });
+    if (captureStdout) stdout = result.stdout ?? '';
   } finally {
     closeSync(fd);
   }
+  if (captureStdout && stdout) appendFileSync(log, stdout);
   assert.ifError(result.error);
   assert.equal(result.signal, null, `${name} terminated by ${result.signal}; see ${log}`);
   const output = readFileSync(log, 'utf8');
@@ -38,7 +42,7 @@ function run(name, executable, args, { cwd = root, env = {}, failure = false } =
     process.stderr.write(output);
     assert.fail(`${name} failed (exit ${result.status}); see ${log}`);
   }
-  return { status: result.status, output };
+  return { status: result.status, output, stdout };
 }
 
 function modelDirectory(name, source, config) {
@@ -77,9 +81,9 @@ function checkCoverage(traces) {
 function main() {
   assert(process.argv.slice(2).every((arg) => arg === '--mutations'), 'unknown verification option');
   run('graph-parser', process.execPath, ['--test', join(inputs, 'graph.test.mjs')]);
-  const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus']);
-  const jar = join(tools.output.trim(), 'tla2tools.jar');
-  const miseEnv = JSON.parse(run('mise-env', 'mise', ['env', '--json']).output);
+  const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus'], { captureStdout: true });
+  const jar = join(tools.stdout.trim(), 'tla2tools.jar');
+  const miseEnv = JSON.parse(run('mise-env', 'mise', ['env', '--json'], { captureStdout: true }).stdout);
   const source = readFileSync(join(inputs, 'Authority.tla'), 'utf8');
   const config = readFileSync(join(inputs, 'Authority.cfg'), 'utf8');
   const controls = Number(config.match(/^CONSTANT MaxControls = (\d+)$/m)?.[1]);

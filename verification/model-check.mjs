@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { replaceOnce } from './mutation.mjs';
@@ -18,20 +18,24 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
   const args = process.argv.slice(2);
   let jar;
 
-  function run(name, executable, args, { failure = false, env = {} } = {}) {
+  function run(name, executable, args, { failure = false, env = {}, captureStdout = false } = {}) {
     console.log(`Checking ${name}...`);
     const log = join(artifacts, `${name}.log`);
     const fd = openSync(log, 'w');
     let result;
+    let stdout = '';
     try {
       result = spawnSync(executable, args, {
         cwd: root,
         env: { ...process.env, LC_ALL: 'C', CARGO_TERM_COLOR: 'never', NO_COLOR: '1', ...env },
-        stdio: ['ignore', fd, fd],
+        stdio: captureStdout ? ['ignore', 'pipe', fd] : ['ignore', fd, fd],
+        encoding: captureStdout ? 'utf8' : undefined,
       });
+      if (captureStdout) stdout = result.stdout ?? '';
     } finally {
       closeSync(fd);
     }
+    if (captureStdout && stdout) appendFileSync(log, stdout);
     assert.ifError(result.error);
     assert.equal(result.signal, null, `${name} terminated by ${result.signal}; see ${log}`);
     const output = readFileSync(log, 'utf8');
@@ -39,7 +43,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
       process.stderr.write(output);
       assert.fail(`${name} failed (exit ${result.status}); see ${log}`);
     }
-    return { status: result.status, output };
+    return { status: result.status, output, stdout };
   }
 
   function verifyModel(model) {
@@ -133,8 +137,8 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
     assert(args.every((arg) => ['--mutations', '--model-only'].includes(arg)), 'unknown verification option');
     run('graph-parser', process.execPath, ['--test', join(root, 'verification/mutation.test.mjs'),
       ...graphTests.map((path) => join(root, path))]);
-    const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus']);
-    jar = join(tools.output.trim(), 'tla2tools.jar');
+    const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus'], { captureStdout: true });
+    jar = join(tools.stdout.trim(), 'tla2tools.jar');
     for (const model of models) verifyModel(model);
     console.log(args.includes('--model-only')
       ? `${label} models passed; Rust replay explicitly skipped (--model-only).`
