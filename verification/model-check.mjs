@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { replaceOnce } from './mutation.mjs';
@@ -10,7 +10,8 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 // One gate implementation for complete TLC graph dumps, strict trace coverage,
 // real API replay, mutation checks and explicitly marked model-only reports.
 export function checkModels({ label, artifactDirectory, graphTests, models }) {
-  const artifactRoot = join(root, artifactDirectory);
+  const targetRoot = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
+  const artifactRoot = join(targetRoot, artifactDirectory.replace(/^target\//, ''));
   mkdirSync(artifactRoot, { recursive: true });
   const artifacts = mkdtempSync(join(artifactRoot, 'check-'));
   console.log(`${label} verification artifacts: ${artifacts}`);
@@ -106,7 +107,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
         '--', '--exact', '--ignored', '--nocapture'], {
         env: {
           [model.env]: path,
-          CARGO_TARGET_DIR: resolve(root, process.env.CARGO_TARGET_DIR ?? 'target'),
+          CARGO_TARGET_DIR: targetRoot,
         },
       });
       assert.match(replay.output, /test result: ok\. 1 passed; 0 failed; 0 ignored;/);
@@ -138,6 +139,9 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
     console.log(args.includes('--model-only')
       ? `${label} models passed; Rust replay explicitly skipped (--model-only).`
       : `${label} safety${models.every((model) => model.progress !== false) ? ', bounded progress' : ''} and Rust trace conformance passed.`);
+    if (process.env.NOOSALT_KEEP_FORMAL_ARTIFACTS !== '1') {
+      rmSync(artifacts, { recursive: true, force: true });
+    }
   } catch (error) {
     console.error(error);
     console.error(`Verification failed; artifacts retained at ${artifacts}`);

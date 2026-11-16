@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
-  closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, writeFileSync,
+  closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,8 @@ import { checkRustMutations, modelMutations, replaceOnce } from './mutations.mjs
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const inputs = join(root, 'verification/authority');
-const artifactRoot = join(root, 'target/formal-authority');
+const targetRoot = resolve(root, process.env.CARGO_TARGET_DIR ?? 'target');
+const artifactRoot = join(targetRoot, 'formal-authority');
 mkdirSync(artifactRoot, { recursive: true });
 const artifacts = mkdtempSync(join(artifactRoot, 'check-'));
 console.log(`Authority verification artifacts: ${artifacts}`);
@@ -78,6 +79,7 @@ function main() {
   run('graph-parser', process.execPath, ['--test', join(inputs, 'graph.test.mjs')]);
   const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus']);
   const jar = join(tools.output.trim(), 'tla2tools.jar');
+  const miseEnv = JSON.parse(run('mise-env', 'mise', ['env', '--json']).output);
   const source = readFileSync(join(inputs, 'Authority.tla'), 'utf8');
   const config = readFileSync(join(inputs, 'Authority.cfg'), 'utf8');
   const controls = Number(config.match(/^CONSTANT MaxControls = (\d+)$/m)?.[1]);
@@ -111,18 +113,19 @@ function main() {
   console.log(`TLC checked ${report.states} states and ${report.edges} transitions; replaying ${report.traces} edge-covering traces.`);
 
   function replay(name, cwd = root, failure = false) {
-    const result = run(name, 'mise', ['exec', '--', 'cargo', 'test', '-p', 'resource-core',
+    const result = run(name, 'cargo', ['test', '-p', 'resource-core',
       '--locked', '--test', 'model', 'formal::replays_tlc_authority_graph', '--',
       '--exact', '--ignored', '--nocapture'], {
       cwd,
       failure,
       env: {
+        ...miseEnv,
         NOOSALT_AUTHORITY_TRACES: path,
         NOOSALT_AUTHORITY_CONTROLS: String(controls),
         // Cargo fingerprints can use workspace-relative paths. A mutant must
         // never share build artifacts with the live workspace.
         CARGO_TARGET_DIR: cwd === root
-          ? resolve(root, process.env.CARGO_TARGET_DIR ?? 'target')
+          ? targetRoot
           : join(cwd, 'target'),
       },
     });
@@ -154,6 +157,9 @@ function main() {
 
 try {
   main();
+  if (process.env.NOOSALT_KEEP_FORMAL_ARTIFACTS !== '1') {
+    rmSync(artifacts, { recursive: true, force: true });
+  }
 } catch (error) {
   console.error(error);
   console.error(`Verification failed; artifacts retained at ${artifacts}`);
