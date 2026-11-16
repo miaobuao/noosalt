@@ -9,7 +9,9 @@ pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaStreamScope};
 mod user_control;
 pub use user_control::ReplicaUserControlRequest;
 mod recovery;
-pub use recovery::{RecoverySessionChallenge, RecoverySessionProof, RecoveryUserControlRequest};
+pub use recovery::{
+    RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope, RecoveryUserControlRequest,
+};
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, Subject};

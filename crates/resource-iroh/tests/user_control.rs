@@ -21,6 +21,9 @@ mod support;
 use resources::*;
 use support::*;
 
+#[path = "user_control/recovery.rs"]
+mod recovery;
+
 const BUDGET: usize = 64 * 1024;
 
 fn session(actors: &[Actor; 2]) -> Session {

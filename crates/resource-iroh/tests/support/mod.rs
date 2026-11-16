@@ -47,6 +47,7 @@ impl EntropySource for NoEntropy {
 
 pub struct Actor {
     pub subject: Subject,
+    pub root: RecoveryPhrase,
     pub device: DeviceSigningKey,
     pub genesis: UserGenesis,
     pub manager: ManagementSigningKey,
@@ -76,6 +77,7 @@ impl Actor {
         .unwrap();
         Self {
             subject,
+            root,
             device,
             genesis,
             manager,

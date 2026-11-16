@@ -1,5 +1,5 @@
 use resource_types::replication::{
-    RecoverySessionChallenge, RecoverySessionProof, RecoveryUserControlRequest,
+    RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope, RecoveryUserControlRequest,
 };
 use resource_types::{ObjectId, UserControlId};
 
@@ -127,6 +127,21 @@ fn recovery_user_control_requests_have_fixed_strict_schema_one_vectors() {
     trailing.push(0);
     assert_eq!(
         RecoveryUserControlRequest::from_canonical_bytes(&trailing),
+        Err(DecodeError::TrailingData)
+    );
+
+    let scope_bytes = [0x84, 1, 0, 0xf6, 0xf6];
+    assert_eq!(scope_bytes.len(), RecoveryStreamScope::MAX_ENCODED_LEN);
+    strict(&RecoveryStreamScope::UserControl, &scope_bytes);
+    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 1), (3, 0), (4, 0)] {
+        let mut bad = scope_bytes;
+        bad[offset] = byte;
+        assert!(RecoveryStreamScope::from_canonical_bytes(&bad).is_err());
+    }
+    let mut scope_trailing = scope_bytes.to_vec();
+    scope_trailing.push(0);
+    assert_eq!(
+        RecoveryStreamScope::from_canonical_bytes(&scope_trailing),
         Err(DecodeError::TrailingData)
     );
 }

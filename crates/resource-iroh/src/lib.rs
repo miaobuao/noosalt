@@ -11,6 +11,7 @@ mod file_fetch;
 mod framing;
 mod handshake;
 mod metadata;
+mod recovery;
 mod sources;
 mod streams;
 mod user_control;
@@ -32,6 +33,12 @@ pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof,
 pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
+};
+pub use recovery::{
+    RecoveryChallenge, RecoveryControlClient, RecoveryControlIncoming, RecoveryControlOpening,
+    RecoveryControlReply, RecoveryControlRequest, RecoveryControlServer, RecoveryIncoming,
+    RecoveryPeerProof, RecoveryProverConnection, RecoveryProverHandshake, RecoveryProverProof,
+    RecoveryStream, RecoveryVerifierConnection, RecoveryVerifierHandshake,
 };
 pub use sources::DeviceSourceQueue;
 pub use streams::{ReplicaIncoming, ReplicaStream};

@@ -120,3 +120,41 @@ impl WireValue for RecoveryUserControlRequest {
         }
     }
 }
+
+/// All recovery-session streams share one dispatch header and one accepting
+/// path. The stream scope grants no user or resource access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryStreamScope {
+    UserControl,
+}
+
+impl RecoveryStreamScope {
+    pub const MAX_ENCODED_LEN: usize = 5;
+}
+
+impl WireValue for RecoveryStreamScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        match self {
+            Self::UserControl => {
+                encoder.unsigned(0);
+                encoder.null();
+                encoder.null();
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::UserControl)
+            }
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}

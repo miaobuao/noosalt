@@ -1,0 +1,309 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use resource_core::replication::RecoveryUserControlResponse;
+use resource_core::repository::Repository;
+use resource_core::{RecoverySessionInvalidated, RuleError};
+use resource_service::ResourceSession;
+use resource_types::UserControlId;
+use resource_types::codec::WireValue;
+use resource_types::replication::{RecoveryStreamScope, RecoveryUserControlRequest};
+
+use super::{RecoveryProverConnection, RecoveryVerifierConnection};
+use crate::TransportError;
+use crate::framing::{FrameWrite, StreamPair, read_frame, write_frame};
+
+/// Untrusted, typed dispatch on a recovery-qualified connection. Each
+/// incoming stream must qualify against the verifier's original session.
+#[must_use]
+pub enum RecoveryIncoming<'c> {
+    UserControl(RecoveryControlIncoming<'c>),
+}
+
+/// One accepted recovery stream awaiting its untrusted scope selection.
+#[must_use = "receive the scope or drop to reset this stream"]
+pub struct RecoveryStream<'c> {
+    connection: &'c RecoveryVerifierConnection,
+    streams: StreamPair,
+}
+
+#[must_use]
+pub struct RecoveryControlOpening<'c> {
+    connection: &'c RecoveryProverConnection,
+    maximum_response: usize,
+}
+
+/// A single-flight root-authenticated user-control exchange. Returned claims
+/// are unverified data until accepted under independently approved anchors.
+pub struct RecoveryControlClient<'c> {
+    connection: &'c RecoveryProverConnection,
+    streams: StreamPair,
+    maximum_response: usize,
+}
+
+#[must_use]
+pub struct RecoveryControlIncoming<'c> {
+    connection: &'c RecoveryVerifierConnection,
+    streams: StreamPair,
+}
+
+pub struct RecoveryControlServer<'c> {
+    connection: &'c RecoveryVerifierConnection,
+    streams: StreamPair,
+}
+
+#[must_use]
+pub struct RecoveryControlRequest<'c> {
+    server: RecoveryControlServer<'c>,
+    request: RecoveryUserControlRequest,
+}
+
+struct ReplyState<'c> {
+    server: RecoveryControlServer<'c>,
+    frame: FrameWrite,
+    disclosed_original: Option<UserControlId>,
+    invalidated: RecoverySessionInvalidated,
+}
+
+/// An owned prepared frame. Cancellation abandons this stream, and every
+/// write poll rechecks the original service and recovery qualification.
+#[must_use]
+pub struct RecoveryControlReply<'c> {
+    state: Option<ReplyState<'c>>,
+}
+
+impl RecoveryVerifierConnection {
+    pub async fn accept_recovery_stream(&self) -> Result<RecoveryStream<'_>, TransportError> {
+        let (send, recv) = self
+            .transport
+            .while_current(self.session().invalidated(), async {
+                self.transport
+                    .connection
+                    .accept_bi()
+                    .await
+                    .map_err(TransportError::Connection)
+            })
+            .await?;
+        Ok(RecoveryStream {
+            connection: self,
+            streams: StreamPair::new(send, recv),
+        })
+    }
+
+    pub async fn accept_recovery(&self) -> Result<RecoveryIncoming<'_>, TransportError> {
+        self.accept_recovery_stream().await?.receive_scope().await
+    }
+}
+
+impl<'c> RecoveryStream<'c> {
+    pub async fn receive_scope(mut self) -> Result<RecoveryIncoming<'c>, TransportError> {
+        let bytes = self
+            .connection
+            .transport
+            .while_current(self.connection.session().invalidated(), async {
+                read_frame(&mut self.streams.recv, RecoveryStreamScope::MAX_ENCODED_LEN)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await?;
+        match RecoveryStreamScope::from_canonical_bytes(&bytes)? {
+            RecoveryStreamScope::UserControl => {
+                Ok(RecoveryIncoming::UserControl(RecoveryControlIncoming {
+                    connection: self.connection,
+                    streams: self.streams,
+                }))
+            }
+        }
+    }
+}
+
+impl RecoveryProverConnection {
+    /// The response budget is local receive policy, not a history-size limit.
+    pub fn begin_user_control(
+        &self,
+        maximum_response_bytes: usize,
+    ) -> Result<RecoveryControlOpening<'_>, TransportError> {
+        self.ensure_open()?;
+        Ok(RecoveryControlOpening {
+            connection: self,
+            maximum_response: maximum_response_bytes,
+        })
+    }
+}
+
+impl<'c> RecoveryControlOpening<'c> {
+    pub async fn open(self) -> Result<RecoveryControlClient<'c>, TransportError> {
+        let streams = self
+            .connection
+            .transport
+            .while_current(std::future::pending(), async {
+                let (send, recv) = self
+                    .connection
+                    .transport
+                    .connection
+                    .open_bi()
+                    .await
+                    .map_err(TransportError::Connection)?;
+                let mut streams = StreamPair::new(send, recv);
+                write_frame(
+                    &mut streams.send,
+                    &RecoveryStreamScope::UserControl.to_canonical_bytes(),
+                )
+                .await?;
+                Ok(streams)
+            })
+            .await?;
+        Ok(RecoveryControlClient {
+            connection: self.connection,
+            streams,
+            maximum_response: self.maximum_response,
+        })
+    }
+}
+
+impl<'c> RecoveryControlClient<'c> {
+    pub async fn exchange(
+        mut self,
+        request: RecoveryUserControlRequest,
+    ) -> Result<(Self, RecoveryUserControlResponse), TransportError> {
+        let bytes = self
+            .connection
+            .transport
+            .while_current(std::future::pending(), async {
+                write_frame(&mut self.streams.send, &request.to_canonical_bytes()).await?;
+                read_frame(&mut self.streams.recv, self.maximum_response)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await?;
+        let response = RecoveryUserControlResponse::from_canonical_bytes(&bytes)?;
+        if !response.matches_request(request, self.connection.user()) {
+            return Err(TransportError::UnexpectedReply);
+        }
+        Ok((self, response))
+    }
+
+    pub fn finish(mut self) -> Result<(), TransportError> {
+        self.streams.finish()
+    }
+}
+
+impl<'c> RecoveryControlIncoming<'c> {
+    pub fn qualify<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+    ) -> Result<RecoveryControlServer<'c>, TransportError> {
+        session.recovery_user_control_heads(
+            self.connection.session(),
+            self.connection.observation(),
+        )?;
+        Ok(RecoveryControlServer {
+            connection: self.connection,
+            streams: self.streams,
+        })
+    }
+}
+
+impl<'c> RecoveryControlServer<'c> {
+    pub async fn receive(mut self) -> Result<Option<RecoveryControlRequest<'c>>, TransportError> {
+        let Some(bytes) = self
+            .connection
+            .transport
+            .while_current(
+                self.connection.session().invalidated(),
+                read_frame(
+                    &mut self.streams.recv,
+                    RecoveryUserControlRequest::MAX_ENCODED_LEN,
+                ),
+            )
+            .await?
+        else {
+            self.streams.finish()?;
+            return Ok(None);
+        };
+        Ok(Some(RecoveryControlRequest {
+            request: RecoveryUserControlRequest::from_canonical_bytes(&bytes)?,
+            server: self,
+        }))
+    }
+}
+
+impl<'c> RecoveryControlRequest<'c> {
+    pub fn command(&self) -> RecoveryUserControlRequest {
+        self.request
+    }
+
+    pub fn prepare_reply<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+    ) -> Result<RecoveryControlReply<'c>, TransportError> {
+        let response = session.recovery_user_control_response(
+            self.server.connection.session(),
+            self.server.connection.observation(),
+            self.request,
+        )?;
+        let disclosed_original = match (self.request, &response) {
+            (_, RecoveryUserControlResponse::Unavailable) => None,
+            (RecoveryUserControlRequest::Original(id), _) => Some(id),
+            _ => None,
+        };
+        let invalidated = self.server.connection.session().invalidated();
+        Ok(RecoveryControlReply {
+            state: Some(ReplyState {
+                server: self.server,
+                frame: FrameWrite::new(response.to_canonical_bytes()),
+                disclosed_original,
+                invalidated,
+            }),
+        })
+    }
+}
+
+impl<'c> RecoveryControlReply<'c> {
+    /// Backpressure never extends recovery qualification or storage barriers.
+    /// Failure consumes this stream; already queued bytes cannot be recalled.
+    pub fn poll_send<R: Repository>(
+        &mut self,
+        session: &ResourceSession<R>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<RecoveryControlServer<'c>, TransportError>> {
+        let Some(state) = self.state.as_mut() else {
+            return Poll::Ready(Err(TransportError::Finished));
+        };
+        let connection = state.server.connection;
+        let invalidated = Pin::new(&mut state.invalidated).poll(cx).is_ready();
+        let check = || -> Result<(), TransportError> {
+            let user = session
+                .kernel()?
+                .check_recovery_session(connection.session(), connection.observation())?;
+            if let Some(id) = state.disclosed_original {
+                session.check_recovery_user_control(
+                    connection.session(),
+                    connection.observation(),
+                    user,
+                    id,
+                )?;
+            }
+            Ok(())
+        };
+        if invalidated {
+            let error = check()
+                .err()
+                .unwrap_or(TransportError::Rule(RuleError::StaleGeneration));
+            self.state.take();
+            return Poll::Ready(Err(error));
+        }
+        match state
+            .frame
+            .poll_send(&mut state.server.streams.send, cx, check)
+        {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.state.take().unwrap().server)),
+            Poll::Ready(Err(error)) => {
+                self.state.take();
+                Poll::Ready(Err(error))
+            }
+        }
+    }
+}
