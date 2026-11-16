@@ -13,7 +13,7 @@ use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataRespons
 
 use super::*;
 
-fn invalidated(wait: &mut (impl Future<Output = ()> + Unpin)) -> bool {
+pub(super) fn invalidated(wait: &mut (impl Future<Output = ()> + Unpin)) -> bool {
     Pin::new(wait)
         .poll(&mut Context::from_waker(Waker::noop()))
         .is_ready()

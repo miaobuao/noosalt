@@ -68,8 +68,9 @@ pub use replication::{
     ReplicaBodyStep, ReplicaBodyStream, ReplicaBodyTransfer, ReplicaBodyWait,
     ReplicaDomainControlRound, ReplicaDomainControlRoundInput, ReplicaDomainControlStep,
     ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
-    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep, ReplicaUserControlInput,
-    ReplicaUserControlRound, ReplicaUserControlRoundInput, ReplicaUserControlStep,
+    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep, ReplicaResourceSealSource,
+    ReplicaUserControlInput, ReplicaUserControlRound, ReplicaUserControlRoundInput,
+    ReplicaUserControlStep,
 };
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};

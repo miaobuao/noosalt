@@ -24,6 +24,8 @@ mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;
 pub use inventory::{ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep};
+mod seals;
+pub use seals::ReplicaResourceSealSource;
 mod source;
 pub use source::ReplicaMetadataSource;
 mod user_control;

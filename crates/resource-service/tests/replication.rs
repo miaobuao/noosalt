@@ -42,6 +42,8 @@ mod inventory;
 mod inventory_conformance;
 #[path = "replication/rounds.rs"]
 mod rounds;
+#[path = "replication/seals.rs"]
+mod seals;
 #[path = "replication/source.rs"]
 mod source;
 
