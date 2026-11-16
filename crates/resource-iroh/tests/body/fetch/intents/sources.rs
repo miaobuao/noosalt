@@ -1,8 +1,11 @@
 use std::sync::Arc;
 
-use resource_iroh::{DeviceSourceQueue, TransportEndpoint};
+use resource_iroh::{DeviceSourceQueue, FileFetchSchedule, TransportEndpoint};
 
 use super::*;
+
+#[path = "sources/conformance.rs"]
+mod conformance;
 
 #[tokio::test]
 async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abandoned_source() {
@@ -54,7 +57,9 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
         )
         .await;
         let b = Arc::new(b);
-        let mut sources = DeviceSourceQueue::new();
+        let mut idle = FileFetchSchedule::new(&handle, DeviceSourceQueue::new());
+        assert!(idle.next(&mut receiver).unwrap().is_none());
+        let mut sources = idle.into_sources();
         assert!(
             sources
                 .insert(receiver.kernel().unwrap(), b.clone())
@@ -143,13 +148,40 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                 .insert(receiver.kernel().unwrap(), d.clone())
                 .unwrap()
         );
-        // Arrival cannot jump ahead of the existing waiter. Selecting again
-        // does not borrow the queue across the first source's blocked exchange.
-        assert!(Arc::ptr_eq(
-            &sources.next(receiver.kernel().unwrap()).unwrap().unwrap(),
-            &b
-        ));
-        let second_source = sources.next(receiver.kernel().unwrap()).unwrap().unwrap();
+        let other = FileFetchId::from_bytes([0x92; 32]);
+        let arrival = FileFetchId::from_bytes([0x93; 32]);
+        request(&mut receiver, &handle, other, &selection);
+        let mut schedule = FileFetchSchedule::new(&handle, sources);
+        let mut second_source = None;
+        // A late wish cannot extend the current source's finite sweep. All
+        // original wishes visit both sources, even while the first awaits IO.
+        for (position, (id, expected)) in [
+            (FETCH, &b),
+            (other, &b),
+            (FETCH, &d),
+            (arrival, &d),
+            (other, &d),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let turn = schedule.next(&mut receiver).unwrap().unwrap();
+            assert_eq!(turn.id, id);
+            assert!(Arc::ptr_eq(&turn.connection, expected));
+            if position == 0 {
+                request(&mut receiver, &handle, arrival, &selection);
+            }
+            if id == FETCH && Arc::ptr_eq(expected, &d) {
+                second_source = Some(turn.connection);
+            }
+        }
+        for id in [other, arrival] {
+            receiver
+                .cancel_file_fetch(&handle, id, &mut Entropy(0x7c))
+                .unwrap();
+        }
+        let mut sources = schedule.into_sources();
+        let second_source = second_source.unwrap();
         assert!(Arc::ptr_eq(&second_source, &d));
         assert_eq!(
             receiver
@@ -266,7 +298,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             "the new source must send only the missing suffix"
         );
         assert_eq!((status.id, status.phase), (FETCH, FileFetchPhase::Acquired));
-        assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 1);
+        assert_eq!(receiver.file_fetches(&handle).unwrap().count(), 3);
         assert_eq!(received.bytes.len(), body.ordered.len());
         for object in &body.ordered {
             assert_eq!(received.bytes.get(&object.id()), Some(object));
@@ -315,6 +347,9 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             before
         );
         assert_eq!(receiver.file_fetch_status(&handle, FETCH).unwrap(), &status);
+        let mut idle = FileFetchSchedule::new(&handle, sources);
+        assert!(idle.next(&mut receiver).unwrap().is_none());
+        let mut sources = idle.into_sources();
         assert_eq!(
             receiver
                 .plan_collection(&body.ids())

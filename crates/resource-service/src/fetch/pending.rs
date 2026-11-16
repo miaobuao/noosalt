@@ -18,6 +18,10 @@ struct Links {
 }
 
 impl PendingFetches {
+    pub(super) fn len(&self) -> usize {
+        self.links.len()
+    }
+
     pub(super) fn insert(&mut self, id: FileFetchId) {
         debug_assert!(!self.links.contains_key(&id));
         let links = if let Some(head) = self.head {

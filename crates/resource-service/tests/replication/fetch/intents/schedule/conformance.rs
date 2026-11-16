@@ -62,9 +62,8 @@ impl Replay {
             phases[2],
             self.receiver
                 .session
-                .pending_file_fetches(&handle)
-                .unwrap()
-                .count() as i64,
+                .pending_file_fetch_count(&handle)
+                .unwrap() as i64,
             self.receiver.audit.commits.get() as i64,
             self.result,
             self.value,

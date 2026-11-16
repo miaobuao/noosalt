@@ -21,6 +21,8 @@ mod bodies;
 #[path = "support/resources.rs"]
 mod resources;
 mod support;
+#[path = "../../../verification/trace-replay.rs"]
+mod trace_replay;
 use bodies::*;
 use resources::*;
 use support::*;

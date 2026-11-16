@@ -36,6 +36,14 @@ fn next(receiver: &mut Receiver, handle: &LocalWorkHandle) -> Option<FileFetchId
     );
     let retention = receiver.session.retention().unwrap().generation();
     let control = receiver.session.kernel().unwrap().control_checkpoint();
+    assert_eq!(
+        receiver.session.pending_file_fetch_count(handle).unwrap(),
+        receiver
+            .session
+            .pending_file_fetches(handle)
+            .unwrap()
+            .count()
+    );
     let selected = receiver
         .session
         .next_file_fetch(handle)
@@ -121,12 +129,17 @@ fn fifo_selection_is_private_transient_and_removes_only_terminal_wishes() {
         receiver.session.next_file_fetch(&bob),
         Err(IntentError::Rule(RuleError::Locked))
     ));
+    assert!(matches!(
+        receiver.session.pending_file_fetch_count(&bob),
+        Err(IntentError::Rule(RuleError::Locked))
+    ));
     receiver.session.recover(&mut Entropy(0xf5)).unwrap();
     receiver
         .session
         .unlock(fixtures.actors[1].subject, &fixtures.actors[1].device)
         .unwrap();
     assert!(receiver.session.next_file_fetch(&bob).is_err());
+    assert!(receiver.session.pending_file_fetch_count(&bob).is_err());
     let bob = local(&receiver.session, &fixtures.actors[1]);
     assert_eq!(next(&mut receiver, &bob), Some(id(3)));
     assert_eq!(next(&mut receiver, &bob), Some(id(0)));

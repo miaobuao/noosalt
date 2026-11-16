@@ -11,6 +11,9 @@ use crate::{
     MetadataFetch, MetadataFetchProgress, MetadataOpening, TransportError,
 };
 
+mod schedule;
+pub use schedule::{FileFetchSchedule, FileFetchTurn};
+
 enum Phase<'c, 'k> {
     MetadataOpening(MetadataOpening<'c>),
     MetadataClient(MetadataClient<'c>),

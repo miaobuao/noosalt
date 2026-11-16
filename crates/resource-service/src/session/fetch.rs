@@ -72,6 +72,13 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.work.fetches.pending(subject))
     }
 
+    /// Count the original pending index without enumerating historical wishes.
+    /// This is a local scheduling hint, not an attempt reservation.
+    pub fn pending_file_fetch_count(&self, handle: &LocalWorkHandle) -> Result<usize, IntentError> {
+        let subject = self.kernel()?.local_work_subject(handle)?;
+        Ok(self.work.fetches.pending_count(subject))
+    }
+
     /// Select one private pending wish and move it behind the other waiters.
     /// New wishes append; completion/cancellation removes only that wish.
     /// Selection is an allocation-free indexed hint: no IO, entropy,
