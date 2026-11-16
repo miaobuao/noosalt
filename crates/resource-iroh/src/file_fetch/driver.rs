@@ -35,7 +35,8 @@ pub enum FileFetchAction<'a> {
 
 /// Pull-driven execution around the original schedule, admission and waits.
 /// Each host turn admits at most one pair or dispatches one ready owner.
-/// Changes have priority; scanning and ready owners alternate when both exist.
+/// Changes and work alternate when both exist; scanning and ready owners
+/// also alternate, even across changes.
 /// No session or repository borrow crosses next's wait.
 ///
 /// The host yields between turns and supplies independent source/key/recovery
@@ -56,6 +57,7 @@ pub struct FileFetchDriver<'a> {
     changed: FileFetchChanged,
     scan: Option<ScanCursor>,
     prefer_scan: bool,
+    prefer_change: bool,
 }
 
 impl<'a> FileFetchDriver<'a> {
@@ -81,6 +83,7 @@ impl<'a> FileFetchDriver<'a> {
             changed,
             scan,
             prefer_scan: true,
+            prefer_change: true,
         })
     }
 
@@ -89,20 +92,27 @@ impl<'a> FileFetchDriver<'a> {
     /// Already returned Ready owners remain the host's responsibility.
     pub async fn next(&mut self) -> FileFetchAction<'a> {
         poll_fn(|cx| {
-            if Pin::new(&mut self.changed).poll(cx).is_ready() {
+            if self.prefer_change && Pin::new(&mut self.changed).poll(cx).is_ready() {
+                self.prefer_change = false;
                 return Poll::Ready(FileFetchAction::Changed);
             }
             if self.scan.is_some() && self.prefer_scan {
+                self.prefer_change = true;
                 self.prefer_scan = false;
                 return Poll::Ready(FileFetchAction::Scan);
             }
             if let Poll::Ready(Some(ready)) = self.waits.poll_next(cx) {
+                self.prefer_change = true;
                 self.prefer_scan = true;
                 return Poll::Ready(FileFetchAction::Ready(ready));
             }
             if self.scan.is_some() {
+                self.prefer_change = true;
                 self.prefer_scan = false;
                 Poll::Ready(FileFetchAction::Scan)
+            } else if Pin::new(&mut self.changed).poll(cx).is_ready() {
+                self.prefer_change = false;
+                Poll::Ready(FileFetchAction::Changed)
             } else {
                 Poll::Pending
             }
@@ -115,6 +125,8 @@ impl<'a> FileFetchDriver<'a> {
     /// active admission without spinning over the remainder. Ready uses the
     /// original one-step dispatch and its original completion transaction.
     ///
+    /// Notifications may wait behind one work turn. Every dispatch still checks
+    /// the original wish and qualification before IO or completion.
     /// None is a completed scheduling turn, not exhaustion or acquisition;
     /// observe next again after yielding. A stale source consumes its scan
     /// position and returns its error; later turns may continue the scan.
@@ -131,7 +143,6 @@ impl<'a> FileFetchDriver<'a> {
                 self.changed = session.file_fetch_changed(self.handle)?;
                 self.waits.cancel_finished(session, self.handle)?;
                 self.rescan();
-                self.prefer_scan = true;
                 Ok(None)
             }
             FileFetchAction::Scan => {

@@ -1,9 +1,21 @@
 export const modelMutations = [
   {
     name: 'driver-scan-before-notification',
-    before: 'Kind == IF notified THEN 3',
+    before: 'Kind == IF notified /\\ (preferChange \\/ (~active /\\ Len(ready) = 0)) THEN 3',
     after: 'Kind == IF active THEN 1 ELSE IF notified THEN 3',
-    violation: /NotificationFirst|FreshPassCoversPending/,
+    violation: /NotificationPriority|FreshPassCoversPending/,
+  },
+  {
+    name: 'driver-notifications-starve-work',
+    before: 'Kind == IF notified /\\ (preferChange \\/ (~active /\\ Len(ready) = 0)) THEN 3',
+    after: 'Kind == IF notified THEN 3',
+    violation: /WorkAfterNotification/,
+  },
+  {
+    name: 'driver-change-resets-work-preference',
+    before: "/\\ preferChange' = FALSE /\\ UNCHANGED <<fifo, preferScan>>",
+    after: "/\\ preferChange' = FALSE /\\ preferScan' = TRUE /\\ UNCHANGED fifo",
+    violation: /ChangedPreservesWorkPreference/,
   },
   {
     name: 'driver-scan-starves-ready',
