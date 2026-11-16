@@ -253,7 +253,7 @@ impl<'a> FileFetchWaits<'a> {
         .await
     }
 
-    fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<FileFetchReady<'a>>> {
+    pub(super) fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<FileFetchReady<'a>>> {
         if self.prefer_local
             && let Some(ready) = self.pop_local()
         {

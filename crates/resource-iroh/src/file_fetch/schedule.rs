@@ -69,6 +69,10 @@ pub struct FileFetchSchedule<'h> {
 #[must_use = "drive the finite scan or drop it to resume the schedule"]
 pub struct FileFetchScan<'s, 'h> {
     schedule: &'s mut FileFetchSchedule<'h>,
+    cursor: ScanCursor,
+}
+
+pub(super) struct ScanCursor {
     sources_left: usize,
     current_counted: bool,
 }
@@ -84,12 +88,19 @@ impl<'h> FileFetchSchedule<'h> {
     }
 
     pub fn scan(&mut self) -> FileFetchScan<'_, 'h> {
-        let sources_left = self.sources.len();
+        let cursor = ScanCursor::new(self);
         FileFetchScan {
             schedule: self,
-            sources_left,
-            current_counted: false,
+            cursor,
         }
+    }
+
+    pub(super) fn restart_scan(&mut self) -> ScanCursor {
+        // A change can add wishes during a partial source sweep. Start fresh
+        // from the original queues so the old count cannot exclude arrivals.
+        self.source = None;
+        self.remaining = 0;
+        ScanCursor::new(self)
     }
 
     pub fn insert(
@@ -169,15 +180,32 @@ impl FileFetchScan<'_, '_> {
         &mut self,
         session: &mut ResourceSession<R>,
     ) -> Result<Option<FileFetchTurn>, TransportError> {
-        if !self.current_counted || self.schedule.remaining == 0 {
+        self.cursor.next(self.schedule, session)
+    }
+}
+
+impl ScanCursor {
+    pub(super) fn new(schedule: &FileFetchSchedule<'_>) -> Self {
+        Self {
+            sources_left: schedule.sources.len(),
+            current_counted: false,
+        }
+    }
+
+    pub(super) fn next<R: Repository>(
+        &mut self,
+        schedule: &mut FileFetchSchedule<'_>,
+        session: &mut ResourceSession<R>,
+    ) -> Result<Option<FileFetchTurn>, TransportError> {
+        if !self.current_counted || schedule.remaining == 0 {
             if self.sources_left == 0 {
-                session.pending_file_fetch_count(self.schedule.handle)?;
+                session.pending_file_fetch_count(schedule.handle)?;
                 return Ok(None);
             }
             self.sources_left -= 1;
             self.current_counted = true;
         }
-        let next = self.schedule.next(session);
+        let next = schedule.next(session);
         if matches!(next, Ok(None)) {
             self.sources_left = 0;
             self.current_counted = false;

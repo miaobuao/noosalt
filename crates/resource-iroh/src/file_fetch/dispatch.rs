@@ -14,8 +14,8 @@ use super::{FileFetchAttempt, FileFetchProgress, FileFetchReady, FileFetchWaits}
 #[must_use = "handle paused work and failures before dispatching again"]
 pub struct FileFetchDispatch<'a> {
     pub id: FileFetchId,
-    connection: ConnectionOwner<'a>,
-    outcome: FileFetchOutcome<'a>,
+    pub(super) connection: ConnectionOwner<'a>,
+    pub(super) outcome: FileFetchOutcome<'a>,
 }
 
 impl<'a> FileFetchDispatch<'a> {

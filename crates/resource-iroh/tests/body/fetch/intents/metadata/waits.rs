@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use resource_iroh::{
-    DeviceSourceQueue, FileFetchAttempts, FileFetchEvent, FileFetchOutcome, FileFetchSchedule,
+    DeviceSourceQueue, FileFetchAction, FileFetchAttempts, FileFetchDriver, FileFetchOutcome,
     FileFetchTurn, FileFetchWaits,
 };
 
@@ -20,8 +20,13 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         let fact = body.retain(&mut sender, &pair.actors[0], vec![]);
         let scope = scope(fact.id(), ReplicaBodySelection::Full);
         let other = FileFetchId::from_bytes([0x94; 32]);
+        let local_ids = [
+            FileFetchId::from_bytes([0x96; 32]),
+            FileFetchId::from_bytes([0x97; 32]),
+        ];
         let handle = local(&receiver, &pair.actors[1]);
         request(&mut receiver, &handle, FETCH, &scope);
+        request(&mut receiver, &handle, local_ids[0], &scope);
         let [(a, wa), (b, wb)] = pair.connect().await;
         let wa = tokio::spawn(wa);
         let wb = tokio::spawn(wb);
@@ -32,87 +37,124 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         )
         .await;
         let connection = Arc::new(b);
-        let attempts = FileFetchAttempts::new(&handle);
-        let mut sources = DeviceSourceQueue::new();
-        sources
-            .insert(receiver.kernel().unwrap(), connection.clone())
-            .unwrap();
-        let mut schedule = FileFetchSchedule::new(&handle, sources);
         let key = index();
-        let mut scan = schedule.scan();
-        let first_turn = scan.next(&mut receiver).unwrap().unwrap();
-        assert_eq!(first_turn.id, FETCH);
-        let first = attempts
-            .begin(first_turn, &receiver, &key, RESPONSE_BUDGET)
-            .unwrap()
-            .unwrap();
-        assert!(scan.next(&mut receiver).unwrap().is_none());
-        drop(scan);
-        let (first, incoming) = tokio::join!(first.exchange(), a.accept_resource());
-        let mut first = first.unwrap();
-        let ResourceIncoming::Metadata(incoming) = incoming.unwrap() else {
-            panic!("expected the original metadata phase");
-        };
-        let server = incoming.qualify(&sender, &[]).unwrap();
-        for expected in [
-            FileFetchProgress::Progressed,
-            FileFetchProgress::NeedsNetwork,
-        ] {
-            assert_eq!(
-                first
-                    .advance(&mut receiver, &mut received, &[], &mut NoEntropy)
-                    .unwrap(),
-                expected
-            );
-        }
-        let mut waits = FileFetchWaits::new();
-        // The native queue can move between executor threads without spawning
-        // tasks or borrowing the resource session across network waits.
-        fn is_send(_: &impl Send) {}
-        is_send(&waits);
-        waits.exchange(first);
-        let unanswered = tokio::select! {
-            request = server.receive() => request.unwrap().unwrap(),
-            _ = waits.next() => panic!("the first source has not replied"),
-        };
-        assert_eq!(waits.len(), 1);
-        // Dropping this observation must preserve the original in-flight IO.
+        let mut driver = FileFetchDriver::new(
+            &receiver,
+            &handle,
+            &key,
+            DeviceSourceQueue::new(),
+            RESPONSE_BUDGET,
+        )
+        .unwrap();
+        let action = driver.next().await;
+        assert!(matches!(action, FileFetchAction::Scan));
         assert!(
-            pin!(waits.next())
+            driver
+                .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pin!(driver.next())
                 .as_mut()
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        assert_eq!(waits.len(), 1);
-        // Subscribe before inspecting work. Every pair is already admitted,
-        // so a finite scan ends and the host can wait without spinning.
-        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
-        let mut scan = schedule.scan();
-        let duplicate = scan.next(&mut receiver).unwrap().unwrap();
         assert!(
-            attempts
-                .begin(duplicate, &receiver, &key, RESPONSE_BUDGET)
+            driver.insert_source(receiver.kernel().unwrap(), connection.clone()).unwrap()
+        );
+        assert!(
+            !driver.insert_source(receiver.kernel().unwrap(), connection.clone()).unwrap()
+        );
+        // Stop mid-sweep, then add a wish. Changed must beat both the old
+        // scan and its ready owner, and the fresh pass must include the arrival.
+        let action = driver.next().await;
+        assert!(matches!(action, FileFetchAction::Scan));
+        assert!(
+            driver
+                .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
                 .unwrap()
                 .is_none()
         );
-        assert!(scan.next(&mut receiver).unwrap().is_none());
-        drop(scan);
-        // Arrival before the first poll must remain visible. Losing the
-        // select's network observation must preserve its unanswered owner.
+        assert_eq!(driver.waits_mut().len(), 1);
         request(&mut receiver, &handle, other, &scope);
-        let local_ids = [
-            FileFetchId::from_bytes([0x96; 32]),
-            FileFetchId::from_bytes([0x97; 32]),
-        ];
-        for id in local_ids {
-            request(&mut receiver, &handle, id, &scope);
-            waits.resume(
-                attempts
-                    .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
-                    .unwrap()
-                    .unwrap(),
-            );
+        let action = driver.next().await;
+        assert!(matches!(action, FileFetchAction::Changed));
+        assert!(
+            driver
+                .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap()
+                .is_none()
+        );
+        let mut paused = Vec::new();
+        let mut scans = 0;
+        loop {
+            let action = {
+                let mut next = pin!(driver.next());
+                match next.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(action) => action,
+                    Poll::Pending => break,
+                }
+            };
+            match action {
+                FileFetchAction::Scan => {
+                    scans += 1;
+                    assert!(
+                        driver
+                            .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
+                            .unwrap()
+                            .is_none()
+                    );
+                }
+                FileFetchAction::Ready(ready) => paused.push(ready.into_result().unwrap()),
+                FileFetchAction::Changed => panic!("no change during the finite pass"),
+            }
         }
+        // Three individual selections (including the occupied FETCH), then
+        // one exhaustion observation. A single scan cannot drain the pass.
+        assert_eq!(scans, 4);
+        assert_eq!(paused.len(), 3);
+        let first = paused.iter().position(|attempt| attempt.id() == FETCH).unwrap();
+        driver.waits_mut().resume(paused.swap_remove(first));
+        // The coordinator owns no session borrow across network observations.
+        fn is_send(_: &impl Send) {}
+        is_send(&driver);
+        let server = async {
+            let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap() else {
+                panic!("expected the original metadata phase");
+            };
+            incoming.qualify(&sender, &[]).unwrap().receive().await.unwrap().unwrap()
+        };
+        let unanswered = {
+            let mut server = pin!(server);
+            loop {
+                tokio::select! {
+                    request = &mut server => break request,
+                    action = driver.next() => {
+                        if let Some(report) = driver.advance(
+                            action, &mut receiver, &mut received, &[], &mut NoEntropy,
+                        ).unwrap() {
+                            assert_eq!(report.id, FETCH);
+                            assert!(matches!(report.into_outcome(), FileFetchOutcome::Progressed(_)));
+                        }
+                    }
+                }
+            }
+        };
+        // Cancelling a borrowed observation preserves the unanswered owner.
+        assert!(
+            pin!(driver.next())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(driver.waits_mut().len(), 1);
+        for attempt in paused {
+            driver.waits_mut().resume(attempt);
+        }
+        // Arrival before the next poll survives the cancelled network
+        // observation, while existing pairs retain their admission slots.
+        request(&mut receiver, &handle, local_ids[1], &scope);
         let completed = receiver.file_fetch_changed(&handle).unwrap();
         let successor = FileFetchId::from_bytes([0x99; 32]);
         let ((), statuses) = tokio::join!(
@@ -132,75 +174,67 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 }
             },
             async {
-                let mut local_turns = 0;
+                let mut local_turns = [0; 2];
                 let mut statuses = Vec::new();
-                let mut cleaned = 0;
+                let mut previous_scan = false;
                 loop {
-                    // Yield between bounded service steps so independent host
-                    // events and network futures also get executor time.
                     tokio::task::yield_now().await;
-                    let ready = match waits.next_or_changed(&mut changed).await {
-                        FileFetchEvent::Changed => {
-                            // Rearm before cleanup or selection. Completion and
-                            // UI requests may coalesce into this one wake.
-                            changed = receiver.file_fetch_changed(&handle).unwrap();
-                            cleaned += waits.cancel_finished(&receiver, &handle).unwrap();
-                            let mut scan = schedule.scan();
-                            while let Some(turn) = scan.next(&mut receiver).unwrap() {
-                                if let Some(attempt) = attempts
-                                    .begin(turn, &receiver, &key, RESPONSE_BUDGET)
-                                    .unwrap()
-                                {
-                                    waits.resume(attempt);
-                                }
-                            }
+                    let action = driver.next().await;
+                    let is_scan = matches!(action, FileFetchAction::Scan);
+                    if let FileFetchAction::Ready(ready) = action {
+                        if let Some(position) = local_ids.iter().position(|id| *id == ready.id) {
+                            local_turns[position] += 1;
+                            // Preserve the original admission while keeping local
+                            // work ready throughout both real acquisitions.
+                            driver.waits_mut().resume(ready.into_result().unwrap());
+                            previous_scan = false;
                             continue;
                         }
-                        FileFetchEvent::Ready(ready) => ready,
-                    };
-                    if local_ids.contains(&ready.id) {
-                        assert_eq!(ready.id, local_ids[local_turns % local_ids.len()]);
-                        local_turns += 1;
-                        // Keep independent local work ready throughout both
-                        // acquisitions without opening additional streams.
-                        waits.resume(ready.into_result().unwrap());
-                        continue;
-                    }
-                    assert_eq!(
-                        ready.id,
-                        if statuses.is_empty() {
-                            other
-                        } else {
-                            successor
-                        }
-                    );
-                    assert!(std::ptr::eq(ready.connection(), &*connection));
-                    let report = waits.dispatch(
-                        ready,
-                        &mut receiver,
-                        &mut received,
-                        &[],
-                        &mut Entropy(0x78),
-                    );
-                    match report.into_outcome() {
-                        FileFetchOutcome::Progressed(_) => {}
-                        FileFetchOutcome::Acquired(status) => {
-                            statuses.push(status);
-                            if statuses.len() == 2 {
-                                assert!(local_turns >= local_ids.len());
-                                assert_eq!(cleaned, 1);
-                                return statuses;
+                        assert_eq!(
+                            ready.id,
+                            if statuses.is_empty() { other } else { successor },
+                        );
+                        assert!(std::ptr::eq(ready.connection(), &*connection));
+                        let report = driver.advance(
+                            FileFetchAction::Ready(ready),
+                            &mut receiver,
+                            &mut received,
+                            &[],
+                            &mut Entropy(0x78),
+                        ).unwrap().unwrap();
+                        match report.into_outcome() {
+                            FileFetchOutcome::Progressed(_) => {}
+                            FileFetchOutcome::Acquired(status) => {
+                                statuses.push(status);
+                                if statuses.len() == 2 {
+                                    assert!(local_turns.iter().all(|count| *count > 0));
+                                    assert_eq!(driver.waits_mut().cancel(FETCH), 0);
+                                    return statuses;
+                                }
+                                assert_eq!(driver.waits_mut().len(), 3);
+                                // Simulate a UI turn after completion: remove the
+                                // unanswered wish and add work before observing the
+                                // already signalled completion notification.
+                                receiver
+                                    .cancel_file_fetch(&handle, FETCH, &mut Entropy(0x79))
+                                    .unwrap();
+                                request(&mut receiver, &handle, successor, &scope);
                             }
-                            assert_eq!(waits.len(), 3);
-                            // Simulate a UI turn after completion: remove the
-                            // unanswered wish and add work before observing the
-                            // already signalled completion notification.
-                            receiver
-                                .cancel_file_fetch(&handle, FETCH, &mut Entropy(0x79))
-                                .unwrap();
-                            request(&mut receiver, &handle, successor, &scope);
+                            _ => panic!("unexpected host dispatch outcome"),
                         }
-                        _ => panic!("unexpected host dispatch outcome"),
+                        previous_scan = false;
+                    } else {
+                        // With continuously ready local work, finite scans
+                        // must yield between individual candidate selections.
+                        assert!(!is_scan || !previous_scan || local_turns == [0; 2]);
+                        assert!(driver.advance(
+                            action,
+                            &mut receiver,
+                            &mut received,
+                            &[],
+                            &mut NoEntropy,
+                        ).unwrap().is_none());
+                        previous_scan = is_scan;
                     }
                 }
             }
@@ -227,18 +261,38 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 objects.bytes.get(&object.id())
             );
         }
-        assert_eq!(waits.len(), 2);
+        assert_eq!(driver.waits_mut().len(), 2);
         assert_eq!(
             receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
             FileFetchPhase::Cancelled
         );
-        // Runtime cancellation reclaims the original slot before any next
-        // poll and leaves the durable wish unchanged and immediately retryable.
-        assert_eq!(waits.cancel(local_ids[0]), 1);
-        assert_eq!(waits.cancel(FETCH), 0);
-        assert_eq!(waits.cancel_connection(&connection), 1);
-        assert!(waits.is_empty());
-        assert!(waits.next().await.is_none());
+        assert!(driver.remove_source(&connection));
+        assert!(driver.waits_mut().is_empty());
+        assert!(!driver.remove_source(&connection));
+        // The removal leaves a finite empty scan, then an actual pending wait.
+        let action = driver.next().await;
+        assert!(matches!(action, FileFetchAction::Changed));
+        assert!(
+            driver
+                .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap()
+                .is_none()
+        );
+        let action = driver.next().await;
+        assert!(matches!(action, FileFetchAction::Scan));
+        assert!(
+            driver
+                .advance(action, &mut receiver, &mut received, &[], &mut NoEntropy)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            pin!(driver.next())
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let attempts = FileFetchAttempts::new(&handle);
         assert!(matches!(
             attempts.begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET),
             Err(TransportError::Service(IntentError::InvalidFileFetch))
@@ -255,7 +309,7 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
             );
         }
         drop(unanswered);
-        drop((waits, attempts, schedule, connection, a));
+        drop((driver, attempts, connection, a));
         wa.await.unwrap();
         wb.await.unwrap();
     })

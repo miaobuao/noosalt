@@ -20,6 +20,8 @@ use attempts::AttemptSlot;
 pub use attempts::FileFetchAttempts;
 mod waits;
 pub use waits::{FileFetchEvent, FileFetchReady, FileFetchWaits};
+mod driver;
+pub use driver::{FileFetchAction, FileFetchDriver};
 mod dispatch;
 pub use dispatch::{FileFetchDispatch, FileFetchOutcome};
 
