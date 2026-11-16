@@ -296,7 +296,15 @@ async fn another_source_finishes_a_wish_while_its_negative_source_is_delayed() {
             }
             assert_eq!(waits.len(), 2);
             assert!(!independent_timer.is_closed());
-            assert_eq!(waits.cancel(FETCH), 1);
+            // The primary handle has only its other pending wish left.
+            assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 0);
+            assert!(!independent_timer.is_closed());
+            assert_eq!(
+                waits
+                    .cancel_finished(&receiver, &independent_handle)
+                    .unwrap(),
+                1
+            );
             assert!(independent_timer.is_closed());
             drop(independent_attempts);
             assert!(!other_timer.is_closed());

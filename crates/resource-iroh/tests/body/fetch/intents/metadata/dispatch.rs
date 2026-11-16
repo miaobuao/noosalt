@@ -129,6 +129,12 @@ async fn failed_finish_dispatch_does_not_report_acquisition_or_cancel_another_so
             receiver.file_fetch_status(&handle, FETCH),
             Err(IntentError::RecoveryRequired)
         ));
+        assert!(matches!(
+            waits.cancel_finished(&receiver, &handle),
+            Err(IntentError::RecoveryRequired)
+        ));
+        assert_eq!(waits.len(), 1);
+        assert!(!timer.is_closed());
         assert_eq!(waits.cancel(FETCH), 1);
         assert!(timer.is_closed());
         drop((waits, attempts));

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
@@ -6,6 +6,8 @@ use std::task::{Context, Poll, Waker};
 use futures_util::Stream;
 use futures_util::stream::FuturesUnordered;
 use resource_core::LocalWorkHandle;
+use resource_core::repository::Repository;
+use resource_service::{FileFetchPhase, IntentError, ResourceSession};
 use resource_types::FileFetchId;
 
 use crate::resource::ConnectionOwner;
@@ -260,6 +262,47 @@ impl<'a> FileFetchWaits<'a> {
     /// to the same endpoint. This does not remove it from a source schedule.
     pub fn cancel_connection(&mut self, connection: &DeviceConnection) -> usize {
         self.cancel_where(|_, candidate, _| std::ptr::eq(candidate, connection))
+    }
+
+    /// Recheck original service state after a private-wish change and drop
+    /// ended wishes for this exact work-handle instance. Subscribe before
+    /// inspecting work to avoid a lost wake; the notification proves no result.
+    ///
+    /// Only active owners are inspected, not the historical task list. All
+    /// lookups must succeed before any owner is cancelled; locking, recovery
+    /// or a stale handle leaves this container unchanged for explicit host
+    /// cleanup. No repository IO, entropy or durable mutation is performed.
+    /// Owners already returned to the host remain its responsibility.
+    pub fn cancel_finished<R: Repository>(
+        &mut self,
+        session: &ResourceSession<R>,
+        handle: &LocalWorkHandle,
+    ) -> Result<usize, IntentError> {
+        session.pending_file_fetch_count(handle)?;
+        let mut ended = BTreeSet::new();
+        let mut consider = |candidate_handle: &LocalWorkHandle, id: FileFetchId| {
+            if std::ptr::eq(candidate_handle, handle)
+                && !ended.contains(&id)
+                && session.file_fetch_status(handle, id)?.phase != FileFetchPhase::Pending
+            {
+                ended.insert(id);
+            }
+            Ok::<_, IntentError>(())
+        };
+        for wait in self.waiting.iter() {
+            if let Some(state) = &wait.state {
+                consider(state.handle, state.id)?;
+            }
+        }
+        for attempt in &self.local {
+            consider(attempt.handle, attempt.id())?;
+        }
+        if ended.is_empty() {
+            return Ok(0);
+        }
+        Ok(self.cancel_where(|id, _, candidate_handle| {
+            std::ptr::eq(candidate_handle, handle) && ended.contains(&id)
+        }))
     }
 
     pub(super) fn cancel_for(&mut self, handle: &LocalWorkHandle, id: FileFetchId) -> usize {

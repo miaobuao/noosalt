@@ -399,6 +399,12 @@ async fn delayed_attempt_wakeup_cannot_restore_a_cancelled_wish_or_locked_sessio
                     .unwrap();
             } else {
                 receiver.lock().unwrap();
+                assert!(matches!(
+                    waits.cancel_finished(&receiver, &handle),
+                    Err(IntentError::Rule(RuleError::Locked))
+                ));
+                assert_eq!(waits.len(), 1);
+                assert!(!timer.is_closed());
             }
             timer.send(()).unwrap();
             let ready = waits.next().await.unwrap();
@@ -421,6 +427,83 @@ async fn delayed_attempt_wakeup_cannot_restore_a_cancelled_wish_or_locked_sessio
             (0, 0, 0)
         );
         drop((waits, attempts, connection, a));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn wish_change_cleanup_releases_only_ended_local_and_delayed_owners() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let (sender, _) = setup(TestRepository::default(), &pair.actors, 0, true);
+        let (mut receiver, _) = setup(TestRepository::default(), &pair.actors, 1, true);
+        let handle = local(&receiver, &pair.actors[1]);
+        let scope = scope(
+            file(sender.kernel().unwrap(), &pair.actors[0], vec![], 1).id(),
+            ReplicaBodySelection::Full,
+        );
+        let cancelled_local = FileFetchId::from_bytes([0x99; 32]);
+        let pending = FileFetchId::from_bytes([0x9a; 32]);
+        for id in [FETCH, cancelled_local, pending] {
+            request(&mut receiver, &handle, id, &scope);
+        }
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let connection = Arc::new(b);
+        let attempts = FileFetchAttempts::new(&handle);
+        let key = index();
+        let mut waits = FileFetchWaits::new();
+        let begin = |id| {
+            attempts
+                .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .unwrap()
+        };
+        waits.resume(begin(cancelled_local));
+        let mut timers = Vec::new();
+        for id in [FETCH, pending] {
+            let (timer, wake) = tokio::sync::oneshot::channel::<()>();
+            waits.resume_after(begin(id), async move {
+                wake.await.unwrap();
+            });
+            timers.push(timer);
+        }
+        let changed = receiver.file_fetch_changed(&handle).unwrap();
+        for id in [FETCH, cancelled_local] {
+            receiver
+                .cancel_file_fetch(&handle, id, &mut Entropy(0x7e))
+                .unwrap();
+        }
+        changed.await;
+        assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 2);
+        assert_eq!(waits.len(), 1);
+        assert!(timers[0].is_closed());
+        assert!(!timers[1].is_closed());
+        assert_eq!(waits.cancel_finished(&receiver, &handle).unwrap(), 0);
+        assert!(
+            attempts
+                .begin(turn(pending, &connection), &receiver, &key, RESPONSE_BUDGET)
+                .unwrap()
+                .is_none()
+        );
+        // Released admission reaches original validation rather than returning None.
+        for id in [FETCH, cancelled_local] {
+            assert!(matches!(
+                attempts.begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET),
+                Err(TransportError::Service(IntentError::InvalidFileFetch))
+            ));
+        }
+        drop((waits, attempts, connection, a));
+        assert!(timers[1].is_closed());
         wa.await.unwrap();
         wb.await.unwrap();
     })
