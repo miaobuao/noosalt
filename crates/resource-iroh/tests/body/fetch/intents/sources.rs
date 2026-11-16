@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use resource_iroh::TransportEndpoint;
+use resource_iroh::{DeviceSourceQueue, TransportEndpoint};
 
 use super::*;
 
@@ -53,9 +53,23 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             [original.kernel().unwrap(), receiver.kernel().unwrap()],
         )
         .await;
+        let b = Arc::new(b);
+        let mut sources = DeviceSourceQueue::new();
+        assert!(
+            sources
+                .insert(receiver.kernel().unwrap(), b.clone())
+                .unwrap()
+        );
+        assert!(
+            !sources
+                .insert(receiver.kernel().unwrap(), b.clone())
+                .unwrap()
+        );
+        let first_source = sources.next(receiver.kernel().unwrap()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&first_source, &b));
         let key = index();
         let (mut server, client) = open(
-            [&a, &b],
+            [&a, &first_source],
             &mut original,
             &mut original_objects,
             &receiver,
@@ -123,6 +137,20 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             [alternate.kernel().unwrap(), receiver.kernel().unwrap()],
         )
         .await;
+        let d = Arc::new(d);
+        assert!(
+            sources
+                .insert(receiver.kernel().unwrap(), d.clone())
+                .unwrap()
+        );
+        // Arrival cannot jump ahead of the existing waiter. Selecting again
+        // does not borrow the queue across the first source's blocked exchange.
+        assert!(Arc::ptr_eq(
+            &sources.next(receiver.kernel().unwrap()).unwrap().unwrap(),
+            &b
+        ));
+        let second_source = sources.next(receiver.kernel().unwrap()).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&second_source, &d));
         assert_eq!(
             receiver
                 .kernel()
@@ -131,7 +159,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             Ok(actors[2].subject)
         );
         let (server, client) = open(
-            [&c, &d],
+            [&c, &second_source],
             &mut alternate,
             &mut alternate_objects,
             &receiver,
@@ -171,6 +199,7 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
             received.recoveries,
         );
         drop(stalled);
+        assert!(sources.remove(&b));
         assert!(
             wakes.count() > 0,
             "old source still owns shared responsibility"
@@ -294,11 +323,56 @@ async fn another_admitted_device_takes_over_one_wish_without_reviving_the_abando
                 .len(),
             body.ordered.len()
         );
+        let (out, incoming) = tokio::join!(
+            endpoints[0].connect(endpoints[1].addr()),
+            endpoints[1].accept(),
+        );
+        let (e, we) = out.unwrap();
+        let (f, wf) = incoming.unwrap().unwrap();
+        let we = tokio::spawn(we);
+        let wf = tokio::spawn(wf);
+        let [e, f] = authenticate_peers(
+            [e, f],
+            [&actors[0], &actors[1]],
+            [original.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+        let f = Arc::new(f);
+        assert!(
+            sources
+                .insert(receiver.kernel().unwrap(), f.clone())
+                .unwrap()
+        );
+        assert!(
+            !sources.remove(&b),
+            "late removal must preserve the replacement"
+        );
+        assert!(Arc::ptr_eq(
+            &sources.next(receiver.kernel().unwrap()).unwrap().unwrap(),
+            &d
+        ));
+        assert!(Arc::ptr_eq(
+            &sources.next(receiver.kernel().unwrap()).unwrap().unwrap(),
+            &f
+        ));
+        drop(d.observation().close_on_drop());
+        drop(f.observation().close_on_drop());
+        assert!(sources.next(receiver.kernel().unwrap()).is_err());
+        assert!(sources.next(receiver.kernel().unwrap()).is_err());
+        assert!(sources.next(receiver.kernel().unwrap()).unwrap().is_none());
+        assert!(
+            sources
+                .insert(receiver.kernel().unwrap(), f.clone())
+                .is_err()
+        );
+        drop((first_source, second_source, sources, e, f));
         drop((a, b, c, d));
         wa.await.unwrap();
         wb.await.unwrap();
         wc.await.unwrap();
         wd.await.unwrap();
+        we.await.unwrap();
+        wf.await.unwrap();
     })
     .await;
 }

@@ -12,6 +12,7 @@ mod framing;
 mod handshake;
 mod metadata;
 mod resource;
+mod sources;
 
 pub use body::{
     BodyClient, BodyFetch, BodyFetchProgress, BodyIncoming, BodyOpening, BodyPreparation,
@@ -26,6 +27,7 @@ pub use metadata::{
     MetadataReply, MetadataRequest, MetadataServer,
 };
 pub use resource::ResourceIncoming;
+pub use sources::DeviceSourceQueue;
 
 /// The adapter owns a dedicated endpoint and only accepts this protocol.
 pub const ALPN: &[u8] = b"noosalt/replication/1";
