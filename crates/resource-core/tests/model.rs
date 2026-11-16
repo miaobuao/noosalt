@@ -25,6 +25,8 @@ mod keys;
 mod linear_history;
 #[path = "model/pending.rs"]
 mod pending;
+#[path = "model/recovery_sessions.rs"]
+mod recovery_sessions;
 #[path = "model/replicas.rs"]
 mod replicas;
 #[path = "model/scopes.rs"]

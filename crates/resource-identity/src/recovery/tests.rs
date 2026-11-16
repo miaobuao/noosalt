@@ -7,6 +7,7 @@ fn recovery_signatures_do_not_authorize_daily_control() {
     let phrase =
         RecoveryPhrase::import(&[["abandon"; 23].join(" "), "art".into()].join(" "), "").unwrap();
     for purpose in [
+        RecoverySigningPurpose::SessionAuthentication,
         RecoverySigningPurpose::InitializeUser,
         RecoverySigningPurpose::RecoverUser,
         RecoverySigningPurpose::RecoverDomain,
@@ -20,6 +21,8 @@ fn recovery_signatures_do_not_authorize_daily_control() {
         )
         .unwrap();
         for wrong in [
+            SigningDomain::LocalAuthentication,
+            SigningDomain::SessionAuthentication,
             SigningDomain::UserControl,
             SigningDomain::DomainControl,
             SigningDomain::ContentFact,
@@ -34,6 +37,19 @@ fn recovery_signatures_do_not_authorize_daily_control() {
                 .is_err()
             );
         }
+    }
+    let signature = phrase
+        .sign_recovery(RecoverySigningPurpose::SessionAuthentication, b"ceremony")
+        .unwrap();
+    for wrong in [
+        SigningDomain::UserInitialization,
+        SigningDomain::UserRecovery,
+        SigningDomain::DomainRecovery,
+    ] {
+        assert!(
+            verify_ed25519_signature(phrase.user_id().as_bytes(), wrong, b"ceremony", &signature,)
+                .is_err()
+        );
     }
 }
 

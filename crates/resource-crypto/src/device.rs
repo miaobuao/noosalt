@@ -200,6 +200,7 @@ impl ProtectablePrivateKey for ManagementSigningKey {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoverySigningPurpose {
+    SessionAuthentication,
     InitializeUser,
     RecoverUser,
     RecoverDomain,
@@ -208,6 +209,7 @@ pub enum RecoverySigningPurpose {
 impl RecoverySigningPurpose {
     pub const fn domain(self) -> SigningDomain {
         match self {
+            Self::SessionAuthentication => SigningDomain::RecoveryAuthentication,
             Self::InitializeUser => SigningDomain::UserInitialization,
             Self::RecoverUser => SigningDomain::UserRecovery,
             Self::RecoverDomain => SigningDomain::DomainRecovery,

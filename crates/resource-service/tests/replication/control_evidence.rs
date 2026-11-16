@@ -9,6 +9,8 @@ use super::*;
 mod conformance;
 #[path = "control_evidence/intake.rs"]
 mod intake;
+#[path = "control_evidence/recovery.rs"]
+mod recovery;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]

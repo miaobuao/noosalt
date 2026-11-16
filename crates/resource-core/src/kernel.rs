@@ -37,9 +37,9 @@ mod scopes;
 mod seals;
 pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
-    ReplicaCandidateStatus, ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated,
-    ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
-    ReplicaInventorySnapshot, ReplicaView,
+    RecoverySession, RecoverySessionInvalidated, RecoverySessionStart, ReplicaCandidateStatus,
+    ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
+    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView,
 };
 use scopes::{IdentityRevision, ScopeDependencies};
 

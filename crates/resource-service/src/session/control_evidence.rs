@@ -1,6 +1,6 @@
 use resource_core::replication::{AuthenticatedConnection, ReplicaUserControlResponse};
 use resource_core::repository::Repository;
-use resource_core::{DeviceSession, RuleError};
+use resource_core::{DeviceSession, RecoverySession, RuleError};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::replication::ReplicaUserControlRequest;
 use resource_types::{UserControlId, UserId};
@@ -11,6 +11,37 @@ use crate::journal::{SessionEntry, SessionEvent};
 use crate::{ControlEvidence, ControlEvidenceKey, IntentError};
 
 impl<R: Repository> ResourceSession<R> {
+    /// Root-qualified own-user original through the same committed journal.
+    /// The host must recheck before each actual network write.
+    pub fn recovery_user_control(
+        &self,
+        session: &RecoverySession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<ControlEvidence, IntentError> {
+        self.check_recovery_user_control(session, connection, user, control)?;
+        let original = self
+            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .ok_or(RuleError::NotAuthorized)?;
+        self.check_recovery_user_control(session, connection, user, control)?;
+        Ok(original)
+    }
+
+    /// No IO. Storage uncertainty independently blocks recovery evidence.
+    pub fn check_recovery_user_control(
+        &self,
+        session: &RecoverySession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+        control: UserControlId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .check_recovery_user_control(session, connection, user, control)?)
+    }
+
     /// Prepare a typed own-user response through the same qualification and
     /// original-read path. No domain evidence or local approval is serializable
     /// through this response. Hosts must recheck before actual network output.

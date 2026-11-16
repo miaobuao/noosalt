@@ -9,7 +9,9 @@ use crate::files::SignedResourceFact;
 use crate::replication::AuthenticatedConnection;
 use crate::{Kernel, ReadHandle, RuleError, Subject};
 
+mod recovery;
 mod sessions;
+pub use recovery::{RecoverySession, RecoverySessionInvalidated, RecoverySessionStart};
 use sessions::SessionGuard;
 pub use sessions::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,

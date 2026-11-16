@@ -1,0 +1,65 @@
+use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof};
+
+use super::*;
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_claims_have_independent_strict_schema_one_vectors() {
+    for (role, tag) in [(SessionRole::Initiator, 0), (SessionRole::Responder, 1)] {
+        let challenge = RecoverySessionChallenge {
+            profile: ProtocolProfileId::from_bytes([0x10; 32]),
+            user: UserId::from_bytes([0x20; 32]),
+            verifier: EndpointId::from_bytes([0x30; 32]),
+            prover: EndpointId::from_bytes([0x40; 32]),
+            verifier_role: role,
+            challenge: [0x50; 32],
+        };
+        // Independent CBOR: [1, profile, user, verifier, prover, role, nonce].
+        let mut body = vec![0x87, 1];
+        for value in [0x10, 0x20, 0x30, 0x40] {
+            body.extend([0x58, 0x20]);
+            body.extend([value; 32]);
+        }
+        body.extend([tag, 0x58, 0x20]);
+        body.extend([0x50; 32]);
+        strict(&challenge, &body);
+        let proof = RecoverySessionProof {
+            challenge,
+            signature: Ed25519Signature::from_bytes([0x60; 64]),
+        };
+        assert_eq!(proof.body_bytes(), body);
+        let mut encoded = vec![0x82, 0x58, 173];
+        assert_eq!(body.len(), 173);
+        encoded.extend(&body);
+        encoded.extend([0x58, 0x40]);
+        encoded.extend([0x60; 64]);
+        strict(&proof, &encoded);
+        for version in [0, 2] {
+            let mut changed = body.clone();
+            changed[1] = version;
+            assert_eq!(
+                RecoverySessionChallenge::from_canonical_bytes(&changed),
+                Err(DecodeError::UnsupportedProfile)
+            );
+        }
+        let mut overlong = body.clone();
+        overlong.splice(1..2, [0x18, 1]);
+        assert_eq!(
+            RecoverySessionChallenge::from_canonical_bytes(&overlong),
+            Err(DecodeError::NonCanonical)
+        );
+        let mut bad_role = body;
+        bad_role[138] = 2;
+        assert_eq!(
+            RecoverySessionChallenge::from_canonical_bytes(&bad_role),
+            Err(DecodeError::UnsupportedProfile)
+        );
+        // Embedded bodies cannot hide trailing bytes inside the outer proof.
+        encoded[2] += 1;
+        encoded.insert(3 + 173, 0);
+        assert_eq!(
+            RecoverySessionProof::from_canonical_bytes(&encoded),
+            Err(DecodeError::TrailingData)
+        );
+    }
+}

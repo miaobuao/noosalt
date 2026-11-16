@@ -6,6 +6,7 @@ use crate::CryptoError;
 /// Purpose separation is independent from transport and content encryption.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SigningDomain {
+    RecoveryAuthentication,
     LocalAuthentication,
     SessionAuthentication,
     DeviceRegistration,
@@ -23,6 +24,7 @@ pub enum SigningDomain {
 impl SigningDomain {
     pub fn message(self, canonical_body: &[u8]) -> Vec<u8> {
         let domain: &[u8] = match self {
+            Self::RecoveryAuthentication => b"resource-recovery-session-v1",
             Self::LocalAuthentication => b"resource-local-authentication-v1",
             Self::SessionAuthentication => b"resource-device-session-v1",
             Self::UserControl => b"resource-user-control-v1",

@@ -8,6 +8,8 @@ use resource_types::{DeviceId, Ed25519Signature, EndpointId, ProtocolProfileId, 
 mod body;
 #[path = "replication/metadata.rs"]
 mod metadata;
+#[path = "replication/recovery.rs"]
+mod recovery;
 #[path = "replication/user_control.rs"]
 mod user_control;
 

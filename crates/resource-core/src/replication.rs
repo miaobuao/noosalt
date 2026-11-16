@@ -14,9 +14,9 @@ pub use user_control::ReplicaUserControlResponse;
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///
 /// Construct once per real connection, from its actual endpoints and direction,
-/// never from a peer's wire claims. The kernel checks registered device bindings,
-/// not the transport's cryptography. Dropping or closing this observation
-/// invalidates its pending handshakes and established device sessions.
+/// never from a peer's wire claims. The kernel independently qualifies device
+/// or recovery proofs; it does not verify transport cryptography. Dropping or
+/// closing this observation invalidates its pending and established sessions.
 ///
 /// ```compile_fail
 /// use resource_core::replication::AuthenticatedConnection;
