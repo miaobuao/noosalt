@@ -38,9 +38,9 @@ mod seals;
 pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
     RecoverySession, RecoverySessionInvalidated, RecoverySessionStart, ReplicaCandidateStatus,
-    ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
-    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
-    ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
+    ReplicaDomainControlView, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
+    ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
+    ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
 };
 use scopes::{IdentityRevision, ScopeDependencies};
 

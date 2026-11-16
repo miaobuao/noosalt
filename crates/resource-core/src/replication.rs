@@ -5,7 +5,7 @@ use std::sync::{Arc, Weak};
 use resource_crypto::{
     RecoverySigner, RecoverySigningPurpose, SigningDomain, verify_ed25519_signature,
 };
-use resource_types::codec::WireValue;
+use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof, SessionRole};
 use resource_types::{EndpointId, ProtocolProfileId};
 
@@ -13,8 +13,27 @@ use crate::RuleError;
 pub use crate::lifetime::Invalidated as ConnectionClosed;
 use crate::lifetime::{Invalidated, Lifetime};
 
+mod domain_control;
+pub use domain_control::ReplicaDomainControlResponse;
 mod user_control;
 pub use user_control::{RecoveryUserControlResponse, ReplicaUserControlResponse};
+
+pub(super) fn encode_control_envelope(
+    encoder: &mut Encoder,
+    tag: u64,
+    write: impl FnOnce(&mut Encoder),
+) {
+    encoder.array(3);
+    SchemaVersion.encode(encoder);
+    encoder.unsigned(tag);
+    write(encoder);
+}
+
+pub(super) fn decode_control_envelope_tag(decoder: &mut Decoder<'_>) -> Result<u64, DecodeError> {
+    decoder.array(3)?;
+    SchemaVersion::decode(decoder)?;
+    decoder.unsigned()
+}
 
 /// A trusted adapter's observation of one authenticated, encrypted connection.
 ///

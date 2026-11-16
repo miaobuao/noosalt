@@ -125,6 +125,22 @@ impl FrameWrite {
         })
     }
 
+    pub fn poll_checked_send<I: std::future::Future<Output = ()> + Unpin>(
+        &mut self,
+        send: &mut SendStream,
+        invalidated: &mut I,
+        cx: &mut Context<'_>,
+        mut qualify: impl FnMut() -> Result<(), TransportError>,
+    ) -> Poll<Result<(), TransportError>> {
+        if Pin::new(invalidated).poll(cx).is_ready() {
+            let error = qualify().err().unwrap_or(TransportError::Rule(
+                resource_core::RuleError::StaleGeneration,
+            ));
+            return Poll::Ready(Err(error));
+        }
+        self.poll_send(send, cx, qualify)
+    }
+
     fn poll_write(
         &mut self,
         cx: &mut Context<'_>,

@@ -1,9 +1,11 @@
 //! Public replication data, never transport, identity or access credentials.
 
-mod metadata;
-pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod body;
 pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
+mod domain_control;
+pub use domain_control::ReplicaDomainControlRequest;
+mod metadata;
+pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;
 pub use scope::{ReplicaBodyScope, ReplicaMetadataScope, ReplicaStreamScope};
 mod user_control;
@@ -14,6 +16,36 @@ pub use recovery::{
 };
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+
+pub(super) fn encode_head_or_original<I: WireValue>(encoder: &mut Encoder, id: Option<&I>) {
+    encoder.array(3);
+    SchemaVersion.encode(encoder);
+    match id {
+        None => {
+            encoder.unsigned(0);
+            encoder.null();
+        }
+        Some(id) => {
+            encoder.unsigned(1);
+            id.encode(encoder);
+        }
+    }
+}
+
+pub(super) fn decode_head_or_original<I: WireValue>(
+    decoder: &mut Decoder<'_>,
+) -> Result<Option<I>, DecodeError> {
+    decoder.array(3)?;
+    SchemaVersion::decode(decoder)?;
+    match decoder.unsigned()? {
+        0 => {
+            decoder.null()?;
+            Ok(None)
+        }
+        1 => Ok(Some(I::decode(decoder)?)),
+        _ => Err(DecodeError::UnsupportedProfile),
+    }
+}
 use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, Subject};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

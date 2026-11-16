@@ -29,9 +29,9 @@ const RESPONSE_BUDGET: usize = 64 * 1024;
 async fn accept_metadata(link: &DeviceConnection) -> Result<MetadataIncoming<'_>, TransportError> {
     match link.accept_replica().await? {
         ReplicaIncoming::Metadata(incoming) => Ok(incoming),
-        ReplicaIncoming::Body(_) | ReplicaIncoming::UserControl(_) => {
-            Err(TransportError::WrongProtocol)
-        }
+        ReplicaIncoming::Body(_)
+        | ReplicaIncoming::UserControl(_)
+        | ReplicaIncoming::DomainControl(_) => Err(TransportError::WrongProtocol),
     }
 }
 

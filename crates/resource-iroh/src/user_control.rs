@@ -1,10 +1,9 @@
 use std::future::Future;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use resource_core::replication::ReplicaUserControlResponse;
 use resource_core::repository::Repository;
-use resource_core::{DeviceSessionInvalidated, Kernel, RuleError};
+use resource_core::{DeviceSessionInvalidated, Kernel};
 use resource_service::ResourceSession;
 use resource_types::UserControlId;
 use resource_types::codec::WireValue;
@@ -213,7 +212,6 @@ impl<'c> UserControlReply<'c> {
             return Poll::Ready(Err(TransportError::Finished));
         };
         let owner = &state.server.channel.owner;
-        let invalidated = Pin::new(&mut state.invalidated).poll(cx).is_ready();
         let check = || -> Result<(), TransportError> {
             let peer = session
                 .kernel()?
@@ -228,17 +226,12 @@ impl<'c> UserControlReply<'c> {
             }
             Ok(())
         };
-        if invalidated {
-            let error = check()
-                .err()
-                .unwrap_or(TransportError::Rule(RuleError::StaleGeneration));
-            self.state.take();
-            return Poll::Ready(Err(error));
-        }
-        match state
-            .frame
-            .poll_send(&mut state.server.channel.streams.send, cx, check)
-        {
+        match state.frame.poll_checked_send(
+            &mut state.server.channel.streams.send,
+            &mut state.invalidated,
+            cx,
+            check,
+        ) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(self.state.take().unwrap().server)),
             Poll::Ready(Err(error)) => {

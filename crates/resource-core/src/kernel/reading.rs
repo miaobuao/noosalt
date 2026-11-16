@@ -17,23 +17,35 @@ enum ReadBasis {
     Path(ValidatedResourcePath),
 }
 
-pub(super) struct ReadQualification {
-    pub(super) caller: Subject,
+pub(crate) struct DomainQualification {
+    pub(crate) caller: Subject,
     instance: [u8; 32],
-    pub(super) domain: AccessDomainId,
-    pub(super) resource: ResourceId,
+    pub(crate) domain: AccessDomainId,
     generations: Generations,
     lifetime: Revision,
     control: Revision,
 }
 
-impl ReadQualification {
-    pub(super) fn invalidations(&self) -> [Invalidated; 3] {
+impl DomainQualification {
+    pub(crate) fn invalidations(&self) -> [Invalidated; 3] {
         [
             self.lifetime.closed(),
             self.control.closed(),
             self.generations.identities.closed(),
         ]
+    }
+}
+
+pub(super) struct ReadQualification {
+    scope: DomainQualification,
+    pub(super) resource: ResourceId,
+}
+
+impl std::ops::Deref for ReadQualification {
+    type Target = DomainQualification;
+
+    fn deref(&self) -> &Self::Target {
+        &self.scope
     }
 }
 
@@ -132,22 +144,33 @@ impl Kernel {
         })
     }
 
+    pub(crate) fn qualify_subject_domain(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+    ) -> Result<DomainQualification, RuleError> {
+        self.current_subject(subject)?;
+        let authority = self.authority(domain)?;
+        authority.can_read(subject.user)?;
+        Ok(DomainQualification {
+            caller: subject,
+            instance: self.instance,
+            domain,
+            generations: self.generations(domain)?,
+            lifetime: self.lifetime.revision().clone(),
+            control: authority.revision().clone(),
+        })
+    }
+
     pub(super) fn qualify_subject_read(
         &self,
         subject: Subject,
         domain: AccessDomainId,
         resource: ResourceId,
     ) -> Result<ReadQualification, RuleError> {
-        self.current_subject(subject)?;
-        self.authority(domain)?.can_read(subject.user)?;
         Ok(ReadQualification {
-            caller: subject,
-            instance: self.instance,
-            domain,
+            scope: self.qualify_subject_domain(subject, domain)?,
             resource,
-            generations: self.generations(domain)?,
-            lifetime: self.lifetime.revision().clone(),
-            control: self.authority(domain)?.revision().clone(),
         })
     }
 
@@ -212,10 +235,21 @@ impl Kernel {
         &self,
         handle: &ReadQualification,
     ) -> Result<&Authority, RuleError> {
-        self.check_generations(handle.instance, handle.domain, &handle.generations)?;
-        self.current_subject(handle.caller)?;
-        let authority = self.authority(handle.domain)?;
-        authority.can_read(handle.caller.user)?;
+        self.check_domain_qualification(&handle.scope)
+    }
+
+    pub(crate) fn check_domain_qualification(
+        &self,
+        qualification: &DomainQualification,
+    ) -> Result<&Authority, RuleError> {
+        self.check_generations(
+            qualification.instance,
+            qualification.domain,
+            &qualification.generations,
+        )?;
+        self.current_subject(qualification.caller)?;
+        let authority = self.authority(qualification.domain)?;
+        authority.can_read(qualification.caller.user)?;
         Ok(authority)
     }
 }

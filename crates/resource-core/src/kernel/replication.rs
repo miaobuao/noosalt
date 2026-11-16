@@ -16,6 +16,8 @@ use sessions::SessionGuard;
 pub use sessions::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
 };
+mod domain_control;
+pub use domain_control::ReplicaDomainControlView;
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;
@@ -26,6 +28,10 @@ mod body;
 pub use body::{ReplicaFileIntake, ReplicaFileView};
 mod user_control;
 pub use user_control::{ReplicaUserControlIntake, UserControlIntakeInvalidated};
+
+fn authenticated_device(session: &Weak<SessionGuard>) -> Result<Arc<SessionGuard>, RuleError> {
+    session.upgrade().ok_or(RuleError::StaleGeneration)
+}
 
 /// Current metadata output for one peer, resource and authenticated session.
 /// It neither grants source secrets nor authenticates arbitrary stored objects.

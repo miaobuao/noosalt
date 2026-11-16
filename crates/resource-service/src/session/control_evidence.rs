@@ -1,12 +1,18 @@
+use resource_core::authority::{DomainGenesis, DomainProposal, DomainRecovery};
 use resource_core::identity::{DeviceChanges, UserGenesis, UserRecovery};
 use resource_core::replication::{
-    AuthenticatedConnection, RecoveryUserControlResponse, ReplicaUserControlResponse,
+    AuthenticatedConnection, RecoveryUserControlResponse, ReplicaDomainControlResponse,
+    ReplicaUserControlResponse,
 };
 use resource_core::repository::Repository;
-use resource_core::{ControlRecord, DeviceSession, RecoverySession, RuleError};
+use resource_core::{
+    ControlRecord, DeviceSession, RecoverySession, ReplicaDomainControlView, RuleError,
+};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
-use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
-use resource_types::{CanonicalSet, UserControlId, UserId};
+use resource_types::replication::{
+    RecoveryUserControlRequest, ReplicaDomainControlRequest, ReplicaUserControlRequest,
+};
+use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
 use super::ResourceSession;
 use crate::control_evidence::ControlEvidenceIndex;
@@ -24,6 +30,23 @@ fn map_user_original<T>(
         Ok(ControlEvidence::UserGenesis(value)) => Ok(genesis(value)),
         Ok(ControlEvidence::UserControl(value)) => Ok(control(value)),
         Ok(ControlEvidence::UserRecovery(value)) => Ok(recovery(value)),
+        Ok(_) => Err(IntentError::InvalidSessionState),
+        Err(IntentError::Rule(RuleError::NotAuthorized)) => Ok(unavailable),
+        Err(error) => Err(error),
+    }
+}
+
+fn map_domain_original<T>(
+    result: Result<ControlEvidence, IntentError>,
+    genesis: impl FnOnce(Box<DomainGenesis>) -> T,
+    control: impl FnOnce(Box<ControlRecord<DomainProposal>>) -> T,
+    recovery: impl FnOnce(Box<DomainRecovery>) -> T,
+    unavailable: T,
+) -> Result<T, IntentError> {
+    match result {
+        Ok(ControlEvidence::DomainGenesis(value)) => Ok(genesis(value)),
+        Ok(ControlEvidence::DomainControl(value)) => Ok(control(value)),
+        Ok(ControlEvidence::DomainRecovery(value)) => Ok(recovery(value)),
         Ok(_) => Err(IntentError::InvalidSessionState),
         Err(IntentError::Rule(RuleError::NotAuthorized)) => Ok(unavailable),
         Err(error) => Err(error),
@@ -166,6 +189,87 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .kernel
             .check_replica_user_control(session, connection, user, control)?)
+    }
+
+    /// Open a domain-control output view for one live authenticated peer
+    /// session and domain. Both participants must remain established admitted
+    /// readers, independent of repository readiness barriers.
+    pub fn open_replica_domain_control(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+    ) -> Result<ReplicaDomainControlView, IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .open_replica_domain_control(session, connection, domain)?)
+    }
+
+    /// Discover the domain's unique live head (settled or `WaitingSeal`) from
+    /// the original kernel without repository IO. Storage uncertainty still blocks.
+    pub fn replica_domain_control_head(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+    ) -> Result<DomainControlId, IntentError> {
+        self.check_ready()?;
+        Ok(self.kernel.replica_domain_control_head(view, connection)?)
+    }
+
+    /// Recheck domain-control output eligibility for `control` without IO.
+    pub fn check_replica_domain_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        Ok(self
+            .kernel
+            .check_replica_domain_control(view, connection, control)?)
+    }
+
+    /// Retrieve one signed domain-control original through the committed
+    /// journal, rechecking original view qualification before and after IO.
+    pub fn replica_domain_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+    ) -> Result<ControlEvidence, IntentError> {
+        self.check_replica_domain_control(view, connection, control)?;
+        let original = self
+            .local_control_evidence(ControlEvidenceKey::Domain(view.domain(), control))?
+            .ok_or(RuleError::NotAuthorized)?;
+        self.check_replica_domain_control(view, connection, control)?;
+        Ok(original)
+    }
+
+    /// Prepare a typed domain-control response through the view's qualification
+    /// and journal-read path. Storage uncertainty, lock, fork, suspended
+    /// management, and stale views fail with an error rather than `Unavailable`.
+    pub fn replica_domain_control_response(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        request: ReplicaDomainControlRequest,
+    ) -> Result<ReplicaDomainControlResponse, IntentError> {
+        self.check_ready()?;
+        self.kernel
+            .check_replica_domain_control_view(view, connection)?;
+        match request {
+            ReplicaDomainControlRequest::Head => Ok(ReplicaDomainControlResponse::Head(
+                self.replica_domain_control_head(view, connection)?,
+            )),
+            ReplicaDomainControlRequest::Original(id) => map_domain_original(
+                self.replica_domain_control(view, connection, id),
+                ReplicaDomainControlResponse::Genesis,
+                ReplicaDomainControlResponse::Control,
+                ReplicaDomainControlResponse::Recovery,
+                ReplicaDomainControlResponse::Unavailable,
+            ),
+        }
     }
 
     /// Read one committed original for the trusted local host. This is not a

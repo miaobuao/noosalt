@@ -1,6 +1,6 @@
 use super::ReplicaBodySelection;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use crate::{FactId, ResourceKind, ResourceRef};
+use crate::{AccessDomainId, FactId, ResourceKind, ResourceRef};
 
 /// An untrusted stream selection, never a view or a source-disclosure grant.
 /// Exact originals do not require disclosure of the whole resource inventory.
@@ -41,6 +41,7 @@ pub enum ReplicaStreamScope {
     Metadata(ReplicaMetadataScope),
     Body(ReplicaBodyScope),
     UserControl,
+    DomainControl(AccessDomainId),
 }
 
 impl ReplicaStreamScope {
@@ -58,6 +59,13 @@ impl WireValue for ReplicaStreamScope {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(3);
                 encoder.null();
+                encoder.null();
+            }
+            Self::DomainControl(domain) => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                domain.encode(encoder);
                 encoder.null();
             }
         }
@@ -91,6 +99,11 @@ impl WireValue for ReplicaStreamScope {
                 decoder.null()?;
                 Ok(Self::UserControl)
             }
+            4 => {
+                let domain = AccessDomainId::decode(decoder)?;
+                decoder.null()?;
+                Ok(Self::DomainControl(domain))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -117,9 +130,9 @@ impl WireValue for ReplicaMetadataScope {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match ReplicaStreamScope::decode(decoder)? {
             ReplicaStreamScope::Metadata(scope) => Ok(scope),
-            ReplicaStreamScope::Body(_) | ReplicaStreamScope::UserControl => {
-                Err(DecodeError::UnsupportedProfile)
-            }
+            ReplicaStreamScope::Body(_)
+            | ReplicaStreamScope::UserControl
+            | ReplicaStreamScope::DomainControl(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -138,9 +151,9 @@ impl WireValue for ReplicaBodyScope {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match ReplicaStreamScope::decode(decoder)? {
             ReplicaStreamScope::Body(scope) => Ok(scope),
-            ReplicaStreamScope::Metadata(_) | ReplicaStreamScope::UserControl => {
-                Err(DecodeError::UnsupportedProfile)
-            }
+            ReplicaStreamScope::Metadata(_)
+            | ReplicaStreamScope::UserControl
+            | ReplicaStreamScope::DomainControl(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

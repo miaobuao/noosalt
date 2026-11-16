@@ -1,8 +1,9 @@
-use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use resource_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use resource_types::control::ControlScope;
 use resource_types::replication::{RecoveryUserControlRequest, ReplicaUserControlRequest};
 use resource_types::{CanonicalSet, UserControlId, UserId};
 
+use super::{decode_control_envelope_tag, encode_control_envelope};
 use crate::ControlRecord;
 use crate::identity::{DeviceChanges, UserGenesis, UserRecovery};
 
@@ -20,26 +21,19 @@ enum DecodedUserOriginal {
     Unavailable,
 }
 
-fn encode_user_control_envelope(encoder: &mut Encoder, tag: u64, write: impl FnOnce(&mut Encoder)) {
-    encoder.array(3);
-    SchemaVersion.encode(encoder);
-    encoder.unsigned(tag);
-    write(encoder);
-}
-
 fn encode_user_original(encoder: &mut Encoder, value: UserOriginalEnvelope<'_>) {
     match value {
         UserOriginalEnvelope::Genesis(original) => {
-            encode_user_control_envelope(encoder, 1, |encoder| original.encode(encoder));
+            encode_control_envelope(encoder, 1, |encoder| original.encode(encoder));
         }
         UserOriginalEnvelope::Control(original) => {
-            encode_user_control_envelope(encoder, 2, |encoder| original.encode(encoder));
+            encode_control_envelope(encoder, 2, |encoder| original.encode(encoder));
         }
         UserOriginalEnvelope::Recovery(original) => {
-            encode_user_control_envelope(encoder, 3, |encoder| original.encode(encoder));
+            encode_control_envelope(encoder, 3, |encoder| original.encode(encoder));
         }
         UserOriginalEnvelope::Unavailable => {
-            encode_user_control_envelope(encoder, 4, |encoder| encoder.null());
+            encode_control_envelope(encoder, 4, |encoder| encoder.null());
         }
     }
 }
@@ -129,17 +123,13 @@ impl ReplicaUserControlResponse {
 impl WireValue for ReplicaUserControlResponse {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Head(id) => {
-                encode_user_control_envelope(encoder, 0, |encoder| id.encode(encoder))
-            }
+            Self::Head(id) => encode_control_envelope(encoder, 0, |encoder| id.encode(encoder)),
             other => encode_user_original(encoder, other.as_original().unwrap()),
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        SchemaVersion::decode(decoder)?;
-        match decoder.unsigned()? {
+        match decode_control_envelope_tag(decoder)? {
             0 => Ok(Self::Head(UserControlId::decode(decoder)?)),
             tag => match decode_user_original(tag, decoder)? {
                 DecodedUserOriginal::Genesis(value) => Ok(Self::Genesis(value)),
@@ -197,16 +187,14 @@ impl WireValue for RecoveryUserControlResponse {
                     !heads.as_slice().is_empty(),
                     "recovery heads cannot be empty"
                 );
-                encode_user_control_envelope(encoder, 0, |encoder| heads.encode(encoder));
+                encode_control_envelope(encoder, 0, |encoder| heads.encode(encoder));
             }
             other => encode_user_original(encoder, other.as_original().unwrap()),
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        SchemaVersion::decode(decoder)?;
-        match decoder.unsigned()? {
+        match decode_control_envelope_tag(decoder)? {
             0 => {
                 let heads = CanonicalSet::<UserControlId>::decode(decoder)?;
                 if heads.as_slice().is_empty() {

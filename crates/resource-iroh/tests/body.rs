@@ -40,9 +40,9 @@ fn scope(version: FactId, selection: ReplicaBodySelection) -> ReplicaBodyScope {
 async fn accept_body(link: &DeviceConnection) -> Result<BodyIncoming<'_>, TransportError> {
     match link.accept_replica().await? {
         ReplicaIncoming::Body(incoming) => Ok(incoming),
-        ReplicaIncoming::Metadata(_) | ReplicaIncoming::UserControl(_) => {
-            Err(TransportError::WrongProtocol)
-        }
+        ReplicaIncoming::Metadata(_)
+        | ReplicaIncoming::UserControl(_)
+        | ReplicaIncoming::DomainControl(_) => Err(TransportError::WrongProtocol),
     }
 }
 

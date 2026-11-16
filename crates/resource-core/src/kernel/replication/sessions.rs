@@ -33,6 +33,10 @@ impl SessionGuard {
         self.profile
     }
 
+    pub(super) fn local(&self) -> Subject {
+        self.local
+    }
+
     fn invalidated(&self) -> DeviceSessionInvalidated {
         DeviceSessionInvalidated {
             changes: [

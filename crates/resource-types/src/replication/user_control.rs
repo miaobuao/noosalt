@@ -1,5 +1,6 @@
+use super::{decode_head_or_original, encode_head_or_original};
 use crate::UserControlId;
-use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use crate::codec::{DecodeError, Decoder, Encoder, WireValue};
 
 /// Commands scoped to the authenticated device's own user, never a caller-
 /// supplied user or domain. Decoding does not qualify a device or an original.
@@ -15,30 +16,19 @@ impl ReplicaUserControlRequest {
 
 impl WireValue for ReplicaUserControlRequest {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
-        SchemaVersion.encode(encoder);
-        match self {
-            Self::Head => {
-                encoder.unsigned(0);
-                encoder.null();
-            }
-            Self::Original(id) => {
-                encoder.unsigned(1);
-                id.encode(encoder);
-            }
-        }
+        encode_head_or_original(
+            encoder,
+            match self {
+                Self::Head => None,
+                Self::Original(id) => Some(id),
+            },
+        );
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        SchemaVersion::decode(decoder)?;
-        match decoder.unsigned()? {
-            0 => {
-                decoder.null()?;
-                Ok(Self::Head)
-            }
-            1 => Ok(Self::Original(UserControlId::decode(decoder)?)),
-            _ => Err(DecodeError::UnsupportedProfile),
-        }
+        Ok(match decode_head_or_original(decoder)? {
+            None => Self::Head,
+            Some(id) => Self::Original(id),
+        })
     }
 }
