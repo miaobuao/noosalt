@@ -145,6 +145,56 @@ fn a_head_only_round_fetches_shared_ancestry_once_and_duplicates_do_no_io() {
         .unwrap();
     assert_eq!(round.target(), target());
     assert_eq!((audit.reads.get(), audit.commits.get()), before);
+    // Reuse the same wide DAG to exercise arrivals after planning, both for
+    // untouched seeds and for a buffered original's queued dependencies.
+    let mut queued = Vec::new();
+    for dependencies in [false, true] {
+        let intake = receiver
+            .kernel()
+            .unwrap()
+            .open_replica_intake(&incoming.1, &incoming.0, target())
+            .unwrap();
+        let seeds = CanonicalSet::new(if dependencies {
+            vec![head_id]
+        } else {
+            facts.iter().map(|fact| fact.id()).collect()
+        });
+        let planned = (audit.reads.get(), audit.commits.get());
+        let mut observer = receiver
+            .begin_replica_metadata(intake, &incoming.0, &seeds)
+            .unwrap();
+        assert_eq!((audit.reads.get(), audit.commits.get()), planned);
+        let mut expected = seeds.as_slice().to_vec();
+        if dependencies {
+            assert_eq!(
+                receiver.advance_replica_metadata(&mut observer, &incoming.0, &mut NoEntropy),
+                Ok(ReplicaMetadataStep::Fetch(head_id))
+            );
+            assert_eq!(
+                receiver.supply_replica_metadata(
+                    &mut observer,
+                    &incoming.0,
+                    head_id,
+                    facts.last().unwrap().original(),
+                    &mut NoEntropy,
+                ),
+                Ok(ReplicaMetadataInput::WaitingDependencies)
+            );
+            expected = facts
+                .last()
+                .unwrap()
+                .original()
+                .encrypted
+                .header
+                .context
+                .parents
+                .as_slice()
+                .to_vec();
+            expected.push(head_id);
+        }
+        queued.push((observer, expected));
+    }
+    assert_eq!(audit.commits.get(), before.1);
     let mut fetched = BTreeMap::new();
     loop {
         match receiver
@@ -203,6 +253,20 @@ fn a_head_only_round_fetches_shared_ancestry_once_and_duplicates_do_no_io() {
     }
     assert_eq!(fetched.len(), facts.len());
     assert!(fetched.values().all(|count| *count == 1));
+    let after_fetch = (audit.reads.get(), audit.commits.get());
+    for (mut observer, expected) in queued {
+        for id in expected {
+            assert_eq!(
+                receiver.advance_replica_metadata(&mut observer, &incoming.0, &mut NoEntropy),
+                Ok(ReplicaMetadataStep::Retained(id))
+            );
+        }
+        assert_eq!(
+            receiver.advance_replica_metadata(&mut observer, &incoming.0, &mut NoEntropy),
+            Ok(ReplicaMetadataStep::Complete)
+        );
+    }
+    assert_eq!((audit.reads.get(), audit.commits.get()), after_fetch);
     assert_eq!(audit.commits.get() - before.1, facts.len());
     assert_eq!(
         receiver.kernel().unwrap().retained_fact_count(),

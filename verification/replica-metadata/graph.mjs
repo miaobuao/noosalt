@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { edgeCoveringTraces, parseActionGraph } from '../seal/trace-graph.mjs';
 
 export { encodeTraces } from '../seal/trace-graph.mjs';
-export const scenarioCount = 7;
+export const scenarioCount = 8;
 export const actions = ['initial', 'advance', 'supply', 'close', 'cold-probe', 'recover',
   'cold-restart', 'fresh-round', 'old-round', 'retain-elsewhere'];
 
@@ -78,6 +78,12 @@ export function checkCoverage(traces) {
         to.observation[8] === 1 && to.observation[9] === 0),
     concurrentArrivalNeedsNoRedundantResponse: outcome(6, 1, 0, 2, (from, to) =>
       from.event[0] === 9 && to.observation[9] === 0 && from.observation[10] === to.observation[10]),
+    queuedArrivalYieldsBeforeCompletion: outcome(7, 1, 0, 2, (from, to) =>
+      from.event[0] === 9 && to.observation[9] === 2 &&
+      from.observation[10] === to.observation[10]),
+    yieldedSeedCompletesWithoutAnotherCommit: outcome(7, 1, 0, 4, (from, to) =>
+      from.event[0] === 1 && from.observation[8] === 2 && from.observation[9] === 2 &&
+      from.observation[10] === to.observation[10]),
   };
   for (const [name, covered] of Object.entries(coverage)) {
     assert(covered, `model lost required replica-metadata witness: ${name}`);

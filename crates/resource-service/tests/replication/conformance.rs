@@ -16,7 +16,7 @@ use resource_types::replication::{ReplicaMetadataRequest, ReplicaMetadataRespons
 
 use super::*;
 
-const SCENARIOS: usize = 7;
+const SCENARIOS: usize = 8;
 const FETCH: FileFetchId = FileFetchId::from_bytes([0xa7; 32]);
 type Event = [i64; 4];
 type Observation = [i64; 11];
@@ -466,10 +466,13 @@ impl Replay {
             }
             9 => {
                 assert_eq!(event[1], 0);
-                assert_eq!(self.scenario, 6);
-                self.receiver
-                    .retain_history_candidate(&fixtures.facts[0], &mut entropy)
-                    .unwrap();
+                assert!(matches!(self.scenario, 6 | 7));
+                let count = if self.scenario == 6 { 1 } else { 3 };
+                for original in &fixtures.facts[..count] {
+                    self.receiver
+                        .retain_history_candidate(original, &mut entropy)
+                        .unwrap();
+                }
                 5
             }
             _ => panic!("unknown metadata action"),

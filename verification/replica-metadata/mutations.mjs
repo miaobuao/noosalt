@@ -11,7 +11,7 @@ export const modelMutations = [
     after: "acknowledged' = (IF answer \\in {2, 3} THEN acknowledged \\cup {fact} ELSE acknowledged)", violation: gates },
   { name: 'metadata-ignore-runtime-replacement', before: 'RoundLive == sessionOpen /\\ (change = 0 \\/ fresh)',
     after: 'RoundLive == sessionOpen', violation: gates },
-  { name: 'metadata-premature-completion', before: 'ELSE IF 2 \\in durable THEN -1 ELSE 2',
+  { name: 'metadata-premature-completion', before: 'ELSE IF seedQueued THEN 2 ELSE -1',
     after: 'ELSE -1', violation: gates },
   { name: 'metadata-cold-probe-promotes-buffer', before: "value' = Mask(durable) /\\ expected' = 5",
     after: "value' = Mask(durable \\cup {pending[i] : i \\in 1..Len(pending)}) /\\ expected' = 5", violation: gates },
@@ -21,6 +21,8 @@ export const modelMutations = [
     after: "durable' = durable /\\ blocked' = FALSE", violation: /Action property RecoveryReconcilesOriginal is violated\./ },
   { name: 'metadata-await-already-retained-request', before: 'RequestArrived == requested # -1 /\\ requested \\in durable',
     after: 'RequestArrived == FALSE', violation: gates },
+  { name: 'metadata-scan-past-retained-seed', before: 'ELSE IF RequestArrived \\/ SeedArrived THEN 2',
+    after: 'ELSE IF SeedArrived THEN 4 ELSE IF RequestArrived THEN 2', violation: gates },
   { name: 'metadata-never-finishes', before: 'Advance(kind) == /\\ kind \\in {0, 1}',
     after: 'Advance(kind) == /\\ Wanted # -1 /\\ kind \\in {0, 1}', violation: /Temporal properties were violated\./ },
 ];

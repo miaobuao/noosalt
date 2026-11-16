@@ -108,9 +108,10 @@ impl<R: Repository> ResourceSession<R> {
         })
     }
 
-    /// One scheduler step retains at most one buffered original. Missing
-    /// parents are fetched depth-first; repeated calls without a response
-    /// repeat the same request unless another intake has durably retained it.
+    /// One scheduler step reports at most one retained fact, including facts
+    /// received elsewhere since planning. Missing parents are fetched
+    /// depth-first. Without a response, calls repeat the same request unless
+    /// another intake has durably retained it.
     /// Even empty/completed rounds recheck the original live qualification.
     pub fn advance_replica_metadata(
         &mut self,
@@ -146,7 +147,7 @@ impl<R: Repository> ResourceSession<R> {
                     .as_slice()
                     .is_empty()
                 {
-                    continue;
+                    return Ok(ReplicaMetadataStep::Retained(id));
                 }
                 round.requested = Some(id);
                 round.requested_ids.insert(id);
