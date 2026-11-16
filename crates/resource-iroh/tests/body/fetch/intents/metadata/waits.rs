@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use resource_iroh::{
-    DeviceSourceQueue, FileFetchAttempts, FileFetchEvent, FileFetchSchedule, FileFetchTurn,
-    FileFetchWaits,
+    DeviceSourceQueue, FileFetchAttempts, FileFetchEvent, FileFetchOutcome, FileFetchSchedule,
+    FileFetchTurn, FileFetchWaits,
 };
 
 use super::*;
@@ -100,29 +100,6 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
         // Arrival before the first poll must remain visible. Losing the
         // select's network observation must preserve its unanswered owner.
         request(&mut receiver, &handle, other, &scope);
-        assert!(matches!(
-            waits.next_or_changed(&mut changed).await,
-            FileFetchEvent::Changed
-        ));
-        assert_eq!(waits.len(), 1);
-        let mut scan = schedule.scan();
-        let duplicate = scan.next(&mut receiver).unwrap().unwrap();
-        assert_eq!(duplicate.id, FETCH);
-        assert!(
-            attempts
-                .begin(duplicate, &receiver, &key, RESPONSE_BUDGET)
-                .unwrap()
-                .is_none()
-        );
-        let second_turn = scan.next(&mut receiver).unwrap().unwrap();
-        assert_eq!(second_turn.id, other);
-        let second = attempts
-            .begin(second_turn, &receiver, &key, RESPONSE_BUDGET)
-            .unwrap()
-            .unwrap();
-        assert!(scan.next(&mut receiver).unwrap().is_none());
-        drop(scan);
-        waits.exchange(second);
         let local_ids = [
             FileFetchId::from_bytes([0x96; 32]),
             FileFetchId::from_bytes([0x97; 32]),
@@ -137,63 +114,107 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
             );
         }
         let completed = receiver.file_fetch_changed(&handle).unwrap();
-        let mut changed = receiver.file_fetch_changed(&handle).unwrap();
-        let ((), status) = tokio::join!(
+        let successor = FileFetchId::from_bytes([0x99; 32]);
+        let ((), statuses) = tokio::join!(
             async {
-                let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
-                else {
-                    panic!("expected the second metadata phase");
-                };
-                serve_metadata(incoming.qualify(&sender, &[]).unwrap(), &sender).await;
-                let incoming = accept_body(&a).await.unwrap();
-                assert_eq!(incoming.scope(), &scope);
-                let server = incoming
-                    .qualify(&mut sender, &mut objects, &key, &[])
-                    .unwrap();
-                serve(server, &sender, &objects).await;
+                for _ in 0..2 {
+                    let ResourceIncoming::Metadata(incoming) = a.accept_resource().await.unwrap()
+                    else {
+                        panic!("expected metadata from the next pending wish");
+                    };
+                    serve_metadata(incoming.qualify(&sender, &[]).unwrap(), &sender).await;
+                    let incoming = accept_body(&a).await.unwrap();
+                    assert_eq!(incoming.scope(), &scope);
+                    let server = incoming
+                        .qualify(&mut sender, &mut objects, &key, &[])
+                        .unwrap();
+                    serve(server, &sender, &objects).await;
+                }
             },
             async {
                 let mut local_turns = 0;
+                let mut statuses = Vec::new();
+                let mut cleaned = 0;
                 loop {
-                    // The host yields between bounded service steps so other
-                    // event-loop branches and the executor can run too.
+                    // Yield between bounded service steps so independent host
+                    // events and network futures also get executor time.
                     tokio::task::yield_now().await;
-                    let FileFetchEvent::Ready(ready) = waits.next_or_changed(&mut changed).await
-                    else {
-                        panic!("the pending wishes have not changed");
+                    let ready = match waits.next_or_changed(&mut changed).await {
+                        FileFetchEvent::Changed => {
+                            // Rearm before cleanup or selection. Completion and
+                            // UI requests may coalesce into this one wake.
+                            changed = receiver.file_fetch_changed(&handle).unwrap();
+                            cleaned += waits.cancel_finished(&receiver, &handle).unwrap();
+                            let mut scan = schedule.scan();
+                            while let Some(turn) = scan.next(&mut receiver).unwrap() {
+                                if let Some(attempt) = attempts
+                                    .begin(turn, &receiver, &key, RESPONSE_BUDGET)
+                                    .unwrap()
+                                {
+                                    waits.resume(attempt);
+                                }
+                            }
+                            continue;
+                        }
+                        FileFetchEvent::Ready(ready) => ready,
                     };
                     if local_ids.contains(&ready.id) {
                         assert_eq!(ready.id, local_ids[local_turns % local_ids.len()]);
                         local_turns += 1;
-                        // Keep local work continuously ready without opening
-                        // additional streams; network work must still finish.
+                        // Keep independent local work ready throughout both
+                        // acquisitions without opening additional streams.
                         waits.resume(ready.into_result().unwrap());
                         continue;
                     }
-                    assert_eq!(ready.id, other);
-                    assert!(std::ptr::eq(ready.connection(), &*connection));
-                    let mut attempt = ready.into_result().unwrap();
-                    match attempt
-                        .advance(&mut receiver, &mut received, &[], &mut Entropy(0x78))
-                        .unwrap()
-                    {
-                        FileFetchProgress::NeedsNetwork => waits.exchange(attempt),
-                        FileFetchProgress::WaitingForShared => waits.wait_for_shared(attempt),
-                        FileFetchProgress::Complete => {
-                            assert!(local_turns >= local_ids.len());
-                            return attempt
-                                .finish(&mut receiver, &received, &mut Entropy(0x7a))
-                                .unwrap();
+                    assert_eq!(
+                        ready.id,
+                        if statuses.is_empty() {
+                            other
+                        } else {
+                            successor
                         }
-                        FileFetchProgress::Metadata(MetadataFetchProgress::Retained(_))
-                        | FileFetchProgress::Body(_)
-                        | FileFetchProgress::Progressed => waits.resume(attempt),
-                        other => panic!("unexpected multiplexed progress: {other:?}"),
+                    );
+                    assert!(std::ptr::eq(ready.connection(), &*connection));
+                    let report = waits.dispatch(
+                        ready,
+                        &mut receiver,
+                        &mut received,
+                        &[],
+                        &mut Entropy(0x78),
+                    );
+                    match report.into_outcome() {
+                        FileFetchOutcome::Progressed(_) => {}
+                        FileFetchOutcome::Acquired(status) => {
+                            statuses.push(status);
+                            if statuses.len() == 2 {
+                                assert!(local_turns >= local_ids.len());
+                                assert_eq!(cleaned, 1);
+                                return statuses;
+                            }
+                            assert_eq!(waits.len(), 3);
+                            // Simulate a UI turn after completion: remove the
+                            // unanswered wish and add work before observing the
+                            // already signalled completion notification.
+                            receiver
+                                .cancel_file_fetch(&handle, FETCH, &mut Entropy(0x79))
+                                .unwrap();
+                            request(&mut receiver, &handle, successor, &scope);
+                        }
+                        _ => panic!("unexpected host dispatch outcome"),
                     }
                 }
             }
         );
-        assert_eq!((status.id, status.phase), (other, FileFetchPhase::Acquired));
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|status| (status.id, status.phase))
+                .collect::<Vec<_>>(),
+            [
+                (other, FileFetchPhase::Acquired),
+                (successor, FileFetchPhase::Acquired)
+            ],
+        );
         assert!(
             pin!(completed)
                 .as_mut()
@@ -206,19 +227,23 @@ async fn an_event_driven_host_wakes_for_a_new_wish_while_another_source_waits() 
                 objects.bytes.get(&object.id())
             );
         }
-        assert_eq!(waits.len(), 3);
+        assert_eq!(waits.len(), 2);
         assert_eq!(
             receiver.file_fetch_status(&handle, FETCH).unwrap().phase,
-            FileFetchPhase::Pending
+            FileFetchPhase::Cancelled
         );
         // Runtime cancellation reclaims the original slot before any next
         // poll and leaves the durable wish unchanged and immediately retryable.
         assert_eq!(waits.cancel(local_ids[0]), 1);
-        assert_eq!(waits.cancel(FETCH), 1);
+        assert_eq!(waits.cancel(FETCH), 0);
         assert_eq!(waits.cancel_connection(&connection), 1);
         assert!(waits.is_empty());
         assert!(waits.next().await.is_none());
-        for id in [FETCH, local_ids[0], local_ids[1]] {
+        assert!(matches!(
+            attempts.begin(turn(FETCH, &connection), &receiver, &key, RESPONSE_BUDGET),
+            Err(TransportError::Service(IntentError::InvalidFileFetch))
+        ));
+        for id in local_ids {
             let retry = attempts
                 .begin(turn(id, &connection), &receiver, &key, RESPONSE_BUDGET)
                 .unwrap()
