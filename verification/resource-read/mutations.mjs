@@ -1,6 +1,21 @@
 const gates = /Invariant (ThreeIndependentEvidenceGates|HotFragmentRequiresOriginalLease|LastReadMatchesOracle) is violated(?:\.| by the initial state:)/;
 
 export const modelMutations = [
+  { name: 'ancestor-material-requires-current-distribution',
+    before: 'AncestorMaterialOK == ~Locked /\\ ~Frozen /\\ ~Forked /\\ ~Recovery /\\ Actor \\in {0, 1}',
+    after: 'AncestorMaterialOK == stage = 1 /\\ ~Locked /\\ ~Frozen /\\ ~Forked /\\ ~Recovery /\\ Actor \\in {0, 1}',
+    violation: gates },
+  { name: 'ancestor-material-requires-admission',
+    before: 'AncestorMaterialOK == ~Locked /\\ ~Frozen /\\ ~Forked /\\ ~Recovery /\\ Actor \\in {0, 1}',
+    after: 'AncestorMaterialOK == CurrentMember /\\ ~Locked /\\ ~Frozen /\\ ~Forked /\\ ~Recovery /\\ Actor \\in {0, 1}',
+    violation: gates },
+  { name: 'ancestor-material-ignores-closed-source',
+    before: 'AncestorMaterialOK == ~Locked /\\ ~Frozen /\\ ~Forked /\\ ~Recovery /\\ Actor \\in {0, 1}',
+    after: 'AncestorMaterialOK == ~Locked /\\ ~Frozen /\\ ~Forked /\\ Actor \\in {0, 1}',
+    violation: gates },
+  { name: 'ancestor-material-ignores-recipient-cut',
+    before: '/\\ ~(scenario \\in {9, 14, 15} /\\ Changed)\nCurrentMaterialOK',
+    after: '/\\ TRUE\nCurrentMaterialOK', violation: gates },
   { name: 'material-requires-complete-seal',
     before: 'CurrentMaterialOK == ServiceOK /\\ stage = 1 /\\ ~Recovery',
     after: 'CurrentMaterialOK == ServiceOK /\\ stage = 1 /\\ ~Recovery /\\ ReadyNow',

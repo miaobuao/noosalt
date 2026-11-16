@@ -686,6 +686,36 @@ impl Authority {
         head.state.keys.as_ref().ok_or(RuleError::WaitingKeys)
     }
 
+    /// Explicit selected-ancestor evidence, not historical output authority.
+    pub(crate) fn material_key_source_at(
+        &self,
+        user: UserId,
+        policy: DomainControlId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        let head = self.qualified_head()?;
+        if !head.state.members.contains_key(&user)
+            || !self.selected_history.contains(head.control, policy)
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        let source = self
+            .control_entry(policy.object_id())?
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)?;
+        if source
+            .distribution
+            .plan
+            .identities
+            .keys()
+            .any(|user| !head.state.members.contains_key(user))
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(source)
+    }
+
     pub(crate) fn key_source(&self) -> Result<&Arc<PhaseKeySource>, RuleError> {
         self.require_management()?;
         self.journal

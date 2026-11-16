@@ -28,6 +28,18 @@ test('current material receipt is a distinct exact replay action', () => {
     edge('103', '1', 'CurrentMaterial')])), /label\/action mismatch/);
 });
 
+test('ancestor material receipt cannot alias current material or history grants', () => {
+  const graph = parseGraph(dot([...roots(), node('1', '15, 0, 0, 0'),
+    edge('103', '1', 'AncestorMaterial')]));
+  assert.deepEqual(replayTraces(graph).at(-1).map(({ event }) => event[0]), [0, 15]);
+  for (const action of [3, 14]) {
+    assert.throws(() => parseGraph(dot([...roots(), node('1', `${action}, 0, 0, 0`),
+      edge('103', '1', 'AncestorMaterial')])), /label\/action mismatch/);
+  }
+  assert.throws(() => replayTraces(parseGraph(dot([...roots(), node('1', '15, 1, 0, 0'),
+    edge('103', '1', 'AncestorMaterial')]))), /argument/);
+});
+
 test('resource-read graph fails closed on missing scenarios, unknown events and vacuity', () => {
   assert.throws(() => replayTraces(parseGraph(dot([node('100', '0, 0, 0, 0', true),
     node('1', '6, 0, 0, 0'), edge('100', '1', 'Open')]))));

@@ -128,5 +128,33 @@ impl WireValue for HistoricalPhaseSecretObservation {
     }
 }
 
+/// An original phase distribution, distinct from an explicit history grant.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct PhaseMaterialObservation {
+    pub subject: Subject,
+    pub policy: DomainControlId,
+    pub binding: PhaseSecretBinding,
+}
+
+impl WireValue for PhaseMaterialObservation {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        self.subject.encode(encoder);
+        self.policy.encode(encoder);
+        self.binding.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(4)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            subject: Subject::decode(decoder)?,
+            policy: DomainControlId::decode(decoder)?,
+            binding: PhaseSecretBinding::decode(decoder)?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests;

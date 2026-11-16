@@ -10,6 +10,7 @@ use resource_crypto::{
 use resource_types::{AccessDomainId, DomainControlId, OperationId};
 
 use super::ResourceSession;
+use super::secrets::PhaseMaterialSource;
 use crate::control_work::{DomainControlWorkIntent, DomainControlWorkKind};
 use crate::secrets::StoredPhaseSecret;
 use crate::{HistoryKeyGrantIntent, HistoryKeyGrantStatus, IntentError, PhaseSecretStatus};
@@ -158,7 +159,13 @@ impl<R: Repository> ResourceSession<R> {
         let evidence = kernel.history_material_evidence(caller, domain, grant)?;
         let binding = evidence.binding.clone();
         let secret = evidence.decrypt(receiving)?;
-        self.cache_received_phase_secret(caller.subject(), binding, secret, Some(grant), entropy)
+        self.cache_received_phase_secret(
+            caller.subject(),
+            binding,
+            secret,
+            PhaseMaterialSource::HistoryGrant(grant),
+            entropy,
+        )
     }
 
     /// The grant handle is fresh runtime qualification, not a decoded source.

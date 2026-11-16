@@ -72,3 +72,36 @@ fn secret_records_are_strict_material_not_deserializable_current_qualification()
     trailing.push(0);
     assert!(PhaseSecretObservation::from_canonical_bytes(&trailing).is_err());
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn explicit_phase_source_observations_have_a_strict_distinct_event_profile() {
+    use crate::journal::SessionEvent;
+
+    let observation = PhaseMaterialObservation {
+        subject: Subject {
+            user: UserId::from_bytes([7; 32]),
+            device: DeviceId::from_bytes([8; 32]),
+        },
+        policy: DomainControlId::from_object_id(ObjectId::from_bytes([9; 32])),
+        binding: material().binding,
+    };
+    let event = SessionEvent::CachePhaseMaterial(observation.clone());
+    let encoded = event.to_canonical_bytes();
+    assert_eq!(&encoded[..4], &[0x82, 16, 0x84, 1]);
+    assert_eq!(SessionEvent::from_canonical_bytes(&encoded), Ok(event));
+    for (offset, value) in [(1, 8), (2, 0x83), (3, 2)] {
+        let mut bad = encoded.clone();
+        bad[offset] = value;
+        assert!(SessionEvent::from_canonical_bytes(&bad).is_err());
+    }
+    for end in [0, 1, encoded.len() / 2, encoded.len() - 1] {
+        assert!(SessionEvent::from_canonical_bytes(&encoded[..end]).is_err());
+    }
+    let mut trailing = encoded;
+    trailing.push(0);
+    assert!(SessionEvent::from_canonical_bytes(&trailing).is_err());
+    assert!(
+        PhaseSecretObservation::from_canonical_bytes(&observation.to_canonical_bytes()).is_err()
+    );
+}

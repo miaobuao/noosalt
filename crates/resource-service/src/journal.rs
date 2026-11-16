@@ -18,7 +18,9 @@ use crate::editing::EditBinding;
 use crate::fetch::FetchBinding;
 use crate::import::ImportBinding;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
-use crate::secrets::{HistoricalPhaseSecretObservation, PhaseSecretObservation};
+use crate::secrets::{
+    HistoricalPhaseSecretObservation, PhaseMaterialObservation, PhaseSecretObservation,
+};
 use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
 
@@ -91,6 +93,7 @@ pub(crate) enum SessionEvent {
     PrepareDomainControl(Arc<PreparedDomainControl>),
     CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation),
     FileFetch(FetchBinding),
+    CachePhaseMaterial(PhaseMaterialObservation),
 }
 
 impl SessionEvent {
@@ -164,6 +167,11 @@ impl SessionEvent {
                 kernel
                     .check_phase_material_observation(observation.subject, &observation.binding)?;
             }
+            Self::CachePhaseMaterial(observation) => kernel.check_phase_material_observation_at(
+                observation.subject,
+                observation.policy,
+                &observation.binding,
+            )?,
             Self::CacheHistoricalPhaseSecret(observation) => kernel
                 .check_historical_phase_secret_observation(
                     observation.subject,
@@ -259,6 +267,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(15);
                 binding.encode(encoder);
             }
+            Self::CachePhaseMaterial(observation) => {
+                encoder.unsigned(16);
+                observation.encode(encoder);
+            }
         }
     }
 
@@ -291,6 +303,9 @@ impl WireValue for SessionEvent {
                 HistoricalPhaseSecretObservation::decode(decoder)?,
             )),
             15 => Ok(Self::FileFetch(FetchBinding::decode(decoder)?)),
+            16 => Ok(Self::CachePhaseMaterial(PhaseMaterialObservation::decode(
+                decoder,
+            )?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

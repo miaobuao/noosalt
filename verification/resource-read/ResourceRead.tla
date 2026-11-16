@@ -32,6 +32,10 @@ EXTENDS Integers, FiniteSets
  This fixture inherits an existing phase through a pending grant. Receiving
  a newly rotated pending phase, material transactions and cold replay remain
  covered by service API regressions, not by this model's abstract cache bit.
+ AncestorMaterial names control 1 explicitly, including after control 2 clears
+ the head distribution. It still requires a live selected source, current
+ projected participants and the complete original recipient identity cut.
+ Rejoined Bob may receive his original envelope without regaining admission.
  Inventory observations also replay canonical snapshot pages, repeated cursors
  and scope-bound commitments/root probes of the same exact set through the
  public API. Cached lifetimes, concurrent arrivals and cross-snapshot cursor
@@ -93,6 +97,8 @@ IntakeFactOK == IntakeScopeOK /\ Disclosed(Version)
 HistoryFacts == {fact \in (IF scenario \in {3, 14, 15} THEN {0, 1, 3} ELSE {0, 1}) : Eligible(fact)}
 HistoryOK(kind) == ScopeOK(kind) /\ (\A fact \in HistoryFacts : Disclosed(fact))
 SecretOK == ServiceOK /\ ReadyNow /\ ~Recovery /\ stage = 1 /\ Actor \in {0, 1}
+AncestorMaterialOK == ~Locked /\ ~Frozen /\ ~Forked /\ ~Recovery /\ Actor \in {0, 1}
+    /\ ~(scenario \in {9, 14, 15} /\ Changed)
 CurrentMaterialOK == ServiceOK /\ stage = 1 /\ ~Recovery
     /\ ~(scenario \in {14, 15} /\ Changed)
 
@@ -123,6 +129,8 @@ ExpectedIntakeFact == ExpectedService
     /\ (Actor = 0 \/ (Actor = 1 /\ (Version # 0 \/ firstReady)))
 ExpectedCurrentMaterial == scenario \in {3, 14, 15} /\ stage = 1
     /\ ~(scenario \in {14, 15} /\ change > 0)
+ExpectedAncestorMaterial == scenario # 2 /\ ~(scenario = 10 /\ change = 1)
+    /\ ~(scenario \in {6, 7, 8, 9, 14, 15} /\ change > 0)
 ExpectedHistoryFacts == IF scenario = 7 /\ change > 0 THEN {0}
     ELSE IF scenario \in {3, 14, 15} /\ stage = 1 /\ ~(scenario = 14 /\ Changed)
         THEN {0, 1, 3} ELSE {0, 1}
@@ -227,10 +235,16 @@ CurrentMaterial ==
         haveHandle, handleGeneration, handleBinding, handleInstance>>
     /\ event' = <<14, 0, 0, 0>> /\ result' = Bit(CurrentMaterialOK)
     /\ history' = -1 /\ observation' = Projection'
+AncestorMaterial ==
+    /\ material' = (material \/ AncestorMaterialOK)
+    /\ UNCHANGED <<scenario, stage, haveB, firstReady, secondReady, change,
+        haveHandle, handleGeneration, handleBinding, handleInstance>>
+    /\ event' = <<15, 0, 0, 0>> /\ result' = Bit(AncestorMaterialOK)
+    /\ history' = -1 /\ observation' = Projection'
 
 Next == RetainB \/ Advance \/ CacheMaterial \/ FinishFirst \/ FinishSecond
     \/ (\E kind \in Kinds : Open(kind) \/ Fact(kind) \/ History(kind))
-    \/ Fragment \/ Disturb \/ Unlock \/ Secret \/ Intake \/ CurrentMaterial
+    \/ Fragment \/ Disturb \/ Unlock \/ Secret \/ Intake \/ CurrentMaterial \/ AncestorMaterial
 Spec == Init /\ [][Next]_vars /\ WF_vars(RetainB) /\ WF_vars(Advance)
     /\ WF_vars(FinishFirst) /\ WF_vars(FinishSecond)
 
@@ -255,10 +269,11 @@ LastReadMatchesOracle ==
     /\ (event[1] = 9 => result = Bit(ExpectedFragment))
     /\ (event[1] = 13 => result = 2 * Bit(ExpectedService) + Bit(ExpectedIntakeFact))
     /\ (event[1] = 14 => result = Bit(ExpectedCurrentMaterial))
+    /\ (event[1] = 15 => result = Bit(ExpectedAncestorMaterial))
 NoSecretPromotion == (event[1] = 12 /\ result = 1) => ReadyNow
 ReadsDoNotMutateAuthority == [][(event'[1] \in {6, 7, 8, 9, 12, 13}) =>
     UNCHANGED <<stage, haveB, firstReady, secondReady, material, change>>]_vars
-MaterialsDoNotMutateAuthority == [][(event'[1] = 14) =>
+MaterialsDoNotMutateAuthority == [][(event'[1] \in {14, 15}) =>
     UNCHANGED <<stage, haveB, firstReady, secondReady, change>>]_vars
 FullCompletionRemainsPossible == Main => <>secondReady
 =============================================================================

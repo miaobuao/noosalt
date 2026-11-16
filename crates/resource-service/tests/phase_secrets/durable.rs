@@ -199,7 +199,23 @@ fn phase_secret_crash_worker() {
         ResourceSession::open(repository, STORE, store_key(), &mut Entropy(0x90)).unwrap();
     let alice = Actor::new(10);
     let caller = alice.caller(session.kernel().unwrap());
-    if std::env::var("NOOSALT_TEST_PHASE_PENDING").as_deref() == Ok("1") {
+    if let Ok(policy) = std::env::var("NOOSALT_TEST_PHASE_POLICY") {
+        let bytes: Vec<u8> = policy
+            .split(',')
+            .map(|byte| byte.parse().unwrap())
+            .collect();
+        let policy =
+            DomainControlId::from_object_id(ObjectId::from_bytes(bytes.try_into().unwrap()));
+        session
+            .cache_phase_material_at(
+                &caller,
+                DOMAIN,
+                policy,
+                &alice.receiving,
+                &mut Entropy(0x85),
+            )
+            .unwrap();
+    } else if std::env::var("NOOSALT_TEST_PHASE_PENDING").as_deref() == Ok("1") {
         session
             .cache_current_phase_material(&caller, DOMAIN, &alice.receiving, &mut Entropy(0x85))
             .unwrap();

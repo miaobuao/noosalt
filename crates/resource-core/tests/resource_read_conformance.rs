@@ -547,12 +547,37 @@ impl Replay {
                 }
                 Err(error) => rejected(error, line),
             },
+            15 => {
+                let policy = control(&case.records[0]);
+                match self
+                    .kernel
+                    .phase_material_evidence_at(&self.caller, DOMAIN, policy)
+                {
+                    Ok(evidence) => {
+                        let source = evidence.binding.clone();
+                        let secret = evidence
+                            .decrypt(&actors[actor(self.scenario)].receiving)
+                            .unwrap();
+                        assert!(secret.same_secret(&case.current_secret));
+                        self.kernel
+                            .check_phase_material_observation_at(
+                                actors[actor(self.scenario)].subject(),
+                                policy,
+                                &source,
+                            )
+                            .unwrap();
+                        self.material = true;
+                        1
+                    }
+                    Err(error) => rejected(error, line),
+                }
+            }
             _ => panic!("unknown resource-read event {event:?}"),
         };
         if ![6, 7, 8].contains(&event[0]) {
             assert_eq!(event[1], 0, "unknown read argument");
         }
-        if [6, 7, 8, 9, 12, 13, 14].contains(&event[0]) || self.result == 0 {
+        if [6, 7, 8, 9, 12, 13, 14, 15].contains(&event[0]) || self.result == 0 {
             assert_eq!(
                 self.kernel.control_checkpoint(),
                 checkpoint,

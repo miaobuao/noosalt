@@ -8,9 +8,16 @@ use resource_types::{AccessDomainId, DomainControlId};
 use super::ResourceSession;
 use crate::journal::{SessionEntry, SessionEvent};
 use crate::secrets::{
-    HistoricalPhaseSecretObservation, PURPOSE, PhaseSecretObservation, StoredPhaseSecret,
+    HistoricalPhaseSecretObservation, PURPOSE, PhaseMaterialObservation, PhaseSecretObservation,
+    StoredPhaseSecret,
 };
 use crate::{IntentError, PhaseSecretStatus};
+
+pub(super) enum PhaseMaterialSource {
+    Current,
+    Policy(DomainControlId),
+    HistoryGrant(DomainControlId),
+}
 
 impl<R: Repository> ResourceSession<R> {
     pub(super) fn confirm_replayed_phase_material(
@@ -20,6 +27,7 @@ impl<R: Repository> ResourceSession<R> {
         let binding = match &entry.event {
             SessionEvent::CachePhaseSecret(observation) => &observation.binding,
             SessionEvent::CacheHistoricalPhaseSecret(observation) => &observation.binding,
+            SessionEvent::CachePhaseMaterial(observation) => &observation.binding,
             _ => return Ok(()),
         };
         let key = StoredPhaseSecret::key(&self.store, binding)?;
@@ -58,7 +66,13 @@ impl<R: Repository> ResourceSession<R> {
         let handle = kernel.open_phase_secret_handle(caller, domain)?;
         let binding = kernel.phase_secret_binding(&handle)?.clone();
         let secret = kernel.decrypt_phase_secret(&handle, receiving)?;
-        self.cache_received_phase_secret(handle.subject(), binding, secret, None, entropy)
+        self.cache_received_phase_secret(
+            handle.subject(),
+            binding,
+            secret,
+            PhaseMaterialSource::Current,
+            entropy,
+        )
     }
 
     pub fn cache_current_phase_material_with_stored_key(
@@ -85,7 +99,50 @@ impl<R: Repository> ResourceSession<R> {
         let evidence = self.kernel()?.phase_material_evidence(caller, domain)?;
         let binding = evidence.binding.clone();
         let secret = evidence.decrypt(receiving)?;
-        self.cache_received_phase_secret(caller.subject(), binding, secret, None, entropy)
+        self.cache_received_phase_secret(
+            caller.subject(),
+            binding,
+            secret,
+            PhaseMaterialSource::Current,
+            entropy,
+        )
+    }
+
+    pub fn cache_phase_material_at_with_stored_key(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        self.kernel()?
+            .phase_material_evidence_at(caller, domain, policy)?;
+        let receiving = self.local_receiving_key(caller)?;
+        self.cache_phase_material_at(caller, domain, policy, &receiving, entropy)
+    }
+
+    /// Receive this device's original selected-ancestor envelope. The explicit
+    /// policy is replayed in the same journal; it grants no historical output.
+    pub fn cache_phase_material_at(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+        receiving: &HpkeReceivingKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        let evidence = self
+            .kernel()?
+            .phase_material_evidence_at(caller, domain, policy)?;
+        let binding = evidence.binding.clone();
+        let secret = evidence.decrypt(receiving)?;
+        self.cache_received_phase_secret(
+            caller.subject(),
+            binding,
+            secret,
+            PhaseMaterialSource::Policy(policy),
+            entropy,
+        )
     }
 
     pub(super) fn cache_received_phase_secret(
@@ -93,7 +150,7 @@ impl<R: Repository> ResourceSession<R> {
         subject: Subject,
         binding: PhaseSecretBinding,
         secret: PhaseSecret,
-        grant: Option<DomainControlId>,
+        source: PhaseMaterialSource,
         entropy: &mut impl EntropySource,
     ) -> Result<PhaseSecretStatus, IntentError> {
         let (_, store) = self.parts()?;
@@ -110,18 +167,27 @@ impl<R: Repository> ResourceSession<R> {
         let key = StoredPhaseSecret::key(store, &binding)?;
         let record = StoredPhaseSecret { binding, secret };
         let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
-        let event = match grant {
-            Some(grant) => {
+        let event = match source {
+            PhaseMaterialSource::HistoryGrant(grant) => {
                 SessionEvent::CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation {
                     subject,
                     grant,
                     binding: record.binding,
                 })
             }
-            None => SessionEvent::CachePhaseSecret(PhaseSecretObservation {
-                subject,
-                binding: record.binding,
-            }),
+            PhaseMaterialSource::Current => {
+                SessionEvent::CachePhaseSecret(PhaseSecretObservation {
+                    subject,
+                    binding: record.binding,
+                })
+            }
+            PhaseMaterialSource::Policy(policy) => {
+                SessionEvent::CachePhaseMaterial(PhaseMaterialObservation {
+                    subject,
+                    policy,
+                    binding: record.binding,
+                })
+            }
         };
         self.persist_event(event, vec![write], entropy)?;
         Ok(status)

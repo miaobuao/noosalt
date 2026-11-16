@@ -295,6 +295,56 @@ impl Kernel {
         Ok(source)
     }
 
+    /// Receive an original distribution from an explicit live selected ancestor.
+    /// This does not grant historical reads or complete that policy's seals.
+    pub fn phase_material_evidence_at(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+    ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
+        self.check_caller(caller)?;
+        let source = self.phase_material_source_at(caller.subject, domain, policy)?;
+        Ok(PhaseMaterialEvidence {
+            binding: source.binding(),
+            recipient: recipient(&self.current_subject(caller.subject)?),
+            envelope: envelope_for(&source.distribution.envelopes, caller.subject)?,
+        })
+    }
+
+    /// Replay the exact source at its original observation frontier, not today's
+    /// head and not a scan for any distribution with matching material bytes.
+    pub fn check_phase_material_observation_at(
+        &self,
+        subject: Subject,
+        policy: DomainControlId,
+        binding: &PhaseSecretBinding,
+    ) -> Result<(), RuleError> {
+        if self
+            .phase_material_source_at(subject, binding.context.domain, policy)?
+            .binding()
+            != binding
+        {
+            return Err(RuleError::WrongScope);
+        }
+        Ok(())
+    }
+
+    fn phase_material_source_at(
+        &self,
+        subject: Subject,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        self.current_subject(subject)?;
+        let source = self
+            .authority(domain)?
+            .material_key_source_at(subject.user, policy)?;
+        self.require_current_recipients(&source.distribution.plan)?;
+        envelope_for(&source.distribution.envelopes, subject)?;
+        Ok(source)
+    }
+
     pub fn open_domain_index_handle(
         &self,
         caller: &Caller,

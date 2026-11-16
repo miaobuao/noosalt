@@ -5,12 +5,12 @@ export { encodeTraces } from '../seal/trace-graph.mjs';
 export const scenarioCount = 16;
 export const actions = ['initial', 'retain-b', 'advance', 'cache-material', 'finish-first',
   'finish-second', 'open', 'fact', 'history', 'fragment', 'disturb', 'unlock', 'secret', 'intake',
-  'current-material'];
+  'current-material', 'ancestor-material'];
 
 export function parseGraph(text) {
   return parseActionGraph(text, ['RetainB', 'Advance', 'CacheMaterial', 'FinishFirst',
     'FinishSecond', 'Open', 'Fact', 'History', 'Fragment', 'Disturb', 'Unlock', 'Secret', 'Intake',
-    'CurrentMaterial'],
+    'CurrentMaterial', 'AncestorMaterial'],
   'resource-read');
 }
 
@@ -67,6 +67,12 @@ export function checkCoverage(traces) {
     currentMaterialDoesNotSurviveMissingDistribution: outcome(3, 14, 0, 0, (o) => o[0] === 2 && o[3] === 1),
     cachedCurrentMaterialDoesNotBypassRecipientChanges: [14, 15].every((scenario) =>
       outcome(scenario, 14, 0, 0, (o) => o[4] === 1 && o[3] === 1)),
+    ancestorMaterialAfterHeadDistributionCleared: outcome(3, 15, 0, 1, (o) => o[0] === 2 && o[2] === 0),
+    ancestorMaterialDoesNotRestoreOutput: outcome(3, 12, 0, 0, (o) => o[0] === 2 && o[3] === 1),
+    ancestorMaterialDoesNotAdmitRejoinedMember: outcome(12, 15, 0, 1, (o, to) =>
+      o[4] === 1 && to[5] === 0 && to[3] === 1),
+    cachedAncestorMaterialStillChecksSourceAndRecipients: [6, 7, 8, 9, 14, 15].every((scenario) =>
+      outcome(scenario, 15, 0, 0, (o) => o[4] === 1 && o[3] === 1)),
     intakeRequiresAdmittedMember: outcome(2, 13, 0, 0, (o) => o[2] === 0),
     intakeCanPreserveClosedCandidate: outcome(3, 13, 0, 3, (o) => o[0] === 2),
     completedSourceGrantAuthorizesIntake: outcome(1, 13, 0, 3, (o) => o[2] === 1),
