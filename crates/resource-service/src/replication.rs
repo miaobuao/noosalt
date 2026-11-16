@@ -11,6 +11,7 @@ use crate::{IntentError, ResourceSession};
 
 mod body;
 pub use body::{ReplicaBodyStep, ReplicaBodyStream};
+mod causal;
 mod demands;
 pub(crate) use demands::BodyDemands;
 pub use demands::{ReplicaBodyTransfer, ReplicaBodyWait};

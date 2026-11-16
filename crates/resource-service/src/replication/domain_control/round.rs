@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use resource_core::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use resource_core::replication::{AuthenticatedConnection, ReplicaDomainControlResponse};
@@ -13,6 +13,8 @@ use resource_types::replication::ReplicaDomainControlRequest;
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
 use crate::{IntentError, ResourceSession};
+
+use super::super::causal::CausalStaging;
 
 /// Before ReplicaDomainControlResponse::Head arrives, captures local
 /// qualification and expected genesis anchor without mutating Kernel.
@@ -40,30 +42,6 @@ impl DomainControlDiscovery {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Frame {
-    Visit(DomainControlId),
-    Finish(DomainControlId),
-}
-
-#[derive(Clone)]
-enum StagedEntry {
-    Active {
-        canonical: Vec<u8>,
-        parents: Vec<DomainControlId>,
-        transition: ControlTransition,
-    },
-    Ready(Vec<u8>),
-}
-
-impl StagedEntry {
-    fn canonical(&self) -> &[u8] {
-        match self {
-            Self::Active { canonical, .. } | Self::Ready(canonical) => canonical,
-        }
-    }
-}
-
 /// Two-phase causal domain-control reconciliation round. Phase 1 fetches
 /// missing domain ancestors, runs domain-level provenance checks, surfaces any
 /// missing participant UserControlId dependencies, and simulates empty-seal
@@ -76,8 +54,7 @@ impl StagedEntry {
 #[must_use = "advance or drop this domain-control reconciliation round"]
 pub struct ReplicaDomainControlRound {
     intake: ReplicaDomainControlIntake,
-    stack: Vec<Frame>,
-    staged: BTreeMap<DomainControlId, StagedEntry>,
+    staging: CausalStaging<DomainControlId, ControlTransition>,
     staged_order: Vec<(DomainControlId, ControlTransition)>,
     preview_index: usize,
     pending_commits: VecDeque<(DomainControlId, ControlTransition)>,
@@ -242,11 +219,7 @@ impl<R: Repository> ResourceSession<R> {
             if self.has_retained_domain_control(domain, expected) {
                 return Ok(ReplicaDomainControlRoundInput::Retained);
             }
-            if round
-                .staged
-                .get(&expected)
-                .is_some_and(|entry| entry.canonical() == canonical.as_slice())
-            {
+            if round.staging.matches(expected, &canonical) {
                 return Ok(ReplicaDomainControlRoundInput::Staged);
             }
             return Err(RuleError::WrongScope.into());
@@ -254,80 +227,22 @@ impl<R: Repository> ResourceSession<R> {
 
         let (canonical, parents, transition) =
             self.precheck_domain_original(round, expected, &input, false)?;
-        if parents.iter().any(|parent| {
-            *parent == expected
-                || matches!(round.staged.get(parent), Some(StagedEntry::Active { .. }))
-        }) {
-            return Err(RuleError::InvalidChange.into());
-        }
-
-        let mut stack = round.stack.clone();
-        let mut staged = round.staged.clone();
-        let mut staged_order = round.staged_order.clone();
         let bootstrap_anchor = if matches!(transition, ControlTransition::CreateDomain(_)) {
             Some(expected)
         } else {
             round.bootstrap_anchor
         };
-        let missing_parents: Vec<_> = parents
-            .iter()
-            .copied()
-            .filter(|parent| {
-                !self.has_retained_domain_control(domain, *parent)
-                    && !round.intake.preview_has_control(*parent)
-                    && !matches!(staged.get(parent), Some(StagedEntry::Ready(_)))
-            })
-            .collect();
-        staged.insert(
+        let plan = round.staging.prepare(
             expected,
-            StagedEntry::Active {
-                canonical,
-                parents,
-                transition,
+            canonical,
+            parents,
+            transition,
+            |id| {
+                self.has_retained_domain_control(domain, id) || round.intake.preview_has_control(id)
             },
-        );
-        stack.push(Frame::Finish(expected));
-        for parent in missing_parents.into_iter().rev() {
-            stack.push(Frame::Visit(parent));
-        }
-
-        loop {
-            match stack.last().copied() {
-                Some(Frame::Finish(id)) => {
-                    stack.pop();
-                    let Some(StagedEntry::Active {
-                        canonical,
-                        parents,
-                        transition,
-                    }) = staged.get(&id).cloned()
-                    else {
-                        return Err(IntentError::InvalidSessionState);
-                    };
-                    for parent in parents {
-                        if !self.has_retained_domain_control(domain, parent)
-                            && !round.intake.preview_has_control(parent)
-                            && !matches!(staged.get(&parent), Some(StagedEntry::Ready(_)))
-                        {
-                            return Err(RuleError::MissingControl(parent.object_id()).into());
-                        }
-                    }
-                    staged.insert(id, StagedEntry::Ready(canonical));
-                    staged_order.push((id, transition));
-                }
-                Some(Frame::Visit(id))
-                    if self.has_retained_domain_control(domain, id)
-                        || round.intake.preview_has_control(id)
-                        || matches!(staged.get(&id), Some(StagedEntry::Ready(_))) =>
-                {
-                    stack.pop();
-                }
-                _ => break,
-            }
-        }
-
-        round.stack = stack;
-        round.staged = staged;
-        round.staged_order = staged_order;
+            DomainControlId::object_id,
+        )?;
+        round.staged_order.extend(round.staging.commit(plan));
         round.bootstrap_anchor = bootstrap_anchor;
         round.requested = None;
         Ok(ReplicaDomainControlRoundInput::Staged)
@@ -364,23 +279,13 @@ impl<R: Repository> ResourceSession<R> {
         }
 
         let domain = round.domain();
-        while let Some(frame) = round.stack.pop() {
-            match frame {
-                Frame::Visit(id) => {
-                    if self.has_retained_domain_control(domain, id)
-                        || matches!(round.staged.get(&id), Some(StagedEntry::Ready(_)))
-                    {
-                        continue;
-                    }
-                    if matches!(round.staged.get(&id), Some(StagedEntry::Active { .. })) {
-                        return Err(RuleError::InvalidChange.into());
-                    }
-                    round.requested = Some(id);
-                    round.requested_ids.insert(id);
-                    return Ok(ReplicaDomainControlStep::Fetch(id));
-                }
-                Frame::Finish(_) => return Err(IntentError::InvalidSessionState),
-            }
+        if let Some(id) = round
+            .staging
+            .next_missing(|id| self.has_retained_domain_control(domain, id))?
+        {
+            round.requested = Some(id);
+            round.requested_ids.insert(id);
+            return Ok(ReplicaDomainControlStep::Fetch(id));
         }
 
         if round.commit_queue.is_empty() && !round.staged_order.is_empty() {
@@ -523,11 +428,10 @@ impl<R: Repository> ResourceSession<R> {
 }
 
 impl ReplicaDomainControlRound {
-    fn new(intake: ReplicaDomainControlIntake, stack: Vec<Frame>) -> Self {
+    fn new(intake: ReplicaDomainControlIntake, seeds: Vec<DomainControlId>) -> Self {
         Self {
             intake,
-            stack,
-            staged: BTreeMap::new(),
+            staging: CausalStaging::new(seeds),
             staged_order: Vec::new(),
             preview_index: 0,
             pending_commits: VecDeque::new(),
@@ -544,13 +448,12 @@ fn seed_stack(
     session: &ResourceSession<impl Repository>,
     domain: AccessDomainId,
     seeds: &CanonicalSet<DomainControlId>,
-) -> Vec<Frame> {
+) -> Vec<DomainControlId> {
     seeds
         .as_slice()
         .iter()
         .rev()
         .copied()
         .filter(|id| !session.has_retained_domain_control(domain, *id))
-        .map(Frame::Visit)
         .collect()
 }

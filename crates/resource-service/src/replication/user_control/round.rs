@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 
 use resource_core::identity::{DeviceChanges, Identity, UserGenesis, UserRecovery};
 use resource_core::replication::{
@@ -21,6 +21,8 @@ use resource_types::{
 };
 
 use crate::{IntentError, ResourceSession};
+
+use super::super::causal::CausalStaging;
 
 /// Before RecoveryUserControlResponse::Heads arrives, captures local recovery
 /// qualification (including UserSetupConflict checks) without mutating Kernel.
@@ -70,30 +72,6 @@ impl DomainUserControlDiscovery {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Frame {
-    Visit(UserControlId),
-    Finish(UserControlId),
-}
-
-#[derive(Clone)]
-enum StagedEntry {
-    Active {
-        canonical: Vec<u8>,
-        parents: Vec<UserControlId>,
-        transition: ControlTransition,
-    },
-    Ready(Vec<u8>),
-}
-
-impl StagedEntry {
-    fn canonical(&self) -> &[u8] {
-        match self {
-            Self::Active { canonical, .. } | Self::Ready(canonical) => canonical,
-        }
-    }
-}
-
 /// Two-phase causal own-user reconciliation round. Phase 1 stages missing
 /// ancestors without mutating Kernel; Phase 2 commits in topological order.
 ///
@@ -104,8 +82,7 @@ impl StagedEntry {
 #[must_use = "advance or drop this user-control reconciliation round"]
 pub struct ReplicaUserControlRound {
     intake: ReplicaUserControlIntake,
-    stack: Vec<Frame>,
-    staged: BTreeMap<UserControlId, StagedEntry>,
+    staging: CausalStaging<UserControlId, ControlTransition>,
     commit_queue: VecDeque<(UserControlId, ControlTransition)>,
     requested: Option<UserControlId>,
     requested_ids: BTreeSet<UserControlId>,
@@ -585,11 +562,7 @@ impl<R: Repository> ResourceSession<R> {
             if self.has_retained_user_control(user, expected) {
                 return Ok(ReplicaUserControlRoundInput::Retained);
             }
-            if round
-                .staged
-                .get(&expected)
-                .is_some_and(|entry| entry.canonical() == canonical.as_slice())
-            {
+            if round.staging.matches(expected, &canonical) {
                 return Ok(ReplicaUserControlRoundInput::Staged);
             }
             return Err(RuleError::WrongScope.into());
@@ -597,85 +570,24 @@ impl<R: Repository> ResourceSession<R> {
 
         let (canonical, parents, transition) =
             self.precheck_original(round, expected, &input, false)?;
-        if parents.iter().any(|parent| {
-            *parent == expected
-                || matches!(round.staged.get(parent), Some(StagedEntry::Active { .. }))
-        }) {
-            return Err(RuleError::InvalidChange.into());
-        }
-
-        let mut stack = round.stack.clone();
-        let mut staged = round.staged.clone();
-        let mut commit_queue = round.commit_queue.clone();
         let bootstrap_anchor = if matches!(transition, ControlTransition::InitializeUser { .. }) {
             Some(expected)
         } else {
             round.bootstrap_anchor
         };
-        let mut newly_ready = Vec::new();
-        let missing_parents: Vec<_> = parents
-            .iter()
-            .copied()
-            .filter(|parent| {
-                !self.has_retained_user_control(user, *parent)
-                    && !round.intake.preview_has_control(*parent)
-                    && !matches!(staged.get(parent), Some(StagedEntry::Ready(_)))
-            })
-            .collect();
-        staged.insert(
+        let plan = round.staging.prepare(
             expected,
-            StagedEntry::Active {
-                canonical,
-                parents,
-                transition,
-            },
-        );
-        stack.push(Frame::Finish(expected));
-        for parent in missing_parents.into_iter().rev() {
-            stack.push(Frame::Visit(parent));
-        }
-
-        loop {
-            match stack.last().copied() {
-                Some(Frame::Finish(id)) => {
-                    stack.pop();
-                    let Some(StagedEntry::Active {
-                        canonical,
-                        parents,
-                        transition,
-                    }) = staged.get(&id).cloned()
-                    else {
-                        return Err(IntentError::InvalidSessionState);
-                    };
-                    for parent in parents {
-                        if !self.has_retained_user_control(user, parent)
-                            && !round.intake.preview_has_control(parent)
-                            && !matches!(staged.get(&parent), Some(StagedEntry::Ready(_)))
-                        {
-                            return Err(RuleError::MissingControl(parent.object_id()).into());
-                        }
-                    }
-                    staged.insert(id, StagedEntry::Ready(canonical));
-                    newly_ready.push(transition.clone());
-                    commit_queue.push_back((id, transition));
-                }
-                Some(Frame::Visit(id))
-                    if self.has_retained_user_control(user, id)
-                        || round.intake.preview_has_control(id)
-                        || matches!(staged.get(&id), Some(StagedEntry::Ready(_))) =>
-                {
-                    stack.pop();
-                }
-                _ => break,
-            }
-        }
-
+            canonical,
+            parents,
+            transition,
+            |id| self.has_retained_user_control(user, id) || round.intake.preview_has_control(id),
+            UserControlId::object_id,
+        )?;
+        let newly_ready: Vec<_> = round.staging.transitions(&plan).cloned().collect();
         if !newly_ready.is_empty() {
             round.intake.try_preview_chain(&newly_ready)?;
         }
-        round.stack = stack;
-        round.staged = staged;
-        round.commit_queue = commit_queue;
+        round.commit_queue.extend(round.staging.commit(plan));
         round.bootstrap_anchor = bootstrap_anchor;
         round.requested = None;
         Ok(ReplicaUserControlRoundInput::Staged)
@@ -693,24 +605,15 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(ReplicaUserControlStep::Fetch(id));
         }
         let user = round.user();
-        while let Some(frame) = round.stack.pop() {
-            match frame {
-                Frame::Visit(id) => {
-                    if self.has_retained_user_control(user, id)
-                        || matches!(round.staged.get(&id), Some(StagedEntry::Ready(_)))
-                    {
-                        continue;
-                    }
-                    if matches!(round.staged.get(&id), Some(StagedEntry::Active { .. })) {
-                        return Err(RuleError::InvalidChange.into());
-                    }
-                    round.requested = Some(id);
-                    round.requested_ids.insert(id);
-                    return Ok(ReplicaUserControlStep::Fetch(id));
-                }
-                Frame::Finish(_) => return Err(IntentError::InvalidSessionState),
-            }
+        if let Some(id) = round
+            .staging
+            .next_missing(|id| self.has_retained_user_control(user, id))?
+        {
+            round.requested = Some(id);
+            round.requested_ids.insert(id);
+            return Ok(ReplicaUserControlStep::Fetch(id));
         }
+
         let Some((id, transition)) = round.commit_queue.front().cloned() else {
             return Ok(ReplicaUserControlStep::Complete);
         };
@@ -733,11 +636,10 @@ impl<R: Repository> ResourceSession<R> {
 }
 
 impl ReplicaUserControlRound {
-    fn new(intake: ReplicaUserControlIntake, stack: Vec<Frame>) -> Self {
+    fn new(intake: ReplicaUserControlIntake, seeds: Vec<UserControlId>) -> Self {
         Self {
             intake,
-            stack,
-            staged: BTreeMap::new(),
+            staging: CausalStaging::new(seeds),
             commit_queue: VecDeque::new(),
             requested: None,
             requested_ids: BTreeSet::new(),
@@ -750,13 +652,12 @@ fn seed_stack(
     session: &ResourceSession<impl Repository>,
     user: UserId,
     seeds: &CanonicalSet<UserControlId>,
-) -> Vec<Frame> {
+) -> Vec<UserControlId> {
     seeds
         .as_slice()
         .iter()
         .rev()
         .copied()
         .filter(|id| !session.has_retained_user_control(user, *id))
-        .map(Frame::Visit)
         .collect()
 }
