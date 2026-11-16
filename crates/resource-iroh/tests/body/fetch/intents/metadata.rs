@@ -8,6 +8,10 @@ use super::*;
 #[path = "metadata/invalidated.rs"]
 mod invalidated;
 
+#[cfg(unix)]
+#[path = "metadata/persistence.rs"]
+mod persistence;
+
 async fn open_metadata<'c>(
     links: [&'c DeviceConnection; 2],
     sender: &Session,

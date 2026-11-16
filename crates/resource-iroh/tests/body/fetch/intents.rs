@@ -17,13 +17,13 @@ mod sources;
 
 const FETCH: FileFetchId = FileFetchId::from_bytes([0x91; 32]);
 
-fn local(receiver: &Session, actor: &Actor) -> LocalWorkHandle {
+fn local(receiver: &ResourceSession<impl Repository>, actor: &Actor) -> LocalWorkHandle {
     let kernel = receiver.kernel().unwrap();
     kernel.open_local_work(&actor.caller(kernel)).unwrap()
 }
 
 fn request(
-    receiver: &mut Session,
+    receiver: &mut ResourceSession<impl Repository>,
     handle: &LocalWorkHandle,
     id: FileFetchId,
     scope: &ReplicaBodyScope,
