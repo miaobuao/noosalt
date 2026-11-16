@@ -61,3 +61,6 @@ mod output;
 mod transfer;
 #[path = "resource_seal/wire.rs"]
 mod wire;
+
+#[path = "resource_seal/fetch.rs"]
+mod fetch;

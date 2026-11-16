@@ -55,8 +55,8 @@ pub use recovery::{
     RecoveryVerifierHandshake,
 };
 pub use resource_seal::{
-    ResourceSealClient, ResourceSealIncoming, ResourceSealOpening, ResourceSealReply,
-    ResourceSealRequest,
+    ResourceSealClient, ResourceSealFetch, ResourceSealFetchProgress, ResourceSealIncoming,
+    ResourceSealOpening, ResourceSealReply, ResourceSealRequest,
 };
 pub use sources::DeviceSourceQueue;
 pub use streams::{ReplicaIncoming, ReplicaStream};

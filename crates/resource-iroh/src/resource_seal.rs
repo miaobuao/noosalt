@@ -12,6 +12,9 @@ use crate::framing::{FrameWrite, read_frame};
 use crate::streams::{Channel, ConnectionOwner};
 use crate::{DeviceConnection, TransportError};
 
+mod fetch;
+pub use fetch::{ResourceSealFetch, ResourceSealFetchProgress};
+
 /// One exact query and a local receive budget, without a resource qualification.
 #[must_use]
 pub struct ResourceSealOpening<'c> {
