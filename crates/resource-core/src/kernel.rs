@@ -39,7 +39,8 @@ pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, PendingDeviceSession,
     RecoverySession, RecoverySessionInvalidated, RecoverySessionStart, ReplicaCandidateStatus,
     ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
-    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView,
+    ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
+    ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
 };
 use scopes::{IdentityRevision, ScopeDependencies};
 
@@ -90,6 +91,7 @@ pub struct Kernel {
     lock_generation: u64,
     locked: bool,
     lifetime: Lifetime,
+    user_bootstrap: Lifetime,
 }
 
 impl Kernel {
@@ -108,6 +110,7 @@ impl Kernel {
             lock_generation: 0,
             locked: false,
             lifetime: Lifetime::default(),
+            user_bootstrap: Lifetime::default(),
         })
     }
 
@@ -117,6 +120,7 @@ impl Kernel {
         }
         let user = identity.user();
         self.identities.insert(user, identity);
+        self.user_bootstrap = Lifetime::default();
         self.scope_dependencies.invalidate(user);
         self.refresh_management_barriers(user)?;
         Ok(())

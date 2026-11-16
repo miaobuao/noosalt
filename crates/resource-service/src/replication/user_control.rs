@@ -1,3 +1,9 @@
+mod round;
+pub use round::{
+    RecoveryUserControlDiscovery, ReplicaUserControlRound, ReplicaUserControlRoundInput,
+    ReplicaUserControlStep,
+};
+
 use resource_core::replication::{AuthenticatedConnection, ReplicaUserControlResponse};
 use resource_core::repository::Repository;
 use resource_core::{ControlTransition, DeviceSession, RuleError};

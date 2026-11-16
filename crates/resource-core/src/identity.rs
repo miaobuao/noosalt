@@ -343,11 +343,81 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub fn initialize(
+    /// Validate only signed root genesis bindings without mutating any kernel
+    /// or granting local device keys, caller, or onboarding completion.
+    pub fn precheck_genesis(
         genesis: &UserGenesis,
         expected_user: UserId,
         expected_profile: IdentityProfileId,
-    ) -> Result<Self, RuleError> {
+        expected_recovery_public_key: RecoveryPublicKey,
+    ) -> Result<(), RuleError> {
+        if genesis.recovery_public_key != expected_recovery_public_key {
+            return Err(RuleError::WrongScope);
+        }
+        Self::check_genesis(genesis, expected_user, expected_profile)
+    }
+
+    /// Stateless structural and requester-signature precheck for a queued
+    /// control transition before missing predecessors arrive. Does not verify
+    /// management counter-signatures or historical membership.
+    pub fn precheck_control(
+        record: &ControlRecord<DeviceChanges>,
+        expected_user: UserId,
+    ) -> Result<(), RuleError> {
+        let request = &record.request.body;
+        if request.scope != ControlScope::User(expected_user) {
+            return Err(RuleError::WrongScope);
+        }
+        if request.requester.subject.user != expected_user
+            || record.host.subject.user != expected_user
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        if request.requester.control != request.predecessor
+            || record.host.control != request.predecessor
+        {
+            return Err(RuleError::WrongScope);
+        }
+        record.request.verify()?;
+        check_device_changes_shape(expected_user, &request.action, false, None)
+    }
+
+    /// Stateless structural and root-signature precheck for a queued recovery
+    /// transition before forked predecessors arrive.
+    pub fn precheck_recovery(
+        recovery: &UserRecovery,
+        expected_user: UserId,
+    ) -> Result<(), RuleError> {
+        if recovery.user != expected_user {
+            return Err(RuleError::WrongSubject);
+        }
+        verify_ed25519_signature(
+            expected_user.as_bytes(),
+            SigningDomain::UserRecovery,
+            &recovery.body_bytes(),
+            &recovery.signature,
+        )?;
+        if recovery.parents.as_slice().is_empty()
+            || !recovery.parents.as_slice().contains(&recovery.selected)
+        {
+            return Err(RuleError::InvalidChange);
+        }
+        let manager = recovery
+            .changes
+            .next_manager
+            .as_ref()
+            .ok_or(RuleError::InvalidChange)?;
+        if manager.term == 0 {
+            return Err(RuleError::WrongTerm);
+        }
+        check_device_changes_shape(expected_user, &recovery.changes, true, None)
+    }
+
+    fn check_genesis(
+        genesis: &UserGenesis,
+        expected_user: UserId,
+        expected_profile: IdentityProfileId,
+    ) -> Result<(), RuleError> {
         if genesis.user != expected_user || genesis.profile != expected_profile {
             return Err(RuleError::WrongScope);
         }
@@ -364,6 +434,25 @@ impl Identity {
         if genesis.manager.host != genesis.device.subject {
             return Err(RuleError::WrongSubject);
         }
+        Ok(())
+    }
+
+    pub(crate) fn clone_snapshot(&self) -> Self {
+        Self {
+            user: self.user,
+            profile: self.profile,
+            recovery_public_key: self.recovery_public_key,
+            journal: self.journal.clone_snapshot(),
+            retired: self.retired.clone(),
+        }
+    }
+
+    pub fn initialize(
+        genesis: &UserGenesis,
+        expected_user: UserId,
+        expected_profile: IdentityProfileId,
+    ) -> Result<Self, RuleError> {
+        Self::check_genesis(genesis, expected_user, expected_profile)?;
         let state = UserState {
             devices: BTreeMap::from([(genesis.device.subject.device, genesis.device.clone())]),
             retired: BTreeSet::new(),
@@ -620,22 +709,9 @@ impl Identity {
         changes: &DeviceChanges,
         term: u64,
     ) -> Result<UserState, RuleError> {
-        if changes.enroll.is_empty()
-            && changes.retire.as_slice().is_empty()
-            && changes.next_manager.is_none()
-        {
-            return Err(RuleError::InvalidChange);
-        }
-        if changes
-            .enroll
-            .windows(2)
-            .any(|pair| pair[0].subject.device >= pair[1].subject.device)
-        {
-            return Err(RuleError::DuplicateDevice);
-        }
+        check_device_changes_shape(self.user, changes, false, Some(term))?;
         let mut state = previous.clone();
         for registration in &changes.enroll {
-            registration.verify(self.user)?;
             if state
                 .devices
                 .insert(registration.subject.device, registration.clone())
@@ -649,11 +725,12 @@ impl Identity {
                 return Err(RuleError::InvalidChange);
             }
         }
+        if let Some(manager) = &changes.next_manager
+            && !state.management_keys.insert(manager.public_key)
+        {
+            return Err(RuleError::InvalidChange);
+        }
         if let Some(manager) = &changes.next_manager {
-            manager.verify(ControlScope::User(self.user), term)?;
-            if !state.management_keys.insert(manager.public_key) {
-                return Err(RuleError::InvalidChange);
-            }
             state.manager = manager.clone();
         }
         if state.manager.host.user != self.user
@@ -664,4 +741,48 @@ impl Identity {
         }
         Ok(state)
     }
+}
+
+fn check_device_changes_shape(
+    user: UserId,
+    changes: &DeviceChanges,
+    require_next_manager: bool,
+    expected_term: Option<u64>,
+) -> Result<(), RuleError> {
+    if changes.enroll.is_empty()
+        && changes.retire.as_slice().is_empty()
+        && changes.next_manager.is_none()
+    {
+        return Err(RuleError::InvalidChange);
+    }
+    if changes
+        .enroll
+        .windows(2)
+        .any(|pair| pair[0].subject.device >= pair[1].subject.device)
+    {
+        return Err(RuleError::DuplicateDevice);
+    }
+    for registration in &changes.enroll {
+        registration.verify(user)?;
+        if changes
+            .retire
+            .as_slice()
+            .contains(&registration.subject.device)
+        {
+            return Err(RuleError::InvalidChange);
+        }
+    }
+    if require_next_manager && changes.next_manager.is_none() {
+        return Err(RuleError::InvalidChange);
+    }
+    if let Some(manager) = &changes.next_manager {
+        manager.verify(
+            ControlScope::User(user),
+            expected_term.unwrap_or(manager.term),
+        )?;
+        if manager.host.user != user || changes.retire.as_slice().contains(&manager.host.device) {
+            return Err(RuleError::ManagementHostUnavailable);
+        }
+    }
+    Ok(())
 }

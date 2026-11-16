@@ -11,6 +11,9 @@ mod conformance;
 mod intake;
 #[path = "control_evidence/recovery.rs"]
 mod recovery;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "control_evidence/round_conformance.rs"]
+mod round_conformance;
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]

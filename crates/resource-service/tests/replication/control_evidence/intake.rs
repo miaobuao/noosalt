@@ -377,3 +377,338 @@ fn uncertain_control_commits_require_recovery_and_fresh_authentication() {
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn causal_round_stages_and_commits_chains_with_atomic_preview_and_session_invalidation() {
+    use resource_core::{ControlRecord, Request, SignedRequest};
+    use resource_service::{ReplicaUserControlRoundInput, ReplicaUserControlStep};
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let audit = Audit::default();
+    let (source, _) = setup(&[&alice, &bob]);
+    let (mut receiver, _) = setup_repository(
+        AuditedRepository {
+            inner: TestRepository::default(),
+            audit: audit.clone(),
+        },
+        &[&alice, &bob],
+        0xf0,
+    );
+    let c1 = enrollment(&bob, bob.genesis.id(), 0x60);
+    let id_c1 = UserControlId::from_object_id(c1.object_id());
+    let c2 = enrollment(&bob, id_c1, 0x61);
+    let id_c2 = UserControlId::from_object_id(c2.object_id());
+
+    // Build c2_bad_term: c2-like child of c1 with bogus term=99 so stateless
+    // precheck passes on c2_bad_term alone, then fails atomically when c1 arrives.
+    let bad_device = DeviceSigningKey::generate(&mut Entropy(0x62)).unwrap();
+    let bad_req = Request {
+        scope: ControlScope::User(bob.subject.user),
+        predecessor: id_c1,
+        term: 99,
+        requester: DeviceRef {
+            subject: bob.subject,
+            control: id_c1,
+        },
+        nonce: IntentNonce::from_bytes([0x63; 32]),
+        action: DeviceChanges {
+            enroll: vec![
+                DeviceRegistration::sign(
+                    bob.subject.user,
+                    EndpointId::from_bytes([0x64; 32]),
+                    [0x65; 32],
+                    &bad_device,
+                )
+                .unwrap(),
+            ],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+    };
+    let bad_signed = SignedRequest::sign(bad_req, &bob.device).unwrap();
+    let bad_c2 = ControlRecord::sign(
+        bad_signed,
+        DeviceRef {
+            subject: bob.subject,
+            control: id_c1,
+        },
+        &bob.manager,
+    )
+    .unwrap();
+    let id_bad_c2 = UserControlId::from_object_id(bad_c2.object_id());
+
+    let (_, incoming) = connect(
+        source.kernel().unwrap(),
+        &alice,
+        receiver.kernel().unwrap(),
+        &bob,
+    );
+    let mut bad_round = receiver
+        .begin_replica_user_control_round(
+            &incoming.1,
+            &incoming.0,
+            &CanonicalSet::new(vec![id_bad_c2]),
+        )
+        .unwrap();
+    assert_eq!(
+        receiver.advance_replica_user_control(
+            &mut bad_round,
+            &incoming.1,
+            &incoming.0,
+            &mut NoEntropy
+        ),
+        Ok(ReplicaUserControlStep::Fetch(id_bad_c2))
+    );
+    assert_eq!(
+        receiver.supply_replica_user_control(
+            &mut bad_round,
+            &incoming.1,
+            &incoming.0,
+            id_bad_c2,
+            ReplicaUserControlResponse::Control(Box::new(bad_c2)),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(
+            &mut bad_round,
+            &incoming.1,
+            &incoming.0,
+            &mut NoEntropy
+        ),
+        Ok(ReplicaUserControlStep::Fetch(id_c1))
+    );
+    // Draining [c1, bad_c2] fails preview atomically; c1 is NOT committed to Kernel.
+    assert!(
+        receiver
+            .supply_replica_user_control(
+                &mut bad_round,
+                &incoming.1,
+                &incoming.0,
+                id_c1,
+                ReplicaUserControlResponse::Control(Box::new(c1.clone())),
+            )
+            .is_err()
+    );
+    assert!(
+        !receiver
+            .kernel()
+            .unwrap()
+            .identity(bob.subject.user)
+            .unwrap()
+            .has_control(id_c1)
+    );
+    drop(bad_round);
+
+    // Dropping a Phase 1 round writes nothing to repository or kernel.
+    let commits_before = audit.commits.get();
+    let mut round = receiver
+        .begin_replica_user_control_round(&incoming.1, &incoming.0, &CanonicalSet::new(vec![id_c2]))
+        .unwrap();
+    let mut inv = Box::pin(round.invalidated());
+    assert_eq!(
+        receiver.advance_replica_user_control(&mut round, &incoming.1, &incoming.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Fetch(id_c2))
+    );
+    assert_eq!(
+        receiver.supply_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            id_c2,
+            ReplicaUserControlResponse::Control(Box::new(c2)),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(&mut round, &incoming.1, &incoming.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Fetch(id_c1))
+    );
+    assert_eq!(
+        receiver.supply_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            id_c1,
+            ReplicaUserControlResponse::Control(Box::new(c1)),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(audit.commits.get(), commits_before);
+
+    // Phase 2: c1 commit ends originating DeviceSession, yet round finishes c2 -> Complete.
+    let mut session_inv = Box::pin(incoming.1.invalidated());
+    assert_eq!(
+        receiver.advance_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            &mut Entropy(0x70)
+        ),
+        Ok(ReplicaUserControlStep::Retained(id_c1))
+    );
+    assert!(
+        std::future::Future::poll(
+            session_inv.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_ready()
+    );
+    assert_eq!(
+        receiver
+            .kernel()
+            .unwrap()
+            .check_device_session(&incoming.1, &incoming.0),
+        Err(RuleError::StaleGeneration)
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            &mut Entropy(0x71)
+        ),
+        Ok(ReplicaUserControlStep::Retained(id_c2))
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(&mut round, &incoming.1, &incoming.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Complete)
+    );
+    assert!(
+        std::future::Future::poll(
+            inv.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        )
+        .is_ready()
+    );
+    assert_eq!(
+        receiver
+            .kernel()
+            .unwrap()
+            .identity(bob.subject.user)
+            .unwrap()
+            .current_control(),
+        Ok(id_c2)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn causal_round_resumes_cleanly_across_sqlite_reopen_after_partial_phase_two_commit() {
+    use resource_repository::SqliteRepository;
+    use resource_service::ReplicaUserControlRoundInput;
+    use resource_service::ReplicaUserControlStep;
+
+    let scratch = support::durable::Scratch::new("user-control-round-sqlite");
+    let path = scratch.0.join("session.sqlite");
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (source, _) = setup(&[&alice, &bob]);
+    let (mut receiver, _) = setup_repository(
+        SqliteRepository::create(&path).unwrap(),
+        &[&alice, &bob],
+        0xf0,
+    );
+    let c1 = enrollment(&bob, bob.genesis.id(), 0x60);
+    let id_c1 = UserControlId::from_object_id(c1.object_id());
+    let c2 = enrollment(&bob, id_c1, 0x61);
+    let id_c2 = UserControlId::from_object_id(c2.object_id());
+
+    let (_, incoming) = connect(
+        source.kernel().unwrap(),
+        &alice,
+        receiver.kernel().unwrap(),
+        &bob,
+    );
+    let mut round = receiver
+        .begin_replica_user_control_round(&incoming.1, &incoming.0, &CanonicalSet::new(vec![id_c2]))
+        .unwrap();
+    assert_eq!(
+        receiver.advance_replica_user_control(&mut round, &incoming.1, &incoming.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Fetch(id_c2))
+    );
+    assert_eq!(
+        receiver.supply_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            id_c2,
+            ReplicaUserControlResponse::Control(Box::new(c2.clone())),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(&mut round, &incoming.1, &incoming.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Fetch(id_c1))
+    );
+    assert_eq!(
+        receiver.supply_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            id_c1,
+            ReplicaUserControlResponse::Control(Box::new(c1)),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(
+        receiver.advance_replica_user_control(
+            &mut round,
+            &incoming.1,
+            &incoming.0,
+            &mut Entropy(0x70)
+        ),
+        Ok(ReplicaUserControlStep::Retained(id_c1))
+    );
+    drop((round, incoming, receiver));
+
+    let mut reopened = ResourceSession::open(
+        SqliteRepository::open(&path).unwrap(),
+        STORE,
+        store_key(),
+        &mut Entropy(0x71),
+    )
+    .unwrap();
+    assert_eq!(
+        reopened
+            .kernel()
+            .unwrap()
+            .identity(bob.subject.user)
+            .unwrap()
+            .current_control(),
+        Ok(id_c1)
+    );
+    let (_, fresh) = connect(
+        source.kernel().unwrap(),
+        &alice,
+        reopened.kernel().unwrap(),
+        &bob,
+    );
+    let mut round = reopened
+        .begin_replica_user_control_round(&fresh.1, &fresh.0, &CanonicalSet::new(vec![id_c2]))
+        .unwrap();
+    assert_eq!(
+        reopened.advance_replica_user_control(&mut round, &fresh.1, &fresh.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Fetch(id_c2))
+    );
+    assert_eq!(
+        reopened.supply_replica_user_control(
+            &mut round,
+            &fresh.1,
+            &fresh.0,
+            id_c2,
+            ReplicaUserControlResponse::Control(Box::new(c2)),
+        ),
+        Ok(ReplicaUserControlRoundInput::Staged)
+    );
+    assert_eq!(
+        reopened.advance_replica_user_control(&mut round, &fresh.1, &fresh.0, &mut Entropy(0x72)),
+        Ok(ReplicaUserControlStep::Retained(id_c2))
+    );
+    assert_eq!(
+        reopened.advance_replica_user_control(&mut round, &fresh.1, &fresh.0, &mut NoEntropy),
+        Ok(ReplicaUserControlStep::Complete)
+    );
+}

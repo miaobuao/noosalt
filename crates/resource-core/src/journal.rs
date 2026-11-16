@@ -13,6 +13,7 @@ pub enum ControlStatus {
     Fork,
 }
 
+#[derive(Clone)]
 pub(crate) struct Entry<S> {
     pub state: S,
     pub parents: BTreeSet<ObjectId>,
@@ -47,6 +48,17 @@ impl<S> Journal<S> {
 
     pub fn contains(&self, id: ObjectId) -> bool {
         self.entries.contains_key(&id)
+    }
+    pub(crate) fn clone_snapshot(&self) -> Self
+    where
+        S: Clone,
+    {
+        Self {
+            entries: self.entries.clone(),
+            heads: self.heads.clone(),
+            generation: self.generation,
+            lifetime: Lifetime::default(),
+        }
     }
     pub fn heads(&self) -> &BTreeSet<ObjectId> {
         &self.heads

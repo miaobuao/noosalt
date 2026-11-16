@@ -30,6 +30,7 @@ pub use kernel::{
     PreparedKeyDistribution, ReadHandle, RecoverySession, RecoverySessionInvalidated,
     RecoverySessionStart, ReplicaCandidateStatus, ReplicaFileIntake, ReplicaFileView,
     ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor,
-    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaView, WorkDisposition,
+    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView,
+    UserControlIntakeInvalidated, WorkDisposition,
 };
 pub use resource_types::{DeviceRef, Subject};

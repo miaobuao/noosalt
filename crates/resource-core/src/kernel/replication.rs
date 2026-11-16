@@ -24,6 +24,8 @@ pub use inventory::{
 };
 mod body;
 pub use body::{ReplicaFileIntake, ReplicaFileView};
+mod user_control;
+pub use user_control::{ReplicaUserControlIntake, UserControlIntakeInvalidated};
 
 /// Current metadata output for one peer, resource and authenticated session.
 /// It neither grants source secrets nor authenticates arbitrary stored objects.
