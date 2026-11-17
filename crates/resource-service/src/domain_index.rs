@@ -36,8 +36,16 @@ impl StoredDomainIndexKey {
         store: &EncryptedStore<impl Repository>,
         binding: &DomainIndexBinding,
     ) -> Result<Option<Self>, IntentError> {
+        Self::load_with_guard(store, binding, &mut || Ok(()))
+    }
+
+    pub fn load_with_guard(
+        store: &EncryptedStore<impl Repository>,
+        binding: &DomainIndexBinding,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<Self>, IntentError> {
         let key = Self::key(store, binding)?;
-        let Some((record, stored)) = store.read::<Self>(key, PURPOSE)? else {
+        let Some((record, stored)) = store.read_with_guard::<Self>(key, PURPOSE, guard)? else {
             return Ok(None);
         };
         if record.binding != *binding || stored.revision != RecordRevision::FIRST {

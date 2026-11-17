@@ -47,9 +47,10 @@ pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, DomainControlIntakeInvalidated,
     DomainControlPreviewStep, PendingDeviceSession, RecoverySession, RecoverySessionInvalidated,
     RecoverySessionStart, ReplicaCandidateStatus, ReplicaDomainControlIntake,
-    ReplicaDomainControlView, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
-    ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
-    ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
+    ReplicaDomainControlView, ReplicaDomainSealIntake, ReplicaFileIntake, ReplicaFileView,
+    ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor,
+    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView,
+    UserControlIntakeInvalidated,
 };
 use scopes::{IdentityRevision, ScopeDependencies};
 
@@ -467,7 +468,7 @@ impl Kernel {
             .historical_device(reference)
     }
 
-    fn check_caller_local(&self, caller: &Caller) -> Result<(), RuleError> {
+    pub fn check_caller_local(&self, caller: &Caller) -> Result<(), RuleError> {
         self.check_local_session(caller.instance, caller.lock)
     }
 

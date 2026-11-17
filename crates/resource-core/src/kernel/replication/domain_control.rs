@@ -1,9 +1,13 @@
 use std::sync::{Arc, Weak};
 
-use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
+use resource_types::seal::HistorySealIndex;
+use resource_types::{
+    AccessDomainId, CanonicalSet, DomainControlId, FactId, UserControlId, UserId,
+};
 
 use super::sessions::SessionGuard;
 use super::{ReplicaInvalidated, authenticated_device};
+use crate::files::SignedResourceFact;
 use crate::kernel::reading::DomainQualification;
 use crate::replication::AuthenticatedConnection;
 use crate::{DeviceSession, Kernel, RuleError};
@@ -87,6 +91,92 @@ impl Kernel {
         self.check_replica_domain_control_view(view, connection)?;
         if !self.authority(view.domain())?.has_control(control) {
             return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
+    /// A complete seal is disclosed only for a retained, settled control.
+    pub fn check_replica_domain_seal_control(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+    ) -> Result<(), RuleError> {
+        self.check_replica_domain_control_view(view, connection)?;
+        let authority = self.authority(view.domain())?;
+        if !authority.has_control(control) || !authority.is_control_ready(control)? {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
+    /// The entire index is one disclosure: no partial membership or fact ID
+    /// may be exposed unless both endpoints can read every source.
+    pub fn check_replica_domain_seal_index(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+        index: &HistorySealIndex,
+    ) -> Result<(), RuleError> {
+        self.check_replica_domain_seal_control(view, connection, control)?;
+        if index.domain() != view.domain() {
+            return Err(RuleError::WrongScope);
+        }
+        let session = authenticated_device(&view.session)?;
+        let peer = self.check_bound_device_session(&session, connection)?;
+        let authority = self.authority(view.domain())?;
+        for (resource, facts) in index.claims() {
+            for &id in facts.as_slice() {
+                let fact = self.files.fact(id).ok_or(RuleError::NotAuthorized)?;
+                if fact.body().domain != view.domain() || fact.body().resource != *resource {
+                    return Err(RuleError::WrongScope);
+                }
+                authority.can_disclose_source(session.local().user, fact.body().policy)?;
+                authority.can_disclose_source(peer.user, fact.body().policy)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn replica_domain_seal_fact<'a>(
+        &'a self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+        index: &HistorySealIndex,
+        fact_id: FactId,
+    ) -> Result<&'a SignedResourceFact, RuleError> {
+        self.check_replica_domain_seal_index(view, connection, control, index)?;
+        if !index.facts().any(|id| id == fact_id) {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(self
+            .files
+            .fact(fact_id)
+            .ok_or(RuleError::NotAuthorized)?
+            .original())
+    }
+
+    /// Recheck prepared disclosure without reading a journal or repository.
+    pub fn check_replica_domain_seal_facts_in_memory(
+        &self,
+        view: &ReplicaDomainControlView,
+        connection: &AuthenticatedConnection,
+        control: DomainControlId,
+        facts: &[FactId],
+    ) -> Result<(), RuleError> {
+        self.check_replica_domain_seal_control(view, connection, control)?;
+        let session = authenticated_device(&view.session)?;
+        let peer = self.check_bound_device_session(&session, connection)?;
+        let authority = self.authority(view.domain())?;
+        for &id in facts {
+            let fact = self.files.fact(id).ok_or(RuleError::NotAuthorized)?;
+            if fact.body().domain != view.domain() {
+                return Err(RuleError::WrongScope);
+            }
+            authority.can_disclose_source(session.local().user, fact.body().policy)?;
+            authority.can_disclose_source(peer.user, fact.body().policy)?;
         }
         Ok(())
     }

@@ -7,8 +7,10 @@
 mod body;
 mod connection;
 mod control_fetch;
+mod convergence;
 mod custody;
 mod domain_control;
+mod domain_seal;
 mod domain_user_control;
 mod error;
 mod file_fetch;
@@ -29,6 +31,7 @@ pub use body::{
 pub use connection::{
     ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming,
 };
+pub use convergence::{DomainConvergence, DomainConvergenceProgress};
 pub use custody::{
     CustodyCheckFetch, CustodyCheckProgress, CustodyClient, CustodyIncoming, CustodyOpening,
     CustodyReply, CustodyRequest, CustodyServer, CustodyUpload, CustodyUploadProgress,
@@ -36,6 +39,10 @@ pub use custody::{
 pub use domain_control::{
     DomainControlClient, DomainControlFetch, DomainControlFetchProgress, DomainControlIncoming,
     DomainControlOpening, DomainControlReply, DomainControlRequest, DomainControlServer,
+};
+pub use domain_seal::{
+    DomainSealClient, DomainSealFetch, DomainSealFetchProgress, DomainSealIncoming,
+    DomainSealOpening, DomainSealReply, DomainSealRequest, DomainSealServer,
 };
 pub use domain_user_control::{
     DomainUserControlClient, DomainUserControlFetch, DomainUserControlFetchProgress,

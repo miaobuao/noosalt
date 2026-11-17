@@ -22,7 +22,7 @@ use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
 use crate::protection::{ProtectionChanges, ProtectionIndex};
 use crate::replication::BodyDemands;
-use crate::store::{ClosedStore, EncryptedStore};
+use crate::store::{ClosedStore, EncryptedStore, GuardedCommitError};
 use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 
@@ -39,11 +39,15 @@ mod objects;
 mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
+mod domain_seal;
 mod protection;
 mod replication;
 mod rotation;
 mod seals;
 mod secrets;
+pub use domain_seal::{ReplicaDomainSealRound, ReplicaDomainSealRoundInput, ReplicaDomainSealStep};
+mod convergence;
+pub use convergence::DomainMaterialReconciliation;
 mod work;
 
 /// One unlocked host owns control, workflows and the repository writer. No
@@ -73,6 +77,7 @@ struct PendingTransition {
     checkpoint: SessionCheckpoint,
     writes: Vec<RecordWrite>,
     deferred: Option<DeferredWrite>,
+    replay_if_absent: bool,
 }
 
 enum DeferredWrite {
@@ -82,6 +87,12 @@ enum DeferredWrite {
         revision: RecordRevision,
         operation: Box<FileOperation>,
     },
+}
+
+pub(crate) enum ControlGuardStage {
+    Before,
+    Applied,
+    Persist,
 }
 
 impl<R: Repository> ResourceSession<R> {
@@ -257,15 +268,30 @@ impl<R: Repository> ResourceSession<R> {
         management_result: bool,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
+        self.apply_control_with_guard(transition, management_result, entropy, &mut |_, _| Ok(()))
+    }
+
+    pub(crate) fn apply_control_with_guard(
+        &mut self,
+        transition: ControlTransition,
+        management_result: bool,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel, ControlGuardStage) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
         self.check_ready()?;
+        guard(&self.kernel, ControlGuardStage::Before)?;
         let protection_user = match &transition {
             ControlTransition::InitializeUser { expected_user, .. } => Some(*expected_user),
             ControlTransition::ObserveUser(record) => Some(record.host.subject.user),
             ControlTransition::RecoverUser(recovery) => Some(recovery.user),
             _ => None,
         };
-        if let Err(error) = crate::facts::apply_control(&mut self.kernel, &self.store, &transition)
-        {
+        if let Err(error) = crate::facts::apply_control_with_guard(
+            &mut self.kernel,
+            &self.store,
+            &transition,
+            &mut |kernel| guard(kernel, ControlGuardStage::Before),
+        ) {
             self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
                 != self.frontier.checkpoint;
             if self.blocked
@@ -275,11 +301,17 @@ impl<R: Repository> ResourceSession<R> {
             }
             return Err(error);
         }
-        let result = self.persist_event_with_deferred(
+        if let Err(error) = guard(&self.kernel, ControlGuardStage::Applied) {
+            self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
+                != self.frontier.checkpoint;
+            return Err(error);
+        }
+        let result = self.persist_event_with_guard(
             SessionEvent::Control(transition),
             Vec::new(),
             management_result.then_some(DeferredWrite::ManagementResult),
             entropy,
+            &mut |kernel| guard(kernel, ControlGuardStage::Persist),
         );
         if let Some(user) = protection_user {
             self.protection_changes.changed(user);
@@ -328,6 +360,17 @@ impl<R: Repository> ResourceSession<R> {
         deferred: Option<DeferredWrite>,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
+        self.persist_event_with_guard(event, writes, deferred, entropy, &mut |_| Ok(()))
+    }
+
+    fn persist_event_with_guard(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        deferred: Option<DeferredWrite>,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
         // Resource-only commits reuse the already verified control digest;
         // they neither scan nor serialize unrelated users and domains.
         let retention = self
@@ -367,9 +410,10 @@ impl<R: Repository> ResourceSession<R> {
             checkpoint,
             writes,
             deferred,
+            replay_if_absent: true,
         });
         self.blocked = true;
-        self.persist_pending(entropy)
+        self.persist_pending_with_guard(entropy, guard)
     }
 
     pub fn finish_domain(
@@ -386,6 +430,23 @@ impl<R: Repository> ResourceSession<R> {
     }
 
     fn persist_pending(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
+        self.persist_pending_with_guard(entropy, &mut |_| Ok(()))
+    }
+
+    fn persist_pending_with_guard(
+        &mut self,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
+        macro_rules! check_before_commit {
+            () => {
+                if let Err(error) = guard(&self.kernel) {
+                    self.pending = None;
+                    return Err(error);
+                }
+            };
+        }
+        check_before_commit!();
         let pending = self
             .pending
             .as_mut()
@@ -438,24 +499,46 @@ impl<R: Repository> ResourceSession<R> {
         let frontier_key = self
             .store
             .record_key(LocalRecordPurpose::SessionFrontier, FRONTIER_LOCATOR)?;
-        let mut writes = vec![
-            self.store.prepare_write(
-                entry_key,
-                LocalRecordPurpose::SessionEntry,
-                None,
-                &entry,
-                entropy,
-            )?,
-            self.store.prepare_write(
-                frontier_key,
-                LocalRecordPurpose::SessionFrontier,
-                Some(revision),
-                &frontier,
-                entropy,
-            )?,
-        ];
+        check_before_commit!();
+        let entry_write = self.store.prepare_write(
+            entry_key,
+            LocalRecordPurpose::SessionEntry,
+            None,
+            &entry,
+            entropy,
+        );
+        check_before_commit!();
+        let entry_write = entry_write?;
+        let frontier_write = self.store.prepare_write(
+            frontier_key,
+            LocalRecordPurpose::SessionFrontier,
+            Some(revision),
+            &frontier,
+            entropy,
+        );
+        check_before_commit!();
+        let mut writes = vec![entry_write, frontier_write?];
         writes.extend(pending.writes.clone());
-        self.store.commit(writes)?;
+        check_before_commit!();
+        match self
+            .store
+            .commit_with_guard(writes, &mut || guard(&self.kernel))
+        {
+            Ok(()) => {}
+            Err(GuardedCommitError::Before(error)) => {
+                self.pending = None;
+                return Err(error);
+            }
+            Err(GuardedCommitError::Attempted { error, invalidated }) => {
+                if invalidated {
+                    self.pending
+                        .as_mut()
+                        .ok_or(IntentError::InvalidSessionState)?
+                        .replay_if_absent = false;
+                }
+                return Err(error);
+            }
+        }
         self.user_setup
             .observe_local_initialization(&entry, &self.store)?;
         self.control_evidence.observe(count, entry_id, &entry.event);
@@ -542,7 +625,7 @@ impl<R: Repository> ResourceSession<R> {
         if let Some(pending) = &self.pending {
             let entry =
                 SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
-            if pending.deferred.is_none()
+            if (pending.deferred.is_none()
                 && frontier.count
                     == self
                         .frontier
@@ -550,7 +633,8 @@ impl<R: Repository> ResourceSession<R> {
                         .checked_add(1)
                         .ok_or(RepositoryError::CounterExhausted)?
                 && frontier.tail == Some(entry.id())
-                && frontier.checkpoint == pending.checkpoint
+                && frontier.checkpoint == pending.checkpoint)
+                || (frontier == self.frontier && !pending.replay_if_absent)
             {
                 self.pending = None;
             } else if frontier == self.frontier {
@@ -611,11 +695,23 @@ impl<R: Repository> ResourceSession<R> {
         fact: &OpenedResourceFact,
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, IntentError> {
+        self.retain_opened_history_candidate_with_guard(fact, entropy, &mut |_| Ok(()))
+    }
+
+    fn retain_opened_history_candidate_with_guard(
+        &mut self,
+        fact: &OpenedResourceFact,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<FactId, IntentError> {
+        guard(&self.kernel)?;
         let id = self.kernel.retain_history_candidate(fact)?;
-        self.persist_event(
+        self.persist_event_with_guard(
             SessionEvent::RetainHistory(fact.original().clone()),
             Vec::new(),
+            None,
             entropy,
+            guard,
         )?;
         Ok(id)
     }

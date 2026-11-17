@@ -89,6 +89,34 @@ impl SelectedHistory {
 }
 
 impl Authority {
+    /// First policy carrying each distinct selected phase distribution.
+    pub fn selected_phase_key_policies(&self) -> Result<Vec<DomainControlId>, RuleError> {
+        let head = self.qualified_head()?;
+        let mut previous = None;
+        let mut policies = Vec::new();
+        for control in self.selected_chain(head.control())? {
+            let source = self.journal.get(control.object_id())?.state.keys.as_ref();
+            if let Some(source) = source
+                && !previous.is_some_and(|previous| Arc::ptr_eq(previous, source))
+            {
+                policies.push(control);
+            }
+            previous = source;
+        }
+        Ok(policies)
+    }
+
+    /// Grants on the selected live branch, whether or not their seals settled.
+    pub fn selected_history_grants(&self) -> Result<Vec<DomainControlId>, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(self
+            .history_grants
+            .keys()
+            .filter(|id| self.selected_history.contains(head.control(), **id))
+            .copied()
+            .collect())
+    }
+
     pub(crate) fn selected_chain(
         &self,
         tip: DomainControlId,

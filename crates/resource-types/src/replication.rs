@@ -9,6 +9,8 @@ pub use custody::{
 };
 mod domain_control;
 pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRequest};
+mod domain_seal;
+pub use domain_seal::ReplicaDomainSealRequest;
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;

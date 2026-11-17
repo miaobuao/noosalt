@@ -15,6 +15,8 @@ use crate::lifetime::{Invalidated, Lifetime};
 
 mod domain_control;
 pub use domain_control::ReplicaDomainControlResponse;
+mod domain_seal;
+pub use domain_seal::ReplicaDomainSealResponse;
 mod user_control;
 pub use user_control::{
     RecoveryUserControlResponse, ReplicaDomainUserControlResponse, ReplicaUserControlResponse,

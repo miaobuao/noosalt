@@ -76,6 +76,15 @@ impl<'c> DomainUserControlClient<'c> {
         session: &ResourceSession<R>,
         seeds: &CanonicalSet<UserControlId>,
     ) -> Result<DomainUserControlFetch<'c>, TransportError> {
+        let round = self.prepare_fetch(session, seeds)?;
+        Ok(self.with_round(round))
+    }
+
+    pub(crate) fn prepare_fetch<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+        seeds: &CanonicalSet<UserControlId>,
+    ) -> Result<ReplicaUserControlRound, TransportError> {
         let owner = &self.channel.owner;
         let round = session.begin_domain_user_control_round(
             owner.session(),
@@ -84,11 +93,15 @@ impl<'c> DomainUserControlClient<'c> {
             self.user,
             seeds,
         )?;
-        Ok(DomainUserControlFetch {
+        Ok(round)
+    }
+
+    pub(crate) fn with_round(self, round: ReplicaUserControlRound) -> DomainUserControlFetch<'c> {
+        DomainUserControlFetch {
             client: self,
             work: Some(Work::Round(Box::new(round))),
             phase: FetchPhase::Local,
-        })
+        }
     }
 }
 
@@ -112,9 +125,16 @@ impl<'c> DomainUserControlFetch<'c> {
                 ) => {
                     let heads = heads.clone();
                     let discovery = *slot.take().ok_or(TransportError::Finished)?;
-                    let round = session.start_domain_user_control_round(
+                    let round = match session.try_start_domain_user_control_round(
                         discovery, device, connection, domain, &heads,
-                    )?;
+                    ) {
+                        Ok(round) => round,
+                        Err(failure) => {
+                            let (error, discovery) = *failure;
+                            *slot = Some(Box::new(discovery));
+                            return Err(error.into());
+                        }
+                    };
                     self.work = Some(Work::Round(Box::new(round)));
                     self.phase = FetchPhase::Local;
                     return Ok(DomainUserControlFetchProgress::DiscoveredHeads(heads));
@@ -211,12 +231,22 @@ impl<'c> DomainUserControlFetch<'c> {
         })
     }
 
-    pub fn finish<R: Repository>(self, session: &ResourceSession<R>) -> Result<(), TransportError> {
+    pub fn finish<R: Repository>(
+        mut self,
+        session: &ResourceSession<R>,
+    ) -> Result<(), TransportError> {
+        self.finish_in_place(session)
+    }
+
+    pub(crate) fn finish_in_place<R: Repository>(
+        &mut self,
+        session: &ResourceSession<R>,
+    ) -> Result<(), TransportError> {
         self.check(session)?;
         if !self.phase.is_complete() {
             return Err(TransportError::WrongProtocol);
         }
-        self.client.finish()
+        self.client.channel.streams.finish()
     }
 
     fn check<R: Repository>(&self, session: &ResourceSession<R>) -> Result<(), TransportError> {

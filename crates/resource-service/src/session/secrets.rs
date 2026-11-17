@@ -13,6 +13,7 @@ use crate::secrets::{
 };
 use crate::{IntentError, PhaseSecretStatus};
 
+#[derive(Clone, Copy)]
 pub(super) enum PhaseMaterialSource {
     Current,
     Policy(DomainControlId),
@@ -153,12 +154,33 @@ impl<R: Repository> ResourceSession<R> {
         source: PhaseMaterialSource,
         entropy: &mut impl EntropySource,
     ) -> Result<PhaseSecretStatus, IntentError> {
-        let (_, store) = self.parts()?;
+        self.cache_received_phase_secret_with_guard(
+            subject,
+            binding,
+            secret,
+            source,
+            entropy,
+            &mut |_| Ok(()),
+        )
+    }
+
+    pub(super) fn cache_received_phase_secret_with_guard(
+        &mut self,
+        subject: Subject,
+        binding: PhaseSecretBinding,
+        secret: PhaseSecret,
+        source: PhaseMaterialSource,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&resource_core::Kernel) -> Result<(), IntentError>,
+    ) -> Result<PhaseSecretStatus, IntentError> {
+        let (kernel, store) = self.parts()?;
         let status = PhaseSecretStatus {
             binding: binding.clone(),
             revision: RecordRevision::FIRST,
         };
-        if let Some(stored) = StoredPhaseSecret::load(store, &binding)? {
+        if let Some(stored) =
+            StoredPhaseSecret::load_with_guard(store, &binding, &mut || guard(kernel))?
+        {
             if !stored.secret.same_secret(&secret) {
                 return Err(IntentError::InvalidPhaseSecret);
             }
@@ -166,7 +188,10 @@ impl<R: Repository> ResourceSession<R> {
         }
         let key = StoredPhaseSecret::key(store, &binding)?;
         let record = StoredPhaseSecret { binding, secret };
-        let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
+        guard(&self.kernel)?;
+        let write = store.prepare_write(key, PURPOSE, None, &record, entropy);
+        guard(&self.kernel)?;
+        let write = write?;
         let event = match source {
             PhaseMaterialSource::HistoryGrant(grant) => {
                 SessionEvent::CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation {
@@ -189,7 +214,7 @@ impl<R: Repository> ResourceSession<R> {
                 })
             }
         };
-        self.persist_event(event, vec![write], entropy)?;
+        self.persist_event_with_guard(event, vec![write], None, entropy, guard)?;
         Ok(status)
     }
 

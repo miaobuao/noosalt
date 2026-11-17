@@ -20,6 +20,7 @@ use resource_types::{
     recovery::RecoveryPublicKey,
 };
 
+use crate::session::ControlGuardStage;
 use crate::{IntentError, ResourceSession};
 
 use super::super::causal::CausalStaging;
@@ -130,6 +131,7 @@ enum OriginalInput {
     Unavailable,
 }
 
+#[derive(Clone, Copy)]
 enum RoundMode<'a> {
     Device(&'a DeviceSession),
     Recovery,
@@ -250,9 +252,26 @@ impl<R: Repository> ResourceSession<R> {
         domain: AccessDomainId,
         seeds: &CanonicalSet<UserControlId>,
     ) -> Result<ReplicaUserControlRound, IntentError> {
-        self.check_domain_user_control_discovery(&discovery, session, connection, domain)?;
+        self.try_start_domain_user_control_round(discovery, session, connection, domain, seeds)
+            .map_err(|failure| failure.0)
+    }
+
+    /// Keep the discovery handle when validation fails so callers can retry.
+    pub fn try_start_domain_user_control_round(
+        &self,
+        discovery: DomainUserControlDiscovery,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        domain: AccessDomainId,
+        seeds: &CanonicalSet<UserControlId>,
+    ) -> Result<ReplicaUserControlRound, Box<(IntentError, DomainUserControlDiscovery)>> {
+        if let Err(error) =
+            self.check_domain_user_control_discovery(&discovery, session, connection, domain)
+        {
+            return Err(Box::new((error, discovery)));
+        }
         if discovery.intake.is_bootstrap() && seeds.as_slice().is_empty() {
-            return Err(RuleError::InvalidChange.into());
+            return Err(Box::new((RuleError::InvalidChange.into(), discovery)));
         }
         let stack = seed_stack(self, discovery.intake.user(), seeds);
         Ok(ReplicaUserControlRound::new(discovery.intake, stack))
@@ -627,10 +646,23 @@ impl<R: Repository> ResourceSession<R> {
         {
             return Err(IntentError::UserSetupConflict);
         }
-        self.apply_control(transition, entropy)?;
+        self.apply_control_with_guard(transition, false, entropy, &mut |kernel, stage| {
+            if matches!(stage, ControlGuardStage::Applied) {
+                kernel.record_user_control_intake_commit(&mut round.intake)?;
+            }
+            match mode {
+                RoundMode::Device(session) => {
+                    kernel.check_replica_user_control_intake(&round.intake, session, connection)?
+                }
+                RoundMode::Recovery => {
+                    kernel.check_recovery_user_control_intake(&round.intake, connection)?
+                }
+                RoundMode::DomainParticipant { session, domain } => kernel
+                    .check_domain_user_control_intake(&round.intake, session, connection, domain)?,
+            }
+            Ok(())
+        })?;
         round.commit_queue.pop_front();
-        self.kernel()?
-            .record_user_control_intake_commit(&mut round.intake)?;
         Ok(ReplicaUserControlStep::Retained(id))
     }
 }

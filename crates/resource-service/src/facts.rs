@@ -26,12 +26,23 @@ pub(crate) fn open_original(
     store: &EncryptedStore<impl Repository>,
     original: &SignedResourceFact,
 ) -> Result<OpenedResourceFact, IntentError> {
+    open_original_with_guard(kernel, store, original, &mut |_| Ok(()))
+}
+
+pub(crate) fn open_original_with_guard(
+    kernel: &Kernel,
+    store: &EncryptedStore<impl Repository>,
+    original: &SignedResourceFact,
+    guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+) -> Result<OpenedResourceFact, IntentError> {
+    guard(kernel)?;
     let context = &original.encrypted.header.context;
     let evidence = kernel.historical_fact_evidence(context)?;
     let source = evidence.source();
-    let secret = StoredPhaseSecret::load(store, source)?
+    let secret = StoredPhaseSecret::load_with_guard(store, source, &mut || guard(kernel))?
         .ok_or(IntentError::UnknownPhaseSecret)?
         .secret;
+    guard(kernel)?;
     Ok(OpenedResourceFact::open(original.clone(), source, &secret)?)
 }
 
@@ -40,6 +51,16 @@ pub(crate) fn apply_control(
     store: &EncryptedStore<impl Repository>,
     transition: &ControlTransition,
 ) -> Result<(), IntentError> {
+    apply_control_with_guard(kernel, store, transition, &mut |_| Ok(()))
+}
+
+pub(crate) fn apply_control_with_guard(
+    kernel: &mut Kernel,
+    store: &EncryptedStore<impl Repository>,
+    transition: &ControlTransition,
+    guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+) -> Result<(), IntentError> {
+    guard(kernel)?;
     if let ControlTransition::FinishDomain {
         domain,
         control,
@@ -47,11 +68,17 @@ pub(crate) fn apply_control(
     } = transition
     {
         kernel.check_domain_completion_evidence(*domain, *control, facts)?;
-        // The durable closure contains originals, never decoded validation
-        // credentials. Reopen in its causal order before validating the seal.
+        // Replay may need to reopen originals not retained separately. Already
+        // retained candidates are revalidated by Kernel::apply_control.
         for original in facts {
-            kernel.retain_history_candidate(&open_original(kernel, store, original)?)?;
+            let context = &original.encrypted.header.context;
+            if !kernel.has_resource_fact(context.domain, context.resource, original.id())? {
+                let opened = open_original_with_guard(kernel, store, original, guard)?;
+                guard(kernel)?;
+                kernel.retain_history_candidate(&opened)?;
+            }
         }
     }
+    guard(kernel)?;
     Ok(kernel.apply_control(transition)?)
 }

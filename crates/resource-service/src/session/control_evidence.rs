@@ -102,7 +102,10 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<ControlEvidence, IntentError> {
         self.check_recovery_user_control(session, connection, user, control)?;
         let original = self
-            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .local_control_evidence_with_guard(
+                ControlEvidenceKey::User(user, control),
+                &mut || self.check_recovery_user_control(session, connection, user, control),
+            )?
             .ok_or(RuleError::NotAuthorized)?;
         self.check_recovery_user_control(session, connection, user, control)?;
         Ok(original)
@@ -171,7 +174,10 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<ControlEvidence, IntentError> {
         self.check_replica_user_control(session, connection, user, control)?;
         let original = self
-            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .local_control_evidence_with_guard(
+                ControlEvidenceKey::User(user, control),
+                &mut || self.check_replica_user_control(session, connection, user, control),
+            )?
             .ok_or(RuleError::NotAuthorized)?;
         self.check_replica_user_control(session, connection, user, control)?;
         Ok(original)
@@ -241,7 +247,10 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<ControlEvidence, IntentError> {
         self.check_replica_domain_control(view, connection, control)?;
         let original = self
-            .local_control_evidence(ControlEvidenceKey::Domain(view.domain(), control))?
+            .local_control_evidence_with_guard(
+                ControlEvidenceKey::Domain(view.domain(), control),
+                &mut || self.check_replica_domain_control(view, connection, control),
+            )?
             .ok_or(RuleError::NotAuthorized)?;
         self.check_replica_domain_control(view, connection, control)?;
         Ok(original)
@@ -312,7 +321,10 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<ControlEvidence, IntentError> {
         self.check_replica_domain_user_control(view, connection, user, control)?;
         let original = self
-            .local_control_evidence(ControlEvidenceKey::User(user, control))?
+            .local_control_evidence_with_guard(
+                ControlEvidenceKey::User(user, control),
+                &mut || self.check_replica_domain_user_control(view, connection, user, control),
+            )?
             .ok_or(RuleError::NotAuthorized)?;
         self.check_replica_domain_user_control(view, connection, user, control)?;
         Ok(original)
@@ -360,14 +372,24 @@ impl<R: Repository> ResourceSession<R> {
         &self,
         key: ControlEvidenceKey,
     ) -> Result<Option<ControlEvidence>, IntentError> {
+        self.local_control_evidence_with_guard(key, &mut || Ok(()))
+    }
+
+    fn local_control_evidence_with_guard(
+        &self,
+        key: ControlEvidenceKey,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<ControlEvidence>, IntentError> {
         self.check_ready()?;
         if self.locked {
             return Err(RuleError::Locked.into());
         }
+        guard()?;
         let Some(location) = self.control_evidence.get(key) else {
             return Ok(None);
         };
-        self.read_verified_control_evidence(key, location).map(Some)
+        self.read_verified_control_evidence_with_guard(key, location, guard)
+            .map(Some)
     }
 
     /// Collect the deduplicated causal and identity-frontier closure for `seeds`
@@ -424,7 +446,16 @@ impl<R: Repository> ResourceSession<R> {
         key: ControlEvidenceKey,
         location: EvidenceLocation,
     ) -> Result<ControlEvidence, IntentError> {
-        let transition = self.read_control_evidence(location)?;
+        self.read_verified_control_evidence_with_guard(key, location, &mut || Ok(()))
+    }
+
+    fn read_verified_control_evidence_with_guard(
+        &self,
+        key: ControlEvidenceKey,
+        location: EvidenceLocation,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<ControlEvidence, IntentError> {
+        let transition = self.read_control_evidence_with_guard(location, guard)?;
         if !ControlEvidenceIndex::matches(key, &transition) {
             return Err(self.store.fail_session_state());
         }
@@ -437,17 +468,20 @@ impl<R: Repository> ResourceSession<R> {
         Ok(original)
     }
 
-    pub(super) fn read_control_evidence(
+    pub(super) fn read_control_evidence_with_guard(
         &self,
         location: EvidenceLocation,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
     ) -> Result<resource_core::ControlTransition, IntentError> {
         let record_key = self.store.record_key(
             LocalRecordPurpose::SessionEntry,
             &location.sequence.to_be_bytes(),
         )?;
-        let Some((entry, record)) = self
-            .store
-            .read::<SessionEntry>(record_key, LocalRecordPurpose::SessionEntry)?
+        let Some((entry, record)) = self.store.read_with_guard::<SessionEntry>(
+            record_key,
+            LocalRecordPurpose::SessionEntry,
+            guard,
+        )?
         else {
             return Err(self.store.fail_session_state());
         };

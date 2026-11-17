@@ -8,6 +8,7 @@ use resource_types::replication::ReplicaStreamScope;
 use crate::body::BodyIncoming;
 use crate::custody::CustodyIncoming;
 use crate::domain_control::DomainControlIncoming;
+use crate::domain_seal::DomainSealIncoming;
 use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::metadata::MetadataIncoming;
@@ -107,6 +108,7 @@ pub enum ReplicaIncoming<'c> {
     Body(BodyIncoming<'c>),
     UserControl(UserControlIncoming<'c>),
     DomainControl(DomainControlIncoming<'c>),
+    DomainSeal(DomainSealIncoming<'c>),
     DomainUserControl(DomainUserControlIncoming<'c>),
     Custody(CustodyIncoming<'c>),
 }
@@ -198,6 +200,16 @@ impl<'c> ReplicaStream<'c> {
                     Channel {
                         owner: self.owner,
                         scope: ReplicaStreamScope::DomainControl(domain),
+                        streams: self.streams,
+                    },
+                    domain,
+                )))
+            }
+            ReplicaStreamScope::DomainSeal(domain) => {
+                Ok(ReplicaIncoming::DomainSeal(DomainSealIncoming::new(
+                    Channel {
+                        owner: self.owner,
+                        scope: ReplicaStreamScope::DomainSeal(domain),
                         streams: self.streams,
                     },
                     domain,

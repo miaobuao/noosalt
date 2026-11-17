@@ -216,6 +216,14 @@ fn fixture(alice: &Actor, bob: &Actor) -> Fixture {
 }
 
 fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
+    fixture_with_owner(alice, bob, sealed).0
+}
+
+fn fixture_with_owner(
+    alice: &Actor,
+    bob: &Actor,
+    sealed: bool,
+) -> (Fixture, ResourceSession<TestRepository>) {
     let (mut owner, manager) = setup(&[alice, bob]);
     let first = rotate(&mut owner, alice, &manager, 0x60);
     let policy = DomainControlId::from_object_id(first.object_id());
@@ -289,6 +297,14 @@ fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
         .issue_domain_control(&caller, request, &manager, &mut Entropy(0x73))
         .unwrap();
     let grant = DomainControlId::from_object_id(record.object_id());
+    owner
+        .finish_domain(
+            DOMAIN,
+            grant,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut Entropy(0x74),
+        )
+        .unwrap();
     let mut transitions = Vec::new();
     for record in [first, member, current, record.clone()] {
         let control = DomainControlId::from_object_id(record.object_id());
@@ -304,15 +320,18 @@ fn fixture_with_seal(alice: &Actor, bob: &Actor, sealed: bool) -> Fixture {
             facts,
         });
     }
-    Fixture {
-        transitions,
-        policy,
-        source,
-        secret,
-        candidate,
-        grant,
-        grant_record: record,
-    }
+    (
+        Fixture {
+            transitions,
+            policy,
+            source,
+            secret,
+            candidate,
+            grant,
+            grant_record: record,
+        },
+        owner,
+    )
 }
 
 fn recipient<R: Repository>(

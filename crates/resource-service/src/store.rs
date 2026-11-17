@@ -66,6 +66,14 @@ pub(crate) struct EncryptedStore<R: Repository> {
     observed: RefCell<BTreeMap<LocalRecordId, RecordObservation>>,
 }
 
+pub(crate) enum GuardedCommitError {
+    Before(IntentError),
+    Attempted {
+        error: IntentError,
+        invalidated: bool,
+    },
+}
+
 impl<R: Repository> EncryptedStore<R> {
     pub fn store_id(&self) -> LocalStoreId {
         self.store
@@ -158,8 +166,18 @@ impl<R: Repository> EncryptedStore<R> {
         key: LocalRecordId,
         purpose: LocalRecordPurpose,
     ) -> Result<Option<(T, StoredRecord)>, IntentError> {
+        self.read_with_guard(key, purpose, &mut || Ok(()))
+    }
+
+    pub fn read_with_guard<T: WireValue>(
+        &self,
+        key: LocalRecordId,
+        purpose: LocalRecordPurpose,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<(T, StoredRecord)>, IntentError> {
+        let record = self.read_record_with_guard(key, guard)?;
         let result = (|| {
-            let Some(record) = self.read_record(key)? else {
+            let Some(record) = record else {
                 return Ok(None);
             };
             let value = self.open_value(key, purpose, record.revision, &record.value)?;
@@ -174,22 +192,37 @@ impl<R: Repository> EncryptedStore<R> {
         self.record_read_result(result)
     }
 
-    fn read_record(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, IntentError> {
+    fn read_record_with_guard(
+        &self,
+        key: LocalRecordId,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<StoredRecord>, IntentError> {
         self.check_ready()?;
-        let record = self.repository.read(key)?;
-        if record.is_none() && self.observed.borrow().contains_key(&key) {
-            return Err(resource_core::repository::RepositoryError::Corrupt.into());
+        guard()?;
+        let result = self.repository.read(key);
+        let qualification = guard();
+        if result.is_err() {
+            self.recovery_required.set(true);
         }
-        Ok(record)
+        qualification?;
+        self.record_read_result((|| {
+            let record = result?;
+            if record.is_none() && self.observed.borrow().contains_key(&key) {
+                return Err(resource_core::repository::RepositoryError::Corrupt.into());
+            }
+            Ok(record)
+        })())
     }
 
-    pub fn read_private_key<K: ProtectablePrivateKey>(
+    pub fn read_private_key_with_guard<K: ProtectablePrivateKey>(
         &self,
         key: LocalRecordId,
         expected: LocalPrivateKeyId,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
     ) -> Result<Option<K>, IntentError> {
+        let record = self.read_record_with_guard(key, guard)?;
         let result = (|| {
-            let Some(record) = self.read_record(key)? else {
+            let Some(record) = record else {
                 return Ok(None);
             };
             if record.revision != RecordRevision::FIRST {
@@ -362,7 +395,20 @@ impl<R: Repository> EncryptedStore<R> {
     }
 
     pub fn commit(&mut self, writes: Vec<RecordWrite>) -> Result<(), IntentError> {
-        self.check_ready()?;
+        self.commit_with_guard(writes, &mut || Ok(()))
+            .map_err(|error| match error {
+                GuardedCommitError::Before(error) | GuardedCommitError::Attempted { error, .. } => {
+                    error
+                }
+            })
+    }
+
+    pub fn commit_with_guard(
+        &mut self,
+        writes: Vec<RecordWrite>,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<(), GuardedCommitError> {
+        self.check_ready().map_err(GuardedCommitError::Before)?;
         let observed: Vec<_> = writes
             .iter()
             .map(|write| {
@@ -372,18 +418,32 @@ impl<R: Repository> EncryptedStore<R> {
                     Self::fingerprint(&write.value),
                 ))
             })
-            .collect::<Result<_, resource_core::repository::RepositoryError>>()?;
-        if let Err(error) = self.repository.commit(&RepositoryTransaction {
+            .collect::<Result<_, resource_core::repository::RepositoryError>>()
+            .map_err(|error| GuardedCommitError::Before(error.into()))?;
+        guard().map_err(GuardedCommitError::Before)?;
+        let result = self.repository.commit(&RepositoryTransaction {
             require_empty: false,
             writes,
-        }) {
+        });
+        let qualification = guard();
+        if result.is_err() || qualification.is_err() {
             self.recovery_required.set(true);
-            return Err(error.into());
         }
+        qualification.map_err(|error| GuardedCommitError::Attempted {
+            error,
+            invalidated: true,
+        })?;
+        result.map_err(|error| GuardedCommitError::Attempted {
+            error: error.into(),
+            invalidated: false,
+        })?;
         for (key, revision, fingerprint) in observed {
             if let Err(error) = self.remember(key, revision, fingerprint, true) {
                 self.recovery_required.set(true);
-                return Err(error);
+                return Err(GuardedCommitError::Attempted {
+                    error,
+                    invalidated: false,
+                });
             }
         }
         Ok(())

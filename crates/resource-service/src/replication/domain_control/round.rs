@@ -12,6 +12,7 @@ use resource_types::codec::WireValue;
 use resource_types::replication::ReplicaDomainControlRequest;
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
+use crate::session::ControlGuardStage;
 use crate::{IntentError, ResourceSession};
 
 use super::super::causal::CausalStaging;
@@ -149,9 +150,23 @@ impl<R: Repository> ResourceSession<R> {
         connection: &AuthenticatedConnection,
         seeds: &CanonicalSet<DomainControlId>,
     ) -> Result<ReplicaDomainControlRound, IntentError> {
-        self.check_domain_control_discovery(&discovery, session, connection)?;
+        self.try_start_replica_domain_control_round(discovery, session, connection, seeds)
+            .map_err(|failure| failure.0)
+    }
+
+    /// Keep the discovery handle when validation fails so callers can retry.
+    pub fn try_start_replica_domain_control_round(
+        &self,
+        discovery: DomainControlDiscovery,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        seeds: &CanonicalSet<DomainControlId>,
+    ) -> Result<ReplicaDomainControlRound, Box<(IntentError, DomainControlDiscovery)>> {
+        if let Err(error) = self.check_domain_control_discovery(&discovery, session, connection) {
+            return Err(Box::new((error, discovery)));
+        }
         if discovery.intake.is_bootstrap() && seeds.as_slice().is_empty() {
-            return Err(RuleError::InvalidChange.into());
+            return Err(Box::new((RuleError::InvalidChange.into(), discovery)));
         }
         let stack = seed_stack(self, discovery.intake.domain(), seeds);
         Ok(ReplicaDomainControlRound::new(discovery.intake, stack))
@@ -341,10 +356,18 @@ impl<R: Repository> ResourceSession<R> {
                     round.commit_queue.pop_front();
                     return Ok(ReplicaDomainControlStep::Settled(id));
                 }
-                self.apply_control(transition, entropy)?;
+                self.apply_control_with_guard(transition, false, entropy, &mut |kernel, stage| {
+                    if matches!(stage, ControlGuardStage::Applied) {
+                        kernel.record_domain_control_intake_commit(&mut round.intake)?;
+                    }
+                    kernel.check_replica_domain_control_intake(
+                        &round.intake,
+                        session,
+                        connection,
+                    )?;
+                    Ok(())
+                })?;
                 round.commit_queue.pop_front();
-                self.kernel()?
-                    .record_domain_control_intake_commit(&mut round.intake)?;
                 Ok(ReplicaDomainControlStep::Settled(id))
             }
             _ => {
@@ -352,10 +375,18 @@ impl<R: Repository> ResourceSession<R> {
                     round.commit_queue.pop_front();
                     return Ok(ReplicaDomainControlStep::Retained(id));
                 }
-                self.apply_control(transition, entropy)?;
+                self.apply_control_with_guard(transition, false, entropy, &mut |kernel, stage| {
+                    if matches!(stage, ControlGuardStage::Applied) {
+                        kernel.record_domain_control_intake_commit(&mut round.intake)?;
+                    }
+                    kernel.check_replica_domain_control_intake(
+                        &round.intake,
+                        session,
+                        connection,
+                    )?;
+                    Ok(())
+                })?;
                 round.commit_queue.pop_front();
-                self.kernel()?
-                    .record_domain_control_intake_commit(&mut round.intake)?;
                 Ok(ReplicaDomainControlStep::Retained(id))
             }
         }

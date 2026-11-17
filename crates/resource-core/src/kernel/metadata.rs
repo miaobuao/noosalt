@@ -60,7 +60,8 @@ impl Kernel {
         Ok(id)
     }
 
-    pub(super) fn has_resource_fact(
+    /// Inspect retained metadata only; this does not grant an output right.
+    pub fn has_resource_fact(
         &self,
         domain: AccessDomainId,
         resource: ResourceId,

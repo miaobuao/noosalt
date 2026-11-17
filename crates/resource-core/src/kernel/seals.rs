@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use resource_types::seal::ResourceSealProof;
+use resource_types::seal::{HistorySeal, HistorySealIndex, ResourceSealProof};
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId};
 
 use super::Kernel;
@@ -8,6 +8,55 @@ use crate::RuleError;
 use crate::files::{SignedResourceFact, ValidatedResourceSeal, ValidatedResourceSealChain};
 
 impl Kernel {
+    /// Check exact resource claims against retained metadata, without treating
+    /// the index as accepted seal evidence.
+    pub fn missing_domain_seal_facts(
+        &self,
+        domain: AccessDomainId,
+        index: &HistorySealIndex,
+    ) -> Result<Vec<FactId>, RuleError> {
+        if index.domain() != domain {
+            return Err(RuleError::WrongScope);
+        }
+        let mut missing = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (resource, facts) in index.claims() {
+            for &id in facts.as_slice() {
+                if !seen.insert(id) {
+                    return Err(RuleError::WrongScope);
+                }
+                if !self.has_resource_fact(domain, *resource, id)? {
+                    missing.push(id);
+                }
+            }
+        }
+        Ok(missing)
+    }
+
+    /// A pending seal must lie on the current unique live selected suffix.
+    pub fn check_domain_seal_pending(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+    ) -> Result<HistorySeal, RuleError> {
+        let authority = self.authority(domain)?;
+        let head = authority.qualified_head()?;
+        if !authority
+            .seal_boundary_plan(head.control())?
+            .controls()
+            .contains(&control)
+        {
+            return Err(RuleError::ClosedPhase);
+        }
+        Ok(authority
+            .pending(control)
+            .ok_or(RuleError::ClosedPhase)?
+            .request
+            .body
+            .action
+            .seal)
+    }
+
     /// Authenticate one signed leaf and its public originals before material
     /// IO. Already retained metadata may be omitted, but every other claimed
     /// original is required, without duplicates or extras. This checks claims,

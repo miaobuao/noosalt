@@ -150,7 +150,16 @@ impl<R: Repository> ResourceSession<R> {
         &self,
         caller: &Caller,
     ) -> Result<HpkeReceivingKey, IntentError> {
+        self.local_receiving_key_with_guard(caller, &mut |_| Ok(()))
+    }
+
+    pub(super) fn local_receiving_key_with_guard(
+        &self,
+        caller: &Caller,
+        guard: &mut impl FnMut(&resource_core::Kernel) -> Result<(), IntentError>,
+    ) -> Result<HpkeReceivingKey, IntentError> {
         let (kernel, store) = self.parts()?;
+        guard(kernel)?;
         let subject = kernel.caller_subject(caller)?;
         let public = kernel
             .identity(subject.user)?
@@ -161,7 +170,7 @@ impl<R: Repository> ResourceSession<R> {
             subject,
             key: LocalPrivateKeyId::Receiving(public),
         }
-        .load(store)?
+        .load_with_guard(store, &mut || guard(kernel))?
         .ok_or(IntentError::UnknownPrivateKey)
     }
 }

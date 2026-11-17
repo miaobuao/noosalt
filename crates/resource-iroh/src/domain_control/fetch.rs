@@ -1,3 +1,4 @@
+use resource_core::DomainControlIntakeInvalidated;
 use resource_core::replication::ReplicaDomainControlResponse;
 use resource_core::repository::Repository;
 use resource_crypto::EntropySource;
@@ -69,13 +70,42 @@ impl<'c> DomainControlClient<'c> {
             self.domain,
             expected_genesis,
         )?;
+        self.begin_discovery(session, discovery)
+    }
+
+    pub(crate) fn begin_discovery<R: Repository>(
+        self,
+        session: &ResourceSession<R>,
+        discovery: DomainControlDiscovery,
+    ) -> Result<DomainControlFetch<'c>, TransportError> {
+        self.check_discovery(session, &discovery)?;
+        Ok(self.with_discovery(discovery))
+    }
+
+    pub(crate) fn check_discovery<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+        discovery: &DomainControlDiscovery,
+    ) -> Result<(), TransportError> {
+        if self.domain != discovery.domain() {
+            return Err(resource_core::RuleError::WrongScope.into());
+        }
+        let owner = &self.channel.owner;
+        session.check_domain_control_discovery(discovery, owner.session(), owner.observation())?;
+        Ok(())
+    }
+
+    pub(crate) fn with_discovery(
+        self,
+        discovery: DomainControlDiscovery,
+    ) -> DomainControlFetch<'c> {
         let expected_genesis = discovery.expected_genesis();
-        Ok(DomainControlFetch {
+        DomainControlFetch {
             client: self,
             state: State::Head(Some(Box::new(discovery))),
             expected_genesis,
             phase: FetchPhase::Local,
-        })
+        }
     }
 
     /// Reconcile or bootstrap a domain from explicit untrusted control hints.
@@ -103,6 +133,14 @@ impl<'c> DomainControlClient<'c> {
 }
 
 impl<'c> DomainControlFetch<'c> {
+    pub(crate) fn invalidated(&self) -> Result<DomainControlIntakeInvalidated, TransportError> {
+        match &self.state {
+            State::Head(Some(discovery)) => Ok(discovery.invalidated()),
+            State::Head(None) => Err(TransportError::Finished),
+            State::Round(round) => Ok(round.invalidated()),
+        }
+    }
+
     pub fn domain(&self) -> AccessDomainId {
         self.client.domain
     }
@@ -145,12 +183,19 @@ impl<'c> DomainControlFetch<'c> {
                 ) => {
                     let head = *head;
                     let discovery = *slot.take().ok_or(TransportError::Finished)?;
-                    let round = session.start_replica_domain_control_round(
+                    let round = match session.try_start_replica_domain_control_round(
                         discovery,
                         owner.session(),
                         owner.observation(),
                         &CanonicalSet::new(vec![head]),
-                    )?;
+                    ) {
+                        Ok(round) => round,
+                        Err(failure) => {
+                            let (error, discovery) = *failure;
+                            *slot = Some(Box::new(discovery));
+                            return Err(error.into());
+                        }
+                    };
                     self.state = State::Round(Box::new(round));
                     self.phase = FetchPhase::Local;
                     return Ok(DomainControlFetchProgress::DiscoveredHead(head));
@@ -262,15 +307,28 @@ impl<'c> DomainControlFetch<'c> {
         })
     }
 
-    pub fn finish<R: Repository>(self, session: &ResourceSession<R>) -> Result<(), TransportError> {
+    pub fn finish<R: Repository>(
+        mut self,
+        session: &ResourceSession<R>,
+    ) -> Result<(), TransportError> {
+        self.finish_in_place(session)
+    }
+
+    pub(crate) fn finish_in_place<R: Repository>(
+        &mut self,
+        session: &ResourceSession<R>,
+    ) -> Result<(), TransportError> {
         self.check(session)?;
         if !self.phase.is_complete() {
             return Err(TransportError::WrongProtocol);
         }
-        self.client.finish()
+        self.client.channel.streams.finish()
     }
 
-    fn check<R: Repository>(&self, session: &ResourceSession<R>) -> Result<(), TransportError> {
+    pub(crate) fn check<R: Repository>(
+        &self,
+        session: &ResourceSession<R>,
+    ) -> Result<(), TransportError> {
         let owner = &self.client.channel.owner;
         match &self.state {
             State::Head(Some(discovery)) => {

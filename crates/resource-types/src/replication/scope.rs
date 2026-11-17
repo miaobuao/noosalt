@@ -71,6 +71,7 @@ pub enum ReplicaStreamScope {
     },
     ResourceSeal(ReplicaResourceSealScope),
     Custody(ReplicaCustodyScope),
+    DomainSeal(AccessDomainId),
 }
 
 impl ReplicaStreamScope {
@@ -106,6 +107,13 @@ impl WireValue for ReplicaStreamScope {
             }
             Self::ResourceSeal(scope) => scope.encode(encoder),
             Self::Custody(scope) => scope.encode(encoder),
+            Self::DomainSeal(domain) => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(8);
+                domain.encode(encoder);
+                encoder.null();
+            }
         }
     }
 
@@ -154,6 +162,11 @@ impl WireValue for ReplicaStreamScope {
                 destination: RecoveryTargetId::decode(decoder)?,
                 backup: BackupId::decode(decoder)?,
             })),
+            8 => {
+                let domain = AccessDomainId::decode(decoder)?;
+                decoder.null()?;
+                Ok(Self::DomainSeal(domain))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -185,7 +198,8 @@ impl WireValue for ReplicaMetadataScope {
             | ReplicaStreamScope::DomainControl(_)
             | ReplicaStreamScope::DomainUserControl { .. }
             | ReplicaStreamScope::ResourceSeal(_)
-            | ReplicaStreamScope::Custody(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::Custody(_)
+            | ReplicaStreamScope::DomainSeal(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -209,7 +223,8 @@ impl WireValue for ReplicaBodyScope {
             | ReplicaStreamScope::DomainControl(_)
             | ReplicaStreamScope::DomainUserControl { .. }
             | ReplicaStreamScope::ResourceSeal(_)
-            | ReplicaStreamScope::Custody(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::Custody(_)
+            | ReplicaStreamScope::DomainSeal(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

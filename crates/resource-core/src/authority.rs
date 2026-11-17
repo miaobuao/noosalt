@@ -599,6 +599,25 @@ impl Authority {
     pub fn is_control_ready(&self, id: DomainControlId) -> Result<bool, RuleError> {
         Ok(self.journal.get(id.object_id())?.ready)
     }
+
+    /// Ready controls need no further seal settlement, regardless of their
+    /// original commitment. Closed or unknown controls cannot be planned.
+    pub fn is_seal_empty(&self, id: DomainControlId) -> Result<bool, RuleError> {
+        if self
+            .journal
+            .get(id.object_id())
+            .is_ok_and(|entry| entry.ready)
+        {
+            return Ok(true);
+        }
+        self.pending(id).ok_or(RuleError::ClosedPhase)?;
+        Ok(!self.non_empty_seals.contains(&id))
+    }
+
+    /// Unique live head, including a head whose metadata seal is pending.
+    pub fn qualified_control(&self) -> Result<DomainControlId, RuleError> {
+        Ok(self.qualified_head()?.control())
+    }
     /// Includes retained fork branches; not necessarily the current seal basis.
     pub fn is_confirmed(&self, id: FactId) -> bool {
         self.confirmations.contains(id)

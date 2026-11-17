@@ -22,6 +22,8 @@ mod domain_control_intake;
 pub use domain_control_intake::{
     DomainControlIntakeInvalidated, DomainControlPreviewStep, ReplicaDomainControlIntake,
 };
+mod domain_seal;
+pub use domain_seal::ReplicaDomainSealIntake;
 mod intake;
 pub use intake::{ReplicaCandidateStatus, ReplicaIntake, ReplicaInvalidated};
 mod inventory;

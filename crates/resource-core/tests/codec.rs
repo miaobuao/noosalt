@@ -3,12 +3,15 @@ use resource_core::files::{
     SignedResourceFact,
 };
 use resource_core::objects::ManifestDescriptor;
+use resource_core::replication::ReplicaDomainSealResponse;
 use resource_core::{DeviceRef, Subject};
 use resource_crypto::{
     DeviceSigner, DeviceSigningKey, EntropySource, EntropyUnavailable, ObjectBinding, ObjectKey,
     PhaseSecret, seal_fact_metadata, sign_fact_envelope,
 };
 use resource_types::codec::{DecodeError, WireValue};
+use resource_types::replication::ReplicaDomainSealRequest;
+use resource_types::seal::HistorySealIndex;
 use resource_types::*;
 use zeroize::Zeroizing;
 
@@ -66,6 +69,78 @@ fn fact(metadata: ResourceMetadata) -> SignedResourceFact {
     )
     .unwrap();
     sign_fact_envelope(encrypted, &signer).unwrap()
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn domain_seal_responses_are_canonical_and_match_exact_requests() {
+    let original = fact(metadata()[0].clone());
+    let domain = original.encrypted.header.context.domain;
+    let control = DomainControlId::from_object_id(ObjectId::from_bytes([0x31; 32]));
+    let index_request = ReplicaDomainSealRequest::Index(control);
+    let fact_request = ReplicaDomainSealRequest::Fact {
+        control,
+        fact: original.id(),
+    };
+    let index = HistorySealIndex::empty(domain);
+    let values = [
+        (ReplicaDomainSealResponse::Index(Box::new(index.clone())), 0),
+        (
+            ReplicaDomainSealResponse::Fact(Box::new(original.clone())),
+            1,
+        ),
+        (ReplicaDomainSealResponse::Unavailable, 2),
+    ];
+    for (value, tag) in values {
+        let mut expected = vec![0x83, 1, tag];
+        match &value {
+            ReplicaDomainSealResponse::Index(index) => expected.extend(index.to_canonical_bytes()),
+            ReplicaDomainSealResponse::Fact(fact) => expected.extend(fact.to_canonical_bytes()),
+            ReplicaDomainSealResponse::Unavailable => expected.push(0xf6),
+        }
+        assert_eq!(value.to_canonical_bytes(), expected);
+        assert_eq!(
+            ReplicaDomainSealResponse::from_canonical_bytes(&expected),
+            Ok(value.clone())
+        );
+        for (offset, byte) in [(1, 0), (1, 2), (2, 3)] {
+            let mut invalid = expected.clone();
+            invalid[offset] = byte;
+            assert!(ReplicaDomainSealResponse::from_canonical_bytes(&invalid).is_err());
+        }
+        let mut noncanonical = expected.clone();
+        noncanonical.splice(2..3, [0x18, tag]);
+        assert_eq!(
+            ReplicaDomainSealResponse::from_canonical_bytes(&noncanonical),
+            Err(DecodeError::NonCanonical)
+        );
+        expected.push(0);
+        assert_eq!(
+            ReplicaDomainSealResponse::from_canonical_bytes(&expected),
+            Err(DecodeError::TrailingData)
+        );
+        assert_eq!(value.matches_request(index_request, domain), tag != 1);
+        assert_eq!(value.matches_request(fact_request, domain), tag != 0);
+        if tag != 2 {
+            assert!(!value.matches_request(
+                if tag == 0 {
+                    index_request
+                } else {
+                    fact_request
+                },
+                AccessDomainId::from_bytes([0xff; 32]),
+            ));
+        }
+    }
+    assert!(
+        !ReplicaDomainSealResponse::Fact(Box::new(original)).matches_request(
+            ReplicaDomainSealRequest::Fact {
+                control,
+                fact: fact_id(0xff),
+            },
+            domain,
+        )
+    );
 }
 
 fn metadata() -> [ResourceMetadata; 6] {

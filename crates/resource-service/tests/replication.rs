@@ -33,6 +33,8 @@ mod body;
 mod conformance;
 #[path = "replication/control_evidence.rs"]
 mod control_evidence;
+#[path = "replication/domain_seal.rs"]
+mod domain_seal;
 #[path = "replication/fetch.rs"]
 mod fetch;
 #[path = "replication/inventory.rs"]

@@ -48,7 +48,15 @@ impl PrivateKeyBinding {
         &self,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<Option<K>, IntentError> {
-        store.read_private_key(self.record_key(store)?, self.key)
+        self.load_with_guard(store, &mut || Ok(()))
+    }
+
+    pub(crate) fn load_with_guard<K: ProtectablePrivateKey>(
+        &self,
+        store: &EncryptedStore<impl Repository>,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<K>, IntentError> {
+        store.read_private_key_with_guard(self.record_key(store)?, self.key, guard)
     }
 
     pub(crate) fn status(self) -> PrivateKeyStatus {

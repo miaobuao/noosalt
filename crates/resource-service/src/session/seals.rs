@@ -20,6 +20,15 @@ impl<R: Repository> ResourceSession<R> {
         domain: AccessDomainId,
         control: DomainControlId,
     ) -> Result<Option<HistorySealIndex>, IntentError> {
+        self.local_history_seal_index_with_guard(domain, control, &mut || Ok(()))
+    }
+
+    pub(super) fn local_history_seal_index_with_guard(
+        &self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<Option<HistorySealIndex>, IntentError> {
         self.check_ready()?;
         if self.locked {
             return Err(RuleError::Locked.into());
@@ -31,7 +40,7 @@ impl<R: Repository> ResourceSession<R> {
             domain: stored_domain,
             control: stored_control,
             facts,
-        } = self.read_control_evidence(location)?
+        } = self.read_control_evidence_with_guard(location, guard)?
         else {
             return Err(IntentError::InvalidSessionState);
         };

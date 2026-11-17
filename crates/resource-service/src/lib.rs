@@ -93,7 +93,10 @@ pub use resource_core::{
 };
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;
-pub use session::{LocalUserKeys, ResourceSession};
+pub use session::{
+    DomainMaterialReconciliation, LocalUserKeys, ReplicaDomainSealRound,
+    ReplicaDomainSealRoundInput, ReplicaDomainSealStep, ResourceSession,
+};
 pub use startup::{
     InstallationKeyAction, InstallationKeyRequest, InstallationStartup, InstallationStartupFailure,
     InstallationStartupState, StartupError,

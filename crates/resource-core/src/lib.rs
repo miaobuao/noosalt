@@ -34,10 +34,11 @@ pub use kernel::{
     PreparedKeyDistribution, ReadHandle, RecoveryBundleBodyCheck, RecoveryBundleError,
     RecoveryBundleRangeReader, RecoveryBundleReadStep, RecoverySession, RecoverySessionInvalidated,
     RecoverySessionStart, ReplicaCandidateStatus, ReplicaDomainControlIntake,
-    ReplicaDomainControlView, ReplicaFileIntake, ReplicaFileView, ReplicaIntake,
-    ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor, ReplicaInventoryPage,
-    ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
-    VerifiedHistoricalFileRecovery, VerifiedRecoveryBundleBody, WorkDisposition,
-    open_file_recovery_bundle, seal_file_recovery_bundle, verify_historical_file_recovery,
+    ReplicaDomainControlView, ReplicaDomainSealIntake, ReplicaFileIntake, ReplicaFileView,
+    ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged, ReplicaInventoryCursor,
+    ReplicaInventoryPage, ReplicaInventorySnapshot, ReplicaUserControlIntake, ReplicaView,
+    UserControlIntakeInvalidated, VerifiedHistoricalFileRecovery, VerifiedRecoveryBundleBody,
+    WorkDisposition, open_file_recovery_bundle, seal_file_recovery_bundle,
+    verify_historical_file_recovery,
 };
 pub use resource_types::{DeviceRef, Subject};

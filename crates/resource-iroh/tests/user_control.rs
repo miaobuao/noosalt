@@ -21,10 +21,14 @@ mod support;
 use resources::*;
 use support::*;
 
+#[path = "user_control/convergence.rs"]
+mod convergence;
 #[path = "user_control/domain_control.rs"]
 mod domain_control;
 #[path = "user_control/domain_control_fetch.rs"]
 mod domain_control_fetch;
+#[path = "user_control/domain_seal.rs"]
+mod domain_seal;
 #[path = "user_control/domain_user_control.rs"]
 mod domain_user_control;
 #[path = "user_control/fetch.rs"]

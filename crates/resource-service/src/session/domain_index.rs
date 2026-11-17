@@ -103,7 +103,25 @@ impl<R: Repository> ResourceSession<R> {
         receiving: &HpkeReceivingKey,
         entropy: &mut impl EntropySource,
     ) -> Result<DomainIndexStatus, IntentError> {
+        self.cache_current_domain_index_key_with_guard(
+            caller,
+            domain,
+            receiving,
+            entropy,
+            &mut |_| Ok(()),
+        )
+    }
+
+    pub(super) fn cache_current_domain_index_key_with_guard(
+        &mut self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        receiving: &HpkeReceivingKey,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&resource_core::Kernel) -> Result<(), IntentError>,
+    ) -> Result<DomainIndexStatus, IntentError> {
         let (kernel, store) = self.parts()?;
+        guard(kernel)?;
         let handle = kernel.open_domain_index_handle(caller, domain)?;
         let binding = kernel.domain_index_binding(&handle)?.clone();
         let index = kernel.decrypt_domain_index_key(&handle, receiving)?;
@@ -113,7 +131,8 @@ impl<R: Repository> ResourceSession<R> {
             binding: binding.clone(),
             revision: RecordRevision::FIRST,
         };
-        if StoredDomainIndexKey::load(store, &binding)?.is_some() {
+        if StoredDomainIndexKey::load_with_guard(store, &binding, &mut || guard(kernel))?.is_some()
+        {
             return Ok(status);
         }
         let key = StoredDomainIndexKey::key(store, &binding)?;
@@ -121,15 +140,20 @@ impl<R: Repository> ResourceSession<R> {
             binding,
             key: index,
         };
-        let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
-        self.persist_event(
+        guard(kernel)?;
+        let write = store.prepare_write(key, PURPOSE, None, &record, entropy);
+        guard(kernel)?;
+        let write = write?;
+        self.persist_event_with_guard(
             SessionEvent::CacheDomainIndex(DomainIndexObservation {
                 subject: handle.subject(),
                 binding: record.binding,
                 source,
             }),
             vec![write],
+            None,
             entropy,
+            guard,
         )?;
         Ok(status)
     }
