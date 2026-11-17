@@ -15,7 +15,9 @@ mod recovery;
 pub use checkpoint::FileReadCheckpoint;
 pub use closure::{FileBodyCheck, ValidatedFileContentClosure};
 pub(crate) use guard::FileReadGuard;
-pub use recovery::{FilePhaseRecoveryMaterial, ValidatedFileRecoveryMaterial};
+pub use recovery::{
+    FilePhaseRecoveryMaterial, ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,
+};
 
 /// One exact version and byte interval, guarded by current qualification and a
 /// runtime collection lease. Finish, cancel or suspend explicitly; dropping it

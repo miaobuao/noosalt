@@ -12,7 +12,7 @@ export function parseGraph(text) {
 export function replayTraces(graph) {
   return edgeCoveringTraces(graph, scenarioCount, ([action, kind, extra, reserved]) => {
     assert(action >= 0 && action < actions.length, 'unknown body-check action');
-    const kinds = [scenarioCount, 3, 3, 1, 1, 1, 1, 1];
+    const kinds = [scenarioCount, 3, 4, 1, 1, 1, 1, 1];
     assert(kind >= 0 && kind < kinds[action], 'unknown body-check payload');
     assert(extra === 0 && reserved === 0, 'unknown body-check payload');
   }, 'body-check');
@@ -30,7 +30,9 @@ export function checkCoverage(traces) {
     sharedChunkCompletes: witness(2, 1, (from, to, scenario) => scenario === 1 && to.observation[6] === 3),
     contentFinishBindsFactsAndBody: witness(2, 1, (from, to, scenario) => scenario === 1 && to.event[1] === 1 && to.observation[6] === 3),
     materialFinishBindsFactsAndKeys: witness(2, 1, (from, to, scenario) => scenario === 1 && to.event[1] === 2 && to.observation[6] === 3),
+    closureFinishBindsControlsAndMaterial: witness(2, 1, (from, to, scenario) => scenario === 1 && to.event[1] === 3 && to.observation[6] === 3),
     privateAncestorPreventsMaterialExport: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 2 && from.observation[1] === 2 && from.observation[7] === 0),
+    privateAncestorPreventsClosureExport: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 3 && from.observation[1] === 2 && from.observation[7] === 0),
     privateAncestorDoesNotBlockBody: witness(2, 1, (from, to, scenario) => scenario === 3 && to.event[1] === 0),
     privateAncestorPreventsContentExport: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 1 && from.observation[1] === 2 && from.observation[7] === 0),
     deniedContentExportReleasesLease: witness(2, 0, (from, to, scenario) => scenario === 3 && to.event[1] === 1 && from.observation[2] === 0 && to.observation[2] === 3),

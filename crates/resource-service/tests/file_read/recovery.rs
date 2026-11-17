@@ -260,3 +260,530 @@ fn recovery_material_checks_all_disclosure_before_io_and_cleans_failed_store_rea
         );
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_closure_replays_into_fresh_kernel_across_rotations_handoffs_and_retired_authors() {
+    use resource_core::authority::{DomainChange, Role};
+    use resource_core::identity::{DeviceChanges, DeviceRegistration};
+    use resource_core::{
+        Appointment, ControlRecord, ControlTransition, DeviceRef, Kernel, Request, SignedRequest,
+        Subject,
+    };
+    use resource_crypto::{DeviceSigner, DeviceSigningKey, HpkeReceivingKey, ManagementSigningKey};
+    use resource_service::{ControlEvidence, ControlEvidenceKey};
+    use resource_types::control::ControlScope;
+    use resource_types::{EndpointId, IntentNonce};
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let carol = Actor::new(50);
+    let repository = MaterialRepository::default();
+    let (mut session, manager) =
+        setup_repository_ready(repository.clone(), &[&alice, &bob, &carol], 0xf0);
+    let key = index();
+    let mut entropy = Entropy(0x60);
+    let mut objects = CountObjects::default();
+    let alice_caller = alice.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(&alice_caller, DOMAIN, &alice.receiving, &mut entropy)
+        .unwrap();
+
+    // Admit Bob as Editor and cache the resulting phase secret for Alice.
+    set_member_ready(
+        &mut session,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(Role::Editor),
+        vec![],
+        1,
+    );
+    let old_body = body(&[b"historical bob body"], &mut entropy);
+    let old = retain(&mut session, &bob, vec![], old_body.content, &mut entropy);
+
+    // Bob enrolls a replacement device, hands off his user manager, and retires
+    // the original device that authored `old`.
+    let bob_next_signing = DeviceSigningKey::generate(&mut entropy).unwrap();
+    let bob_next_receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let bob_next_mgr =
+        ManagementSigningKey::generate(ControlScope::User(bob.subject.user), &mut entropy).unwrap();
+    let bob_next_subject = Subject {
+        user: bob.subject.user,
+        device: bob_next_signing.device_id(),
+    };
+    let bob_next_reg = DeviceRegistration::sign(
+        bob.subject.user,
+        EndpointId::from_bytes([0xb2; 32]),
+        bob_next_receiving.public_key(),
+        &bob_next_signing,
+    )
+    .unwrap();
+    let bob_retire = user_record(
+        &bob,
+        bob.genesis.id(),
+        DeviceChanges {
+            enroll: vec![bob_next_reg],
+            retire: CanonicalSet::new(vec![bob.subject.device]),
+            next_manager: Some(Appointment::new(1, bob_next_subject, &bob_next_mgr).unwrap()),
+        },
+        2,
+    );
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(bob_retire)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    // Alice enrolls a replacement device, hands off both Domain and User
+    // management to it, and retires her genesis device (which signed DomainGenesis!).
+    let alice_next_signing = DeviceSigningKey::generate(&mut entropy).unwrap();
+    let alice_next_receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let alice_next_user_mgr =
+        ManagementSigningKey::generate(ControlScope::User(alice.subject.user), &mut entropy)
+            .unwrap();
+    let next_domain_mgr =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut entropy).unwrap();
+    let alice_next_subject = Subject {
+        user: alice.subject.user,
+        device: alice_next_signing.device_id(),
+    };
+    let alice_next_reg = DeviceRegistration::sign(
+        alice.subject.user,
+        EndpointId::from_bytes([0xa2; 32]),
+        alice_next_receiving.public_key(),
+        &alice_next_signing,
+    )
+    .unwrap();
+    let alice_enroll = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![alice_next_reg],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        3,
+    );
+    let alice_enroll_id = resource_types::UserControlId::from_object_id(alice_enroll.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(alice_enroll)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let alice_next_ref = DeviceRef {
+        subject: alice_next_subject,
+        control: alice_enroll_id,
+    };
+    let handoff = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        DomainChange::Handoff {
+            manager: Appointment::new(1, alice_next_subject, &next_domain_mgr).unwrap(),
+            host: alice_next_ref,
+        },
+        vec![],
+        4,
+    );
+    let handoff_id = resource_types::DomainControlId::from_object_id(handoff.object_id());
+    let empty_seal = seal_index(session.kernel().unwrap(), vec![]);
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(handoff)),
+            &mut entropy,
+        )
+        .unwrap();
+    session
+        .finish_domain(DOMAIN, handoff_id, &empty_seal, &mut entropy)
+        .unwrap();
+
+    let alice_retire = user_record(
+        &alice,
+        alice_enroll_id,
+        DeviceChanges {
+            enroll: vec![],
+            retire: CanonicalSet::new(vec![alice.subject.device]),
+            next_manager: Some(
+                Appointment::new(1, alice_next_subject, &alice_next_user_mgr).unwrap(),
+            ),
+        },
+        5,
+    );
+    let alice_retire_id = resource_types::UserControlId::from_object_id(alice_retire.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(alice_retire)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let alice_next = Actor {
+        subject: alice_next_subject,
+        device: alice_next_signing,
+        receiving: alice_next_receiving,
+        genesis: alice.genesis.clone(),
+        root: resource_identity::RecoveryPhrase::generate(&mut entropy).unwrap(),
+        manager: alice_next_user_mgr,
+    };
+    // Rotate domain phase secrets under `alice_next` + `next_domain_mgr` with a
+    // non-empty seal (`old.id()`), referencing both `alice_retire_id` and `bob_retire`.
+    make_ready(&mut session, &alice_next, &next_domain_mgr, vec![old.id()]);
+
+    let body_selected = body(&[b"selected", b"selected"], &mut entropy);
+    cache(&mut session, &mut objects, &body_selected, &mut entropy);
+    let current = retain(
+        &mut session,
+        &alice_next,
+        vec![old.id()],
+        body_selected.content.clone(),
+        &mut entropy,
+    );
+    let selected_fact = retain(
+        &mut session,
+        &alice_next,
+        vec![current.id()],
+        body_selected.content.clone(),
+        &mut entropy,
+    );
+
+    // Add a post-`selected` domain rotation and an unrelated Carol device change
+    // that must NOT leak into `selected_fact`'s closure.
+    make_ready(
+        &mut session,
+        &alice_next,
+        &next_domain_mgr,
+        vec![current.id(), selected_fact.id()],
+    );
+    let post_domain_head = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let carol_extra_signing = DeviceSigningKey::generate(&mut entropy).unwrap();
+    let carol_extra_reg = DeviceRegistration::sign(
+        carol.subject.user,
+        EndpointId::from_bytes([0xc2; 32]),
+        [0xc3; 32],
+        &carol_extra_signing,
+    )
+    .unwrap();
+    let carol_update = ControlRecord::sign(
+        SignedRequest::sign(
+            Request {
+                scope: ControlScope::User(carol.subject.user),
+                predecessor: carol.genesis.id(),
+                term: 0,
+                requester: DeviceRef {
+                    subject: carol.subject,
+                    control: carol.genesis.id(),
+                },
+                nonce: IntentNonce::from_bytes([6; 32]),
+                action: DeviceChanges {
+                    enroll: vec![carol_extra_reg],
+                    retire: CanonicalSet::new(vec![]),
+                    next_manager: None,
+                },
+            },
+            &carol.device,
+        )
+        .unwrap(),
+        DeviceRef {
+            subject: carol.subject,
+            control: carol.genesis.id(),
+        },
+        &carol.manager,
+    )
+    .unwrap();
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(carol_update)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let caller = alice_next.caller(session.kernel().unwrap());
+    let records = repository.inner.records.borrow().clone();
+    let checked = check(
+        &mut session,
+        &mut objects,
+        &caller,
+        selected_fact.id(),
+        &key,
+    );
+    let object_reads = objects.reads.get();
+    repository.reads.set(0);
+    let closure = session
+        .finish_file_recovery_closure_check(&objects, &caller, checked)
+        .unwrap();
+    // 1 stable index + 2 phase secrets + exact deduplicated control journal entries.
+    assert_eq!(
+        repository.reads.get(),
+        1 + closure.material().phases().len() + closure.controls().len()
+    );
+    assert_eq!(objects.reads.get(), object_reads);
+    assert_eq!(*repository.inner.records.borrow(), records);
+    assert_eq!(closure.content().version(), selected_fact.id());
+    assert_eq!(closure.material().phases().len(), 2);
+
+    let control_keys: Vec<_> = closure
+        .controls()
+        .iter()
+        .map(|item| match item {
+            ControlEvidence::UserGenesis(g) => ControlEvidenceKey::User(g.user, g.id()),
+            ControlEvidence::UserControl(r) => ControlEvidenceKey::User(
+                r.request.body.requester.subject.user,
+                resource_types::UserControlId::from_object_id(r.object_id()),
+            ),
+            ControlEvidence::UserRecovery(r) => ControlEvidenceKey::User(r.user, r.id()),
+            ControlEvidence::DomainGenesis(g) => ControlEvidenceKey::Domain(g.domain, g.id()),
+            ControlEvidence::DomainControl(r) => ControlEvidenceKey::Domain(
+                DOMAIN,
+                resource_types::DomainControlId::from_object_id(r.object_id()),
+            ),
+            ControlEvidence::DomainRecovery(r) => ControlEvidenceKey::Domain(r.domain, r.id()),
+        })
+        .collect();
+    assert!(control_keys.contains(&ControlEvidenceKey::User(
+        alice.subject.user,
+        alice_retire_id
+    )));
+    assert!(!control_keys.iter().any(|key| matches!(
+        key,
+        ControlEvidenceKey::User(user, _) if *user == carol.subject.user
+    )));
+    assert!(
+        !control_keys.contains(&ControlEvidenceKey::Domain(DOMAIN, post_domain_head)),
+        "later unused domain rotation must not leak into an older version's closure"
+    );
+
+    // Replay into a completely empty Kernel: observation-order preservation lets
+    // early domain controls signed by `alice.device` succeed before `alice_retire`,
+    // and historical authorship succeeds for `bob.device` after `bob_retire`.
+    let mut fresh = Kernel::new(&mut Entropy(0x88)).unwrap();
+    for control in closure.controls() {
+        match control {
+            ControlEvidence::UserGenesis(genesis) => {
+                fresh
+                    .apply_control(&ControlTransition::InitializeUser {
+                        genesis: genesis.clone(),
+                        expected_user: genesis.user,
+                        expected_profile: IDENTITY_PROFILE,
+                    })
+                    .unwrap();
+            }
+            ControlEvidence::UserControl(record) => {
+                fresh
+                    .apply_control(&ControlTransition::ObserveUser(record.clone()))
+                    .unwrap();
+            }
+            ControlEvidence::UserRecovery(recovery) => {
+                fresh
+                    .apply_control(&ControlTransition::RecoverUser(recovery.clone()))
+                    .unwrap();
+            }
+            ControlEvidence::DomainGenesis(genesis) => {
+                fresh
+                    .apply_control(&ControlTransition::CreateDomain(genesis.clone()))
+                    .unwrap();
+            }
+            ControlEvidence::DomainControl(record) => {
+                fresh
+                    .apply_control(&ControlTransition::ObserveDomain(record.clone()))
+                    .unwrap();
+                if record.request.body.action.seal.is_empty(DOMAIN) {
+                    fresh
+                        .apply_control(&ControlTransition::FinishDomain {
+                            domain: DOMAIN,
+                            control: resource_types::DomainControlId::from_object_id(
+                                record.object_id(),
+                            ),
+                            facts: vec![],
+                        })
+                        .unwrap();
+                }
+            }
+            ControlEvidence::DomainRecovery(recovery) => {
+                fresh
+                    .apply_control(&ControlTransition::RecoverDomain(recovery.clone()))
+                    .unwrap();
+            }
+        }
+    }
+    assert!(fresh.identity(carol.subject.user).is_err());
+    assert_eq!(
+        fresh.authority(DOMAIN).unwrap().domain_index_binding(),
+        closure.material().index_binding()
+    );
+    assert!(
+        closure
+            .material()
+            .index()
+            .verify_commitment(closure.material().index_binding().commitment)
+    );
+
+    let mut expected = vec![old, current, selected_fact];
+    expected.sort_by_key(OpenedResourceFact::id);
+    let mut opened_facts = std::collections::BTreeMap::new();
+    let mut recovered_content = None;
+    for (original, expected) in closure.content().facts().iter().zip(&expected) {
+        let evidence = fresh
+            .historical_fact_evidence(&original.encrypted.header.context)
+            .unwrap();
+        let phase = closure
+            .material()
+            .phases()
+            .iter()
+            .find(|phase| phase.binding() == evidence.source())
+            .unwrap();
+        let opened =
+            OpenedResourceFact::open(original.clone(), phase.binding(), phase.secret()).unwrap();
+        assert_eq!(opened, *expected);
+        if opened.id() == closure.content().version() {
+            let resource_core::files::ResourceMetadata::File(version) = &opened.body().metadata
+            else {
+                panic!("selected version changed resource kind");
+            };
+            recovered_content = Some(version.content.clone());
+        }
+        opened_facts.insert(opened.id(), opened);
+    }
+    while !opened_facts.is_empty() {
+        let next_id = *opened_facts
+            .iter()
+            .find(|(_, fact)| {
+                fact.body()
+                    .parents
+                    .as_slice()
+                    .iter()
+                    .all(|parent| !opened_facts.contains_key(parent))
+            })
+            .expect("acyclic content closure")
+            .0;
+        let opened = opened_facts.remove(&next_id).unwrap();
+        fresh.retain_history_candidate(&opened).unwrap();
+    }
+    let mut validation = resource_core::objects::FileBodyClosureValidation::new(
+        recovered_content.unwrap().into_root(),
+        closure.material().index(),
+    )
+    .unwrap();
+    while let Some(binding) = validation.next_object() {
+        validation
+            .supply(&objects.inner.bytes.borrow()[&binding.object_id])
+            .unwrap();
+    }
+    assert_eq!(
+        validation.finish().unwrap().objects(),
+        closure.content().body().objects()
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_closure_checks_disclosure_before_io_and_closes_store_on_corrupt_control_entry() {
+    use resource_types::local::LocalRecordPurpose;
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    for missing in [false, true] {
+        let repository = MaterialRepository::default();
+        let (mut session, manager) =
+            setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
+        let key = index();
+        let mut entropy = Entropy(0x60);
+        let mut objects = CountObjects::default();
+        let body = body(&[], &mut entropy);
+        let old = retain(
+            &mut session,
+            &alice,
+            vec![],
+            body.content.clone(),
+            &mut entropy,
+        );
+        set_member_ready(
+            &mut session,
+            &alice,
+            &manager,
+            bob.subject.user,
+            Some(resource_core::authority::Role::Viewer),
+            vec![old.id()],
+            1,
+        );
+        cache(&mut session, &mut objects, &body, &mut entropy);
+        let fact = retain(
+            &mut session,
+            &alice,
+            vec![old.id()],
+            body.content.clone(),
+            &mut entropy,
+        );
+
+        let bob_caller = bob.caller(session.kernel().unwrap());
+        let checked = check(&mut session, &mut objects, &bob_caller, fact.id(), &key);
+        repository.reads.set(0);
+        assert!(matches!(
+            session.finish_file_recovery_closure_check(&objects, &bob_caller, checked),
+            Err(IntentError::Rule(RuleError::NotAuthorized))
+        ));
+        assert_eq!(repository.reads.get(), 0);
+
+        let alice_caller = alice.caller(session.kernel().unwrap());
+        session
+            .cache_current_domain_index_key(&alice_caller, DOMAIN, &alice.receiving, &mut entropy)
+            .unwrap();
+        let checked = check(&mut session, &mut objects, &alice_caller, fact.id(), &key);
+        // Entry 1 is `alice.genesis`, a transitive dependency of the domain closure.
+        let ancestor_entry = store_key().record_id(
+            STORE,
+            LocalRecordPurpose::SessionEntry,
+            &1_u64.to_be_bytes(),
+        );
+        let saved = if missing {
+            repository
+                .inner
+                .records
+                .borrow_mut()
+                .remove(&ancestor_entry)
+                .unwrap()
+        } else {
+            let mut records = repository.inner.records.borrow_mut();
+            let original = records[&ancestor_entry].clone();
+            records.get_mut(&ancestor_entry).unwrap().value.ciphertext[0] ^= 1;
+            original
+        };
+
+        assert!(
+            session
+                .finish_file_recovery_closure_check(&objects, &alice_caller, checked)
+                .is_err()
+        );
+        assert!(matches!(
+            session.kernel(),
+            Err(IntentError::RecoveryRequired)
+        ));
+
+        // Restore the entry so recovery succeeds and verify the check's lease was cleaned up.
+        repository
+            .inner
+            .records
+            .borrow_mut()
+            .insert(ancestor_entry, saved);
+        session.recover(&mut entropy).unwrap();
+        assert_eq!(
+            session
+                .retention()
+                .unwrap()
+                .evaluate(&selected(&body))
+                .unwrap()
+                .objects()
+                .len(),
+            selected(&body).as_slice().len()
+        );
+    }
+}

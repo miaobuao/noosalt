@@ -6,10 +6,11 @@ use resource_core::objects::{
     seal_manifest,
 };
 use resource_core::repository::RepositoryError;
-use resource_core::{Caller, FileReadRequest};
+use resource_core::{Caller, FileReadRequest, Kernel};
 use resource_crypto::{DomainIndexKey, ObjectKey};
 use resource_service::{
-    FileBodyCheck, ResourceSession, ValidatedFileContentClosure, ValidatedFileRecoveryMaterial,
+    ControlEvidence, FileBodyCheck, ResourceSession, ValidatedFileContentClosure,
+    ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,
 };
 use resource_types::{FactId, ObjectId, ResourceRef};
 
@@ -172,6 +173,7 @@ enum Evidence {
     Body(ValidatedFileBodyClosure),
     Content(ValidatedFileContentClosure),
     Material(ValidatedFileRecoveryMaterial),
+    Closure(ValidatedFileRecoveryClosure),
 }
 
 impl Evidence {
@@ -180,6 +182,7 @@ impl Evidence {
             Self::Body(body) => body,
             Self::Content(content) => content.body(),
             Self::Material(material) => material.content().body(),
+            Self::Closure(closure) => closure.content().body(),
         }
     }
 }
@@ -189,6 +192,7 @@ struct Replay<'a> {
     repository: TestRepository,
     objects: CountObjects,
     caller: Caller,
+    unrelated_user: resource_types::UserId,
     check: Option<FileBodyCheck<'a>>,
     position: i64,
     result: i64,
@@ -239,6 +243,7 @@ impl<'a> Replay<'a> {
             repository,
             objects,
             caller,
+            unrelated_user: fixtures.reader.subject.user,
             check: Some(check),
             position: 0,
             result: -1,
@@ -309,18 +314,24 @@ impl<'a> Replay<'a> {
             }
             2 => {
                 let check = self.check.take().unwrap();
-                let result = if kind == 0 {
-                    self.session
+                let result = match kind {
+                    0 => self
+                        .session
                         .finish_file_body_check(&self.objects, &self.caller, check)
-                        .map(Evidence::Body)
-                } else if kind == 1 {
-                    self.session
+                        .map(Evidence::Body),
+                    1 => self
+                        .session
                         .finish_file_content_check(&self.objects, &self.caller, check)
-                        .map(Evidence::Content)
-                } else {
-                    self.session
+                        .map(Evidence::Content),
+                    2 => self
+                        .session
                         .finish_file_recovery_material_check(&self.objects, &self.caller, check)
-                        .map(Evidence::Material)
+                        .map(Evidence::Material),
+                    3 => self
+                        .session
+                        .finish_file_recovery_closure_check(&self.objects, &self.caller, check)
+                        .map(Evidence::Closure),
+                    _ => panic!("unknown finish kind"),
                 };
                 self.result = i64::from(result.is_ok());
                 if let Ok(proof) = result {
@@ -343,6 +354,66 @@ impl<'a> Replay<'a> {
                                 assert_eq!(opened.original(), original);
                             }
                             Some(material.content())
+                        }
+                        Evidence::Closure(closure) => {
+                            let material = closure.material();
+                            assert_eq!(material.index().expose_secret(), index().expose_secret());
+                            assert_eq!(material.phases().len(), 1);
+                            let mut fresh = Kernel::new(&mut Entropy(0x88)).unwrap();
+                            for control in closure.controls() {
+                                let transition = match control {
+                                    ControlEvidence::UserGenesis(genesis) => {
+                                        resource_core::ControlTransition::InitializeUser {
+                                            genesis: genesis.clone(),
+                                            expected_user: genesis.user,
+                                            expected_profile: IDENTITY_PROFILE,
+                                        }
+                                    }
+                                    ControlEvidence::UserControl(record) => {
+                                        resource_core::ControlTransition::ObserveUser(
+                                            record.clone(),
+                                        )
+                                    }
+                                    ControlEvidence::UserRecovery(recovery) => {
+                                        resource_core::ControlTransition::RecoverUser(
+                                            recovery.clone(),
+                                        )
+                                    }
+                                    ControlEvidence::DomainGenesis(genesis) => {
+                                        resource_core::ControlTransition::CreateDomain(
+                                            genesis.clone(),
+                                        )
+                                    }
+                                    ControlEvidence::DomainControl(record) => {
+                                        resource_core::ControlTransition::ObserveDomain(
+                                            record.clone(),
+                                        )
+                                    }
+                                    ControlEvidence::DomainRecovery(recovery) => {
+                                        resource_core::ControlTransition::RecoverDomain(
+                                            recovery.clone(),
+                                        )
+                                    }
+                                };
+                                fresh.apply_control(&transition).unwrap();
+                            }
+                            assert!(fresh.identity(self.unrelated_user).is_err());
+                            assert_eq!(
+                                fresh.authority(DOMAIN).unwrap().domain_index_binding(),
+                                material.index_binding()
+                            );
+                            for original in closure.content().facts() {
+                                let phase = &material.phases()[0];
+                                let opened = resource_core::files::OpenedResourceFact::open(
+                                    original.clone(),
+                                    phase.binding(),
+                                    phase.secret(),
+                                )
+                                .unwrap();
+                                assert_eq!(opened.original(), original);
+                                fresh.retain_history_candidate(&opened).unwrap();
+                            }
+                            Some(closure.content())
                         }
                     };
                     if let Some(content) = content {
