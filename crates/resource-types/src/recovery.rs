@@ -2,7 +2,9 @@ use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{BackupId, ProtocolProfileId, UserId};
 
 mod bundle;
+mod custody;
 pub use bundle::EncryptedRecoveryBundleV1;
+pub use custody::{CustodyActor, CustodyDurability, CustodyReceiptClaimV1, SignedCustodyReceiptV1};
 
 /// Recovery-only HPKE public bytes. Decoding does not establish their identity
 /// binding or suitability; neither a signing key nor a device receiving key.

@@ -58,6 +58,8 @@ pub enum LocalRecordPurpose {
     DomainIndexKey,
     /// Installation-only software private keys, never recovery backups.
     SoftwarePrivateKey,
+    /// Sealed personal recovery bundle persisted for retry without root keys.
+    RecoveryBundle,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -76,6 +78,7 @@ impl WireValue for LocalRecordPurpose {
             Self::DomainPhaseSecret => 10,
             Self::DomainIndexKey => 11,
             Self::SoftwarePrivateKey => 12,
+            Self::RecoveryBundle => 13,
         });
     }
 
@@ -94,6 +97,7 @@ impl WireValue for LocalRecordPurpose {
             10 => Ok(Self::DomainPhaseSecret),
             11 => Ok(Self::DomainIndexKey),
             12 => Ok(Self::SoftwarePrivateKey),
+            13 => Ok(Self::RecoveryBundle),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

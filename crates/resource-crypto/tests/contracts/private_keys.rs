@@ -41,6 +41,7 @@ fn private_signer_matches_independent_node_ed25519_and_libsodium_encrypted_vecto
         DeviceSigningPurpose::UserRequest,
         DeviceSigningPurpose::DomainRequest,
         DeviceSigningPurpose::ContentFact,
+        DeviceSigningPurpose::CustodyReceipt,
     ] {
         assert_eq!(
             restored.sign_device(purpose, b"fixed\0body"),

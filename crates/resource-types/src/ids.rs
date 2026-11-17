@@ -69,6 +69,8 @@ ids!(
     BackupId,
     /// A user-approved recovery destination, never a file access capability.
     RecoveryTargetId,
+    /// Independent ciphertext custodian verifying key, never a reader or member.
+    CustodianId,
     /// Exact portable recovery card bytes, distinct from encrypted objects.
     RecoveryCardId,
     IntentDigest,
@@ -179,6 +181,15 @@ impl RetentionRootId {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-file-commit-progress-root-v1");
         for bytes in [user.as_bytes(), device.as_bytes(), operation.as_bytes()] {
+            hasher.update(bytes);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_recovery_bundle(user: UserId, backup: BackupId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-recovery-bundle-root-v1");
+        for bytes in [user.as_bytes(), backup.as_bytes()] {
             hasher.update(bytes);
         }
         Self(*hasher.finalize().as_bytes())

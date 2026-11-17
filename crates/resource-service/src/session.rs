@@ -19,6 +19,7 @@ use crate::journal::{
 };
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
+use crate::protection::ProtectionIndex;
 use crate::replication::BodyDemands;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
@@ -36,6 +37,7 @@ mod objects;
 mod onboarding;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
+mod protection;
 mod replication;
 mod rotation;
 mod seals;
@@ -51,6 +53,7 @@ pub struct ResourceSession<R: Repository> {
     work: WorkIndex,
     user_setup: UserSetupState,
     control_work: DomainControlWorkIndex,
+    protection: ProtectionIndex,
     control_evidence: ControlEvidenceIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
@@ -186,6 +189,7 @@ impl<R: Repository> ResourceSession<R> {
             work: WorkIndex::default(),
             user_setup: UserSetupState::default(),
             control_work: DomainControlWorkIndex::default(),
+            protection: ProtectionIndex::default(),
             control_evidence: ControlEvidenceIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
@@ -327,6 +331,8 @@ impl<R: Repository> ResourceSession<R> {
                 SessionEvent::UserSetup(_)
                     | SessionEvent::PrepareDomainControl(_)
                     | SessionEvent::FileFetch(_)
+                    | SessionEvent::RecoveryTarget(_)
+                    | SessionEvent::FileProtection(_)
             )
         {
             return Ok(());
@@ -462,6 +468,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut work = WorkIndex::default();
         let mut user_setup = UserSetupState::default();
         let mut control_work = DomainControlWorkIndex::default();
+        let mut protection = ProtectionIndex::default();
         let mut control_evidence = ControlEvidenceIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
@@ -483,12 +490,14 @@ impl<R: Repository> ResourceSession<R> {
                 &mut work,
                 &mut user_setup,
                 &mut control_work,
+                &mut protection,
                 &self.store,
             )?;
             user_setup.observe_local_initialization(&entry, &self.store)?;
             // Later metadata may need this immutable material. Confirm its
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;
+            self.confirm_replayed_recovery_bundle(&entry)?;
             let entry_id = entry.id();
             control_evidence.observe(sequence, entry_id, &entry.event);
             retention_events = retention_events
@@ -525,6 +534,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut work,
                     &mut user_setup,
                     &mut control_work,
+                    &mut protection,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -545,6 +555,7 @@ impl<R: Repository> ResourceSession<R> {
         self.work = work;
         self.user_setup = user_setup;
         self.control_work = control_work;
+        self.protection = protection;
         self.control_evidence = control_evidence;
         self.frontier = frontier;
         if self.pending.is_some() {

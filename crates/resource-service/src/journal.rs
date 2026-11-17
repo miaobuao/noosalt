@@ -18,6 +18,7 @@ use crate::editing::EditBinding;
 use crate::fetch::FetchBinding;
 use crate::import::ImportBinding;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
+use crate::protection::{FileProtectionEvent, ProtectionIndex, RecoveryTargetEvent};
 use crate::secrets::{
     HistoricalPhaseSecretObservation, PhaseMaterialObservation, PhaseSecretObservation,
 };
@@ -94,12 +95,18 @@ pub(crate) enum SessionEvent {
     CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation),
     FileFetch(FetchBinding),
     CachePhaseMaterial(PhaseMaterialObservation),
+    RecoveryTarget(RecoveryTargetEvent),
+    FileProtection(FileProtectionEvent),
 }
 
 impl SessionEvent {
     pub fn has_retention_effect(&self) -> bool {
-        matches!(self, Self::Retention(_) | Self::StageObjectWork(_))
-            || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
+        matches!(
+            self,
+            Self::Retention(_)
+                | Self::StageObjectWork(_)
+                | Self::FileProtection(FileProtectionEvent::Prepare(_))
+        ) || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
             || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
     }
 
@@ -117,6 +124,7 @@ impl SessionEvent {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub fn apply(
         &self,
         kernel: &mut Kernel,
@@ -124,6 +132,7 @@ impl SessionEvent {
         work: &mut WorkIndex,
         user_setup: &mut UserSetupState,
         control_work: &mut DomainControlWorkIndex,
+        protection: &mut ProtectionIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -193,6 +202,18 @@ impl SessionEvent {
             Self::UserSetup(event) => user_setup.apply(*event, kernel)?,
             Self::PrepareDomainControl(preparation) => {
                 control_work.record(preparation, kernel)?;
+            }
+            Self::RecoveryTarget(event) => {
+                protection.apply_target_event(event, kernel)?;
+            }
+            Self::FileProtection(event) => {
+                if let FileProtectionEvent::Prepare(binding) = event {
+                    protection.check_prepare(binding, kernel)?;
+                    retention.protect(binding.protection_root())?;
+                    protection.record_prepared((**binding).clone());
+                } else {
+                    protection.apply_protection_event(event, kernel, store.store_id())?;
+                }
             }
         }
         Ok(())
@@ -271,6 +292,14 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(16);
                 observation.encode(encoder);
             }
+            Self::RecoveryTarget(event) => {
+                encoder.unsigned(17);
+                event.encode(encoder);
+            }
+            Self::FileProtection(event) => {
+                encoder.unsigned(18);
+                event.encode(encoder);
+            }
         }
     }
 
@@ -306,6 +335,8 @@ impl WireValue for SessionEvent {
             16 => Ok(Self::CachePhaseMaterial(PhaseMaterialObservation::decode(
                 decoder,
             )?)),
+            17 => Ok(Self::RecoveryTarget(RecoveryTargetEvent::decode(decoder)?)),
+            18 => Ok(Self::FileProtection(FileProtectionEvent::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

@@ -19,6 +19,8 @@ pub enum SigningDomain {
     UserInitialization,
     UserRecovery,
     DomainRecovery,
+    DeviceCustodyReceipt,
+    CustodianReceipt,
 }
 
 impl SigningDomain {
@@ -37,6 +39,8 @@ impl SigningDomain {
             Self::UserInitialization => b"resource-user-initialization-v1",
             Self::UserRecovery => b"resource-user-recovery-v1",
             Self::DomainRecovery => b"resource-domain-recovery-v1",
+            Self::DeviceCustodyReceipt => b"resource-device-custody-receipt-v1",
+            Self::CustodianReceipt => b"resource-custodian-receipt-v1",
         };
         let mut message = Vec::with_capacity(domain.len() + 32);
         message.extend_from_slice(domain);
@@ -45,17 +49,27 @@ impl SigningDomain {
     }
 }
 
+pub fn verify_ed25519_public_key(public_key: &[u8; 32]) -> Result<(), CryptoError> {
+    let _ = parse_verifying_key(public_key)?;
+    Ok(())
+}
+
+fn parse_verifying_key(public_key: &[u8; 32]) -> Result<VerifyingKey, CryptoError> {
+    let key =
+        VerifyingKey::from_bytes(public_key).map_err(|_| CryptoError::InvalidVerificationKey)?;
+    if key.is_weak() || key.to_edwards().compress().to_bytes() != *public_key {
+        return Err(CryptoError::InvalidVerificationKey);
+    }
+    Ok(key)
+}
+
 pub fn verify_ed25519_signature(
     public_key: &[u8; 32],
     domain: SigningDomain,
     canonical_body: &[u8],
     signature: &Ed25519Signature,
 ) -> Result<(), CryptoError> {
-    let key =
-        VerifyingKey::from_bytes(public_key).map_err(|_| CryptoError::InvalidVerificationKey)?;
-    if key.is_weak() || key.to_edwards().compress().to_bytes() != *public_key {
-        return Err(CryptoError::InvalidVerificationKey);
-    }
+    let key = parse_verifying_key(public_key)?;
     key.verify_strict(
         &domain.message(canonical_body),
         &Signature::from_bytes(signature.as_bytes()),

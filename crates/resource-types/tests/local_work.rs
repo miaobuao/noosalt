@@ -87,6 +87,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::DomainPhaseSecret,
         LocalRecordPurpose::DomainIndexKey,
         LocalRecordPurpose::SoftwarePrivateKey,
+        LocalRecordPurpose::RecoveryBundle,
     ]
     .into_iter()
     .enumerate()
@@ -97,7 +98,7 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             Ok(purpose)
         );
     }
-    for unknown in [13, 23, 0x20, 0xf6] {
+    for unknown in [14, 23, 0x20, 0xf6] {
         assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
     }
     let user = UserId::from_bytes([1; 32]);
@@ -137,6 +138,18 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
     assert_ne!(
         progress,
         RetentionRootId::for_file_commit(user, device, OperationId::from_bytes([3; 32]))
+    );
+    let backup = resource_types::BackupId::from_bytes([0x91; 32]);
+    let bundle_root = RetentionRootId::for_recovery_bundle(user, backup);
+    assert_ne!(bundle_root, root);
+    assert_ne!(bundle_root, progress);
+    assert_ne!(
+        bundle_root,
+        RetentionRootId::for_recovery_bundle(UserId::from_bytes([3; 32]), backup)
+    );
+    assert_ne!(
+        bundle_root,
+        RetentionRootId::for_recovery_bundle(user, resource_types::BackupId::from_bytes([3; 32]))
     );
     assert_ne!(
         operation.as_bytes(),

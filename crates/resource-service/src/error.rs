@@ -58,6 +58,16 @@ pub enum IntentError {
     StaleRecoveryRequest,
     RecoveryMaterial(crate::RecoveryMaterialError),
     MissingFileObject(ObjectId),
+    UnknownRecoveryTarget,
+    InvalidRecoveryTarget,
+    RecoveryTargetConflict,
+    NoApprovedRecoveryTarget,
+    UnknownFileProtection,
+    FileProtectionConflict,
+    InvalidCustodyReceipt,
+    MissingCustodyReceipt,
+    InvalidCustodyReplicaCheck,
+    IncompleteCustodyReplicaCheck,
 }
 
 impl From<RecoveryBundleError> for IntentError {

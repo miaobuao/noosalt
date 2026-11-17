@@ -1,11 +1,20 @@
 use resource_crypto::{
-    CryptoError, DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, ManagementSigner,
-    ManagementSigningKey, SigningDomain, verify_ed25519_signature,
+    CryptoError, CustodianSigner, CustodianSigningKey, DeviceSigner, DeviceSigningKey,
+    DeviceSigningPurpose, ManagementSigner, ManagementSigningKey, SigningDomain,
+    sign_custodian_receipt, sign_device_custody_receipt, verify_custody_receipt_signature,
+    verify_ed25519_public_key, verify_ed25519_signature,
 };
 use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
+use resource_types::recovery::{
+    CustodyActor, CustodyDurability, CustodyReceiptClaimV1, SignedCustodyReceiptV1,
+};
 use resource_types::replication::{DeviceSessionProof, SessionRole};
-use resource_types::{AccessDomainId, Ed25519Signature};
+use resource_types::{
+    AccessDomainId, BackupId, CanonicalSet, CustodianId, DeviceId, Ed25519Signature, FactId,
+    FileVersionId, LocalStoreId, ObjectId, ProtocolProfileId, RecoveryTargetId, ResourceId,
+    ResourceRef, Subject, UserId,
+};
 
 use super::support::{FailingEntropy, TestEntropy};
 
@@ -68,6 +77,7 @@ fn device_signatures_bind_all_bytes_and_separate_purposes() {
         DeviceSigningPurpose::UserRequest,
         DeviceSigningPurpose::DomainRequest,
         DeviceSigningPurpose::ContentFact,
+        DeviceSigningPurpose::CustodyReceipt,
     ];
     for purpose in purposes {
         let signature = device.sign_device(purpose, b"\x82\x01\x40").unwrap();
@@ -152,6 +162,7 @@ fn management_keys_are_independent_and_have_a_separate_possession_proof() {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn weak_noncanonical_and_invalid_device_keys_fail_closed() {
     let device = DeviceSigningKey::generate(&mut TestEntropy(0x55)).unwrap();
+    verify_ed25519_public_key(device.device_id().as_bytes()).unwrap();
     let signature = device
         .sign_device(DeviceSigningPurpose::ContentFact, b"body")
         .unwrap();
@@ -163,6 +174,10 @@ fn weak_noncanonical_and_invalid_device_keys_fail_closed() {
     noncanonical[0] = 0xee;
     noncanonical[31] = 0x7f;
     for key in [[0; 32], identity, invalid, noncanonical] {
+        assert_eq!(
+            verify_ed25519_public_key(&key),
+            Err(CryptoError::InvalidVerificationKey),
+        );
         assert_eq!(
             verify_ed25519_signature(&key, SigningDomain::ContentFact, b"body", &signature),
             Err(CryptoError::InvalidVerificationKey),
@@ -185,7 +200,147 @@ fn weak_noncanonical_and_invalid_device_keys_fail_closed() {
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
-fn entropy_failure_produces_neither_device_nor_management_key() {
+fn custody_receipts_separate_device_and_custodian_domains_and_precheck_signers() {
+    struct CountingDeviceSigner<'a> {
+        inner: &'a DeviceSigningKey,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl DeviceSigner for CountingDeviceSigner<'_> {
+        fn device_id(&self) -> DeviceId {
+            self.inner.device_id()
+        }
+
+        fn sign_device(
+            &self,
+            purpose: DeviceSigningPurpose,
+            canonical_body: &[u8],
+        ) -> Result<Ed25519Signature, CryptoError> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.sign_device(purpose, canonical_body)
+        }
+    }
+
+    struct CountingCustodianSigner<'a> {
+        inner: &'a CustodianSigningKey,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CustodianSigner for CountingCustodianSigner<'_> {
+        fn custodian_id(&self) -> CustodianId {
+            self.inner.custodian_id()
+        }
+
+        fn sign_custody_receipt(
+            &self,
+            canonical_body: &[u8],
+        ) -> Result<Ed25519Signature, CryptoError> {
+            self.calls.set(self.calls.get() + 1);
+            self.inner.sign_custody_receipt(canonical_body)
+        }
+    }
+
+    let owner = UserId::from_bytes([0x10; 32]);
+    let peer_key = DeviceSigningKey::generate(&mut TestEntropy(0x31)).unwrap();
+    let other_device = DeviceSigningKey::generate(&mut TestEntropy(0x32)).unwrap();
+    let custodian_key = CustodianSigningKey::generate(&mut TestEntropy(0x33)).unwrap();
+    let other_custodian = CustodianSigningKey::generate(&mut TestEntropy(0x34)).unwrap();
+
+    let base_claim = CustodyReceiptClaimV1 {
+        profile: ProtocolProfileId::from_bytes([1; 32]),
+        destination: RecoveryTargetId::from_bytes([2; 32]),
+        actor: CustodyActor::PeerDevice(Subject {
+            user: owner,
+            device: peer_key.device_id(),
+        }),
+        custodian_store: LocalStoreId::from_bytes([3; 32]),
+        owner,
+        target: ResourceRef {
+            domain: AccessDomainId::from_bytes([4; 32]),
+            resource: ResourceId::from_bytes([9; 32]),
+        },
+        version: FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([5; 32]))),
+        backup: BackupId::from_bytes([6; 32]),
+        bundle_object: ObjectId::from_bytes([7; 32]),
+        body_objects: CanonicalSet::new(vec![ObjectId::from_bytes([8; 32])]),
+        durability: CustodyDurability::IndependentDurable,
+    };
+
+    let wrong_device = CountingDeviceSigner {
+        inner: &other_device,
+        calls: std::cell::Cell::new(0),
+    };
+    assert_eq!(
+        sign_device_custody_receipt(base_claim.clone(), &wrong_device),
+        Err(CryptoError::SigningKeyMismatch),
+    );
+    assert_eq!(wrong_device.calls.get(), 0);
+
+    let mut invalid_claim = base_claim.clone();
+    invalid_claim.body_objects = CanonicalSet::new(Vec::new());
+    let peer_signer = CountingDeviceSigner {
+        inner: &peer_key,
+        calls: std::cell::Cell::new(0),
+    };
+    assert_eq!(
+        sign_device_custody_receipt(invalid_claim, &peer_signer),
+        Err(CryptoError::InvalidCipherObject),
+    );
+    assert_eq!(peer_signer.calls.get(), 0);
+
+    let device_receipt = sign_device_custody_receipt(base_claim.clone(), &peer_signer).unwrap();
+    assert_eq!(peer_signer.calls.get(), 1);
+    verify_custody_receipt_signature(&device_receipt).unwrap();
+
+    // Cross-actor confusion: reinterpreting the same public key bytes as a Custodian fails domain separation.
+    let cross_actor = SignedCustodyReceiptV1 {
+        claim: CustodyReceiptClaimV1 {
+            actor: CustodyActor::Custodian(CustodianId::from_bytes(
+                *peer_key.device_id().as_bytes(),
+            )),
+            ..base_claim.clone()
+        },
+        signature: device_receipt.signature,
+    };
+    assert_eq!(
+        verify_custody_receipt_signature(&cross_actor),
+        Err(CryptoError::InvalidSignature),
+    );
+
+    let custodian_claim = CustodyReceiptClaimV1 {
+        actor: CustodyActor::Custodian(custodian_key.custodian_id()),
+        ..base_claim
+    };
+    let wrong_custodian = CountingCustodianSigner {
+        inner: &other_custodian,
+        calls: std::cell::Cell::new(0),
+    };
+    assert_eq!(
+        sign_custodian_receipt(custodian_claim.clone(), &wrong_custodian),
+        Err(CryptoError::SigningKeyMismatch),
+    );
+    assert_eq!(wrong_custodian.calls.get(), 0);
+
+    let custodian_signer = CountingCustodianSigner {
+        inner: &custodian_key,
+        calls: std::cell::Cell::new(0),
+    };
+    let custodian_receipt =
+        sign_custodian_receipt(custodian_claim.clone(), &custodian_signer).unwrap();
+    assert_eq!(custodian_signer.calls.get(), 1);
+    verify_custody_receipt_signature(&custodian_receipt).unwrap();
+
+    let mut tampered = custodian_receipt.clone();
+    tampered.claim.backup = BackupId::from_bytes([0xff; 32]);
+    assert_eq!(
+        verify_custody_receipt_signature(&tampered),
+        Err(CryptoError::InvalidSignature),
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn entropy_failure_produces_neither_device_nor_management_nor_custodian_key() {
     assert!(matches!(
         DeviceSigningKey::generate(&mut FailingEntropy(1)),
         Err(CryptoError::EntropyUnavailable),
@@ -195,6 +350,10 @@ fn entropy_failure_produces_neither_device_nor_management_key() {
             ControlScope::Domain(AccessDomainId::from_bytes([1; 32])),
             &mut FailingEntropy(1),
         ),
+        Err(CryptoError::EntropyUnavailable),
+    ));
+    assert!(matches!(
+        CustodianSigningKey::generate(&mut FailingEntropy(1)),
         Err(CryptoError::EntropyUnavailable),
     ));
 }

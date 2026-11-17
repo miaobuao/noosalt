@@ -55,6 +55,7 @@ run = [
   "node verification/fetch-schedule/check.mjs",
   "node verification/fetch-sources/check.mjs",
   "node verification/fetch-events/check.mjs",
+  "node verification/file-protection/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -76,4 +77,5 @@ run = [
   "node verification/fetch-schedule/check.mjs --mutations",
   "node verification/fetch-sources/check.mjs --mutations",
   "node verification/fetch-events/check.mjs --mutations",
+  "node verification/file-protection/check.mjs --mutations",
 ]

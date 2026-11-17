@@ -21,6 +21,7 @@ mod notification;
 mod onboarding;
 mod operation;
 mod private_keys;
+mod protection;
 mod reading;
 mod recovery_target;
 mod replication;
@@ -57,6 +58,11 @@ pub use onboarding::{
     RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupIdentity, UserSetupStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
+pub use protection::{
+    CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,
+    FileProtectionPhase, FileProtectionStatus, RecoveryTargetPhase, RecoveryTargetSpec,
+    RecoveryTargetStatus,
+};
 pub use reading::{
     FileBodyCheck, FilePhaseRecoveryMaterial, FileReadCheckpoint, FileReadStep, FileReadStream,
     ValidatedFileContentClosure, ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,

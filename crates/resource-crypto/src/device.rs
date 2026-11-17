@@ -14,6 +14,7 @@ pub enum DeviceSigningPurpose {
     UserRequest,
     DomainRequest,
     ContentFact,
+    CustodyReceipt,
 }
 
 impl DeviceSigningPurpose {
@@ -25,6 +26,7 @@ impl DeviceSigningPurpose {
             Self::UserRequest => SigningDomain::UserRequest,
             Self::DomainRequest => SigningDomain::DomainRequest,
             Self::ContentFact => SigningDomain::ContentFact,
+            Self::CustodyReceipt => SigningDomain::DeviceCustodyReceipt,
         }
     }
 }
@@ -227,7 +229,7 @@ pub trait RecoverySigner {
     ) -> Result<Ed25519Signature, CryptoError>;
 }
 
-fn generate_key(entropy: &mut impl EntropySource) -> Result<SigningKey, CryptoError> {
+pub(crate) fn generate_key(entropy: &mut impl EntropySource) -> Result<SigningKey, CryptoError> {
     let mut seed = Zeroizing::new([0; 32]);
     entropy
         .fill_256_bits(&mut seed)

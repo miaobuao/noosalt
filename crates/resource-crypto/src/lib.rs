@@ -1,6 +1,7 @@
 //! Purpose-separated cryptographic operations, without content interpretation,
 //! resource authorization, persistence or platform randomness implementations.
 
+mod custody;
 mod device;
 mod error;
 mod hpke;
@@ -13,6 +14,10 @@ mod private_keys;
 mod recovery;
 mod signature;
 
+pub use custody::{
+    CustodianSigner, CustodianSigningKey, sign_custodian_receipt, sign_device_custody_receipt,
+    verify_custody_receipt_signature,
+};
 pub use device::{
     DeviceSigner, DeviceSigningKey, DeviceSigningPurpose, ManagementSigner, ManagementSigningKey,
     RecoverySigner, RecoverySigningPurpose,
@@ -36,4 +41,4 @@ pub use object::{
 pub use ports::{EntropySource, EntropyUnavailable};
 pub use private_keys::ProtectablePrivateKey;
 pub use recovery::{open_recovery_bundle, seal_recovery_bundle};
-pub use signature::{SigningDomain, verify_ed25519_signature};
+pub use signature::{SigningDomain, verify_ed25519_public_key, verify_ed25519_signature};
