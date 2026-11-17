@@ -1020,6 +1020,337 @@ fn all_devices_lost_cold_disaster_recovery_from_custodian_replica() {
     assert_eq!(slice_bytes, b"\x00\xff-bravo-");
 }
 
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn protection_changed_and_custody_task_index_drive_lifecycle() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use resource_service::{CustodyTaskKey, CustodyTaskKind};
+
+    struct FlagWake(AtomicBool);
+    impl Wake for FlagWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_ready(fut: &mut Pin<Box<resource_service::ProtectionChanged>>) -> bool {
+        let flag = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker = Waker::from(flag);
+        let mut cx = Context::from_waker(&waker);
+        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(()))
+    }
+
+    let alice = Actor::new(31);
+    let mut entropy = Entropy(0x55);
+    let custodian = CustodianSigningKey::generate(&mut entropy).unwrap();
+    let (mut session, manager) = setup_ready(&[&alice]);
+    let mut objects = TestObjects::default();
+    let key = index();
+    let (fact_id, version, closure) = commit_and_check_closure(
+        &mut session,
+        &mut objects,
+        &alice,
+        &key,
+        &[b"autonomous-custody-lifecycle"],
+        OperationId::from_bytes([0x61; 32]),
+        &mut entropy,
+    );
+    make_ready(&mut session, &alice, &manager, vec![fact_id]);
+
+    let caller = alice.caller(session.kernel().unwrap());
+    let mut changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert!(!is_ready(&mut changed));
+    assert!(session.pending_custody_tasks(&caller).unwrap().is_empty());
+
+    // 1. Approving a target wakes subscribers.
+    let spec = RecoveryTargetSpec {
+        actor: CustodyActor::Custodian(custodian.custodian_id()),
+        durability: CustodyDurability::IndependentDurable,
+    };
+    session
+        .approve_recovery_target(&caller, TARGET_A, spec, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert!(!is_ready(&mut changed));
+
+    // 2. Preparing protection wakes subscribers and emits UploadAndVerify.
+    session
+        .prepare_file_protection(&caller, BACKUP_A, &closure, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+
+    let task_key = CustodyTaskKey {
+        target: target(),
+        version,
+        destination: TARGET_A,
+    };
+    let tasks = session.pending_custody_tasks(&caller).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].key, task_key);
+    assert_eq!(tasks[0].kind, CustodyTaskKind::UploadAndVerify);
+    assert_eq!(tasks[0].backup, BACKUP_A);
+    assert_eq!(
+        session.custody_task_for(&caller, task_key).unwrap(),
+        Some(tasks[0])
+    );
+
+    // 3. Recording receipt wakes subscribers and transitions task to Verify.
+    let bundle = session
+        .read_file_protection_bundle(&caller, target(), version)
+        .unwrap();
+    let receipt = sign_custodian_receipt(
+        CustodyReceiptClaimV1 {
+            profile: PROFILE,
+            destination: TARGET_A,
+            actor: spec.actor,
+            custodian_store: CUSTODIAN_STORE_A,
+            owner: alice.subject.user,
+            target: target(),
+            version,
+            backup: BACKUP_A,
+            bundle_object: bundle.id(),
+            body_objects: closure.content().body().objects().clone(),
+            durability: CustodyDurability::IndependentDurable,
+        },
+        &custodian,
+    )
+    .unwrap();
+    session
+        .record_custody_receipt(&caller, receipt, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert_eq!(
+        session
+            .custody_task_for(&caller, task_key)
+            .unwrap()
+            .unwrap()
+            .kind,
+        CustodyTaskKind::Verify
+    );
+
+    // 4. Reporting check failure transitions to RepairAndVerify and wakes ONCE;
+    //    duplicate check failure does NOT fire a spurious wakeup.
+    session
+        .report_custody_check_failure(&caller, target(), version, TARGET_A, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert_eq!(
+        session
+            .custody_task_for(&caller, task_key)
+            .unwrap()
+            .unwrap()
+            .kind,
+        CustodyTaskKind::RepairAndVerify
+    );
+
+    session
+        .report_custody_check_failure(&caller, target(), version, TARGET_A, &mut entropy)
+        .unwrap();
+    assert!(!is_ready(&mut changed));
+
+    // 5. Completing replica check clears pending_custody_tasks while keeping recheck index.
+    let mut check = session
+        .begin_custody_replica_check(
+            &caller,
+            TARGET_A,
+            FileReadRequest {
+                target: target(),
+                version: fact_id,
+                proofs: &[],
+            },
+            &key,
+        )
+        .unwrap();
+    loop {
+        match session
+            .next_custody_replica_step(&caller, &mut check)
+            .unwrap()
+        {
+            CustodyReplicaCheckStep::NeedBundle(_) => session
+                .supply_custody_replica_bundle(&caller, &mut check, &bundle)
+                .unwrap(),
+            CustodyReplicaCheckStep::NeedBodyObject(id) => session
+                .supply_custody_replica_object(
+                    &caller,
+                    &mut check,
+                    &objects.read(id).unwrap().unwrap(),
+                )
+                .unwrap(),
+            CustodyReplicaCheckStep::Complete => break,
+        }
+    }
+    session
+        .finish_custody_replica_check(&caller, check, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert!(session.pending_custody_tasks(&caller).unwrap().is_empty());
+    assert_eq!(session.custody_task_for(&caller, task_key).unwrap(), None);
+    assert_eq!(
+        session
+            .custody_recheck_task(&caller, task_key)
+            .unwrap()
+            .unwrap()
+            .kind,
+        CustodyTaskKind::Verify
+    );
+    assert_eq!(
+        session
+            .custody_target_recheck_keys(&caller, TARGET_A)
+            .unwrap(),
+        vec![task_key]
+    );
+
+    // 6. Revoking target wakes subscribers and clears recheck keys too.
+    session
+        .revoke_recovery_target(&caller, TARGET_A, &mut entropy)
+        .unwrap();
+    assert!(is_ready(&mut changed));
+    assert!(session.pending_custody_tasks(&caller).unwrap().is_empty());
+    assert_eq!(
+        session.custody_recheck_task(&caller, task_key).unwrap(),
+        None
+    );
+    assert!(
+        session
+            .custody_target_recheck_keys(&caller, TARGET_A)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn protection_changed_wakes_on_peer_retirement_uncertain_writes_and_lock() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, Wake, Waker};
+
+    struct FlagWake(AtomicBool);
+    impl Wake for FlagWake {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_ready(fut: &mut Pin<Box<resource_service::ProtectionChanged>>) -> bool {
+        let flag = Arc::new(FlagWake(AtomicBool::new(false)));
+        let waker = Waker::from(flag);
+        let mut cx = Context::from_waker(&waker);
+        matches!(fut.as_mut().poll(&mut cx), Poll::Ready(()))
+    }
+
+    let alice = Actor::new(32);
+    let mut entropy = Entropy(0x91);
+    let peer_key = DeviceSigningKey::generate(&mut entropy).unwrap();
+    let peer_receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let peer_subject = resource_core::Subject {
+        user: alice.subject.user,
+        device: peer_key.device_id(),
+    };
+    let fault = Rc::new(Cell::new(None));
+    let repo = FaultRepository {
+        inner: TestRepository::default(),
+        fault: fault.clone(),
+    };
+    let (mut session, _manager) = setup_repository_ready(repo, &[&alice], 0x90);
+    let enroll = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![
+                DeviceRegistration::sign(
+                    alice.subject.user,
+                    EndpointId::from_bytes([0x41; 32]),
+                    peer_receiving.public_key(),
+                    &peer_key,
+                )
+                .unwrap(),
+            ],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        1,
+    );
+    let enroll_id = UserControlId::from_object_id(enroll.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(enroll)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let caller = alice.caller(session.kernel().unwrap());
+    session
+        .approve_recovery_target(
+            &caller,
+            TARGET_A,
+            RecoveryTargetSpec {
+                actor: CustodyActor::PeerDevice(peer_subject),
+                durability: CustodyDurability::IndependentDurable,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+
+    // 1. Peer device retirement via ObserveUser wakes protection_changed.
+    let mut changed = Box::pin(session.protection_changed(&caller).unwrap());
+    assert!(!is_ready(&mut changed));
+    let retire = user_record(
+        &alice,
+        enroll_id,
+        DeviceChanges {
+            enroll: vec![],
+            retire: CanonicalSet::new(vec![peer_subject.device]),
+            next_manager: None,
+        },
+        2,
+    );
+    session
+        .apply_control(
+            ControlTransition::ObserveUser(Box::new(retire)),
+            &mut entropy,
+        )
+        .unwrap();
+    assert!(is_ready(&mut changed));
+
+    // 2. Uncertain AfterCommit write on custody target still wakes protection_changed.
+    let custodian = CustodianSigningKey::generate(&mut entropy).unwrap();
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    fault.set(Some(Fault::AfterCommit));
+    assert!(matches!(
+        session.approve_recovery_target(
+            &caller,
+            TARGET_B,
+            RecoveryTargetSpec {
+                actor: CustodyActor::Custodian(custodian.custodian_id()),
+                durability: CustodyDurability::IndependentDurable,
+            },
+            &mut entropy,
+        ),
+        Err(IntentError::Repository(RepositoryError::OutcomeUnknown))
+    ));
+    assert!(is_ready(&mut changed));
+
+    // 3. Recovery wakes pre-existing waiters, and session.lock() wakes subscribers too.
+    session.recover(&mut entropy).unwrap();
+    let caller = alice.caller(session.kernel().unwrap());
+    changed = Box::pin(session.protection_changed(&caller).unwrap());
+    session.lock().unwrap();
+    assert!(is_ready(&mut changed));
+}
+
 #[cfg(target_os = "linux")]
 mod linux_sqlite {
     use std::process::Command;

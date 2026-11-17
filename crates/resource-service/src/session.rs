@@ -8,7 +8,7 @@ use resource_core::{Caller, ControlTransition, Kernel, PreparedAdmission, Subjec
 use resource_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use resource_types::local::{LocalRecordPurpose, RecordRevision};
 use resource_types::seal::HistorySealIndex;
-use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
+use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId, ResourceKind};
 
 use crate::control_evidence::ControlEvidenceIndex;
 use crate::control_work::DomainControlWorkIndex;
@@ -20,7 +20,7 @@ use crate::journal::{
 };
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
-use crate::protection::ProtectionIndex;
+use crate::protection::{ProtectionChanges, ProtectionIndex};
 use crate::replication::BodyDemands;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
@@ -60,6 +60,7 @@ pub struct ResourceSession<R: Repository> {
     control_evidence: ControlEvidenceIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
+    protection_changes: ProtectionChanges,
     recovery_request: Option<Arc<()>>,
     frontier: SessionFrontier,
     pending: Option<PendingTransition>,
@@ -197,6 +198,7 @@ impl<R: Repository> ResourceSession<R> {
             control_evidence: ControlEvidenceIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
+            protection_changes: ProtectionChanges::default(),
             recovery_request: None,
             frontier: SessionFrontier::default(),
             pending: None,
@@ -256,18 +258,33 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
         self.check_ready()?;
+        let protection_user = match &transition {
+            ControlTransition::InitializeUser { expected_user, .. } => Some(*expected_user),
+            ControlTransition::ObserveUser(record) => Some(record.host.subject.user),
+            ControlTransition::RecoverUser(recovery) => Some(recovery.user),
+            _ => None,
+        };
         if let Err(error) = crate::facts::apply_control(&mut self.kernel, &self.store, &transition)
         {
             self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
                 != self.frontier.checkpoint;
+            if self.blocked
+                && let Some(user) = protection_user
+            {
+                self.protection_changes.changed(user);
+            }
             return Err(error);
         }
-        self.persist_event_with_deferred(
+        let result = self.persist_event_with_deferred(
             SessionEvent::Control(transition),
             Vec::new(),
             management_result.then_some(DeferredWrite::ManagementResult),
             entropy,
-        )
+        );
+        if let Some(user) = protection_user {
+            self.protection_changes.changed(user);
+        }
+        result
     }
 
     fn persist_event(
@@ -454,6 +471,7 @@ impl<R: Repository> ResourceSession<R> {
     pub fn recover(&mut self, entropy: &mut impl EntropySource) -> Result<(), IntentError> {
         self.recovery_request = None;
         self.fetch_changes = FetchChanges::default();
+        self.protection_changes = ProtectionChanges::default();
         self.body_demands = BodyDemands::default();
         self.blocked = true;
         self.store.recover()?;
@@ -641,11 +659,16 @@ impl<R: Repository> ResourceSession<R> {
             self.blocked = false;
             return Ok(id);
         }
-        self.persist_event(
+        let is_file = fact.original().encrypted.header.context.kind == ResourceKind::File;
+        let result = self.persist_event(
             SessionEvent::Admit(fact.original().clone()),
             writes,
             entropy,
-        )?;
+        );
+        if is_file {
+            self.protection_changes.changed_all();
+        }
+        result?;
         Ok(id)
     }
 
@@ -657,6 +680,7 @@ impl<R: Repository> ResourceSession<R> {
         self.recovery_request = None;
         self.locked = true;
         self.fetch_changes = FetchChanges::default();
+        self.protection_changes = ProtectionChanges::default();
         self.body_demands = BodyDemands::default();
         Ok(self.kernel.lock()?)
     }

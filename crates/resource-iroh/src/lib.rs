@@ -15,6 +15,7 @@ mod file_fetch;
 mod framing;
 mod handshake;
 mod metadata;
+mod protection;
 mod recovery;
 mod resource_seal;
 mod sources;
@@ -51,6 +52,11 @@ pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof,
 pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
+};
+pub use protection::{
+    ProtectionAction, ProtectionAttempt, ProtectionAttempts, ProtectionDispatch, ProtectionDriver,
+    ProtectionEvent, ProtectionOutcome, ProtectionProgress, ProtectionReady, ProtectionScan,
+    ProtectionSchedule, ProtectionTargets, ProtectionTurn, ProtectionWaits,
 };
 pub use recovery::{
     RecoveryChallenge, RecoveryControlClient, RecoveryControlFetch, RecoveryControlFetchProgress,

@@ -62,8 +62,8 @@ pub use onboarding::{
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use protection::{
     CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,
-    FileProtectionPhase, FileProtectionStatus, RecoveryTargetPhase, RecoveryTargetSpec,
-    RecoveryTargetStatus,
+    CustodyTaskKey, CustodyTaskKind, FileProtectionPhase, FileProtectionStatus, PendingCustodyTask,
+    ProtectionChanged, RecoveryTargetPhase, RecoveryTargetSpec, RecoveryTargetStatus,
 };
 pub use reading::{
     FileBodyCheck, FilePhaseRecoveryMaterial, FileReadCheckpoint, FileReadStep, FileReadStream,

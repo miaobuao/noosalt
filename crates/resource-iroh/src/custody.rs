@@ -118,16 +118,34 @@ impl DeviceConnection {
         scope: ReplicaCustodyScope,
         maximum_response_bytes: usize,
     ) -> Result<CustodyOpening<'_>, TransportError> {
-        kernel.check_device_session(self.session(), self.observation())?;
-        Ok(CustodyOpening {
-            owner: ConnectionOwner::Borrowed(self),
+        CustodyOpening::begin_with_owner(
+            ConnectionOwner::Borrowed(self),
+            kernel,
             scope,
-            maximum_response: maximum_response_bytes,
-        })
+            maximum_response_bytes,
+        )
     }
 }
 
 impl<'c> CustodyOpening<'c> {
+    pub(crate) fn begin_with_owner(
+        owner: ConnectionOwner<'c>,
+        kernel: &Kernel,
+        scope: ReplicaCustodyScope,
+        maximum_response_bytes: usize,
+    ) -> Result<Self, TransportError> {
+        kernel.check_device_session(owner.session(), owner.observation())?;
+        Ok(CustodyOpening {
+            owner,
+            scope,
+            maximum_response: maximum_response_bytes,
+        })
+    }
+
+    pub(crate) fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.owner.session().invalidated()
+    }
+
     pub async fn open(self) -> Result<CustodyClient<'c>, TransportError> {
         Ok(CustodyClient {
             channel: Channel::open(self.owner, self.scope).await?,
@@ -139,6 +157,10 @@ impl<'c> CustodyOpening<'c> {
 impl<'c> CustodyClient<'c> {
     pub fn scope(&self) -> ReplicaCustodyScope {
         self.channel.scope
+    }
+
+    pub(crate) fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.channel.owner.session().invalidated()
     }
 
     pub async fn exchange(
@@ -233,6 +255,10 @@ impl<'c> CustodyClient<'c> {
 }
 
 impl<'c> CustodyUpload<'c> {
+    pub(crate) fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.client.invalidated()
+    }
+
     pub fn advance<R: Repository>(
         &mut self,
         session: &mut ResourceSession<R>,
@@ -328,6 +354,10 @@ impl<'c> CustodyUpload<'c> {
 }
 
 impl<'c, 'k> CustodyCheckFetch<'c, 'k> {
+    pub(crate) fn invalidated(&self) -> DeviceSessionInvalidated {
+        self.client.invalidated()
+    }
+
     pub fn advance<R: Repository>(
         &mut self,
         session: &mut ResourceSession<R>,

@@ -12,9 +12,9 @@ use crate::ValidatedFileRecoveryClosure;
 use crate::journal::SessionEntry;
 use crate::protection::{
     BUNDLE_PURPOSE, CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase,
-    FileProtectionBinding, FileProtectionEvent, FileProtectionPhase, FileProtectionStatus,
-    RecoveryTargetEvent, RecoveryTargetPhase, RecoveryTargetSpec, RecoveryTargetStatus,
-    StoredRecoveryBundle,
+    CustodyTaskKey, FileProtectionBinding, FileProtectionEvent, FileProtectionPhase,
+    FileProtectionStatus, PendingCustodyTask, ProtectionChanged, RecoveryTargetEvent,
+    RecoveryTargetPhase, RecoveryTargetSpec, RecoveryTargetStatus, StoredRecoveryBundle,
 };
 
 impl<R: Repository> ResourceSession<R> {
@@ -253,6 +253,65 @@ impl<R: Repository> ResourceSession<R> {
                 )
             })
             .collect())
+    }
+
+    /// Register before inspecting pending protection/custody work to avoid a
+    /// lost wake between the empty check and sleeping. Ready only asks the
+    /// host to recheck through this service; uncertain writes, user device
+    /// retirement, file admission, and session invalidation also wake it.
+    pub fn protection_changed(&self, caller: &Caller) -> Result<ProtectionChanged, IntentError> {
+        let kernel = self.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        Ok(self.protection_changes.subscribe(subject.user))
+    }
+
+    /// Enumerate pending custody work across active approved targets and
+    /// existing protection plans (`UploadAndVerify`, `Verify`, `RepairAndVerify`).
+    pub fn pending_custody_tasks(
+        &self,
+        caller: &Caller,
+    ) -> Result<Vec<PendingCustodyTask>, IntentError> {
+        let kernel = self.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        Ok(self.protection.pending_tasks(kernel, subject.user))
+    }
+
+    /// Indexed lookup for whether `key` currently requires upload, verify, or
+    /// repair against an active approved recovery target.
+    pub fn custody_task_for(
+        &self,
+        caller: &Caller,
+        key: CustodyTaskKey,
+    ) -> Result<Option<PendingCustodyTask>, IntentError> {
+        let kernel = self.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        Ok(self.protection.task_for(kernel, subject.user, key))
+    }
+
+    /// Indexed lookup for an explicit or periodic custody recheck, including
+    /// already `ReplicaVerified` replicas on an active target.
+    pub fn custody_recheck_task(
+        &self,
+        caller: &Caller,
+        key: CustodyTaskKey,
+    ) -> Result<Option<PendingCustodyTask>, IntentError> {
+        let kernel = self.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        Ok(self.protection.recheck_task(kernel, subject.user, key))
+    }
+
+    /// Enumerate verified replicas currently relying on `destination` for
+    /// periodic host-triggered health rechecks.
+    pub fn custody_target_recheck_keys(
+        &self,
+        caller: &Caller,
+        destination: RecoveryTargetId,
+    ) -> Result<Vec<CustodyTaskKey>, IntentError> {
+        let kernel = self.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        Ok(self
+            .protection
+            .target_recheck_keys(kernel, subject.user, destination))
     }
 
     /// Record a counterparty's signed custody statement after checking Ed25519
@@ -511,6 +570,23 @@ impl<R: Repository> ResourceSession<R> {
         writes: Vec<resource_core::repository::RecordWrite>,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
+        let protection_user = match &event {
+            SessionEvent::RecoveryTarget(RecoveryTargetEvent::Approve { approver, .. }) => {
+                Some(approver.user)
+            }
+            SessionEvent::RecoveryTarget(RecoveryTargetEvent::Revoke { revoker, .. }) => {
+                Some(revoker.user)
+            }
+            SessionEvent::FileProtection(FileProtectionEvent::Prepare(binding)) => {
+                Some(binding.requester.user)
+            }
+            SessionEvent::FileProtection(
+                FileProtectionEvent::RecordReceipt { observer, .. }
+                | FileProtectionEvent::VerifyReplica { observer, .. }
+                | FileProtectionEvent::FailReplica { observer, .. },
+            ) => Some(observer.user),
+            _ => None,
+        };
         event.apply(
             &mut self.kernel,
             &mut self.retention,
@@ -522,6 +598,10 @@ impl<R: Repository> ResourceSession<R> {
             &self.store,
         )?;
         self.blocked = true;
-        self.persist_event(event, writes, entropy)
+        let result = self.persist_event(event, writes, entropy);
+        if let Some(user) = protection_user {
+            self.protection_changes.changed(user);
+        }
+        result
     }
 }

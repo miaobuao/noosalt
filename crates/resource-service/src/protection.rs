@@ -18,7 +18,67 @@ use resource_types::{
 use crate::IntentError;
 use crate::store::EncryptedStore;
 
+mod changes;
+pub use changes::ProtectionChanged;
+pub(crate) use changes::ProtectionChanges;
+
 pub(crate) const BUNDLE_PURPOSE: LocalRecordPurpose = LocalRecordPurpose::RecoveryBundle;
+
+/// Unique key identifying one version's custody work against one approved
+/// recovery target destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CustodyTaskKey {
+    pub target: ResourceRef,
+    pub version: FileVersionId,
+    pub destination: RecoveryTargetId,
+}
+
+impl CustodyTaskKey {
+    fn sort_key(
+        &self,
+    ) -> (
+        resource_types::AccessDomainId,
+        resource_types::ResourceId,
+        FileVersionId,
+        RecoveryTargetId,
+    ) {
+        (
+            self.target.domain,
+            self.target.resource,
+            self.version,
+            self.destination,
+        )
+    }
+}
+
+impl Ord for CustodyTaskKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for CustodyTaskKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Runtime custody action derived from `ProtectionIndex` for an active
+/// approved target and existing protection plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CustodyTaskKind {
+    UploadAndVerify,
+    Verify,
+    RepairAndVerify,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingCustodyTask {
+    pub key: CustodyTaskKey,
+    pub actor: CustodyActor,
+    pub backup: BackupId,
+    pub kind: CustodyTaskKind,
+}
 
 /// Approved encrypted-backup destination specification. Same-device/disk paths
 /// and evictable browser origins are rejected before persisting approval.
@@ -627,11 +687,133 @@ impl ProtectionIndex {
         self.status_for_plan(kernel, owner, plan)
     }
 
-    pub fn user_file_statuses(&self, kernel: &Kernel, owner: UserId) -> Vec<FileProtectionStatus> {
+    fn owner_plans(&self, owner: UserId) -> impl Iterator<Item = &FileProtectionPlan> {
+        let min_domain = resource_types::AccessDomainId::from_bytes([0; 32]);
+        let max_domain = resource_types::AccessDomainId::from_bytes([0xff; 32]);
+        let min_res = resource_types::ResourceId::from_bytes([0; 32]);
+        let max_res = resource_types::ResourceId::from_bytes([0xff; 32]);
+        let min_ver = FileVersionId::from_fact_id(resource_types::FactId::from_object_id(
+            ObjectId::from_bytes([0; 32]),
+        ));
+        let max_ver = FileVersionId::from_fact_id(resource_types::FactId::from_object_id(
+            ObjectId::from_bytes([0xff; 32]),
+        ));
         self.plans
-            .iter()
-            .filter(|((user, _, _, _), _)| *user == owner)
-            .map(|(_, plan)| self.status_for_plan(kernel, owner, plan))
+            .range((owner, min_domain, min_res, min_ver)..=(owner, max_domain, max_res, max_ver))
+            .map(|(_, plan)| plan)
+    }
+
+    pub fn user_file_statuses(&self, kernel: &Kernel, owner: UserId) -> Vec<FileProtectionStatus> {
+        self.owner_plans(owner)
+            .map(|plan| self.status_for_plan(kernel, owner, plan))
+            .collect()
+    }
+
+    fn task_for_plan_target(
+        target: &StoredTarget,
+        plan: &FileProtectionPlan,
+        include_verified_recheck: bool,
+    ) -> Option<PendingCustodyTask> {
+        let kind = match plan.replicas.get(&target.id) {
+            None => CustodyTaskKind::UploadAndVerify,
+            Some(replica) => match replica.phase {
+                CustodyReplicaPhase::ReceiptRecorded => CustodyTaskKind::Verify,
+                CustodyReplicaPhase::CheckFailed => CustodyTaskKind::RepairAndVerify,
+                CustodyReplicaPhase::ReplicaVerified if include_verified_recheck => {
+                    CustodyTaskKind::Verify
+                }
+                CustodyReplicaPhase::ReplicaVerified => return None,
+            },
+        };
+        Some(PendingCustodyTask {
+            key: CustodyTaskKey {
+                target: plan.binding.target,
+                version: plan.binding.version,
+                destination: target.id,
+            },
+            actor: target.spec.actor,
+            backup: plan.binding.backup,
+            kind,
+        })
+    }
+
+    pub fn pending_tasks(&self, kernel: &Kernel, owner: UserId) -> Vec<PendingCustodyTask> {
+        let active_targets: Vec<&StoredTarget> = self
+            .targets
+            .range(
+                (owner, RecoveryTargetId::from_bytes([0; 32]))
+                    ..=(owner, RecoveryTargetId::from_bytes([0xff; 32])),
+            )
+            .filter_map(|(_, target)| {
+                Self::stored_target_active(kernel, owner, target).then_some(target)
+            })
+            .collect();
+        if active_targets.is_empty() {
+            return Vec::new();
+        }
+        let mut tasks = Vec::new();
+        for plan in self.owner_plans(owner) {
+            for target in &active_targets {
+                if let Some(task) = Self::task_for_plan_target(target, plan, false) {
+                    tasks.push(task);
+                }
+            }
+        }
+        tasks.sort_by_key(|task| task.key);
+        tasks
+    }
+
+    pub fn task_for(
+        &self,
+        kernel: &Kernel,
+        owner: UserId,
+        key: CustodyTaskKey,
+    ) -> Option<PendingCustodyTask> {
+        let target = self.targets.get(&(owner, key.destination))?;
+        if !Self::stored_target_active(kernel, owner, target) {
+            return None;
+        }
+        let plan = self.plans.get(&plan_key(owner, key.target, key.version))?;
+        Self::task_for_plan_target(target, plan, false)
+    }
+
+    pub fn recheck_task(
+        &self,
+        kernel: &Kernel,
+        owner: UserId,
+        key: CustodyTaskKey,
+    ) -> Option<PendingCustodyTask> {
+        let target = self.targets.get(&(owner, key.destination))?;
+        if !Self::stored_target_active(kernel, owner, target) {
+            return None;
+        }
+        let plan = self.plans.get(&plan_key(owner, key.target, key.version))?;
+        Self::task_for_plan_target(target, plan, true)
+    }
+
+    pub fn target_recheck_keys(
+        &self,
+        kernel: &Kernel,
+        owner: UserId,
+        destination: RecoveryTargetId,
+    ) -> Vec<CustodyTaskKey> {
+        let Some(target) = self.targets.get(&(owner, destination)) else {
+            return Vec::new();
+        };
+        if !Self::stored_target_active(kernel, owner, target) {
+            return Vec::new();
+        }
+        self.owner_plans(owner)
+            .filter_map(|plan| {
+                plan.replicas
+                    .get(&destination)
+                    .filter(|replica| replica.phase == CustodyReplicaPhase::ReplicaVerified)
+                    .map(|_| CustodyTaskKey {
+                        target: plan.binding.target,
+                        version: plan.binding.version,
+                        destination,
+                    })
+            })
             .collect()
     }
 
