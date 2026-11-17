@@ -336,6 +336,11 @@ impl<R: Repository> EncryptedStore<R> {
         self.remember(key, revision, actual, true)
     }
 
+    pub fn fail_session_state(&self) -> IntentError {
+        self.recovery_required.set(true);
+        IntentError::InvalidSessionState
+    }
+
     /// AEAD validity alone is not evidence of a confirmed transaction. Reads
     /// cannot promote observations; only commit or original effect replay can.
     pub fn check_committed_effect(
@@ -352,8 +357,7 @@ impl<R: Repository> EncryptedStore<R> {
         {
             Ok(())
         } else {
-            self.recovery_required.set(true);
-            Err(IntentError::InvalidSessionState)
+            Err(self.fail_session_state())
         }
     }
 

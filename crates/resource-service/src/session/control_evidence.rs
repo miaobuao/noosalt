@@ -367,13 +367,74 @@ impl<R: Repository> ResourceSession<R> {
         let Some(location) = self.control_evidence.get(key) else {
             return Ok(None);
         };
+        self.read_verified_control_evidence(key, location).map(Some)
+    }
+
+    /// Collect the deduplicated causal and identity-frontier closure for `seeds`
+    /// from the committed local journal, ordered by original local observation
+    /// sequence so historical device references precede any later retirements.
+    ///
+    /// Returns `Ok(None)` without repository IO if any seed is absent. Missing
+    /// or corrupted journal entries and broken transitive dependencies close the
+    /// store until recovery. Local seal completions and bootstrap approvals are
+    /// deliberately excluded; returned originals grant no disclosure authority.
+    pub fn local_control_evidence_closure(
+        &self,
+        seeds: impl IntoIterator<Item = ControlEvidenceKey>,
+    ) -> Result<Option<Vec<ControlEvidence>>, IntentError> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        self.check_ready()?;
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let mut visited = BTreeSet::new();
+        let mut pending = Vec::new();
+        for key in seeds {
+            let Some(location) = self.control_evidence.get(key) else {
+                return Ok(None);
+            };
+            if visited.insert(key) {
+                pending.push((key, location));
+            }
+        }
+        let mut collected = BTreeMap::new();
+        while let Some((key, location)) = pending.pop() {
+            let original = self.read_verified_control_evidence(key, location)?;
+            let Some(dependencies) = original.dependencies() else {
+                return Err(self.store.fail_session_state());
+            };
+            for dependency in dependencies {
+                if visited.insert(dependency) {
+                    let Some(dep_location) = self.control_evidence.get(dependency) else {
+                        return Err(self.store.fail_session_state());
+                    };
+                    pending.push((dependency, dep_location));
+                }
+            }
+            if collected.insert(location.sequence, original).is_some() {
+                return Err(self.store.fail_session_state());
+            }
+        }
+        Ok(Some(collected.into_values().collect()))
+    }
+
+    fn read_verified_control_evidence(
+        &self,
+        key: ControlEvidenceKey,
+        location: EvidenceLocation,
+    ) -> Result<ControlEvidence, IntentError> {
         let transition = self.read_control_evidence(location)?;
         if !ControlEvidenceIndex::matches(key, &transition) {
-            return Err(IntentError::InvalidSessionState);
+            return Err(self.store.fail_session_state());
         }
-        ControlEvidence::from_transition(transition)
-            .map(Some)
-            .ok_or(IntentError::InvalidSessionState)
+        let Some(original) = ControlEvidence::from_transition(transition) else {
+            return Err(self.store.fail_session_state());
+        };
+        if original.key() != Some(key) {
+            return Err(self.store.fail_session_state());
+        }
+        Ok(original)
     }
 
     pub(super) fn read_control_evidence(
@@ -384,15 +445,17 @@ impl<R: Repository> ResourceSession<R> {
             LocalRecordPurpose::SessionEntry,
             &location.sequence.to_be_bytes(),
         )?;
-        let (entry, record) = self
+        let Some((entry, record)) = self
             .store
             .read::<SessionEntry>(record_key, LocalRecordPurpose::SessionEntry)?
-            .ok_or(IntentError::InvalidSessionState)?;
+        else {
+            return Err(self.store.fail_session_state());
+        };
         if record.revision != RecordRevision::FIRST || entry.id() != location.entry {
-            return Err(IntentError::InvalidSessionState);
+            return Err(self.store.fail_session_state());
         }
         let SessionEvent::Control(transition) = entry.event else {
-            return Err(IntentError::InvalidSessionState);
+            return Err(self.store.fail_session_state());
         };
         Ok(transition)
     }

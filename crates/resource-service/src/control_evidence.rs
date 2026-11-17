@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use resource_core::authority::{DomainGenesis, DomainProposal, DomainRecovery};
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
 use resource_core::identity::{DeviceChanges, UserGenesis, UserRecovery};
 use resource_core::{ControlRecord, ControlTransition};
 use resource_types::control::ControlScope;
@@ -29,6 +29,116 @@ pub enum ControlEvidence {
 }
 
 impl ControlEvidence {
+    pub fn key(&self) -> Option<ControlEvidenceKey> {
+        match self {
+            Self::UserGenesis(value) => Some(ControlEvidenceKey::User(value.user, value.id())),
+            Self::UserControl(value) => {
+                let ControlScope::User(user) = value.request.body.scope else {
+                    return None;
+                };
+                Some(ControlEvidenceKey::User(
+                    user,
+                    UserControlId::from_object_id(value.object_id()),
+                ))
+            }
+            Self::UserRecovery(value) => Some(ControlEvidenceKey::User(value.user, value.id())),
+            Self::DomainGenesis(value) => {
+                Some(ControlEvidenceKey::Domain(value.domain, value.id()))
+            }
+            Self::DomainControl(value) => {
+                let ControlScope::Domain(domain) = value.request.body.scope else {
+                    return None;
+                };
+                Some(ControlEvidenceKey::Domain(
+                    domain,
+                    DomainControlId::from_object_id(value.object_id()),
+                ))
+            }
+            Self::DomainRecovery(value) => {
+                Some(ControlEvidenceKey::Domain(value.domain, value.id()))
+            }
+        }
+    }
+
+    /// Direct parent and identity-frontier originals referenced by this claim.
+    /// Callers deduplicate scoped keys; `None` rejects a malformed control scope.
+    pub fn dependencies(&self) -> Option<Vec<ControlEvidenceKey>> {
+        match self {
+            Self::UserGenesis(_) => Some(Vec::new()),
+            Self::UserControl(record) => {
+                let ControlScope::User(user) = record.request.body.scope else {
+                    return None;
+                };
+                let request = &record.request.body;
+                Some(vec![
+                    ControlEvidenceKey::User(user, request.predecessor),
+                    ControlEvidenceKey::User(
+                        request.requester.subject.user,
+                        request.requester.control,
+                    ),
+                    ControlEvidenceKey::User(record.host.subject.user, record.host.control),
+                ])
+            }
+            Self::UserRecovery(recovery) => {
+                let mut required: Vec<_> = recovery
+                    .parents
+                    .as_slice()
+                    .iter()
+                    .map(|&parent| ControlEvidenceKey::User(recovery.user, parent))
+                    .collect();
+                if !recovery.parents.as_slice().contains(&recovery.selected) {
+                    required.push(ControlEvidenceKey::User(recovery.user, recovery.selected));
+                }
+                Some(required)
+            }
+            Self::DomainGenesis(genesis) => Some(
+                genesis
+                    .user_control_dependencies()
+                    .into_iter()
+                    .map(|(user, control)| ControlEvidenceKey::User(user, control))
+                    .collect(),
+            ),
+            Self::DomainControl(record) => {
+                let ControlScope::Domain(domain) = record.request.body.scope else {
+                    return None;
+                };
+                let request = &record.request.body;
+                let mut required = vec![ControlEvidenceKey::Domain(domain, request.predecessor)];
+                if let DomainChange::GrantHistory { grant } = &request.action.change {
+                    required.push(ControlEvidenceKey::Domain(domain, grant.plan.policy));
+                }
+                required.extend(
+                    record
+                        .user_control_dependencies()
+                        .into_iter()
+                        .map(|(user, control)| ControlEvidenceKey::User(user, control)),
+                );
+                Some(required)
+            }
+            Self::DomainRecovery(recovery) => {
+                let mut required: Vec<_> = recovery
+                    .parents
+                    .as_slice()
+                    .iter()
+                    .map(|&parent| ControlEvidenceKey::Domain(recovery.domain, parent))
+                    .collect();
+                if !recovery.parents.as_slice().contains(&recovery.selected) {
+                    required.push(ControlEvidenceKey::Domain(
+                        recovery.domain,
+                        recovery.selected,
+                    ));
+                }
+                required.extend(
+                    recovery
+                        .user_control_dependencies()
+                        .into_iter()
+                        .map(|(user, control)| ControlEvidenceKey::User(user, control)),
+                );
+                Some(required)
+            }
+        }
+    }
+
     pub(crate) fn from_transition(transition: ControlTransition) -> Option<Self> {
         match transition {
             ControlTransition::InitializeUser { genesis, .. } => Some(Self::UserGenesis(genesis)),

@@ -8,7 +8,7 @@ use resource_types::seal::HistorySealIndex;
 use resource_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
 
 use super::sessions::SessionGuard;
-use crate::authority::{Authority, DomainChange};
+use crate::authority::Authority;
 use crate::kernel::ControlTransition;
 use crate::lifetime::{Invalidated, Revision};
 use crate::replication::{AuthenticatedConnection, ConnectionBinding};
@@ -488,44 +488,15 @@ impl Kernel {
         &self,
         transition: &ControlTransition,
     ) -> Option<(UserId, UserControlId)> {
-        let mut required: Vec<(UserId, UserControlId)> = Vec::new();
-        match transition {
-            ControlTransition::CreateDomain(genesis) => {
-                required.push((genesis.owner.subject.user, genesis.owner.control));
-                required.push((genesis.host.subject.user, genesis.host.control));
-            }
-            ControlTransition::ObserveDomain(record) => {
-                let request = &record.request.body;
-                required.push((request.requester.subject.user, request.requester.control));
-                required.push((record.host.subject.user, record.host.control));
-                if let Some(next_host) = request.action.change.next_host() {
-                    required.push((next_host.subject.user, next_host.control));
-                }
-                match &request.action.change {
-                    DomainChange::RotateSecret { distribution } => {
-                        for (&user, &control) in &distribution.plan.identities {
-                            required.push((user, control));
-                        }
-                    }
-                    DomainChange::GrantHistory { grant } => {
-                        for (&user, &control) in &grant.plan.recipients.identities {
-                            required.push((user, control));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            ControlTransition::RecoverDomain(recovery) => {
-                required.push((recovery.host.subject.user, recovery.host.control));
-            }
-            _ => return None,
-        }
-        required.into_iter().find(|&(user, control)| {
-            !self
-                .identities
-                .get(&user)
-                .is_some_and(|identity| identity.has_control(control))
-        })
+        transition
+            .user_control_dependencies()
+            .into_iter()
+            .find(|&(user, control)| {
+                !self
+                    .identities
+                    .get(&user)
+                    .is_some_and(|identity| identity.has_control(control))
+            })
     }
 
     fn check_domain_intake_session(

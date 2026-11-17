@@ -34,6 +34,23 @@ pub enum ControlTransition {
     },
 }
 
+impl ControlTransition {
+    /// Identity controls explicitly referenced by domain originals, in intake
+    /// dependency order. This describes signed claims, not their qualification.
+    /// Repeated references are retained; callers may deduplicate scoped IDs.
+    pub fn user_control_dependencies(&self) -> Vec<(UserId, UserControlId)> {
+        match self {
+            Self::CreateDomain(genesis) => genesis.user_control_dependencies().to_vec(),
+            Self::ObserveDomain(record) => record.user_control_dependencies(),
+            Self::RecoverDomain(recovery) => recovery.user_control_dependencies().to_vec(),
+            Self::InitializeUser { .. }
+            | Self::ObserveUser(_)
+            | Self::RecoverUser(_)
+            | Self::FinishDomain { .. } => Vec::new(),
+        }
+    }
+}
+
 impl WireValue for ControlTransition {
     fn encode(&self, encoder: &mut Encoder) {
         match self {

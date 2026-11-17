@@ -11,7 +11,7 @@ use resource_types::envelope::DomainIndexCommitment;
 use resource_types::seal::HistorySeal;
 use resource_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
-    ManagementKeyId, ObjectId, ResourceId, UserId,
+    ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
 };
 
 use crate::control::{ControlAction, next};
@@ -301,6 +301,48 @@ impl DomainGenesis {
     pub fn id(&self) -> DomainControlId {
         DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
     }
+
+    pub fn user_control_dependencies(&self) -> [(UserId, UserControlId); 2] {
+        [
+            (self.owner.subject.user, self.owner.control),
+            (self.host.subject.user, self.host.control),
+        ]
+    }
+}
+
+impl ControlRecord<DomainProposal> {
+    /// Identity controls explicitly referenced by this signed domain control,
+    /// in intake dependency order. Callers may deduplicate repeated pairs.
+    pub fn user_control_dependencies(&self) -> Vec<(UserId, UserControlId)> {
+        let request = &self.request.body;
+        let mut required = vec![
+            (request.requester.subject.user, request.requester.control),
+            (self.host.subject.user, self.host.control),
+        ];
+        if let Some(host) = request.action.change.next_host() {
+            required.push((host.subject.user, host.control));
+        }
+        match &request.action.change {
+            DomainChange::RotateSecret { distribution } => {
+                required.extend(distribution.plan.identities.iter().map(|(&u, &c)| (u, c)));
+            }
+            DomainChange::GrantHistory { grant } => {
+                required.extend(
+                    grant
+                        .plan
+                        .recipients
+                        .identities
+                        .iter()
+                        .map(|(&u, &c)| (u, c)),
+                );
+            }
+            DomainChange::Seal
+            | DomainChange::SetMember { .. }
+            | DomainChange::Handoff { .. }
+            | DomainChange::TransferOwnership { .. } => {}
+        }
+        required
+    }
 }
 
 impl WireValue for DomainGenesis {
@@ -367,6 +409,10 @@ impl DomainRecovery {
 
     pub fn id(&self) -> DomainControlId {
         DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+
+    pub fn user_control_dependencies(&self) -> [(UserId, UserControlId); 1] {
+        [(self.host.subject.user, self.host.control)]
     }
 }
 
