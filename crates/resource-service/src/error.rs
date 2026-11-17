@@ -68,6 +68,11 @@ pub enum IntentError {
     MissingCustodyReceipt,
     InvalidCustodyReplicaCheck,
     IncompleteCustodyReplicaCheck,
+    UnknownCustodyService,
+    InvalidCustodyService,
+    CustodyServiceConflict,
+    InvalidCustodyOffer,
+    InvalidCustodyRecovery,
 }
 
 impl From<RecoveryBundleError> for IntentError {

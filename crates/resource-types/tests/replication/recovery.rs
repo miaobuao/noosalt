@@ -133,7 +133,9 @@ fn recovery_user_control_requests_have_fixed_strict_schema_one_vectors() {
     let scope_bytes = [0x84, 1, 0, 0xf6, 0xf6];
     assert_eq!(scope_bytes.len(), RecoveryStreamScope::MAX_ENCODED_LEN);
     strict(&RecoveryStreamScope::UserControl, &scope_bytes);
-    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 1), (3, 0), (4, 0)] {
+    let custody_scope_bytes = [0x84, 1, 1, 0xf6, 0xf6];
+    strict(&RecoveryStreamScope::Custody, &custody_scope_bytes);
+    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 2), (3, 0), (4, 0)] {
         let mut bad = scope_bytes;
         bad[offset] = byte;
         assert!(RecoveryStreamScope::from_canonical_bytes(&bad).is_err());

@@ -12,6 +12,7 @@ use resource_types::{AccessDomainId, DomainControlId, FactId, LocalStoreId};
 
 use crate::control_evidence::ControlEvidenceIndex;
 use crate::control_work::DomainControlWorkIndex;
+use crate::custody::CustodyIndex;
 use crate::fetch::FetchChanges;
 use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
@@ -28,6 +29,7 @@ use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 mod body_work;
 mod control_evidence;
 mod control_work;
+mod custody;
 mod domain_index;
 mod editing;
 mod fetch;
@@ -54,6 +56,7 @@ pub struct ResourceSession<R: Repository> {
     user_setup: UserSetupState,
     control_work: DomainControlWorkIndex,
     protection: ProtectionIndex,
+    custody: CustodyIndex,
     control_evidence: ControlEvidenceIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
@@ -190,6 +193,7 @@ impl<R: Repository> ResourceSession<R> {
             user_setup: UserSetupState::default(),
             control_work: DomainControlWorkIndex::default(),
             protection: ProtectionIndex::default(),
+            custody: CustodyIndex::default(),
             control_evidence: ControlEvidenceIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
@@ -333,6 +337,7 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::FileFetch(_)
                     | SessionEvent::RecoveryTarget(_)
                     | SessionEvent::FileProtection(_)
+                    | SessionEvent::Custody(_)
             )
         {
             return Ok(());
@@ -469,6 +474,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut user_setup = UserSetupState::default();
         let mut control_work = DomainControlWorkIndex::default();
         let mut protection = ProtectionIndex::default();
+        let mut custody = CustodyIndex::default();
         let mut control_evidence = ControlEvidenceIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
@@ -491,6 +497,7 @@ impl<R: Repository> ResourceSession<R> {
                 &mut user_setup,
                 &mut control_work,
                 &mut protection,
+                &mut custody,
                 &self.store,
             )?;
             user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -498,6 +505,7 @@ impl<R: Repository> ResourceSession<R> {
             // original effect before advancing, not from a later observation.
             self.confirm_replayed_phase_material(&entry)?;
             self.confirm_replayed_recovery_bundle(&entry)?;
+            self.confirm_replayed_custody_bundle(&entry)?;
             let entry_id = entry.id();
             control_evidence.observe(sequence, entry_id, &entry.event);
             retention_events = retention_events
@@ -535,6 +543,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut user_setup,
                     &mut control_work,
                     &mut protection,
+                    &mut custody,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -556,6 +565,7 @@ impl<R: Repository> ResourceSession<R> {
         self.user_setup = user_setup;
         self.control_work = control_work;
         self.protection = protection;
+        self.custody = custody;
         self.control_evidence = control_evidence;
         self.frontier = frontier;
         if self.pending.is_some() {

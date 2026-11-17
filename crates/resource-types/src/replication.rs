@@ -2,13 +2,19 @@
 
 mod body;
 pub use body::{ReplicaBodyRequest, ReplicaBodyResponse, ReplicaBodySelection};
+mod custody;
+pub use custody::{
+    CustodyBackupEntryV1, CustodyBackupInventory, CustodyOfferV1, RecoveryCustodyRequest,
+    RecoveryCustodyResponse, ReplicaCustodyRequest, ReplicaCustodyResponse,
+};
 mod domain_control;
 pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRequest};
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;
 pub use scope::{
-    ReplicaBodyScope, ReplicaMetadataScope, ReplicaResourceSealScope, ReplicaStreamScope,
+    ReplicaBodyScope, ReplicaCustodyScope, ReplicaMetadataScope, ReplicaResourceSealScope,
+    ReplicaStreamScope,
 };
 mod user_control;
 pub use user_control::ReplicaUserControlRequest;

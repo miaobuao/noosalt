@@ -13,6 +13,7 @@ use zeroize::Zeroizing;
 use crate::IntentError;
 use crate::PrivateKeyBinding;
 use crate::control_work::{DomainControlWorkIndex, PreparedDomainControl};
+use crate::custody::{CustodyEvent, CustodyIndex};
 use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::fetch::FetchBinding;
@@ -97,6 +98,7 @@ pub(crate) enum SessionEvent {
     CachePhaseMaterial(PhaseMaterialObservation),
     RecoveryTarget(RecoveryTargetEvent),
     FileProtection(FileProtectionEvent),
+    Custody(CustodyEvent),
 }
 
 impl SessionEvent {
@@ -106,6 +108,7 @@ impl SessionEvent {
             Self::Retention(_)
                 | Self::StageObjectWork(_)
                 | Self::FileProtection(FileProtectionEvent::Prepare(_))
+                | Self::Custody(CustodyEvent::AcceptBundle(_))
         ) || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
             || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
     }
@@ -133,6 +136,7 @@ impl SessionEvent {
         user_setup: &mut UserSetupState,
         control_work: &mut DomainControlWorkIndex,
         protection: &mut ProtectionIndex,
+        custody: &mut CustodyIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -213,6 +217,15 @@ impl SessionEvent {
                     protection.record_prepared((**binding).clone());
                 } else {
                     protection.apply_protection_event(event, kernel, store.store_id())?;
+                }
+            }
+            Self::Custody(event) => {
+                if let CustodyEvent::AcceptBundle(binding) = event {
+                    custody.check_accept_bundle(binding, kernel)?;
+                    retention.protect(binding.protection_root())?;
+                    custody.record_accepted_bundle((**binding).clone());
+                } else {
+                    custody.apply_non_retention_event(event, kernel, store.store_id())?;
                 }
             }
         }
@@ -300,6 +313,10 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(18);
                 event.encode(encoder);
             }
+            Self::Custody(event) => {
+                encoder.unsigned(19);
+                event.encode(encoder);
+            }
         }
     }
 
@@ -337,6 +354,7 @@ impl WireValue for SessionEvent {
             )?)),
             17 => Ok(Self::RecoveryTarget(RecoveryTargetEvent::decode(decoder)?)),
             18 => Ok(Self::FileProtection(FileProtectionEvent::decode(decoder)?)),
+            19 => Ok(Self::Custody(CustodyEvent::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

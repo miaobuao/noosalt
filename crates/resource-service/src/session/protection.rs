@@ -505,7 +505,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(())
     }
 
-    fn apply_and_persist(
+    pub(crate) fn apply_and_persist(
         &mut self,
         event: SessionEvent,
         writes: Vec<resource_core::repository::RecordWrite>,
@@ -518,6 +518,7 @@ impl<R: Repository> ResourceSession<R> {
             &mut self.user_setup,
             &mut self.control_work,
             &mut self.protection,
+            &mut self.custody,
             &self.store,
         )?;
         self.blocked = true;

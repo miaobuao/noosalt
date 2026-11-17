@@ -126,6 +126,7 @@ impl WireValue for RecoveryUserControlRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecoveryStreamScope {
     UserControl,
+    Custody,
 }
 
 impl RecoveryStreamScope {
@@ -142,6 +143,11 @@ impl WireValue for RecoveryStreamScope {
                 encoder.null();
                 encoder.null();
             }
+            Self::Custody => {
+                encoder.unsigned(1);
+                encoder.null();
+                encoder.null();
+            }
         }
     }
 
@@ -153,6 +159,11 @@ impl WireValue for RecoveryStreamScope {
                 decoder.null()?;
                 decoder.null()?;
                 Ok(Self::UserControl)
+            }
+            1 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::Custody)
             }
             _ => Err(DecodeError::UnsupportedProfile),
         }

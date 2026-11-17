@@ -260,7 +260,7 @@ impl<R: Repository> ResourceSession<R> {
         self.publish_ciphertext_checked(objects, object, require_protection, entropy, |_| Ok(()))
     }
 
-    fn publish_ciphertext_checked(
+    pub(crate) fn publish_ciphertext_checked(
         &mut self,
         objects: &mut impl ObjectRepository,
         object: &CipherObjectV1,

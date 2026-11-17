@@ -194,6 +194,19 @@ impl RetentionRootId {
         }
         Self(*hasher.finalize().as_bytes())
     }
+
+    pub fn for_custody_bundle(
+        owner: UserId,
+        destination: RecoveryTargetId,
+        backup: BackupId,
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-custody-bundle-root-v1");
+        for bytes in [owner.as_bytes(), destination.as_bytes(), backup.as_bytes()] {
+            hasher.update(bytes);
+        }
+        Self(*hasher.finalize().as_bytes())
+    }
 }
 
 impl KeyContextId {

@@ -1,3 +1,9 @@
+mod custody;
+pub use custody::{
+    RecoveryCustodyClient, RecoveryCustodyFetch, RecoveryCustodyFetchProgress,
+    RecoveryCustodyIncoming, RecoveryCustodyOpening, RecoveryCustodyQuery, RecoveryCustodyReply,
+    RecoveryCustodyServer,
+};
 mod handshake;
 pub use handshake::{
     RecoveryChallenge, RecoveryPeerProof, RecoveryProverConnection, RecoveryProverHandshake,

@@ -33,7 +33,8 @@ async fn accept_metadata(link: &DeviceConnection) -> Result<MetadataIncoming<'_>
         | ReplicaIncoming::UserControl(_)
         | ReplicaIncoming::DomainControl(_)
         | ReplicaIncoming::ResourceSeal(_)
-        | ReplicaIncoming::DomainUserControl(_) => Err(TransportError::WrongProtocol),
+        | ReplicaIncoming::DomainUserControl(_)
+        | ReplicaIncoming::Custody(_) => Err(TransportError::WrongProtocol),
     }
 }
 

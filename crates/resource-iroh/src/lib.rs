@@ -7,6 +7,7 @@
 mod body;
 mod connection;
 mod control_fetch;
+mod custody;
 mod domain_control;
 mod domain_user_control;
 mod error;
@@ -26,6 +27,10 @@ pub use body::{
 };
 pub use connection::{
     ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming,
+};
+pub use custody::{
+    CustodyCheckFetch, CustodyCheckProgress, CustodyClient, CustodyIncoming, CustodyOpening,
+    CustodyReply, CustodyRequest, CustodyServer, CustodyUpload, CustodyUploadProgress,
 };
 pub use domain_control::{
     DomainControlClient, DomainControlFetch, DomainControlFetchProgress, DomainControlIncoming,
@@ -50,9 +55,11 @@ pub use metadata::{
 pub use recovery::{
     RecoveryChallenge, RecoveryControlClient, RecoveryControlFetch, RecoveryControlFetchProgress,
     RecoveryControlIncoming, RecoveryControlOpening, RecoveryControlReply, RecoveryControlRequest,
-    RecoveryControlServer, RecoveryIncoming, RecoveryPeerProof, RecoveryProverConnection,
-    RecoveryProverHandshake, RecoveryProverProof, RecoveryStream, RecoveryVerifierConnection,
-    RecoveryVerifierHandshake,
+    RecoveryControlServer, RecoveryCustodyClient, RecoveryCustodyFetch,
+    RecoveryCustodyFetchProgress, RecoveryCustodyIncoming, RecoveryCustodyOpening,
+    RecoveryCustodyQuery, RecoveryCustodyReply, RecoveryCustodyServer, RecoveryIncoming,
+    RecoveryPeerProof, RecoveryProverConnection, RecoveryProverHandshake, RecoveryProverProof,
+    RecoveryStream, RecoveryVerifierConnection, RecoveryVerifierHandshake,
 };
 pub use resource_seal::{
     ResourceSealClient, ResourceSealFetch, ResourceSealFetchProgress, ResourceSealIncoming,

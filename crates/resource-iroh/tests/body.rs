@@ -44,7 +44,8 @@ async fn accept_body(link: &DeviceConnection) -> Result<BodyIncoming<'_>, Transp
         | ReplicaIncoming::UserControl(_)
         | ReplicaIncoming::DomainControl(_)
         | ReplicaIncoming::ResourceSeal(_)
-        | ReplicaIncoming::DomainUserControl(_) => Err(TransportError::WrongProtocol),
+        | ReplicaIncoming::DomainUserControl(_)
+        | ReplicaIncoming::Custody(_) => Err(TransportError::WrongProtocol),
     }
 }
 

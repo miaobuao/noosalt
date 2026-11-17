@@ -78,8 +78,9 @@ impl RecoverySessionStart {
     }
 }
 
-/// Root possession for this user's control originals only. No Caller, device
-/// admission, domain rights, backup authorization or control acceptance follows.
+/// Root possession for this user's own control originals and held ciphertext
+/// custody bundles only. No Caller, device admission, domain rights, live
+/// backup mutation or control acceptance follows.
 ///
 /// ```compile_fail
 /// use resource_core::RecoverySession;

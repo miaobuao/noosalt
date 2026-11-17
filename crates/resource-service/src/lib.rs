@@ -4,6 +4,7 @@
 mod control_evidence;
 mod control_work;
 mod crypto_ready;
+mod custody;
 mod domain_index;
 mod editing;
 mod error;
@@ -34,6 +35,7 @@ mod work;
 
 pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
 pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
+pub use custody::{CustodyReceiptSigner, LocalCustodyPhase, LocalCustodySpec, LocalCustodyStatus};
 pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
@@ -73,14 +75,15 @@ pub use recovery_target::{
     RecoverySetupRequest,
 };
 pub use replication::{
-    DomainControlDiscovery, DomainUserControlDiscovery, RecoveryUserControlDiscovery,
-    ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection,
-    ReplicaBodyStep, ReplicaBodyStream, ReplicaBodyTransfer, ReplicaBodyWait,
-    ReplicaDomainControlRound, ReplicaDomainControlRoundInput, ReplicaDomainControlStep,
-    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
-    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep, ReplicaResourceSealSource,
-    ReplicaUserControlInput, ReplicaUserControlRound, ReplicaUserControlRoundInput,
-    ReplicaUserControlStep,
+    ColdCustodyBodyInput, ColdCustodyBodyRound, ColdCustodyBodyStep, DomainControlDiscovery,
+    DomainUserControlDiscovery, RecoveryUserControlDiscovery, ReplicaBodyFetchStep,
+    ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection, ReplicaBodyStep, ReplicaBodyStream,
+    ReplicaBodyTransfer, ReplicaBodyWait, ReplicaCustodyUploadInput, ReplicaCustodyUploadRound,
+    ReplicaCustodyUploadStep, ReplicaDomainControlRound, ReplicaDomainControlRoundInput,
+    ReplicaDomainControlStep, ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep,
+    ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
+    ReplicaResourceSealSource, ReplicaUserControlInput, ReplicaUserControlRound,
+    ReplicaUserControlRoundInput, ReplicaUserControlStep, open_cold_custody_bundle,
 };
 pub use resource_core::files::FileContentRef;
 pub use resource_core::{

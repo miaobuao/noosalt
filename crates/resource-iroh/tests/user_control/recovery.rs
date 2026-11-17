@@ -179,7 +179,9 @@ async fn both_roles_authenticate_root_and_serve_forked_heads_and_originals() {
 
             let opening = p_conn.begin_user_control(BUDGET).unwrap();
             let (client, incoming) = tokio::join!(opening.open(), v_conn.accept_recovery());
-            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+                panic!("expected user-control recovery stream");
+            };
             let mut server = incoming.qualify(&verifier).unwrap();
             let mut client = client.unwrap();
 
@@ -439,7 +441,9 @@ async fn watcher_abort_and_service_invalidation_stop_recovery_handshakes_and_blo
                 recovery_pair(verifier.kernel().unwrap(), &actors[1], true, &endpoints).await;
             let opening = p_conn.begin_user_control(BUDGET).unwrap();
             let (client, incoming) = tokio::join!(opening.open(), v_conn.accept_recovery());
-            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+            panic!("expected user-control recovery stream");
+        };
             let server = incoming.qualify(&verifier).unwrap();
             let client = client.unwrap();
             {
@@ -516,7 +520,9 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
         // Use prover connection's valid stream plus bad budget, then into_transport device session.
         let tiny = p_conn.begin_user_control(2).unwrap();
         let (client, incoming) = tokio::join!(tiny.open(), v_conn.accept_recovery());
-        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+            panic!("expected user-control recovery stream");
+        };
         let server = incoming.qualify(&verifier).unwrap();
         let (srv_res, cli_res) = tokio::join!(
             async {
@@ -535,7 +541,9 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
         // Verify a new stream on the exact same recovery connection succeeds.
         let opening = p_conn.begin_user_control(BUDGET).unwrap();
         let (client, incoming) = tokio::join!(opening.open(), v_conn.accept_recovery());
-        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+            panic!("expected user-control recovery stream");
+        };
         let server = incoming.qualify(&verifier).unwrap();
         let (server, client, response) = exchange_recovery(
             &verifier,

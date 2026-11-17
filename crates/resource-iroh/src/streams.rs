@@ -6,6 +6,7 @@ use resource_types::codec::WireValue;
 use resource_types::replication::ReplicaStreamScope;
 
 use crate::body::BodyIncoming;
+use crate::custody::CustodyIncoming;
 use crate::domain_control::DomainControlIncoming;
 use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
@@ -107,6 +108,7 @@ pub enum ReplicaIncoming<'c> {
     UserControl(UserControlIncoming<'c>),
     DomainControl(DomainControlIncoming<'c>),
     DomainUserControl(DomainUserControlIncoming<'c>),
+    Custody(CustodyIncoming<'c>),
 }
 
 /// One accepted replication stream awaiting its untrusted selection frame. It
@@ -212,6 +214,13 @@ impl<'c> ReplicaStream<'c> {
                     user,
                 )),
             ),
+            ReplicaStreamScope::Custody(scope) => {
+                Ok(ReplicaIncoming::Custody(CustodyIncoming::new(Channel {
+                    owner: self.owner,
+                    scope,
+                    streams: self.streams,
+                })))
+            }
         }
     }
 }

@@ -624,7 +624,9 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
             .unwrap();
             let opening = p_conn.begin_user_control(BUDGET).unwrap();
             let (client, incoming) = tokio::join!(opening.open(), v_conn.accept_recovery());
-            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+            let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+                panic!("expected user-control recovery stream");
+            };
             let server = incoming.qualify(&sender).unwrap();
             let mut cancel_fetch = client
                 .unwrap()
@@ -675,7 +677,9 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
 
         let opening = p_conn.begin_user_control(BUDGET).unwrap();
         let (client, incoming) = tokio::join!(opening.open(), v_conn.accept_recovery());
-        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap();
+        let RecoveryIncoming::UserControl(incoming) = incoming.unwrap() else {
+            panic!("expected user-control recovery stream");
+        };
         let server = incoming.qualify(&sender).unwrap();
         let fetch = client
             .unwrap()

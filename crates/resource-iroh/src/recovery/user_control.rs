@@ -10,6 +10,7 @@ use resource_types::UserControlId;
 use resource_types::codec::WireValue;
 use resource_types::replication::{RecoveryStreamScope, RecoveryUserControlRequest};
 
+use super::custody::RecoveryCustodyIncoming;
 use super::{RecoveryProverConnection, RecoveryVerifierConnection};
 use crate::TransportError;
 use crate::framing::{FrameWrite, StreamPair, read_frame, write_frame};
@@ -19,6 +20,7 @@ use crate::framing::{FrameWrite, StreamPair, read_frame, write_frame};
 #[must_use]
 pub enum RecoveryIncoming<'c> {
     UserControl(RecoveryControlIncoming<'c>),
+    Custody(RecoveryCustodyIncoming<'c>),
 }
 
 /// One accepted recovery stream awaiting its untrusted scope selection.
@@ -114,6 +116,9 @@ impl<'c> RecoveryStream<'c> {
                     streams: self.streams,
                 }))
             }
+            RecoveryStreamScope::Custody => Ok(RecoveryIncoming::Custody(
+                RecoveryCustodyIncoming::new(self.connection, self.streams),
+            )),
         }
     }
 }

@@ -12,6 +12,11 @@ use crate::{IntentError, ResourceSession};
 mod body;
 pub use body::{ReplicaBodyStep, ReplicaBodyStream};
 mod causal;
+mod custody;
+pub use custody::{
+    ColdCustodyBodyInput, ColdCustodyBodyRound, ColdCustodyBodyStep, ReplicaCustodyUploadInput,
+    ReplicaCustodyUploadRound, ReplicaCustodyUploadStep, open_cold_custody_bundle,
+};
 mod demands;
 pub(crate) use demands::BodyDemands;
 pub use demands::{ReplicaBodyTransfer, ReplicaBodyWait};

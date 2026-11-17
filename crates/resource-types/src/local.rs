@@ -60,6 +60,8 @@ pub enum LocalRecordPurpose {
     SoftwarePrivateKey,
     /// Sealed personal recovery bundle persisted for retry without root keys.
     RecoveryBundle,
+    /// Ciphertext recovery bundle held as custodian for an approved target.
+    CustodyBundle,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -79,6 +81,7 @@ impl WireValue for LocalRecordPurpose {
             Self::DomainIndexKey => 11,
             Self::SoftwarePrivateKey => 12,
             Self::RecoveryBundle => 13,
+            Self::CustodyBundle => 14,
         });
     }
 
@@ -98,6 +101,7 @@ impl WireValue for LocalRecordPurpose {
             11 => Ok(Self::DomainIndexKey),
             12 => Ok(Self::SoftwarePrivateKey),
             13 => Ok(Self::RecoveryBundle),
+            14 => Ok(Self::CustodyBundle),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

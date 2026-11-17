@@ -1,6 +1,9 @@
 use super::ReplicaBodySelection;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use crate::{AccessDomainId, DomainControlId, FactId, ResourceKind, ResourceRef, UserId};
+use crate::{
+    AccessDomainId, BackupId, DomainControlId, FactId, RecoveryTargetId, ResourceKind, ResourceRef,
+    UserId,
+};
 
 /// An untrusted stream selection, never a view or a source-disclosure grant.
 /// Exact originals do not require disclosure of the whole resource inventory.
@@ -42,6 +45,18 @@ pub struct ReplicaResourceSealScope {
     pub control: DomainControlId,
 }
 
+/// Fix one recovery destination and one backup ID on a live device connection.
+/// Decoding grants neither custody approval, read permission, nor space access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReplicaCustodyScope {
+    pub destination: RecoveryTargetId,
+    pub backup: BackupId,
+}
+
+impl ReplicaCustodyScope {
+    pub const ENCODED_LEN: usize = 71;
+}
+
 /// All replication streams share one dispatch header and one accepting path.
 /// A user-control stream has no caller-supplied user or resource scope.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -55,6 +70,7 @@ pub enum ReplicaStreamScope {
         user: UserId,
     },
     ResourceSeal(ReplicaResourceSealScope),
+    Custody(ReplicaCustodyScope),
 }
 
 impl ReplicaStreamScope {
@@ -89,6 +105,7 @@ impl WireValue for ReplicaStreamScope {
                 user.encode(encoder);
             }
             Self::ResourceSeal(scope) => scope.encode(encoder),
+            Self::Custody(scope) => scope.encode(encoder),
         }
     }
 
@@ -133,6 +150,10 @@ impl WireValue for ReplicaStreamScope {
                 target: ResourceRef::decode(decoder)?,
                 control: DomainControlId::decode(decoder)?,
             })),
+            7 => Ok(Self::Custody(ReplicaCustodyScope {
+                destination: RecoveryTargetId::decode(decoder)?,
+                backup: BackupId::decode(decoder)?,
+            })),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -163,7 +184,8 @@ impl WireValue for ReplicaMetadataScope {
             | ReplicaStreamScope::UserControl
             | ReplicaStreamScope::DomainControl(_)
             | ReplicaStreamScope::DomainUserControl { .. }
-            | ReplicaStreamScope::ResourceSeal(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::ResourceSeal(_)
+            | ReplicaStreamScope::Custody(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -186,7 +208,8 @@ impl WireValue for ReplicaBodyScope {
             | ReplicaStreamScope::UserControl
             | ReplicaStreamScope::DomainControl(_)
             | ReplicaStreamScope::DomainUserControl { .. }
-            | ReplicaStreamScope::ResourceSeal(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::ResourceSeal(_)
+            | ReplicaStreamScope::Custody(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -203,6 +226,23 @@ impl WireValue for ReplicaResourceSealScope {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         match ReplicaStreamScope::decode(decoder)? {
             ReplicaStreamScope::ResourceSeal(scope) => Ok(scope),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+impl WireValue for ReplicaCustodyScope {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(4);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(7);
+        self.destination.encode(encoder);
+        self.backup.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match ReplicaStreamScope::decode(decoder)? {
+            ReplicaStreamScope::Custody(scope) => Ok(scope),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
