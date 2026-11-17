@@ -7,6 +7,7 @@
 
 pub mod authority;
 mod control;
+mod control_evidence;
 mod error;
 pub mod files;
 pub mod identity;
@@ -20,18 +21,21 @@ pub mod repository;
 pub mod retention;
 
 pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequest};
+pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{
     Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionInvalidated,
     DeviceSessionStart, DomainControlIntakeInvalidated, DomainControlPreviewStep,
     DomainIndexHandle, FileReadHandle, FileReadRequest, FileWritePlan, HistoricalFactEvidence,
-    HistoricalPhaseSecretHandle, HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle,
-    PendingDeviceSession, PhaseSecretHandle, PreparedAdmission, PreparedKeyDistribution,
+    HistoricalFileRecoveryInput, HistoricalPhaseMaterial, HistoricalPhaseSecretHandle,
+    HistoryKeyPublication, Kernel, KeyPublication, LocalWorkHandle, PendingDeviceSession,
+    PhaseSecretHandle, PlannedFileRecoveryBasis, PreparedAdmission, PreparedKeyDistribution,
     ReadHandle, RecoverySession, RecoverySessionInvalidated, RecoverySessionStart,
     ReplicaCandidateStatus, ReplicaDomainControlIntake, ReplicaDomainControlView,
     ReplicaFileIntake, ReplicaFileView, ReplicaIntake, ReplicaInvalidated, ReplicaInventoryChanged,
     ReplicaInventoryCursor, ReplicaInventoryPage, ReplicaInventorySnapshot,
-    ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated, WorkDisposition,
+    ReplicaUserControlIntake, ReplicaView, UserControlIntakeInvalidated,
+    VerifiedHistoricalFileRecovery, WorkDisposition, verify_historical_file_recovery,
 };
 pub use resource_types::{DeviceRef, Subject};

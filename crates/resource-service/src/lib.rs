@@ -75,6 +75,7 @@ pub use replication::{
     ReplicaUserControlInput, ReplicaUserControlRound, ReplicaUserControlRoundInput,
     ReplicaUserControlStep,
 };
+pub use resource_core::VerifiedHistoricalFileRecovery;
 pub use resource_core::files::FileContentRef;
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;

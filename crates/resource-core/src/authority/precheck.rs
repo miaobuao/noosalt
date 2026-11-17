@@ -44,6 +44,7 @@ impl Authority {
             domain_control: crate::lifetime::Lifetime::default(),
             participants: self.participants.clone(),
             pending: self.pending.clone(),
+            non_empty_seals: self.non_empty_seals.clone(),
             selected_history: self.selected_history.clone(),
             history_grants: self.history_grants.clone(),
             history_readers: self.history_readers.clone(),

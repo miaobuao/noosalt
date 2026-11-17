@@ -476,6 +476,7 @@ pub struct Authority {
     domain_control: crate::lifetime::Lifetime,
     participants: BTreeSet<UserId>,
     pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
+    non_empty_seals: BTreeSet<DomainControlId>,
     selected_history: history::SelectedHistory,
     history_grants: BTreeMap<DomainControlId, Arc<HistoryGrantSource>>,
     // Derived from completed grants on the selected branch, never persisted or
@@ -554,6 +555,7 @@ impl Authority {
             domain_control: crate::lifetime::Lifetime::default(),
             participants: BTreeSet::from([genesis.owner.subject.user]),
             pending: BTreeMap::new(),
+            non_empty_seals: BTreeSet::new(),
             selected_history: history::SelectedHistory::new(genesis.id()),
             history_grants: BTreeMap::new(),
             history_readers: BTreeSet::new(),
@@ -579,6 +581,12 @@ impl Authority {
     }
     pub(crate) fn management_suspended(&self) -> bool {
         self.management_suspended
+    }
+    pub(crate) fn clear_management_suspension_for_anchored_import(&mut self) {
+        self.management_suspended = false;
+    }
+    pub(crate) fn has_non_empty_seal(&self, id: DomainControlId) -> bool {
+        self.non_empty_seals.contains(&id)
     }
     pub fn has_control(&self, id: DomainControlId) -> bool {
         self.journal.contains(id.object_id())
@@ -860,12 +868,82 @@ impl Authority {
         }
         self.pending.insert(id, record.clone());
         let control = DomainControlId::from_object_id(id);
+        if !request.action.seal.is_empty(self.domain) {
+            self.non_empty_seals.insert(control);
+        }
         self.selected_history.insert(control, selected);
         if let DomainChange::GrantHistory { grant } = &request.action.change {
             self.history_grants
                 .insert(control, Arc::new(HistoryGrantSource::new(*grant.clone())));
         }
-        Ok(DomainControlId::from_object_id(id))
+        Ok(control)
+    }
+
+    pub(crate) fn is_admitted_member_at(
+        &self,
+        settled_policy: DomainControlId,
+        user: UserId,
+    ) -> Result<bool, RuleError> {
+        let entry = self.journal.get(settled_policy.object_id())?;
+        Ok(entry.ready
+            && entry
+                .state
+                .members
+                .get(&user)
+                .is_some_and(|member| member.admitted.get().is_some()))
+    }
+
+    pub(crate) fn has_member_at(
+        &self,
+        policy: DomainControlId,
+        user: UserId,
+    ) -> Result<bool, RuleError> {
+        Ok(self
+            .control_entry(policy.object_id())?
+            .state
+            .members
+            .contains_key(&user))
+    }
+
+    pub(crate) fn validation_scope_at(
+        &self,
+        policy: DomainControlId,
+        resource: ResourceId,
+    ) -> Result<ResourceSealValidationScope<'_>, RuleError> {
+        let state = &self.control_entry(policy.object_id())?.state;
+        Ok(ResourceSealValidationScope {
+            domain: self.domain,
+            resource,
+            phase: state.phase,
+            policies: &state.phase_policies,
+        })
+    }
+
+    /// Settle one historical control in an isolated single-resource verification
+    /// Authority. Callers on the selected chain must still independently verify
+    /// every non-empty resource seal leaf and record its confirmations.
+    pub(crate) fn settle_historical_control_for_recovery(
+        &mut self,
+        id: DomainControlId,
+    ) -> Result<(), RuleError> {
+        if let Some(record) = self.pending.remove(&id.object_id()) {
+            self.journal.mark_ready(id.object_id())?;
+            if let DomainChange::SetMember {
+                user,
+                role: Some(_),
+            } = &record.request.body.action.change
+            {
+                let member = &self.journal.get(id.object_id())?.state.members[user];
+                member.admitted.get_or_init(|| ());
+            }
+            self.index_completed_history_grant(id);
+            return Ok(());
+        }
+        if self.journal.get(id.object_id())?.ready {
+            Ok(())
+        } else {
+            Err(RuleError::WaitingSeal)
+        }
     }
 
     pub(crate) fn validate_control_request(

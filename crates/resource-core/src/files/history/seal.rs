@@ -218,7 +218,7 @@ impl ResourceHistory {
         })
     }
 
-    fn validate_leaf(
+    pub(crate) fn validate_leaf(
         &self,
         scope: &ResourceSealValidationScope<'_>,
         additions: &CanonicalSet<FactId>,

@@ -3,7 +3,8 @@ use resource_core::objects::{FileBodyClosureValidation, ValidatedFileBodyClosure
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::{Caller, FileReadHandle, FileReadRequest};
 use resource_crypto::DomainIndexKey;
-use resource_types::{FactId, ObjectId, ResourceRef};
+use resource_types::seal::ResourceSealProof;
+use resource_types::{DomainControlId, FactId, ObjectId, ResourceRef};
 
 use super::FileReadGuard;
 use crate::{IntentError, ResourceSession};
@@ -14,6 +15,7 @@ use crate::{IntentError, ResourceSession};
 #[must_use = "finish or cancel the check to release its runtime lease"]
 pub struct FileBodyCheck<'a> {
     guard: FileReadGuard,
+    proofs: Vec<(DomainControlId, ResourceSealProof)>,
     validation: FileBodyClosureValidation<'a>,
 }
 
@@ -75,12 +77,17 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<FileBodyCheck<'a>, IntentError> {
         let kernel = self.kernel()?;
         let target = request.target;
+        let proofs = request.proofs.to_vec();
         let version = kernel.open_file_read(caller, request)?;
         let content = &kernel.read_file_version(&version)?.content;
         kernel.check_domain_index_key(target.domain, index)?;
         let validation = FileBodyClosureValidation::new(content.clone().into_root(), index)?;
         let guard = self.guard_file_read(objects, caller, version)?;
-        Ok(FileBodyCheck { guard, validation })
+        Ok(FileBodyCheck {
+            guard,
+            proofs,
+            validation,
+        })
     }
 
     /// Validate at most one actual object, with no plaintext output. `None`
@@ -111,7 +118,7 @@ impl<R: Repository> ResourceSession<R> {
         caller: &Caller,
         check: FileBodyCheck<'_>,
     ) -> Result<ValidatedFileBodyClosure, IntentError> {
-        self.finish_file_body_check_with(objects, caller, check, |_, _, body| Ok(body))
+        self.finish_file_body_check_with(objects, caller, check, |_, _, _, body| Ok(body))
     }
 
     /// Bind the original check's validated body to its exact signed metadata
@@ -123,7 +130,7 @@ impl<R: Repository> ResourceSession<R> {
         caller: &Caller,
         check: FileBodyCheck<'_>,
     ) -> Result<ValidatedFileContentClosure, IntentError> {
-        self.finish_file_body_check_with(objects, caller, check, |session, version, body| {
+        self.finish_file_body_check_with(objects, caller, check, |session, version, _, body| {
             session.file_content_closure(version, body)
         })
     }
@@ -152,12 +159,17 @@ impl<R: Repository> ResourceSession<R> {
         objects: &impl ObjectRepository,
         caller: &Caller,
         check: FileBodyCheck<'_>,
-        finish: impl FnOnce(&Self, &FileReadHandle, ValidatedFileBodyClosure) -> Result<T, IntentError>,
+        finish: impl FnOnce(
+            &Self,
+            &FileReadHandle,
+            &[(DomainControlId, ResourceSealProof)],
+            ValidatedFileBodyClosure,
+        ) -> Result<T, IntentError>,
     ) -> Result<T, IntentError> {
         let result = self
             .check_file_read_guard(objects, caller, &check.guard)
             .and_then(|()| check.validation.finish().map_err(IntentError::from))
-            .and_then(|body| finish(self, &check.guard.version, body));
+            .and_then(|body| finish(self, &check.guard.version, &check.proofs, body));
         let released = self.release_object_lease(check.guard.lease);
         result.and_then(|body| released.map(|()| body))
     }

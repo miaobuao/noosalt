@@ -294,6 +294,61 @@ impl Authority {
     ) -> Result<SealBasis<'_>, RuleError> {
         Ok(self.domain_seal_basis(policy)?.for_resource(resource))
     }
+
+    pub(crate) fn confirmed_resource_facts_on(
+        &self,
+        settled_policy: DomainControlId,
+        resource: ResourceId,
+    ) -> Vec<FactId> {
+        self.confirmations
+            .facts
+            .iter()
+            .filter(|(_, known)| {
+                known.resource == resource
+                    && known
+                        .controls
+                        .iter()
+                        .any(|control| self.selected_history.contains(settled_policy, *control))
+            })
+            .map(|(fact, _)| *fact)
+            .collect()
+    }
+
+    pub(crate) fn record_historical_resource_seal(
+        &mut self,
+        control: DomainControlId,
+        resource: ResourceId,
+        facts: &CanonicalSet<FactId>,
+    ) -> Result<(), RuleError> {
+        for fact in facts.as_slice() {
+            if self
+                .confirmations
+                .facts
+                .get(fact)
+                .is_some_and(|known| known.resource != resource)
+            {
+                return Err(RuleError::InvalidResourceMetadata);
+            }
+        }
+        for fact in facts.as_slice() {
+            let confirmation =
+                self.confirmations
+                    .facts
+                    .entry(*fact)
+                    .or_insert_with(|| Confirmation {
+                        resource,
+                        controls: BTreeSet::new(),
+                    });
+            if !confirmation
+                .controls
+                .iter()
+                .any(|known| self.selected_history.contains(control, *known))
+            {
+                confirmation.controls.insert(control);
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

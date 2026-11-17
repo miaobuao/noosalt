@@ -19,6 +19,7 @@ pub(crate) use bindings::ResourceBinding;
 #[cfg(test)]
 pub(super) mod test_support;
 
+#[derive(Clone)]
 pub(crate) struct ValidatedResourceFact {
     pub(super) fact: OpenedResourceFact,
     pub(super) phase: u64,
@@ -59,6 +60,23 @@ impl ResourceHistory {
 
     pub(crate) fn contains_resource(&self, domain: AccessDomainId, resource: ResourceId) -> bool {
         self.resources.contains_key(&(domain, resource))
+    }
+
+    pub(crate) fn domain_validated_facts(
+        &self,
+        domain: AccessDomainId,
+    ) -> Vec<ValidatedResourceFact> {
+        let mut out = Vec::new();
+        for (&(d, _), ids) in &self.resources {
+            if d == domain {
+                for id in ids {
+                    if let Some(validated) = self.facts.get(id) {
+                        out.push(validated.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn fact(&self, id: FactId) -> Option<&OpenedResourceFact> {

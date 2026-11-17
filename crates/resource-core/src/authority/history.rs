@@ -66,9 +66,87 @@ impl SelectedHistory {
         }
         base == policy
     }
+
+    pub(super) fn chain(
+        &self,
+        mut current: DomainControlId,
+    ) -> Result<Vec<DomainControlId>, RuleError> {
+        let entry = self
+            .entries
+            .get(&current)
+            .ok_or(RuleError::MissingControl(current.object_id()))?;
+        let mut chain = Vec::with_capacity((entry.depth as usize).saturating_add(1));
+        loop {
+            chain.push(current);
+            let Some(&parent) = self.entries[&current].ancestors.first() else {
+                break;
+            };
+            current = parent;
+        }
+        chain.reverse();
+        Ok(chain)
+    }
 }
 
 impl Authority {
+    pub(crate) fn selected_chain(
+        &self,
+        tip: DomainControlId,
+    ) -> Result<Vec<DomainControlId>, RuleError> {
+        self.selected_history.chain(tip)
+    }
+
+    /// Check source disclosure at an explicit `(settled_policy, reader_policy)`
+    /// pair on the selected chain: `source_policy` may lie up to `reader_policy`
+    /// (for facts under a pending policy), while `HistoryGrant`s must be settled
+    /// at or before `settled_policy`.
+    pub(crate) fn can_disclose_source_at(
+        &self,
+        settled_policy: DomainControlId,
+        reader_policy: DomainControlId,
+        user: UserId,
+        policy: DomainControlId,
+    ) -> Result<(), RuleError> {
+        if !self.is_admitted_member_at(settled_policy, user)?
+            || !self.has_member_at(reader_policy, user)?
+            || !self
+                .selected_history
+                .contains(reader_policy, settled_policy)
+            || !self.selected_history.contains(reader_policy, policy)
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        let entry = self.journal.get(policy.object_id())?;
+        let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
+        if source.distribution.plan.identities.contains_key(&user) {
+            return Ok(());
+        }
+        let distribution = source.binding().distribution;
+        let granted = self
+            .history_grants
+            .iter()
+            .any(|(grant_control, grant_source)| {
+                self.journal
+                    .get(grant_control.object_id())
+                    .is_ok_and(|grant_entry| grant_entry.ready)
+                    && self
+                        .selected_history
+                        .contains(settled_policy, *grant_control)
+                    && grant_source.grant.plan.source.distribution == distribution
+                    && grant_source
+                        .grant
+                        .plan
+                        .recipients
+                        .identities
+                        .contains_key(&user)
+            });
+        if granted {
+            Ok(())
+        } else {
+            Err(RuleError::NotAuthorized)
+        }
+    }
+
     /// Current service and disclosure of this exact source are independent.
     /// Original readers keep their history; joining a later phase does not
     /// silently grant private metadata retained for seal validation.

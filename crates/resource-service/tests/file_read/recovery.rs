@@ -521,15 +521,43 @@ fn recovery_closure_replays_into_fresh_kernel_across_rotations_handoffs_and_reti
     let closure = session
         .finish_file_recovery_closure_check(&objects, &caller, checked)
         .unwrap();
-    // 1 stable index + 2 phase secrets + exact deduplicated control journal entries.
+    // 1 stable index + 2 phase secrets + 1 settled non-empty seal entry + exact deduplicated control journal entries.
+    assert_eq!(closure.seal_proofs().len(), 1);
+    assert!(closure.seal_facts().is_empty());
     assert_eq!(
         repository.reads.get(),
-        1 + closure.material().phases().len() + closure.controls().len()
+        1 + closure.material().phases().len()
+            + closure.seal_proofs().len()
+            + closure.controls().len()
     );
     assert_eq!(objects.reads.get(), object_reads);
     assert_eq!(*repository.inner.records.borrow(), records);
     assert_eq!(closure.content().version(), selected_fact.id());
     assert_eq!(closure.material().phases().len(), 2);
+
+    let alice_binding = resource_crypto::RecoveryMaterialBinding {
+        user: alice.subject.user,
+        profile: IDENTITY_PROFILE,
+        public_key: alice.root.recovery_public_key(),
+    };
+    let cold_verified = closure.verify_historical(alice_binding).unwrap();
+    assert_eq!(cold_verified.binding(), alice_binding);
+    assert_eq!(cold_verified.target(), target());
+    assert_eq!(cold_verified.version(), selected_fact.id());
+    assert_eq!(cold_verified.settled_policy(), closure.settled_policy());
+    assert_eq!(cold_verified.reader_policy(), closure.reader_policy());
+    let mut cold_body = cold_verified
+        .open_body_validation(closure.material().index())
+        .unwrap();
+    while let Some(binding) = cold_body.next_object() {
+        cold_body
+            .supply(&objects.inner.bytes.borrow()[&binding.object_id])
+            .unwrap();
+    }
+    assert_eq!(
+        cold_body.finish().unwrap().objects(),
+        closure.content().body().objects()
+    );
 
     let control_keys: Vec<_> = closure
         .controls()
@@ -786,4 +814,565 @@ fn recovery_closure_checks_disclosure_before_io_and_closes_store_on_corrupt_cont
             selected(&body).as_slice().len()
         );
     }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_closure_verifies_cold_across_co_sealed_siblings_other_resource_seals_and_domain_recovery()
+ {
+    use resource_core::authority::DomainRecovery;
+    use resource_core::{
+        Appointment, ControlTransition, HistoricalFileRecoveryInput, HistoricalPhaseMaterial,
+        verify_historical_file_recovery,
+    };
+    use resource_crypto::ManagementSigningKey;
+    use resource_types::control::ControlScope;
+    use resource_types::{IntentNonce, ResourceId};
+
+    const OTHER_RESOURCE: ResourceId = ResourceId::from_bytes([0xb1; 32]);
+
+    let alice = Actor::new(10);
+    let repository = MaterialRepository::default();
+    let (mut session, manager) = setup_repository_ready(repository.clone(), &[&alice], 0xf0);
+    let key = index();
+    let mut entropy = Entropy(0x70);
+    let mut objects = CountObjects::default();
+
+    let caller = alice.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(&caller, DOMAIN, &alice.receiving, &mut entropy)
+        .unwrap();
+
+    // Phase 1: write `genesis_fact` and a concurrent sibling `sibling_fact` on `RESOURCE`
+    // that is NOT an ancestor of `selected`, then seal both together so `seal_facts` is non-empty!
+    let base_body = body(&[b"base"], &mut entropy);
+    let genesis_fact = retain(
+        &mut session,
+        &alice,
+        vec![],
+        base_body.content.clone(),
+        &mut entropy,
+    );
+    let sibling_fact = retain(
+        &mut session,
+        &alice,
+        vec![genesis_fact.id()],
+        base_body.content.clone(),
+        &mut entropy,
+    );
+    make_ready(
+        &mut session,
+        &alice,
+        &manager,
+        vec![genesis_fact.id(), sibling_fact.id()],
+    );
+
+    // Phase 2: write a fact on `OTHER_RESOURCE` and seal ONLY `OTHER_RESOURCE` so `RESOURCE`
+    // requires a zero-fact Merkle absence proof on this non-empty `HistorySeal`!
+    let other_fact = {
+        let kernel = session.kernel().unwrap();
+        seal_fact(
+            kernel,
+            &alice,
+            resource_core::files::ResourceFact {
+                domain: DOMAIN,
+                resource: OTHER_RESOURCE,
+                profile: PROFILE,
+                author: alice.reference(kernel),
+                policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
+                parents: CanonicalSet::new(vec![]),
+                metadata: resource_core::files::ResourceMetadata::File(
+                    resource_core::files::FileVersion {
+                        content: base_body.content.clone(),
+                        adopted_from: None,
+                    },
+                ),
+            },
+        )
+    };
+    session
+        .retain_history_candidate(other_fact.original(), &mut entropy)
+        .unwrap();
+    make_ready(&mut session, &alice, &manager, vec![other_fact.id()]);
+    let pre_fork_ready = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+
+    // Create a domain control fork (two Seal proposals on `pre_fork_ready`) and recover via
+    // `DomainRecovery`, then rotate keys and author `selected` descending only from `genesis_fact`.
+    let fork_a = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        resource_core::authority::DomainChange::Seal,
+        vec![genesis_fact.id()],
+        0xa1,
+    );
+    let fork_b = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        resource_core::authority::DomainChange::Seal,
+        vec![sibling_fact.id()],
+        0xa2,
+    );
+    let fork_a_id = resource_types::DomainControlId::from_object_id(fork_a.object_id());
+    let fork_b_id = resource_types::DomainControlId::from_object_id(fork_b.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(fork_a)),
+            &mut entropy,
+        )
+        .unwrap();
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(fork_b)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let recovered_mgr =
+        ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut entropy).unwrap();
+    let domain_recovery = DomainRecovery::sign(
+        DomainRecovery {
+            domain: DOMAIN,
+            owner: alice.subject.user,
+            parents: CanonicalSet::new(vec![fork_a_id, fork_b_id]),
+            selected: pre_fork_ready,
+            manager: Appointment::new(5, alice.subject, &recovered_mgr).unwrap(),
+            host: alice.reference(session.kernel().unwrap()),
+            nonce: IntentNonce::from_bytes([0xa3; 32]),
+            signature: resource_types::Ed25519Signature::from_bytes([0; 64]),
+        },
+        &alice.root,
+    )
+    .unwrap();
+    session
+        .apply_control(
+            ControlTransition::RecoverDomain(Box::new(domain_recovery)),
+            &mut entropy,
+        )
+        .unwrap();
+    make_ready(&mut session, &alice, &recovered_mgr, vec![]);
+
+    let selected_body = body(&[b"selected-after-recovery"], &mut entropy);
+    cache(&mut session, &mut objects, &selected_body, &mut entropy);
+    let selected_fact = retain(
+        &mut session,
+        &alice,
+        vec![genesis_fact.id()],
+        selected_body.content.clone(),
+        &mut entropy,
+    );
+
+    let caller = alice.caller(session.kernel().unwrap());
+    let checked = check(
+        &mut session,
+        &mut objects,
+        &caller,
+        selected_fact.id(),
+        &key,
+    );
+    let closure = session
+        .finish_file_recovery_closure_check(&objects, &caller, checked)
+        .unwrap();
+    assert_eq!(closure.seal_proofs().len(), 2);
+    assert_eq!(closure.seal_proofs()[1].1.facts.as_slice(), &[]);
+    assert_eq!(closure.seal_facts().len(), 1);
+    assert_eq!(closure.seal_facts()[0].id(), sibling_fact.id());
+
+    let alice_binding = resource_crypto::RecoveryMaterialBinding {
+        user: alice.subject.user,
+        profile: IDENTITY_PROFILE,
+        public_key: alice.root.recovery_public_key(),
+    };
+    let verified = closure.verify_historical(alice_binding).unwrap();
+    assert_eq!(verified.version(), selected_fact.id());
+
+    // Dropping the co-sealed sibling fact or omitting a non-empty seal proof must fail cold verification.
+    let phases: Vec<HistoricalPhaseMaterial<'_>> = closure
+        .material()
+        .phases()
+        .iter()
+        .map(|phase| HistoricalPhaseMaterial {
+            binding: phase.binding(),
+            secret: phase.secret(),
+        })
+        .collect();
+    assert_eq!(
+        verify_historical_file_recovery(HistoricalFileRecoveryInput {
+            binding: alice_binding,
+            target: target(),
+            version: selected_fact.id(),
+            settled_policy: closure.settled_policy(),
+            reader_policy: closure.reader_policy(),
+            index_binding: closure.material().index_binding(),
+            index: closure.material().index(),
+            phases: &phases,
+            controls: closure.controls(),
+            seal_proofs: closure.seal_proofs(),
+            content_facts: closure.content().facts(),
+            seal_facts: &[],
+        })
+        .unwrap_err(),
+        RuleError::MissingFact(sibling_fact.id())
+    );
+    assert!(matches!(
+        verify_historical_file_recovery(HistoricalFileRecoveryInput {
+            binding: alice_binding,
+            target: target(),
+            version: selected_fact.id(),
+            settled_policy: closure.settled_policy(),
+            reader_policy: closure.reader_policy(),
+            index_binding: closure.material().index_binding(),
+            index: closure.material().index(),
+            phases: &phases,
+            controls: closure.controls(),
+            seal_proofs: &closure.seal_proofs()[..1],
+            content_facts: closure.content().facts(),
+            seal_facts: closure.seal_facts(),
+        }),
+        Err(RuleError::NonClosedSeal)
+    ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn recovery_closure_verifies_viewer_history_grants_and_pending_seal_paths_while_blocking_unauthorized_readers()
+ {
+    use resource_core::{
+        HistoricalFileRecoveryInput, HistoricalPhaseMaterial, verify_historical_file_recovery,
+    };
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let repository = MaterialRepository::default();
+    let (mut session, manager) = setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
+    let key = index();
+    let mut entropy = Entropy(0x80);
+    let mut objects = CountObjects::default();
+
+    let old_policy = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let body_old = body(&[b"old"], &mut entropy);
+    let old = retain(
+        &mut session,
+        &alice,
+        vec![],
+        body_old.content.clone(),
+        &mut entropy,
+    );
+
+    // Admit Bob as Viewer in the next phase, sealing `old`.
+    set_member_ready(
+        &mut session,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(resource_core::authority::Role::Viewer),
+        vec![old.id()],
+        1,
+    );
+    let body_selected = body(&[b"selected-for-viewer"], &mut entropy);
+    cache(&mut session, &mut objects, &body_selected, &mut entropy);
+    let selected_fact = retain(
+        &mut session,
+        &alice,
+        vec![old.id()],
+        body_selected.content.clone(),
+        &mut entropy,
+    );
+
+    let alice_caller = alice.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(&alice_caller, DOMAIN, &alice.receiving, &mut entropy)
+        .unwrap();
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(&bob_caller, DOMAIN, &bob.receiving, &mut entropy)
+        .unwrap();
+
+    // Even if Alice exports a valid closure, Bob cannot re-verify it under Bob's binding
+    // without a settled `GrantHistory` for `old_policy`!
+    let alice_checked = check(
+        &mut session,
+        &mut objects,
+        &alice_caller,
+        selected_fact.id(),
+        &key,
+    );
+    let alice_closure = session
+        .finish_file_recovery_closure_check(&objects, &alice_caller, alice_checked)
+        .unwrap();
+    let bob_binding = resource_crypto::RecoveryMaterialBinding {
+        user: bob.subject.user,
+        profile: IDENTITY_PROFILE,
+        public_key: bob.root.recovery_public_key(),
+    };
+    let alice_phases: Vec<HistoricalPhaseMaterial<'_>> = alice_closure
+        .material()
+        .phases()
+        .iter()
+        .map(|phase| HistoricalPhaseMaterial {
+            binding: phase.binding(),
+            secret: phase.secret(),
+        })
+        .collect();
+    assert!(matches!(
+        verify_historical_file_recovery(HistoricalFileRecoveryInput {
+            binding: bob_binding,
+            target: target(),
+            version: selected_fact.id(),
+            settled_policy: alice_closure.settled_policy(),
+            reader_policy: alice_closure.reader_policy(),
+            index_binding: alice_closure.material().index_binding(),
+            index: alice_closure.material().index(),
+            phases: &alice_phases,
+            controls: alice_closure.controls(),
+            seal_proofs: alice_closure.seal_proofs(),
+            content_facts: alice_closure.content().facts(),
+            seal_facts: alice_closure.seal_facts(),
+        }),
+        Err(RuleError::NotAuthorized)
+    ));
+
+    // Settle `GrantHistory` for Bob and cache the granted historical secret for Bob.
+    super::grant_history(&mut session, &alice, &manager, &bob, old_policy);
+    let grant_control = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    session
+        .cache_historical_phase_secret(
+            &bob_caller,
+            DOMAIN,
+            grant_control,
+            &bob.receiving,
+            &mut entropy,
+        )
+        .unwrap();
+
+    // Add a later unused rotation and verify Bob's closure stops at `grant_control`.
+    make_ready(&mut session, &alice, &manager, vec![selected_fact.id()]);
+    let unused_later_head = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    let bob_checked = check(
+        &mut session,
+        &mut objects,
+        &bob_caller,
+        selected_fact.id(),
+        &key,
+    );
+    let bob_closure = session
+        .finish_file_recovery_closure_check(&objects, &bob_caller, bob_checked)
+        .unwrap();
+    assert_eq!(bob_closure.settled_policy(), grant_control);
+    assert_eq!(bob_closure.reader_policy(), grant_control);
+    assert!(!bob_closure.controls().iter().any(|item| item.key()
+        == Some(resource_service::ControlEvidenceKey::Domain(
+            DOMAIN,
+            unused_later_head
+        ))));
+    bob_closure.verify_historical(bob_binding).unwrap();
+
+    // Author `pending_fact` on `alice.device`, enroll `alice_next`, hand off `DOMAIN` to
+    // `alice_next` (empty seal), propose a PENDING `Seal` claiming `pending_fact`, and then
+    // retire `alice.device` so qualifying `pending_fact` strictly requires `pending_proof`!
+    let pending_fact = retain(
+        &mut session,
+        &alice,
+        vec![selected_fact.id()],
+        body_selected.content.clone(),
+        &mut entropy,
+    );
+    use resource_crypto::DeviceSigner;
+
+    let alice_next_dev = resource_crypto::DeviceSigningKey::generate(&mut entropy).unwrap();
+    let alice_next_recv = resource_crypto::HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let alice_next_subject = resource_core::Subject {
+        user: alice.subject.user,
+        device: alice_next_dev.device_id(),
+    };
+    let alice_next_user_mgr = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::User(alice.subject.user),
+        &mut entropy,
+    )
+    .unwrap();
+    let next_user_appointment =
+        resource_core::Appointment::new(1, alice_next_subject, &alice_next_user_mgr).unwrap();
+    let enroll_next = user_record(
+        &alice,
+        alice.genesis.id(),
+        resource_core::identity::DeviceChanges {
+            enroll: vec![
+                resource_core::identity::DeviceRegistration::sign(
+                    alice.subject.user,
+                    resource_types::EndpointId::from_bytes([0xd1; 32]),
+                    alice_next_recv.public_key(),
+                    &alice_next_dev,
+                )
+                .unwrap(),
+            ],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        0xd2,
+    );
+    let enroll_next_id = resource_types::UserControlId::from_object_id(enroll_next.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveUser(Box::new(enroll_next)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let next_domain_mgr = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::Domain(DOMAIN),
+        &mut entropy,
+    )
+    .unwrap();
+    let alice_next_ref = session
+        .kernel()
+        .unwrap()
+        .identity(alice.subject.user)
+        .unwrap()
+        .current_device(alice_next_subject.device)
+        .unwrap()
+        .reference();
+    let handoff = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        resource_core::authority::DomainChange::Handoff {
+            manager: resource_core::Appointment::new(1, alice_next_subject, &next_domain_mgr)
+                .unwrap(),
+            host: alice_next_ref,
+        },
+        vec![],
+        0xd3,
+    );
+    let handoff_id = resource_types::DomainControlId::from_object_id(handoff.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveDomain(Box::new(handoff)),
+            &mut entropy,
+        )
+        .unwrap();
+    session
+        .finish_domain(
+            DOMAIN,
+            handoff_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let alice_next = Actor {
+        subject: alice_next_subject,
+        device: alice_next_dev,
+        receiving: alice_next_recv,
+        genesis: alice.genesis.clone(),
+        root: resource_identity::RecoveryPhrase::generate(&mut entropy).unwrap(),
+        manager: alice_next_user_mgr,
+    };
+    let pending_seal_index = seal_index(session.kernel().unwrap(), vec![pending_fact.id()]);
+    let pending_record = domain_record(
+        session.kernel().unwrap(),
+        &alice_next,
+        &next_domain_mgr,
+        resource_core::authority::DomainChange::Seal,
+        vec![pending_fact.id()],
+        0xd4,
+    );
+    let pending_control =
+        resource_types::DomainControlId::from_object_id(pending_record.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveDomain(Box::new(pending_record)),
+            &mut entropy,
+        )
+        .unwrap();
+    let pending_proof = pending_seal_index.prove(RESOURCE);
+    let proofs = [(pending_control, pending_proof)];
+
+    let retire_alice = user_record(
+        &alice,
+        enroll_next_id,
+        resource_core::identity::DeviceChanges {
+            enroll: vec![],
+            retire: CanonicalSet::new(vec![alice.subject.device]),
+            next_manager: Some(next_user_appointment),
+        },
+        0xd5,
+    );
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveUser(Box::new(retire_alice)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    // Without `proofs`, `pending_fact` (authored by retired `alice.device`) cannot qualify!
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    assert!(
+        session
+            .open_file_body_check(
+                &mut objects,
+                &bob_caller,
+                resource_core::FileReadRequest {
+                    target: target(),
+                    version: pending_fact.id(),
+                    proofs: &[],
+                },
+                &key,
+            )
+            .is_err()
+    );
+
+    // With `proofs`, `pending_fact` qualifies and exports a cold-verifiable closure with
+    // `settled_policy == handoff_id` and `reader_policy == pending_control`!
+    let mut pending_check = session
+        .open_file_body_check(
+            &mut objects,
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: pending_fact.id(),
+                proofs: &proofs,
+            },
+            &key,
+        )
+        .unwrap();
+    while session
+        .check_file_body(&objects, &bob_caller, &mut pending_check)
+        .unwrap()
+        .is_some()
+    {}
+    let pending_closure = session
+        .finish_file_recovery_closure_check(&objects, &bob_caller, pending_check)
+        .unwrap();
+    assert_eq!(pending_closure.settled_policy(), handoff_id);
+    assert_eq!(pending_closure.reader_policy(), pending_control);
+    let verified_pending = pending_closure.verify_historical(bob_binding).unwrap();
+    assert_eq!(verified_pending.version(), pending_fact.id());
 }

@@ -359,6 +359,22 @@ impl<'a> Replay<'a> {
                             let material = closure.material();
                             assert_eq!(material.index().expose_secret(), index().expose_secret());
                             assert_eq!(material.phases().len(), 1);
+                            let recovery_public_key = self
+                                .session
+                                .kernel()
+                                .unwrap()
+                                .identity(self.caller.subject().user)
+                                .unwrap()
+                                .recovery_public_key();
+                            let verified = closure
+                                .verify_historical(resource_crypto::RecoveryMaterialBinding {
+                                    user: self.caller.subject().user,
+                                    profile: IDENTITY_PROFILE,
+                                    public_key: recovery_public_key,
+                                })
+                                .unwrap();
+                            assert_eq!(verified.version(), scenario.version);
+                            let _ = verified.open_body_validation(material.index()).unwrap();
                             let mut fresh = Kernel::new(&mut Entropy(0x88)).unwrap();
                             for control in closure.controls() {
                                 let transition = match control {

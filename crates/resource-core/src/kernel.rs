@@ -32,9 +32,14 @@ pub use metadata::HistoricalFactEvidence;
 mod management;
 pub use history::{HistoricalPhaseSecretHandle, HistoryKeyPublication};
 mod private_keys;
+mod recovery;
 mod replication;
 mod scopes;
 mod seals;
+pub use recovery::{
+    HistoricalFileRecoveryInput, HistoricalPhaseMaterial, PlannedFileRecoveryBasis,
+    VerifiedHistoricalFileRecovery, verify_historical_file_recovery,
+};
 pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, DomainControlIntakeInvalidated,
     DomainControlPreviewStep, PendingDeviceSession, RecoverySession, RecoverySessionInvalidated,
