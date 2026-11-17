@@ -24,6 +24,13 @@ use crate::lifetime::Lifetime;
 use crate::objects::{FileBodyClosureValidation, ObjectError};
 use crate::{ControlRecord, ControlTransition, DeviceRef, RuleError, Subject};
 
+mod bundle;
+pub use bundle::{
+    OpenedFileRecoveryBundle, RecoveryBundleBodyCheck, RecoveryBundleError,
+    RecoveryBundleRangeReader, RecoveryBundleReadStep, VerifiedRecoveryBundleBody,
+    open_file_recovery_bundle, seal_file_recovery_bundle,
+};
+
 /// Borrowed phase secret and its signed commitment binding for cold verification.
 #[derive(Clone, Copy)]
 pub struct HistoricalPhaseMaterial<'a> {

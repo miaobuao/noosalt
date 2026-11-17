@@ -4,12 +4,18 @@ use resource_core::files::SignedResourceFact;
 use resource_core::keys::{DomainIndexBinding, PhaseSecretBinding};
 use resource_core::repository::{ObjectRepository, Repository};
 use resource_core::{
-    Caller, HistoricalFileRecoveryInput, HistoricalPhaseMaterial, RuleError,
-    VerifiedHistoricalFileRecovery, verify_historical_file_recovery,
+    Caller, HistoricalFileRecoveryInput, HistoricalPhaseMaterial, OpenedFileRecoveryBundle,
+    RuleError, VerifiedHistoricalFileRecovery, open_file_recovery_bundle,
+    seal_file_recovery_bundle, verify_historical_file_recovery,
 };
-use resource_crypto::{DomainIndexKey, PhaseSecret, RecoveryMaterialBinding};
+use resource_crypto::{DomainIndexKey, EntropySource, PhaseSecret, RecoveryMaterialBinding};
+use resource_identity::{IdentityError, RecoveryPhrase};
+use resource_types::recovery::{EncryptedRecoveryBundleV1, RecoveryEnvelopeContextV1};
 use resource_types::seal::ResourceSealProof;
-use resource_types::{CanonicalSet, DomainControlId, FactId, UserControlId, UserId};
+use resource_types::{
+    BackupId, CanonicalSet, DomainControlId, FactId, IdentityProfileId, ProtocolProfileId,
+    UserControlId, UserId,
+};
 
 use super::{FileBodyCheck, ValidatedFileContentClosure};
 use crate::secrets::StoredPhaseSecret;
@@ -110,6 +116,10 @@ impl ValidatedFileRecoveryClosure {
         self.reader_policy
     }
 
+    pub fn protocol_profile(&self) -> ProtocolProfileId {
+        self.content().facts()[0].encrypted.header.context.profile
+    }
+
     pub fn material(&self) -> &ValidatedFileRecoveryMaterial {
         &self.material
     }
@@ -144,16 +154,27 @@ impl ValidatedFileRecoveryClosure {
         if binding.user != self.reader {
             return Err(RuleError::WrongSubject);
         }
-        let phases: Vec<HistoricalPhaseMaterial<'_>> = self
-            .material
+        let phases = self.historical_phases();
+        verify_historical_file_recovery(self.historical_input(binding, &phases))
+    }
+
+    fn historical_phases(&self) -> Vec<HistoricalPhaseMaterial<'_>> {
+        self.material
             .phases()
             .iter()
             .map(|phase| HistoricalPhaseMaterial {
                 binding: phase.binding(),
                 secret: phase.secret(),
             })
-            .collect();
-        verify_historical_file_recovery(HistoricalFileRecoveryInput {
+            .collect()
+    }
+
+    fn historical_input<'a>(
+        &'a self,
+        binding: RecoveryMaterialBinding,
+        phases: &'a [HistoricalPhaseMaterial<'a>],
+    ) -> HistoricalFileRecoveryInput<'a> {
+        HistoricalFileRecoveryInput {
             binding,
             target: self.content().target(),
             version: self.content().version(),
@@ -161,16 +182,75 @@ impl ValidatedFileRecoveryClosure {
             reader_policy: self.reader_policy,
             index_binding: self.material.index_binding(),
             index: self.material.index(),
-            phases: &phases,
+            phases,
             controls: &self.controls,
             seal_proofs: &self.seal_proofs,
             content_facts: self.content().facts(),
             seal_facts: &self.seal_facts,
-        })
+        }
     }
 }
 
+/// Cold-open and verify an `EncryptedRecoveryBundleV1` using an explicitly
+/// imported `RecoveryPhrase` during a recovery ceremony, without persisting
+/// root keys or requiring any `ResourceSession`.
+pub fn open_file_recovery_bundle_with_phrase(
+    phrase: &RecoveryPhrase,
+    identity_profile: IdentityProfileId,
+    expected: &RecoveryEnvelopeContextV1,
+    bundle: &EncryptedRecoveryBundleV1,
+) -> Result<OpenedFileRecoveryBundle, IntentError> {
+    phrase
+        .verify_user(expected.user)
+        .map_err(|error| match error {
+            IdentityError::UserMismatch => IntentError::Rule(RuleError::WrongSubject),
+            IdentityError::Crypto(crypto) => IntentError::Crypto(crypto),
+            _ => IntentError::InvalidRecoveryMaterial,
+        })?;
+    let key = phrase.recovery_receiving_key();
+    let binding = RecoveryMaterialBinding {
+        user: expected.user,
+        profile: identity_profile,
+        public_key: key.public_key(),
+    };
+    Ok(open_file_recovery_bundle(binding, expected, &key, bundle)?)
+}
+
 impl<R: Repository> ResourceSession<R> {
+    /// Seal a fresh validated file recovery closure into an immutable
+    /// `EncryptedRecoveryBundleV1` wrapped to the caller's verified genesis
+    /// `RecoveryPublicKey`, without needing or persisting any root recovery
+    /// phrase or `RecoveryReceivingKey`.
+    ///
+    /// Live caller qualification, store readiness, identity binding, and cold
+    /// historical recoverability are all checked before consuming randomness.
+    pub fn seal_file_recovery_bundle(
+        &self,
+        caller: &Caller,
+        backup: BackupId,
+        closure: &ValidatedFileRecoveryClosure,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedRecoveryBundleV1, IntentError> {
+        let (kernel, store) = self.parts()?;
+        store.check_ready()?;
+        let subject = kernel.caller_subject(caller)?;
+        if subject.user != closure.reader() {
+            return Err(RuleError::WrongSubject.into());
+        }
+        let identity = kernel.identity(subject.user)?;
+        let binding = RecoveryMaterialBinding {
+            user: identity.user(),
+            profile: identity.profile(),
+            public_key: identity.recovery_public_key(),
+        };
+        let phases = closure.historical_phases();
+        Ok(seal_file_recovery_bundle(
+            backup,
+            closure.content().body(),
+            closure.historical_input(binding, &phases),
+            entropy,
+        )?)
+    }
     /// Consume a fresh body check and collect only its exact content sources.
     /// All ancestry disclosure is checked before protected-material IO. Missing
     /// material fails atomically; nothing is generated, received or persisted.

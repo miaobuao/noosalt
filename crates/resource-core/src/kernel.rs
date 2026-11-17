@@ -37,8 +37,11 @@ mod replication;
 mod scopes;
 mod seals;
 pub use recovery::{
-    HistoricalFileRecoveryInput, HistoricalPhaseMaterial, PlannedFileRecoveryBasis,
-    VerifiedHistoricalFileRecovery, verify_historical_file_recovery,
+    HistoricalFileRecoveryInput, HistoricalPhaseMaterial, OpenedFileRecoveryBundle,
+    PlannedFileRecoveryBasis, RecoveryBundleBodyCheck, RecoveryBundleError,
+    RecoveryBundleRangeReader, RecoveryBundleReadStep, VerifiedHistoricalFileRecovery,
+    VerifiedRecoveryBundleBody, open_file_recovery_bundle, seal_file_recovery_bundle,
+    verify_historical_file_recovery,
 };
 pub use replication::{
     DeviceSession, DeviceSessionInvalidated, DeviceSessionStart, DomainControlIntakeInvalidated,

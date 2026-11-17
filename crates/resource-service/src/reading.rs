@@ -17,6 +17,7 @@ pub use closure::{FileBodyCheck, ValidatedFileContentClosure};
 pub(crate) use guard::FileReadGuard;
 pub use recovery::{
     FilePhaseRecoveryMaterial, ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,
+    open_file_recovery_bundle_with_phrase,
 };
 
 /// One exact version and byte interval, guarded by current qualification and a

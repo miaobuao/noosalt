@@ -60,6 +60,7 @@ pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use reading::{
     FileBodyCheck, FilePhaseRecoveryMaterial, FileReadCheckpoint, FileReadStep, FileReadStream,
     ValidatedFileContentClosure, ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,
+    open_file_recovery_bundle_with_phrase,
 };
 pub use recovery_target::{
     RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
@@ -75,8 +76,12 @@ pub use replication::{
     ReplicaUserControlInput, ReplicaUserControlRound, ReplicaUserControlRoundInput,
     ReplicaUserControlStep,
 };
-pub use resource_core::VerifiedHistoricalFileRecovery;
 pub use resource_core::files::FileContentRef;
+pub use resource_core::{
+    OpenedFileRecoveryBundle, RecoveryBundleBodyCheck, RecoveryBundleError,
+    RecoveryBundleRangeReader, RecoveryBundleReadStep, VerifiedHistoricalFileRecovery,
+    VerifiedRecoveryBundleBody, open_file_recovery_bundle,
+};
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;
 pub use session::{LocalUserKeys, ResourceSession};

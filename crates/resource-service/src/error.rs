@@ -1,9 +1,9 @@
 use std::fmt;
 
-use resource_core::RuleError;
 use resource_core::objects::ObjectError;
 use resource_core::repository::RepositoryError;
 use resource_core::retention::RetentionError;
+use resource_core::{RecoveryBundleError, RuleError};
 use resource_crypto::CryptoError;
 use resource_types::ObjectId;
 use resource_types::codec::DecodeError;
@@ -16,6 +16,7 @@ pub enum IntentError {
     Repository(RepositoryError),
     Retention(RetentionError),
     Object(ObjectError),
+    RecoveryBundle(RecoveryBundleError),
     UnprotectedObject,
     OperationConflict,
     UnknownOperation,
@@ -57,6 +58,20 @@ pub enum IntentError {
     StaleRecoveryRequest,
     RecoveryMaterial(crate::RecoveryMaterialError),
     MissingFileObject(ObjectId),
+}
+
+impl From<RecoveryBundleError> for IntentError {
+    fn from(error: RecoveryBundleError) -> Self {
+        match error {
+            RecoveryBundleError::Rule(error) => Self::Rule(error),
+            RecoveryBundleError::Crypto(error) => Self::Crypto(error),
+            RecoveryBundleError::Decode(error) => Self::Decode(error),
+            RecoveryBundleError::Object(error) => Self::Object(error),
+            RecoveryBundleError::Repository(error) => Self::Repository(error),
+            RecoveryBundleError::MissingBodyObject(id) => Self::MissingFileObject(id),
+            other => Self::RecoveryBundle(other),
+        }
+    }
 }
 
 impl From<crate::RecoveryMaterialError> for IntentError {

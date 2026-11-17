@@ -1376,3 +1376,570 @@ fn recovery_closure_verifies_viewer_history_grants_and_pending_seal_paths_while_
     let verified_pending = pending_closure.verify_historical(bob_binding).unwrap();
     assert_eq!(verified_pending.version(), pending_fact.id());
 }
+
+struct FailAtDrawEntropy {
+    seed: u8,
+    draws: usize,
+    fail_on: Option<usize>,
+}
+
+impl resource_crypto::EntropySource for FailAtDrawEntropy {
+    fn fill_256_bits(
+        &mut self,
+        output: &mut [u8; 32],
+    ) -> Result<(), resource_crypto::EntropyUnavailable> {
+        let next = self.draws + 1;
+        if self.fail_on == Some(next) {
+            self.draws = next;
+            return Err(resource_crypto::EntropyUnavailable);
+        }
+        self.draws = next;
+        output.fill(self.seed);
+        self.seed = self.seed.wrapping_add(1);
+        Ok(())
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn session_seals_recovery_bundle_without_root_phrase_and_phrase_cold_restores_across_rotations_co_seals_and_pending_seals()
+ {
+    use resource_core::RecoveryBundleReadStep;
+    use resource_crypto::{CryptoError, DeviceSigner};
+    use resource_identity::RecoveryPhrase;
+    use resource_service::open_file_recovery_bundle_with_phrase;
+    use resource_types::BackupId;
+    use resource_types::codec::WireValue;
+    use resource_types::recovery::{EncryptedRecoveryBundleV1, RecoveryEnvelopeContextV1};
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let carol = Actor::new(50);
+    let bob_user = bob.subject.user;
+    let bob_words = bob.root.expose_words().as_str().to_owned();
+    let carol_words = carol.root.expose_words().as_str().to_owned();
+
+    let repository = MaterialRepository::default();
+    let (mut session, manager) = setup_repository_ready(repository.clone(), &[&alice, &bob], 0xf0);
+    let key = index();
+    let mut entropy = Entropy(0x88);
+    let mut objects = CountObjects::default();
+
+    let old_policy = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let body_old = body(&[b"old"], &mut entropy);
+    let old = retain(
+        &mut session,
+        &alice,
+        vec![],
+        body_old.content.clone(),
+        &mut entropy,
+    );
+    let body_sibling = body(&[b"sibling"], &mut entropy);
+    let sibling = retain(
+        &mut session,
+        &alice,
+        vec![old.id()],
+        body_sibling.content.clone(),
+        &mut entropy,
+    );
+
+    // Admit Bob as Viewer in phase 2 while co-sealing `old` and `sibling`.
+    set_member_ready(
+        &mut session,
+        &alice,
+        &manager,
+        bob_user,
+        Some(resource_core::authority::Role::Viewer),
+        vec![old.id(), sibling.id()],
+        1,
+    );
+
+    let body_multi = body(&[b"chunk-0:", b"\x00\xff", b":chunk-2"], &mut entropy);
+    cache(&mut session, &mut objects, &body_multi, &mut entropy);
+    let selected_fact = retain(
+        &mut session,
+        &alice,
+        vec![old.id()],
+        body_multi.content.clone(),
+        &mut entropy,
+    );
+
+    super::grant_history(&mut session, &alice, &manager, &bob, old_policy);
+    let grant_control = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+
+    let alice_caller_initial = alice.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(
+            &alice_caller_initial,
+            DOMAIN,
+            &alice.receiving,
+            &mut entropy,
+        )
+        .unwrap();
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    session
+        .cache_current_domain_index_key(&bob_caller, DOMAIN, &bob.receiving, &mut entropy)
+        .unwrap();
+    session
+        .cache_historical_phase_secret(
+            &bob_caller,
+            DOMAIN,
+            grant_control,
+            &bob.receiving,
+            &mut entropy,
+        )
+        .unwrap();
+
+    let alice_checked = check(
+        &mut session,
+        &mut objects,
+        &alice_caller_initial,
+        selected_fact.id(),
+        &key,
+    );
+    let alice_closure = session
+        .finish_file_recovery_closure_check(&objects, &alice_caller_initial, alice_checked)
+        .unwrap();
+
+    let bob_checked = check(
+        &mut session,
+        &mut objects,
+        &bob_caller,
+        selected_fact.id(),
+        &key,
+    );
+    let bob_closure = session
+        .finish_file_recovery_closure_check(&objects, &bob_caller, bob_checked)
+        .unwrap();
+    assert_eq!(bob_closure.seal_facts().len(), 1);
+    assert_eq!(bob_closure.seal_facts()[0].id(), sibling.id());
+
+    // Prepare a pending-seal version authored by `alice.device`, hand off to `alice_next`,
+    // propose pending `Seal`, and retire `alice.device`.
+    let pending_fact = retain(
+        &mut session,
+        &alice,
+        vec![selected_fact.id()],
+        body_multi.content.clone(),
+        &mut entropy,
+    );
+    let alice_next_dev = resource_crypto::DeviceSigningKey::generate(&mut entropy).unwrap();
+    let alice_next_recv = resource_crypto::HpkeReceivingKey::generate(&mut entropy).unwrap();
+    let alice_next_subject = resource_core::Subject {
+        user: alice.subject.user,
+        device: alice_next_dev.device_id(),
+    };
+    let alice_next_user_mgr = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::User(alice.subject.user),
+        &mut entropy,
+    )
+    .unwrap();
+    let enroll_next = user_record(
+        &alice,
+        alice.genesis.id(),
+        resource_core::identity::DeviceChanges {
+            enroll: vec![
+                resource_core::identity::DeviceRegistration::sign(
+                    alice.subject.user,
+                    resource_types::EndpointId::from_bytes([0xe1; 32]),
+                    alice_next_recv.public_key(),
+                    &alice_next_dev,
+                )
+                .unwrap(),
+            ],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        0xe2,
+    );
+    let enroll_next_id = resource_types::UserControlId::from_object_id(enroll_next.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveUser(Box::new(enroll_next)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let next_domain_mgr = resource_crypto::ManagementSigningKey::generate(
+        resource_types::control::ControlScope::Domain(DOMAIN),
+        &mut entropy,
+    )
+    .unwrap();
+    let alice_next_ref = session
+        .kernel()
+        .unwrap()
+        .identity(alice.subject.user)
+        .unwrap()
+        .current_device(alice_next_subject.device)
+        .unwrap()
+        .reference();
+    let handoff = domain_record(
+        session.kernel().unwrap(),
+        &alice,
+        &manager,
+        resource_core::authority::DomainChange::Handoff {
+            manager: resource_core::Appointment::new(1, alice_next_subject, &next_domain_mgr)
+                .unwrap(),
+            host: alice_next_ref,
+        },
+        vec![],
+        0xe3,
+    );
+    let handoff_id = resource_types::DomainControlId::from_object_id(handoff.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveDomain(Box::new(handoff)),
+            &mut entropy,
+        )
+        .unwrap();
+    session
+        .finish_domain(
+            DOMAIN,
+            handoff_id,
+            &resource_types::seal::HistorySealIndex::empty(DOMAIN),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let alice_next = Actor {
+        subject: alice_next_subject,
+        device: alice_next_dev,
+        receiving: alice_next_recv,
+        genesis: alice.genesis.clone(),
+        root: RecoveryPhrase::generate(&mut entropy).unwrap(),
+        manager: alice_next_user_mgr,
+    };
+    let pending_seal_index = seal_index(
+        session.kernel().unwrap(),
+        vec![selected_fact.id(), pending_fact.id()],
+    );
+    let pending_record = domain_record(
+        session.kernel().unwrap(),
+        &alice_next,
+        &next_domain_mgr,
+        resource_core::authority::DomainChange::Seal,
+        vec![selected_fact.id(), pending_fact.id()],
+        0xe4,
+    );
+    let pending_control =
+        resource_types::DomainControlId::from_object_id(pending_record.object_id());
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveDomain(Box::new(pending_record)),
+            &mut entropy,
+        )
+        .unwrap();
+    let pending_proof = pending_seal_index.prove(RESOURCE);
+    let proofs = [(pending_control, pending_proof)];
+
+    let retire_alice = user_record(
+        &alice,
+        enroll_next_id,
+        resource_core::identity::DeviceChanges {
+            enroll: vec![],
+            retire: CanonicalSet::new(vec![alice.subject.device]),
+            next_manager: Some(
+                resource_core::Appointment::new(1, alice_next.subject, &alice_next.manager)
+                    .unwrap(),
+            ),
+        },
+        0xe5,
+    );
+    session
+        .apply_control(
+            resource_core::ControlTransition::ObserveUser(Box::new(retire_alice)),
+            &mut entropy,
+        )
+        .unwrap();
+
+    let bob_caller = bob.caller(session.kernel().unwrap());
+    let mut pending_check = session
+        .open_file_body_check(
+            &mut objects,
+            &bob_caller,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: pending_fact.id(),
+                proofs: &proofs,
+            },
+            &key,
+        )
+        .unwrap();
+    while session
+        .check_file_body(&objects, &bob_caller, &mut pending_check)
+        .unwrap()
+        .is_some()
+    {}
+    let pending_closure = session
+        .finish_file_recovery_closure_check(&objects, &bob_caller, pending_check)
+        .unwrap();
+
+    // Drop Bob's root phrase from online test state before sealing!
+    let Actor {
+        subject: bob_subject,
+        device: bob_device,
+        root: bob_root,
+        ..
+    } = bob;
+    drop(bob_root);
+
+    let alice_next_caller = alice_next.caller(session.kernel().unwrap());
+    let backup_settled = BackupId::from_bytes([0xb1; 32]);
+    let backup_pending = BackupId::from_bytes([0xb2; 32]);
+    let records_snapshot = repository.inner.records.borrow().clone();
+    repository.reads.set(0);
+
+    // 1. Guard checks must reject BEFORE consuming entropy or touching the repository!
+    let mut guard_rng = FailAtDrawEntropy {
+        seed: 0x30,
+        draws: 0,
+        fail_on: None,
+    };
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &alice_next_caller,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::Rule(RuleError::WrongSubject))
+    ));
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &alice_caller_initial,
+            backup_settled,
+            &alice_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::Rule(RuleError::DeviceRetired))
+    ));
+    assert_eq!(guard_rng.draws, 0);
+    assert_eq!(repository.reads.get(), 0);
+
+    session.lock().unwrap();
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &bob_caller,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::Rule(RuleError::Locked))
+    ));
+    let bob_caller_unlocked = session.unlock(bob_subject, &bob_device).unwrap();
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &bob_caller,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::Rule(RuleError::StaleGeneration))
+    ));
+    assert_eq!(guard_rng.draws, 0);
+
+    // Trigger `RecoveryRequired` via a failed protected read, verify sealing is blocked with 0 entropy, then recover.
+    let mut bad_checked = session
+        .open_file_body_check(
+            &mut objects,
+            &bob_caller_unlocked,
+            resource_core::FileReadRequest {
+                target: target(),
+                version: selected_fact.id(),
+                proofs: &proofs,
+            },
+            &key,
+        )
+        .unwrap();
+    while session
+        .check_file_body(&objects, &bob_caller_unlocked, &mut bad_checked)
+        .unwrap()
+        .is_some()
+    {}
+    repository.fail.set(Some(1));
+    assert!(
+        session
+            .finish_file_recovery_material_check(&objects, &bob_caller_unlocked, bad_checked)
+            .is_err()
+    );
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &bob_caller_unlocked,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::RecoveryRequired)
+    ));
+    assert_eq!(guard_rng.draws, 0);
+    session.recover(&mut entropy).unwrap();
+    assert!(matches!(
+        session.seal_file_recovery_bundle(
+            &bob_caller_unlocked,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        ),
+        Err(IntentError::Rule(RuleError::StaleGeneration))
+    ));
+    assert_eq!(guard_rng.draws, 0);
+    let bob_caller_recovered = session
+        .kernel()
+        .unwrap()
+        .authenticate(bob_subject, &bob_device)
+        .unwrap();
+    repository.reads.set(0);
+
+    // 2. Each of the 3 entropy draws failing returns `EntropyUnavailable` cleanly with 0 repo IO.
+    for fail_draw in 1..=3 {
+        let mut fail_rng = FailAtDrawEntropy {
+            seed: 0x40,
+            draws: 0,
+            fail_on: Some(fail_draw),
+        };
+        assert!(matches!(
+            session.seal_file_recovery_bundle(
+                &bob_caller_recovered,
+                backup_settled,
+                &bob_closure,
+                &mut fail_rng,
+            ),
+            Err(IntentError::Crypto(CryptoError::EntropyUnavailable))
+        ));
+        assert_eq!(fail_rng.draws, fail_draw);
+    }
+    assert_eq!(repository.reads.get(), 0);
+    assert_eq!(*repository.inner.records.borrow(), records_snapshot);
+
+    // 3. Seal settled + pending bundles using only online `RecoveryPublicKey` (0 repo IO), then drop live session!
+    let settled_bundle = session
+        .seal_file_recovery_bundle(
+            &bob_caller_recovered,
+            backup_settled,
+            &bob_closure,
+            &mut guard_rng,
+        )
+        .unwrap();
+    assert_eq!(guard_rng.draws, 3);
+    let pending_bundle = session
+        .seal_file_recovery_bundle(
+            &bob_caller_recovered,
+            backup_pending,
+            &pending_closure,
+            &mut guard_rng,
+        )
+        .unwrap();
+    assert_eq!(guard_rng.draws, 6);
+    assert_eq!(repository.reads.get(), 0);
+    assert_eq!(*repository.inner.records.borrow(), records_snapshot);
+
+    let profile = bob_closure.protocol_profile();
+    let settled_wire = settled_bundle.to_canonical_bytes();
+    let pending_wire = pending_bundle.to_canonical_bytes();
+    drop(session);
+    drop(repository);
+
+    // 4. Cold disaster recovery ceremony from 24-word phrase + ciphertext objects alone!
+    let restored_bob_phrase = RecoveryPhrase::import(&bob_words, "").unwrap();
+    let wrong_phrase = RecoveryPhrase::import(&carol_words, "").unwrap();
+    let settled_bundle = EncryptedRecoveryBundleV1::from_canonical_bytes(&settled_wire).unwrap();
+    let pending_bundle = EncryptedRecoveryBundleV1::from_canonical_bytes(&pending_wire).unwrap();
+    let settled_ctx = RecoveryEnvelopeContextV1 {
+        user: bob_user,
+        backup: backup_settled,
+        profile,
+    };
+    let pending_ctx = RecoveryEnvelopeContextV1 {
+        user: bob_user,
+        backup: backup_pending,
+        profile,
+    };
+
+    assert!(matches!(
+        open_file_recovery_bundle_with_phrase(
+            &wrong_phrase,
+            IDENTITY_PROFILE,
+            &settled_ctx,
+            &settled_bundle,
+        ),
+        Err(IntentError::Rule(RuleError::WrongSubject))
+    ));
+    assert!(matches!(
+        open_file_recovery_bundle_with_phrase(
+            &restored_bob_phrase,
+            resource_types::IdentityProfileId::from_bytes([0xd8; 32]),
+            &settled_ctx,
+            &settled_bundle,
+        ),
+        Err(IntentError::Rule(RuleError::WrongScope))
+    ));
+    assert!(matches!(
+        open_file_recovery_bundle_with_phrase(
+            &restored_bob_phrase,
+            IDENTITY_PROFILE,
+            &pending_ctx,
+            &settled_bundle,
+        ),
+        Err(IntentError::Crypto(CryptoError::EnvelopeMismatch))
+    ));
+
+    for (ctx, bundle, expected_version) in [
+        (&settled_ctx, &settled_bundle, selected_fact.id()),
+        (&pending_ctx, &pending_bundle, pending_fact.id()),
+    ] {
+        let opened = open_file_recovery_bundle_with_phrase(
+            &restored_bob_phrase,
+            IDENTITY_PROFILE,
+            ctx,
+            bundle,
+        )
+        .unwrap();
+        assert_eq!(opened.version(), expected_version);
+        assert_eq!(opened.body_objects(), &selected(&body_multi));
+
+        let mut body_check = opened.open_body_check().unwrap();
+        while body_check.step(&objects).unwrap().is_some() {}
+        let verified_body = body_check.finish().unwrap();
+        assert_eq!(verified_body.version(), expected_version);
+
+        let mut full = opened.open_full_reader().unwrap();
+        let mut restored_full = Vec::new();
+        loop {
+            match full.step(&objects).unwrap() {
+                RecoveryBundleReadStep::Manifest => {}
+                RecoveryBundleReadStep::Fragment(frag) => {
+                    restored_full.extend_from_slice(frag.as_bytes());
+                }
+                RecoveryBundleReadStep::Complete => break,
+            }
+        }
+        full.finish().unwrap();
+        assert_eq!(restored_full, b"chunk-0:\x00\xff:chunk-2");
+
+        let mut cross_chunk = opened.open_range_reader(6..12).unwrap();
+        let mut restored_slice = Vec::new();
+        loop {
+            match cross_chunk.step(&objects).unwrap() {
+                RecoveryBundleReadStep::Manifest => {}
+                RecoveryBundleReadStep::Fragment(frag) => {
+                    restored_slice.extend_from_slice(frag.as_bytes());
+                }
+                RecoveryBundleReadStep::Complete => break,
+            }
+        }
+        cross_chunk.finish().unwrap();
+        assert_eq!(restored_slice, b"0:\x00\xff:c");
+    }
+}
