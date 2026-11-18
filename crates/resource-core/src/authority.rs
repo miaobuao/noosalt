@@ -696,6 +696,10 @@ impl Authority {
         Ok(self.journal.current()?.1.phase)
     }
 
+    pub fn qualified_phase(&self) -> Result<u64, RuleError> {
+        Ok(self.qualified_head()?.state.phase)
+    }
+
     pub fn can_read(&self, user: UserId) -> Result<(), RuleError> {
         self.qualified_head()?
             .state
@@ -737,6 +741,26 @@ impl Authority {
 
     pub fn members(&self) -> Result<Vec<UserId>, RuleError> {
         Ok(self.journal.current()?.1.members.keys().copied().collect())
+    }
+
+    pub fn member_roles(&self) -> Result<BTreeMap<UserId, Role>, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .members
+            .iter()
+            .filter(|(_, member)| member.admitted.get().is_some())
+            .map(|(user, member)| (*user, member.role))
+            .collect())
+    }
+
+    pub fn owner(&self) -> Result<UserId, RuleError> {
+        let head = self.qualified_head()?;
+        head.state
+            .members
+            .iter()
+            .find_map(|(user, member)| (member.role == Role::Owner).then_some(*user))
+            .ok_or(RuleError::NotAuthorized)
     }
 
     /// Public control projection for checking signed recipient evidence only.

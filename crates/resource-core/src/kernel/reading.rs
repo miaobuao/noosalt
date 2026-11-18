@@ -1,6 +1,8 @@
+use std::collections::BTreeSet;
+
 use resource_types::seal::ResourceSealProof;
 use resource_types::{
-    AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
+    AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
 };
 
 use super::{Caller, Generations, Kernel};
@@ -202,6 +204,36 @@ impl Kernel {
     pub fn directory_view(&self, handle: &ReadHandle) -> Result<DirectoryView, RuleError> {
         let history = self.readable_history(handle, ResourceKind::Directory)?;
         Ok(self.files.directory_view(history))
+    }
+
+    pub fn directory_tips(&self, handle: &ReadHandle) -> Result<CanonicalSet<FactId>, RuleError> {
+        let history = self.readable_history(handle, ResourceKind::Directory)?;
+        let mut tips: BTreeSet<_> = history.iter().copied().collect();
+        for id in history {
+            let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
+            for parent in fact.body().parents.as_slice() {
+                tips.remove(parent);
+            }
+        }
+        Ok(CanonicalSet::new(tips.into_iter().collect()))
+    }
+
+    /// Look up the domain's authenticated Space root directory if initialized.
+    pub fn space_root(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<Option<ResourceRef>, RuleError> {
+        self.check_caller(caller)?;
+        self.authority(domain)?.can_read(caller.subject.user)?;
+        let Some(resource) = self.files.space_root(domain) else {
+            return Ok(None);
+        };
+        let handle = self.open_read(caller, domain, resource, &[])?;
+        Ok(self
+            .directory_view(&handle)?
+            .space()
+            .map(|space| space.space().root_ref()))
     }
 
     pub(super) fn readable_history(

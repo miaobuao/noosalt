@@ -1,23 +1,27 @@
 use resource_core::ControlStatus;
-use resource_core::authority::{DomainChange, Role};
-use resource_core::files::OpenedResourceFact;
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
+use resource_core::files::{DirectoryChange, OpenedResourceFact, ResourceFact, ResourceMetadata};
 use resource_core::replication::{
     ReplicaDomainControlResponse, ReplicaDomainSealResponse, ReplicaDomainUserControlResponse,
 };
 use resource_core::repository::Repository;
-use resource_core::{ControlEvidence, ControlEvidenceKey};
-use resource_crypto::ManagementSigningKey;
+use resource_core::{
+    Appointment, ControlEvidence, ControlEvidenceKey, ControlRecord, Request, SignedRequest,
+};
+use resource_crypto::{DomainIndexKey, ManagementSigningKey};
 use resource_iroh::{
     DomainControlFetchProgress, DomainConvergenceProgress, DomainSealFetchProgress,
     DomainUserControlFetchProgress, MetadataFetchProgress,
 };
 use resource_repository::SqliteRepository;
+use resource_types::control::ControlScope;
 use resource_types::replication::{
     ReplicaDomainControlRequest, ReplicaDomainSealRequest, ReplicaDomainUserControlRequest,
     ReplicaMetadataRequest, ReplicaMetadataScope,
 };
 use resource_types::{
-    CanonicalSet, DomainControlId, EndpointId, FactId, IntentNonce, ResourceId, ResourceKind,
+    AccessDomainId, CanonicalSet, DomainControlId, EndpointId, EntryName, FactId, IntentNonce,
+    ResourceId, ResourceKind, SpaceId,
 };
 
 use super::*;
@@ -705,6 +709,360 @@ async fn convergence_bootstraps_controls_keys_seals_and_file_history_over_udp_an
             kernel.identity(bob.subject.user).unwrap().current_control(),
             Ok(bob.genesis.id())
         );
+        drop((a, b));
+        wa.await.unwrap();
+        wb.await.unwrap();
+    })
+    .await;
+}
+
+fn domain_change<R: Repository>(
+    session: &mut ResourceSession<R>,
+    domain: AccessDomainId,
+    owner: &Actor,
+    manager: &ManagementSigningKey,
+    change: DomainChange,
+    facts: Vec<FactId>,
+    nonce: u8,
+) -> DomainControlId {
+    let kernel = session.kernel().unwrap();
+    let authority = kernel.authority(domain).unwrap();
+    let evidence = kernel
+        .history_seal_index(domain, &CanonicalSet::new(facts))
+        .unwrap();
+    let record = ControlRecord::sign(
+        SignedRequest::sign(
+            Request {
+                scope: ControlScope::Domain(domain),
+                predecessor: authority.current_control().unwrap(),
+                term: authority.manager().unwrap().term,
+                requester: reference(kernel, owner),
+                nonce: IntentNonce::from_bytes([nonce; 32]),
+                action: DomainProposal {
+                    change,
+                    seal: evidence.commitment(),
+                },
+            },
+            &owner.device,
+        )
+        .unwrap(),
+        reference(kernel, owner),
+        manager,
+    )
+    .unwrap();
+    let id = DomainControlId::from_object_id(record.object_id());
+    session
+        .apply_control(
+            ControlTransition::ObserveDomain(Box::new(record)),
+            &mut Entropy(nonce),
+        )
+        .unwrap();
+    session
+        .finish_domain(domain, id, &evidence, &mut Entropy(nonce))
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn convergence_discovers_sealed_space_root_and_header_without_extra_streams() {
+    deadline(async {
+        let pair = Pair::new().await;
+        let alice = &pair.actors[0];
+        let carol = &pair.actors[1];
+        let space = SpaceId::from_bytes([0x99; 32]);
+        let domain = space.default_domain();
+        let root = space.root_ref();
+        let space_name = EntryName::new("Team Space").unwrap();
+
+        let mut sender = ResourceSession::create(
+            TestRepository::default(),
+            STORE,
+            store_key(),
+            &mut Entropy(0xf0),
+        )
+        .unwrap();
+        let mut receiver = ResourceSession::create(
+            TestRepository::default(),
+            STORE,
+            store_key(),
+            &mut Entropy(0xe0),
+        )
+        .unwrap();
+        for actor in &pair.actors {
+            for session in [&mut sender, &mut receiver] {
+                session
+                    .apply_control(
+                        ControlTransition::InitializeUser {
+                            genesis: Box::new(actor.genesis.clone()),
+                            expected_user: actor.subject.user,
+                            expected_profile: IDENTITY_PROFILE,
+                        },
+                        &mut Entropy(0xf1),
+                    )
+                    .unwrap();
+            }
+        }
+
+        let manager =
+            ManagementSigningKey::generate(ControlScope::Domain(domain), &mut Entropy(0xd0))
+                .unwrap();
+        let index_key = DomainIndexKey::from_bytes(domain, [0x31; 32]);
+        let owner_ref = reference(sender.kernel().unwrap(), alice);
+        let genesis = DomainGenesis::sign(
+            domain,
+            owner_ref,
+            Appointment::new(0, alice.subject, &manager).unwrap(),
+            owner_ref,
+            index_key.commitment(),
+            IntentNonce::from_bytes([0x11; 32]),
+            &alice.device,
+        )
+        .unwrap();
+        let genesis_id = genesis.id();
+        sender
+            .apply_control(
+                ControlTransition::CreateDomain(Box::new(genesis)),
+                &mut Entropy(0xf2),
+            )
+            .unwrap();
+
+        // Phase 1 rotation for owner only.
+        let prepared = {
+            let kernel = sender.kernel().unwrap();
+            kernel
+                .prepare_key_distribution(
+                    &alice.caller(kernel),
+                    domain,
+                    PROFILE,
+                    IntentNonce::from_bytes([0x21; 32]),
+                    &index_key,
+                    &mut Entropy(0x21),
+                )
+                .unwrap()
+        };
+        let first_policy = domain_change(
+            &mut sender,
+            domain,
+            alice,
+            &manager,
+            DomainChange::RotateSecret {
+                distribution: Box::new(prepared.distribution().clone()),
+            },
+            vec![],
+            0x21,
+        );
+        sender
+            .cache_current_phase_secret(
+                &alice.caller(sender.kernel().unwrap()),
+                domain,
+                &alice.receiving,
+                &mut Entropy(0x22),
+            )
+            .unwrap();
+
+        // Seal InitializeSpace on space.root_ref() under phase 1.
+        let init_fact = {
+            let kernel = sender.kernel().unwrap();
+            let caller = alice.caller(kernel);
+            let body = ResourceFact {
+                domain,
+                resource: root.resource,
+                profile: PROFILE,
+                author: owner_ref,
+                policy: first_policy,
+                parents: CanonicalSet::new(Vec::new()),
+                metadata: ResourceMetadata::Directory(DirectoryChange::InitializeSpace {
+                    space,
+                    name: space_name.clone(),
+                }),
+            };
+            let secret = kernel
+                .open_current_phase_secret(&caller, domain, &alice.receiving)
+                .unwrap();
+            OpenedResourceFact::seal(
+                body,
+                kernel
+                    .historical_phase_secret_source(domain, first_policy)
+                    .unwrap(),
+                &secret,
+                &alice.device,
+                &mut Entropy(0x31),
+            )
+            .unwrap()
+        };
+        sender
+            .retain_history_candidate(init_fact.original(), &mut Entropy(0x32))
+            .unwrap();
+
+        // Admit Carol while sealing [init_fact.id()], rotate to phase 2, and grant phase 1 history.
+        let member_seal = domain_change(
+            &mut sender,
+            domain,
+            alice,
+            &manager,
+            DomainChange::SetMember {
+                user: carol.subject.user,
+                role: Some(Role::Viewer),
+            },
+            vec![init_fact.id()],
+            0x41,
+        );
+        let prepared2 = {
+            let kernel = sender.kernel().unwrap();
+            kernel
+                .prepare_key_distribution(
+                    &alice.caller(kernel),
+                    domain,
+                    PROFILE,
+                    IntentNonce::from_bytes([0x42; 32]),
+                    &index_key,
+                    &mut Entropy(0x42),
+                )
+                .unwrap()
+        };
+        domain_change(
+            &mut sender,
+            domain,
+            alice,
+            &manager,
+            DomainChange::RotateSecret {
+                distribution: Box::new(prepared2.distribution().clone()),
+            },
+            vec![],
+            0x42,
+        );
+        let grant = {
+            let kernel = sender.kernel().unwrap();
+            let caller = alice.caller(kernel);
+            let plan = kernel
+                .plan_history_key_grant(
+                    &caller,
+                    domain,
+                    first_policy,
+                    &CanonicalSet::new(vec![carol.subject.user]),
+                    IntentNonce::from_bytes([0x43; 32]),
+                )
+                .unwrap();
+            sender
+                .prepare_history_key_grant_with_stored_secret(&caller, &plan, &mut Entropy(0x44))
+                .unwrap()
+        };
+        domain_change(
+            &mut sender,
+            domain,
+            alice,
+            &manager,
+            DomainChange::GrantHistory {
+                grant: Box::new(grant),
+            },
+            vec![],
+            0x43,
+        );
+
+        let caller = carol.caller(receiver.kernel().unwrap());
+        receiver
+            .cache_local_private_key(&caller, &carol.receiving, &mut Entropy(0x52))
+            .unwrap();
+        assert!(receiver.kernel().unwrap().authority(domain).is_err());
+
+        let [(a, wa), (b, wb)] = pair.connect().await;
+        let wa = tokio::spawn(wa);
+        let wb = tokio::spawn(wb);
+        let [a, b] = authenticate(
+            [a, b],
+            &pair.actors,
+            [sender.kernel().unwrap(), receiver.kernel().unwrap()],
+        )
+        .await;
+
+        let mut work = b
+            .begin_domain_convergence(&receiver, domain, Some(genesis_id), BUDGET)
+            .unwrap();
+        assert_eq!(
+            work.advance(&mut receiver, &caller, &mut Entropy(0x53))
+                .unwrap(),
+            DomainConvergenceProgress::OpeningDomainControl
+        );
+        let (work, incoming) = tokio::join!(work.exchange(), a.accept_replica());
+        let mut work = work.unwrap();
+        let ReplicaIncoming::DomainControl(incoming) = incoming.unwrap() else {
+            panic!("expected domain control stream");
+        };
+        let domain_server = incoming.qualify(&sender).unwrap();
+
+        let ((), (), ()) = tokio::join!(
+            async {
+                let mut server = domain_server;
+                while let Some(request) = server.receive().await.unwrap() {
+                    let mut reply = request.prepare_reply(&sender).unwrap();
+                    server = poll_fn(|cx| reply.poll_send(&sender, cx)).await.unwrap();
+                }
+            },
+            async {
+                let ReplicaIncoming::DomainSeal(incoming) = a.accept_replica().await.unwrap()
+                else {
+                    panic!("expected domain seal stream");
+                };
+                let mut server = incoming.qualify(&sender).unwrap();
+                while let Some(request) = server.receive().await.unwrap() {
+                    assert_eq!(request.command().control(), member_seal);
+                    let mut reply = request.prepare_reply(&sender).unwrap();
+                    server = poll_fn(|cx| reply.poll_send(&sender, cx)).await.unwrap();
+                }
+            },
+            async {
+                loop {
+                    let step = work
+                        .advance(&mut receiver, &caller, &mut Entropy(0x54))
+                        .unwrap();
+                    match step {
+                        DomainConvergenceProgress::OpeningDomainControl
+                        | DomainConvergenceProgress::OpeningUserControl { .. }
+                        | DomainConvergenceProgress::OpeningSeal(_)
+                        | DomainConvergenceProgress::DomainControl(
+                            DomainControlFetchProgress::NeedUserControl { .. }
+                            | DomainControlFetchProgress::NeedsNetwork(_),
+                        )
+                        | DomainConvergenceProgress::UserControl {
+                            progress: DomainUserControlFetchProgress::NeedsNetwork(_),
+                            ..
+                        }
+                        | DomainConvergenceProgress::Seal(DomainSealFetchProgress::NeedsNetwork(
+                            _,
+                        )) => work = work.exchange().await.unwrap(),
+                        DomainConvergenceProgress::DomainControl(
+                            DomainControlFetchProgress::Unavailable(_),
+                        )
+                        | DomainConvergenceProgress::UserControl {
+                            progress:
+                                DomainUserControlFetchProgress::HeadsUnavailable
+                                | DomainUserControlFetchProgress::Unavailable(_),
+                            ..
+                        }
+                        | DomainConvergenceProgress::Seal(DomainSealFetchProgress::Unavailable(
+                            _,
+                        )) => panic!("unexpected unavailable response: {step:?}"),
+                        DomainConvergenceProgress::Complete => break,
+                        _ => {}
+                    }
+                }
+            }
+        );
+
+        receiver.open_crypto_ready(&caller, domain).unwrap();
+        let kernel = receiver.kernel().unwrap();
+        assert_eq!(kernel.space_root(&caller, domain).unwrap(), Some(root));
+        let handle = kernel
+            .open_read(&caller, domain, root.resource, &[])
+            .unwrap();
+        let view = kernel.directory_view(&handle).unwrap();
+        let header = view.space().expect("space header must be discovered");
+        assert_eq!(header.space(), space);
+        assert_eq!(
+            header.names().values().collect::<Vec<_>>(),
+            vec![&space_name]
+        );
+
         drop((a, b));
         wa.await.unwrap();
         wb.await.unwrap();

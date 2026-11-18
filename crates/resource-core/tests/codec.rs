@@ -143,9 +143,11 @@ fn domain_seal_responses_are_canonical_and_match_exact_requests() {
     );
 }
 
-fn metadata() -> [ResourceMetadata; 6] {
+fn metadata() -> [ResourceMetadata; 8] {
     let entry = EntryId::from_bytes([10; 32]);
     let name = EntryName::new("caf\u{e9}").unwrap();
+    let space_name = EntryName::new("Vault").unwrap();
+    let space = SpaceId::from_bytes([13; 32]);
     let observed = CanonicalSet::new(vec![fact_id(8), fact_id(9)]);
     [
         ResourceMetadata::File(FileVersion {
@@ -170,7 +172,18 @@ fn metadata() -> [ResourceMetadata; 6] {
             observed: observed.clone(),
             name,
         }),
-        ResourceMetadata::Directory(DirectoryChange::Remove { entry, observed }),
+        ResourceMetadata::Directory(DirectoryChange::Remove {
+            entry,
+            observed: observed.clone(),
+        }),
+        ResourceMetadata::Directory(DirectoryChange::InitializeSpace {
+            space,
+            name: space_name.clone(),
+        }),
+        ResourceMetadata::Directory(DirectoryChange::RenameSpace {
+            observed,
+            name: space_name,
+        }),
     ]
 }
 
@@ -245,27 +258,32 @@ fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
     ] {
         assert_eq!(ResourceMetadata::from_canonical_bytes(bytes), Err(error));
     }
-    for bytes in [&[0x81, 4][..], &[0x82, 0, 0][..]] {
+    for bytes in [&[0x81, 6][..], &[0x82, 0, 0][..], &[0x82, 4, 0][..]] {
         assert_eq!(
             DirectoryChange::from_canonical_bytes(bytes),
             Err(DecodeError::UnsupportedProfile)
         );
     }
-    let mut rename = DirectoryChange::Rename {
-        entry: EntryId::from_bytes([1; 32]),
-        observed: CanonicalSet::new(vec![fact_id(8), fact_id(9)]),
-        name: EntryName::new("x").unwrap(),
+    for mut bad in [
+        DirectoryChange::Rename {
+            entry: EntryId::from_bytes([1; 32]),
+            observed: CanonicalSet::new(vec![fact_id(8), fact_id(9)]),
+            name: EntryName::new("x").unwrap(),
+        }
+        .to_canonical_bytes(),
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![fact_id(8), fact_id(9)]),
+            name: EntryName::new("x").unwrap(),
+        }
+        .to_canonical_bytes(),
+    ] {
+        let second = bad.windows(32).position(|bytes| bytes == [9; 32]).unwrap();
+        bad[second..second + 32].fill(8);
+        assert_eq!(
+            DirectoryChange::from_canonical_bytes(&bad),
+            Err(DecodeError::NonCanonical)
+        );
     }
-    .to_canonical_bytes();
-    let second = rename
-        .windows(32)
-        .position(|bytes| bytes == [9; 32])
-        .unwrap();
-    rename[second..second + 32].fill(8);
-    assert_eq!(
-        DirectoryChange::from_canonical_bytes(&rename),
-        Err(DecodeError::NonCanonical)
-    );
 
     let mut create = metadata()[3].to_canonical_bytes();
     let start = create

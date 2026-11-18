@@ -62,6 +62,10 @@ pub enum LocalRecordPurpose {
     RecoveryBundle,
     /// Ciphertext recovery bundle held as custodian for an approved target.
     CustodyBundle,
+    /// Persisted idempotent directory workflow state.
+    DirectoryOperation,
+    /// Persisted idempotent multi-step product workflow state.
+    ProductOperation,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -82,6 +86,8 @@ impl WireValue for LocalRecordPurpose {
             Self::SoftwarePrivateKey => 12,
             Self::RecoveryBundle => 13,
             Self::CustodyBundle => 14,
+            Self::DirectoryOperation => 15,
+            Self::ProductOperation => 16,
         });
     }
 
@@ -102,6 +108,8 @@ impl WireValue for LocalRecordPurpose {
             12 => Ok(Self::SoftwarePrivateKey),
             13 => Ok(Self::RecoveryBundle),
             14 => Ok(Self::CustodyBundle),
+            15 => Ok(Self::DirectoryOperation),
+            16 => Ok(Self::ProductOperation),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

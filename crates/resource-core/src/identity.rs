@@ -506,6 +506,14 @@ impl Identity {
                 .collect(),
         )
     }
+    /// The next recovery appointment must exceed every current branch's term.
+    pub fn next_recovery_term(&self) -> Result<u64, RuleError> {
+        let mut maximum = 0;
+        for head in self.journal.heads() {
+            maximum = maximum.max(self.journal.get(*head)?.state.manager.term);
+        }
+        maximum.checked_add(1).ok_or(RuleError::WrongTerm)
+    }
     pub fn has_control(&self, id: UserControlId) -> bool {
         self.journal.contains(id.object_id())
     }

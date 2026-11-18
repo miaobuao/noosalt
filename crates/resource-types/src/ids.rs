@@ -142,11 +142,58 @@ impl ObjectWorkId {
     }
 }
 
+impl SpaceId {
+    pub fn default_domain(self) -> AccessDomainId {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-space-default-domain-v1");
+        hasher.update(self.as_bytes());
+        AccessDomainId::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    pub fn root_directory(self) -> ResourceId {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-space-root-directory-v1");
+        hasher.update(self.as_bytes());
+        ResourceId::from_bytes(*hasher.finalize().as_bytes())
+    }
+
+    pub fn root_ref(self) -> crate::ResourceRef {
+        crate::ResourceRef {
+            domain: self.default_domain(),
+            resource: self.root_directory(),
+        }
+    }
+}
+
+impl FileImportId {
+    pub fn for_workflow(operation: OperationId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-workflow-file-import-v1");
+        hasher.update(operation.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
 impl OperationId {
+    pub fn for_file_import(import: FileImportId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-file-import-operation-v1");
+        hasher.update(import.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
     pub fn for_file_edit(import: FileImportId) -> Self {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-file-edit-operation-v1");
         hasher.update(import.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_workflow_step(parent: OperationId, step: u64) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-workflow-step-operation-v1");
+        hasher.update(parent.as_bytes());
+        hasher.update(&step.to_be_bytes());
         Self(*hasher.finalize().as_bytes())
     }
 }

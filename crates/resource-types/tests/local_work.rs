@@ -1,7 +1,8 @@
 use resource_types::codec::WireValue;
 use resource_types::local::{LocalInstallationV1, LocalPrivateKeyId, LocalRecordPurpose};
 use resource_types::{
-    DeviceId, FileImportId, LocalStoreId, ObjectWorkId, OperationId, RetentionRootId, UserId,
+    DeviceId, FileImportId, LocalStoreId, ObjectWorkId, OperationId, ResourceRef, RetentionRootId,
+    SpaceId, UserId,
 };
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -89,6 +90,8 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
         LocalRecordPurpose::SoftwarePrivateKey,
         LocalRecordPurpose::RecoveryBundle,
         LocalRecordPurpose::CustodyBundle,
+        LocalRecordPurpose::DirectoryOperation,
+        LocalRecordPurpose::ProductOperation,
     ]
     .into_iter()
     .enumerate()
@@ -99,9 +102,47 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
             Ok(purpose)
         );
     }
-    for unknown in [15, 23, 0x20, 0xf6] {
+    for unknown in [17, 23, 0x20, 0xf6] {
         assert!(LocalRecordPurpose::from_canonical_bytes(&[unknown]).is_err());
     }
+    let raw = [0x91; 32];
+    let space = SpaceId::from_bytes(raw);
+    assert_eq!(
+        space.root_ref(),
+        ResourceRef {
+            domain: space.default_domain(),
+            resource: space.root_directory(),
+        }
+    );
+    assert_ne!(
+        space.default_domain().as_bytes(),
+        space.root_directory().as_bytes()
+    );
+    assert_ne!(
+        space.default_domain(),
+        SpaceId::from_bytes([0x92; 32]).default_domain()
+    );
+    assert_ne!(
+        space.root_directory(),
+        SpaceId::from_bytes([0x92; 32]).root_directory()
+    );
+
+    let import_op = OperationId::for_file_import(FileImportId::from_bytes(raw));
+    let edit_op = OperationId::for_file_edit(FileImportId::from_bytes(raw));
+    let step_0 = OperationId::for_workflow_step(OperationId::from_bytes(raw), 0);
+    let step_1 = OperationId::for_workflow_step(OperationId::from_bytes(raw), 1);
+    let step_max = OperationId::for_workflow_step(OperationId::from_bytes(raw), u64::MAX);
+    let wf_import = FileImportId::for_workflow(OperationId::from_bytes(raw));
+    assert_ne!(import_op, edit_op);
+    assert_ne!(import_op, step_0);
+    assert_ne!(step_0, step_1);
+    assert_ne!(step_0, step_max);
+    assert_ne!(wf_import.as_bytes(), step_0.as_bytes());
+    assert_ne!(wf_import.as_bytes(), import_op.as_bytes());
+    assert_ne!(
+        wf_import,
+        FileImportId::for_workflow(OperationId::from_bytes([0x92; 32]))
+    );
     let user = UserId::from_bytes([1; 32]);
     let device = DeviceId::from_bytes([2; 32]);
     let root = RetentionRootId::for_file_edit(user, device, import);

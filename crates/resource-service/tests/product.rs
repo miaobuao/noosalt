@@ -1,0 +1,1180 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+
+use resource_core::authority::Role;
+use resource_core::identity::{DeviceChanges, DeviceRegistration};
+use resource_core::repository::ObjectRepository;
+use resource_core::{
+    Appointment, ControlEvidence, ControlRecord, ControlStatus, ControlTransition, Request,
+    RuleError, SignedRequest,
+};
+use resource_crypto::{DeviceSigningKey, EntropySource, EntropyUnavailable, ManagementSigningKey};
+use resource_identity::{RecoveryCard, RecoveryCardBytes};
+use resource_service::product::{Host, ProductError};
+use resource_service::{
+    DirectoryEditBasis, IntentError, KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError,
+    RecoveryMaterialHost, RecoveryMaterialReceipt, RecoverySetupRequest,
+};
+use resource_types::control::ControlScope;
+use resource_types::{
+    AccessDomainId, CanonicalSet, EndpointId, EntryName, FileImportId, IntentNonce, ObjectId,
+    OperationId, RecoveryTargetId, ResourceId, ResourceRef, SpaceId,
+};
+
+#[allow(dead_code)]
+#[path = "startup/model.rs"]
+mod model;
+mod support;
+
+use model::{KeyHost, Model};
+use support::objects::TestObjects;
+use support::{Actor, IDENTITY_PROFILE, PROFILE};
+
+const USER: KeyHostInteraction = KeyHostInteraction::UserInitiated;
+const TARGET: RecoveryTargetId = RecoveryTargetId::from_bytes([0x81; 32]);
+
+/// Non-wrapping 256-bit counter stream for multi-megabyte imports.
+struct CounterEntropy {
+    seed: u64,
+    counter: u64,
+}
+
+impl CounterEntropy {
+    fn new(seed: u64) -> Self {
+        Self { seed, counter: 1 }
+    }
+}
+
+impl EntropySource for CounterEntropy {
+    fn fill_256_bits(&mut self, output: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
+        self.counter = self.counter.wrapping_add(1);
+        let mut x = self.seed ^ self.counter.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for chunk in output.as_chunks_mut::<8>().0 {
+            x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = x;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            chunk.copy_from_slice(&z.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct CardHost {
+    bytes: Option<RecoveryCardBytes>,
+}
+
+impl CardHost {
+    fn import(&self) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+        let bytes = self
+            .bytes
+            .as_ref()
+            .ok_or(RecoveryMaterialError::UnknownMaterial)?;
+        let card = RecoveryCard::import(bytes.as_bytes())
+            .map_err(|_| RecoveryMaterialError::InvalidMaterial)?;
+        Ok(RecoveryMaterial::from_persisted_card(TARGET, card))
+    }
+}
+
+impl RecoveryMaterialHost for CardHost {
+    fn target(&self) -> RecoveryTargetId {
+        TARGET
+    }
+
+    fn provision(
+        &mut self,
+        request: RecoverySetupRequest,
+        interaction: KeyHostInteraction,
+        entropy: &mut impl EntropySource,
+    ) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+        if interaction != USER {
+            return Err(RecoveryMaterialError::InteractionRequired);
+        }
+        if self.bytes.is_none() {
+            let card = RecoveryCard::generate(request.operation, request.profile, entropy)
+                .map_err(|_| RecoveryMaterialError::InvalidMaterial)?;
+            self.bytes = Some(card.expose_bytes());
+        }
+        self.import()
+    }
+
+    fn read(
+        &mut self,
+        receipt: RecoveryMaterialReceipt,
+        interaction: KeyHostInteraction,
+    ) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+        if interaction != USER {
+            return Err(RecoveryMaterialError::InteractionRequired);
+        }
+        let material = self.import()?;
+        if material.receipt() != receipt {
+            return Err(RecoveryMaterialError::InvalidMaterial);
+        }
+        Ok(material)
+    }
+}
+
+fn setup_request(seed: u8) -> RecoverySetupRequest {
+    RecoverySetupRequest {
+        target: TARGET,
+        operation: OperationId::from_bytes([seed; 32]),
+        profile: IDENTITY_PROFILE,
+    }
+}
+
+fn op(tag: u8) -> OperationId {
+    OperationId::from_bytes([tag; 32])
+}
+
+fn import_id(tag: u8) -> FileImportId {
+    FileImportId::from_bytes([tag; 32])
+}
+
+fn new_in_memory_host(
+    seed: u8,
+) -> (
+    Host<model::ModelRepository, TestObjects>,
+    Rc<Model>,
+    KeyHost,
+    CardHost,
+) {
+    let model = Rc::new(Model::default());
+    let mut keys = KeyHost::default();
+    let mut cards = CardHost::default();
+    let mut entropy = CounterEntropy::new(u64::from(seed) + 100);
+    let host = Host::create_installation(
+        model.repository(),
+        |store| {
+            Ok(TestObjects {
+                namespace: Some(store),
+                ..Default::default()
+            })
+        },
+        &mut keys,
+        &mut cards,
+        setup_request(seed),
+        EndpointId::from_bytes([seed; 32]),
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+    (host, model, keys, cards)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn space_and_directory_workflows_are_idempotent_and_conflict_safe() {
+    let (mut host, _, _, _) = new_in_memory_host(1);
+    let mut entropy = CounterEntropy::new(11);
+    let space = SpaceId::from_bytes([0x10; 32]);
+    let name = EntryName::new("Engineering").unwrap();
+
+    let summary = host
+        .create_space(op(1), space, PROFILE, name.clone(), &mut entropy)
+        .unwrap();
+    assert_eq!(summary.space, space);
+    assert_eq!(summary.default_domain, space.default_domain());
+    assert_eq!(summary.root_directory, space.root_directory());
+    assert!(summary.crypto_ready);
+    assert_eq!(summary.member_count, 1);
+    assert_eq!(summary.names.len(), 1);
+    assert_eq!(summary.names[0].name, name);
+
+    let fact_count_before = host
+        .host()
+        .session()
+        .unwrap()
+        .kernel()
+        .unwrap()
+        .retained_fact_count();
+    let retried = host
+        .create_space(op(1), space, PROFILE, name.clone(), &mut entropy)
+        .unwrap();
+    assert_eq!(retried, summary);
+    assert_eq!(
+        host.host()
+            .session()
+            .unwrap()
+            .kernel()
+            .unwrap()
+            .retained_fact_count(),
+        fact_count_before
+    );
+
+    let different = EntryName::new("Different").unwrap();
+    assert!(matches!(
+        host.create_space(op(1), space, PROFILE, different.clone(), &mut entropy),
+        Err(ProductError::Intent(IntentError::OperationConflict))
+    ));
+
+    let spaces = host.list_spaces().unwrap();
+    assert_eq!(spaces, vec![summary]);
+
+    let renamed = EntryName::new("Platform").unwrap();
+    let rename_fact = host
+        .rename_space(op(2), space, renamed.clone(), &mut entropy)
+        .unwrap();
+    assert_eq!(
+        host.rename_space(op(2), space, renamed.clone(), &mut entropy)
+            .unwrap(),
+        rename_fact
+    );
+    assert_eq!(
+        host.space_summary(space)
+            .unwrap()
+            .names
+            .iter()
+            .map(|n| &n.name)
+            .collect::<Vec<_>>(),
+        vec![&renamed]
+    );
+
+    let root_dir = space.root_ref();
+    let docs_dir = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x21; 32]),
+    };
+    host.create_directory(op(3), docs_dir, PROFILE, &mut entropy)
+        .unwrap();
+
+    let (entry_id, initial_fact) = host
+        .add_directory_entry(
+            op(4),
+            root_dir,
+            EntryName::new("notes.md").unwrap(),
+            docs_dir,
+            &mut entropy,
+        )
+        .unwrap();
+    let renamed_entry = host
+        .rename_directory_entry(
+            op(5),
+            root_dir,
+            entry_id,
+            EntryName::new("spec.md").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let removed_entry = host
+        .remove_directory_entry(op(6), root_dir, entry_id, &mut entropy)
+        .unwrap();
+    assert_ne!(renamed_entry, removed_entry);
+
+    let (restored_id, _) = host
+        .restore_directory_entry(op(7), root_dir, entry_id, None, &mut entropy)
+        .unwrap();
+    assert_ne!(restored_id, entry_id);
+    let listing = host.list_directory(root_dir).unwrap();
+    let restored = listing
+        .entries
+        .iter()
+        .find(|entry| entry.id == restored_id)
+        .unwrap();
+    assert_eq!(restored.names.len(), 1);
+    assert_eq!(restored.names[0].name, EntryName::new("spec.md").unwrap());
+
+    // Create two concurrent renames from the same DirectoryEditBasis on an entry.
+    let (concurrent_id, created_fact) = host
+        .add_directory_entry(
+            op(8),
+            root_dir,
+            EntryName::new("base.txt").unwrap(),
+            docs_dir,
+            &mut entropy,
+        )
+        .unwrap();
+    let tips_at_create = host.list_directory(root_dir).unwrap().tips;
+    let shared_basis = DirectoryEditBasis {
+        parents: CanonicalSet::new(vec![created_fact]),
+        observed: CanonicalSet::new(vec![created_fact]),
+    };
+    assert!(
+        tips_at_create.as_slice().contains(&initial_fact)
+            || tips_at_create.as_slice().contains(&created_fact)
+    );
+    host.rename_directory_entry_at(
+        op(9),
+        root_dir,
+        concurrent_id,
+        EntryName::new("Alpha.txt").unwrap(),
+        shared_basis.clone(),
+        &mut entropy,
+    )
+    .unwrap();
+    host.rename_directory_entry_at(
+        op(10),
+        root_dir,
+        concurrent_id,
+        EntryName::new("Beta.txt").unwrap(),
+        shared_basis,
+        &mut entropy,
+    )
+    .unwrap();
+    let multi = host.list_directory(root_dir).unwrap();
+    let multi_entry = multi
+        .entries
+        .iter()
+        .find(|entry| entry.id == concurrent_id)
+        .unwrap();
+    assert_eq!(multi_entry.names.len(), 2);
+
+    host.remove_directory_entry(op(11), root_dir, concurrent_id, &mut entropy)
+        .unwrap();
+    assert!(matches!(
+        host.restore_directory_entry(op(12), root_dir, concurrent_id, None, &mut entropy),
+        Err(ProductError::Intent(IntentError::Rule(
+            RuleError::AmbiguousEntry
+        )))
+    ));
+    let (chosen_id, _) = host
+        .restore_directory_entry(
+            op(13),
+            root_dir,
+            concurrent_id,
+            Some(EntryName::new("Alpha.txt").unwrap()),
+            &mut entropy,
+        )
+        .unwrap();
+
+    // Move entry across directories with retry idempotency and conflict detection.
+    let (moved_id, create_fact, remove_fact) = host
+        .move_directory_entry(op(14), root_dir, chosen_id, docs_dir, None, &mut entropy)
+        .unwrap();
+    assert_eq!(
+        host.move_directory_entry(op(14), root_dir, chosen_id, docs_dir, None, &mut entropy)
+            .unwrap(),
+        (moved_id, create_fact, remove_fact)
+    );
+    assert!(matches!(
+        host.move_directory_entry(
+            op(14),
+            root_dir,
+            chosen_id,
+            docs_dir,
+            Some(EntryName::new("renamed.txt").unwrap()),
+            &mut entropy
+        ),
+        Err(ProductError::Intent(IntentError::OperationConflict))
+    ));
+    let docs_listing = host.list_directory(docs_dir).unwrap();
+    assert!(
+        docs_listing
+            .entries
+            .iter()
+            .any(|entry| entry.id == moved_id)
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn multi_chunk_file_lifecycle_edit_history_and_restore_audit() {
+    let (mut host, _, _, _) = new_in_memory_host(2);
+    let mut entropy = CounterEntropy::new(22);
+    let space = SpaceId::from_bytes([0x30; 32]);
+    host.create_space(
+        op(20),
+        space,
+        PROFILE,
+        EntryName::new("Media").unwrap(),
+        &mut entropy,
+    )
+    .unwrap();
+    let target = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x31; 32]),
+    };
+
+    let size = 5 * 1024 * 1024;
+    let mut v1_bytes = vec![0u8; size];
+    for (idx, byte) in v1_bytes.iter_mut().enumerate() {
+        *byte = ((idx.wrapping_mul(31) ^ (idx >> 8)) & 0xff) as u8;
+    }
+    let v1 = host
+        .create_file(import_id(1), target, PROFILE, &v1_bytes, &mut entropy)
+        .unwrap();
+    assert_eq!(v1.total_length, size as u64);
+
+    let full_v1 = host.read_file(target).unwrap();
+    assert_eq!(full_v1.version, v1.version);
+    assert_eq!(full_v1.bytes, v1_bytes);
+
+    let boundary = 4 * 1024 * 1024;
+    let cross_range = (boundary as u64 - 257)..(boundary as u64 + 513);
+    let slice = host
+        .read_file_range(target, v1.version, cross_range.clone())
+        .unwrap();
+    assert_eq!(
+        slice,
+        v1_bytes[cross_range.start as usize..cross_range.end as usize]
+    );
+
+    let replacement = vec![0xab; 770];
+    let v2 = host
+        .edit_file_range(
+            import_id(2),
+            target,
+            v1.version,
+            cross_range.clone(),
+            &replacement,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_ne!(v2.version, v1.version);
+    assert_eq!(v2.total_length, size as u64);
+    let v2_root_object = host
+        .with_session_and_objects(|session, _, caller| {
+            let handle = session.kernel()?.open_file_read(
+                caller,
+                resource_core::FileReadRequest {
+                    target,
+                    version: v2.version.fact_id(),
+                    proofs: &[],
+                },
+            )?;
+            Ok(session
+                .kernel()?
+                .read_file_version(&handle)?
+                .content
+                .clone()
+                .into_root()
+                .binding()
+                .object_id)
+        })
+        .unwrap();
+
+    let mut expected_v2 = v1_bytes.clone();
+    expected_v2[cross_range.start as usize..cross_range.end as usize].copy_from_slice(&replacement);
+    assert_eq!(host.read_file(target).unwrap().bytes, expected_v2);
+    assert_eq!(
+        host.read_file_version(target, v1.version).unwrap().bytes,
+        v1_bytes
+    );
+
+    let v3 = host
+        .restore_file_version(op(21), target, v1.version, &mut entropy)
+        .unwrap();
+    let history = host.list_file_history(target).unwrap();
+    assert_eq!(history.current, Some(v3.version));
+    assert_eq!(history.versions.len(), 3);
+    assert_eq!(history.versions[0].version, v1.version);
+    assert_eq!(history.versions[1].version, v2.version);
+    assert_eq!(history.versions[2].version, v3.version);
+    assert_eq!(history.versions[2].adopted_from, Some(v1.version.fact_id()));
+    assert_eq!(host.read_file(target).unwrap().bytes, v1_bytes);
+
+    // Delete v2's root manifest object and verify restoring v2 fails closed.
+    host.objects_mut().remove(v2_root_object).unwrap();
+    assert!(matches!(
+        host.restore_file_version(op(22), target, v2.version, &mut entropy),
+        Err(ProductError::Intent(IntentError::MissingFileObject(missing))) if missing == v2_root_object
+    ));
+    let history_after = host.list_file_history(target).unwrap();
+    assert_eq!(history_after.current, Some(v3.version));
+    assert_eq!(history_after.versions.len(), 3);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn isolated_file_sharing_grants_only_selected_version_and_revocation_rotates_keys() {
+    let (mut alice, _, _, _) = new_in_memory_host(10);
+    let (mut bob, _, _, _) = new_in_memory_host(20);
+    let mut alice_entropy = CounterEntropy::new(100);
+    let mut bob_entropy = CounterEntropy::new(200);
+
+    let alice_subject = alice.status().subject.unwrap();
+    let bob_subject = bob.status().subject.unwrap();
+
+    // Exchange public UserGenesis identities out-of-band.
+    let alice_genesis = match alice
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(resource_core::ControlEvidenceKey::User(
+            alice_subject.user,
+            alice
+                .host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(alice_subject.user)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(genesis) => genesis,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    let bob_genesis = match bob
+        .host()
+        .session()
+        .unwrap()
+        .local_control_evidence(resource_core::ControlEvidenceKey::User(
+            bob_subject.user,
+            bob.host()
+                .session()
+                .unwrap()
+                .kernel()
+                .unwrap()
+                .identity(bob_subject.user)
+                .unwrap()
+                .current_control()
+                .unwrap(),
+        ))
+        .unwrap()
+        .unwrap()
+    {
+        ControlEvidence::UserGenesis(genesis) => genesis,
+        other => panic!("unexpected evidence: {other:?}"),
+    };
+    alice
+        .host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: bob_genesis,
+                expected_user: bob_subject.user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut alice_entropy,
+        )
+        .unwrap();
+    alice.reauthenticate_caller().unwrap();
+    bob.host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: alice_genesis,
+                expected_user: alice_subject.user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut bob_entropy,
+        )
+        .unwrap();
+    bob.reauthenticate_caller().unwrap();
+
+    // Alice creates her private Space and writes report v1 -> v2 plus private notes.
+    let alice_space = SpaceId::from_bytes([0x40; 32]);
+    alice
+        .create_space(
+            op(30),
+            alice_space,
+            PROFILE,
+            EntryName::new("Private Vault").unwrap(),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let report = ResourceRef {
+        domain: alice_space.default_domain(),
+        resource: ResourceId::from_bytes([0x41; 32]),
+    };
+    let v1 = alice
+        .create_file(
+            import_id(10),
+            report,
+            PROFILE,
+            b"draft v1 confidential",
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let v2 = alice
+        .save_file(
+            import_id(11),
+            report,
+            v1.version,
+            b"final shared v2",
+            &mut alice_entropy,
+        )
+        .unwrap();
+    let private_notes = ResourceRef {
+        domain: alice_space.default_domain(),
+        resource: ResourceId::from_bytes([0x42; 32]),
+    };
+    alice
+        .create_file(
+            import_id(12),
+            private_notes,
+            PROFILE,
+            b"alice eyes only",
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    let isolated_domain = AccessDomainId::from_bytes([0x50; 32]);
+    let shared_resource = ResourceId::from_bytes([0x51; 32]);
+    let objects_before: BTreeSet<ObjectId> =
+        alice.objects().bytes.borrow().keys().copied().collect();
+    let recipients = BTreeMap::from([(bob_subject.user, Role::Viewer)]);
+    let mount_target = Some((
+        alice_space.root_ref(),
+        EntryName::new("shared.txt").unwrap(),
+    ));
+    let receipt = alice
+        .share_file_isolated(
+            op(31),
+            report,
+            Some(v2.version),
+            isolated_domain,
+            shared_resource,
+            PROFILE,
+            recipients.clone(),
+            mount_target.clone(),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    assert_eq!(
+        alice
+            .share_file_isolated(
+                op(31),
+                report,
+                Some(v2.version),
+                isolated_domain,
+                shared_resource,
+                PROFILE,
+                recipients,
+                mount_target,
+                &mut alice_entropy,
+            )
+            .unwrap(),
+        receipt
+    );
+
+    // Verify Alice's new domain is qualified, sealed, and at phase 2 (SetMember -> 1, RotateSecret -> 2).
+    let domain_summary = alice.domain_summary(isolated_domain).unwrap();
+    assert_eq!(domain_summary.phase, 2);
+    assert_eq!(
+        domain_summary.members.get(&bob_subject.user),
+        Some(&Role::Viewer)
+    );
+    assert_eq!(domain_summary.pending_seal_facts, 0);
+
+    // Copy ONLY isolated_domain's controls, sealed fact, and newly created objects to Bob.
+    sync_domain_to_peer(
+        &alice,
+        &mut bob,
+        isolated_domain,
+        &[receipt.target],
+        &objects_before,
+        &mut bob_entropy,
+    );
+
+    let read = bob.read_file(receipt.target).unwrap();
+    assert_eq!(read.bytes, b"final shared v2");
+    let shared_history = bob.list_file_history(receipt.target).unwrap();
+    assert_eq!(shared_history.versions.len(), 1);
+    assert_eq!(shared_history.versions[0].adopted_from, None);
+
+    assert!(matches!(
+        bob.domain_summary(alice_space.default_domain()),
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+    assert!(matches!(
+        bob.read_file(report),
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+
+    // Alice revokes Bob from isolated_domain and writes a new version.
+    let objects_before_revoke: BTreeSet<ObjectId> =
+        alice.objects().bytes.borrow().keys().copied().collect();
+    let updated_domain = alice
+        .set_domain_member(
+            op(32),
+            isolated_domain,
+            PROFILE,
+            bob_subject.user,
+            None,
+            IntentNonce::from_bytes([0x60; 32]),
+            IntentNonce::from_bytes([0x61; 32]),
+            &mut alice_entropy,
+        )
+        .unwrap();
+    assert_eq!(updated_domain.phase, 4);
+    assert_eq!(
+        updated_domain.members,
+        BTreeMap::from([(alice_subject.user, Role::Owner)])
+    );
+
+    let v_after = alice
+        .save_file(
+            import_id(13),
+            receipt.target,
+            receipt.version,
+            b"after bob removed",
+            &mut alice_entropy,
+        )
+        .unwrap();
+
+    // Sync revocation + rotation controls and post-revocation objects/facts to Bob.
+    sync_domain_controls_only(&alice, &mut bob, isolated_domain, &mut bob_entropy);
+    bob.with_session_and_objects(|session, objects, _| {
+        for (id, obj) in alice.objects().bytes.borrow().iter() {
+            if !objects_before_revoke.contains(id) {
+                session.cache_object(objects, obj, &mut bob_entropy)?;
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let alice_session = alice.host().session().unwrap();
+    let alice_head = alice_session
+        .kernel()
+        .unwrap()
+        .authority(isolated_domain)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let alice_caller = alice.caller().unwrap();
+    let new_fact = alice_session
+        .kernel()
+        .unwrap()
+        .read_disclosable_resource_facts(
+            alice_caller,
+            receipt.target,
+            alice_head,
+            alice_head,
+            &CanonicalSet::new(vec![v_after.version.fact_id()]),
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert!(matches!(
+        bob.with_session_and_objects(|session, _, _| {
+            Ok(session.retain_history_candidate(&new_fact, &mut bob_entropy)?)
+        }),
+        Err(ProductError::Intent(IntentError::UnknownPhaseSecret))
+    ));
+    bob.reauthenticate_caller().unwrap();
+
+    assert!(matches!(
+        bob.read_file(receipt.target),
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+    assert!(matches!(
+        bob.read_file_version(receipt.target, v_after.version),
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+}
+
+fn sync_domain_controls_only<
+    R1: resource_core::repository::InstallationRepository,
+    O1: ObjectRepository,
+    R2: resource_core::repository::InstallationRepository,
+    O2: ObjectRepository,
+>(
+    sender: &Host<R1, O1>,
+    receiver: &mut Host<R2, O2>,
+    domain: AccessDomainId,
+    entropy: &mut impl EntropySource,
+) {
+    let s_session = sender.host().session().unwrap();
+    let s_kernel = s_session.kernel().unwrap();
+    let s_caller = sender.caller().unwrap();
+    let head = s_kernel
+        .authority(domain)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let evidence = s_session
+        .local_control_evidence_closure([resource_core::ControlEvidenceKey::Domain(domain, head)])
+        .unwrap()
+        .unwrap();
+
+    let mut pending_seals = Vec::new();
+    {
+        let r_session = receiver.host_mut().session_mut().unwrap();
+        for item in evidence {
+            match item {
+                ControlEvidence::UserGenesis(genesis) => {
+                    if r_session.kernel().unwrap().identity(genesis.user).is_err() {
+                        let expected_user = genesis.user;
+                        r_session
+                            .apply_control(
+                                ControlTransition::InitializeUser {
+                                    genesis,
+                                    expected_user,
+                                    expected_profile: IDENTITY_PROFILE,
+                                },
+                                entropy,
+                            )
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainGenesis(genesis) => {
+                    if r_session
+                        .kernel()
+                        .unwrap()
+                        .authority(genesis.domain)
+                        .is_err()
+                    {
+                        r_session
+                            .apply_control(ControlTransition::CreateDomain(genesis), entropy)
+                            .unwrap();
+                    }
+                }
+                ControlEvidence::DomainControl(record) => {
+                    let id = resource_types::DomainControlId::from_object_id(record.object_id());
+                    let needs_observe = r_session
+                        .local_control_evidence(resource_core::ControlEvidenceKey::Domain(
+                            domain, id,
+                        ))
+                        .unwrap()
+                        .is_none();
+                    if needs_observe {
+                        r_session
+                            .apply_control(ControlTransition::ObserveDomain(record), entropy)
+                            .unwrap();
+                    }
+                    if r_session
+                        .kernel()
+                        .unwrap()
+                        .authority(domain)
+                        .unwrap()
+                        .status()
+                        == ControlStatus::WaitingSeal
+                    {
+                        let index = s_session
+                            .local_history_seal_index(domain, id)
+                            .unwrap()
+                            .unwrap();
+                        if index.claims().is_empty() {
+                            r_session
+                                .finish_domain(domain, id, &index, entropy)
+                                .unwrap();
+                        } else {
+                            pending_seals.push((id, index));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Pass 1: cache phase secrets (works even while WaitingSeal).
+    receiver.reauthenticate_caller().unwrap();
+    let _ = receiver.with_session_and_objects(|session, _, caller| {
+        Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+    });
+
+    if !pending_seals.is_empty() {
+        let r_session = receiver.host_mut().session_mut().unwrap();
+        for (id, index) in pending_seals {
+            for (&resource, fact_ids) in index.claims() {
+                let facts = s_kernel
+                    .read_disclosable_resource_facts(
+                        s_caller,
+                        ResourceRef { domain, resource },
+                        id,
+                        head,
+                        fact_ids,
+                    )
+                    .unwrap();
+                for fact in facts {
+                    r_session.retain_history_candidate(&fact, entropy).unwrap();
+                }
+            }
+            r_session
+                .finish_domain(domain, id, &index, entropy)
+                .unwrap();
+        }
+        receiver.reauthenticate_caller().unwrap();
+        // Pass 2: cache DomainIndexKey once membership is admitted.
+        let _ = receiver.with_session_and_objects(|session, _, caller| {
+            Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+        });
+    }
+}
+
+fn sync_domain_to_peer(
+    sender: &Host<model::ModelRepository, TestObjects>,
+    receiver: &mut Host<model::ModelRepository, TestObjects>,
+    domain: AccessDomainId,
+    resources: &[ResourceRef],
+    exclude_objects: &BTreeSet<ObjectId>,
+    entropy: &mut impl EntropySource,
+) {
+    sync_domain_controls_only(sender, receiver, domain, entropy);
+    let s_session = sender.host().session().unwrap();
+    let s_kernel = s_session.kernel().unwrap();
+    let s_caller = sender.caller().unwrap();
+    let head = s_kernel
+        .authority(domain)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    for target in resources {
+        let handle = s_kernel
+            .open_read(s_caller, target.domain, target.resource, &[])
+            .unwrap();
+        let history = s_kernel.file_history(&handle).unwrap();
+        let facts = s_kernel
+            .read_disclosable_resource_facts(
+                s_caller,
+                *target,
+                head,
+                head,
+                &CanonicalSet::new(history.versions().to_vec()),
+            )
+            .unwrap();
+        let r_session = receiver.host_mut().session_mut().unwrap();
+        for fact in facts {
+            r_session.retain_history_candidate(&fact, entropy).unwrap();
+        }
+    }
+    receiver.reauthenticate_caller().unwrap();
+    receiver
+        .with_session_and_objects(|session, objects, _| {
+            for (id, obj) in sender.objects().bytes.borrow().iter() {
+                if !exclude_objects.contains(id) {
+                    session.cache_object(objects, obj, entropy)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    receiver
+        .with_session_and_objects(|session, _, caller| {
+            Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
+        })
+        .unwrap();
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn cold_recovery_resolves_forked_identity_on_blank_installation() {
+    let model = Rc::new(Model::default());
+    let mut keys = KeyHost::default();
+    let mut entropy = CounterEntropy::new(300);
+    let mut host = Host::create_blank_installation(
+        model.repository(),
+        |store| {
+            Ok(TestObjects {
+                namespace: Some(store),
+                ..Default::default()
+            })
+        },
+        &mut keys,
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+
+    let alice = Actor::new(40);
+    host.host_mut()
+        .session_mut()
+        .unwrap()
+        .apply_control(
+            ControlTransition::InitializeUser {
+                genesis: Box::new(alice.genesis.clone()),
+                expected_user: alice.subject.user,
+                expected_profile: IDENTITY_PROFILE,
+            },
+            &mut entropy,
+        )
+        .unwrap();
+
+    let reference = resource_types::DeviceRef {
+        subject: alice.subject,
+        control: alice.genesis.id(),
+    };
+    let mut heads = Vec::new();
+    for (idx, tag) in [(0u8, 0x71u8), (1u8, 0x72u8)] {
+        let mut dev_entropy = CounterEntropy::new(400 + u64::from(idx));
+        let new_device = DeviceSigningKey::generate(&mut dev_entropy).unwrap();
+        let reg = DeviceRegistration::sign(
+            alice.subject.user,
+            EndpointId::from_bytes([tag; 32]),
+            alice.receiving.public_key(),
+            &new_device,
+        )
+        .unwrap();
+        let next_manager = ManagementSigningKey::generate(
+            ControlScope::User(alice.subject.user),
+            &mut dev_entropy,
+        )
+        .unwrap();
+        let record = ControlRecord::sign(
+            SignedRequest::sign(
+                Request {
+                    scope: ControlScope::User(alice.subject.user),
+                    predecessor: alice.genesis.id(),
+                    term: 0,
+                    requester: reference,
+                    nonce: IntentNonce::from_bytes([tag; 32]),
+                    action: DeviceChanges {
+                        enroll: vec![reg],
+                        retire: CanonicalSet::new(Vec::new()),
+                        next_manager: Some(
+                            Appointment::new(1, alice.subject, &next_manager).unwrap(),
+                        ),
+                    },
+                },
+                &alice.device,
+            )
+            .unwrap(),
+            reference,
+            &alice.manager,
+        )
+        .unwrap();
+        let head_id = resource_types::UserControlId::from_object_id(record.object_id());
+        heads.push(head_id);
+        host.host_mut()
+            .session_mut()
+            .unwrap()
+            .apply_control(
+                ControlTransition::ObserveUser(Box::new(record)),
+                &mut entropy,
+            )
+            .unwrap();
+    }
+
+    assert_eq!(
+        host.host()
+            .session()
+            .unwrap()
+            .kernel()
+            .unwrap()
+            .identity(alice.subject.user)
+            .unwrap()
+            .status(),
+        ControlStatus::Fork
+    );
+    let recovery_endpoint = EndpointId::from_bytes([0x88; 32]);
+    assert!(matches!(
+        host.complete_cold_recovery(
+            &alice.root,
+            alice.subject.user,
+            recovery_endpoint,
+            &mut entropy
+        ),
+        Err(ProductError::InvalidInput)
+    ));
+
+    let subject = host
+        .complete_cold_recovery_at(
+            &alice.root,
+            alice.subject.user,
+            Some(heads[0]),
+            recovery_endpoint,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(subject.user, alice.subject.user);
+    assert_eq!(
+        host.host()
+            .session()
+            .unwrap()
+            .kernel()
+            .unwrap()
+            .identity(alice.subject.user)
+            .unwrap()
+            .status(),
+        ControlStatus::Ready
+    );
+
+    let space = SpaceId::from_bytes([0x89; 32]);
+    let summary = host
+        .create_space(
+            op(40),
+            space,
+            PROFILE,
+            EntryName::new("Recovered Space").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(summary.owner, alice.subject.user);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_and_file_objects_reopen_locked_and_preserve_spaces_and_files() {
+    use resource_core::Subject;
+    use resource_repository::{FileObjectRepository, SqliteRepository};
+    use resource_service::{HostError, HostLockState};
+    use support::durable::Scratch;
+
+    let scratch = Scratch::new("product-reopen");
+    let db_path = scratch.0.join("installation.sqlite");
+    let objects_dir = scratch.0.join("objects");
+
+    let mut keys = KeyHost::default();
+    let mut cards = CardHost::default();
+    let mut entropy = CounterEntropy::new(500);
+
+    let space = SpaceId::from_bytes([0x90; 32]);
+    let file_target = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x91; 32]),
+    };
+    let subject: Subject;
+    {
+        let mut host = Host::create_installation(
+            SqliteRepository::discover(&db_path)
+                .unwrap()
+                .into_repository(),
+            |store| FileObjectRepository::create(&objects_dir, store),
+            &mut keys,
+            &mut cards,
+            setup_request(50),
+            EndpointId::from_bytes([0x50; 32]),
+            USER,
+            &mut entropy,
+        )
+        .unwrap();
+        subject = host.status().subject.unwrap();
+        host.create_space(
+            op(50),
+            space,
+            PROFILE,
+            EntryName::new("Durable Space").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+        host.create_file(
+            import_id(50),
+            file_target,
+            PROFILE,
+            b"persisted across restart",
+            &mut entropy,
+        )
+        .unwrap();
+    }
+
+    let mut reopened = Host::open_existing(
+        SqliteRepository::discover(&db_path)
+            .unwrap()
+            .into_repository(),
+        |_| FileObjectRepository::open(&objects_dir),
+        &mut keys,
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(reopened.lock_state(), HostLockState::Locked);
+    assert!(matches!(
+        reopened.list_spaces(),
+        Err(ProductError::Host(HostError::Locked))
+    ));
+
+    assert_eq!(
+        reopened
+            .unlock(subject, &mut keys, USER, &mut entropy)
+            .unwrap(),
+        subject
+    );
+    assert_eq!(reopened.lock_state(), HostLockState::Unlocked);
+    let spaces = reopened.list_spaces().unwrap();
+    assert_eq!(spaces.len(), 1);
+    assert_eq!(spaces[0].space, space);
+    assert_eq!(
+        reopened.read_file(file_target).unwrap().bytes,
+        b"persisted across restart"
+    );
+}

@@ -257,6 +257,13 @@ impl<R: Repository> ResourceHost<R> {
         Ok((caller, HostDevice { reference, signing }))
     }
 
+    pub(crate) fn adopt_local_device(&mut self, subject: Subject) -> Result<Caller, HostError> {
+        let session = self.session()?;
+        let (caller, device) = Self::restore_local_device(session, subject)?;
+        self.local_device = Some(Box::new(device));
+        Ok(caller)
+    }
+
     /// Accept an installation-bound platform result through the same one-shot
     /// replay and authentication path. Unsealing is not current membership or
     /// evidence that the OS performed fresh user verification.

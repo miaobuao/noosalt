@@ -5,6 +5,7 @@ mod control_evidence;
 mod control_work;
 mod crypto_ready;
 mod custody;
+mod directories;
 mod domain_index;
 mod editing;
 mod error;
@@ -22,6 +23,7 @@ mod notification;
 mod onboarding;
 mod operation;
 mod private_keys;
+pub mod product;
 mod protection;
 mod reading;
 mod recovery_target;
@@ -36,6 +38,10 @@ mod work;
 pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
 pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
 pub use custody::{CustodyReceiptSigner, LocalCustodyPhase, LocalCustodySpec, LocalCustodyStatus};
+pub use directories::{
+    DirectoryEditBasis, DirectoryIntentService, DirectoryOperationStage, DirectoryOperationStatus,
+    DirectoryWriteIntent,
+};
 pub use domain_index::DomainIndexStatus;
 pub use editing::{FileEditAssembly, FileEditResult, FileEditStatus};
 pub use error::IntentError;
@@ -60,6 +66,7 @@ pub use onboarding::{
     RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupIdentity, UserSetupStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
+pub use product::{Host, HostStatus, ProductError};
 pub use protection::{
     CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,
     CustodyTaskKey, CustodyTaskKind, FileProtectionPhase, FileProtectionStatus, PendingCustodyTask,

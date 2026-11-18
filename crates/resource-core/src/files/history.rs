@@ -7,7 +7,7 @@ use crate::authority::WriterAuthorization;
 use crate::lifetime::{Lifetime, Revision};
 
 use super::directory::EntryLineage;
-use super::{OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
+use super::{DirectoryChange, OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
 
 mod seal;
 pub(crate) use seal::ValidatedResourcePath;
@@ -38,6 +38,7 @@ pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
     pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+    space_roots: BTreeMap<AccessDomainId, ResourceId>,
     missing_bindings: MissingBindings,
     #[cfg(test)]
     pub(super) eligibility_visits: std::cell::Cell<usize>,
@@ -60,6 +61,20 @@ impl ResourceHistory {
 
     pub(crate) fn contains_resource(&self, domain: AccessDomainId, resource: ResourceId) -> bool {
         self.resources.contains_key(&(domain, resource))
+    }
+
+    pub(crate) fn space_root(&self, domain: AccessDomainId) -> Option<ResourceId> {
+        self.space_roots.get(&domain).copied()
+    }
+
+    pub(crate) fn domain_resources(&self, domain: AccessDomainId) -> Vec<ResourceId> {
+        self.resources
+            .range(
+                (domain, ResourceId::from_bytes([0; 32]))
+                    ..=(domain, ResourceId::from_bytes([0xff; 32])),
+            )
+            .map(|((_, resource), _)| *resource)
+            .collect()
     }
 
     pub(crate) fn domain_validated_facts(
@@ -148,7 +163,7 @@ impl ResourceHistory {
             }
             genesis.unwrap()
         };
-        let entry = self.validate_directory(fact)?;
+        let entry = self.validate_directory(fact, genesis)?;
         Ok(ValidatedResourceFact {
             fact: fact.clone(),
             phase: authorization.phase,
@@ -171,6 +186,12 @@ impl ResourceHistory {
             domain: body.domain,
             resource: body.resource,
         });
+        if matches!(
+            body.metadata,
+            ResourceMetadata::Directory(DirectoryChange::InitializeSpace { .. })
+        ) {
+            self.space_roots.insert(body.domain, body.resource);
+        }
         if body.is_genesis() {
             self.genesis
                 .entry((body.domain, body.resource))

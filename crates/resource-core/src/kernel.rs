@@ -5,7 +5,9 @@ use resource_crypto::{
 };
 use resource_types::codec::{Encoder, SchemaVersion, WireValue};
 use resource_types::seal::HistorySealIndex;
-use resource_types::{AccessDomainId, DomainControlId, FactId, ResourceId, UserControlId, UserId};
+use resource_types::{
+    AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId, UserControlId, UserId,
+};
 
 use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
@@ -19,7 +21,7 @@ use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 mod keys;
 pub use keys::{DomainIndexHandle, KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
 mod files;
-pub use files::{FileReadHandle, FileReadRequest, FileWritePlan};
+pub use files::{DirectoryWritePlan, FileReadHandle, FileReadRequest, FileWritePlan};
 mod reading;
 pub use reading::ReadHandle;
 mod work;
@@ -141,8 +143,17 @@ impl Kernel {
     pub fn identity(&self, user: UserId) -> Result<&Identity, RuleError> {
         self.identities.get(&user).ok_or(RuleError::NotAuthorized)
     }
+
+    pub fn user_ids(&self) -> Vec<UserId> {
+        self.identities.keys().copied().collect()
+    }
+
     pub fn authority(&self, domain: AccessDomainId) -> Result<&Authority, RuleError> {
         self.domains.get(&domain).ok_or(RuleError::NotAuthorized)
+    }
+
+    pub fn domain_ids(&self) -> Vec<AccessDomainId> {
+        self.domains.keys().copied().collect()
     }
 
     pub fn authenticate(
@@ -330,6 +341,65 @@ impl Kernel {
                 .collect(),
         )
         .unwrap())
+    }
+
+    /// Build and validate the additions to the current completed seal.
+    pub fn current_seal_index(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<HistorySealIndex, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        authority.can_read(caller.subject.user)?;
+        let current = authority.current_control()?;
+        self.build_seal_index(domain, current)
+    }
+
+    /// Build and validate the additions relative to a known completed control.
+    pub fn seal_index_for(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        base: DomainControlId,
+    ) -> Result<HistorySealIndex, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        authority.can_read(caller.subject.user)?;
+        self.build_seal_index(domain, base)
+    }
+
+    fn build_seal_index(
+        &self,
+        domain: AccessDomainId,
+        base: DomainControlId,
+    ) -> Result<HistorySealIndex, RuleError> {
+        let authority = self.authority(domain)?;
+        let basis = authority.domain_seal_basis(base)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        let mut claims: BTreeMap<ResourceId, CanonicalSet<FactId>> = BTreeMap::new();
+        for resource in self.files.domain_resources(domain) {
+            let resource_basis =
+                ResourceHistoryBasis::settled(basis.for_resource(resource), &current_author);
+            let Some((_, kind)) = self
+                .files
+                .eligible_genesis_kind(resource, &resource_basis)?
+            else {
+                continue;
+            };
+            let additions: Vec<_> = self
+                .files
+                .ordered_history(resource, kind, resource_basis)?
+                .into_iter()
+                .filter(|id| !basis.for_resource(resource).is_confirmed(id))
+                .collect();
+            if !additions.is_empty() {
+                claims.insert(resource, CanonicalSet::new(additions));
+            }
+        }
+        let index = HistorySealIndex::new(domain, claims).map_err(|_| RuleError::NonClosedSeal)?;
+        self.files.validate_seal(basis, &index)?;
+        Ok(index)
     }
 
     pub fn recover_domain(

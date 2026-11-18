@@ -12,7 +12,7 @@ mod proposal;
 
 pub(crate) use basis::ResourceHistoryBasis;
 pub use content::FileContentRef;
-pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView};
+pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView, SpaceHeader};
 pub use fact::{
     FileVersion, OpenedResourceFact, ResourceFact, ResourceMetadata, SignedResourceFact,
 };

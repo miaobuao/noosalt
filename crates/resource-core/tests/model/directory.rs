@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
-use resource_core::authority::{DomainChange, DomainGenesis, Role};
-use resource_core::files::{DirectoryChange, OpenedResourceFact, ResourceMetadata};
+use resource_core::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
+use resource_core::files::{DirectoryChange, OpenedResourceFact, ResourceFact, ResourceMetadata};
 use resource_core::*;
-use resource_crypto::{CryptoError, ManagementSigningKey};
+use resource_crypto::{CryptoError, DeviceSigner, DeviceSigningKey, ManagementSigningKey};
 use resource_types::codec::WireValue;
 use resource_types::control::ControlScope;
 use resource_types::*;
@@ -77,6 +77,128 @@ fn admit(kernel: &mut Kernel, actor: &Actor, fact: &OpenedResourceFact) {
         .prepare_admission(&actor.caller(kernel), fact)
         .unwrap();
     assert_eq!(kernel.commit_admission(prepared), Ok(fact.id()));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn directory_preparation_tips_and_current_seal_follow_the_qualified_history() {
+    let alice = Actor::new(10);
+    let outsider = Actor::new(30);
+    let (mut kernel, manager) = setup(&[&alice, &outsider]);
+    let mut users = vec![alice.user, outsider.user];
+    users.sort();
+    assert_eq!(kernel.user_ids(), users);
+    assert_eq!(kernel.domain_ids(), vec![DOMAIN]);
+
+    let caller = alice.caller(&kernel);
+    let target = ResourceRef {
+        domain: DOMAIN,
+        resource: DIRECTORY,
+    };
+    let reader = kernel.open_read(&caller, DOMAIN, DIRECTORY, &[]).unwrap();
+    assert!(
+        kernel
+            .directory_tips(&reader)
+            .unwrap()
+            .as_slice()
+            .is_empty()
+    );
+    assert!(
+        kernel
+            .current_seal_index(&caller, DOMAIN)
+            .unwrap()
+            .claims()
+            .is_empty()
+    );
+    assert_eq!(
+        kernel.current_seal_index(&outsider.caller(&kernel), DOMAIN),
+        Err(RuleError::NotAuthorized)
+    );
+    let secret = phase_secret(&kernel, &alice);
+    assert!(matches!(
+        kernel.prepare_directory_admission(
+            &caller,
+            target,
+            ProtocolProfileId::from_bytes([0xff; 32]),
+            CanonicalSet::new(vec![]),
+            DirectoryChange::Initialize,
+            &secret,
+            &alice.device,
+            &mut Entropy(1),
+        ),
+        Err(RuleError::WrongScope)
+    ));
+    let initial = kernel
+        .prepare_directory_admission(
+            &caller,
+            target,
+            PROFILE,
+            CanonicalSet::new(vec![]),
+            DirectoryChange::Initialize,
+            &secret,
+            &alice.device,
+            &mut Entropy(2),
+        )
+        .unwrap();
+    let initial = kernel.commit_admission(initial).unwrap();
+    let created = kernel
+        .prepare_directory_admission(
+            &caller,
+            target,
+            PROFILE,
+            CanonicalSet::new(vec![initial]),
+            create(1, "old", TARGET),
+            &secret,
+            &alice.device,
+            &mut Entropy(3),
+        )
+        .unwrap();
+    let created = kernel.commit_admission(created).unwrap();
+    let mut branches = Vec::new();
+    for (seed, change) in [
+        (4, rename(1, vec![created], "new")),
+        (5, remove(1, vec![created])),
+    ] {
+        let prepared = kernel
+            .prepare_directory_admission(
+                &caller,
+                target,
+                PROFILE,
+                CanonicalSet::new(vec![created]),
+                change,
+                &secret,
+                &alice.device,
+                &mut Entropy(seed),
+            )
+            .unwrap();
+        branches.push(kernel.commit_admission(prepared).unwrap());
+    }
+    assert_eq!(
+        kernel.directory_tips(&reader).unwrap(),
+        CanonicalSet::new(branches.clone())
+    );
+    let mut all = vec![initial, created];
+    all.extend(branches);
+    let index = kernel.current_seal_index(&caller, DOMAIN).unwrap();
+    assert_eq!(
+        index.claims().get(&DIRECTORY),
+        Some(&CanonicalSet::new(all.clone()))
+    );
+    make_ready(&mut kernel, &alice, &manager, all);
+    let caller = alice.caller(&kernel);
+    assert!(
+        kernel
+            .current_seal_index(&caller, DOMAIN)
+            .unwrap()
+            .claims()
+            .is_empty()
+    );
+    assert_eq!(
+        kernel.directory_tips(&reader),
+        Err(RuleError::StaleGeneration)
+    );
+    kernel.lock().unwrap();
+    assert!(kernel.current_seal_index(&caller, DOMAIN).is_err());
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -894,4 +1016,493 @@ fn moving_references_uses_two_resource_scoped_changes_without_changing_file_iden
         [file.id()]
     );
     assert_eq!(kernel.read_fact(&file_reader, file.id()).unwrap(), &file);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn space_header_validates_deterministic_binding_and_converges_concurrent_renames() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(20);
+    let space = SpaceId::from_bytes([0x51; 32]);
+    let domain = space.default_domain();
+    let root = space.root_directory();
+
+    let mut base_kernel = Kernel::new(&mut Entropy(0xf0)).unwrap();
+    for actor in [&alice, &bob] {
+        base_kernel.add_identity(actor.identity()).unwrap();
+    }
+    let manager =
+        ManagementSigningKey::generate(ControlScope::Domain(domain), &mut Entropy(0xe0)).unwrap();
+    let appointment = Appointment::new(0, alice.subject(), &manager).unwrap();
+    let genesis = DomainGenesis::sign(
+        domain,
+        alice.reference(&base_kernel),
+        appointment,
+        alice.reference(&base_kernel),
+        resource_crypto::DomainIndexKey::from_bytes(domain, [0x31; 32]).commitment(),
+        IntentNonce::from_bytes([0; 32]),
+        &alice.device,
+    )
+    .unwrap();
+    base_kernel
+        .create_domain(&alice.caller(&base_kernel), &genesis)
+        .unwrap();
+    make_ready_in(&mut base_kernel, &alice, &manager, domain, vec![]);
+    let bob_member = Request {
+        scope: ControlScope::Domain(domain),
+        predecessor: base_kernel
+            .authority(domain)
+            .unwrap()
+            .current_control()
+            .unwrap(),
+        term: base_kernel
+            .authority(domain)
+            .unwrap()
+            .manager()
+            .unwrap()
+            .term,
+        requester: alice.reference(&base_kernel),
+        nonce: IntentNonce::from_bytes([1; 32]),
+        action: DomainProposal {
+            change: DomainChange::SetMember {
+                user: bob.user,
+                role: Some(Role::Editor),
+            },
+            seal: resource_types::seal::HistorySeal::empty(domain),
+        },
+    };
+    let bob_record = ControlRecord::sign(
+        SignedRequest::sign(bob_member, &alice.device).unwrap(),
+        alice.reference(&base_kernel),
+        &manager,
+    )
+    .unwrap();
+    let bob_id = base_kernel.observe_domain(domain, &bob_record).unwrap();
+    base_kernel
+        .finish_domain(
+            domain,
+            bob_id,
+            &resource_types::seal::HistorySealIndex::empty(domain),
+        )
+        .unwrap();
+    make_ready_in(&mut base_kernel, &alice, &manager, domain, vec![]);
+
+    let seal_with = |k: &Kernel,
+                     actor: &Actor,
+                     resource: ResourceId,
+                     parents: Vec<FactId>,
+                     change: DirectoryChange,
+                     seed: u8| {
+        let policy = k.authority(domain).unwrap().current_control().unwrap();
+        let source = k.historical_phase_secret_source(domain, policy).unwrap();
+        let secret = k
+            .open_current_phase_secret(&actor.caller(k), domain, &actor.receiving)
+            .unwrap();
+        let fact = ResourceFact {
+            domain,
+            resource,
+            profile: PROFILE,
+            author: actor.reference(k),
+            policy,
+            parents: CanonicalSet::new(parents),
+            metadata: ResourceMetadata::Directory(change),
+        };
+        OpenedResourceFact::seal(fact, source, &secret, &actor.device, &mut Entropy(seed)).unwrap()
+    };
+
+    // Wrong domain or wrong resource or non-empty parents must fail.
+    let wrong_resource = seal_with(
+        &base_kernel,
+        &alice,
+        ResourceId::from_bytes([0x52; 32]),
+        vec![],
+        DirectoryChange::InitializeSpace {
+            space,
+            name: name("Wrong"),
+        },
+        1,
+    );
+    assert!(matches!(
+        base_kernel.prepare_admission(&alice.caller(&base_kernel), &wrong_resource),
+        Err(RuleError::InvalidDirectoryMetadata)
+    ));
+    let space_init = seal_with(
+        &base_kernel,
+        &alice,
+        root,
+        vec![],
+        DirectoryChange::InitializeSpace {
+            space,
+            name: name("Shared"),
+        },
+        3,
+    );
+    let alice_rename = seal_with(
+        &base_kernel,
+        &alice,
+        root,
+        vec![space_init.id()],
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![space_init.id()]),
+            name: name("Alpha"),
+        },
+        5,
+    );
+    let bob_rename = seal_with(
+        &base_kernel,
+        &bob,
+        root,
+        vec![space_init.id()],
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![space_init.id()]),
+            name: name("Beta"),
+        },
+        6,
+    );
+    let child_entry = seal_with(
+        &base_kernel,
+        &alice,
+        root,
+        vec![space_init.id()],
+        create(1, "doc", TARGET),
+        7,
+    );
+    let bad_reuse = seal_with(
+        &base_kernel,
+        &alice,
+        root,
+        vec![alice_rename.id()],
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![space_init.id()]),
+            name: name("Stale"),
+        },
+        8,
+    );
+    let merge_rename = seal_with(
+        &base_kernel,
+        &alice,
+        root,
+        vec![alice_rename.id(), bob_rename.id()],
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![alice_rename.id(), bob_rename.id()]),
+            name: name("Merged"),
+        },
+        9,
+    );
+
+    // Non-space plain directory rejects RenameSpace.
+    let mut plain_kernel = Kernel::new(&mut Entropy(0xf0)).unwrap();
+    plain_kernel.add_identity(alice.identity()).unwrap();
+    plain_kernel
+        .create_domain(&alice.caller(&plain_kernel), &genesis)
+        .unwrap();
+    make_ready_in(&mut plain_kernel, &alice, &manager, domain, vec![]);
+    assert_eq!(
+        plain_kernel.space_root(&alice.caller(&plain_kernel), domain),
+        Ok(None)
+    );
+    let plain_init = seal_with(
+        &plain_kernel,
+        &alice,
+        root,
+        vec![],
+        DirectoryChange::Initialize,
+        2,
+    );
+    let rename_plain = seal_with(
+        &plain_kernel,
+        &alice,
+        root,
+        vec![plain_init.id()],
+        DirectoryChange::RenameSpace {
+            observed: CanonicalSet::new(vec![plain_init.id()]),
+            name: name("Nope"),
+        },
+        4,
+    );
+    plain_kernel
+        .commit_admission(
+            plain_kernel
+                .prepare_admission(&alice.caller(&plain_kernel), &plain_init)
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(matches!(
+        plain_kernel.prepare_admission(&alice.caller(&plain_kernel), &rename_plain),
+        Err(RuleError::InvalidDirectoryMetadata)
+    ));
+
+    let facts = [
+        alice_rename.clone(),
+        bob_rename.clone(),
+        child_entry.clone(),
+    ];
+    let mut baseline = None;
+    for order in DELIVERY_ORDERS {
+        let mut replica = Kernel::new(&mut Entropy(0xf0)).unwrap();
+        for actor in [&alice, &bob] {
+            replica.add_identity(actor.identity()).unwrap();
+        }
+        replica
+            .create_domain(&alice.caller(&replica), &genesis)
+            .unwrap();
+        make_ready_in(&mut replica, &alice, &manager, domain, vec![]);
+        let id = replica.observe_domain(domain, &bob_record).unwrap();
+        replica
+            .finish_domain(
+                domain,
+                id,
+                &resource_types::seal::HistorySealIndex::empty(domain),
+            )
+            .unwrap();
+        make_ready_in(&mut replica, &alice, &manager, domain, vec![]);
+        replica.retain_history_candidate(&space_init).unwrap();
+        for index in order {
+            replica.retain_history_candidate(&facts[index]).unwrap();
+        }
+        assert_eq!(
+            replica.retain_history_candidate(&bad_reuse),
+            Err(RuleError::InvalidDirectoryMetadata)
+        );
+        let caller = alice.caller(&replica);
+        assert_eq!(
+            replica.space_root(&caller, domain),
+            Ok(Some(space.root_ref()))
+        );
+        let reader = replica.open_read(&caller, domain, root, &[]).unwrap();
+        let view = replica.directory_view(&reader).unwrap();
+        let header = view.space().unwrap();
+        assert_eq!(header.space(), space);
+        assert_eq!(header.genesis(), space_init.id());
+        assert_eq!(
+            header.names(),
+            &BTreeMap::from([
+                (alice_rename.id(), name("Alpha")),
+                (bob_rename.id(), name("Beta")),
+            ])
+        );
+        if let Some(expected) = &baseline {
+            assert_eq!(&view, expected);
+        } else {
+            baseline = Some(view);
+        }
+        replica.retain_history_candidate(&merge_rename).unwrap();
+        let merged = replica.directory_view(&reader).unwrap();
+        assert_eq!(
+            merged.space().unwrap().names(),
+            &BTreeMap::from([(merge_rename.id(), name("Merged"))])
+        );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn directory_entry_preserves_removed_names_for_explicit_recovery() {
+    let alice = Actor::new(10);
+    let (mut kernel, _) = setup(&[&alice]);
+    let init = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![],
+        DirectoryChange::Initialize,
+    );
+    let created = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![init.id()],
+        create(1, "old", TARGET),
+    );
+    let rename_a = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![created.id()],
+        rename(1, vec![created.id()], "alpha"),
+    );
+    let rename_b = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![created.id()],
+        rename(1, vec![created.id()], "beta"),
+    );
+    let remove_old = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![created.id()],
+        remove(1, vec![created.id()]),
+    );
+    for fact in [&init, &created] {
+        admit(&mut kernel, &alice, fact);
+    }
+
+    // Concurrent rename + remove converges identically in either order: live rename wins, removed_names stays clean.
+    for order in [[&rename_a, &remove_old], [&remove_old, &rename_a]] {
+        let (mut replica, _) = setup(&[&alice]);
+        for fact in [&init, &created] {
+            admit(&mut replica, &alice, fact);
+        }
+        for fact in order {
+            admit(&mut replica, &alice, fact);
+        }
+        let caller = alice.caller(&replica);
+        let reader = replica.open_read(&caller, DOMAIN, DIRECTORY, &[]).unwrap();
+        let entry = replica
+            .directory_view(&reader)
+            .unwrap()
+            .entry(entry(1))
+            .unwrap()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            entry.versions(),
+            &BTreeMap::from([(rename_a.id(), name("alpha"))])
+        );
+        assert!(entry.removed_names().is_empty());
+    }
+
+    admit(&mut kernel, &alice, &rename_a);
+    admit(&mut kernel, &alice, &rename_b);
+    let remove_a = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![rename_a.id()],
+        remove(1, vec![rename_a.id()]),
+    );
+    let remove_b = directory(
+        &kernel,
+        &alice,
+        DIRECTORY,
+        vec![rename_b.id()],
+        remove(1, vec![rename_b.id()]),
+    );
+    admit(&mut kernel, &alice, &remove_a);
+    admit(&mut kernel, &alice, &remove_b);
+    let caller = alice.caller(&kernel);
+    let reader = kernel.open_read(&caller, DOMAIN, DIRECTORY, &[]).unwrap();
+    let view = kernel.directory_view(&reader).unwrap();
+    let deleted = view.entry(entry(1)).unwrap().unwrap();
+    assert!(deleted.is_removed());
+    assert_eq!(
+        deleted.removed_names(),
+        &BTreeMap::from([
+            (rename_a.id(), name("alpha")),
+            (rename_b.id(), name("beta")),
+        ])
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn current_seal_index_excludes_retired_unconfirmed_descendants_and_competing_genesis() {
+    use resource_core::identity::DeviceChanges;
+
+    let alice = Actor::new(10);
+    let bob = Actor::new(20);
+    let (mut kernel, manager) = setup(&[&alice, &bob]);
+    let add_bob = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &add_bob);
+    make_ready(&mut kernel, &alice, &manager, vec![]);
+
+    let sealed_root = file(&kernel, &bob, vec![], 1);
+    admit(&mut kernel, &bob, &sealed_root);
+    make_ready(&mut kernel, &alice, &manager, vec![sealed_root.id()]);
+    // Losing competing genesis arrived unsealed after sealed_root was already confirmed.
+    let losing_genesis = file(&kernel, &alice, vec![], 2);
+    admit(&mut kernel, &alice, &losing_genesis);
+
+    let unconfirmed_by_bob = file(&kernel, &bob, vec![sealed_root.id()], 3);
+    admit(&mut kernel, &bob, &unconfirmed_by_bob);
+    let unconfirmed_by_alice_on_bob = file(&kernel, &alice, vec![unconfirmed_by_bob.id()], 4);
+    admit(&mut kernel, &alice, &unconfirmed_by_alice_on_bob);
+    let active_on_sealed = file(&kernel, &alice, vec![sealed_root.id()], 5);
+    admit(&mut kernel, &alice, &active_on_sealed);
+
+    // Retire Bob's device (handing off Bob's user management) before sealing unconfirmed_by_bob.
+    let mut entropy = Entropy(0x40);
+    let bob_second_device = DeviceSigningKey::generate(&mut entropy).unwrap();
+    let bob_second_reg = registration(bob.user, &bob_second_device, 0x41);
+    let bob_second_manager =
+        ManagementSigningKey::generate(ControlScope::User(bob.user), &mut entropy).unwrap();
+    let bob_second_appt = Appointment::new(1, bob_second_reg.subject, &bob_second_manager).unwrap();
+    let retire_bob_request = Request {
+        scope: ControlScope::User(bob.user),
+        predecessor: kernel
+            .identity(bob.user)
+            .unwrap()
+            .current_control()
+            .unwrap(),
+        term: kernel.identity(bob.user).unwrap().manager().unwrap().term,
+        requester: bob.reference(&kernel),
+        nonce: IntentNonce::from_bytes([0x42; 32]),
+        action: DeviceChanges {
+            enroll: vec![bob_second_reg],
+            retire: CanonicalSet::new(vec![bob.device.device_id()]),
+            next_manager: Some(bob_second_appt),
+        },
+    };
+    let retire_bob = ControlRecord::sign(
+        SignedRequest::sign(retire_bob_request, &bob.device).unwrap(),
+        bob.reference(&kernel),
+        &bob.manager,
+    )
+    .unwrap();
+    kernel.observe_user(&retire_bob).unwrap();
+
+    let caller = alice.caller(&kernel);
+    let index = kernel.current_seal_index(&caller, DOMAIN).unwrap();
+    assert_eq!(
+        index.claims(),
+        &BTreeMap::from([(RESOURCE, CanonicalSet::new(vec![active_on_sealed.id()]))])
+    );
+
+    // Competing unsealed geneses on a resource fail with AmbiguousResource.
+    let (mut comp_kernel, _) = setup(&[&alice]);
+    let second_res = ResourceId::from_bytes([0xbb; 32]);
+    let policy = comp_kernel
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let source = comp_kernel
+        .historical_phase_secret_source(DOMAIN, policy)
+        .unwrap()
+        .clone();
+    let secret = phase_secret(&comp_kernel, &alice);
+    let make_comp = |seed| {
+        let fact = ResourceFact {
+            domain: DOMAIN,
+            resource: second_res,
+            profile: PROFILE,
+            author: alice.reference(&comp_kernel),
+            policy,
+            parents: CanonicalSet::new(vec![]),
+            metadata: ResourceMetadata::Directory(DirectoryChange::Initialize),
+        };
+        OpenedResourceFact::seal(fact, &source, &secret, &alice.device, &mut Entropy(seed)).unwrap()
+    };
+    let comp_a = make_comp(0x71);
+    let comp_b = make_comp(0x72);
+    assert_ne!(comp_a.id(), comp_b.id());
+    admit(&mut comp_kernel, &alice, &comp_a);
+    admit(&mut comp_kernel, &alice, &comp_b);
+    assert_eq!(
+        comp_kernel.current_seal_index(&alice.caller(&comp_kernel), DOMAIN),
+        Err(RuleError::AmbiguousResource)
+    );
 }

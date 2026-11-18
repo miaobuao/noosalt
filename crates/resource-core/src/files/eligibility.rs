@@ -23,12 +23,11 @@ impl ResourceHistory {
 
     /// Ordering never chooses a security binding. A verified genesis wins;
     /// otherwise all eligible genesis candidates must agree unambiguously.
-    pub(super) fn eligible_genesis(
+    pub(crate) fn eligible_genesis_kind(
         &self,
         resource: ResourceId,
-        kind: ResourceKind,
         basis: &ResourceHistoryBasis<'_>,
-    ) -> Result<Option<FactId>, RuleError> {
+    ) -> Result<Option<(FactId, ResourceKind)>, RuleError> {
         if resource != basis.resource {
             return Err(RuleError::WrongScope);
         }
@@ -53,7 +52,22 @@ impl ResourceHistory {
         let Some(genesis) = bindings.first().copied() else {
             return Ok(None);
         };
-        if self.facts[&genesis].fact.body().metadata.kind() != kind {
+        Ok(Some((
+            genesis,
+            self.facts[&genesis].fact.body().metadata.kind(),
+        )))
+    }
+
+    pub(super) fn eligible_genesis(
+        &self,
+        resource: ResourceId,
+        kind: ResourceKind,
+        basis: &ResourceHistoryBasis<'_>,
+    ) -> Result<Option<FactId>, RuleError> {
+        let Some((genesis, actual)) = self.eligible_genesis_kind(resource, basis)? else {
+            return Ok(None);
+        };
+        if actual != kind {
             return Err(RuleError::WrongResourceKind);
         }
         Ok(Some(genesis))

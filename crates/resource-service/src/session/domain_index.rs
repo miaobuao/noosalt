@@ -3,14 +3,17 @@ use resource_core::repository::Repository;
 use resource_core::{
     Caller, ControlTransition, DomainIndexHandle, PreparedKeyDistribution, RuleError,
 };
-use resource_crypto::{CryptoError, DomainIndexKey, EntropySource, HpkeReceivingKey};
+use resource_crypto::{
+    CryptoError, DomainIndexKey, EntropySource, HpkeReceivingKey, ManagementSigner,
+    ManagementSigningKey, ProtectablePrivateKey,
+};
 use resource_types::local::RecordRevision;
 use resource_types::{AccessDomainId, IntentNonce, ProtocolProfileId};
 
 use super::ResourceSession;
 use crate::domain_index::{DomainIndexObservation, PURPOSE, StoredDomainIndexKey};
 use crate::journal::SessionEvent;
-use crate::{DomainIndexStatus, IntentError};
+use crate::{DomainIndexStatus, IntentError, PrivateKeyBinding};
 
 impl<R: Repository> ResourceSession<R> {
     /// Use only confirmed original index material, even while the next phase
@@ -52,6 +55,34 @@ impl<R: Repository> ResourceSession<R> {
         index: &DomainIndexKey,
         entropy: &mut impl EntropySource,
     ) -> Result<DomainIndexStatus, IntentError> {
+        self.create_domain_with_material(caller, genesis, index, None, entropy)
+    }
+
+    pub(crate) fn create_domain_with_management(
+        &mut self,
+        caller: &Caller,
+        genesis: &DomainGenesis,
+        index: &DomainIndexKey,
+        management: &ManagementSigningKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainIndexStatus, IntentError> {
+        if management.scope() != genesis.manager.scope
+            || management.public_key() != genesis.manager.public_key
+            || genesis.manager.host != genesis.owner.subject
+        {
+            return Err(IntentError::InvalidPrivateKey);
+        }
+        self.create_domain_with_material(caller, genesis, index, Some(management), entropy)
+    }
+
+    fn create_domain_with_material(
+        &mut self,
+        caller: &Caller,
+        genesis: &DomainGenesis,
+        index: &DomainIndexKey,
+        management: Option<&ManagementSigningKey>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainIndexStatus, IntentError> {
         let (kernel, store) = self.parts()?;
         if kernel.caller_subject(caller)? != genesis.owner.subject {
             return Err(RuleError::WrongSubject.into());
@@ -77,6 +108,14 @@ impl<R: Repository> ResourceSession<R> {
                 return Err(IntentError::InvalidDomainIndexKey);
             }
             self.load_domain_index_key(caller, &handle)?;
+            if let Some(management) = management {
+                PrivateKeyBinding {
+                    subject: genesis.owner.subject,
+                    key: management.local_key_id(),
+                }
+                .load::<ManagementSigningKey>(store)?
+                .ok_or(IntentError::UnknownPrivateKey)?;
+            }
             return Ok(status);
         }
         let key = StoredDomainIndexKey::key(store, &binding)?;
@@ -84,11 +123,22 @@ impl<R: Repository> ResourceSession<R> {
             binding,
             key: DomainIndexKey::from_bytes(index.domain(), *index.expose_secret()),
         };
-        let write = store.prepare_write(key, PURPOSE, None, &record, entropy)?;
+        let mut writes = vec![store.prepare_write(key, PURPOSE, None, &record, entropy)?];
+        if let Some(management) = management {
+            let binding = PrivateKeyBinding {
+                subject: genesis.owner.subject,
+                key: management.local_key_id(),
+            };
+            writes.push(store.prepare_private_key(
+                binding.record_key(store)?,
+                management,
+                entropy,
+            )?);
+        }
         self.kernel.create_domain(caller, genesis)?;
         self.persist_event(
             SessionEvent::Control(ControlTransition::CreateDomain(Box::new(genesis.clone()))),
-            vec![write],
+            writes,
             entropy,
         )?;
         Ok(status)

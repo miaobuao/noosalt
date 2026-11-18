@@ -1,4 +1,4 @@
-use resource_core::identity::UserGenesis;
+use resource_core::identity::{UserGenesis, UserRecovery};
 use resource_core::repository::Repository;
 use resource_core::{Caller, ControlTransition, DeviceRef, RuleError, Subject};
 use resource_crypto::{
@@ -13,6 +13,55 @@ use crate::journal::SessionEvent;
 use crate::{IntentError, PrivateKeyBinding, PrivateKeyStatus};
 
 impl<R: Repository> ResourceSession<R> {
+    pub(crate) fn recover_user_with_keys(
+        &mut self,
+        recovery: &UserRecovery,
+        keys: LocalUserKeys<'_>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Subject, IntentError> {
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let (kernel, store) = self.parts()?;
+        let subject = Subject {
+            user: recovery.user,
+            device: keys.signing.device_id(),
+        };
+        let registration = recovery
+            .changes
+            .enroll
+            .iter()
+            .find(|entry| entry.subject == subject)
+            .ok_or(IntentError::InvalidPrivateKey)?;
+        let manager = recovery
+            .changes
+            .next_manager
+            .as_ref()
+            .ok_or(IntentError::InvalidPrivateKey)?;
+        if registration.receiving_public_key != keys.receiving.public_key()
+            || manager.host != subject
+            || manager.scope != keys.management.scope()
+            || manager.public_key != keys.management.public_key()
+            || kernel.identity(subject.user)?.has_control(recovery.id())
+        {
+            return Err(IntentError::InvalidPrivateKey);
+        }
+        let binding = |key| PrivateKeyBinding { subject, key };
+        let signing = binding(keys.signing.local_key_id());
+        let receiving = binding(keys.receiving.local_key_id());
+        let management = binding(keys.management.local_key_id());
+        let writes = vec![
+            store.prepare_private_key(signing.record_key(store)?, keys.signing, entropy)?,
+            store.prepare_private_key(receiving.record_key(store)?, keys.receiving, entropy)?,
+            store.prepare_private_key(management.record_key(store)?, keys.management, entropy)?,
+        ];
+        let transition = ControlTransition::RecoverUser(Box::new(recovery.clone()));
+        self.kernel.apply_control(&transition)?;
+        self.persist_event(SessionEvent::Control(transition), writes, entropy)?;
+        self.protection_changes.changed(recovery.user);
+        Ok(subject)
+    }
+
     /// Persist generated local keys and the approved genesis in one original
     /// session transaction after a matching material round trip. That proof is
     /// not independent custody or backup. Remote observation never invents keys.

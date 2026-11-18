@@ -1,11 +1,13 @@
 use resource_crypto::{DeviceSigner, EntropySource, PhaseSecret};
 use resource_types::fact::FactContextV1;
 use resource_types::seal::ResourceSealProof;
-use resource_types::{CanonicalSet, DomainControlId, FactId, ResourceKind, ResourceRef};
+use resource_types::{
+    CanonicalSet, DomainControlId, FactId, ProtocolProfileId, ResourceKind, ResourceRef,
+};
 
 use crate::files::{
-    FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact, ResourceHistoryBasis,
-    ResourceMetadata,
+    DirectoryChange, FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact,
+    ResourceHistoryBasis, ResourceMetadata,
 };
 use crate::lifetime::{Invalidated, Revision};
 use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
@@ -32,6 +34,20 @@ pub struct FileWritePlan {
 }
 
 impl FileWritePlan {
+    pub fn fact(&self) -> &ResourceFact {
+        &self.fact
+    }
+}
+
+/// A fixed, authorized directory proposal preserving its observed causal basis.
+pub struct DirectoryWritePlan {
+    fact: ResourceFact,
+    caller: Subject,
+    instance: [u8; 32],
+    generations: Generations,
+}
+
+impl DirectoryWritePlan {
     pub fn fact(&self) -> &ResourceFact {
         &self.fact
     }
@@ -79,6 +95,150 @@ impl FileReadHandle {
 }
 
 impl Kernel {
+    pub fn plan_directory_change(
+        &self,
+        caller: &Caller,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        parents: CanonicalSet<FactId>,
+        change: DirectoryChange,
+    ) -> Result<DirectoryWritePlan, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(target.domain)?;
+        authority.can_read(caller.subject.user)?;
+        authority.can_edit(caller.subject.user)?;
+        let policy = authority.current_control()?;
+        let source = self
+            .current_phase_source(caller.subject, target.domain)?
+            .binding();
+        if source.context.profile != profile {
+            return Err(RuleError::WrongScope);
+        }
+        let author = self.current_subject(caller.subject)?.reference();
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        self.files.validate_directory_proposal(
+            target,
+            profile,
+            &parents,
+            &change,
+            ResourceHistoryBasis::settled(
+                authority.seal_basis(policy, target.resource)?,
+                &current_author,
+            ),
+        )?;
+        Ok(DirectoryWritePlan {
+            fact: ResourceFact {
+                domain: target.domain,
+                resource: target.resource,
+                profile,
+                author,
+                policy,
+                parents,
+                metadata: ResourceMetadata::Directory(change),
+            },
+            caller: caller.subject,
+            instance: self.instance,
+            generations: self.generations(target.domain)?,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn prepare_directory_admission(
+        &self,
+        caller: &Caller,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        parents: CanonicalSet<FactId>,
+        change: DirectoryChange,
+        secret: &PhaseSecret,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PreparedAdmission, RuleError> {
+        let plan = self.plan_directory_change(caller, target, profile, parents, change)?;
+        self.prepare_directory_plan_admission(caller, &plan, secret, signer, entropy)
+    }
+
+    pub fn prepare_directory_plan_admission(
+        &self,
+        caller: &Caller,
+        plan: &DirectoryWritePlan,
+        secret: &PhaseSecret,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PreparedAdmission, RuleError> {
+        self.check_caller(caller)?;
+        if caller.subject != plan.caller {
+            return Err(RuleError::WrongSubject);
+        }
+        self.check_generations(plan.instance, plan.fact.domain, &plan.generations)?;
+        self.prepare_fixed_directory_admission(caller, &plan.fact, secret, signer, entropy)
+    }
+
+    pub fn prepare_fixed_directory_admission(
+        &self,
+        caller: &Caller,
+        fixed: &ResourceFact,
+        secret: &PhaseSecret,
+        signer: &impl DeviceSigner,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PreparedAdmission, RuleError> {
+        self.check_directory_fact_context(caller, &fixed.context())?;
+        let source = self.historical_phase_secret_source(fixed.domain, fixed.policy)?;
+        let fact = OpenedResourceFact::seal(fixed.clone(), source, secret, signer, entropy)?;
+        self.prepare_signed_directory_admission(caller, &fact)
+    }
+
+    pub fn check_directory_fact_context(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+    ) -> Result<(), RuleError> {
+        self.check_fact_context(caller, context, ResourceKind::Directory)
+    }
+
+    pub fn prepare_signed_directory_admission(
+        &self,
+        caller: &Caller,
+        fact: &OpenedResourceFact,
+    ) -> Result<PreparedAdmission, RuleError> {
+        let prepared = self.prepare_admission(caller, fact)?;
+        self.validate_fixed_directory_candidate(fact)?;
+        Ok(prepared)
+    }
+
+    pub fn replay_directory_preparation(&self, fact: &OpenedResourceFact) -> Result<(), RuleError> {
+        self.validate_current_admission(fact)?;
+        self.validate_fixed_directory_candidate(fact)
+    }
+
+    fn validate_fixed_directory_candidate(
+        &self,
+        fact: &OpenedResourceFact,
+    ) -> Result<(), RuleError> {
+        let fixed = fact.body();
+        let ResourceMetadata::Directory(change) = &fixed.metadata else {
+            return Err(RuleError::WrongResourceKind);
+        };
+        let authority = self.authority(fixed.domain)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
+            self.files.validate_directory_proposal(
+                ResourceRef {
+                    domain: fixed.domain,
+                    resource: fixed.resource,
+                },
+                fixed.profile,
+                &fixed.parents,
+                change,
+                ResourceHistoryBasis::settled(
+                    authority.seal_basis(authority.current_control()?, fixed.resource)?,
+                    &current_author,
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
     /// Eligibility and causal closure are checked once. Ordinary new versions
     /// cannot retarget this handle; a new genesis invalidates it conservatively.
     pub fn open_file_read(
@@ -191,11 +351,20 @@ impl Kernel {
         caller: &Caller,
         context: &FactContextV1,
     ) -> Result<(), RuleError> {
+        self.check_fact_context(caller, context, ResourceKind::File)
+    }
+
+    fn check_fact_context(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+        kind: ResourceKind,
+    ) -> Result<(), RuleError> {
         self.check_caller(caller)?;
         if context.author.subject != caller.subject {
             return Err(RuleError::WrongSubject);
         }
-        if context.kind != ResourceKind::File {
+        if context.kind != kind {
             return Err(RuleError::WrongResourceKind);
         }
         let authority = self.authority(context.domain)?;
