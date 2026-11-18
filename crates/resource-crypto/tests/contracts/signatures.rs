@@ -357,3 +357,74 @@ fn entropy_failure_produces_neither_device_nor_management_nor_custodian_key() {
         Err(CryptoError::EntropyUnavailable),
     ));
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn ceremony_secret_and_pairing_invitation_signatures_separate_every_domain() {
+    use resource_crypto::CeremonySecret;
+
+    assert!(matches!(
+        CeremonySecret::generate(&mut FailingEntropy(1)),
+        Err(CryptoError::EntropyUnavailable),
+    ));
+    let secret = CeremonySecret::from_bytes([0x5a; 32]);
+    let other = CeremonySecret::from_bytes([0x5b; 32]);
+    assert_eq!(format!("{secret:?}"), "CeremonySecret([REDACTED])");
+    assert_ne!(
+        secret.pairing_ceremony_id().as_bytes(),
+        secret.invitation_id().as_bytes()
+    );
+    assert_ne!(secret, other);
+
+    let transcript = b"canonical-transcript";
+    let pair_mac = secret.sign_pairing_mac(transcript);
+    let invite_mac = secret.sign_invitation_mac(transcript);
+    assert_ne!(pair_mac, invite_mac);
+    secret.verify_pairing_mac(transcript, &pair_mac).unwrap();
+    secret
+        .verify_invitation_mac(transcript, &invite_mac)
+        .unwrap();
+    assert_eq!(
+        secret.verify_pairing_mac(transcript, &invite_mac),
+        Err(CryptoError::InvalidSignature)
+    );
+    assert_eq!(
+        secret.verify_invitation_mac(transcript, &pair_mac),
+        Err(CryptoError::InvalidSignature)
+    );
+    assert_eq!(
+        other.verify_pairing_mac(transcript, &pair_mac),
+        Err(CryptoError::InvalidSignature)
+    );
+
+    let device = DeviceSigningKey::generate(&mut TestEntropy(0x21)).unwrap();
+    let purposes = [
+        DeviceSigningPurpose::PairingOffer,
+        DeviceSigningPurpose::PairingAuthentication,
+        DeviceSigningPurpose::DomainInvitation,
+        DeviceSigningPurpose::InvitationClaim,
+    ];
+    for (idx, &purpose) in purposes.iter().enumerate() {
+        let sig = device.sign_device(purpose, transcript).unwrap();
+        verify_ed25519_signature(
+            device.device_id().as_bytes(),
+            purpose.domain(),
+            transcript,
+            &sig,
+        )
+        .unwrap();
+        for (other_idx, &other_purpose) in purposes.iter().enumerate() {
+            if other_idx != idx {
+                assert_eq!(
+                    verify_ed25519_signature(
+                        device.device_id().as_bytes(),
+                        other_purpose.domain(),
+                        transcript,
+                        &sig,
+                    ),
+                    Err(CryptoError::InvalidSignature)
+                );
+            }
+        }
+    }
+}

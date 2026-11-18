@@ -10,7 +10,7 @@ use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof
 use resource_types::{ProtocolProfileId, UserId};
 
 use crate::framing::StreamPair;
-use crate::{TransportConnection, TransportError};
+use crate::{TransportConnection, TransportError, TransportProtocol};
 
 /// An unexchanged recovery challenge from a verifier's encrypted connection.
 /// Every failure or dropped future closes the underlying transport observation.
@@ -104,6 +104,9 @@ impl TransportConnection {
         user: UserId,
         entropy: &mut impl EntropySource,
     ) -> Result<RecoveryVerifierHandshake, TransportError> {
+        if self.protocol() != TransportProtocol::Replication {
+            return Err(TransportError::WrongProtocol);
+        }
         let start = kernel.begin_recovery_session(self.observation(), profile, user, entropy)?;
         Ok(RecoveryVerifierHandshake {
             transport: self,
@@ -190,6 +193,9 @@ impl RecoveryVerifierConnection {
 
 impl RecoveryProverHandshake {
     pub async fn receive_challenge(self) -> Result<RecoveryChallenge, TransportError> {
+        if self.transport.protocol() != TransportProtocol::Replication {
+            return Err(TransportError::WrongProtocol);
+        }
         let (challenge, streams) = self
             .transport
             .while_current(std::future::pending(), async {

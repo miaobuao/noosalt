@@ -595,6 +595,9 @@ impl<R: Repository> ResourceSession<R> {
             &mut self.control_work,
             &mut self.protection,
             &mut self.custody,
+            &mut self.outbox,
+            &mut self.pairing,
+            &mut self.invitations,
             &self.store,
         )?;
         self.blocked = true;

@@ -8,7 +8,7 @@ use resource_types::ProtocolProfileId;
 use resource_types::codec::WireValue;
 use resource_types::replication::{DeviceSessionHello, DeviceSessionProof, SessionRole};
 
-use crate::{TransportConnection, TransportError};
+use crate::{TransportConnection, TransportError, TransportProtocol};
 
 /// An unexchanged local challenge. Every state owns the transport, so an
 /// error or a cancelled network future closes the original observation.
@@ -78,6 +78,9 @@ impl TransportConnection {
         peer: Subject,
         entropy: &mut impl EntropySource,
     ) -> Result<DeviceHandshake, TransportError> {
+        if self.protocol() != TransportProtocol::Replication {
+            return Err(TransportError::WrongProtocol);
+        }
         let start =
             kernel.begin_device_session(caller, self.observation(), profile, peer, entropy)?;
         Ok(DeviceHandshake {

@@ -173,7 +173,7 @@ fn custody_wire_protocol_and_cold_inventory_enforce_canonical_bounds_and_correla
         LocalRecordPurpose::from_canonical_bytes(&[14]),
         Ok(LocalRecordPurpose::CustodyBundle)
     );
-    assert!(LocalRecordPurpose::from_canonical_bytes(&[17]).is_err());
+    assert!(LocalRecordPurpose::from_canonical_bytes(&[20]).is_err());
 
     let scope = ReplicaCustodyScope {
         destination,

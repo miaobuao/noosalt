@@ -15,6 +15,10 @@ pub enum DeviceSigningPurpose {
     DomainRequest,
     ContentFact,
     CustodyReceipt,
+    PairingOffer,
+    PairingAuthentication,
+    DomainInvitation,
+    InvitationClaim,
 }
 
 impl DeviceSigningPurpose {
@@ -27,6 +31,10 @@ impl DeviceSigningPurpose {
             Self::DomainRequest => SigningDomain::DomainRequest,
             Self::ContentFact => SigningDomain::ContentFact,
             Self::CustodyReceipt => SigningDomain::DeviceCustodyReceipt,
+            Self::PairingOffer => SigningDomain::PairingOffer,
+            Self::PairingAuthentication => SigningDomain::PairingAuthentication,
+            Self::DomainInvitation => SigningDomain::DomainInvitation,
+            Self::InvitationClaim => SigningDomain::InvitationClaim,
         }
     }
 }

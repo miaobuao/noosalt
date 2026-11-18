@@ -43,7 +43,7 @@ impl Role {
         matches!(self, Self::Owner | Self::Manager { .. })
     }
 
-    fn can_manage(self, target: Self) -> bool {
+    pub fn can_manage(self, target: Self) -> bool {
         match (self, target) {
             (Self::Owner, _) => true,
             (Self::Manager { editors, .. }, Self::Editor) => editors,

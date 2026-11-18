@@ -9,18 +9,65 @@ use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireVa
 use resource_types::replication::{RecoverySessionChallenge, RecoverySessionProof, SessionRole};
 use resource_types::{EndpointId, ProtocolProfileId};
 
-use crate::RuleError;
 pub use crate::lifetime::Invalidated as ConnectionClosed;
 use crate::lifetime::{Invalidated, Lifetime};
+use crate::{ControlEvidence, RuleError};
 
 mod domain_control;
 pub use domain_control::ReplicaDomainControlResponse;
 mod domain_seal;
 pub use domain_seal::ReplicaDomainSealResponse;
+mod invitation;
+pub use invitation::{
+    DomainInvitationV1, InvitationChallenge, InvitationClaimRequest, InvitationClaimResponse,
+    InvitationHello, InvitationTranscript, prove_invitation_claim, verify_invitation_claim,
+};
+mod management;
+pub use management::{ManagementSubmitRequest, ManagementSubmitResponse};
+mod pairing;
+pub use pairing::{
+    PairingApproverChallenge, PairingApproverProof, PairingEnrolleeHello, PairingEnrolleeProof,
+    PairingOfferV1, PairingPollRequest, PairingPollResponse, PairingTranscript,
+    prove_pairing_enrollee, verify_pairing_approver_proof,
+};
 mod user_control;
 pub use user_control::{
     RecoveryUserControlResponse, ReplicaDomainUserControlResponse, ReplicaUserControlResponse,
 };
+
+pub(super) fn encode_evidences(encoder: &mut Encoder, items: &[ControlEvidence]) {
+    encoder.array(items.len() as u64);
+    for item in items {
+        item.encode(encoder);
+    }
+}
+
+pub(super) fn decode_evidences(
+    decoder: &mut Decoder<'_>,
+) -> Result<Vec<ControlEvidence>, DecodeError> {
+    let mut items = Vec::new();
+    for _ in 0..decoder.array_len()? {
+        items.push(ControlEvidence::decode(decoder)?);
+    }
+    Ok(items)
+}
+
+pub(super) fn decode_user_evidences(
+    decoder: &mut Decoder<'_>,
+) -> Result<Vec<ControlEvidence>, DecodeError> {
+    let items = decode_evidences(decoder)?;
+    if items.iter().any(|item| {
+        !matches!(
+            item,
+            ControlEvidence::UserGenesis(_)
+                | ControlEvidence::UserControl(_)
+                | ControlEvidence::UserRecovery(_)
+        )
+    }) {
+        return Err(DecodeError::InvalidValue);
+    }
+    Ok(items)
+}
 
 pub(super) fn encode_control_envelope(
     encoder: &mut Encoder,

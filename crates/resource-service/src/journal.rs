@@ -18,7 +18,10 @@ use crate::domain_index::DomainIndexObservation;
 use crate::editing::EditBinding;
 use crate::fetch::FetchBinding;
 use crate::import::ImportBinding;
+use crate::invitation::{InvitationEvent, InvitationIndex};
 use crate::onboarding::{UserSetupEvent, UserSetupState};
+use crate::outbox::{ManagementOutboxIndex, OutboxEvent};
+use crate::pairing::{PairingEvent, PairingIndex};
 use crate::protection::{FileProtectionEvent, ProtectionIndex, RecoveryTargetEvent};
 use crate::secrets::{
     HistoricalPhaseSecretObservation, PhaseMaterialObservation, PhaseSecretObservation,
@@ -99,6 +102,9 @@ pub(crate) enum SessionEvent {
     RecoveryTarget(RecoveryTargetEvent),
     FileProtection(FileProtectionEvent),
     Custody(CustodyEvent),
+    ManagementOutbox(OutboxEvent),
+    Pairing(PairingEvent),
+    Invitation(InvitationEvent),
 }
 
 impl SessionEvent {
@@ -137,6 +143,9 @@ impl SessionEvent {
         control_work: &mut DomainControlWorkIndex,
         protection: &mut ProtectionIndex,
         custody: &mut CustodyIndex,
+        outbox: &mut ManagementOutboxIndex,
+        pairing: &mut PairingIndex,
+        invitations: &mut InvitationIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -228,6 +237,9 @@ impl SessionEvent {
                     custody.apply_non_retention_event(event, kernel, store.store_id())?;
                 }
             }
+            Self::ManagementOutbox(event) => outbox.apply(event, kernel)?,
+            Self::Pairing(event) => pairing.apply(event, kernel)?,
+            Self::Invitation(event) => invitations.apply(event, kernel)?,
         }
         Ok(())
     }
@@ -317,6 +329,18 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(19);
                 event.encode(encoder);
             }
+            Self::ManagementOutbox(event) => {
+                encoder.unsigned(20);
+                event.encode(encoder);
+            }
+            Self::Pairing(event) => {
+                encoder.unsigned(21);
+                event.encode(encoder);
+            }
+            Self::Invitation(event) => {
+                encoder.unsigned(22);
+                event.encode(encoder);
+            }
         }
     }
 
@@ -355,6 +379,9 @@ impl WireValue for SessionEvent {
             17 => Ok(Self::RecoveryTarget(RecoveryTargetEvent::decode(decoder)?)),
             18 => Ok(Self::FileProtection(FileProtectionEvent::decode(decoder)?)),
             19 => Ok(Self::Custody(CustodyEvent::decode(decoder)?)),
+            20 => Ok(Self::ManagementOutbox(OutboxEvent::decode(decoder)?)),
+            21 => Ok(Self::Pairing(PairingEvent::decode(decoder)?)),
+            22 => Ok(Self::Invitation(InvitationEvent::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

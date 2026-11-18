@@ -9,7 +9,7 @@ use resource_crypto::{
 use resource_types::replication::{
     DeviceSessionHello, DeviceSessionProof, DeviceSessionTranscript, SessionParty, SessionRole,
 };
-use resource_types::{Ed25519Signature, ProtocolProfileId};
+use resource_types::{Ed25519Signature, ProtocolProfileId, UserId};
 
 use crate::lifetime::{Invalidated, Lifetime, Revision};
 use crate::replication::{AuthenticatedConnection, ConnectionBinding};
@@ -294,6 +294,44 @@ impl Kernel {
         connection: &AuthenticatedConnection,
     ) -> Result<Subject, RuleError> {
         self.check_bound_device_session(&session.guard, connection)
+    }
+
+    pub(super) fn check_device_session_after_own_user_commit(
+        &self,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        user: UserId,
+    ) -> Result<Subject, RuleError> {
+        let guard = &session.guard;
+        self.check_local_session(guard.instance, guard.lock)?;
+        let binding = guard
+            .connection
+            .upgrade()
+            .ok_or(RuleError::StaleGeneration)?;
+        if !guard.lifetime.is_open()
+            || !binding.is_open()
+            || !connection
+                .binding
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &binding))
+        {
+            return Err(RuleError::StaleGeneration);
+        }
+        if guard.local.user != user || guard.peer.user != user {
+            return Err(RuleError::WrongScope);
+        }
+        let identity = self.identity(user)?;
+        identity.current_device(guard.local.device)?;
+        identity.current_device(guard.peer.device)?;
+        if guard.identities[0] != guard.identities[1]
+            || identity.generation()
+                != guard.identities[0]
+                    .checked_add(1)
+                    .ok_or(RuleError::StaleGeneration)?
+        {
+            return Err(RuleError::StaleGeneration);
+        }
+        Ok(guard.peer)
     }
 
     pub(super) fn check_bound_device_session(

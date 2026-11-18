@@ -86,6 +86,10 @@ ids!(
     HistorySealId,
     /// A scope-bound fact inventory hash, never a signed history seal.
     ReplicaInventoryId,
+    /// Public identifier of a zero-mnemonic device pairing ceremony.
+    PairingCeremonyId,
+    /// Public identifier of a domain or space invitation.
+    InvitationId,
 );
 
 impl RecoveryCardId {
@@ -194,6 +198,20 @@ impl OperationId {
         hasher.update(b"resource-workflow-step-operation-v1");
         hasher.update(parent.as_bytes());
         hasher.update(&step.to_be_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_pairing_enrollment(ceremony: PairingCeremonyId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-pairing-enrollment-operation-v1");
+        hasher.update(ceremony.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_invitation_admission(invitation: InvitationId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"resource-invitation-admission-operation-v1");
+        hasher.update(invitation.as_bytes());
         Self(*hasher.finalize().as_bytes())
     }
 }

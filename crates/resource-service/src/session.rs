@@ -14,12 +14,15 @@ use crate::control_evidence::ControlEvidenceIndex;
 use crate::control_work::DomainControlWorkIndex;
 use crate::custody::CustodyIndex;
 use crate::fetch::FetchChanges;
+use crate::invitation::InvitationIndex;
 use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
+use crate::outbox::ManagementOutboxIndex;
+use crate::pairing::PairingIndex;
 use crate::protection::{ProtectionChanges, ProtectionIndex};
 use crate::replication::BodyDemands;
 use crate::store::{ClosedStore, EncryptedStore, GuardedCommitError};
@@ -35,8 +38,11 @@ mod editing;
 mod fetch;
 mod history;
 mod import;
+mod invitation;
 mod objects;
 mod onboarding;
+mod outbox;
+mod pairing;
 mod private_keys;
 pub use private_keys::LocalUserKeys;
 mod domain_seal;
@@ -62,6 +68,9 @@ pub struct ResourceSession<R: Repository> {
     protection: ProtectionIndex,
     custody: CustodyIndex,
     control_evidence: ControlEvidenceIndex,
+    outbox: ManagementOutboxIndex,
+    pairing: PairingIndex,
+    invitations: InvitationIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
     protection_changes: ProtectionChanges,
@@ -207,6 +216,9 @@ impl<R: Repository> ResourceSession<R> {
             protection: ProtectionIndex::default(),
             custody: CustodyIndex::default(),
             control_evidence: ControlEvidenceIndex::default(),
+            outbox: ManagementOutboxIndex::default(),
+            pairing: PairingIndex::default(),
+            invitations: InvitationIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
             protection_changes: ProtectionChanges::default(),
@@ -398,6 +410,9 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::RecoveryTarget(_)
                     | SessionEvent::FileProtection(_)
                     | SessionEvent::Custody(_)
+                    | SessionEvent::ManagementOutbox(_)
+                    | SessionEvent::Pairing(_)
+                    | SessionEvent::Invitation(_)
             )
         {
             return Ok(());
@@ -577,6 +592,9 @@ impl<R: Repository> ResourceSession<R> {
         let mut protection = ProtectionIndex::default();
         let mut custody = CustodyIndex::default();
         let mut control_evidence = ControlEvidenceIndex::default();
+        let mut outbox = ManagementOutboxIndex::default();
+        let mut pairing = PairingIndex::default();
+        let mut invitations = InvitationIndex::default();
         let mut retention_events = 0_u64;
         let mut previous = None;
         let mut effects = BTreeMap::new();
@@ -599,6 +617,9 @@ impl<R: Repository> ResourceSession<R> {
                 &mut control_work,
                 &mut protection,
                 &mut custody,
+                &mut outbox,
+                &mut pairing,
+                &mut invitations,
                 &self.store,
             )?;
             user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -607,6 +628,8 @@ impl<R: Repository> ResourceSession<R> {
             self.confirm_replayed_phase_material(&entry)?;
             self.confirm_replayed_recovery_bundle(&entry)?;
             self.confirm_replayed_custody_bundle(&entry)?;
+            self.confirm_replayed_pairing_ceremony(&entry)?;
+            self.confirm_replayed_invitation(&entry)?;
             let entry_id = entry.id();
             control_evidence.observe(sequence, entry_id, &entry.event);
             retention_events = retention_events
@@ -646,6 +669,9 @@ impl<R: Repository> ResourceSession<R> {
                     &mut control_work,
                     &mut protection,
                     &mut custody,
+                    &mut outbox,
+                    &mut pairing,
+                    &mut invitations,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -669,6 +695,9 @@ impl<R: Repository> ResourceSession<R> {
         self.protection = protection;
         self.custody = custody;
         self.control_evidence = control_evidence;
+        self.outbox = outbox;
+        self.pairing = pairing;
+        self.invitations = invitations;
         self.frontier = frontier;
         if self.pending.is_some() {
             self.persist_pending(entropy)

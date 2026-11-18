@@ -11,6 +11,7 @@ use crate::domain_control::DomainControlIncoming;
 use crate::domain_seal::DomainSealIncoming;
 use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
+use crate::management::ManagementIncoming;
 use crate::metadata::MetadataIncoming;
 use crate::resource_seal::ResourceSealIncoming;
 use crate::user_control::UserControlIncoming;
@@ -111,6 +112,7 @@ pub enum ReplicaIncoming<'c> {
     DomainSeal(DomainSealIncoming<'c>),
     DomainUserControl(DomainUserControlIncoming<'c>),
     Custody(CustodyIncoming<'c>),
+    ManagementRequest(ManagementIncoming<'c>),
 }
 
 /// One accepted replication stream awaiting its untrusted selection frame. It
@@ -232,6 +234,16 @@ impl<'c> ReplicaStream<'c> {
                     scope,
                     streams: self.streams,
                 })))
+            }
+            ReplicaStreamScope::ManagementRequest(scope) => {
+                Ok(ReplicaIncoming::ManagementRequest(ManagementIncoming::new(
+                    Channel {
+                        owner: self.owner,
+                        scope: ReplicaStreamScope::ManagementRequest(scope),
+                        streams: self.streams,
+                    },
+                    scope,
+                )))
             }
         }
     }

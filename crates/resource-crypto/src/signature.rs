@@ -21,6 +21,10 @@ pub enum SigningDomain {
     DomainRecovery,
     DeviceCustodyReceipt,
     CustodianReceipt,
+    PairingOffer,
+    PairingAuthentication,
+    DomainInvitation,
+    InvitationClaim,
 }
 
 impl SigningDomain {
@@ -41,6 +45,10 @@ impl SigningDomain {
             Self::DomainRecovery => b"resource-domain-recovery-v1",
             Self::DeviceCustodyReceipt => b"resource-device-custody-receipt-v1",
             Self::CustodianReceipt => b"resource-custodian-receipt-v1",
+            Self::PairingOffer => b"resource-pairing-offer-v1",
+            Self::PairingAuthentication => b"resource-pairing-session-v1",
+            Self::DomainInvitation => b"resource-domain-invitation-v1",
+            Self::InvitationClaim => b"resource-invitation-claim-v1",
         };
         let mut message = Vec::with_capacity(domain.len() + 32);
         message.extend_from_slice(domain);

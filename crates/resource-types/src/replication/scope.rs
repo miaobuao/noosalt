@@ -1,5 +1,6 @@
 use super::ReplicaBodySelection;
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use crate::control::ControlScope;
 use crate::{
     AccessDomainId, BackupId, DomainControlId, FactId, RecoveryTargetId, ResourceKind, ResourceRef,
     UserId,
@@ -72,6 +73,7 @@ pub enum ReplicaStreamScope {
     ResourceSeal(ReplicaResourceSealScope),
     Custody(ReplicaCustodyScope),
     DomainSeal(AccessDomainId),
+    ManagementRequest(ControlScope),
 }
 
 impl ReplicaStreamScope {
@@ -112,6 +114,13 @@ impl WireValue for ReplicaStreamScope {
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(8);
                 domain.encode(encoder);
+                encoder.null();
+            }
+            Self::ManagementRequest(scope) => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(9);
+                scope.encode(encoder);
                 encoder.null();
             }
         }
@@ -167,6 +176,11 @@ impl WireValue for ReplicaStreamScope {
                 decoder.null()?;
                 Ok(Self::DomainSeal(domain))
             }
+            9 => {
+                let scope = ControlScope::decode(decoder)?;
+                decoder.null()?;
+                Ok(Self::ManagementRequest(scope))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -199,7 +213,8 @@ impl WireValue for ReplicaMetadataScope {
             | ReplicaStreamScope::DomainUserControl { .. }
             | ReplicaStreamScope::ResourceSeal(_)
             | ReplicaStreamScope::Custody(_)
-            | ReplicaStreamScope::DomainSeal(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainSeal(_)
+            | ReplicaStreamScope::ManagementRequest(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -224,7 +239,8 @@ impl WireValue for ReplicaBodyScope {
             | ReplicaStreamScope::DomainUserControl { .. }
             | ReplicaStreamScope::ResourceSeal(_)
             | ReplicaStreamScope::Custody(_)
-            | ReplicaStreamScope::DomainSeal(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainSeal(_)
+            | ReplicaStreamScope::ManagementRequest(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

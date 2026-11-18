@@ -57,6 +57,7 @@ run = [
   "node verification/fetch-events/check.mjs",
   "node verification/file-protection/check.mjs",
   "node verification/custody-service/check.mjs",
+  "node verification/pairing-outbox/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -80,4 +81,5 @@ run = [
   "node verification/fetch-events/check.mjs --mutations",
   "node verification/file-protection/check.mjs --mutations",
   "node verification/custody-service/check.mjs --mutations",
+  "node verification/pairing-outbox/check.mjs --mutations",
 ]

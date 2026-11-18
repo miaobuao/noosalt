@@ -21,7 +21,7 @@ pub mod repository;
 pub mod retention;
 
 pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequest};
-pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
+pub use control_evidence::{ControlEvidence, ControlEvidenceKey, replay_user_identity};
 pub use error::RuleError;
 pub use journal::ControlStatus;
 pub use kernel::{

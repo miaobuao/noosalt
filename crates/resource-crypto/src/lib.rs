@@ -1,6 +1,7 @@
 //! Purpose-separated cryptographic operations, without content interpretation,
 //! resource authorization, persistence or platform randomness implementations.
 
+mod ceremony;
 mod custody;
 mod device;
 mod error;
@@ -14,6 +15,7 @@ mod private_keys;
 mod recovery;
 mod signature;
 
+pub use ceremony::CeremonySecret;
 pub use custody::{
     CustodianSigner, CustodianSigningKey, sign_custodian_receipt, sign_device_custody_receipt,
     verify_custody_receipt_signature,

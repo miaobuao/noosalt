@@ -144,3 +144,42 @@ fn session_claims_have_one_strict_schema_one_encoding_and_explicit_roles() {
         Err(DecodeError::UnsupportedProfile)
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn management_request_scope_and_ceremony_operations_are_strict_and_disjoint() {
+    use resource_types::control::ControlScope;
+    use resource_types::replication::{
+        ReplicaBodyScope, ReplicaCustodyScope, ReplicaMetadataScope, ReplicaResourceSealScope,
+        ReplicaStreamScope,
+    };
+    use resource_types::{AccessDomainId, InvitationId, OperationId, PairingCeremonyId};
+
+    let user = UserId::from_bytes([0x12; 32]);
+    let domain = AccessDomainId::from_bytes([0x34; 32]);
+    for scope in [
+        ReplicaStreamScope::ManagementRequest(ControlScope::User(user)),
+        ReplicaStreamScope::ManagementRequest(ControlScope::Domain(domain)),
+    ] {
+        let bytes = scope.to_canonical_bytes();
+        assert!(bytes.len() <= ReplicaStreamScope::MAX_ENCODED_LEN);
+        strict(&scope, &bytes);
+        assert!(ReplicaMetadataScope::from_canonical_bytes(&bytes).is_err());
+        assert!(ReplicaBodyScope::from_canonical_bytes(&bytes).is_err());
+        assert!(ReplicaResourceSealScope::from_canonical_bytes(&bytes).is_err());
+        assert!(ReplicaCustodyScope::from_canonical_bytes(&bytes).is_err());
+    }
+
+    let raw = [0x91; 32];
+    let pair_op = OperationId::for_pairing_enrollment(PairingCeremonyId::from_bytes(raw));
+    let invite_op = OperationId::for_invitation_admission(InvitationId::from_bytes(raw));
+    assert_ne!(pair_op, invite_op);
+    assert_ne!(
+        pair_op,
+        OperationId::for_pairing_enrollment(PairingCeremonyId::from_bytes([0x92; 32]))
+    );
+    assert_ne!(
+        invite_op,
+        OperationId::for_invitation_admission(InvitationId::from_bytes([0x92; 32]))
+    );
+}

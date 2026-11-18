@@ -1,10 +1,10 @@
 use resource_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use resource_types::control::ControlScope;
-use resource_types::{AccessDomainId, DomainControlId, UserControlId, UserId};
+use resource_types::{AccessDomainId, DomainControlId, IdentityProfileId, UserControlId, UserId};
 
 use crate::authority::{DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
-use crate::identity::{DeviceChanges, UserGenesis, UserRecovery};
-use crate::{ControlRecord, ControlTransition};
+use crate::identity::{DeviceChanges, Identity, UserGenesis, UserRecovery};
+use crate::{ControlRecord, ControlTransition, RuleError};
 
 /// A scoped address for an original, not permission to disclose it to a peer.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -246,6 +246,31 @@ impl ControlEvidence {
             ControlTransition::FinishDomain { .. } => None,
         }
     }
+}
+
+/// Replay a user-identity control closure anchored strictly to its root
+/// `UserGenesis`. Rejects empty closures, non-user controls, and mismatches.
+pub fn replay_user_identity(
+    controls: &[ControlEvidence],
+    expected_user: UserId,
+    expected_profile: IdentityProfileId,
+) -> Result<Identity, RuleError> {
+    let Some((ControlEvidence::UserGenesis(genesis), rest)) = controls.split_first() else {
+        return Err(RuleError::WrongScope);
+    };
+    let mut identity = Identity::initialize(genesis, expected_user, expected_profile)?;
+    for item in rest {
+        match item {
+            ControlEvidence::UserControl(record) => {
+                identity.observe(record)?;
+            }
+            ControlEvidence::UserRecovery(recovery) => {
+                identity.recover(recovery)?;
+            }
+            _ => return Err(RuleError::WrongScope),
+        }
+    }
+    Ok(identity)
 }
 
 #[cfg(test)]

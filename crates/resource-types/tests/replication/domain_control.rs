@@ -30,7 +30,7 @@ fn domain_control_stream_binds_strict_schema_one_domain_bytes() {
     let mut non_null_tail = bytes.clone();
     *non_null_tail.last_mut().unwrap() = 0;
     assert!(ReplicaStreamScope::from_canonical_bytes(&non_null_tail).is_err());
-    for (index, bad) in [(1, 0), (1, 2), (2, 9)] {
+    for (index, bad) in [(1, 0), (1, 2), (2, 10)] {
         let mut changed = bytes.clone();
         changed[index] = bad;
         assert_eq!(
@@ -119,7 +119,7 @@ fn domain_user_control_stream_binds_strict_schema_one_domain_and_user_bytes() {
     let mut null_user = bytes.clone();
     null_user.splice(37..71, [0xf6]);
     assert!(ReplicaStreamScope::from_canonical_bytes(&null_user).is_err());
-    for (index, bad) in [(1, 0), (1, 2), (2, 9)] {
+    for (index, bad) in [(1, 0), (1, 2), (2, 10)] {
         let mut changed = bytes.clone();
         changed[index] = bad;
         assert_eq!(

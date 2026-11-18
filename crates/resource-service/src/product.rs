@@ -22,6 +22,7 @@ use crate::{
 mod directories;
 mod domains;
 mod files;
+mod onboarding;
 mod protection;
 mod workflow;
 

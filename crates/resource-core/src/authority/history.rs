@@ -322,6 +322,71 @@ impl Authority {
         Ok(source)
     }
 
+    /// Whether the current settled active phase key distribution already covers
+    /// `user` at `user_control`.
+    pub fn current_phase_includes_user_control(
+        &self,
+        user: UserId,
+        user_control: UserControlId,
+    ) -> bool {
+        let Ok(head) = self.qualified_head() else {
+            return false;
+        };
+        self.journal
+            .get(head.control().object_id())
+            .ok()
+            .and_then(|entry| entry.state.keys.as_ref())
+            .is_some_and(|keys| keys.distribution.plan.identities.get(&user) == Some(&user_control))
+    }
+
+    /// Whether the current settled active phase key distribution excludes `user`.
+    pub fn current_phase_excludes_user(&self, user: UserId) -> bool {
+        let Ok(head) = self.qualified_head() else {
+            return false;
+        };
+        self.journal
+            .get(head.control().object_id())
+            .ok()
+            .and_then(|entry| entry.state.keys.as_ref())
+            .is_some_and(|keys| !keys.distribution.plan.identities.contains_key(&user))
+    }
+
+    /// Whether `policy` is already disclosed to `(user, user_control)` directly
+    /// in its phase distribution or via a settled selected `GrantHistory`.
+    pub fn has_settled_history_grant(
+        &self,
+        policy: DomainControlId,
+        user: UserId,
+        user_control: UserControlId,
+    ) -> bool {
+        let Ok(head) = self.qualified_head() else {
+            return false;
+        };
+        let Ok(entry) = self.journal.get(policy.object_id()) else {
+            return false;
+        };
+        let Some(source) = entry.state.keys.as_ref() else {
+            return false;
+        };
+        if source.distribution.plan.identities.get(&user) == Some(&user_control) {
+            return true;
+        }
+        let distribution = source.binding().distribution;
+        self.history_grants
+            .iter()
+            .any(|(grant_control, grant_source)| {
+                self.journal
+                    .get(grant_control.object_id())
+                    .is_ok_and(|grant_entry| grant_entry.ready)
+                    && self
+                        .selected_history
+                        .contains(head.control(), *grant_control)
+                    && grant_source.grant.plan.source.distribution == distribution
+                    && grant_source.grant.plan.recipients.identities.get(&user)
+                        == Some(&user_control)
+            })
+    }
+
     fn selected_history_grant_source(
         &self,
         current: DomainControlId,

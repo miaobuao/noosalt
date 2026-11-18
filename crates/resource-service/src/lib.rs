@@ -16,12 +16,15 @@ mod history_grant;
 mod host;
 mod import;
 mod intent;
+mod invitation;
 mod journal;
 mod keyhost;
 mod management;
 mod notification;
 mod onboarding;
 mod operation;
+mod outbox;
+mod pairing;
 mod private_keys;
 pub mod product;
 mod protection;
@@ -53,17 +56,29 @@ pub use files::{
     FileOperationStage, FileOperationStatus,
 };
 pub use history_grant::{HistoryKeyGrantIntent, HistoryKeyGrantStatus};
-pub use host::{HostError, HostLockState, ResourceHost, UnlockAttempt, UserSetupUnlockAttempt};
+pub use host::{
+    EnrolleePairingUnlockAttempt, HostError, HostLockState, ResourceHost, UnlockAttempt,
+    UserSetupUnlockAttempt,
+};
 pub use import::{
     FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase, FileImportResult,
     FileImportStatus,
 };
 pub use intent::FileWriteIntent;
+pub use invitation::{
+    ClaimerInvitationPhase, ClaimerInvitationStatus, InviterInvitationPhase,
+    InviterInvitationStatus,
+};
 pub use keyhost::{
     KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
 };
 pub use onboarding::{
     RecoveryMaterialAction, RecoveryMaterialRequest, UserSetupIdentity, UserSetupStatus,
+};
+pub use outbox::{OutboxExecution, OutboxIntent, OutboxPhase, OutboxStatus};
+pub use pairing::{
+    ApproverPairingPhase, ApproverPairingStatus, EnrolleePairingOutcome, EnrolleePairingPhase,
+    EnrolleePairingStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
 pub use product::{Host, HostStatus, ProductError};

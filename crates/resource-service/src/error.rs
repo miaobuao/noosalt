@@ -73,6 +73,19 @@ pub enum IntentError {
     CustodyServiceConflict,
     InvalidCustodyOffer,
     InvalidCustodyRecovery,
+    UnknownPairingCeremony,
+    InvalidPairingCeremony,
+    PairingCeremonyConflict,
+    PairingRejected,
+    UnknownInvitation,
+    InvalidInvitation,
+    InvitationConflict,
+    InvitationConsumed,
+    InvitationRevoked,
+    UnknownOutboxOperation,
+    InvalidOutboxOperation,
+    OutboxOperationConflict,
+    OutboxRejected,
 }
 
 impl From<RecoveryBundleError> for IntentError {

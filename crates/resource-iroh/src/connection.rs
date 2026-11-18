@@ -9,7 +9,14 @@ use resource_core::replication::AuthenticatedConnection;
 use resource_types::EndpointId;
 use resource_types::replication::SessionRole;
 
-use crate::{ALPN, TransportError};
+use crate::{ALPN, INVITATION_ALPN, PAIRING_ALPN, TransportError};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportProtocol {
+    Replication,
+    Pairing,
+    Invitation,
+}
 
 /// A dedicated endpoint. There is deliberately no constructor accepting an
 /// arbitrary endpoint/connection pair or a caller-supplied connection role.
@@ -19,11 +26,15 @@ pub struct TransportEndpoint {
 
 impl TransportEndpoint {
     /// The host selects keys, discovery and relay policy; the adapter selects
-    /// the sole ALPN. This does not initialize or trust any device identity.
+    /// the supported protocol ALPNs. This does not initialize or trust any device identity.
     pub async fn bind(builder: Builder) -> Result<Self, TransportError> {
         Ok(Self {
             endpoint: builder
-                .alpns(vec![ALPN.to_vec()])
+                .alpns(vec![
+                    ALPN.to_vec(),
+                    PAIRING_ALPN.to_vec(),
+                    INVITATION_ALPN.to_vec(),
+                ])
                 .bind()
                 .await
                 .map_err(TransportError::Bind)?,
@@ -45,9 +56,31 @@ impl TransportEndpoint {
         &self,
         peer: impl Into<EndpointAddr>,
     ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
+        self.connect_with_alpn(peer, ALPN).await
+    }
+
+    pub async fn connect_pairing(
+        &self,
+        peer: impl Into<EndpointAddr>,
+    ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
+        self.connect_with_alpn(peer, PAIRING_ALPN).await
+    }
+
+    pub async fn connect_invitation(
+        &self,
+        peer: impl Into<EndpointAddr>,
+    ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
+        self.connect_with_alpn(peer, INVITATION_ALPN).await
+    }
+
+    async fn connect_with_alpn(
+        &self,
+        peer: impl Into<EndpointAddr>,
+        alpn: &[u8],
+    ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
         let connection = self
             .endpoint
-            .connect(peer, ALPN)
+            .connect(peer, alpn)
             .await
             .map_err(TransportError::Connect)?;
         TransportConnection::observe(self.id(), connection)
@@ -113,6 +146,7 @@ impl TransportIncoming {
 pub struct TransportConnection {
     pub(crate) connection: Connection,
     local: EndpointId,
+    protocol: TransportProtocol,
     observation: AuthenticatedConnection,
 }
 
@@ -121,10 +155,17 @@ impl TransportConnection {
         local: EndpointId,
         connection: Connection,
     ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
-        if connection.alpn() != ALPN {
+        let alpn = connection.alpn();
+        let protocol = if alpn == ALPN {
+            TransportProtocol::Replication
+        } else if alpn == PAIRING_ALPN {
+            TransportProtocol::Pairing
+        } else if alpn == INVITATION_ALPN {
+            TransportProtocol::Invitation
+        } else {
             connection.close(VarInt::from_u32(0), b"");
             return Err(TransportError::WrongProtocol);
-        }
+        };
         let observation = AuthenticatedConnection::new(
             local,
             EndpointId::from_bytes(*connection.remote_id().as_bytes()),
@@ -141,11 +182,16 @@ impl TransportConnection {
         let transport = TransportConnection {
             connection,
             local,
+            protocol,
             observation,
         };
         // Notice a closure already visible before the watcher is polled.
         transport.observation();
         Ok((transport, watcher))
+    }
+
+    pub fn protocol(&self) -> TransportProtocol {
+        self.protocol
     }
 
     pub fn local_endpoint(&self) -> EndpointId {

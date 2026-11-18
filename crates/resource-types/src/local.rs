@@ -66,6 +66,12 @@ pub enum LocalRecordPurpose {
     DirectoryOperation,
     /// Persisted idempotent multi-step product workflow state.
     ProductOperation,
+    /// Protected material bound to a zero-mnemonic device pairing ceremony.
+    PairingCeremony,
+    /// Protected material bound to a domain or space invitation.
+    Invitation,
+    /// Durable single-writer management request queue entry.
+    ManagementOutbox,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -88,6 +94,9 @@ impl WireValue for LocalRecordPurpose {
             Self::CustodyBundle => 14,
             Self::DirectoryOperation => 15,
             Self::ProductOperation => 16,
+            Self::PairingCeremony => 17,
+            Self::Invitation => 18,
+            Self::ManagementOutbox => 19,
         });
     }
 
@@ -110,6 +119,9 @@ impl WireValue for LocalRecordPurpose {
             14 => Ok(Self::CustodyBundle),
             15 => Ok(Self::DirectoryOperation),
             16 => Ok(Self::ProductOperation),
+            17 => Ok(Self::PairingCeremony),
+            18 => Ok(Self::Invitation),
+            19 => Ok(Self::ManagementOutbox),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

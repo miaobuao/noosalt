@@ -1,5 +1,8 @@
 use super::*;
-use crate::{RecoveryMaterial, UserSetupIdentity, UserSetupStatus};
+use crate::{
+    EnrolleePairingPhase, EnrolleePairingStatus, RecoveryMaterial, UserSetupIdentity,
+    UserSetupStatus,
+};
 use resource_types::EndpointId;
 
 /// Explicitly continue a recorded initial recovery ceremony or its original
@@ -94,6 +97,80 @@ impl<R: Repository> ResourceHost<R> {
                     session.resumable_user_setup()?;
                     None
                 }
+            };
+            Ok((status, device))
+        })
+    }
+}
+
+/// Explicitly continue a recorded pre-enrollment zero-mnemonic pairing session
+/// across a lock/restart boundary. Grants no member Caller before completion.
+///
+/// ```compile_fail
+/// use resource_service::EnrolleePairingUnlockAttempt;
+/// fn copy(attempt: &EnrolleePairingUnlockAttempt) -> EnrolleePairingUnlockAttempt {
+///     attempt.clone()
+/// }
+/// ```
+#[must_use = "return the attempt with the platform result, or cancel it"]
+pub struct EnrolleePairingUnlockAttempt {
+    store: LocalStoreId,
+    marker: Arc<()>,
+}
+
+impl EnrolleePairingUnlockAttempt {
+    pub fn store_id(&self) -> LocalStoreId {
+        self.store
+    }
+}
+
+impl<R: Repository> ResourceHost<R> {
+    pub fn begin_enrollee_pairing_unlock(
+        &mut self,
+    ) -> Result<EnrolleePairingUnlockAttempt, HostError> {
+        match self.lock_state() {
+            HostLockState::Unlocked => return Err(HostError::AlreadyUnlocked),
+            HostLockState::LockedPendingCleanup => return Err(HostError::CleanupRequired),
+            HostLockState::Locked => {}
+        }
+        let marker = Arc::new(());
+        self.attempt = Some(Arc::clone(&marker));
+        Ok(EnrolleePairingUnlockAttempt {
+            store: self.store_id(),
+            marker,
+        })
+    }
+
+    pub fn cancel_enrollee_pairing_unlock(
+        &mut self,
+        attempt: &EnrolleePairingUnlockAttempt,
+    ) -> Result<(), HostError> {
+        self.check_attempt_marker(&attempt.marker)?;
+        self.attempt = None;
+        Ok(())
+    }
+
+    pub fn complete_protected_enrollee_pairing_unlock(
+        &mut self,
+        attempt: EnrolleePairingUnlockAttempt,
+        key: ProtectedStoreKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<EnrolleePairingStatus, HostError> {
+        self.check_attempt_marker(&attempt.marker)?;
+        self.attempt = None;
+        if key.store_id() != attempt.store {
+            return Err(HostError::KeyHost(KeyHostError::WrongStore));
+        }
+        self.complete_open_with(key.into_key(), entropy, |session| {
+            let status = session
+                .enrollee_pairing_status()?
+                .ok_or(IntentError::UnknownPairingCeremony)?;
+            let device = match status.phase {
+                EnrolleePairingPhase::Rejected => return Err(IntentError::PairingRejected),
+                EnrolleePairingPhase::Enrolled => {
+                    Some(Self::restore_local_device(session, status.local_subject)?.1)
+                }
+                EnrolleePairingPhase::Initialized | EnrolleePairingPhase::ApproverVerified => None,
             };
             Ok((status, device))
         })

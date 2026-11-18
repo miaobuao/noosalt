@@ -16,7 +16,10 @@ mod error;
 mod file_fetch;
 mod framing;
 mod handshake;
+mod invitation;
+mod management;
 mod metadata;
+mod pairing;
 mod protection;
 mod recovery;
 mod resource_seal;
@@ -29,7 +32,7 @@ pub use body::{
     BodyReply, BodyRequest, BodyServer, FileBodyFetch,
 };
 pub use connection::{
-    ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming,
+    ConnectionWatcher, TransportConnection, TransportEndpoint, TransportIncoming, TransportProtocol,
 };
 pub use convergence::{DomainConvergence, DomainConvergenceProgress};
 pub use custody::{
@@ -56,9 +59,24 @@ pub use file_fetch::{
     FileFetchSchedule, FileFetchTurn, FileFetchWaits,
 };
 pub use handshake::{DeviceConnection, DeviceHandshake, DeviceHello, DeviceProof, PeerProof};
+pub use invitation::{
+    InvitationChallenged, InvitationChallenging, InvitationClaimed, InvitationIncomingHello,
+    InvitationInitiator, InvitationProving, InvitationResponder, InvitationResponding,
+    InvitationVerifying,
+};
+pub use management::{
+    ManagementClient, ManagementIncoming, ManagementOpening, ManagementRequest,
+    ManagementResponder, ManagementServer,
+};
 pub use metadata::{
     MetadataClient, MetadataFetch, MetadataFetchProgress, MetadataIncoming, MetadataOpening,
     MetadataReply, MetadataRequest, MetadataServer,
+};
+pub use pairing::{
+    PairingApproverChallenging, PairingApproverConfirming, PairingApproverConnection,
+    PairingApproverHello, PairingApproverVerifying, PairingEnrolleeChallenged,
+    PairingEnrolleeConnection, PairingEnrolleeProving, PairingEnrolleeVerifying, PairingInitiator,
+    PairingPollResponder, PairingResponder,
 };
 pub use protection::{
     ProtectionAction, ProtectionAttempt, ProtectionAttempts, ProtectionDispatch, ProtectionDriver,
@@ -85,5 +103,7 @@ pub use user_control::{
     UserControlOpening, UserControlReply, UserControlRequest, UserControlServer,
 };
 
-/// The adapter owns a dedicated endpoint and only accepts this protocol.
+/// The adapter owns a dedicated endpoint and only accepts explicit protocol ALPNs.
 pub const ALPN: &[u8] = b"noosalt/replication/1";
+pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
+pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";

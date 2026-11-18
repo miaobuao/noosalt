@@ -66,7 +66,7 @@ impl DeviceRegistration {
         encoder.into_bytes()
     }
 
-    fn verify(&self, user: UserId) -> Result<(), RuleError> {
+    pub(crate) fn verify(&self, user: UserId) -> Result<(), RuleError> {
         if self.subject.user != user {
             return Err(RuleError::WrongSubject);
         }
@@ -516,6 +516,14 @@ impl Identity {
     }
     pub fn has_control(&self, id: UserControlId) -> bool {
         self.journal.contains(id.object_id())
+    }
+    pub fn has_device(&self, device: DeviceId) -> bool {
+        self.retired.contains(&device)
+            || self.journal.heads().iter().any(|head| {
+                self.journal
+                    .get(*head)
+                    .is_ok_and(|entry| entry.state.devices.contains_key(&device))
+            })
     }
     pub fn current_control(&self) -> Result<UserControlId, RuleError> {
         Ok(UserControlId::from_object_id(self.journal.current()?.0))

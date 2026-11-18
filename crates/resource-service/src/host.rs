@@ -10,7 +10,7 @@ use crate::store::ClosedStore;
 use crate::{IntentError, KeyHostError, ProtectedStoreKey, ResourceSession};
 
 mod onboarding;
-pub use onboarding::UserSetupUnlockAttempt;
+pub use onboarding::{EnrolleePairingUnlockAttempt, UserSetupUnlockAttempt};
 
 /// Describes only the resources owned by this host. It does not certify
 /// cancellation of external tasks, platform key protection or memory erasure.

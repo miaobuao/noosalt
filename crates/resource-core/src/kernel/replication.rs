@@ -32,6 +32,8 @@ pub use inventory::{
 };
 mod body;
 pub use body::{ReplicaFileIntake, ReplicaFileView};
+mod management;
+mod pairing;
 mod user_control;
 pub use user_control::{ReplicaUserControlIntake, UserControlIntakeInvalidated};
 
