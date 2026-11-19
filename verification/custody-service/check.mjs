@@ -10,7 +10,7 @@ checkModels({
     graph, mutations: modelMutations,
     dimensions: { scenarios: 2, targets: 1, objects: 2, losses: 1, recoveries: 1 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 8, actions: graph.actions,
-    package: 'resource-service', test: 'custody_service_conformance',
+    package: 'peer-workflows', test: 'custody_service_conformance',
     function: 'replays_tlc_custody_service_graph',
     env: 'NOOSALT_CUSTODY_SERVICE_TRACES', replayLabel: 'custody-service',
     cargoLog: 'rust-conformance',

@@ -10,7 +10,7 @@ checkModels({
     graph, mutations: modelMutations,
     dimensions: { scenarios: 3, targets: 1, stores: 2, checkSteps: 3, recoveries: 1 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 9, actions: graph.actions,
-    package: 'resource-service', test: 'file_protection_conformance',
+    package: 'peer-workflows', test: 'file_protection_conformance',
     function: 'replays_tlc_file_protection_graph',
     env: 'NOOSALT_FILE_PROTECTION_TRACES', replayLabel: 'file-protection',
     cargoLog: 'rust-conformance',

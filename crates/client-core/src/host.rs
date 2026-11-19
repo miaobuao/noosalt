@@ -1,0 +1,2640 @@
+use std::collections::BTreeMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::OsString;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::OpenOptions;
+use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::net::Ipv4Addr;
+use std::net::SocketAddr;
+use std::ops::Deref;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Component, Path, PathBuf};
+#[cfg(target_arch = "wasm32")]
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use identity_root::RecoveryCard;
+#[cfg(not(target_arch = "wasm32"))]
+use iroh::RelayMode;
+use iroh::endpoint::presets;
+#[cfg(target_arch = "wasm32")]
+use local_repository::wasm::{NamespaceAccess, NamespaceLease, NamespaceOpenError};
+#[cfg(not(target_arch = "wasm32"))]
+use local_repository::{FileObjectRepository, SqliteInstallationRepository, SqliteRepository};
+#[cfg(target_arch = "wasm32")]
+use local_repository::{WebInstallationRepository, WebObjectRepository};
+use peer_runtime::{
+    ObservationBatch, ObserveScope, OsEntropy, ProductEvent, RuntimeConfig, RuntimeCursor,
+    RuntimeError, RuntimeHandle, SequencedEvent,
+};
+use peer_transport::TransportEndpoint;
+use peer_workflows::product::DirectoryListing;
+use peer_workflows::{
+    ApproverPairingPhase, ClaimerInvitationPhase, EnrolleePairingPhase, Host, HostError,
+    HostLockState, IntentError, KeyHostInteraction, ProductError, RecoveryMaterialHost,
+    RecoverySetupRequest,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use platform_keyhost::FileRecoveryMaterialHost;
+use platform_keyhost::HandoverRecoveryMaterialHost;
+use protocol_crypto::EntropySource;
+#[cfg(target_arch = "wasm32")]
+use protocol_types::ObjectId;
+use protocol_types::{
+    AccessDomainId, EndpointId, EntryId, EntryName, FileImportId, OperationId, PairingCeremonyId,
+    ResourceId, ResourceKind, ResourceRef, SpaceId, UserId,
+};
+use replica_kernel::authority::Role;
+#[cfg(target_arch = "wasm32")]
+use replica_kernel::repository::InstallationRepository;
+
+use crate::bundle::{InvitationBundleV1, PairingBundleV1};
+use crate::error::{ClientError, ClientErrorCode, is_missing_object};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::keyhost::{ClientKeyHost, resolve_key_file_path};
+#[cfg(target_arch = "wasm32")]
+use crate::keyhost::{
+    KeyHostInitializationState, flush_client_key_host, inspect_client_key_host_for_initialization,
+    open_client_key_host,
+};
+use crate::keyhost::{load_or_create_endpoint_key, load_subject_hint, save_subject_hint};
+use crate::model::*;
+use crate::{CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE};
+use zeroize::Zeroizing;
+
+#[cfg(not(target_arch = "wasm32"))]
+type HostRepo = SqliteInstallationRepository;
+#[cfg(not(target_arch = "wasm32"))]
+type HostObjects = FileObjectRepository;
+
+#[cfg(target_arch = "wasm32")]
+type HostRepo = WebInstallationRepository;
+#[cfg(target_arch = "wasm32")]
+type HostObjects = WebObjectRepository;
+
+#[derive(Clone)]
+struct NodeDirectory {
+    name: String,
+    #[cfg(target_arch = "wasm32")]
+    access: NamespaceAccess,
+    #[cfg(target_arch = "wasm32")]
+    key_host: Arc<WebKeyHostActivity>,
+}
+
+impl Deref for NodeDirectory {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.name
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AsRef<std::ffi::OsStr> for NodeDirectory {
+    fn as_ref(&self) -> &std::ffi::OsStr {
+        self.name.as_ref()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+struct WebKeyHostActivity {
+    serial: Arc<tokio::sync::Mutex<()>>,
+    failure: Mutex<Option<ClientError>>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl NodeDirectory {
+    fn for_lease(lease: &NamespaceLease) -> Self {
+        Self {
+            name: lease.namespace().to_owned(),
+            access: lease.access(),
+            key_host: Arc::new(WebKeyHostActivity {
+                serial: Arc::new(tokio::sync::Mutex::new(())),
+                failure: Mutex::new(None),
+            }),
+        }
+    }
+
+    fn key_host_failure(&self) -> Result<(), ClientError> {
+        let failure = self
+            .key_host
+            .failure
+            .lock()
+            .map_err(|_| ClientError::internal("key host activity poisoned"))?;
+        match failure.as_ref() {
+            Some(error) => Err(error.clone()),
+            None => Ok(()),
+        }
+    }
+
+    async fn run_key_host<T: 'static>(
+        &self,
+        operation: impl Future<Output = Result<T, ClientError>> + 'static,
+    ) -> Result<T, ClientError> {
+        // Waiting for the serial slot is cancellable; once an IndexedDB or
+        // WebCrypto operation starts it must finish before the lease releases.
+        let serial = Arc::clone(&self.key_host.serial).lock_owned().await;
+        self.key_host_failure()?;
+        let key_host = Arc::clone(&self.key_host);
+        self.access
+            .run(async move {
+                let _serial = serial;
+                let result = operation.await;
+                if let Err(error) = &result
+                    && let Ok(mut failure) = key_host.failure.lock()
+                {
+                    failure.get_or_insert_with(|| error.clone());
+                }
+                result
+            })
+            .await
+            .map_err(|error| ClientError::repository("access storage", error))?
+    }
+}
+
+struct NodeEntry {
+    data_dir: NodeDirectory,
+    relay_enabled: bool,
+    handle: RuntimeHandle<HostRepo, HostObjects>,
+    #[cfg(target_arch = "wasm32")]
+    lease: Option<NamespaceLease>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for NodeEntry {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let _ = lease.begin_close();
+            self.handle.begin_shutdown();
+            let handle = self.handle.clone();
+            // An unexpected registry/close drop must stop the host before the
+            // lease's no-flush fallback invalidates and releases its mount.
+            wasm_bindgen_futures::spawn_local(async move {
+                handle.shutdown().await;
+                drop(lease);
+            });
+        }
+    }
+}
+
+static NODES: OnceLock<Mutex<BTreeMap<u64, NodeEntry>>> = OnceLock::new();
+static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tokio_rt() -> &'static tokio::runtime::Runtime {
+    TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("build client-core tokio runtime")
+    })
+}
+
+fn nodes_map() -> &'static Mutex<BTreeMap<u64, NodeEntry>> {
+    NODES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_on_runtime<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
+) -> Result<T, ClientError> {
+    tokio_rt()
+        .spawn(fut)
+        .await
+        .map_err(|err| ClientError::internal(format!("runtime task join error: {err}")))?
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn run_on_runtime<T>(
+    fut: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ClientError> {
+    fut.await
+}
+
+fn get_node(
+    node_id: u64,
+) -> Result<(NodeDirectory, bool, RuntimeHandle<HostRepo, HostObjects>), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        entry.data_dir.clone(),
+        entry.relay_enabled,
+        entry.handle.clone(),
+    ))
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn provision_web_startup<T>(
+    lease: &NamespaceLease,
+    directory: &NodeDirectory,
+    create: impl FnOnce() -> Result<T, ClientError>,
+) -> Result<T, ClientError> {
+    let namespace = directory.name.clone();
+    coordinate_web_startup(lease, directory, create, async move {
+        flush_client_key_host(&namespace)
+            .await
+            .map_err(|error| ClientError::key_host("flush key host", &error))
+    })
+    .await
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn coordinate_web_startup<T>(
+    lease: &NamespaceLease,
+    directory: &NodeDirectory,
+    create: impl FnOnce() -> Result<T, ClientError>,
+    flush_key_host: impl Future<Output = Result<(), ClientError>> + 'static,
+) -> Result<T, ClientError> {
+    if directory.name != lease.namespace() {
+        return Err(ClientError::internal(
+            "startup directory does not match lease",
+        ));
+    }
+    let mut gate = lease
+        .begin_startup_commit(&directory.access)
+        .map_err(|error| ClientError::repository("begin startup publication", error))?;
+    // Creation is synchronous: its repository drafts stay private while the
+    // independently stored key is sealed under the same owner's lease.
+    let created = create()?;
+    directory.run_key_host(flush_key_host).await?;
+    gate.allow_publication()
+        .map_err(|error| ClientError::repository("allow startup publication", error))?;
+    local_repository::wasm::flush_namespace(&directory.name)
+        .await
+        .map_err(|error| ClientError::repository("publish startup storage", error))?;
+    gate.complete()
+        .map_err(|error| ClientError::repository("complete startup publication", error))?;
+    Ok(created)
+}
+
+async fn flush_if_web(data_dir: &NodeDirectory) -> Result<(), ClientError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // Preserve the first key-host error and never replay its pending keys
+        // merely because a later caller or close tries to flush again.
+        data_dir.key_host_failure()?;
+        data_dir
+            .access
+            .check()
+            .map_err(|error| ClientError::repository("flush storage", error))?;
+        local_repository::wasm::flush_namespace(&data_dir.name)
+            .await
+            .map_err(|error| ClientError::repository("flush storage", error))?;
+        let namespace = data_dir.name.clone();
+        data_dir
+            .run_key_host(async move {
+                flush_client_key_host(&namespace)
+                    .await
+                    .map_err(|error| ClientError::key_host("flush key host", &error))
+            })
+            .await?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = data_dir;
+    }
+    Ok(())
+}
+
+async fn flush_if_web_for_handle(
+    data_dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+) -> Result<(), ClientError> {
+    match flush_if_web(data_dir).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            #[cfg(target_arch = "wasm32")]
+            if matches!(
+                error.code,
+                ClientErrorCode::StorageCorrupt
+                    | ClientErrorCode::StorageError
+                    | ClientErrorCode::KeyHostUnavailable
+            ) {
+                handle
+                    .fault_storage(replica_kernel::repository::RepositoryError::OutcomeUnknown)
+                    .await;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = handle;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn map_namespace_open_error(error: NamespaceOpenError) -> ClientError {
+    let mut mapped = ClientError::repository("open storage", error.status());
+    mapped.message = format!("open storage: {error}");
+    mapped
+}
+
+#[cfg(target_arch = "wasm32")]
+fn merge_cleanup<T>(
+    result: Result<T, ClientError>,
+    cleanup: Result<(), ClientError>,
+) -> Result<T, ClientError> {
+    match (result, cleanup) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+        (Err(mut original), Err(cleanup)) => {
+            original.message = format!("{}; {}", original.message, cleanup.message);
+            Err(original)
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn finish_namespace<T>(
+    lease: NamespaceLease,
+    result: Result<T, ClientError>,
+) -> Result<T, ClientError> {
+    let release = lease
+        .release()
+        .await
+        .map_err(|error| ClientError::repository("release storage lock", error));
+    merge_cleanup(result, release)
+}
+
+async fn with_web_object_prefetch<T>(
+    namespace: &str,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    mut op: impl FnMut() -> Result<T, RuntimeError>,
+) -> Result<T, RuntimeError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (namespace, handle);
+        op()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut pinned: Vec<ObjectId> = Vec::new();
+        let res = loop {
+            // Miss tracking is shared by the namespace. Do not yield between
+            // clearing it, the synchronous operation, and taking its misses.
+            if let Err(error) = handle.wait_for_committed().await {
+                break Err(error);
+            }
+            local_repository::wasm::clear_cache_misses(namespace);
+            match op() {
+                Ok(v) => break Ok(v),
+                Err(err) => {
+                    let misses: Vec<ObjectId> =
+                        local_repository::wasm::take_cache_misses(namespace)
+                            .into_iter()
+                            .filter(|id| !pinned.contains(id))
+                            .collect();
+                    if misses.is_empty() {
+                        break Err(err);
+                    }
+                    if let Err(repo_err) =
+                        local_repository::wasm::prefetch_objects(namespace, &misses).await
+                    {
+                        break Err(RuntimeError::Repository(repo_err));
+                    }
+                    if let Err(repo_err) = local_repository::wasm::pin_objects(namespace, &misses) {
+                        break Err(RuntimeError::Repository(repo_err));
+                    }
+                    pinned.extend(misses);
+                }
+            }
+        };
+        if !pinned.is_empty() {
+            let _ = local_repository::wasm::unpin_objects(namespace, &pinned);
+        }
+        res
+    }
+}
+
+async fn collect_endpoint_addrs(
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    wait_relay: bool,
+) -> Vec<String> {
+    if wait_relay && handle.endpoint_addr().addrs.is_empty() {
+        tokio::select! {
+            () = handle.endpoint().online() => {}
+            () = n0_future::time::sleep(std::time::Duration::from_secs(3)) => {}
+        }
+    }
+    let ep_addr = handle.endpoint_addr();
+    let mut out: Vec<String> = ep_addr.ip_addrs().map(ToString::to_string).collect();
+    out.extend(ep_addr.relay_urls().map(ToString::to_string));
+    out
+}
+
+fn parse_transport_addrs(raw: &[String]) -> Result<Vec<iroh::TransportAddr>, ClientError> {
+    raw.iter()
+        .map(|s| {
+            if let Ok(sock) = s.parse::<SocketAddr>() {
+                Ok(iroh::TransportAddr::Ip(sock))
+            } else if let Ok(relay) = s.parse::<iroh::RelayUrl>() {
+                Ok(iroh::TransportAddr::Relay(relay))
+            } else {
+                Err(ClientError::invalid_input(format!("invalid addr '{s}'")))
+            }
+        })
+        .collect()
+}
+
+fn rand_32() -> Result<[u8; 32], ClientError> {
+    let mut entropy =
+        OsEntropy::open().map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+    let mut out = [0_u8; 32];
+    entropy
+        .fill_256_bits(&mut out)
+        .map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+    Ok(out)
+}
+
+fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
+}
+
+fn parse_resource_ref(domain_hex: &str, resource_hex: &str) -> Result<ResourceRef, ClientError> {
+    Ok(ResourceRef {
+        domain: AccessDomainId::from_bytes(parse_hex_32(domain_hex, "domain")?),
+        resource: ResourceId::from_bytes(parse_hex_32(resource_hex, "resource")?),
+    })
+}
+
+fn map_role(role: Role) -> MemberRole {
+    match role {
+        Role::Owner => MemberRole::Owner,
+        Role::Manager { .. } => MemberRole::Manager,
+        Role::Editor => MemberRole::Editor,
+        Role::Viewer => MemberRole::Viewer,
+    }
+}
+
+fn role_into_kernel(role: MemberRole) -> Role {
+    match role {
+        MemberRole::Owner => Role::Owner,
+        MemberRole::Manager => Role::Manager {
+            editors: true,
+            viewers: true,
+        },
+        MemberRole::Editor => Role::Editor,
+        MemberRole::Viewer => Role::Viewer,
+    }
+}
+
+fn map_lock_state(state: HostLockState) -> LockState {
+    match state {
+        HostLockState::Locked => LockState::Locked,
+        HostLockState::LockedPendingCleanup => LockState::Locking,
+        HostLockState::Unlocked => LockState::Unlocked,
+    }
+}
+
+fn map_approver_phase(phase: ApproverPairingPhase) -> ApproverPairingPhaseKind {
+    match phase {
+        ApproverPairingPhase::Offered => ApproverPairingPhaseKind::Offered,
+        ApproverPairingPhase::Challenged => ApproverPairingPhaseKind::Challenged,
+        ApproverPairingPhase::Verified => ApproverPairingPhaseKind::Verified,
+        ApproverPairingPhase::Approved => ApproverPairingPhaseKind::Approved,
+        ApproverPairingPhase::Rejected => ApproverPairingPhaseKind::Rejected,
+    }
+}
+
+fn map_enrollee_phase(phase: EnrolleePairingPhase) -> EnrolleePairingPhaseKind {
+    match phase {
+        EnrolleePairingPhase::Initialized => EnrolleePairingPhaseKind::Initialized,
+        EnrolleePairingPhase::ApproverVerified => EnrolleePairingPhaseKind::ApproverVerified,
+        EnrolleePairingPhase::Enrolled => EnrolleePairingPhaseKind::Enrolled,
+        EnrolleePairingPhase::Rejected => EnrolleePairingPhaseKind::Rejected,
+    }
+}
+
+fn map_claimer_phase(phase: ClaimerInvitationPhase) -> InvitationPhaseKind {
+    match phase {
+        ClaimerInvitationPhase::Imported => InvitationPhaseKind::Imported,
+        ClaimerInvitationPhase::Admitted => InvitationPhaseKind::Admitted,
+        ClaimerInvitationPhase::PendingManagementHost => InvitationPhaseKind::PendingHost,
+        ClaimerInvitationPhase::Rejected => InvitationPhaseKind::Rejected,
+    }
+}
+
+fn lock_state_str(state: HostLockState) -> &'static str {
+    match state {
+        HostLockState::Locked => "locked",
+        HostLockState::LockedPendingCleanup => "locking",
+        HostLockState::Unlocked => "unlocked",
+    }
+}
+
+async fn resolve_directory(
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    space: SpaceId,
+    segments: &[String],
+) -> Result<ResourceRef, ClientError> {
+    let mut current = space.root_ref();
+    for seg in segments {
+        let listing: DirectoryListing = handle
+            .list_directory_committed(current)
+            .await
+            .map_err(|e| ClientError::from_runtime("list directory", &e))?;
+        let matches: Vec<_> = listing
+            .entries
+            .into_iter()
+            .filter(|e| !e.is_removed() && e.names.iter().any(|n| n.name.as_str() == seg))
+            .collect();
+        match matches.len() {
+            0 => {
+                return Err(ClientError::not_found(format!(
+                    "directory not found: {seg}"
+                )));
+            }
+            1 => current = matches[0].target,
+            _ => {
+                return Err(ClientError::new(
+                    ClientErrorCode::Conflict,
+                    format!("conflicting directory entries named '{seg}'"),
+                ));
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn map_directory_listing(listing: DirectoryListing) -> Vec<DirectoryEntryInfo> {
+    let mut out = Vec::new();
+    for entry in listing.entries {
+        if entry.is_removed() {
+            continue;
+        }
+        let name = entry
+            .names
+            .first()
+            .map(|n| n.name.as_str().to_owned())
+            .unwrap_or_else(|| hex::encode(entry.id.as_bytes()));
+        let kind = match entry.kind {
+            Some(ResourceKind::Directory) => EntryKind::Directory,
+            Some(ResourceKind::File) => EntryKind::File,
+            None => EntryKind::Unknown,
+        };
+        out.push(DirectoryEntryInfo {
+            entry_hex: hex::encode(entry.id.as_bytes()),
+            name,
+            kind,
+            domain_hex: hex::encode(entry.target.domain.as_bytes()),
+            resource_hex: hex::encode(entry.target.resource.as_bytes()),
+        });
+    }
+    out
+}
+
+fn find_live_entry_id(listing: &DirectoryListing, entry_id: EntryId) -> Option<ResourceRef> {
+    listing
+        .entries
+        .iter()
+        .find(|e| !e.is_removed() && e.id == entry_id)
+        .map(|e| e.target)
+}
+
+fn map_event(entry: &SequencedEvent) -> WatchEvent {
+    let (kind, domain_hex, space_hex, resource_hex, detail) = match &entry.event {
+        ProductEvent::HostChanged {
+            lock_state,
+            subject,
+        } => (
+            WatchEventKind::HostChanged,
+            None,
+            None,
+            None,
+            format!(
+                "{}:{}",
+                lock_state_str(*lock_state),
+                subject
+                    .map(|s| hex::encode(s.user.as_bytes()))
+                    .unwrap_or_default()
+            ),
+        ),
+        ProductEvent::OperationUpdated {
+            operation,
+            domain,
+            space,
+            resource,
+        } => (
+            WatchEventKind::OperationUpdated,
+            domain.map(|d| hex::encode(d.as_bytes())),
+            space.map(|s| hex::encode(s.as_bytes())),
+            resource.map(|r| hex::encode(r.resource.as_bytes())),
+            hex::encode(operation.as_bytes()),
+        ),
+        ProductEvent::DomainConverged {
+            domain,
+            deferred_seals,
+        } => (
+            WatchEventKind::DomainConverged,
+            Some(hex::encode(domain.as_bytes())),
+            None,
+            None,
+            format!("deferred={}", deferred_seals.len()),
+        ),
+        ProductEvent::SpaceChanged { space, domain } => (
+            WatchEventKind::SpaceChanged,
+            Some(hex::encode(domain.as_bytes())),
+            Some(hex::encode(space.as_bytes())),
+            None,
+            hex::encode(space.as_bytes()),
+        ),
+        ProductEvent::ResourceUpdated { target, version } => (
+            WatchEventKind::ResourceUpdated,
+            Some(hex::encode(target.domain.as_bytes())),
+            None,
+            Some(hex::encode(target.resource.as_bytes())),
+            version
+                .map(|v| hex::encode(v.object_id().as_bytes()))
+                .unwrap_or_default(),
+        ),
+        ProductEvent::OutboxUpdated { operation, phase } => (
+            WatchEventKind::OutboxUpdated,
+            None,
+            None,
+            None,
+            format!("{} {phase:?}", hex::encode(operation.as_bytes())),
+        ),
+        ProductEvent::PairingUpdated { ceremony } => (
+            WatchEventKind::PairingUpdated,
+            None,
+            None,
+            None,
+            hex::encode(ceremony.as_bytes()),
+        ),
+        ProductEvent::InvitationUpdated {
+            invitation,
+            domain,
+            space,
+        } => (
+            WatchEventKind::InvitationUpdated,
+            Some(hex::encode(domain.as_bytes())),
+            space.map(|s| hex::encode(s.as_bytes())),
+            None,
+            hex::encode(invitation.as_bytes()),
+        ),
+        ProductEvent::PeerSynced {
+            endpoint,
+            changed: _,
+        } => (
+            WatchEventKind::PeerSynced,
+            None,
+            None,
+            None,
+            hex::encode(endpoint.as_bytes()),
+        ),
+        ProductEvent::LocalRetired { subject } => (
+            WatchEventKind::LocalRetired,
+            None,
+            None,
+            None,
+            hex::encode(subject.device.as_bytes()),
+        ),
+    };
+    WatchEvent {
+        cursor: entry.cursor.0,
+        kind,
+        domain_hex,
+        space_hex,
+        resource_hex,
+        detail,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn cleanup_blank_native_dir(dir: &Path, key_file: Option<&str>) -> Result<(), ClientError> {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && (s == "store.sqlite" || s.starts_with("store.sqlite"))
+            {
+                std::fs::remove_file(entry.path()).map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("remove blank {s}: {e}"),
+                    )
+                })?;
+            }
+        }
+    }
+    let obj_dir = dir.join("objects");
+    if obj_dir.exists() {
+        std::fs::remove_dir_all(&obj_dir).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("remove blank objects dir: {e}"),
+            )
+        })?;
+    }
+    if let Some(kpath) = resolve_key_file_path(dir, key_file.map(Path::new))
+        && let (Some(kparent), Some(kname)) =
+            (kpath.parent(), kpath.file_name().and_then(|n| n.to_str()))
+        && let Ok(entries) = std::fs::read_dir(kparent)
+    {
+        for entry in entries.flatten() {
+            if let Some(s) = entry.file_name().to_str()
+                && (s == kname || s.starts_with(&format!("{kname}.noosalt-store-key-v1")))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_for_containment(path: &Path) -> Result<PathBuf, ClientError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| ClientError::new(ClientErrorCode::StorageError, format!("cwd: {e}")))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut probe = normalized.clone();
+    let mut suffix: Vec<OsString> = Vec::new();
+    let base = loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(meta) = probe.symlink_metadata()
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(ClientError::invalid_input(
+                        "recovery card path cannot traverse a broken symlink",
+                    ));
+                }
+                let Some(name) = probe.file_name().map(|s| s.to_os_string()) else {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageError,
+                        "cannot resolve recovery card path root",
+                    ));
+                };
+                suffix.push(name);
+                if !probe.pop() {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageError,
+                        "cannot resolve recovery card path ancestor",
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("inspect path {}: {err}", probe.display()),
+                ));
+            }
+        }
+    };
+    let mut resolved = base;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_path_outside_dir(target: &Path, dir: &Path) -> Result<(), ClientError> {
+    if target.as_os_str().is_empty() {
+        return Err(ClientError::invalid_input("recovery card path is empty"));
+    }
+    let resolved_target = resolve_for_containment(target)?;
+    let resolved_dir = resolve_for_containment(dir)?;
+    if resolved_target == resolved_dir || resolved_target.starts_with(&resolved_dir) {
+        return Err(ClientError::invalid_input(
+            "recovery card path must be outside the workspace data directory",
+        ));
+    }
+    Ok(())
+}
+
+pub fn prepare_recovery_card() -> Result<PreparedRecoveryCard, ClientError> {
+    let mut entropy =
+        OsEntropy::open().map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+    let operation = OperationId::from_bytes(rand_32()?);
+    let card = RecoveryCard::generate(operation, CLIENT_IDENTITY_PROFILE, &mut entropy)
+        .map_err(|e| ClientError::internal(format!("generate recovery card: {e:?}")))?;
+    let raw = card.expose_bytes();
+    let card_bytes = raw.as_bytes().to_vec();
+    drop(raw);
+    Ok(PreparedRecoveryCard {
+        user_hex: hex::encode(card.binding().user.as_bytes()),
+        card_id_hex: hex::encode(card.id().as_bytes()),
+        card_bytes,
+    })
+}
+
+pub fn export_recovery_card_file(
+    target_path: String,
+    disallowed_data_dir: String,
+    card_bytes: Vec<u8>,
+) -> Result<(), ClientError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (target_path, disallowed_data_dir, card_bytes);
+        Err(ClientError::invalid_input(
+            "direct filesystem export is unavailable on Web",
+        ))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let card_bytes = Zeroizing::new(card_bytes);
+        let card = RecoveryCard::import(&card_bytes)
+            .map_err(|e| ClientError::invalid_input(format!("invalid recovery card: {e:?}")))?;
+        if card.binding().profile != CLIENT_IDENTITY_PROFILE {
+            return Err(ClientError::invalid_input(
+                "unexpected recovery card identity profile",
+            ));
+        }
+        if target_path.trim().is_empty() {
+            return Err(ClientError::invalid_input("recovery card path is empty"));
+        }
+        let target = Path::new(&target_path);
+        ensure_path_outside_dir(target, Path::new(&disallowed_data_dir))?;
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("create recovery dir: {e}"),
+                )
+            })?;
+        }
+        match target.symlink_metadata() {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(ClientError::invalid_input(
+                    "recovery card target path must be a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("stat recovery card target: {err}"),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(target)
+                .map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("open recovery card file: {e}"),
+                    )
+                })?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("set recovery card permissions: {e}"),
+                    )
+                })?;
+            file
+        };
+        #[cfg(not(unix))]
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target)
+            .map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("open recovery card file: {e}"),
+                )
+            })?;
+        file.write_all(&card_bytes).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("write recovery card file: {e}"),
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("sync recovery card file: {e}"),
+            )
+        })?;
+        #[cfg(unix)]
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+enum InitRecoverySource {
+    #[cfg(not(target_arch = "wasm32"))]
+    File(PathBuf),
+    ConfirmedHandover(Box<HandoverRecoveryMaterialHost>),
+}
+
+fn validate_confirmed_handover(
+    bytes: Vec<u8>,
+) -> Result<HandoverRecoveryMaterialHost, ClientError> {
+    let rec_host = HandoverRecoveryMaterialHost::from_confirmed_bytes(Zeroizing::new(bytes))
+        .map_err(|e| ClientError::invalid_input(format!("invalid confirmed recovery card: {e}")))?;
+    if rec_host.profile() != CLIENT_IDENTITY_PROFILE {
+        return Err(ClientError::invalid_input(
+            "unexpected recovery card identity profile",
+        ));
+    }
+    Ok(rec_host)
+}
+
+pub async fn init_node(
+    data_dir: String,
+    key_file: Option<String>,
+    recovery_out: Option<String>,
+    confirmed_recovery_card: Option<Vec<u8>>,
+) -> Result<NodeInit, ClientError> {
+    let source = match (recovery_out.as_deref(), confirmed_recovery_card) {
+        (Some(_), Some(_)) => {
+            return Err(ClientError::invalid_input(
+                "specify either recovery_out or confirmed_recovery_card, not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ClientError::invalid_input(
+                "recovery material must be confirmed or exported before initializing",
+            ));
+        }
+        (Some(path), None) => {
+            #[cfg(target_arch = "wasm32")]
+            {
+                let _ = path;
+                return Err(ClientError::invalid_input(
+                    "web recovery export uses pre-confirmed handover",
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ensure_path_outside_dir(Path::new(path), Path::new(&data_dir))?;
+                InitRecoverySource::File(PathBuf::from(path))
+            }
+        }
+        (None, Some(bytes)) => {
+            let rec_host = validate_confirmed_handover(bytes)?;
+            InitRecoverySource::ConfirmedHandover(Box::new(rec_host))
+        }
+    };
+    run_on_runtime(async move {
+        #[cfg(not(target_arch = "wasm32"))]
+        let (store_hex, user_hex, device_hex, endpoint_hex) = {
+            let dir = PathBuf::from(&data_dir);
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("create data-dir: {e}"),
+                )
+            })?;
+            let db_path = dir.join("store.sqlite");
+            if db_path.exists() {
+                if load_subject_hint(&dir)?.is_some() {
+                    return Err(ClientError::already_exists(format!(
+                        "installation already exists at {}",
+                        db_path.display()
+                    )));
+                }
+                cleanup_blank_native_dir(&dir, key_file.as_deref())?;
+            }
+            let mut entropy = OsEntropy::open()
+                .map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+            let ep_secret = load_or_create_endpoint_key(&dir, &mut entropy)?;
+            let endpoint_id = EndpointId::from_bytes(*ep_secret.public().as_bytes());
+            let mut key_host = ClientKeyHost::open(&dir, key_file.as_deref().map(Path::new))
+                .map_err(|e| ClientError::key_host("open key host", &e))?;
+            let repo = SqliteRepository::discover(&db_path)
+                .map_err(|e| {
+                    ClientError::new(ClientErrorCode::StorageError, format!("discover db: {e:?}"))
+                })?
+                .into_repository();
+            let objects_path = dir.join("objects");
+
+            let host = match source {
+                InitRecoverySource::File(rec_path) => {
+                    if let Some(parent) = rec_path.parent()
+                        && !parent.as_os_str().is_empty()
+                    {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            ClientError::new(
+                                ClientErrorCode::StorageError,
+                                format!("create recovery dir: {e}"),
+                            )
+                        })?;
+                    }
+                    let mut rec_host = FileRecoveryMaterialHost::approve_target(&rec_path)
+                        .map_err(|e| ClientError::recovery_material("approve recovery file", &e))?;
+                    let setup = RecoverySetupRequest {
+                        target: rec_host.target(),
+                        operation: OperationId::from_bytes(rand_32()?),
+                        profile: CLIENT_IDENTITY_PROFILE,
+                    };
+                    Host::create_installation(
+                        repo,
+                        |store| FileObjectRepository::create(&objects_path, store),
+                        &mut key_host,
+                        &mut rec_host,
+                        setup,
+                        endpoint_id,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime("create installation", &RuntimeError::Product(e))
+                    })?
+                }
+                InitRecoverySource::ConfirmedHandover(mut rec_host) => {
+                    let setup = RecoverySetupRequest {
+                        target: rec_host.target(),
+                        operation: rec_host.operation(),
+                        profile: rec_host.profile(),
+                    };
+                    Host::create_installation(
+                        repo,
+                        |store| FileObjectRepository::create(&objects_path, store),
+                        &mut key_host,
+                        &mut *rec_host,
+                        setup,
+                        endpoint_id,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime("create installation", &RuntimeError::Product(e))
+                    })?
+                }
+            };
+
+            let status = host.status();
+            let subject = status
+                .subject
+                .ok_or_else(|| ClientError::internal("initialized host missing subject"))?;
+            let _ = save_subject_hint(&dir, subject)?;
+            drop(host);
+            (
+                hex::encode(status.store.as_bytes()),
+                hex::encode(subject.user.as_bytes()),
+                hex::encode(subject.device.as_bytes()),
+                hex::encode(endpoint_id.as_bytes()),
+            )
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let (store_hex, user_hex, device_hex, endpoint_hex) = {
+            let mut rec_host = match source {
+                InitRecoverySource::ConfirmedHandover(rec_host) => *rec_host,
+            };
+            let lease = local_repository::wasm::open_namespace(&data_dir)
+                .await
+                .map_err(map_namespace_open_error)?;
+            let directory = NodeDirectory::for_lease(&lease);
+            let result = async {
+                if !local_repository::wasm::is_empty_for_initialization(&directory.access)
+                    .map_err(|e| ClientError::repository("inspect storage for initialization", e))?
+                {
+                    return Err(ClientError::already_exists(format!(
+                        "cannot initialize {data_dir}: storage contains existing or unrecognized data"
+                    )));
+                }
+                let namespace = data_dir.clone();
+                let key_host_state = directory
+                    .run_key_host(async move {
+                        inspect_client_key_host_for_initialization(&namespace)
+                            .await
+                            .map_err(|e| ClientError::key_host("inspect key host for initialization", &e))
+                    })
+                    .await?;
+                match key_host_state {
+                    KeyHostInitializationState::Empty
+                    | KeyHostInitializationState::PreparedWrappingKey => {}
+                    KeyHostInitializationState::StoreKeyEvidence => {
+                        return Err(ClientError::already_exists(format!(
+                            "cannot initialize {data_dir}: key host contains sealed or in-memory store-key evidence"
+                        )));
+                    }
+                }
+                let mut entropy = OsEntropy::open()
+                    .map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+                let namespace = data_dir.clone();
+                let key_file = key_file.clone();
+                let mut key_host = directory
+                    .run_key_host(async move {
+                        open_client_key_host(&namespace, key_file.as_deref())
+                            .await
+                            .map_err(|e| ClientError::key_host("open key host", &e))
+                    })
+                    .await?;
+                let ep_secret = load_or_create_endpoint_key(&data_dir, &mut entropy)?;
+                let endpoint_id = EndpointId::from_bytes(*ep_secret.public().as_bytes());
+                let repo = WebInstallationRepository::discover(&data_dir)
+                    .map_err(|e| ClientError::repository("discover storage", e))?;
+                let setup = RecoverySetupRequest {
+                    target: rec_host.target(),
+                    operation: rec_host.operation(),
+                    profile: rec_host.profile(),
+                };
+                provision_web_startup(&lease, &directory, || {
+                    let host = Host::create_installation(
+                        repo,
+                        |store| WebObjectRepository::create(&data_dir, store),
+                        &mut key_host,
+                        &mut rec_host,
+                        setup,
+                        endpoint_id,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime("create installation", &RuntimeError::Product(e))
+                    })?;
+                    let status = host.status();
+                    let subject = status
+                        .subject
+                        .ok_or_else(|| ClientError::internal("initialized host missing subject"))?;
+                    let _ = save_subject_hint(&data_dir, subject)?;
+                    drop(host);
+                    Ok((
+                        hex::encode(status.store.as_bytes()),
+                        hex::encode(subject.user.as_bytes()),
+                        hex::encode(subject.device.as_bytes()),
+                        hex::encode(endpoint_id.as_bytes()),
+                    ))
+                })
+                .await
+            }
+            .await;
+            // The recovery card was already exported and confirmed by the user
+            // prior to init_node, so release waits cleanly without one-shot loss.
+            finish_namespace(lease, result).await?
+        };
+
+        Ok(NodeInit {
+            store_hex,
+            user_hex,
+            device_hex,
+            endpoint_hex,
+            recovery_out,
+        })
+    })
+    .await
+}
+
+pub async fn initialize_node_identity(
+    node_id: u64,
+    confirmed_recovery_card: Vec<u8>,
+) -> Result<NodeInit, ClientError> {
+    let mut rec_host = validate_confirmed_handover(confirmed_recovery_card)?;
+    let setup = RecoverySetupRequest {
+        target: rec_host.target(),
+        operation: rec_host.operation(),
+        profile: rec_host.profile(),
+    };
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let (store, subject) = handle
+            .initialize_user_identity(&mut rec_host, setup, KeyHostInteraction::UserInitiated)
+            .map_err(|e| ClientError::from_runtime("initialize identity", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = save_subject_hint(Path::new(&dir), subject)?;
+        #[cfg(target_arch = "wasm32")]
+        let _ = save_subject_hint(&dir, subject)?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(NodeInit {
+            store_hex: hex::encode(store.as_bytes()),
+            user_hex: hex::encode(subject.user.as_bytes()),
+            device_hex: hex::encode(subject.device.as_bytes()),
+            endpoint_hex: hex::encode(handle.endpoint_id().as_bytes()),
+            recovery_out: None,
+        })
+    })
+    .await
+}
+
+pub async fn open_node(
+    data_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let relay_enabled = !no_relay;
+        #[cfg(not(target_arch = "wasm32"))]
+        let host = {
+            let dir = PathBuf::from(&data_dir);
+            std::fs::create_dir_all(&dir).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("create data-dir: {e}"),
+                )
+            })?;
+            let mut entropy = OsEntropy::open()
+                .map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+            let secret = load_or_create_endpoint_key(&dir, &mut entropy)?;
+            let builder = if no_relay {
+                let bind = match bind_addr.as_deref() {
+                    Some(raw) => raw.parse::<SocketAddr>().map_err(|e| {
+                        ClientError::invalid_input(format!("invalid bind addr '{raw}': {e}"))
+                    })?,
+                    None => SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+                };
+                iroh::Endpoint::builder(presets::Minimal)
+                    .secret_key(secret)
+                    .relay_mode(RelayMode::Disabled)
+                    .clear_ip_transports()
+                    .bind_addr(bind)
+                    .map_err(|e| {
+                        ClientError::new(
+                            ClientErrorCode::NetworkError,
+                            format!("configure bind addr: {e}"),
+                        )
+                    })?
+            } else {
+                let mut b = iroh::Endpoint::builder(presets::N0).secret_key(secret);
+                if let Some(raw) = bind_addr.as_deref() {
+                    let bind = raw.parse::<SocketAddr>().map_err(|e| {
+                        ClientError::invalid_input(format!("invalid bind addr '{raw}': {e}"))
+                    })?;
+                    b = b.clear_ip_transports().bind_addr(bind).map_err(|e| {
+                        ClientError::new(
+                            ClientErrorCode::NetworkError,
+                            format!("configure bind addr: {e}"),
+                        )
+                    })?;
+                }
+                b
+            };
+            let endpoint = TransportEndpoint::bind(builder).await.map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::NetworkError,
+                    format!("bind transport endpoint: {e:?}"),
+                )
+            })?;
+
+            let db_path = dir.join("store.sqlite");
+            let objects_path = dir.join("objects");
+            let mut key_host = ClientKeyHost::open(&dir, key_file.as_deref().map(Path::new))
+                .map_err(|e| ClientError::key_host("open key host", &e))?;
+
+            let host = if !db_path.exists() {
+                let repo = SqliteRepository::discover(&db_path)
+                    .map_err(|e| {
+                        ClientError::new(
+                            ClientErrorCode::StorageError,
+                            format!("discover db: {e:?}"),
+                        )
+                    })?
+                    .into_repository();
+                Host::create_blank_installation(
+                    repo,
+                    |store| {
+                        if objects_path.exists() {
+                            FileObjectRepository::open(&objects_path)
+                        } else {
+                            FileObjectRepository::create(&objects_path, store)
+                        }
+                    },
+                    &mut key_host,
+                    KeyHostInteraction::UserInitiated,
+                    &mut entropy,
+                )
+                .map_err(|e| {
+                    ClientError::from_runtime(
+                        "create blank installation",
+                        &RuntimeError::Product(e),
+                    )
+                })?
+            } else {
+                let repo = SqliteRepository::discover(&db_path)
+                    .map_err(|e| {
+                        ClientError::new(
+                            ClientErrorCode::StorageError,
+                            format!("discover existing db: {e:?}"),
+                        )
+                    })?
+                    .into_repository();
+                let mut host = Host::open_existing(
+                    repo,
+                    |store| {
+                        if objects_path.exists() {
+                            FileObjectRepository::open(&objects_path)
+                        } else {
+                            FileObjectRepository::create(&objects_path, store)
+                        }
+                    },
+                    &mut key_host,
+                    KeyHostInteraction::UserInitiated,
+                    &mut entropy,
+                )
+                .map_err(|e| {
+                    ClientError::from_runtime(
+                        "open existing installation",
+                        &RuntimeError::Product(e),
+                    )
+                })?;
+
+                if let Some(subj) = load_subject_hint(&dir)? {
+                    host.unlock(
+                        subj,
+                        &mut key_host,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime("unlock installation", &RuntimeError::Product(e))
+                    })?;
+                    host
+                } else {
+                    match host.unlock_enrollee_pairing(
+                        &mut key_host,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    ) {
+                        Ok(status) => {
+                            if status.phase == EnrolleePairingPhase::Enrolled {
+                                let _ = save_subject_hint(&dir, status.local_subject);
+                            }
+                            host
+                        }
+                        Err(ProductError::Host(HostError::Session(
+                            IntentError::UnknownPairingCeremony,
+                        ))) => {
+                            drop(host);
+                            let repo = SqliteRepository::discover(&db_path)
+                                .map_err(|e| {
+                                    ClientError::new(
+                                        ClientErrorCode::StorageError,
+                                        format!("discover existing db: {e:?}"),
+                                    )
+                                })?
+                                .into_repository();
+                            Host::open_blank_installation(
+                                repo,
+                                |store| {
+                                    if objects_path.exists() {
+                                        FileObjectRepository::open(&objects_path)
+                                    } else {
+                                        FileObjectRepository::create(&objects_path, store)
+                                    }
+                                },
+                                &mut key_host,
+                                KeyHostInteraction::UserInitiated,
+                                &mut entropy,
+                            )
+                            .map_err(|e| {
+                                ClientError::from_runtime(
+                                    "open blank installation",
+                                    &RuntimeError::Product(e),
+                                )
+                            })?
+                        }
+                        Err(e) => {
+                            return Err(ClientError::from_runtime(
+                                "unlock enrollee pairing",
+                                &RuntimeError::Product(e),
+                            ));
+                        }
+                    }
+                }
+            };
+            (host, endpoint)
+        };
+
+        #[cfg(target_arch = "wasm32")]
+        let _ = bind_addr;
+        #[cfg(target_arch = "wasm32")]
+        let lease = local_repository::wasm::open_namespace(&data_dir)
+            .await
+            .map_err(map_namespace_open_error)?;
+        #[cfg(target_arch = "wasm32")]
+        let directory = NodeDirectory::for_lease(&lease);
+        #[cfg(target_arch = "wasm32")]
+        let prepared = async {
+            if no_relay {
+                return Err(ClientError::invalid_input(
+                    "Web runtime requires relay connectivity",
+                ));
+            }
+            let existing = {
+                let repo = WebInstallationRepository::discover(&data_dir)
+                    .map_err(|e| ClientError::repository("discover storage", e))?;
+                repo.database_state()
+                    != replica_kernel::repository::InstallationDatabaseState::Absent
+            };
+            if !existing {
+                if !local_repository::wasm::is_empty_for_initialization(&directory.access)
+                    .map_err(|e| ClientError::repository("inspect storage for initialization", e))?
+                {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageCorrupt,
+                        format!(
+                            "cannot initialize blank storage for {data_dir}: repository contains existing or unrecognized data"
+                        ),
+                    ));
+                }
+                let namespace = data_dir.clone();
+                let key_host_state = directory
+                    .run_key_host(async move {
+                        inspect_client_key_host_for_initialization(&namespace)
+                            .await
+                            .map_err(|e| {
+                                ClientError::key_host("inspect key host for initialization", &e)
+                            })
+                    })
+                    .await?;
+                match key_host_state {
+                    KeyHostInitializationState::Empty
+                    | KeyHostInitializationState::PreparedWrappingKey => {}
+                    KeyHostInitializationState::StoreKeyEvidence => {
+                        return Err(ClientError::new(
+                            ClientErrorCode::StorageCorrupt,
+                            format!(
+                                "cannot create blank installation for {data_dir}: key host already contains store-key evidence"
+                            ),
+                        ));
+                    }
+                }
+            }
+            let mut entropy = OsEntropy::open()
+                .map_err(|e| ClientError::internal(format!("open entropy: {e}")))?;
+            let secret = load_or_create_endpoint_key(&data_dir, &mut entropy)?;
+            let builder = iroh::Endpoint::builder(presets::N0).secret_key(secret);
+            let endpoint = TransportEndpoint::bind(builder).await.map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::NetworkError,
+                    format!("bind transport endpoint: {e:?}"),
+                )
+            })?;
+
+            let namespace = data_dir.clone();
+            let key_file = key_file.clone();
+            let mut key_host = directory
+                .run_key_host(async move {
+                    open_client_key_host(&namespace, key_file.as_deref())
+                        .await
+                        .map_err(|e| ClientError::key_host("open key host", &e))
+                })
+                .await?;
+            let repo = WebInstallationRepository::discover(&data_dir)
+                .map_err(|e| ClientError::repository("discover storage", e))?;
+            let host = if !existing {
+                provision_web_startup(&lease, &directory, || {
+                    Host::create_blank_installation(
+                        repo,
+                        |store| {
+                            if WebObjectRepository::exists_in_namespace(&data_dir) {
+                                WebObjectRepository::open(&data_dir)
+                            } else {
+                                WebObjectRepository::create(&data_dir, store)
+                            }
+                        },
+                        &mut key_host,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime(
+                            "create blank installation",
+                            &RuntimeError::Product(e),
+                        )
+                    })
+                })
+                .await?
+            } else {
+                let mut host = Host::open_existing(
+                    repo,
+                    |store| {
+                        if WebObjectRepository::exists_in_namespace(&data_dir) {
+                            WebObjectRepository::open(&data_dir)
+                        } else {
+                            WebObjectRepository::create(&data_dir, store)
+                        }
+                    },
+                    &mut key_host,
+                    KeyHostInteraction::UserInitiated,
+                    &mut entropy,
+                )
+                .map_err(|e| {
+                    ClientError::from_runtime(
+                        "open existing installation",
+                        &RuntimeError::Product(e),
+                    )
+                })?;
+
+                let host = if let Some(subj) = load_subject_hint(&data_dir)? {
+                    host.unlock(
+                        subj,
+                        &mut key_host,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime("unlock installation", &RuntimeError::Product(e))
+                    })?;
+                    host
+                } else {
+                    match host.unlock_enrollee_pairing(
+                        &mut key_host,
+                        KeyHostInteraction::UserInitiated,
+                        &mut entropy,
+                    ) {
+                        Ok(status) => {
+                            if status.phase == EnrolleePairingPhase::Enrolled {
+                                let _ = save_subject_hint(&data_dir, status.local_subject);
+                            }
+                            host
+                        }
+                        Err(ProductError::Host(HostError::Session(
+                            IntentError::UnknownPairingCeremony,
+                        ))) => {
+                            drop(host);
+                            let repo = WebInstallationRepository::discover(&data_dir)
+                                .map_err(|e| ClientError::repository("discover storage", e))?;
+                            Host::open_blank_installation(
+                                repo,
+                                |store| {
+                                    if WebObjectRepository::exists_in_namespace(&data_dir) {
+                                        WebObjectRepository::open(&data_dir)
+                                    } else {
+                                        WebObjectRepository::create(&data_dir, store)
+                                    }
+                                },
+                                &mut key_host,
+                                KeyHostInteraction::UserInitiated,
+                                &mut entropy,
+                            )
+                            .map_err(|e| {
+                                ClientError::from_runtime(
+                                    "open blank installation",
+                                    &RuntimeError::Product(e),
+                                )
+                            })?
+                        }
+                        Err(e) => {
+                            return Err(ClientError::from_runtime(
+                                "unlock enrollee pairing",
+                                &RuntimeError::Product(e),
+                            ));
+                        }
+                    }
+                };
+                flush_if_web(&directory).await?;
+                host
+            };
+            Ok::<_, ClientError>((host, endpoint))
+        }
+        .await;
+        #[cfg(target_arch = "wasm32")]
+        let (host, endpoint) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => return finish_namespace(lease, Err(error)).await,
+        };
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let (host, endpoint) = host;
+        #[cfg(not(target_arch = "wasm32"))]
+        let directory = NodeDirectory {
+            name: data_dir.clone(),
+        };
+
+        #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))]
+        let mut cfg = RuntimeConfig::new(CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE);
+        #[cfg(target_arch = "wasm32")]
+        {
+            cfg.storage_namespace = Some(data_dir.clone());
+        }
+        // On Web, acquire the registry before spawning tasks. There is no
+        // cancellation point between spawning and transferring the lease.
+        #[cfg(target_arch = "wasm32")]
+        let mut guard = match nodes_map().lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                drop(host);
+                drop(endpoint);
+                return finish_namespace(
+                    lease,
+                    Err(ClientError::internal("node registry poisoned")),
+                )
+                .await;
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let handle = match RuntimeHandle::spawn(host, endpoint, cfg) {
+            Ok(handle) => handle,
+            Err(error) => {
+                drop(guard);
+                return finish_namespace(
+                    lease,
+                    Err(ClientError::from_runtime("spawn runtime", &error)),
+                )
+                .await;
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let handle = RuntimeHandle::spawn(host, endpoint, cfg)
+            .map_err(|e| ClientError::from_runtime("spawn runtime", &e))?;
+        let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut guard = nodes_map()
+            .lock()
+            .map_err(|_| ClientError::internal("node registry poisoned"))?;
+        guard.insert(
+            id,
+            NodeEntry {
+                data_dir: directory,
+                relay_enabled,
+                handle,
+                #[cfg(target_arch = "wasm32")]
+                lease: Some(lease),
+            },
+        );
+        Ok(id)
+    })
+    .await
+}
+
+async fn close_entry(
+    #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))] mut entry: NodeEntry,
+    #[cfg(target_arch = "wasm32")] closing: Result<NamespaceAccess, ClientError>,
+) -> Result<(), ClientError> {
+    entry.handle.shutdown().await;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        flush_if_web(&entry.data_dir).await
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let result = match closing {
+            Ok(access) => {
+                let lease = entry.lease.as_ref().expect("node owns namespace lease");
+                match lease.wait_for_operations().await {
+                    Ok(()) => {
+                        let mut directory = entry.data_dir.clone();
+                        directory.access = access;
+                        flush_if_web(&directory).await
+                    }
+                    Err(error) => Err(ClientError::repository("wait for storage", error)),
+                }
+            }
+            Err(error) => Err(error),
+        };
+        let lease = entry.lease.take().expect("node owns namespace lease");
+        finish_namespace(lease, result).await
+    }
+}
+
+pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let entry = {
+            let mut guard = nodes_map()
+                .lock()
+                .map_err(|_| ClientError::internal("node registry poisoned"))?;
+            guard.remove(&node_id)
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        #[cfg(target_arch = "wasm32")]
+        let closing = entry
+            .lease
+            .as_ref()
+            .expect("node owns namespace lease")
+            .begin_close()
+            .map_err(|error| ClientError::repository("close storage", error));
+        // Only a committed identity may become the reopen hint. Do not wait
+        // for a dirty view here: stop other handle clones before yielding.
+        let hint_result = if let Ok(status) = entry.handle.status()
+            && let Some(subj) = status.subject
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                save_subject_hint(Path::new(&entry.data_dir), subj).map(|_| ())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                save_subject_hint(&entry.data_dir, subj).map(|_| ())
+            }
+        } else {
+            Ok(())
+        };
+        entry.handle.begin_shutdown();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let result = close_entry(entry).await;
+            result.and(hint_result)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The namespace is reserved before the first await, including the
+            // interval after the repositories are dropped but before release.
+            // A cancelled caller must not abandon a live host or release its
+            // lock early. Dropping the join handle detaches this cleanup.
+            n0_future::task::spawn(async move {
+                let result = close_entry(entry, closing).await;
+                merge_cleanup(result, hint_result)
+            })
+            .await
+            .map_err(|error| ClientError::internal(format!("close task join error: {error}")))?
+        }
+    })
+    .await
+}
+
+pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let status = handle
+            .status_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("status", &e))?;
+        if let Some(subj) = status.subject {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = save_subject_hint(Path::new(&dir), subj);
+            #[cfg(target_arch = "wasm32")]
+            if save_subject_hint(&dir, subj).unwrap_or(false) {
+                flush_if_web_for_handle(&dir, &handle).await?;
+            }
+        }
+        let addrs = collect_endpoint_addrs(&handle, false).await;
+        Ok(NodeStatus {
+            node_id,
+            store_hex: hex::encode(status.store.as_bytes()),
+            lock_state: map_lock_state(status.lock_state),
+            user_hex: status.subject.map(|s| hex::encode(s.user.as_bytes())),
+            device_hex: status.subject.map(|s| hex::encode(s.device.as_bytes())),
+            endpoint_hex: hex::encode(handle.endpoint_id().as_bytes()),
+            addrs,
+        })
+    })
+    .await
+}
+
+pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let spaces = handle
+            .list_spaces_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("list spaces", &e))?;
+        Ok(spaces
+            .into_iter()
+            .map(|s| {
+                let name = s
+                    .names
+                    .first()
+                    .map(|n| n.name.as_str().to_owned())
+                    .unwrap_or_else(|| hex::encode(s.space.as_bytes()));
+                SpaceInfo {
+                    space_hex: hex::encode(s.space.as_bytes()),
+                    domain_hex: hex::encode(s.default_domain.as_bytes()),
+                    root_resource_hex: hex::encode(s.root_directory.as_bytes()),
+                    name,
+                    owner_hex: hex::encode(s.owner.as_bytes()),
+                    role: map_role(s.role),
+                    member_count: s.member_count as u64,
+                    crypto_ready: s.crypto_ready,
+                }
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let entry_name = EntryName::new(&name)
+            .map_err(|e| ClientError::invalid_input(format!("invalid space name: {e}")))?;
+        let op = OperationId::from_bytes(rand_32()?);
+        let space = SpaceId::from_bytes(rand_32()?);
+        let s = handle
+            .create_space(op, space, entry_name)
+            .map_err(|e| ClientError::from_runtime("create space", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(SpaceInfo {
+            space_hex: hex::encode(s.space.as_bytes()),
+            domain_hex: hex::encode(s.default_domain.as_bytes()),
+            root_resource_hex: hex::encode(s.root_directory.as_bytes()),
+            name,
+            owner_hex: hex::encode(s.owner.as_bytes()),
+            role: map_role(s.role),
+            member_count: s.member_count as u64,
+            crypto_ready: s.crypto_ready,
+        })
+    })
+    .await
+}
+
+pub async fn domain_members(
+    node_id: u64,
+    domain_hex: String,
+) -> Result<Vec<MemberInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domain")?);
+        let summary = handle
+            .domain_summary_committed(domain)
+            .await
+            .map_err(|e| ClientError::from_runtime("domain summary", &e))?;
+        Ok(summary
+            .members
+            .into_iter()
+            .map(|(user, role)| MemberInfo {
+                user_hex: hex::encode(user.as_bytes()),
+                role: map_role(role),
+                is_owner: user == summary.owner,
+            })
+            .collect())
+    })
+    .await
+}
+
+async fn list_directory_inner(
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    dir_ref: ResourceRef,
+) -> Result<Vec<DirectoryEntryInfo>, ClientError> {
+    let listing = handle
+        .list_directory_committed(dir_ref)
+        .await
+        .map_err(|e| ClientError::from_runtime("list directory", &e))?;
+    Ok(map_directory_listing(listing))
+}
+
+async fn create_directory_inner(
+    dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    parent: ResourceRef,
+    name: String,
+) -> Result<DirectoryEntryInfo, ClientError> {
+    let entry_name = EntryName::new(&name)
+        .map_err(|e| ClientError::invalid_input(format!("invalid folder name: {e}")))?;
+    let listing = handle
+        .list_directory_committed(parent)
+        .await
+        .map_err(|e| ClientError::from_runtime("list directory", &e))?;
+    if listing.entries.iter().any(|e| {
+        !e.is_removed()
+            && e.names
+                .iter()
+                .any(|n| n.name.as_str() == entry_name.as_str())
+    }) {
+        return Err(ClientError::already_exists(format!(
+            "an entry named '{}' already exists",
+            entry_name.as_str()
+        )));
+    }
+    let child = ResourceRef {
+        domain: parent.domain,
+        resource: ResourceId::from_bytes(rand_32()?),
+    };
+    let (entry_id, _, _) = handle
+        .create_mounted_directory(
+            OperationId::from_bytes(rand_32()?),
+            OperationId::from_bytes(rand_32()?),
+            parent,
+            entry_name,
+            child,
+        )
+        .map_err(|e| ClientError::from_runtime("create directory", &e))?;
+    flush_if_web_for_handle(dir, handle).await?;
+    Ok(DirectoryEntryInfo {
+        entry_hex: hex::encode(entry_id.as_bytes()),
+        name,
+        kind: EntryKind::Directory,
+        domain_hex: hex::encode(child.domain.as_bytes()),
+        resource_hex: hex::encode(child.resource.as_bytes()),
+    })
+}
+
+async fn rename_entry_inner(
+    dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    parent: ResourceRef,
+    entry_id: EntryId,
+    new_name: String,
+) -> Result<(), ClientError> {
+    let target_name = EntryName::new(&new_name)
+        .map_err(|e| ClientError::invalid_input(format!("invalid entry name: {e}")))?;
+    let listing = handle
+        .list_directory_committed(parent)
+        .await
+        .map_err(|e| ClientError::from_runtime("list directory", &e))?;
+    if find_live_entry_id(&listing, entry_id).is_none() {
+        return Err(ClientError::not_found("entry not found in directory"));
+    }
+    if listing.entries.iter().any(|e| {
+        !e.is_removed()
+            && e.id != entry_id
+            && e.names
+                .iter()
+                .any(|n| n.name.as_str() == target_name.as_str())
+    }) {
+        return Err(ClientError::already_exists(format!(
+            "an entry named '{}' already exists",
+            target_name.as_str()
+        )));
+    }
+    handle
+        .rename_directory_entry(
+            OperationId::from_bytes(rand_32()?),
+            parent,
+            entry_id,
+            target_name,
+        )
+        .map_err(|e| ClientError::from_runtime("rename entry", &e))?;
+    flush_if_web_for_handle(dir, handle).await?;
+    Ok(())
+}
+
+async fn remove_entry_inner(
+    dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    parent: ResourceRef,
+    entry_id: EntryId,
+) -> Result<(), ClientError> {
+    handle
+        .remove_directory_entry(OperationId::from_bytes(rand_32()?), parent, entry_id)
+        .map_err(|e| ClientError::from_runtime("remove entry", &e))?;
+    flush_if_web_for_handle(dir, handle).await?;
+    Ok(())
+}
+
+async fn save_file_inner(
+    dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    target: ResourceRef,
+    data: Vec<u8>,
+) -> Result<FileSaved, ClientError> {
+    let import = FileImportId::from_bytes(rand_32()?);
+    let history = handle
+        .list_file_history_committed(target)
+        .await
+        .map_err(|e| ClientError::from_runtime("inspect file history", &e))?;
+    let base = history
+        .current
+        .ok_or_else(|| ClientError::invalid_input("target is not a file with an active version"))?;
+    let receipt = with_web_object_prefetch(dir, handle, || {
+        handle.save_file(import, target, base, &data)
+    })
+    .await
+    .map_err(|e| ClientError::from_runtime("save file", &e))?;
+    flush_if_web_for_handle(dir, handle).await?;
+    Ok(FileSaved {
+        domain_hex: hex::encode(receipt.target.domain.as_bytes()),
+        resource_hex: hex::encode(receipt.target.resource.as_bytes()),
+        version_hex: hex::encode(receipt.version.fact_id().object_id().as_bytes()),
+        total_length: receipt.total_length,
+    })
+}
+
+async fn write_file_inner(
+    dir: &NodeDirectory,
+    handle: &RuntimeHandle<HostRepo, HostObjects>,
+    parent: ResourceRef,
+    name: String,
+    data: Vec<u8>,
+) -> Result<FileSaved, ClientError> {
+    let entry_name = EntryName::new(&name)
+        .map_err(|e| ClientError::invalid_input(format!("invalid file name: {e}")))?;
+    let listing = handle
+        .list_directory_committed(parent)
+        .await
+        .map_err(|e| ClientError::from_runtime("list directory", &e))?;
+
+    let matches: Vec<_> = listing
+        .entries
+        .into_iter()
+        .filter(|e| {
+            !e.is_removed()
+                && e.names
+                    .iter()
+                    .any(|n| n.name.as_str() == entry_name.as_str())
+        })
+        .collect();
+    if matches.len() > 1 {
+        return Err(ClientError::new(
+            ClientErrorCode::Conflict,
+            format!(
+                "multiple entries named '{}' exist; address by resource ref or rename first",
+                entry_name.as_str()
+            ),
+        ));
+    }
+    if let Some(existing) = matches.into_iter().next() {
+        return match existing.kind {
+            Some(ResourceKind::File) => save_file_inner(dir, handle, existing.target, data).await,
+            Some(ResourceKind::Directory) => Err(ClientError::already_exists(format!(
+                "a directory named '{}' already exists",
+                entry_name.as_str()
+            ))),
+            None => Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                format!("entry '{}' metadata is not yet synced", entry_name.as_str()),
+            )),
+        };
+    }
+
+    let import = FileImportId::from_bytes(rand_32()?);
+    let target = ResourceRef {
+        domain: parent.domain,
+        resource: ResourceId::from_bytes(rand_32()?),
+    };
+    let (receipt, _, _) = handle
+        .create_mounted_file(
+            import,
+            OperationId::from_bytes(rand_32()?),
+            parent,
+            entry_name,
+            target,
+            &data,
+        )
+        .map_err(|e| ClientError::from_runtime("create file", &e))?;
+    flush_if_web_for_handle(dir, handle).await?;
+    Ok(FileSaved {
+        domain_hex: hex::encode(receipt.target.domain.as_bytes()),
+        resource_hex: hex::encode(receipt.target.resource.as_bytes()),
+        version_hex: hex::encode(receipt.version.fact_id().object_id().as_bytes()),
+        total_length: receipt.total_length,
+    })
+}
+
+pub async fn list_directory_by_ref(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+) -> Result<Vec<DirectoryEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let dir_ref = parse_resource_ref(&domain_hex, &resource_hex)?;
+        list_directory_inner(&handle, dir_ref).await
+    })
+    .await
+}
+
+pub async fn list_directory(
+    node_id: u64,
+    space_hex: String,
+    path_segments: Vec<String>,
+) -> Result<Vec<DirectoryEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let dir_ref = resolve_directory(&handle, space, &path_segments).await?;
+        list_directory_inner(&handle, dir_ref).await
+    })
+    .await
+}
+
+pub async fn create_directory_in(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+    name: String,
+) -> Result<DirectoryEntryInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let parent = parse_resource_ref(&domain_hex, &resource_hex)?;
+        create_directory_inner(&dir, &handle, parent, name).await
+    })
+    .await
+}
+
+pub async fn create_directory(
+    node_id: u64,
+    space_hex: String,
+    parent_segments: Vec<String>,
+    name: String,
+) -> Result<DirectoryEntryInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parent = resolve_directory(&handle, space, &parent_segments).await?;
+        create_directory_inner(&dir, &handle, parent, name).await
+    })
+    .await
+}
+
+pub async fn rename_entry_in(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+    entry_hex: String,
+    new_name: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let parent = parse_resource_ref(&domain_hex, &resource_hex)?;
+        let entry_id = EntryId::from_bytes(parse_hex_32(&entry_hex, "entry")?);
+        rename_entry_inner(&dir, &handle, parent, entry_id, new_name).await
+    })
+    .await
+}
+
+pub async fn rename_entry(
+    node_id: u64,
+    space_hex: String,
+    parent_segments: Vec<String>,
+    entry_hex: String,
+    new_name: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parent = resolve_directory(&handle, space, &parent_segments).await?;
+        let entry_id = EntryId::from_bytes(parse_hex_32(&entry_hex, "entry")?);
+        rename_entry_inner(&dir, &handle, parent, entry_id, new_name).await
+    })
+    .await
+}
+
+pub async fn remove_entry_in(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+    entry_hex: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let parent = parse_resource_ref(&domain_hex, &resource_hex)?;
+        let entry_id = EntryId::from_bytes(parse_hex_32(&entry_hex, "entry")?);
+        remove_entry_inner(&dir, &handle, parent, entry_id).await
+    })
+    .await
+}
+
+pub async fn remove_entry(
+    node_id: u64,
+    space_hex: String,
+    parent_segments: Vec<String>,
+    entry_hex: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parent = resolve_directory(&handle, space, &parent_segments).await?;
+        let entry_id = EntryId::from_bytes(parse_hex_32(&entry_hex, "entry")?);
+        remove_entry_inner(&dir, &handle, parent, entry_id).await
+    })
+    .await
+}
+
+pub async fn write_file_in(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+    name: String,
+    data: Vec<u8>,
+) -> Result<FileSaved, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let parent = parse_resource_ref(&domain_hex, &resource_hex)?;
+        write_file_inner(&dir, &handle, parent, name, data).await
+    })
+    .await
+}
+
+pub async fn save_file_bytes(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+    data: Vec<u8>,
+) -> Result<FileSaved, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let target = parse_resource_ref(&domain_hex, &resource_hex)?;
+        save_file_inner(&dir, &handle, target, data).await
+    })
+    .await
+}
+
+pub async fn put_file_bytes(
+    node_id: u64,
+    space_hex: String,
+    parent_segments: Vec<String>,
+    name: String,
+    data: Vec<u8>,
+) -> Result<FileSaved, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parent = resolve_directory(&handle, space, &parent_segments).await?;
+        write_file_inner(&dir, &handle, parent, name, data).await
+    })
+    .await
+}
+
+pub async fn read_file_bytes(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+) -> Result<FileContent, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let target = parse_resource_ref(&domain_hex, &resource_hex)?;
+        let res = match with_web_object_prefetch(&dir, &handle, || handle.read_file(target)).await {
+            Ok(res) => res,
+            Err(err) => {
+                if is_missing_object(&err)
+                    && let Ok(history) = handle.list_file_history_committed(target).await
+                {
+                    let mut fallback = None;
+                    for v in history.versions.iter().rev() {
+                        if let Ok(read) = with_web_object_prefetch(&dir, &handle, || {
+                            handle.read_file_version(target, v.version)
+                        })
+                        .await
+                        {
+                            fallback = Some(read);
+                            break;
+                        }
+                    }
+                    match fallback {
+                        Some(res) => res,
+                        None => return Err(ClientError::from_runtime("read file", &err)),
+                    }
+                } else {
+                    return Err(ClientError::from_runtime("read file", &err));
+                }
+            }
+        };
+        Ok(FileContent {
+            domain_hex: hex::encode(res.target.domain.as_bytes()),
+            resource_hex: hex::encode(res.target.resource.as_bytes()),
+            version_hex: hex::encode(res.version.fact_id().object_id().as_bytes()),
+            total_length: res.total_length,
+            bytes: res.bytes,
+        })
+    })
+    .await
+}
+
+pub async fn file_history(
+    node_id: u64,
+    domain_hex: String,
+    resource_hex: String,
+) -> Result<Vec<FileVersionInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let target = parse_resource_ref(&domain_hex, &resource_hex)?;
+        let listing = handle
+            .list_file_history_committed(target)
+            .await
+            .map_err(|e| ClientError::from_runtime("list file history", &e))?;
+        Ok(listing
+            .versions
+            .into_iter()
+            .map(|v| FileVersionInfo {
+                version_hex: hex::encode(v.version.fact_id().object_id().as_bytes()),
+                author_user_hex: hex::encode(v.author.user.as_bytes()),
+                author_device_hex: hex::encode(v.author.device.as_bytes()),
+                total_length: v.total_length,
+                parent_count: v.parents.as_slice().len() as u64,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn create_pairing_offer(node_id: u64) -> Result<PairingOfferInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, relay_enabled, handle) = get_node(node_id)?;
+        let offer = handle
+            .create_pairing_offer()
+            .map_err(|e| ClientError::from_runtime("create pairing offer", &e))?;
+        let ceremony_hex = hex::encode(offer.ceremony.as_bytes());
+        let addrs = collect_endpoint_addrs(&handle, relay_enabled).await;
+        let bundle = PairingBundleV1 { offer, addrs };
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(PairingOfferInfo {
+            ceremony_hex,
+            bundle_hex: bundle.to_hex(),
+        })
+    })
+    .await
+}
+
+pub async fn enrollee_pairing_status(
+    node_id: u64,
+) -> Result<Option<EnrolleePairingInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let status = handle
+            .enrollee_pairing_status_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("enrollee pairing status", &e))?;
+        Ok(status.map(|s| EnrolleePairingInfo {
+            ceremony_hex: hex::encode(s.ceremony.as_bytes()),
+            phase: map_enrollee_phase(s.phase),
+            user_hex: hex::encode(s.local_subject.user.as_bytes()),
+            device_hex: hex::encode(s.local_subject.device.as_bytes()),
+        }))
+    })
+    .await
+}
+
+pub async fn reset_enrollee_pairing(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        handle
+            .reset_enrollee_pairing()
+            .await
+            .map_err(|e| ClientError::from_runtime("reset enrollee pairing", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn join_pairing(
+    node_id: u64,
+    bundle_hex: String,
+) -> Result<EnrolleePairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let bundle = PairingBundleV1::from_hex(&bundle_hex)
+            .map_err(|e| ClientError::invalid_input(format!("decode pairing bundle: {e:?}")))?;
+        let addrs = parse_transport_addrs(&bundle.addrs)?;
+        let status = handle
+            .join_pairing_transport(bundle.offer, addrs)
+            .await
+            .map_err(|e| ClientError::from_runtime("join pairing", &e))?;
+        if status.phase == EnrolleePairingPhase::Enrolled {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = save_subject_hint(Path::new(&dir), status.local_subject);
+            #[cfg(target_arch = "wasm32")]
+            let _ = save_subject_hint(&dir, status.local_subject);
+        }
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(EnrolleePairingInfo {
+            ceremony_hex: hex::encode(status.ceremony.as_bytes()),
+            phase: map_enrollee_phase(status.phase),
+            user_hex: hex::encode(status.local_subject.user.as_bytes()),
+            device_hex: hex::encode(status.local_subject.device.as_bytes()),
+        })
+    })
+    .await
+}
+
+pub async fn list_pairings(node_id: u64) -> Result<Vec<ApproverPairingInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        let list = handle
+            .list_approver_pairings_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("list pairings", &e))?;
+        Ok(list
+            .into_iter()
+            .map(|p| ApproverPairingInfo {
+                ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+                phase: map_approver_phase(p.phase),
+                verified: p.verified,
+                candidate_user_hex: p.candidate.map(|s| hex::encode(s.user.as_bytes())),
+                candidate_device_hex: p.candidate.map(|s| hex::encode(s.device.as_bytes())),
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn approve_pairing(
+    node_id: u64,
+    ceremony_hex: String,
+) -> Result<ApproverPairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let p = handle
+            .approve_pairing(ceremony)
+            .map_err(|e| ClientError::from_runtime("approve pairing", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(ApproverPairingInfo {
+            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+            phase: map_approver_phase(p.phase),
+            verified: p.verified,
+            candidate_user_hex: p.candidate.map(|s| hex::encode(s.user.as_bytes())),
+            candidate_device_hex: p.candidate.map(|s| hex::encode(s.device.as_bytes())),
+        })
+    })
+    .await
+}
+
+pub async fn reject_pairing(
+    node_id: u64,
+    ceremony_hex: String,
+) -> Result<ApproverPairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let p = handle
+            .reject_pairing(ceremony)
+            .map_err(|e| ClientError::from_runtime("reject pairing", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(ApproverPairingInfo {
+            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+            phase: map_approver_phase(p.phase),
+            verified: p.verified,
+            candidate_user_hex: p.candidate.map(|s| hex::encode(s.user.as_bytes())),
+            candidate_device_hex: p.candidate.map(|s| hex::encode(s.device.as_bytes())),
+        })
+    })
+    .await
+}
+
+pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        handle
+            .dismiss_pairing(ceremony)
+            .map_err(|e| ClientError::from_runtime("dismiss pairing", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn create_space_invitation(
+    node_id: u64,
+    space_hex: String,
+    role: MemberRole,
+    expected_user_hex: Option<String>,
+) -> Result<InvitationCreated, ClientError> {
+    run_on_runtime(async move {
+        let (dir, relay_enabled, handle) = get_node(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let parsed_role = role_into_kernel(role);
+        let expected_user = expected_user_hex
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| parse_hex_32(&s, "expected_user").map(UserId::from_bytes))
+            .transpose()?;
+        let invitation = handle
+            .create_space_invitation(space, parsed_role, true, expected_user)
+            .map_err(|e| ClientError::from_runtime("create invitation", &e))?;
+        let invitation_hex = hex::encode(invitation.invitation.as_bytes());
+        let domain_hex = hex::encode(invitation.domain.as_bytes());
+        let addrs = collect_endpoint_addrs(&handle, relay_enabled).await;
+        let bundle = InvitationBundleV1 { invitation, addrs };
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(InvitationCreated {
+            invitation_hex,
+            domain_hex,
+            bundle_hex: bundle.to_hex(),
+        })
+    })
+    .await
+}
+
+pub async fn claim_invitation(
+    node_id: u64,
+    bundle_hex: String,
+) -> Result<InvitationClaimed, ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        let bundle = InvitationBundleV1::from_hex(&bundle_hex)
+            .map_err(|e| ClientError::invalid_input(format!("decode invitation bundle: {e:?}")))?;
+        if bundle.invitation.space.is_none() {
+            return Err(ClientError::invalid_input(
+                "standalone domain invitations are not supported; use a space invitation",
+            ));
+        }
+        let addrs = parse_transport_addrs(&bundle.addrs)?;
+        let status = handle
+            .claim_invitation_transport(bundle.invitation, addrs)
+            .await
+            .map_err(|e| ClientError::from_runtime("claim invitation", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(InvitationClaimed {
+            invitation_hex: hex::encode(status.invitation.as_bytes()),
+            domain_hex: hex::encode(status.domain.as_bytes()),
+            phase: map_claimer_phase(status.phase),
+        })
+    })
+    .await
+}
+
+pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, _, handle) = get_node(node_id)?;
+        handle
+            .sync_now()
+            .map_err(|e| ClientError::from_runtime("trigger sync", &e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, handle) = get_node(node_id)?;
+        Ok(handle
+            .latest_committed_cursor()
+            .await
+            .map_err(|e| ClientError::from_runtime("latest cursor", &e))?
+            .0)
+    })
+    .await
+}
+
+pub fn subscribe_events(
+    node_id: u64,
+    cursor: u64,
+    mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
+) -> Result<(), ClientError> {
+    let (_, _, handle) = get_node(node_id)?;
+    let task_fut = async move {
+        let mut cur = RuntimeCursor(cursor);
+        loop {
+            match handle.wait_for_events(ObserveScope::All, cur).await {
+                Ok(ObservationBatch::Events {
+                    events,
+                    next_cursor,
+                }) => {
+                    cur = next_cursor;
+                    let batch = WatchBatch {
+                        events: events.iter().map(map_event).collect(),
+                        next_cursor: next_cursor.0,
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                Ok(ObservationBatch::Lagged { resumed_at, .. }) => {
+                    cur = resumed_at;
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        next_cursor: resumed_at.0,
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                Err(RuntimeError::Shutdown) => break,
+                Err(err) => {
+                    let _ = on_batch(WatchBatch {
+                        events: Vec::new(),
+                        next_cursor: cur.0,
+                        lagged: false,
+                        fault: Some(ClientError::from_runtime("event stream", &err)),
+                    });
+                    break;
+                }
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio_rt().spawn(task_fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(task_fut);
+    }
+    Ok(())
+}
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod web_tests;

@@ -1,0 +1,1098 @@
+use super::*;
+use local_repository::wasm::{
+    flush_namespace, get_meta, open_namespace, prefetch_objects, put_meta, reset_blank_namespace,
+};
+use peer_workflows::StoreKeyHost;
+use platform_keyhost::{delete_store_key_host, flush_store_key_host, open_store_key_host};
+use protocol_types::cipher::{CipherKind, ObjectNonce};
+use protocol_types::local::{EncryptedLocalRecordV1, RecordRevision};
+use protocol_types::{CanonicalSet, LocalRecordId, LocalStoreId};
+use replica_kernel::repository::{
+    ObjectRepository, RecordWrite, Repository, RepositoryError, RepositoryTransaction,
+};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Waker};
+use wasm_bindgen_test::wasm_bindgen_test;
+
+async fn require_browser_lease(namespace: &str) -> Option<NamespaceLease> {
+    let result = open_namespace(namespace).await;
+    if result
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.status() == RepositoryError::Unavailable)
+    {
+        assert!(
+            option_env!("WASM_BINDGEN_USE_BROWSER").is_none(),
+            "browser test requires IndexedDB and Web Locks"
+        );
+        return None;
+    }
+    Some(result.unwrap())
+}
+
+#[wasm_bindgen_test]
+async fn init_open_close_and_failed_open_use_the_same_owner() {
+    let namespace = "client-namespace-lifecycle-v1";
+    let Some(probe) = require_browser_lease(namespace).await else {
+        return;
+    };
+    // A valid transport key and an otherwise empty, prepared KEK must be
+    // reused, not cleared as a supposedly blank installation.
+    reset_blank_namespace(&probe.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    let endpoint = [0x42; 32];
+    put_meta(namespace, "endpoint.key", &endpoint).unwrap();
+    flush_namespace(namespace).await.unwrap();
+    open_store_key_host(namespace).await.unwrap();
+    assert_eq!(
+        inspect_client_key_host_for_initialization(namespace).await,
+        Ok(KeyHostInitializationState::PreparedWrappingKey)
+    );
+    probe.release().await.unwrap();
+
+    let init_card = prepare_recovery_card().unwrap();
+    let initialized = init_node(namespace.to_owned(), None, None, Some(init_card.card_bytes))
+        .await
+        .unwrap();
+    assert_eq!(initialized.user_hex, init_card.user_hex);
+    assert_eq!(
+        initialized.endpoint_hex,
+        hex::encode(iroh::SecretKey::from_bytes(&endpoint).public().as_bytes())
+    );
+    let probe = open_namespace(namespace).await.unwrap();
+    assert_eq!(
+        get_meta(namespace, "endpoint.key").unwrap(),
+        Some(endpoint.to_vec())
+    );
+    probe.release().await.unwrap();
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let status = node_status(node).await.unwrap();
+    assert_eq!(status.store_hex, initialized.store_hex);
+    assert_eq!(
+        status.user_hex.as_deref(),
+        Some(initialized.user_hex.as_str())
+    );
+    assert_eq!(
+        open_node(namespace.to_owned(), None, None, false)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::StorageBusy
+    );
+    assert_eq!(
+        init_node(
+            namespace.to_owned(),
+            None,
+            None,
+            Some(prepare_recovery_card().unwrap().card_bytes),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::StorageBusy
+    );
+    // Ownership wins even when a competing open's options are invalid;
+    // init_node rejects invalid recovery options before opening storage.
+    assert_eq!(
+        open_node(namespace.to_owned(), None, None, true)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::StorageBusy
+    );
+    assert_eq!(
+        init_node(namespace.to_owned(), None, Some("unused".into()), None)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::InvalidInput
+    );
+    close_node(node).await.unwrap();
+    assert_eq!(
+        open_node(namespace.to_owned(), None, None, true)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::InvalidInput
+    );
+    assert_eq!(
+        init_node(
+            namespace.to_owned(),
+            None,
+            None,
+            Some(prepare_recovery_card().unwrap().card_bytes),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::AlreadyExists
+    );
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    close_node(node).await.unwrap();
+
+    // Exercise the other safe branch: no KEK and no installation data.
+    let clean = "client-namespace-first-init-v1";
+    let lease = open_namespace(clean).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(clean).await.unwrap();
+    assert_eq!(
+        inspect_client_key_host_for_initialization(clean).await,
+        Ok(KeyHostInitializationState::Empty)
+    );
+    lease.release().await.unwrap();
+    let clean_card = prepare_recovery_card().unwrap();
+    let first = init_node(clean.to_owned(), None, None, Some(clean_card.card_bytes))
+        .await
+        .unwrap();
+    assert_eq!(first.user_hex, clean_card.user_hex);
+    let lease = open_namespace(clean).await.unwrap();
+    assert!(get_meta(clean, "subject.bin").unwrap().is_some());
+    assert_eq!(
+        inspect_client_key_host_for_initialization(clean).await,
+        Ok(KeyHostInitializationState::StoreKeyEvidence)
+    );
+    lease.release().await.unwrap();
+
+    // A fresh open takes the blank-provisioning branch before registering its
+    // runtime; both the installation and its original key must survive close.
+    let blank_open = "client-namespace-first-open-v1";
+    let lease = open_namespace(blank_open).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(blank_open).await.unwrap();
+    lease.release().await.unwrap();
+    let node = open_node(blank_open.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let status = node_status(node).await.unwrap();
+    close_node(node).await.unwrap();
+    let lease = open_namespace(blank_open).await.unwrap();
+    let store = {
+        let mut repo = WebInstallationRepository::discover(blank_open).unwrap();
+        repo.installation_id().unwrap().unwrap()
+    };
+    assert_eq!(hex::encode(store.as_bytes()), status.store_hex);
+    open_store_key_host(blank_open).await.unwrap();
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(blank_open);
+    assert_eq!(
+        key_host
+            .unseal(store, KeyHostInteraction::NonInteractive)
+            .unwrap()
+            .store_id(),
+        store
+    );
+    lease.release().await.unwrap();
+
+    // A failure after mounting but before binding a network endpoint must
+    // await cleanup without deleting the existing bytes or retaining the lock.
+    let broken = "client-namespace-open-error-v1";
+    let lease = open_namespace(broken).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    put_meta(broken, "endpoint.key", &[1]).unwrap();
+    flush_namespace(broken).await.unwrap();
+    lease.release().await.unwrap();
+    assert_eq!(
+        open_node(broken.to_owned(), None, None, false)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::StorageCorrupt
+    );
+    let lease = open_namespace(broken).await.unwrap();
+    assert_eq!(get_meta(broken, "endpoint.key").unwrap(), Some(vec![1]));
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn init_preserves_an_installation_and_ciphertext_without_a_subject_hint() {
+    let namespace = "client-init-existing-no-hint-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    let endpoint = [0x31; 32];
+    put_meta(namespace, "endpoint.key", &endpoint).unwrap();
+
+    open_store_key_host(namespace).await.unwrap();
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let mut entropy = OsEntropy::open().unwrap();
+    let card = prepare_recovery_card().unwrap();
+    let mut recovery =
+        HandoverRecoveryMaterialHost::from_confirmed_bytes(Zeroizing::new(card.card_bytes))
+            .unwrap();
+    let setup = RecoverySetupRequest {
+        target: recovery.target(),
+        operation: recovery.operation(),
+        profile: recovery.profile(),
+    };
+    let endpoint_id =
+        EndpointId::from_bytes(*iroh::SecretKey::from_bytes(&endpoint).public().as_bytes());
+    let host = Host::create_installation(
+        WebInstallationRepository::discover(namespace).unwrap(),
+        |store| WebObjectRepository::create(namespace, store),
+        &mut key_host,
+        &mut recovery,
+        setup,
+        endpoint_id,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    let status = host.status();
+    let store = status.store;
+    let subject = status.subject.unwrap();
+    assert_eq!(hex::encode(subject.user.as_bytes()), card.user_hex);
+    drop(host);
+    flush_store_key_host(namespace).await.unwrap();
+
+    let record_id = LocalRecordId::from_bytes([0x24; 32]);
+    let record = EncryptedLocalRecordV1 {
+        nonce: ObjectNonce::from_bytes([0x25; 24]),
+        ciphertext: vec![0x26; 24],
+    };
+    let sealed = protocol_crypto::seal_object(
+        AccessDomainId::from_bytes([0x27; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(Vec::new()),
+        b"existing ciphertext",
+        &mut entropy,
+    )
+    .unwrap();
+    let object_id;
+    {
+        let mut repo = WebInstallationRepository::discover(namespace).unwrap();
+        repo.prepare_database().unwrap();
+        repo.commit(&RepositoryTransaction {
+            require_empty: false,
+            writes: vec![RecordWrite {
+                key: record_id,
+                expected: None,
+                value: record.clone(),
+            }],
+        })
+        .unwrap();
+        let mut objects = WebObjectRepository::open(namespace).unwrap();
+        object_id = objects.publish(&sealed.object).unwrap();
+    }
+    flush_namespace(namespace).await.unwrap();
+    let meta_keys = [
+        "endpoint.key",
+        "installation",
+        "bootstrap.intent",
+        "bootstrap.plan",
+        "bootstrap.complete",
+        "db_prepared",
+        "object_store_id",
+        "subject.bin",
+    ];
+    let before = meta_keys.map(|key| get_meta(namespace, key).unwrap());
+    assert_eq!(before.last(), Some(&None));
+    lease.release().await.unwrap();
+
+    let error = init_node(
+        namespace.to_owned(),
+        None,
+        None,
+        Some(prepare_recovery_card().unwrap().card_bytes),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ClientErrorCode::AlreadyExists);
+    assert!(error.message.contains("existing or unrecognized"));
+
+    let lease = open_namespace(namespace).await.unwrap();
+    assert_eq!(
+        before,
+        meta_keys.map(|key| get_meta(namespace, key).unwrap())
+    );
+    open_store_key_host(namespace).await.unwrap();
+    let mut reopened = Host::open_existing(
+        WebInstallationRepository::discover(namespace).unwrap(),
+        |_| WebObjectRepository::open(namespace),
+        &mut key_host,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(
+            subject,
+            &mut key_host,
+            KeyHostInteraction::UserInitiated,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(reopened.status().store, store);
+    assert_eq!(reopened.status().subject, Some(subject));
+    drop(reopened);
+    {
+        let mut repo = WebInstallationRepository::discover(namespace).unwrap();
+        assert_eq!(repo.installation_id().unwrap(), Some(store));
+        repo.prepare_database().unwrap();
+        let loaded = repo.read(record_id).unwrap().unwrap();
+        assert_eq!(loaded.revision, RecordRevision::FIRST);
+        assert_eq!(loaded.value, record);
+    }
+    prefetch_objects(namespace, &[object_id]).await.unwrap();
+    let objects = WebObjectRepository::open(namespace).unwrap();
+    let object = objects.read(object_id).unwrap().unwrap();
+    assert_eq!(object, sealed.object);
+    let binding = protocol_crypto::ObjectBinding {
+        object_id,
+        domain_id: object.header.domain_id,
+        kind: object.header.kind,
+        plaintext_length: object.header.plaintext_length,
+    };
+    assert_eq!(
+        protocol_crypto::open_object(&object, binding, &sealed.key)
+            .unwrap()
+            .as_bytes(),
+        b"existing ciphertext"
+    );
+    drop(objects);
+    assert_eq!(
+        inspect_client_key_host_for_initialization(namespace).await,
+        Ok(KeyHostInitializationState::StoreKeyEvidence)
+    );
+    lease.release().await.unwrap();
+
+    // A completed blank device is an installation too, not a clean namespace.
+    let blank = "client-init-existing-blank-device-v1";
+    let lease = open_namespace(blank).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(blank).await.unwrap();
+    open_store_key_host(blank).await.unwrap();
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(blank);
+    let host = Host::create_blank_installation(
+        WebInstallationRepository::discover(blank).unwrap(),
+        |store| WebObjectRepository::create(blank, store),
+        &mut key_host,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    let store = host.status().store;
+    assert!(host.status().subject.is_none());
+    drop(host);
+    flush_store_key_host(blank).await.unwrap();
+    flush_namespace(blank).await.unwrap();
+    assert_eq!(get_meta(blank, "subject.bin").unwrap(), None);
+    lease.release().await.unwrap();
+    assert_eq!(
+        init_node(
+            blank.to_owned(),
+            None,
+            None,
+            Some(prepare_recovery_card().unwrap().card_bytes),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::AlreadyExists
+    );
+    let lease = open_namespace(blank).await.unwrap();
+    open_store_key_host(blank).await.unwrap();
+    let host = Host::open_existing(
+        WebInstallationRepository::discover(blank).unwrap(),
+        |_| WebObjectRepository::open(blank),
+        &mut key_host,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.status().store, store);
+    assert!(host.status().subject.is_none());
+    drop(host);
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn init_rejects_key_only_and_unknown_or_damaged_preparation() {
+    let namespace = "client-init-key-only-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    let endpoint = [0x51; 32];
+    put_meta(namespace, "endpoint.key", &endpoint).unwrap();
+    flush_namespace(namespace).await.unwrap();
+    open_store_key_host(namespace).await.unwrap();
+    let store = LocalStoreId::from_bytes([0x52; 32]);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    key_host
+        .provision(
+            store,
+            KeyHostInteraction::UserInitiated,
+            &mut OsEntropy::open().unwrap(),
+        )
+        .unwrap();
+    flush_store_key_host(namespace).await.unwrap();
+    lease.release().await.unwrap();
+
+    let error = init_node(
+        namespace.to_owned(),
+        None,
+        None,
+        Some(prepare_recovery_card().unwrap().card_bytes),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ClientErrorCode::AlreadyExists);
+    assert!(error.message.contains("key host"));
+    let lease = open_namespace(namespace).await.unwrap();
+    assert_eq!(
+        get_meta(namespace, "endpoint.key").unwrap(),
+        Some(endpoint.to_vec())
+    );
+    assert_eq!(get_meta(namespace, "installation").unwrap(), None);
+    assert_eq!(get_meta(namespace, "subject.bin").unwrap(), None);
+    open_store_key_host(namespace).await.unwrap();
+    assert_eq!(
+        key_host
+            .unseal(store, KeyHostInteraction::NonInteractive)
+            .unwrap()
+            .store_id(),
+        store
+    );
+    lease.release().await.unwrap();
+
+    let namespace = "client-init-unknown-preparation-v1";
+    let mut lease = open_namespace(namespace).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    for key in ["bootstrap.intent", "legacy.opaque"] {
+        reset_blank_namespace(&lease.access()).await.unwrap();
+        put_meta(namespace, "endpoint.key", &endpoint).unwrap();
+        put_meta(namespace, key, b"preserve unknown evidence").unwrap();
+        flush_namespace(namespace).await.unwrap();
+        lease.release().await.unwrap();
+        let error = init_node(
+            namespace.to_owned(),
+            None,
+            None,
+            Some(prepare_recovery_card().unwrap().card_bytes),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ClientErrorCode::AlreadyExists);
+        lease = open_namespace(namespace).await.unwrap();
+        assert_eq!(
+            get_meta(namespace, key).unwrap(),
+            Some(b"preserve unknown evidence".to_vec())
+        );
+    }
+
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    put_meta(namespace, "endpoint.key", &[1, 2, 3]).unwrap();
+    flush_namespace(namespace).await.unwrap();
+    lease.release().await.unwrap();
+    let error = init_node(
+        namespace.to_owned(),
+        None,
+        None,
+        Some(prepare_recovery_card().unwrap().card_bytes),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ClientErrorCode::StorageCorrupt);
+    let lease = open_namespace(namespace).await.unwrap();
+    assert_eq!(
+        get_meta(namespace, "endpoint.key").unwrap(),
+        Some(vec![1, 2, 3])
+    );
+    lease.release().await.unwrap();
+}
+
+async fn prepare_startup_fixture(namespace: &str) -> Option<NamespaceLease> {
+    let lease = require_browser_lease(namespace).await?;
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    open_store_key_host(namespace).await.unwrap();
+    Some(lease)
+}
+
+#[wasm_bindgen_test]
+async fn startup_publication_orders_real_key_commit_and_discards_rejected_creation() {
+    let namespace = "client-startup-publication-success-v1";
+    let Some(lease) = prepare_startup_fixture(namespace).await else {
+        return;
+    };
+    let directory = NodeDirectory::for_lease(&lease);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let mut entropy = OsEntropy::open().unwrap();
+    let (sealed, wait_sealed) = tokio::sync::oneshot::channel();
+    let (proceed, wait_proceed) = tokio::sync::oneshot::channel();
+    let mut operation = Box::pin(coordinate_web_startup(
+        &lease,
+        &directory,
+        || {
+            let host = Host::create_blank_installation(
+                WebInstallationRepository::discover(namespace).unwrap(),
+                |store| WebObjectRepository::create(namespace, store),
+                &mut key_host,
+                KeyHostInteraction::UserInitiated,
+                &mut entropy,
+            )
+            .map_err(|error| {
+                ClientError::from_runtime(
+                    "create blank installation",
+                    &RuntimeError::Product(error),
+                )
+            })?;
+            Ok(host.status().store)
+        },
+        async move {
+            flush_client_key_host(namespace)
+                .await
+                .map_err(|error| ClientError::key_host("flush key host", &error))?;
+            let _ = sealed.send(());
+            wait_proceed
+                .await
+                .map_err(|_| ClientError::internal("test key-host release dropped"))?;
+            Ok(())
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    // The real strict key-host transaction has completed, but the same lease
+    // has not yet returned its result to the startup coordinator.
+    wait_sealed.await.unwrap();
+    assert!(get_meta(namespace, "installation").unwrap().is_some());
+    assert_eq!(flush_namespace(namespace).await, Err(RepositoryError::Busy));
+    proceed.send(()).unwrap();
+    let store = operation.await.unwrap();
+    lease.release().await.unwrap();
+
+    let lease = open_namespace(namespace).await.unwrap();
+    open_store_key_host(namespace).await.unwrap(); // reloads the durable key
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let host = Host::open_existing(
+        WebInstallationRepository::discover(namespace).unwrap(),
+        |_| WebObjectRepository::open(namespace),
+        &mut key_host,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.status().store, store);
+    drop(host);
+    lease.release().await.unwrap();
+
+    // Reject the key-host operation after a complete init-style draft,
+    // including the subject hint and encrypted identity records.
+    let namespace = "client-startup-publication-rejected-v1";
+    let lease = prepare_startup_fixture(namespace).await.unwrap();
+    let directory = NodeDirectory::for_lease(&lease);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let created_store = Arc::new(Mutex::new(None));
+    let captured_store = Arc::clone(&created_store);
+    let expected = ClientError::new(
+        ClientErrorCode::KeyHostUnavailable,
+        "injected key-host rejection",
+    );
+    let rejected = expected.clone();
+    let (started, wait_started) = tokio::sync::oneshot::channel();
+    let (proceed, wait_proceed) = tokio::sync::oneshot::channel();
+    let mut operation = Box::pin(coordinate_web_startup(
+        &lease,
+        &directory,
+        || {
+            let prepared = prepare_recovery_card().unwrap();
+            let mut recovery = HandoverRecoveryMaterialHost::from_confirmed_bytes(Zeroizing::new(
+                prepared.card_bytes,
+            ))
+            .unwrap();
+            let setup = RecoverySetupRequest {
+                target: recovery.target(),
+                operation: recovery.operation(),
+                profile: recovery.profile(),
+            };
+            let host = Host::create_installation(
+                WebInstallationRepository::discover(namespace).unwrap(),
+                |store| WebObjectRepository::create(namespace, store),
+                &mut key_host,
+                &mut recovery,
+                setup,
+                EndpointId::from_bytes([0x62; 32]),
+                KeyHostInteraction::UserInitiated,
+                &mut entropy,
+            )
+            .map_err(|error| {
+                ClientError::from_runtime("create installation", &RuntimeError::Product(error))
+            })?;
+            let status = host.status();
+            *captured_store.lock().unwrap() = Some(status.store);
+            save_subject_hint(namespace, status.subject.unwrap())?;
+            Ok(status.store)
+        },
+        async move {
+            let _ = started.send(());
+            let _ = wait_proceed.await;
+            Err(rejected)
+        },
+    ));
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    wait_started.await.unwrap();
+    let store = created_store.lock().unwrap().unwrap();
+    assert!(get_meta(namespace, "installation").unwrap().is_some());
+    assert!(get_meta(namespace, "subject.bin").unwrap().is_some());
+    assert_eq!(flush_namespace(namespace).await, Err(RepositoryError::Busy));
+    proceed.send(()).unwrap();
+    assert_eq!(operation.await, Err(expected.clone()));
+    assert_eq!(directory.key_host_failure(), Err(expected));
+    assert_eq!(
+        directory.access.check(),
+        Err(RepositoryError::OutcomeUnknown)
+    );
+    lease.release().await.unwrap();
+
+    let lease = open_namespace(namespace).await.unwrap();
+    assert!(local_repository::wasm::is_empty_for_initialization(&lease.access()).unwrap());
+    assert_eq!(get_meta(namespace, "installation").unwrap(), None);
+    assert_eq!(get_meta(namespace, "subject.bin").unwrap(), None);
+    open_store_key_host(namespace).await.unwrap(); // discard the unsealed draft
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    assert_eq!(
+        key_host
+            .unseal(store, KeyHostInteraction::NonInteractive)
+            .err(),
+        Some(peer_workflows::KeyHostError::UnknownKey)
+    );
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn cancelled_startup_waits_for_key_host_and_preserves_key_only_evidence() {
+    let namespace = "client-startup-publication-cancelled-v1";
+    let Some(lease) = prepare_startup_fixture(namespace).await else {
+        return;
+    };
+    let directory = NodeDirectory::for_lease(&lease);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let mut entropy = OsEntropy::open().unwrap();
+    let created_store = Arc::new(Mutex::new(None));
+    let captured_store = Arc::clone(&created_store);
+    let (started, wait_started) = tokio::sync::oneshot::channel();
+    let (proceed, wait_proceed) = tokio::sync::oneshot::channel();
+    let mut operation = Box::pin(coordinate_web_startup(
+        &lease,
+        &directory,
+        || {
+            let host = Host::create_blank_installation(
+                WebInstallationRepository::discover(namespace).unwrap(),
+                |store| WebObjectRepository::create(namespace, store),
+                &mut key_host,
+                KeyHostInteraction::UserInitiated,
+                &mut entropy,
+            )
+            .map_err(|error| {
+                ClientError::from_runtime(
+                    "create blank installation",
+                    &RuntimeError::Product(error),
+                )
+            })?;
+            let store = host.status().store;
+            *captured_store.lock().unwrap() = Some(store);
+            Ok(store)
+        },
+        async move {
+            let _ = started.send(());
+            wait_proceed
+                .await
+                .map_err(|_| ClientError::internal("test key-host release dropped"))?;
+            flush_client_key_host(namespace)
+                .await
+                .map_err(|error| ClientError::key_host("flush key host", &error))
+        },
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    wait_started.await.unwrap();
+    let store = created_store.lock().unwrap().unwrap();
+    assert_eq!(flush_namespace(namespace).await, Err(RepositoryError::Busy));
+    drop(operation);
+    assert_eq!(
+        directory.access.check(),
+        Err(RepositoryError::OutcomeUnknown)
+    );
+
+    let mut release = Box::pin(lease.release());
+    assert!(release.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        open_namespace(namespace)
+            .await
+            .err()
+            .map(|error| error.status()),
+        Some(RepositoryError::Busy)
+    );
+    proceed.send(()).unwrap();
+    release.await.unwrap();
+
+    let lease = open_namespace(namespace).await.unwrap();
+    assert!(local_repository::wasm::is_empty_for_initialization(&lease.access()).unwrap());
+    assert_eq!(get_meta(namespace, "installation").unwrap(), None);
+    open_store_key_host(namespace).await.unwrap(); // prove this key was sealed
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    assert_eq!(
+        key_host
+            .unseal(store, KeyHostInteraction::NonInteractive)
+            .unwrap()
+            .store_id(),
+        store
+    );
+    lease.release().await.unwrap();
+    assert_eq!(
+        init_node(
+            namespace.to_owned(),
+            None,
+            None,
+            Some(prepare_recovery_card().unwrap().card_bytes),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::AlreadyExists
+    );
+
+    // Cancel again after the real key-host commit, while the repository's
+    // already-started publication is still awaiting its IndexedDB terminal.
+    let namespace = "client-startup-publication-cancelled-repo-v1";
+    let lease = prepare_startup_fixture(namespace).await.unwrap();
+    let directory = NodeDirectory::for_lease(&lease);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    let created_store = Arc::new(Mutex::new(None));
+    let captured_store = Arc::clone(&created_store);
+    let (sealed, wait_sealed) = tokio::sync::oneshot::channel();
+    let mut operation = Box::pin(coordinate_web_startup(
+        &lease,
+        &directory,
+        || {
+            let host = Host::create_blank_installation(
+                WebInstallationRepository::discover(namespace).unwrap(),
+                |store| WebObjectRepository::create(namespace, store),
+                &mut key_host,
+                KeyHostInteraction::UserInitiated,
+                &mut entropy,
+            )
+            .map_err(|error| {
+                ClientError::from_runtime(
+                    "create blank installation",
+                    &RuntimeError::Product(error),
+                )
+            })?;
+            let store = host.status().store;
+            *captured_store.lock().unwrap() = Some(store);
+            Ok(store)
+        },
+        async move {
+            flush_client_key_host(namespace)
+                .await
+                .map_err(|error| ClientError::key_host("flush key host", &error))?;
+            let _ = sealed.send(());
+            Ok(())
+        },
+    ));
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    wait_sealed.await.unwrap();
+    let store = created_store.lock().unwrap().unwrap();
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    let (yielded, wait_yielded) = tokio::sync::oneshot::channel();
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = yielded.send(());
+    });
+    wait_yielded.await.unwrap();
+    drop(operation);
+    assert_eq!(
+        directory.access.check(),
+        Err(RepositoryError::OutcomeUnknown)
+    );
+    lease.release().await.unwrap();
+
+    let lease = open_namespace(namespace).await.unwrap();
+    assert!(local_repository::wasm::is_empty_for_initialization(&lease.access()).unwrap());
+    assert_eq!(get_meta(namespace, "installation").unwrap(), None);
+    open_store_key_host(namespace).await.unwrap();
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(namespace);
+    assert_eq!(
+        key_host
+            .unseal(store, KeyHostInteraction::NonInteractive)
+            .unwrap()
+            .store_id(),
+        store
+    );
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn cancelled_key_host_work_finishes_before_release_without_replay() {
+    let combined = map_namespace_open_error(NamespaceOpenError {
+        cause: RepositoryError::Corrupt,
+        cleanup: Some(RepositoryError::OutcomeUnknown),
+    });
+    assert_eq!(combined.code, ClientErrorCode::StorageError);
+    assert!(combined.message.contains("Corrupt"));
+    assert!(combined.message.contains("OutcomeUnknown"));
+
+    let namespace = "client-key-host-cancellation-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    let directory = NodeDirectory::for_lease(&lease);
+    let failure = ClientError::new(ClientErrorCode::StorageCorrupt, "key host outcome unknown");
+    let reported = failure.clone();
+    let (started, wait_started) = tokio::sync::oneshot::channel();
+    let (finish, wait_finish) = tokio::sync::oneshot::channel();
+    let mut operation = Box::pin(directory.run_key_host(async move {
+        let _ = started.send(());
+        let _ = wait_finish.await;
+        Err::<(), _>(reported)
+    }));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(operation.as_mut().poll(&mut cx).is_pending());
+    wait_started.await.unwrap();
+    drop(operation);
+
+    let replayed = Arc::new(AtomicBool::new(false));
+    let replayed_by_task = Arc::clone(&replayed);
+    let mut queued = Box::pin(directory.run_key_host(async move {
+        replayed_by_task.store(true, Ordering::SeqCst);
+        Ok(())
+    }));
+    assert!(queued.as_mut().poll(&mut cx).is_pending());
+    drop(queued);
+
+    let closing = lease.begin_close().unwrap();
+    let mut wait = Box::pin(lease.wait_for_operations());
+    assert!(wait.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        open_namespace(namespace)
+            .await
+            .err()
+            .map(|error| error.status()),
+        Some(RepositoryError::Busy)
+    );
+    finish.send(()).unwrap();
+    wait.await.unwrap();
+    assert!(!replayed.load(Ordering::SeqCst));
+    assert_eq!(directory.key_host_failure(), Err(failure.clone()));
+    let mut closing_directory = directory.clone();
+    closing_directory.access = closing;
+    assert_eq!(flush_if_web(&closing_directory).await, Err(failure));
+    lease.release().await.unwrap();
+    let lease = open_namespace(namespace).await.unwrap();
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn preconfirmed_handover_open_key_only_guard_and_typed_fault_events() {
+    let namespace = "client-handover-open-guard-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    lease.release().await.unwrap();
+
+    // 1. prepare_recovery_card() must not create IndexedDB/keyhost state.
+    let prepared = prepare_recovery_card().unwrap();
+    assert!(!prepared.card_bytes.is_empty());
+
+    // 2. init_node rejects missing, file-out, both, and invalid cards BEFORE
+    // acquiring the namespace lock (so even while another lease holds it, it
+    // returns InvalidInput rather than StorageBusy and touches nothing).
+    let lease = open_namespace(namespace).await.unwrap();
+    assert_eq!(
+        init_node(namespace.to_owned(), None, None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::InvalidInput
+    );
+    assert_eq!(
+        init_node(namespace.to_owned(), None, Some("unused".into()), None)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::InvalidInput
+    );
+    assert_eq!(
+        init_node(
+            namespace.to_owned(),
+            None,
+            Some("unused".into()),
+            Some(prepared.card_bytes.clone()),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::InvalidInput
+    );
+    assert_eq!(
+        init_node(
+            namespace.to_owned(),
+            None,
+            None,
+            Some(b"not-a-valid-card".to_vec()),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ClientErrorCode::InvalidInput
+    );
+    assert!(local_repository::wasm::is_empty_for_initialization(&lease.access()).unwrap());
+    assert_eq!(get_meta(namespace, "endpoint.key").unwrap(), None);
+    assert_eq!(
+        inspect_client_key_host_for_initialization(namespace).await,
+        Ok(KeyHostInitializationState::Empty)
+    );
+    lease.release().await.unwrap();
+
+    // 3. Confirmed handover card commits matching user_hex.
+    let initialized = init_node(namespace.to_owned(), None, None, Some(prepared.card_bytes))
+        .await
+        .unwrap();
+    assert_eq!(initialized.user_hex, prepared.user_hex);
+
+    // 4. open_node on an Absent repo with existing key-only StoreKeyEvidence
+    // fails closed with StorageCorrupt and preserves the sealed key intact.
+    let key_only_ns = "client-open-key-only-guard-v1";
+    let lease = open_namespace(key_only_ns).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(key_only_ns).await.unwrap();
+    open_store_key_host(key_only_ns).await.unwrap();
+    let orphan_store = LocalStoreId::from_bytes([0x77; 32]);
+    let mut key_host = platform_keyhost::WebStoreKeyHost::open(key_only_ns);
+    key_host
+        .provision(
+            orphan_store,
+            KeyHostInteraction::UserInitiated,
+            &mut OsEntropy::open().unwrap(),
+        )
+        .unwrap();
+    flush_store_key_host(key_only_ns).await.unwrap();
+    lease.release().await.unwrap();
+
+    let open_err = open_node(key_only_ns.to_owned(), None, None, false)
+        .await
+        .unwrap_err();
+    assert_eq!(open_err.code, ClientErrorCode::StorageCorrupt);
+    let lease = open_namespace(key_only_ns).await.unwrap();
+    assert!(local_repository::wasm::is_empty_for_initialization(&lease.access()).unwrap());
+    assert_eq!(get_meta(key_only_ns, "endpoint.key").unwrap(), None);
+    assert_eq!(get_meta(key_only_ns, "installation").unwrap(), None);
+    open_store_key_host(key_only_ns).await.unwrap();
+    assert_eq!(
+        key_host
+            .unseal(orphan_store, KeyHostInteraction::NonInteractive)
+            .unwrap()
+            .store_id(),
+        orphan_store
+    );
+    lease.release().await.unwrap();
+
+    // 5. subscribe_events delivers a typed WatchBatch fault when a mounted
+    // runtime suffers a storage/keyhost flush failure.
+    let fault_ns = "client-watch-batch-fault-v1";
+    let lease = open_namespace(fault_ns).await.unwrap();
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(fault_ns).await.unwrap();
+    lease.release().await.unwrap();
+
+    let node = open_node(fault_ns.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let cursor = latest_cursor(node).await.unwrap();
+    let (fault_tx, fault_rx) = tokio::sync::oneshot::channel();
+    let fault_slot = Arc::new(Mutex::new(Some(fault_tx)));
+    subscribe_events(node, cursor, move |batch| {
+        if let Some(fault) = batch.fault
+            && let Some(tx) = fault_slot.lock().unwrap().take()
+        {
+            let _ = tx.send(fault);
+            return false;
+        }
+        true
+    })
+    .unwrap();
+
+    let (dir, _, handle) = get_node(node).unwrap();
+    let injected = ClientError::new(
+        ClientErrorCode::KeyHostUnavailable,
+        "injected key-host flush fault",
+    );
+    let _ = dir
+        .run_key_host(async move { Err::<(), _>(injected) })
+        .await;
+    let flush_err = flush_if_web_for_handle(&dir, &handle).await.unwrap_err();
+    assert_eq!(flush_err.code, ClientErrorCode::KeyHostUnavailable);
+
+    let batch_fault = fault_rx.await.unwrap();
+    assert_eq!(batch_fault.code, ClientErrorCode::StorageError);
+    let _ = close_node(node).await;
+    let lease = open_namespace(fault_ns).await.unwrap();
+    lease.release().await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn live_blank_node_reopens_and_initializes_user_identity() {
+    let namespace = "client-blank-reopen-and-init-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    lease.release().await.unwrap();
+
+    // Opening an empty namespace creates a committed blank installation.
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let initial_status = node_status(node).await.unwrap();
+    assert!(initial_status.user_hex.is_none());
+    close_node(node).await.unwrap();
+
+    // Reloading before identity creation or pairing safely reopens the blank installation.
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let reopened_status = node_status(node).await.unwrap();
+    assert_eq!(reopened_status.store_hex, initial_status.store_hex);
+    assert!(reopened_status.user_hex.is_none());
+
+    // Initializing an identity on the live blank node persists subject.bin and blocks re-init.
+    let card = prepare_recovery_card().unwrap();
+    let initialized = initialize_node_identity(node, card.card_bytes)
+        .await
+        .unwrap();
+    assert_eq!(initialized.store_hex, initial_status.store_hex);
+    assert_eq!(initialized.user_hex, card.user_hex);
+    assert_eq!(
+        node_status(node).await.unwrap().user_hex.as_deref(),
+        Some(card.user_hex.as_str())
+    );
+    assert_eq!(
+        initialize_node_identity(node, prepare_recovery_card().unwrap().card_bytes)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::AlreadyExists
+    );
+    close_node(node).await.unwrap();
+
+    // Reopening after close unlocks the persisted user identity cleanly.
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    let unlocked_status = node_status(node).await.unwrap();
+    assert_eq!(unlocked_status.store_hex, initial_status.store_hex);
+    assert_eq!(
+        unlocked_status.user_hex.as_deref(),
+        Some(card.user_hex.as_str())
+    );
+    close_node(node).await.unwrap();
+}

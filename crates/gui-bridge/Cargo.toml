@@ -1,0 +1,27 @@
+[package]
+name = "gui-bridge"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+client-core.workspace = true
+flutter_rust_bridge.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+platform-keyhost.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)'] }
+
+[lints.clippy]
+all = "warn"

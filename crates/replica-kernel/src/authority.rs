@@ -1,0 +1,1370 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
+use protocol_crypto::{
+    DeviceSigner, DeviceSigningPurpose, RecoverySigner, RecoverySigningPurpose, SigningDomain,
+    verify_ed25519_signature,
+};
+use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use protocol_types::control::ControlScope;
+use protocol_types::envelope::DomainIndexCommitment;
+use protocol_types::seal::HistorySeal;
+use protocol_types::{
+    AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
+    ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
+};
+
+use crate::control::{ControlAction, next};
+use crate::files::ValidatedSeal;
+use crate::identity::VerifiedDevice;
+use crate::journal::{Entry, Journal};
+use crate::keys::{
+    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution, PhaseKeySource,
+    PhaseSecretBinding,
+};
+use crate::{
+    Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
+    Subject,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    Owner,
+    Manager { editors: bool, viewers: bool },
+    Editor,
+    Viewer,
+}
+
+impl Role {
+    pub fn can_edit(self) -> bool {
+        self != Self::Viewer
+    }
+    fn can_host(self) -> bool {
+        matches!(self, Self::Owner | Self::Manager { .. })
+    }
+
+    pub fn can_manage(self, target: Self) -> bool {
+        match (self, target) {
+            (Self::Owner, _) => true,
+            (Self::Manager { editors, .. }, Self::Editor) => editors,
+            (Self::Manager { viewers, .. }, Self::Viewer) => viewers,
+            _ => false,
+        }
+    }
+
+    fn intersect(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Viewer, _) | (_, Self::Viewer) => Self::Viewer,
+            (Self::Editor, _) | (_, Self::Editor) => Self::Editor,
+            (
+                Self::Manager {
+                    editors: a,
+                    viewers: b,
+                },
+                Self::Manager {
+                    editors: c,
+                    viewers: d,
+                },
+            ) => Self::Manager {
+                editors: a && c,
+                viewers: b && d,
+            },
+            (role, Self::Owner) | (Self::Owner, role) => role,
+        }
+    }
+}
+
+impl WireValue for Role {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Owner => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::Manager { editors, viewers } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                encoder.boolean(*editors);
+                encoder.boolean(*viewers);
+            }
+            Self::Editor => {
+                encoder.array(1);
+                encoder.unsigned(2);
+            }
+            Self::Viewer => {
+                encoder.array(1);
+                encoder.unsigned(3);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, decoder.unsigned()?) {
+            (1, 0) => Ok(Self::Owner),
+            (3, 1) => Ok(Self::Manager {
+                editors: decoder.boolean()?,
+                viewers: decoder.boolean()?,
+            }),
+            (1, 2) => Ok(Self::Editor),
+            (1, 3) => Ok(Self::Viewer),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DomainChange {
+    Seal,
+    /// Also rotates after device changes without inventing a membership change.
+    RotateSecret {
+        distribution: Box<KeyDistribution>,
+    },
+    GrantHistory {
+        grant: Box<HistoryKeyGrant>,
+    },
+    SetMember {
+        user: UserId,
+        role: Option<Role>,
+    },
+    Handoff {
+        manager: Appointment,
+        host: DeviceRef,
+    },
+    TransferOwnership {
+        to: UserId,
+        manager: Appointment,
+        host: DeviceRef,
+    },
+}
+
+impl DomainChange {
+    pub fn next_host(&self) -> Option<DeviceRef> {
+        match self {
+            Self::Handoff { host, .. } | Self::TransferOwnership { host, .. } => Some(*host),
+            _ => None,
+        }
+    }
+}
+
+impl WireValue for DomainChange {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Seal => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::RotateSecret { distribution } => {
+                encoder.array(2);
+                encoder.unsigned(4);
+                distribution.encode(encoder);
+            }
+            Self::GrantHistory { grant } => {
+                encoder.array(2);
+                encoder.unsigned(5);
+                grant.encode(encoder);
+            }
+            Self::SetMember { user, role } => {
+                encoder.array(3);
+                encoder.unsigned(1);
+                user.encode(encoder);
+                match role {
+                    Some(role) => role.encode(encoder),
+                    None => encoder.null(),
+                }
+            }
+            Self::Handoff { manager, host } => {
+                encoder.array(3);
+                encoder.unsigned(2);
+                manager.encode(encoder);
+                host.encode(encoder);
+            }
+            Self::TransferOwnership { to, manager, host } => {
+                encoder.array(4);
+                encoder.unsigned(3);
+                to.encode(encoder);
+                manager.encode(encoder);
+                host.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let fields = decoder.array_len()?;
+        match (fields, decoder.unsigned()?) {
+            (1, 0) => Ok(Self::Seal),
+            (3, 1) => Ok(Self::SetMember {
+                user: UserId::decode(decoder)?,
+                role: decoder.optional()?,
+            }),
+            (3, 2) => Ok(Self::Handoff {
+                manager: Appointment::decode(decoder)?,
+                host: DeviceRef::decode(decoder)?,
+            }),
+            (4, 3) => Ok(Self::TransferOwnership {
+                to: UserId::decode(decoder)?,
+                manager: Appointment::decode(decoder)?,
+                host: DeviceRef::decode(decoder)?,
+            }),
+            (2, 4) => Ok(Self::RotateSecret {
+                distribution: Box::new(KeyDistribution::decode(decoder)?),
+            }),
+            (2, 5) => Ok(Self::GrantHistory {
+                grant: Box::new(HistoryKeyGrant::decode(decoder)?),
+            }),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainProposal {
+    pub change: DomainChange,
+    /// Additions only. There is deliberately no replacement or removal field.
+    pub seal: HistorySeal,
+}
+
+impl ControlAction for DomainProposal {
+    type Predecessor = DomainControlId;
+    fn predecessor_object_id(id: DomainControlId) -> ObjectId {
+        id.object_id()
+    }
+}
+
+impl WireValue for DomainProposal {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        self.change.encode(encoder);
+        self.seal.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            change: DomainChange::decode(decoder)?,
+            seal: HistorySeal::decode(decoder)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainGenesis {
+    pub domain: AccessDomainId,
+    pub owner: DeviceRef,
+    pub manager: Appointment,
+    pub host: DeviceRef,
+    pub index_commitment: DomainIndexCommitment,
+    pub nonce: IntentNonce,
+    pub signature: Ed25519Signature,
+}
+
+impl DomainGenesis {
+    pub fn sign(
+        domain: AccessDomainId,
+        owner: DeviceRef,
+        manager: Appointment,
+        host: DeviceRef,
+        index_commitment: DomainIndexCommitment,
+        nonce: IntentNonce,
+        signer: &impl DeviceSigner,
+    ) -> Result<Self, RuleError> {
+        if signer.device_id() != owner.subject.device {
+            return Err(RuleError::WrongSubject);
+        }
+        let mut genesis = Self {
+            domain,
+            owner,
+            manager,
+            host,
+            index_commitment,
+            nonce,
+            signature: Ed25519Signature::from_bytes([0; 64]),
+        };
+        genesis.signature =
+            signer.sign_device(DeviceSigningPurpose::DomainRequest, &genesis.body_bytes())?;
+        Ok(genesis)
+    }
+
+    fn body_bytes(&self) -> Vec<u8> {
+        let mut encoder = Encoder::default();
+        encoder.array(7);
+        SchemaVersion.encode(&mut encoder);
+        self.domain.encode(&mut encoder);
+        self.owner.encode(&mut encoder);
+        self.manager.encode(&mut encoder);
+        self.host.encode(&mut encoder);
+        self.index_commitment.encode(&mut encoder);
+        self.nonce.encode(&mut encoder);
+        encoder.into_bytes()
+    }
+
+    pub fn id(&self) -> DomainControlId {
+        DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+
+    pub fn user_control_dependencies(&self) -> [(UserId, UserControlId); 2] {
+        [
+            (self.owner.subject.user, self.owner.control),
+            (self.host.subject.user, self.host.control),
+        ]
+    }
+}
+
+impl ControlRecord<DomainProposal> {
+    /// Identity controls explicitly referenced by this signed domain control,
+    /// in intake dependency order. Callers may deduplicate repeated pairs.
+    pub fn user_control_dependencies(&self) -> Vec<(UserId, UserControlId)> {
+        let request = &self.request.body;
+        let mut required = vec![
+            (request.requester.subject.user, request.requester.control),
+            (self.host.subject.user, self.host.control),
+        ];
+        if let Some(host) = request.action.change.next_host() {
+            required.push((host.subject.user, host.control));
+        }
+        match &request.action.change {
+            DomainChange::RotateSecret { distribution } => {
+                required.extend(distribution.plan.identities.iter().map(|(&u, &c)| (u, c)));
+            }
+            DomainChange::GrantHistory { grant } => {
+                required.extend(
+                    grant
+                        .plan
+                        .recipients
+                        .identities
+                        .iter()
+                        .map(|(&u, &c)| (u, c)),
+                );
+            }
+            DomainChange::Seal
+            | DomainChange::SetMember { .. }
+            | DomainChange::Handoff { .. }
+            | DomainChange::TransferOwnership { .. } => {}
+        }
+        required
+    }
+}
+
+impl WireValue for DomainGenesis {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(7)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            domain: AccessDomainId::decode(&mut body)?,
+            owner: DeviceRef::decode(&mut body)?,
+            manager: Appointment::decode(&mut body)?,
+            host: DeviceRef::decode(&mut body)?,
+            index_commitment: DomainIndexCommitment::decode(&mut body)?,
+            nonce: IntentNonce::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainRecovery {
+    pub domain: AccessDomainId,
+    pub owner: UserId,
+    pub parents: CanonicalSet<DomainControlId>,
+    pub selected: DomainControlId,
+    pub manager: Appointment,
+    pub host: DeviceRef,
+    pub nonce: IntentNonce,
+    pub signature: Ed25519Signature,
+}
+
+impl DomainRecovery {
+    pub fn sign(mut body: Self, signer: &impl RecoverySigner) -> Result<Self, RuleError> {
+        if body.owner != signer.user_id() {
+            return Err(RuleError::WrongSubject);
+        }
+        body.signature =
+            signer.sign_recovery(RecoverySigningPurpose::RecoverDomain, &body.body_bytes())?;
+        Ok(body)
+    }
+
+    fn body_bytes(&self) -> Vec<u8> {
+        let mut encoder = Encoder::default();
+        encoder.array(8);
+        SchemaVersion.encode(&mut encoder);
+        self.domain.encode(&mut encoder);
+        self.owner.encode(&mut encoder);
+        self.parents.encode(&mut encoder);
+        self.selected.encode(&mut encoder);
+        self.manager.encode(&mut encoder);
+        self.host.encode(&mut encoder);
+        self.nonce.encode(&mut encoder);
+        encoder.into_bytes()
+    }
+
+    pub fn id(&self) -> DomainControlId {
+        DomainControlId::from_object_id(ObjectId::for_stored_object(&self.to_canonical_bytes()))
+    }
+
+    pub fn user_control_dependencies(&self) -> [(UserId, UserControlId); 1] {
+        [(self.host.subject.user, self.host.control)]
+    }
+}
+
+impl WireValue for DomainRecovery {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.body_bytes());
+        self.signature.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let mut body = Decoder::new(decoder.bytes()?);
+        body.array(8)?;
+        SchemaVersion::decode(&mut body)?;
+        let value = Self {
+            domain: AccessDomainId::decode(&mut body)?,
+            owner: UserId::decode(&mut body)?,
+            parents: CanonicalSet::decode(&mut body)?,
+            selected: DomainControlId::decode(&mut body)?,
+            manager: Appointment::decode(&mut body)?,
+            host: DeviceRef::decode(&mut body)?,
+            nonce: IntentNonce::decode(&mut body)?,
+            signature: Ed25519Signature::decode(decoder)?,
+        };
+        body.finish()?;
+        Ok(value)
+    }
+}
+
+#[derive(Clone)]
+struct DomainMember {
+    role: Role,
+    // Shared only across uninterrupted membership. The introducing control's
+    // validated seal opens this latch; removal and re-addition create a new one.
+    admitted: Arc<OnceLock<()>>,
+}
+
+#[derive(Clone)]
+struct DomainState {
+    members: BTreeMap<UserId, DomainMember>,
+    manager: Appointment,
+    management_keys: BTreeSet<ManagementKeyId>,
+    phase: u64,
+    phase_policies: BTreeSet<DomainControlId>,
+    keys: Option<Arc<PhaseKeySource>>,
+}
+
+/// Exact policy evidence for historical validation, not current service access.
+pub struct WriterAuthorization {
+    pub(crate) domain: AccessDomainId,
+    pub(crate) policy: DomainControlId,
+    pub(crate) phase: u64,
+    pub(crate) device: DeviceRef,
+}
+
+pub struct Authority {
+    domain: AccessDomainId,
+    index: DomainIndexBinding,
+    journal: Journal<DomainState>,
+    domain_control: crate::lifetime::Lifetime,
+    participants: BTreeSet<UserId>,
+    pending: BTreeMap<ObjectId, ControlRecord<DomainProposal>>,
+    non_empty_seals: BTreeSet<DomainControlId>,
+    selected_history: history::SelectedHistory,
+    history_grants: BTreeMap<DomainControlId, Arc<HistoryGrantSource>>,
+    // Derived from completed grants on the selected branch, never persisted or
+    // accepted independently of their original signed control evidence.
+    history_readers: BTreeSet<(ObjectId, UserId)>,
+    confirmations: seals::Confirmations,
+    management_suspended: bool,
+}
+
+/// A unique, live control projection, not completed metadata or key readiness.
+pub(crate) struct QualifiedDomainHead<'a> {
+    domain: AccessDomainId,
+    control: DomainControlId,
+    state: &'a DomainState,
+}
+
+impl<'a> QualifiedDomainHead<'a> {
+    pub(crate) fn control(&self) -> DomainControlId {
+        self.control
+    }
+
+    pub(crate) fn resource_scope(&self, resource: ResourceId) -> ResourceSealValidationScope<'a> {
+        ResourceSealValidationScope {
+            domain: self.domain,
+            resource,
+            phase: self.state.phase,
+            policies: &self.state.phase_policies,
+        }
+    }
+}
+
+impl Authority {
+    pub fn initialize(
+        genesis: &DomainGenesis,
+        owner: &VerifiedDevice,
+        host: &VerifiedDevice,
+    ) -> Result<Self, RuleError> {
+        if genesis.owner != owner.reference()
+            || genesis.host != host.reference()
+            || genesis.manager.host != host.reference().subject
+            || genesis.owner.subject.user != genesis.host.subject.user
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        genesis
+            .manager
+            .verify(ControlScope::Domain(genesis.domain), 0)?;
+        verify_ed25519_signature(
+            genesis.owner.subject.device.as_bytes(),
+            SigningDomain::DomainRequest,
+            &genesis.body_bytes(),
+            &genesis.signature,
+        )?;
+        let state = DomainState {
+            members: BTreeMap::from([(
+                genesis.owner.subject.user,
+                DomainMember {
+                    role: Role::Owner,
+                    admitted: Arc::new(OnceLock::from(())),
+                },
+            )]),
+            manager: genesis.manager.clone(),
+            management_keys: BTreeSet::from([genesis.manager.public_key]),
+            phase: 0,
+            phase_policies: BTreeSet::from([genesis.id()]),
+            keys: None,
+        };
+        Ok(Self {
+            domain: genesis.domain,
+            index: DomainIndexBinding {
+                domain: genesis.domain,
+                genesis: genesis.id(),
+                commitment: genesis.index_commitment,
+            },
+            journal: Journal::new(genesis.id().object_id(), state),
+            domain_control: crate::lifetime::Lifetime::default(),
+            participants: BTreeSet::from([genesis.owner.subject.user]),
+            pending: BTreeMap::new(),
+            non_empty_seals: BTreeSet::new(),
+            selected_history: history::SelectedHistory::new(genesis.id()),
+            history_grants: BTreeMap::new(),
+            history_readers: BTreeSet::new(),
+            confirmations: seals::Confirmations::default(),
+            management_suspended: false,
+        })
+    }
+
+    pub fn domain(&self) -> AccessDomainId {
+        self.domain
+    }
+    pub fn domain_index_binding(&self) -> &DomainIndexBinding {
+        &self.index
+    }
+    pub fn generation(&self) -> u64 {
+        self.journal.generation()
+    }
+    pub(crate) fn revision(&self) -> &crate::lifetime::Revision {
+        self.journal.revision()
+    }
+    pub(crate) fn control_revision(&self) -> &crate::lifetime::Revision {
+        self.domain_control.revision()
+    }
+    pub(crate) fn management_suspended(&self) -> bool {
+        self.management_suspended
+    }
+    pub(crate) fn clear_management_suspension_for_anchored_import(&mut self) {
+        self.management_suspended = false;
+    }
+    pub(crate) fn has_non_empty_seal(&self, id: DomainControlId) -> bool {
+        self.non_empty_seals.contains(&id)
+    }
+    pub fn has_control(&self, id: DomainControlId) -> bool {
+        self.journal.contains(id.object_id())
+    }
+    /// Users ever introduced by genesis or a committed/pending member grant.
+    /// Retained even after removal so historical authors remain verifiable.
+    pub fn has_participant(&self, user: UserId) -> bool {
+        self.participants.contains(&user)
+    }
+    pub fn is_control_ready(&self, id: DomainControlId) -> Result<bool, RuleError> {
+        Ok(self.journal.get(id.object_id())?.ready)
+    }
+
+    /// Ready controls need no further seal settlement, regardless of their
+    /// original commitment. Closed or unknown controls cannot be planned.
+    pub fn is_seal_empty(&self, id: DomainControlId) -> Result<bool, RuleError> {
+        if self
+            .journal
+            .get(id.object_id())
+            .is_ok_and(|entry| entry.ready)
+        {
+            return Ok(true);
+        }
+        self.pending(id).ok_or(RuleError::ClosedPhase)?;
+        Ok(!self.non_empty_seals.contains(&id))
+    }
+
+    /// Unique live head, including a head whose metadata seal is pending.
+    pub fn qualified_control(&self) -> Result<DomainControlId, RuleError> {
+        Ok(self.qualified_head()?.control())
+    }
+    /// Includes retained fork branches; not necessarily the current seal basis.
+    pub fn is_confirmed(&self, id: FactId) -> bool {
+        self.confirmations.contains(id)
+    }
+    pub(crate) fn management_hosts(&self) -> BTreeSet<Subject> {
+        let mut hosts = BTreeSet::new();
+        for head in self.journal.heads() {
+            let entry = self.journal.get(*head).unwrap();
+            hosts.insert(entry.state.manager.host);
+        }
+        for record in self.pending.values() {
+            hosts.insert(record.host.subject);
+            hosts.extend(
+                record
+                    .request
+                    .body
+                    .action
+                    .change
+                    .next_host()
+                    .map(|h| h.subject),
+            );
+        }
+        hosts
+    }
+    pub(crate) fn suspend_management(&mut self) -> Result<(), RuleError> {
+        if !self.management_suspended {
+            self.management_suspended = true;
+            self.journal.invalidate()?;
+        }
+        Ok(())
+    }
+    fn require_management(&self) -> Result<(), RuleError> {
+        if self.management_suspended {
+            Err(RuleError::ManagementHostUnavailable)
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) fn scope_users(&self) -> BTreeSet<UserId> {
+        let mut users = BTreeSet::new();
+        for head in self.journal.heads() {
+            let entry = self.journal.get(*head).unwrap();
+            users.extend(entry.state.members.keys());
+        }
+        // Only removal drops a branch member. Its pending record retains that
+        // dependency without rescanning every predecessor's complete member map.
+        for record in self.pending.values() {
+            if let DomainChange::SetMember { user, role: None } = &record.request.body.action.change
+            {
+                users.insert(*user);
+            }
+        }
+        users
+    }
+    pub fn status(&self) -> ControlStatus {
+        self.journal.status()
+    }
+    pub fn heads(&self) -> CanonicalSet<DomainControlId> {
+        CanonicalSet::new(
+            self.journal
+                .heads()
+                .iter()
+                .copied()
+                .map(DomainControlId::from_object_id)
+                .collect(),
+        )
+    }
+    pub fn current_control(&self) -> Result<DomainControlId, RuleError> {
+        Ok(DomainControlId::from_object_id(self.journal.current()?.0))
+    }
+    pub fn manager(&self) -> Result<&Appointment, RuleError> {
+        self.require_management()?;
+        Ok(&self.journal.current()?.1.manager)
+    }
+    pub fn current_phase(&self) -> Result<u64, RuleError> {
+        Ok(self.journal.current()?.1.phase)
+    }
+
+    pub fn qualified_phase(&self) -> Result<u64, RuleError> {
+        Ok(self.qualified_head()?.state.phase)
+    }
+
+    pub fn can_read(&self, user: UserId) -> Result<(), RuleError> {
+        self.qualified_head()?
+            .state
+            .members
+            .get(&user)
+            .filter(|member| member.admitted.get().is_some())
+            .map(|_| ())
+            .ok_or(RuleError::NotAuthorized)
+    }
+
+    pub(crate) fn qualified_head(&self) -> Result<QualifiedDomainHead<'_>, RuleError> {
+        self.require_management()?;
+        if self.status() == ControlStatus::Fork {
+            return Err(RuleError::ControlFork);
+        }
+        let id = *self.journal.heads().first().unwrap();
+        Ok(QualifiedDomainHead {
+            domain: self.domain,
+            control: DomainControlId::from_object_id(id),
+            state: &self.journal.get(id)?.state,
+        })
+    }
+
+    pub fn can_edit(&self, user: UserId) -> Result<(), RuleError> {
+        self.require_management()?;
+        if self
+            .journal
+            .current()?
+            .1
+            .members
+            .get(&user)
+            .is_some_and(|member| member.role.can_edit())
+        {
+            Ok(())
+        } else {
+            Err(RuleError::NotAuthorized)
+        }
+    }
+
+    pub fn members(&self) -> Result<Vec<UserId>, RuleError> {
+        Ok(self.journal.current()?.1.members.keys().copied().collect())
+    }
+
+    pub fn has_non_empty_seals(&self) -> bool {
+        !self.non_empty_seals.is_empty()
+    }
+
+    pub fn member_roles(&self) -> Result<BTreeMap<UserId, Role>, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .members
+            .iter()
+            .filter(|(_, member)| member.admitted.get().is_some())
+            .map(|(user, member)| (*user, member.role))
+            .collect())
+    }
+
+    pub fn owner(&self) -> Result<UserId, RuleError> {
+        let head = self.qualified_head()?;
+        head.state
+            .members
+            .iter()
+            .find_map(|(user, member)| (member.role == Role::Owner).then_some(*user))
+            .ok_or(RuleError::NotAuthorized)
+    }
+
+    /// Public control projection for checking signed recipient evidence only.
+    /// It does not establish membership, a seal basis or secret access.
+    pub(crate) fn control_members_at(&self, id: DomainControlId) -> Result<Vec<UserId>, RuleError> {
+        let entry = self.control_entry(id.object_id())?;
+        Ok(entry.state.members.keys().copied().collect())
+    }
+
+    /// Public material for a current signed recipient, without completing the
+    /// head's metadata or admitting a proposed member. Output uses key_source.
+    pub(crate) fn material_key_source(
+        &self,
+        user: UserId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        let head = self.qualified_head()?;
+        if !head.state.members.contains_key(&user) {
+            return Err(RuleError::NotAuthorized);
+        }
+        head.state.keys.as_ref().ok_or(RuleError::WaitingKeys)
+    }
+
+    /// Explicit selected-ancestor evidence, not historical output authority.
+    pub(crate) fn material_key_source_at(
+        &self,
+        user: UserId,
+        policy: DomainControlId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        let head = self.qualified_head()?;
+        if !head.state.members.contains_key(&user)
+            || !self.selected_history.contains(head.control, policy)
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        let source = self
+            .control_entry(policy.object_id())?
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)?;
+        if source
+            .distribution
+            .plan
+            .identities
+            .keys()
+            .any(|user| !head.state.members.contains_key(user))
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(source)
+    }
+
+    pub(crate) fn key_source(&self) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        self.require_management()?;
+        self.journal
+            .current()?
+            .1
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)
+    }
+
+    pub(crate) fn historical_phase_secret_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<&PhaseSecretBinding, RuleError> {
+        let entry = self.journal.get(policy.object_id())?;
+        if !entry.ready {
+            return Err(RuleError::WaitingSeal);
+        }
+        self.control_phase_secret_source(policy)
+    }
+
+    pub(crate) fn control_phase_secret_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<&PhaseSecretBinding, RuleError> {
+        let entry = self.control_entry(policy.object_id())?;
+        Ok(entry
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)?
+            .binding())
+    }
+
+    /// Past author qualification from signed control evidence, not admission
+    /// of that policy's metadata or current membership of the author.
+    pub fn historical_writer(
+        &self,
+        policy: DomainControlId,
+        device: &VerifiedDevice,
+    ) -> Result<WriterAuthorization, RuleError> {
+        let entry = self.control_entry(policy.object_id())?;
+        if !entry
+            .state
+            .members
+            .get(&device.reference().subject.user)
+            .is_some_and(|member| member.role.can_edit())
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(WriterAuthorization {
+            domain: self.domain,
+            policy,
+            phase: entry.state.phase,
+            device: device.reference(),
+        })
+    }
+
+    /// Validate policy and install its deny barrier before content is available.
+    pub fn observe(
+        &mut self,
+        record: &ControlRecord<DomainProposal>,
+        requester: &VerifiedDevice,
+        host: &VerifiedDevice,
+        next_host: Option<&VerifiedDevice>,
+    ) -> Result<DomainControlId, RuleError> {
+        let id = record.object_id();
+        if self.journal.contains(id) {
+            return Ok(DomainControlId::from_object_id(id));
+        }
+        let request = &record.request.body;
+        let previous = self.control_predecessor(request)?;
+        record.verify(&previous.state.manager)?;
+        let mut state = self.control_state(request, record.host, requester, host, next_host)?;
+        if state.phase != previous.state.phase {
+            state.phase_policies.clear();
+        }
+        state
+            .phase_policies
+            .insert(DomainControlId::from_object_id(id));
+        let selected = self.selected_history.successor(request.predecessor)?;
+        self.journal.insert(
+            id,
+            BTreeSet::from([request.predecessor_id()]),
+            state,
+            false,
+            false,
+        )?;
+        self.domain_control = crate::lifetime::Lifetime::default();
+        if let DomainChange::SetMember {
+            user,
+            role: Some(_),
+        } = &request.action.change
+        {
+            self.participants.insert(*user);
+        }
+        self.pending.insert(id, record.clone());
+        let control = DomainControlId::from_object_id(id);
+        if !request.action.seal.is_empty(self.domain) {
+            self.non_empty_seals.insert(control);
+        }
+        self.selected_history.insert(control, selected);
+        if let DomainChange::GrantHistory { grant } = &request.action.change {
+            self.history_grants
+                .insert(control, Arc::new(HistoryGrantSource::new(*grant.clone())));
+        }
+        Ok(control)
+    }
+
+    pub(crate) fn is_admitted_member_at(
+        &self,
+        settled_policy: DomainControlId,
+        user: UserId,
+    ) -> Result<bool, RuleError> {
+        let entry = self.journal.get(settled_policy.object_id())?;
+        Ok(entry.ready
+            && entry
+                .state
+                .members
+                .get(&user)
+                .is_some_and(|member| member.admitted.get().is_some()))
+    }
+
+    pub(crate) fn has_member_at(
+        &self,
+        policy: DomainControlId,
+        user: UserId,
+    ) -> Result<bool, RuleError> {
+        Ok(self
+            .control_entry(policy.object_id())?
+            .state
+            .members
+            .contains_key(&user))
+    }
+
+    pub(crate) fn validation_scope_at(
+        &self,
+        policy: DomainControlId,
+        resource: ResourceId,
+    ) -> Result<ResourceSealValidationScope<'_>, RuleError> {
+        let state = &self.control_entry(policy.object_id())?.state;
+        Ok(ResourceSealValidationScope {
+            domain: self.domain,
+            resource,
+            phase: state.phase,
+            policies: &state.phase_policies,
+        })
+    }
+
+    /// Settle one historical control in an isolated single-resource verification
+    /// Authority. Callers on the selected chain must still independently verify
+    /// every non-empty resource seal leaf and record its confirmations.
+    pub(crate) fn settle_historical_control_for_recovery(
+        &mut self,
+        id: DomainControlId,
+    ) -> Result<(), RuleError> {
+        if let Some(record) = self.pending.remove(&id.object_id()) {
+            self.journal.mark_ready(id.object_id())?;
+            if let DomainChange::SetMember {
+                user,
+                role: Some(_),
+            } = &record.request.body.action.change
+            {
+                let member = &self.journal.get(id.object_id())?.state.members[user];
+                member.admitted.get_or_init(|| ());
+            }
+            self.index_completed_history_grant(id);
+            return Ok(());
+        }
+        if self.journal.get(id.object_id())?.ready {
+            Ok(())
+        } else {
+            Err(RuleError::WaitingSeal)
+        }
+    }
+
+    pub(crate) fn validate_control_request(
+        &self,
+        request: &SignedRequest<DomainProposal>,
+        reference: DeviceRef,
+        requester: &VerifiedDevice,
+        host: &VerifiedDevice,
+        next_host: Option<&VerifiedDevice>,
+    ) -> Result<(), RuleError> {
+        request.verify()?;
+        self.control_state(&request.body, reference, requester, host, next_host)
+            .map(|_| ())
+    }
+
+    fn control_state(
+        &self,
+        request: &Request<DomainProposal>,
+        reference: DeviceRef,
+        requester: &VerifiedDevice,
+        host: &VerifiedDevice,
+        next_host: Option<&VerifiedDevice>,
+    ) -> Result<DomainState, RuleError> {
+        let previous = self.check_domain_request_structure(request)?;
+        if requester.reference() != request.requester || host.reference() != reference {
+            return Err(RuleError::WrongSubject);
+        }
+        self.apply_transition(
+            &previous.state,
+            request.requester.subject.user,
+            &request.action,
+            HostVerification::Verified(next_host),
+        )
+    }
+
+    fn check_domain_request_structure(
+        &self,
+        request: &Request<DomainProposal>,
+    ) -> Result<&Entry<DomainState>, RuleError> {
+        let previous = self.control_predecessor(request)?;
+        if let DomainChange::RotateSecret { distribution } = &request.action.change
+            && (distribution.plan.base != request.predecessor
+                || distribution.plan.domain != self.domain
+                || distribution.plan.phase != next(previous.state.phase)?)
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if let DomainChange::GrantHistory { grant } = &request.action.change {
+            self.check_history_grant_requester(request.requester.subject.user, &grant.plan)?;
+            if grant.plan.recipients.base != request.predecessor {
+                return Err(RuleError::WrongScope);
+            }
+        }
+        Ok(previous)
+    }
+
+    fn control_predecessor(
+        &self,
+        request: &Request<DomainProposal>,
+    ) -> Result<&Entry<DomainState>, RuleError> {
+        self.require_management()?;
+        if request.scope != ControlScope::Domain(self.domain) {
+            return Err(RuleError::WrongScope);
+        }
+        self.control_entry(request.predecessor_id())
+    }
+
+    fn control_entry(&self, id: ObjectId) -> Result<&Entry<DomainState>, RuleError> {
+        let entry = self.journal.get(id)?;
+        if entry.ready || self.pending.contains_key(&id) {
+            Ok(entry)
+        } else {
+            Err(RuleError::ClosedPhase)
+        }
+    }
+
+    pub fn pending(&self, id: DomainControlId) -> Option<&ControlRecord<DomainProposal>> {
+        self.pending.get(&id.object_id())
+    }
+
+    pub fn finish(
+        &mut self,
+        id: DomainControlId,
+        validated: &ValidatedSeal,
+    ) -> Result<(), RuleError> {
+        let Some(record) = self.pending.get(&id.object_id()) else {
+            return if self.journal.get(id.object_id())?.ready {
+                Ok(())
+            } else {
+                Err(RuleError::WaitingSeal)
+            };
+        };
+        if !validated.matches(
+            self.domain,
+            record.request.body.predecessor,
+            record.request.body.action.seal,
+        ) {
+            return Err(RuleError::NonClosedSeal);
+        }
+        self.confirmations.check(validated)?;
+        self.journal.mark_ready(id.object_id())?;
+        self.domain_control = crate::lifetime::Lifetime::default();
+        if let DomainChange::SetMember {
+            user,
+            role: Some(_),
+        } = &record.request.body.action.change
+        {
+            let member = &self.journal.get(id.object_id())?.state.members[user];
+            member.admitted.get_or_init(|| ());
+        }
+        self.confirmations
+            .record(id, validated, &self.selected_history);
+        self.pending.remove(&id.object_id());
+        self.index_completed_history_grant(id);
+        Ok(())
+    }
+
+    pub fn recover(
+        &mut self,
+        recovery: &DomainRecovery,
+        host: &VerifiedDevice,
+    ) -> Result<DomainControlId, RuleError> {
+        let id = recovery.id();
+        if self.journal.contains(id.object_id()) {
+            return Ok(id);
+        }
+        let (parents, cut, state) =
+            self.prepare_recovery(recovery, HostVerification::Verified(Some(host)))?;
+        let selected = self.selected_history.successor(recovery.selected)?;
+        self.journal
+            .insert(id.object_id(), parents, state, true, true)?;
+        self.domain_control = crate::lifetime::Lifetime::default();
+        self.selected_history.insert(id, selected);
+        for parent in &cut {
+            self.pending.remove(parent);
+        }
+        self.management_suspended = false;
+        self.rebuild_history_readers();
+        Ok(id)
+    }
+
+    fn prepare_recovery(
+        &self,
+        recovery: &DomainRecovery,
+        host_check: HostVerification<'_>,
+    ) -> Result<(BTreeSet<ObjectId>, BTreeSet<ObjectId>, DomainState), RuleError> {
+        let id = recovery.id();
+        if recovery.domain != self.domain {
+            return Err(RuleError::WrongScope);
+        }
+        verify_ed25519_signature(
+            recovery.owner.as_bytes(),
+            SigningDomain::DomainRecovery,
+            &recovery.body_bytes(),
+            &recovery.signature,
+        )?;
+        let parents = recovery
+            .parents
+            .as_slice()
+            .iter()
+            .map(|id| id.object_id())
+            .collect();
+        self.journal
+            .verify_recovery_with_pending(&parents, recovery.selected.object_id())?;
+        let cut = self.journal.pending_cut(&parents)?;
+        // A previous owner cannot revive authority using an old backup/frontier.
+        for point in self.journal.heads().iter().chain(cut.iter()) {
+            if owner_of(&self.journal.get(*point)?.state) != recovery.owner {
+                return Err(RuleError::OwnershipUnproven);
+            }
+        }
+        let mut state = self
+            .journal
+            .get(recovery.selected.object_id())?
+            .state
+            .clone();
+        if owner_of(&state) != recovery.owner {
+            return Err(RuleError::OwnershipUnproven);
+        }
+        let mut phase = state.phase;
+        for parent in &cut {
+            let parent_state = &self.journal.get(*parent)?.state;
+            if recovery.manager.term <= parent_state.manager.term {
+                return Err(RuleError::WrongTerm);
+            }
+            state.management_keys.extend(&parent_state.management_keys);
+            phase = phase.max(parent_state.phase);
+            // Recovery appoints a writer, not a hidden permission expansion.
+            // Preserve every known narrowing, including uncompleted controls;
+            // unverified seal additions never enter the selected trusted base.
+            state.members.retain(|user, member| {
+                if let Some(other) = parent_state.members.get(user) {
+                    member.role = member.role.intersect(other.role);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.verify_host_checked(
+            &state,
+            &recovery.manager,
+            recovery.host,
+            host_check,
+            recovery.manager.term,
+        )?;
+        if !state.management_keys.insert(recovery.manager.public_key) {
+            return Err(RuleError::InvalidChange);
+        }
+        state.manager = recovery.manager.clone();
+        state.phase = next(phase)?;
+        state.keys = None;
+        state.phase_policies = BTreeSet::from([id]);
+        Ok((parents, cut, state))
+    }
+
+    fn apply_transition(
+        &self,
+        previous: &DomainState,
+        requester: UserId,
+        proposal: &DomainProposal,
+        host_check: HostVerification<'_>,
+    ) -> Result<DomainState, RuleError> {
+        let role = previous
+            .members
+            .get(&requester)
+            .map(|member| member.role)
+            .ok_or(RuleError::NotAuthorized)?;
+        let mut state = previous.clone();
+        match &proposal.change {
+            DomainChange::Seal => {
+                if !role.can_edit() || proposal.seal.is_empty(self.domain) {
+                    return Err(RuleError::NotAuthorized);
+                }
+            }
+            DomainChange::RotateSecret { distribution } => {
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                state.phase = next(state.phase)?;
+                state.keys = Some(Arc::new(PhaseKeySource::new(*distribution.clone())));
+            }
+            DomainChange::GrantHistory { .. } => {}
+            DomainChange::SetMember {
+                user,
+                role: next_role,
+            } => {
+                let old = previous.members.get(user).map(|member| member.role);
+                if old == Some(Role::Owner) || *next_role == Some(Role::Owner) || old == *next_role
+                {
+                    return Err(RuleError::InvalidChange);
+                }
+                if old.is_some_and(|target| !role.can_manage(target))
+                    || next_role.is_some_and(|target| !role.can_manage(target))
+                {
+                    return Err(RuleError::NotAuthorized);
+                }
+                match next_role {
+                    Some(role) => {
+                        state
+                            .members
+                            .entry(*user)
+                            .and_modify(|member| member.role = *role)
+                            .or_insert_with(|| DomainMember {
+                                role: *role,
+                                admitted: Arc::new(OnceLock::new()),
+                            });
+                    }
+                    None => {
+                        state.members.remove(user);
+                    }
+                }
+                state.phase = next(state.phase)?;
+                state.keys = None;
+            }
+            DomainChange::Handoff { manager, host } => {
+                if role != Role::Owner {
+                    return Err(RuleError::NotAuthorized);
+                }
+                self.verify_host_checked(
+                    &state,
+                    manager,
+                    *host,
+                    host_check,
+                    next(previous.manager.term)?,
+                )?;
+                if !state.management_keys.insert(manager.public_key) {
+                    return Err(RuleError::InvalidChange);
+                }
+                state.manager = manager.clone();
+            }
+            DomainChange::TransferOwnership { to, manager, host } => {
+                if role != Role::Owner
+                    || *to == requester
+                    || host.subject.user != *to
+                    || !state.members.contains_key(to)
+                {
+                    return Err(RuleError::NotAuthorized);
+                }
+                state.members.get_mut(&requester).unwrap().role = Role::Editor;
+                state.members.get_mut(to).unwrap().role = Role::Owner;
+                self.verify_host_checked(
+                    &state,
+                    manager,
+                    *host,
+                    host_check,
+                    next(previous.manager.term)?,
+                )?;
+                if !state.management_keys.insert(manager.public_key) {
+                    return Err(RuleError::InvalidChange);
+                }
+                state.manager = manager.clone();
+                state.phase = next(state.phase)?;
+                state.keys = None;
+            }
+        }
+        // Demoting/removing the management host needs an atomic handoff instead.
+        if !state
+            .members
+            .get(&state.manager.host.user)
+            .is_some_and(|member| member.role.can_host())
+        {
+            return Err(RuleError::ManagementHostUnavailable);
+        }
+        Ok(state)
+    }
+
+    fn verify_host_checked(
+        &self,
+        state: &DomainState,
+        appointment: &Appointment,
+        reference: DeviceRef,
+        host_check: HostVerification<'_>,
+        term: u64,
+    ) -> Result<(), RuleError> {
+        appointment.verify(ControlScope::Domain(self.domain), term)?;
+        if appointment.host != reference.subject {
+            return Err(RuleError::WrongSubject);
+        }
+        if let HostVerification::Verified(verified) = host_check
+            && verified.map(VerifiedDevice::reference) != Some(reference)
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        if !state
+            .members
+            .get(&reference.subject.user)
+            .is_some_and(|member| member.role.can_host())
+        {
+            return Err(RuleError::ManagementHostUnavailable);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum HostVerification<'a> {
+    Precheck,
+    Verified(Option<&'a VerifiedDevice>),
+}
+
+fn owner_of(state: &DomainState) -> UserId {
+    *state
+        .members
+        .iter()
+        .find(|(_, member)| member.role == Role::Owner)
+        .unwrap()
+        .0
+}
+
+mod history;
+mod precheck;
+mod seals;
+#[cfg(test)]
+pub(crate) use seals::TestSealBasis;
+pub(crate) use seals::{DomainSealBasis, ResourceSealValidationPath, ResourceSealValidationScope};
+pub use seals::{SealBasis, SealBoundaryPlan};

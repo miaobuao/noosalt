@@ -1,0 +1,15 @@
+//! L3 single-writer async runtime over the synchronous product host,
+//! monotonic cursor event log, and zero-oracle peer anti-entropy coordinator.
+
+pub mod cursor;
+pub use cursor::{
+    EventLog, ObservationBatch, ObserveScope, ProductEvent, RuntimeCursor, SequencedEvent,
+    SyncCompletion, SyncCoordinatorState,
+};
+
+pub mod actor;
+pub mod entropy;
+mod sync;
+
+pub use actor::{RuntimeConfig, RuntimeError, RuntimeHandle, SyncPolicy};
+pub use entropy::OsEntropy;

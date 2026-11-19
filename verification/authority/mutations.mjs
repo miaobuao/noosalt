@@ -53,7 +53,7 @@ export function checkRustMutations(root, directory, replay) {
   cpSync(join(root, 'crates'), join(directory, 'crates'), { recursive: true, dereference: true });
   mkdirSync(join(directory, 'verification'));
   copyFileSync(join(root, 'verification/trace-replay.rs'), join(directory, 'verification/trace-replay.rs'));
-  const path = join(directory, 'crates/resource-core/src/authority.rs');
+  const path = join(directory, 'crates/replica-kernel/src/authority.rs');
   const source = readFileSync(path, 'utf8');
   replay('rust-snapshot-baseline', directory);
   for (const { name, before, after } of rustMutations) {

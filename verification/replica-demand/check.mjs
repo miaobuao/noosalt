@@ -9,6 +9,6 @@ checkModels({
     graph, mutations: modelMutations, dimensions: { consumers: 2, objects: 1, recoveries: 1 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 4, actions: graph.actions,
     success: (result) => result >= 1 && result <= 3,
-    package: 'resource-service', test: 'replication', function: 'fetch::demands::conformance::replays_tlc_replica_demand_graph',
+    package: 'peer-workflows', test: 'replication', function: 'fetch::demands::conformance::replays_tlc_replica_demand_graph',
     env: 'NOOSALT_REPLICA_DEMAND_TRACES', replayLabel: 'replica-demand', cargoLog: 'rust-conformance' }],
 });

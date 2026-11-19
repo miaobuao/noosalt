@@ -117,7 +117,7 @@ function main() {
   console.log(`TLC checked ${report.states} states and ${report.edges} transitions; replaying ${report.traces} edge-covering traces.`);
 
   function replay(name, cwd = root, failure = false) {
-    const result = run(name, 'cargo', ['test', '-p', 'resource-core',
+    const result = run(name, 'cargo', ['test', '-p', 'replica-kernel',
       '--locked', '--test', 'model', 'formal::replays_tlc_authority_graph', '--',
       '--exact', '--ignored', '--nocapture'], {
       cwd,

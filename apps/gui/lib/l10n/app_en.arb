@@ -1,0 +1,198 @@
+{
+  "@@locale": "en",
+  "appTitle": "Noosalt",
+  "spaces": "Spaces",
+  "newSpace": "New Space",
+  "joinSpace": "Join Space",
+  "membersAndInvite": "Members & Invite",
+  "createIdentity": "Create Identity",
+  "pairDevice": "Pair Device",
+  "pairing": "Pairing",
+  "pairingWithCount": "Pairing ({count})",
+  "@pairingWithCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "offerCode": "Pairing Offer",
+  "joinOffer": "Join Pairing",
+  "pastePairingBundle": "Paste pairing code",
+  "pasteInviteBundle": "Paste invitation code",
+  "optionalUserHexPlaceholder": "Recipient public key (optional)",
+  "pendingRequests": "Pending",
+  "approve": "Approve",
+  "reject": "Reject",
+  "approved": "Approved",
+  "rejected": "Rejected",
+  "verified": "Verified",
+  "unverified": "Pending",
+  "createInvite": "Create Invite",
+  "generateOffer": "Generate Offer",
+  "copyCode": "Copy",
+  "copied": "Copied",
+  "syncNow": "Sync",
+  "locked": "Locked",
+  "awaitingApproval": "Awaiting Approval",
+  "pairingConnecting": "Connecting & verifying device…",
+  "deviceIdLabel": "Device ID",
+  "ceremonyIdLabel": "Pairing ID",
+  "awaitingApprovalFor": "Awaiting Approval · {code}",
+  "@awaitingApprovalFor": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingRejectedStatus": "Pairing was rejected",
+  "resetPairing": "Reset",
+  "retry": "Retry",
+  "startupFailed": "Unable to open workspace storage.",
+  "recoveryCardTitle": "Save Recovery Card",
+  "recoveryCardBody": "Save your identity recovery card now. It is only shown once during setup and cannot be recovered later.",
+  "recoveryCardUserId": "Identity ID",
+  "recoveryCardExportRequired": "Save the file or copy the recovery hex before creating your identity.",
+  "recoveryCardSaveInsideDataDir": "Choose a location outside the workspace data directory.",
+  "recoveryCardSaveFailed": "Unable to save recovery card file.",
+  "saveRecoveryFile": "Save Card File",
+  "copyRecoveryHex": "Copy Hex",
+  "recoverySavedConfirm": "I Have Saved It",
+  "recoveryFileSaved": "Saved",
+  "remoteFileUpdated": "A newer synced version is available.",
+  "remoteFileRemoved": "This file was removed remotely. Your unsaved edits are preserved.",
+  "reload": "Reload",
+  "root": "Root",
+  "newFolder": "New Folder",
+  "newFile": "New File",
+  "importFile": "Import",
+  "rename": "Rename",
+  "delete": "Delete",
+  "save": "Save",
+  "create": "Create",
+  "cancel": "Cancel",
+  "close": "Close",
+  "namePlaceholder": "Name",
+  "fileNamePlaceholder": "File name",
+  "roleOwner": "Owner",
+  "roleManager": "Manager",
+  "roleEditor": "Editor",
+  "roleViewer": "Viewer",
+  "tabContent": "Content",
+  "tabHistory": "History",
+  "members": "Members",
+  "bytesCount": "{count} B",
+  "@bytesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "memberCount": "{count, plural, =1{1 member} other{{count} members}}",
+  "@memberCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "parentsCount": "{count, plural, =1{1 parent} other{{count} parents}}",
+  "@parentsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "noSpaces": "No Spaces",
+  "emptyFolder": "Empty",
+  "selectFile": "No Selection",
+  "noHistoryYet": "No history",
+  "binaryFile": "Binary ({count} B)",
+  "@binaryFile": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "dropFilesHere": "Drop to upload",
+  "back": "Back",
+  "inspector": "Editor",
+  "preview": "Preview",
+  "emptyFile": "Empty document",
+  "bundleReady": "Bundle Ready",
+  "noPendingRequests": "No pending requests",
+  "pairingHistory": "Records",
+  "offerWaiting": "Waiting",
+  "deletePairingOfferTitle": "Delete pairing offer?",
+  "deletePairingOfferBody": "This pairing code will be invalidated immediately.",
+  "deletePairingRecordTitle": "Delete pairing record?",
+  "deletePairingRecordBody": "Remove this record from local pairing history.",
+  "deleteFileTitle": "Delete \"{name}\"?",
+  "@deleteFileTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteFileBody": "This file will be removed from the Space.",
+  "deleteFolderTitle": "Delete folder \"{name}\"?",
+  "@deleteFolderTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteFolderBody": "This folder and its contents will be removed from the Space.",
+  "approvePairingTitle": "Approve new device?",
+  "approvePairingBody": "This device will share your identity and access all Spaces.",
+  "rejectPairingTitle": "Reject pairing request?",
+  "rejectPairingBody": "This pairing request will be permanently rejected.",
+  "overwriteFileTitle": "Replace \"{name}\"?",
+  "@overwriteFileTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteFileBody": "A file with this name already exists in this folder.",
+  "discardChangesTitle": "Discard unsaved changes?",
+  "discardChangesBody": "Your edits to \"{name}\" have not been saved.",
+  "@discardChangesBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "discard": "Discard",
+  "replace": "Replace",
+  "editorPlaceholder": "Start writing…",
+  "versionTag": "#{code}",
+  "@versionTag": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "errInvalidInput": "Invalid input.",
+  "errNotFound": "Target item was not found.",
+  "errAlreadyExists": "An item with that name already exists.",
+  "errPermissionDenied": "Permission denied.",
+  "errKeyHostUnavailable": "System key storage is unavailable or locked.",
+  "errStorageBusy": "Workspace storage is already open in another window.",
+  "errStorageCorrupt": "Local storage integrity check failed.",
+  "errStorageError": "Local storage operation failed.",
+  "errMissingObject": "Encrypted file blocks are still syncing.",
+  "errNetworkError": "Peer connection or transfer failed.",
+  "errDeviceRetired": "This device has been retired.",
+  "errConflict": "A conflicting change occurred. Refresh and try again.",
+  "errInternal": "Unexpected workspace error."
+}

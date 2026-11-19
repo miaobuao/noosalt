@@ -1,0 +1,40 @@
+[package]
+name = "client-core"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+hex.workspace = true
+iroh.workspace = true
+n0-future.workspace = true
+replica-kernel.workspace = true
+protocol-crypto.workspace = true
+identity-root.workspace = true
+peer-transport.workspace = true
+platform-keyhost.workspace = true
+local-repository.workspace = true
+peer-runtime.workspace = true
+peer-workflows.workspace = true
+protocol-types.workspace = true
+tokio = { workspace = true, features = ["macros", "sync"] }
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen-futures.workspace = true
+
+[dev-dependencies]
+protocol-crypto.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

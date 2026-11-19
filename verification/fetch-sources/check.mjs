@@ -8,7 +8,7 @@ checkModels({
   models: [{ module: 'FetchSources', name: 'tlc', inputs: 'verification/fetch-sources',
     graph, mutations: modelMutations, dimensions: { wishes: 2, sources: 2 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 4, actions: graph.actions,
-    package: 'resource-iroh', test: 'body',
+    package: 'peer-transport', test: 'body',
     function: 'fetch::intents::sources::conformance::replays_tlc_fetch_sources_graph',
     env: 'NOOSALT_FETCH_SOURCES_TRACES', replayLabel: 'fetch-sources', cargoLog: 'rust-conformance' }],
 });

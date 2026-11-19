@@ -1,10 +1,19 @@
 [tools]
 rust = "1.99.1"
 node = "24.21.0"
+flutter = "3.47.9"
 java = "temurin-21.0.13+9.0.LTS"
 "http:tlaplus" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", format = "raw", bin = "tla2tools.jar" }
 "cargo:wasm-bindgen-cli" = "0.2.130"
 "cargo:cargo-nextest" = "0.9.151"
+"cargo:flutter_rust_bridge_codegen" = "2.13.0"
+"cargo:cargo-expand" = "1.0.127"
+"cargo:resvg" = "0.49.0"
+"cargo:cargo-ndk" = "4.1.2"
+
+[tasks.gen-icons]
+description = "Generate all platform icons from apps/gui/assets/brand/logo.svg"
+run = "node apps/gui/tool/generate_icons.mjs"
 
 [tasks.test]
 description = "Run native workspace tests and doctests"
@@ -32,9 +41,39 @@ run = [
 [tasks.check-wasm.env]
 CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
 
+[tasks.check-web-storage]
+description = "Run IndexedDB, Web Locks and runtime durability tests in a real browser (requires WebDriver)"
+run = [
+  "cargo test -p local-repository --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p peer-runtime --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p platform-keyhost --target wasm32-unknown-unknown --locked --lib",
+  "cargo test -p client-core --target wasm32-unknown-unknown --locked --lib",
+]
+
+[tasks.check-web-storage.env]
+CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER = "wasm-bindgen-test-runner"
+WASM_BINDGEN_USE_BROWSER = "1"
+
+[tasks.check-web-browser]
+description = "Run real multi-tab, cross-tab IDB blocked, SIGKILL crash recovery, and dual-browser Relay E2E checks in Playwright"
+run = "node verification/web-browser/check.mjs"
+
 [tasks.check-keyhost-linux]
 description = "Verify Linux key protection on an isolated real GNOME Keyring and private D-Bus"
-run = "cargo test -p resource-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
+run = "cargo test -p platform-keyhost --locked --lib linux::tests::isolated_gnome_keyring_contract -- --exact --ignored --nocapture"
+
+[tasks.frb-gen]
+description = "Regenerate Flutter Rust Bridge bindings for crates/gui-bridge and apps/gui"
+run = "flutter_rust_bridge_codegen generate --no-deps-check --config-file crates/gui-bridge/flutter_rust_bridge.yaml"
+
+[tasks.build-web]
+description = "Build WASM FRB bridge and Flutter Web bundle"
+run = [
+  "mise run gen-icons",
+  "cargo build -p gui-bridge --target wasm32-unknown-unknown --release --locked",
+  "bash -lc 'WASM_OUT=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")/wasm32-unknown-unknown/release/gui_bridge.wasm\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$WASM_OUT\"'",
+  "bash -lc 'cd apps/gui && flutter build web --no-web-resources-cdn'",
+]
 
 [tasks.check-formal]
 description = "Check bounded kernel safety, progress and Rust trace conformance"
@@ -58,6 +97,7 @@ run = [
   "node verification/file-protection/check.mjs",
   "node verification/custody-service/check.mjs",
   "node verification/pairing-outbox/check.mjs",
+  "node verification/anti-entropy-cursor/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -82,4 +122,5 @@ run = [
   "node verification/file-protection/check.mjs --mutations",
   "node verification/custody-service/check.mjs --mutations",
   "node verification/pairing-outbox/check.mjs --mutations",
+  "node verification/anti-entropy-cursor/check.mjs --mutations",
 ]

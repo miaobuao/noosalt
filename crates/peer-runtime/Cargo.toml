@@ -1,0 +1,39 @@
+[package]
+name = "peer-runtime"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+iroh.workspace = true
+local-repository.workspace = true
+n0-future.workspace = true
+replica-kernel.workspace = true
+protocol-crypto.workspace = true
+identity-root.workspace = true
+peer-transport.workspace = true
+peer-workflows.workspace = true
+protocol-types.workspace = true
+tokio = { workspace = true, features = ["sync", "macros"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+getrandom.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util", "macros"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { workspace = true, features = ["wasm_js"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+platform-keyhost.workspace = true
+local-repository.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-test.workspace = true
+web-sys.workspace = true
+
+[lints]
+workspace = true

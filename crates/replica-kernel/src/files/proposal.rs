@@ -1,0 +1,81 @@
+use protocol_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceRef};
+
+use crate::RuleError;
+
+use super::{
+    FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceHistoryBasis,
+    ResourceMetadata,
+};
+
+/// A product service resolves user intent into explicit metadata. This proposal
+/// has no authority until the kernel validates it and binds a current author.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileVersionProposal {
+    pub target: ResourceRef,
+    pub profile: ProtocolProfileId,
+    pub parents: CanonicalSet<FactId>,
+    pub version: FileVersion,
+}
+
+impl ResourceHistory {
+    pub(crate) fn validate_file_proposal(
+        &self,
+        proposal: &FileVersionProposal,
+        basis: ResourceHistoryBasis<'_>,
+    ) -> Result<(), RuleError> {
+        if proposal.target.domain != basis.domain || proposal.target.resource != basis.resource {
+            return Err(RuleError::WrongScope);
+        }
+        if proposal.version.content.domain() != proposal.target.domain {
+            return Err(RuleError::InvalidResourceMetadata);
+        }
+        if proposal.parents.as_slice().is_empty() {
+            if self.contains_resource(proposal.target.domain, proposal.target.resource) {
+                return Err(RuleError::ResourceAlreadyExists);
+            }
+            return if proposal.version.adopted_from.is_none() {
+                Ok(())
+            } else {
+                Err(RuleError::InvalidResourceMetadata)
+            };
+        }
+        let history = self.linear_history(proposal.target.resource, basis)?;
+        for parent in proposal.parents.as_slice() {
+            let previous = self.proposal_source(proposal.target, *parent, &history)?;
+            if previous.body().profile != proposal.profile {
+                return Err(RuleError::InvalidResourceMetadata);
+            }
+        }
+        if let Some(id) = proposal.version.adopted_from {
+            let source = self.proposal_source(proposal.target, id, &history)?;
+            let ResourceMetadata::File(version) = &source.body().metadata else {
+                unreachable!()
+            };
+            if source.body().profile != proposal.profile
+                || version.content != proposal.version.content
+            {
+                return Err(RuleError::InvalidResourceMetadata);
+            }
+        }
+        Ok(())
+    }
+
+    fn proposal_source(
+        &self,
+        target: ResourceRef,
+        id: FactId,
+        history: &LinearFileHistory,
+    ) -> Result<&OpenedResourceFact, RuleError> {
+        let fact = self.fact(id).ok_or(RuleError::MissingFact(id))?;
+        if fact.body().domain != target.domain || fact.body().resource != target.resource {
+            return Err(RuleError::WrongScope);
+        }
+        if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
+            return Err(RuleError::WrongResourceKind);
+        }
+        if !history.versions().contains(&id) {
+            return Err(RuleError::ClosedPhase);
+        }
+        Ok(fact)
+    }
+}

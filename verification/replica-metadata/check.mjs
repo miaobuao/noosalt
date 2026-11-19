@@ -9,6 +9,6 @@ checkModels({
     graph, mutations: modelMutations, dimensions: { resources: 1, facts: 3, interruptions: 1 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 8, actions: graph.actions,
     success: (result) => result >= 1 && result <= 5,
-    package: 'resource-service', test: 'replication', function: 'conformance::replays_tlc_replica_metadata_graph',
+    package: 'peer-workflows', test: 'replication', function: 'conformance::replays_tlc_replica_metadata_graph',
     env: 'NOOSALT_REPLICA_METADATA_TRACES', replayLabel: 'replica-metadata', cargoLog: 'rust-conformance' }],
 });

@@ -1,0 +1,198 @@
+{
+  "@@locale": "zh",
+  "appTitle": "Noosalt",
+  "spaces": "空间",
+  "newSpace": "新建空间",
+  "joinSpace": "加入空间",
+  "membersAndInvite": "成员与邀请",
+  "createIdentity": "创建身份",
+  "pairDevice": "配对设备",
+  "pairing": "设备配对",
+  "pairingWithCount": "设备配对 ({count})",
+  "@pairingWithCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "offerCode": "配对码",
+  "joinOffer": "加入配对",
+  "pastePairingBundle": "粘贴设备配对码",
+  "pasteInviteBundle": "粘贴空间邀请码",
+  "optionalUserHexPlaceholder": "指定接收方公钥（可选）",
+  "pendingRequests": "待审批",
+  "approve": "批准",
+  "reject": "拒绝",
+  "approved": "已批准",
+  "rejected": "已拒绝",
+  "verified": "已验签",
+  "unverified": "待确认",
+  "createInvite": "生成邀请",
+  "generateOffer": "生成配对码",
+  "copyCode": "复制",
+  "copied": "已复制",
+  "syncNow": "同步",
+  "locked": "已锁定",
+  "awaitingApproval": "等待批准",
+  "pairingConnecting": "正在连接并验证设备…",
+  "deviceIdLabel": "设备标识",
+  "ceremonyIdLabel": "配对标识",
+  "awaitingApprovalFor": "等待批准 · {code}",
+  "@awaitingApprovalFor": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "pairingRejectedStatus": "配对请求已被拒绝",
+  "resetPairing": "重置配对",
+  "retry": "重试",
+  "startupFailed": "无法打开工作区存储。",
+  "recoveryCardTitle": "备份身份恢复卡",
+  "recoveryCardBody": "请立即妥善保存身份恢复卡。该恢复卡仅在创建时显示一次，遗失后将无法再次导出。",
+  "recoveryCardUserId": "身份标识",
+  "recoveryCardExportRequired": "创建身份前，请先保存恢复卡文件或复制恢复密钥。",
+  "recoveryCardSaveInsideDataDir": "请选择工作区数据目录以外的位置保存恢复卡。",
+  "recoveryCardSaveFailed": "无法保存恢复卡文件。",
+  "saveRecoveryFile": "保存恢复卡文件",
+  "copyRecoveryHex": "复制密钥",
+  "recoverySavedConfirm": "我已妥善保存",
+  "recoveryFileSaved": "已保存",
+  "remoteFileUpdated": "检测到同步后的新版本。",
+  "remoteFileRemoved": "该文件已在远端移除，当前未保存的修改已保留。",
+  "reload": "重新加载",
+  "root": "根目录",
+  "newFolder": "新建文件夹",
+  "newFile": "新建文件",
+  "importFile": "导入文件",
+  "rename": "重命名",
+  "delete": "删除",
+  "save": "保存",
+  "create": "创建",
+  "cancel": "取消",
+  "close": "关闭",
+  "namePlaceholder": "名称",
+  "fileNamePlaceholder": "文件名称",
+  "roleOwner": "所有者",
+  "roleManager": "管理员",
+  "roleEditor": "编辑者",
+  "roleViewer": "只读",
+  "tabContent": "内容",
+  "tabHistory": "历史",
+  "members": "成员",
+  "bytesCount": "{count} 字节",
+  "@bytesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "memberCount": "{count} 位成员",
+  "@memberCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "parentsCount": "{count} 个父版本",
+  "@parentsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "noSpaces": "暂无空间",
+  "emptyFolder": "空目录",
+  "selectFile": "未选择文件",
+  "noHistoryYet": "暂无历史版本",
+  "binaryFile": "二进制（{count} 字节）",
+  "@binaryFile": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "dropFilesHere": "拖放至此上传",
+  "back": "返回",
+  "inspector": "编辑器",
+  "preview": "预览",
+  "emptyFile": "空文档",
+  "bundleReady": "捆绑码已就绪",
+  "noPendingRequests": "暂无待审批请求",
+  "pairingHistory": "配对记录",
+  "offerWaiting": "待连接",
+  "deletePairingOfferTitle": "删除该配对码？",
+  "deletePairingOfferBody": "该配对码将立即作废并从列表中移除。",
+  "deletePairingRecordTitle": "删除该配对记录？",
+  "deletePairingRecordBody": "将该记录从本地配对记录中移除。",
+  "deleteFileTitle": "删除“{name}”？",
+  "@deleteFileTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteFileBody": "该文件将从当前空间中移除。",
+  "deleteFolderTitle": "删除文件夹“{name}”？",
+  "@deleteFolderTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "deleteFolderBody": "该文件夹及其内部内容将从当前空间中移除。",
+  "approvePairingTitle": "批准新设备加入当前身份？",
+  "approvePairingBody": "批准后，该设备将共享你的身份并访问全部空间。",
+  "rejectPairingTitle": "拒绝该配对请求？",
+  "rejectPairingBody": "拒绝后该配对请求将立即失效。",
+  "overwriteFileTitle": "覆盖“{name}”？",
+  "@overwriteFileTitle": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "overwriteFileBody": "当前目录已存在同名文件，继续将写入新版本覆盖当前内容。",
+  "discardChangesTitle": "放弃未保存的修改？",
+  "discardChangesBody": "对“{name}”的修改尚未保存。",
+  "@discardChangesBody": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "discard": "放弃",
+  "replace": "覆盖",
+  "editorPlaceholder": "开始输入…",
+  "versionTag": "#{code}",
+  "@versionTag": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "errInvalidInput": "输入格式无效。",
+  "errNotFound": "未找到目标项目。",
+  "errAlreadyExists": "同名项目已存在。",
+  "errPermissionDenied": "没有执行该操作的权限。",
+  "errKeyHostUnavailable": "系统密钥存储不可用或未解锁。",
+  "errStorageBusy": "工作区存储正在被其他窗口或进程占用。",
+  "errStorageCorrupt": "本地存储完整性校验失败。",
+  "errStorageError": "本地存储操作失败。",
+  "errMissingObject": "文件密文块仍在同步中，请稍候。",
+  "errNetworkError": "对等网络连接或传输失败。",
+  "errDeviceRetired": "当前设备已被注销。",
+  "errConflict": "检测到并发冲突，请刷新后重试。",
+  "errInternal": "工作区发生内部错误。"
+}

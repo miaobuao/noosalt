@@ -1,0 +1,26 @@
+[package]
+name = "peer-workflows"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+protocol-types.workspace = true
+replica-kernel.workspace = true
+protocol-crypto.workspace = true
+identity-root.workspace = true
+zeroize.workspace = true
+blake3.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+local-repository.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen-test.workspace = true
+
+[lints]
+workspace = true

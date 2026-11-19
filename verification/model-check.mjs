@@ -107,7 +107,7 @@ export function checkModels({ label, artifactDirectory, graphTests, models }) {
 
     if (!args.includes('--model-only')) {
       const replay = run(model.cargoLog, 'mise', ['exec', '--', 'cargo', 'test', '-p',
-        model.package ?? 'resource-core', '--locked', '--test', model.test, model.function,
+        model.package ?? 'replica-kernel', '--locked', '--test', model.test, model.function,
         '--', '--exact', '--ignored', '--nocapture'], {
         env: {
           [model.env]: path,

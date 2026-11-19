@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/resource-types", "crates/resource-crypto", "crates/resource-identity", "crates/resource-core", "crates/resource-service", "crates/resource-repository", "crates/resource-keyhost", "crates/resource-iroh"]
+members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/client-core", "crates/gui-bridge"]
 
 [workspace.package]
 edition = "2024"
@@ -8,12 +8,17 @@ rust-version = "1.99"
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-resource-types = { path = "crates/resource-types" }
-resource-crypto = { path = "crates/resource-crypto" }
-resource-identity = { path = "crates/resource-identity" }
-resource-core = { path = "crates/resource-core" }
-resource-repository = { path = "crates/resource-repository" }
-resource-service = { path = "crates/resource-service" }
+client-core = { path = "crates/client-core" }
+protocol-types = { path = "crates/protocol-types" }
+protocol-crypto = { path = "crates/protocol-crypto" }
+identity-root = { path = "crates/identity-root" }
+replica-kernel = { path = "crates/replica-kernel" }
+local-repository = { path = "crates/local-repository" }
+peer-workflows = { path = "crates/peer-workflows" }
+platform-keyhost = { path = "crates/platform-keyhost" }
+peer-transport = { path = "crates/peer-transport" }
+peer-runtime = { path = "crates/peer-runtime" }
+flutter_rust_bridge = "=2.13.0"
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
 tokio = { version = "=1.54.1", features = ["macros"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
@@ -28,10 +33,43 @@ blake3 = "=1.8.7"
 fastcdc = { version = "=5.0.0", default-features = false }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
+getrandom = "=0.4.3"
 hex = "=0.4.3"
 hkdf = "=0.12.4"
+js-sys = "=0.3.107"
+n0-future = "=0.3.2"
 sha2 = "=0.10.9"
 unicode-normalization = "=0.1.26"
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+web-sys = { version = "=0.3.107", features = [
+  "AesGcmParams",
+  "AesKeyGenParams",
+  "Crypto",
+  "CryptoKey",
+  "DomStringList",
+  "Event",
+  "EventTarget",
+  "IdbDatabase",
+  "IdbFactory",
+  "IdbObjectStore",
+  "IdbOpenDbRequest",
+  "IdbRequest",
+  "IdbTransaction",
+  "IdbTransactionMode",
+  "Navigator",
+  "StorageManager",
+  "SubtleCrypto",
+  "Window",
+  "WorkerGlobalScope",
+  "WorkerNavigator",
+] }
+security-framework = "=3.7.0"
+security-framework-sys = { version = "=2.17.0", default-features = false }
+core-foundation = "=0.10.1"
+core-foundation-sys = "=0.8.7"
+jni = "=0.21.1"
+windows-sys = { version = "=0.61.2", features = ["Win32_Security_Cryptography", "Win32_Foundation", "Win32_Storage_FileSystem"] }
 zeroize = { version = "=1.9.1", features = ["derive"] }
 wasm-bindgen-test = "=0.3.80"
 
