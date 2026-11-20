@@ -740,6 +740,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "crdt-doc"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "device-session",
+ "hex",
+ "hkdf 0.12.4",
+ "identity-root",
+ "iroh",
+ "net-transport",
+ "protocol-crypto",
+ "protocol-types",
+ "replica-kernel",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "wasm-bindgen-test",
+ "zeroize",
+]
+
+[[package]]
 name = "crossbeam-utils"
 version = "0.8.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
