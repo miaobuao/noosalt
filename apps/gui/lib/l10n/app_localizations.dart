@@ -179,7 +179,7 @@ abstract class AppLocalizations {
   /// No description provided for @optionalUserHexPlaceholder.
   ///
   /// In en, this message translates to:
-  /// **'Recipient public key (optional)'**
+  /// **'Specific member ID (optional)'**
   String get optionalUserHexPlaceholder;
 
   /// No description provided for @pendingRequests.
@@ -587,7 +587,7 @@ abstract class AppLocalizations {
   /// No description provided for @bundleReady.
   ///
   /// In en, this message translates to:
-  /// **'Bundle Ready'**
+  /// **'Invitation Code'**
   String get bundleReady;
 
   /// No description provided for @noPendingRequests.
@@ -805,6 +805,480 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Unexpected workspace error.'**
   String get errInternal;
+
+  /// No description provided for @systemApps.
+  ///
+  /// In en, this message translates to:
+  /// **'System'**
+  String get systemApps;
+
+  /// No description provided for @installedApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Installed'**
+  String get installedApps;
+
+  /// No description provided for @noInstalledApps.
+  ///
+  /// In en, this message translates to:
+  /// **'No custom apps installed'**
+  String get noInstalledApps;
+
+  /// No description provided for @selectAppPrompt.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose an app to get started.'**
+  String get selectAppPrompt;
+
+  /// No description provided for @grantDirectory.
+  ///
+  /// In en, this message translates to:
+  /// **'Grant Directory'**
+  String get grantDirectory;
+
+  /// No description provided for @refreshApps.
+  ///
+  /// In en, this message translates to:
+  /// **'Refresh'**
+  String get refreshApps;
+
+  /// No description provided for @mountsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Mounts'**
+  String get mountsLabel;
+
+  /// No description provided for @installStatusBuiltIn.
+  ///
+  /// In en, this message translates to:
+  /// **'Built-in'**
+  String get installStatusBuiltIn;
+
+  /// No description provided for @installStatusNotInstalled.
+  ///
+  /// In en, this message translates to:
+  /// **'Not Installed'**
+  String get installStatusNotInstalled;
+
+  /// No description provided for @installStatusInstalled.
+  ///
+  /// In en, this message translates to:
+  /// **'Installed'**
+  String get installStatusInstalled;
+
+  /// No description provided for @installStatusUpdateAvailable.
+  ///
+  /// In en, this message translates to:
+  /// **'Update Available'**
+  String get installStatusUpdateAvailable;
+
+  /// No description provided for @installPackageTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Install App'**
+  String get installPackageTitle;
+
+  /// No description provided for @updatePackageTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Update App'**
+  String get updatePackageTitle;
+
+  /// No description provided for @installPackageSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Review the folders, capabilities, and handlers this app requests before installing an immutable snapshot locally.'**
+  String get installPackageSubtitle;
+
+  /// No description provided for @updatePackageSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'This app\'s source files in the Space changed. Review the new hash and permissions before updating your local snapshot.'**
+  String get updatePackageSubtitle;
+
+  /// No description provided for @installPackageAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Install'**
+  String get installPackageAction;
+
+  /// No description provided for @updatePackageAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Update'**
+  String get updatePackageAction;
+
+  /// No description provided for @sourceHashLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Source Hash (BLAKE3)'**
+  String get sourceHashLabel;
+
+  /// No description provided for @installedHashLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Installed Snapshot Hash'**
+  String get installedHashLabel;
+
+  /// No description provided for @requestedMountsLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Requested Folder Access'**
+  String get requestedMountsLabel;
+
+  /// No description provided for @requestedCapabilitiesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Requested Capabilities'**
+  String get requestedCapabilitiesLabel;
+
+  /// No description provided for @declaredFileHandlersLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'File Handlers'**
+  String get declaredFileHandlersLabel;
+
+  /// No description provided for @declaredServicesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Background Services'**
+  String get declaredServicesLabel;
+
+  /// No description provided for @capProcManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage desktop windows & processes'**
+  String get capProcManage;
+
+  /// No description provided for @capPkgRead.
+  ///
+  /// In en, this message translates to:
+  /// **'List installed apps'**
+  String get capPkgRead;
+
+  /// No description provided for @capPkgManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Install, update & uninstall apps'**
+  String get capPkgManage;
+
+  /// No description provided for @capSysOpen.
+  ///
+  /// In en, this message translates to:
+  /// **'Open files with system apps'**
+  String get capSysOpen;
+
+  /// No description provided for @capSysSaveAs.
+  ///
+  /// In en, this message translates to:
+  /// **'Save files via system chooser'**
+  String get capSysSaveAs;
+
+  /// No description provided for @capPrefsManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage default app associations'**
+  String get capPrefsManage;
+
+  /// No description provided for @capHostPickFiles.
+  ///
+  /// In en, this message translates to:
+  /// **'Import files from this device'**
+  String get capHostPickFiles;
+
+  /// No description provided for @capShellExec.
+  ///
+  /// In en, this message translates to:
+  /// **'Run virtual shell commands'**
+  String get capShellExec;
+
+  /// No description provided for @capServiceBackground.
+  ///
+  /// In en, this message translates to:
+  /// **'Run background services'**
+  String get capServiceBackground;
+
+  /// No description provided for @useBuiltInDesktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Use Built-in Desktop'**
+  String get useBuiltInDesktop;
+
+  /// No description provided for @overridesBuiltInNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Replaces the built-in version of this app for this Space.'**
+  String get overridesBuiltInNotice;
+
+  /// No description provided for @writableMount.
+  ///
+  /// In en, this message translates to:
+  /// **'Read & Write'**
+  String get writableMount;
+
+  /// No description provided for @readOnlyMount.
+  ///
+  /// In en, this message translates to:
+  /// **'Read Only'**
+  String get readOnlyMount;
+
+  /// No description provided for @openWithTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Open with'**
+  String get openWithTitle;
+
+  /// No description provided for @openWithScopeSpace.
+  ///
+  /// In en, this message translates to:
+  /// **'This Space'**
+  String get openWithScopeSpace;
+
+  /// No description provided for @openWithScopeGlobal.
+  ///
+  /// In en, this message translates to:
+  /// **'All Spaces'**
+  String get openWithScopeGlobal;
+
+  /// No description provided for @openWithJustOnce.
+  ///
+  /// In en, this message translates to:
+  /// **'Just once'**
+  String get openWithJustOnce;
+
+  /// No description provided for @openWithAlways.
+  ///
+  /// In en, this message translates to:
+  /// **'Always'**
+  String get openWithAlways;
+
+  /// No description provided for @openWithNoHandlerTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'No installed app'**
+  String get openWithNoHandlerTitle;
+
+  /// No description provided for @openWithNoHandlerBody.
+  ///
+  /// In en, this message translates to:
+  /// **'No installed app handles \"{mime}\". Install one from App Store.'**
+  String openWithNoHandlerBody(String mime);
+
+  /// No description provided for @saveAsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Save As'**
+  String get saveAsTitle;
+
+  /// No description provided for @saveAsDirectoryLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space Folder'**
+  String get saveAsDirectoryLabel;
+
+  /// No description provided for @saveAsFileNameLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'File Name'**
+  String get saveAsFileNameLabel;
+
+  /// No description provided for @saveAsAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Save'**
+  String get saveAsAction;
+
+  /// No description provided for @grantMountTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Grant Directory Access'**
+  String get grantMountTitle;
+
+  /// No description provided for @grantMountBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow this running app process to mount a directory from the current space?'**
+  String get grantMountBody;
+
+  /// No description provided for @mountPointLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Mount Path'**
+  String get mountPointLabel;
+
+  /// No description provided for @spaceSubpathLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space Directory'**
+  String get spaceSubpathLabel;
+
+  /// No description provided for @allowWriteLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Allow writing to this directory'**
+  String get allowWriteLabel;
+
+  /// No description provided for @grantAccess.
+  ///
+  /// In en, this message translates to:
+  /// **'Grant Access'**
+  String get grantAccess;
+
+  /// No description provided for @onlineStatus.
+  ///
+  /// In en, this message translates to:
+  /// **'Online'**
+  String get onlineStatus;
+
+  /// No description provided for @syncingStatus.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing…'**
+  String get syncingStatus;
+
+  /// No description provided for @offlineStatus.
+  ///
+  /// In en, this message translates to:
+  /// **'Offline'**
+  String get offlineStatus;
+
+  /// No description provided for @copyIdentityTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy identity ID'**
+  String get copyIdentityTooltip;
+
+  /// No description provided for @youLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'You'**
+  String get youLabel;
+
+  /// No description provided for @latestVersion.
+  ///
+  /// In en, this message translates to:
+  /// **'Latest'**
+  String get latestVersion;
+
+  /// No description provided for @versionNumber.
+  ///
+  /// In en, this message translates to:
+  /// **'v{number}'**
+  String versionNumber(int number);
+
+  /// No description provided for @mergedBranches.
+  ///
+  /// In en, this message translates to:
+  /// **'Merged ({count})'**
+  String mergedBranches(int count);
+
+  /// No description provided for @unsavedLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Unsaved'**
+  String get unsavedLabel;
+
+  /// No description provided for @restrictRecipientLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Restrict to specific member'**
+  String get restrictRecipientLabel;
+
+  /// No description provided for @appNameFiles.
+  ///
+  /// In en, this message translates to:
+  /// **'Files'**
+  String get appNameFiles;
+
+  /// No description provided for @appNameTextEditor.
+  ///
+  /// In en, this message translates to:
+  /// **'Text Editor'**
+  String get appNameTextEditor;
+
+  /// No description provided for @appNameAppStore.
+  ///
+  /// In en, this message translates to:
+  /// **'App Store'**
+  String get appNameAppStore;
+
+  /// No description provided for @openWithAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Open with…'**
+  String get openWithAction;
+
+  /// No description provided for @packagesTab.
+  ///
+  /// In en, this message translates to:
+  /// **'Packages'**
+  String get packagesTab;
+
+  /// No description provided for @defaultAppsTab.
+  ///
+  /// In en, this message translates to:
+  /// **'Default Apps'**
+  String get defaultAppsTab;
+
+  /// No description provided for @spacePackagesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space Apps'**
+  String get spacePackagesLabel;
+
+  /// No description provided for @systemPackagesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'System Built-in'**
+  String get systemPackagesLabel;
+
+  /// No description provided for @noSpacePackages.
+  ///
+  /// In en, this message translates to:
+  /// **'No custom apps published in /space/apps yet.'**
+  String get noSpacePackages;
+
+  /// No description provided for @noDefaultApps.
+  ///
+  /// In en, this message translates to:
+  /// **'No saved file-type defaults yet.'**
+  String get noDefaultApps;
+
+  /// No description provided for @uninstallAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Uninstall'**
+  String get uninstallAction;
+
+  /// No description provided for @restoreBuiltInAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Restore Built-in'**
+  String get restoreBuiltInAction;
+
+  /// No description provided for @resetAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset'**
+  String get resetAction;
+
+  /// No description provided for @untitledFile.
+  ///
+  /// In en, this message translates to:
+  /// **'Untitled'**
+  String get untitledFile;
+
+  /// No description provided for @saveAsEllipsis.
+  ///
+  /// In en, this message translates to:
+  /// **'Save As…'**
+  String get saveAsEllipsis;
+
+  /// No description provided for @closeTabTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Close window'**
+  String get closeTabTooltip;
 }
 
 class _AppLocalizationsDelegate

@@ -24,10 +24,25 @@ class _OnboardingViewState extends State<OnboardingView>
   late final TabController _tabController =
       TabController(length: 2, vsync: this);
   final TextEditingController _bundleController = TextEditingController();
+  bool _hasBundleInput = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _bundleController.addListener(_onBundleChanged);
+  }
+
+  void _onBundleChanged() {
+    final next = _bundleController.text.trim().isNotEmpty;
+    if (next != _hasBundleInput) {
+      setState(() => _hasBundleInput = next);
+    }
+  }
 
   @override
   void dispose() {
     _tabController.dispose();
+    _bundleController.removeListener(_onBundleChanged);
     _bundleController.dispose();
     super.dispose();
   }
@@ -112,29 +127,33 @@ class _OnboardingViewState extends State<OnboardingView>
                     horizontal: 24,
                     vertical: 16,
                   ),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.end,
-                    children: [
-                      SyncBreathDot(
-                        active: ctrl.busy || ctrl.syncingPulse,
-                        online: ctrl.nodeId != null,
-                      ),
-                      const SizedBox(width: 8),
-                      StatusPill(
-                        label: pairing == null
-                            ? l10n.locked
-                            : isRejected
+                  child: SizedBox(
+                    height: 26,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        if (pairing != null) ...[
+                          SyncBreathDot(
+                            active: ctrl.busy || ctrl.syncingPulse,
+                            online: ctrl.nodeId != null,
+                            tooltip: (ctrl.busy || ctrl.syncingPulse)
+                                ? l10n.syncingStatus
+                                : (ctrl.nodeId != null
+                                    ? l10n.onlineStatus
+                                    : l10n.offlineStatus),
+                          ),
+                          const SizedBox(width: 8),
+                          StatusPill(
+                            label: isRejected
                                 ? l10n.rejected
                                 : isConnecting
                                     ? l10n.pairingConnecting
                                     : l10n.awaitingApproval,
-                        color: pairing == null
-                            ? cs.onSurfaceVariant
-                            : isRejected
-                                ? cs.error
-                                : cs.primary,
-                      ),
-                    ],
+                            color: isRejected ? cs.error : cs.primary,
+                          ),
+                        ],
+                      ],
+                    ),
                   ),
                 ),
                 Expanded(
@@ -469,7 +488,7 @@ class _OnboardingViewState extends State<OnboardingView>
                                                         shape:
                                                             const StadiumBorder(),
                                                       ),
-                                                      onPressed: ctrl.busy
+                                                      onPressed: (ctrl.busy || !_hasBundleInput)
                                                           ? null
                                                           : _submitPair,
                                                       icon: const Icon(

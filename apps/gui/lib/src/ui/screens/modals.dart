@@ -414,11 +414,12 @@ class _RecoveryCardHandoverModalState
                             ),
                             const SizedBox(height: 4),
                             SelectableText(
-                              widget.prepared.userHex,
-                              maxLines: 2,
+                              formatHexGroups(widget.prepared.userHex),
+                              maxLines: 3,
                               style: TextStyle(
                                 color: cs.onSurface,
                                 fontSize: 12,
+                                height: 1.4,
                                 fontFamily: kMonoFontFallback.first,
                                 fontFamilyFallback: kMonoFontFallback,
                               ),
@@ -434,6 +435,13 @@ class _RecoveryCardHandoverModalState
                           if (supportsRecoveryCardFileSave)
                             FilledButton.tonalIcon(
                               key: const ValueKey('save_recovery_file_button'),
+                              style: _savedFile
+                                  ? FilledButton.styleFrom(
+                                      backgroundColor: emeraldAccent(cs)
+                                          .withValues(alpha: 0.16),
+                                      foregroundColor: emeraldAccent(cs),
+                                    )
+                                  : null,
                               onPressed: _submitting ? null : _saveFile,
                               icon: Icon(
                                 _savedFile
@@ -449,6 +457,15 @@ class _RecoveryCardHandoverModalState
                             ),
                           OutlinedButton.icon(
                             key: const ValueKey('copy_recovery_hex_button'),
+                            style: _copiedHex
+                                ? OutlinedButton.styleFrom(
+                                    foregroundColor: emeraldAccent(cs),
+                                    side: BorderSide(
+                                      color: emeraldAccent(cs)
+                                          .withValues(alpha: 0.55),
+                                    ),
+                                  )
+                                : null,
                             onPressed: _submitting ? null : _copyHex,
                             icon: Icon(
                               _copiedHex
@@ -547,15 +564,26 @@ class _NamePromptModal extends StatefulWidget {
 
 class _NamePromptModalState extends State<_NamePromptModal> {
   late final TextEditingController _textController;
+  bool _canSubmit = false;
 
   @override
   void initState() {
     super.initState();
     _textController = TextEditingController(text: widget.initialValue);
+    _canSubmit = widget.initialValue.trim().isNotEmpty;
+    _textController.addListener(_onTextChanged);
+  }
+
+  void _onTextChanged() {
+    final next = _textController.text.trim().isNotEmpty;
+    if (next != _canSubmit) {
+      setState(() => _canSubmit = next);
+    }
   }
 
   @override
   void dispose() {
+    _textController.removeListener(_onTextChanged);
     _textController.dispose();
     super.dispose();
   }
@@ -614,7 +642,7 @@ class _NamePromptModalState extends State<_NamePromptModal> {
                   const SizedBox(width: 8),
                   FilledButton(
                     key: const ValueKey('prompt_confirm_button'),
-                    onPressed: _submit,
+                    onPressed: _canSubmit ? _submit : null,
                     child: Text(widget.confirmLabel),
                   ),
                 ],
@@ -877,13 +905,15 @@ class _PairingModalState extends State<_PairingModal> {
                           children: [
                             Row(
                               children: [
-                                Flexible(
-                                  child: StatusPill(
-                                    label: statusLabel,
-                                    color: statusColor,
+                                Expanded(
+                                  child: Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: StatusPill(
+                                      label: statusLabel,
+                                      color: statusColor,
+                                    ),
                                   ),
                                 ),
-                                const Spacer(),
                                 IconButton(
                                   key: ValueKey(
                                     'delete_pairing_${item.ceremonyHex}',
@@ -996,9 +1026,24 @@ class _JoinSpaceModal extends StatefulWidget {
 
 class _JoinSpaceModalState extends State<_JoinSpaceModal> {
   final TextEditingController _bundleController = TextEditingController();
+  bool _canSubmit = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _bundleController.addListener(_onTextChanged);
+  }
+
+  void _onTextChanged() {
+    final next = _bundleController.text.trim().isNotEmpty;
+    if (next != _canSubmit) {
+      setState(() => _canSubmit = next);
+    }
+  }
 
   @override
   void dispose() {
+    _bundleController.removeListener(_onTextChanged);
     _bundleController.dispose();
     super.dispose();
   }
@@ -1052,7 +1097,7 @@ class _JoinSpaceModalState extends State<_JoinSpaceModal> {
               const SizedBox(height: 16),
               FilledButton.icon(
                 key: const ValueKey('claim_invite_submit_button'),
-                onPressed: ctrl.busy ? null : _submit,
+                onPressed: (ctrl.busy || !_canSubmit) ? null : _submit,
                 icon: const Icon(Icons.login_rounded, size: 18),
                 label: Text(l10n.joinSpace),
               ),
@@ -1089,6 +1134,7 @@ class _SpaceMembersModalState extends State<_SpaceMembersModal> {
   MemberRoleDto _role = MemberRoleDto.editor;
   InvitationCreatedDto? _created;
   bool _copied = false;
+  bool _showRecipientRestriction = false;
 
   @override
   void dispose() {
@@ -1186,19 +1232,63 @@ class _SpaceMembersModalState extends State<_SpaceMembersModal> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                TextField(
-                  key: const ValueKey('invite_expected_user_field'),
-                  controller: _expectedUserController,
-                  decoration: InputDecoration(
-                    hintText: l10n.optionalUserHexPlaceholder,
-                  ),
-                  style: TextStyle(
-                    color: cs.onSurface,
-                    fontSize: 13,
-                    fontFamily: kMonoFontFallback.first,
-                    fontFamilyFallback: kMonoFontFallback,
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: InkWell(
+                    borderRadius: BorderRadius.circular(10),
+                    onTap: () {
+                      setState(() {
+                        _showRecipientRestriction = !_showRecipientRestriction;
+                        if (!_showRecipientRestriction) {
+                          _expectedUserController.clear();
+                        }
+                      });
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            _showRecipientRestriction
+                                ? Icons.expand_less_rounded
+                                : Icons.tune_rounded,
+                            size: 16,
+                            color: cs.primary,
+                          ),
+                          const SizedBox(width: 6),
+                          Text(
+                            l10n.restrictRecipientLabel,
+                            style: TextStyle(
+                              color: cs.primary,
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
+                if (_showRecipientRestriction) ...[
+                  const SizedBox(height: 8),
+                  TextField(
+                    key: const ValueKey('invite_expected_user_field'),
+                    controller: _expectedUserController,
+                    decoration: InputDecoration(
+                      hintText: l10n.optionalUserHexPlaceholder,
+                    ),
+                    style: TextStyle(
+                      color: cs.onSurface,
+                      fontSize: 13,
+                      fontFamily: kMonoFontFallback.first,
+                      fontFamilyFallback: kMonoFontFallback,
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 FilledButton.icon(
                   key: const ValueKey('create_invite_button'),
@@ -1238,6 +1328,7 @@ class _SpaceMembersModalState extends State<_SpaceMembersModal> {
                     separatorBuilder: (_, _) => const SizedBox(height: 8),
                     itemBuilder: (context, index) {
                       final m = members[index];
+                      final isSelf = m.userHex == ctrl.status?.userHex;
                       return Container(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 12,
@@ -1256,7 +1347,14 @@ class _SpaceMembersModalState extends State<_SpaceMembersModal> {
                                 filled: false,
                               ),
                             ),
-                            const SizedBox(width: 8),
+                            if (isSelf) ...[
+                              const SizedBox(width: 6),
+                              StatusPill(
+                                label: l10n.youLabel,
+                                color: cs.onSurfaceVariant,
+                              ),
+                            ],
+                            const SizedBox(width: 6),
                             StatusPill(
                               label: localizeRole(l10n, m.role),
                               color:

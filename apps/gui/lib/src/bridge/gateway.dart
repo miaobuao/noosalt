@@ -150,6 +150,193 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt cursor,
   });
+
+  Future<LockStateDto> lockNode({required BigInt nodeId});
+
+  Future<Uint8List> readSysAsset({required String path});
+
+  Future<LaunchedProcessDto> procSpawnDesktop({
+    required BigInt nodeId,
+    required String spaceHex,
+    required bool forceBuiltin,
+  });
+
+  Future<LaunchedProcessDto> procSpawnApp({
+    required BigInt nodeId,
+    required BigInt desktopPid,
+    required String appId,
+  });
+
+  Future<List<ProcessSummaryDto>> procList({
+    required BigInt nodeId,
+    required String spaceHex,
+  });
+
+  Future<List<BigInt>> procKill({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<List<VfsMountDto>> procGrantMount({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  });
+
+  Future<List<PackageSummaryDto>> pkgListInstalled({
+    required BigInt nodeId,
+    required String spaceHex,
+  });
+
+  Future<List<PackageSummaryDto>> pkgListCatalog({
+    required BigInt nodeId,
+    required String spaceHex,
+  });
+
+  Future<PackageSummaryDto> pkgInspectCatalog({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+  });
+
+  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+    required List<AppMountSpecDto> approvedMounts,
+    required List<String> approvedCapabilities,
+    required BigInt installedAtMs,
+  });
+
+  Future<PackageUninstallOutcomeDto> pkgUninstall({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+  });
+
+  Future<OpenResolutionDto> sysResolveOpen({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+    required String action,
+    required bool forceChooser,
+  });
+
+  Future<CommittedOpenDto> sysCommitOpen({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required BigInt desktopPid,
+    required String path,
+    required String action,
+    required String targetAppId,
+    OpenPrefScopeDto? savePrefScope,
+    OpenPrefMatchKindDto? savePrefMatchKind,
+  });
+
+  Future<OpenTargetDto> sysCommitSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    required List<int> data,
+  });
+
+  Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+    required BigInt nodeId,
+    required String spaceHex,
+  });
+
+  Future<void> prefsClearOpenWith({
+    required BigInt nodeId,
+    required String spaceHex,
+    required OpenPrefScopeDto scope,
+    required OpenPrefMatchKindDto matchKind,
+    required String key,
+  });
+
+  Future<VfsStatDto> vfsStat({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<List<VfsDirEntryDto>> vfsReaddir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<Uint8List> vfsRead({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<void> vfsWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+  });
+
+  Future<void> vfsMkdir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<void> vfsRemove({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<void> vfsRename({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String from,
+    required String to,
+  });
+
+  Future<List<VfsMountDto>> vfsListMounts({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<List<FileVersionDto>> vfsFileHistory({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<CrdtDocStateDto> crdtOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<CrdtDocStateDto> crdtApplyEdit({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String editJson,
+  });
+
+  Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String destPath,
+  });
+
+  Future<ShellExecDto> shellExec({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? cwd,
+    required String command,
+  });
 }
 
 class FrbClientGateway implements ClientGateway {
@@ -424,4 +611,318 @@ class FrbClientGateway implements ClientGateway {
     required BigInt cursor,
   }) =>
       frb.watchEvents(nodeId: nodeId, cursor: cursor);
+
+  @override
+  Future<LockStateDto> lockNode({required BigInt nodeId}) =>
+      frb.lockNode(nodeId: nodeId);
+
+  @override
+  Future<Uint8List> readSysAsset({required String path}) =>
+      frb.readSysAsset(path: path);
+
+  @override
+  Future<LaunchedProcessDto> procSpawnDesktop({
+    required BigInt nodeId,
+    required String spaceHex,
+    required bool forceBuiltin,
+  }) =>
+      frb.procSpawnDesktop(
+        nodeId: nodeId,
+        spaceHex: spaceHex,
+        forceBuiltin: forceBuiltin,
+      );
+
+  @override
+  Future<LaunchedProcessDto> procSpawnApp({
+    required BigInt nodeId,
+    required BigInt desktopPid,
+    required String appId,
+  }) =>
+      frb.procSpawnApp(
+        nodeId: nodeId,
+        desktopPid: desktopPid,
+        appId: appId,
+      );
+
+  @override
+  Future<List<ProcessSummaryDto>> procList({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.procList(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<List<BigInt>> procKill({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.procKill(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<List<VfsMountDto>> procGrantMount({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  }) =>
+      frb.procGrantMount(
+        nodeId: nodeId,
+        pid: pid,
+        mountPoint: mountPoint,
+        spaceSubpath: spaceSubpath,
+        writable: writable,
+      );
+
+  @override
+  Future<List<PackageSummaryDto>> pkgListInstalled({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.pkgListInstalled(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<List<PackageSummaryDto>> pkgListCatalog({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.pkgListCatalog(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<PackageSummaryDto> pkgInspectCatalog({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+  }) =>
+      frb.pkgInspectCatalog(
+        nodeId: nodeId,
+        spaceHex: spaceHex,
+        appId: appId,
+      );
+
+  @override
+  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+    required List<AppMountSpecDto> approvedMounts,
+    required List<String> approvedCapabilities,
+    required BigInt installedAtMs,
+  }) =>
+      frb.pkgInstallOrUpdate(
+        nodeId: nodeId,
+        spaceHex: spaceHex,
+        appId: appId,
+        approvedMounts: approvedMounts,
+        approvedCapabilities: approvedCapabilities,
+        installedAtMs: installedAtMs,
+      );
+
+  @override
+  Future<PackageUninstallOutcomeDto> pkgUninstall({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String appId,
+  }) =>
+      frb.pkgUninstall(nodeId: nodeId, spaceHex: spaceHex, appId: appId);
+
+  @override
+  Future<OpenResolutionDto> sysResolveOpen({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String path,
+    required String action,
+    required bool forceChooser,
+  }) =>
+      frb.sysResolveOpen(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        path: path,
+        action: action,
+        forceChooser: forceChooser,
+      );
+
+  @override
+  Future<CommittedOpenDto> sysCommitOpen({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required BigInt desktopPid,
+    required String path,
+    required String action,
+    required String targetAppId,
+    OpenPrefScopeDto? savePrefScope,
+    OpenPrefMatchKindDto? savePrefMatchKind,
+  }) =>
+      frb.sysCommitOpen(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        desktopPid: desktopPid,
+        path: path,
+        action: action,
+        targetAppId: targetAppId,
+        savePrefScope: savePrefScope,
+        savePrefMatchKind: savePrefMatchKind,
+      );
+
+  @override
+  Future<OpenTargetDto> sysCommitSaveAs({
+    required BigInt nodeId,
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    required List<int> data,
+  }) =>
+      frb.sysCommitSaveAs(
+        nodeId: nodeId,
+        callerPid: callerPid,
+        dirSubpath: dirSubpath,
+        fileName: fileName,
+        data: data,
+      );
+
+  @override
+  Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.prefsListOpenWith(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<void> prefsClearOpenWith({
+    required BigInt nodeId,
+    required String spaceHex,
+    required OpenPrefScopeDto scope,
+    required OpenPrefMatchKindDto matchKind,
+    required String key,
+  }) =>
+      frb.prefsClearOpenWith(
+        nodeId: nodeId,
+        spaceHex: spaceHex,
+        scope: scope,
+        matchKind: matchKind,
+        key: key,
+      );
+
+  @override
+  Future<VfsStatDto> vfsStat({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsStat(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<List<VfsDirEntryDto>> vfsReaddir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsReaddir(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<Uint8List> vfsRead({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsRead(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<void> vfsWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+  }) =>
+      frb.vfsWrite(nodeId: nodeId, pid: pid, path: path, data: data);
+
+  @override
+  Future<void> vfsMkdir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsMkdir(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<void> vfsRemove({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsRemove(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<void> vfsRename({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String from,
+    required String to,
+  }) =>
+      frb.vfsRename(nodeId: nodeId, pid: pid, from: from, to: to);
+
+  @override
+  Future<List<VfsMountDto>> vfsListMounts({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.vfsListMounts(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<List<FileVersionDto>> vfsFileHistory({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsFileHistory(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<CrdtDocStateDto> crdtOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.crdtOpen(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<CrdtDocStateDto> crdtApplyEdit({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String editJson,
+  }) =>
+      frb.crdtApplyEdit(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        editJson: editJson,
+      );
+
+  @override
+  Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String destPath,
+  }) =>
+      frb.crdtExportShallowSnapshot(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  @override
+  Future<ShellExecDto> shellExec({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? cwd,
+    required String command,
+  }) =>
+      frb.shellExec(
+        nodeId: nodeId,
+        pid: pid,
+        cwd: cwd,
+        command: command,
+      );
 }

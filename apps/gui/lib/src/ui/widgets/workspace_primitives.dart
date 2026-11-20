@@ -71,11 +71,13 @@ class PaneHeaderBar extends StatelessWidget {
 class SyncBreathDot extends StatefulWidget {
   final bool active;
   final bool online;
+  final String? tooltip;
 
   const SyncBreathDot({
     super.key,
     required this.active,
     required this.online,
+    this.tooltip,
   });
 
   @override
@@ -126,7 +128,7 @@ class _SyncBreathDotState extends State<SyncBreathDot>
         : widget.online
             ? emeraldAccent(cs)
             : cs.outline;
-    return ExcludeSemantics(
+    final dot = ExcludeSemantics(
       child: AnimatedBuilder(
         animation: _controller,
         builder: (context, _) {
@@ -166,6 +168,13 @@ class _SyncBreathDotState extends State<SyncBreathDot>
         },
       ),
     );
+    if (widget.tooltip != null && widget.tooltip!.isNotEmpty) {
+      return Tooltip(
+        message: widget.tooltip!,
+        child: dot,
+      );
+    }
+    return dot;
   }
 }
 
@@ -183,43 +192,36 @@ class StatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Flexible(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 26),
-            child: DecoratedBox(
-              decoration: ShapeDecoration(
-                color: color.withValues(alpha: 0.12),
-                shape: const StadiumBorder(),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 4,
-                ),
-                child: Center(
-                  widthFactor: 1,
-                  heightFactor: 1,
-                  child: Text(
-                    label,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w600,
-                      fontFamily: monospace ? kMonoFontFallback.first : null,
-                      fontFamilyFallback: monospace ? kMonoFontFallback : null,
-                    ),
-                  ),
-                ),
+    return ConstrainedBox(
+      constraints: const BoxConstraints(minHeight: 26),
+      child: DecoratedBox(
+        decoration: ShapeDecoration(
+          color: color.withValues(alpha: 0.12),
+          shape: const StadiumBorder(),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(
+            horizontal: 10,
+            vertical: 4,
+          ),
+          child: Center(
+            widthFactor: 1,
+            heightFactor: 1,
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                fontFamily: monospace ? kMonoFontFallback.first : null,
+                fontFamilyFallback: monospace ? kMonoFontFallback : null,
               ),
             ),
           ),
         ),
-      ],
+      ),
     );
   }
 }
@@ -303,56 +305,60 @@ class _IdentityKeyChipState extends State<IdentityKeyChip> {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
-    final label = _copied ? l10n.copied : widget.userHex;
+    final label = _copied ? l10n.copied : formatShortHex(widget.userHex);
 
-    return Semantics(
-      button: true,
-      label: '${l10n.copyCode}: ${widget.userHex}',
-      child: ConstrainedBox(
-        constraints: BoxConstraints(minHeight: widget.compact ? 32 : 36),
-        child: Material(
-          color: widget.filled
-              ? cs.surfaceContainerHighest.withValues(alpha: 0.72)
-              : const Color(0x00000000),
-          shape: const StadiumBorder(),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: _handleCopy,
-            child: Padding(
-              padding: widget.filled
-                  ? EdgeInsets.fromLTRB(
-                      widget.compact ? 4 : 5,
-                      4,
-                      widget.compact ? 10 : 12,
-                      4,
-                    )
-                  : const EdgeInsets.only(right: 4, top: 2, bottom: 2),
-              child: Row(
-                children: [
-                  IdentityAvatar(size: widget.compact ? 24 : 28),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        color:
-                            _copied ? emeraldAccent(cs) : cs.onSurfaceVariant,
-                        fontSize: widget.compact ? 12 : 12.5,
-                        fontWeight: FontWeight.w600,
-                        fontFamily: _copied ? null : kMonoFontFallback.first,
-                        fontFamilyFallback: _copied ? null : kMonoFontFallback,
+    return Tooltip(
+      message: l10n.copyIdentityTooltip,
+      child: Semantics(
+        button: true,
+        label: '${l10n.copyCode}: ${widget.userHex}',
+        child: ConstrainedBox(
+          constraints: BoxConstraints(minHeight: widget.compact ? 32 : 36),
+          child: Material(
+            color: widget.filled
+                ? cs.surfaceContainerHighest.withValues(alpha: 0.72)
+                : const Color(0x00000000),
+            shape: const StadiumBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: _handleCopy,
+              child: Padding(
+                padding: widget.filled
+                    ? EdgeInsets.fromLTRB(
+                        widget.compact ? 4 : 5,
+                        4,
+                        widget.compact ? 10 : 12,
+                        4,
+                      )
+                    : const EdgeInsets.only(right: 4, top: 2, bottom: 2),
+                child: Row(
+                  children: [
+                    IdentityAvatar(size: widget.compact ? 24 : 28),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color:
+                              _copied ? emeraldAccent(cs) : cs.onSurfaceVariant,
+                          fontSize: widget.compact ? 12 : 12.5,
+                          fontWeight: FontWeight.w600,
+                          fontFamily: _copied ? null : kMonoFontFallback.first,
+                          fontFamilyFallback:
+                              _copied ? null : kMonoFontFallback,
+                        ),
                       ),
                     ),
-                  ),
-                  const SizedBox(width: 8),
-                  Icon(
-                    _copied ? Icons.check_rounded : Icons.copy_rounded,
-                    size: 14,
-                    color: _copied ? emeraldAccent(cs) : cs.onSurfaceVariant,
-                  ),
-                ],
+                    const SizedBox(width: 8),
+                    Icon(
+                      _copied ? Icons.check_rounded : Icons.copy_rounded,
+                      size: 14,
+                      color: _copied ? emeraldAccent(cs) : cs.onSurfaceVariant,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -392,6 +398,14 @@ String localizeClientError(
     ClientErrorCodeDto.internal => l10n.errInternal,
     null => (detail != null && detail.isNotEmpty) ? l10n.errInternal : '',
   };
+}
+
+String formatShortHex(String hex, {int head = 6, int tail = 6}) {
+  final clean = hex.trim();
+  if (clean.length <= head + tail + 2) {
+    return clean;
+  }
+  return '${clean.substring(0, head)}…${clean.substring(clean.length - tail)}';
 }
 
 String formatHexGroups(String hex) {

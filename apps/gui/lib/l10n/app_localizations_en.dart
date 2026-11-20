@@ -51,7 +51,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get pasteInviteBundle => 'Paste invitation code';
 
   @override
-  String get optionalUserHexPlaceholder => 'Recipient public key (optional)';
+  String get optionalUserHexPlaceholder => 'Specific member ID (optional)';
 
   @override
   String get pendingRequests => 'Pending';
@@ -281,7 +281,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get emptyFile => 'Empty document';
 
   @override
-  String get bundleReady => 'Bundle Ready';
+  String get bundleReady => 'Invitation Code';
 
   @override
   String get noPendingRequests => 'No pending requests';
@@ -409,4 +409,251 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get errInternal => 'Unexpected workspace error.';
+
+  @override
+  String get systemApps => 'System';
+
+  @override
+  String get installedApps => 'Installed';
+
+  @override
+  String get noInstalledApps => 'No custom apps installed';
+
+  @override
+  String get selectAppPrompt => 'Choose an app to get started.';
+
+  @override
+  String get grantDirectory => 'Grant Directory';
+
+  @override
+  String get refreshApps => 'Refresh';
+
+  @override
+  String get mountsLabel => 'Mounts';
+
+  @override
+  String get installStatusBuiltIn => 'Built-in';
+
+  @override
+  String get installStatusNotInstalled => 'Not Installed';
+
+  @override
+  String get installStatusInstalled => 'Installed';
+
+  @override
+  String get installStatusUpdateAvailable => 'Update Available';
+
+  @override
+  String get installPackageTitle => 'Install App';
+
+  @override
+  String get updatePackageTitle => 'Update App';
+
+  @override
+  String get installPackageSubtitle =>
+      'Review the folders, capabilities, and handlers this app requests before installing an immutable snapshot locally.';
+
+  @override
+  String get updatePackageSubtitle =>
+      'This app\'s source files in the Space changed. Review the new hash and permissions before updating your local snapshot.';
+
+  @override
+  String get installPackageAction => 'Install';
+
+  @override
+  String get updatePackageAction => 'Update';
+
+  @override
+  String get sourceHashLabel => 'Source Hash (BLAKE3)';
+
+  @override
+  String get installedHashLabel => 'Installed Snapshot Hash';
+
+  @override
+  String get requestedMountsLabel => 'Requested Folder Access';
+
+  @override
+  String get requestedCapabilitiesLabel => 'Requested Capabilities';
+
+  @override
+  String get declaredFileHandlersLabel => 'File Handlers';
+
+  @override
+  String get declaredServicesLabel => 'Background Services';
+
+  @override
+  String get capProcManage => 'Manage desktop windows & processes';
+
+  @override
+  String get capPkgRead => 'List installed apps';
+
+  @override
+  String get capPkgManage => 'Install, update & uninstall apps';
+
+  @override
+  String get capSysOpen => 'Open files with system apps';
+
+  @override
+  String get capSysSaveAs => 'Save files via system chooser';
+
+  @override
+  String get capPrefsManage => 'Manage default app associations';
+
+  @override
+  String get capHostPickFiles => 'Import files from this device';
+
+  @override
+  String get capShellExec => 'Run virtual shell commands';
+
+  @override
+  String get capServiceBackground => 'Run background services';
+
+  @override
+  String get useBuiltInDesktop => 'Use Built-in Desktop';
+
+  @override
+  String get overridesBuiltInNotice =>
+      'Replaces the built-in version of this app for this Space.';
+
+  @override
+  String get writableMount => 'Read & Write';
+
+  @override
+  String get readOnlyMount => 'Read Only';
+
+  @override
+  String get openWithTitle => 'Open with';
+
+  @override
+  String get openWithScopeSpace => 'This Space';
+
+  @override
+  String get openWithScopeGlobal => 'All Spaces';
+
+  @override
+  String get openWithJustOnce => 'Just once';
+
+  @override
+  String get openWithAlways => 'Always';
+
+  @override
+  String get openWithNoHandlerTitle => 'No installed app';
+
+  @override
+  String openWithNoHandlerBody(String mime) {
+    return 'No installed app handles \"$mime\". Install one from App Store.';
+  }
+
+  @override
+  String get saveAsTitle => 'Save As';
+
+  @override
+  String get saveAsDirectoryLabel => 'Space Folder';
+
+  @override
+  String get saveAsFileNameLabel => 'File Name';
+
+  @override
+  String get saveAsAction => 'Save';
+
+  @override
+  String get grantMountTitle => 'Grant Directory Access';
+
+  @override
+  String get grantMountBody =>
+      'Allow this running app process to mount a directory from the current space?';
+
+  @override
+  String get mountPointLabel => 'Mount Path';
+
+  @override
+  String get spaceSubpathLabel => 'Space Directory';
+
+  @override
+  String get allowWriteLabel => 'Allow writing to this directory';
+
+  @override
+  String get grantAccess => 'Grant Access';
+
+  @override
+  String get onlineStatus => 'Online';
+
+  @override
+  String get syncingStatus => 'Syncing…';
+
+  @override
+  String get offlineStatus => 'Offline';
+
+  @override
+  String get copyIdentityTooltip => 'Copy identity ID';
+
+  @override
+  String get youLabel => 'You';
+
+  @override
+  String get latestVersion => 'Latest';
+
+  @override
+  String versionNumber(int number) {
+    return 'v$number';
+  }
+
+  @override
+  String mergedBranches(int count) {
+    return 'Merged ($count)';
+  }
+
+  @override
+  String get unsavedLabel => 'Unsaved';
+
+  @override
+  String get restrictRecipientLabel => 'Restrict to specific member';
+
+  @override
+  String get appNameFiles => 'Files';
+
+  @override
+  String get appNameTextEditor => 'Text Editor';
+
+  @override
+  String get appNameAppStore => 'App Store';
+
+  @override
+  String get openWithAction => 'Open with…';
+
+  @override
+  String get packagesTab => 'Packages';
+
+  @override
+  String get defaultAppsTab => 'Default Apps';
+
+  @override
+  String get spacePackagesLabel => 'Space Apps';
+
+  @override
+  String get systemPackagesLabel => 'System Built-in';
+
+  @override
+  String get noSpacePackages => 'No custom apps published in /space/apps yet.';
+
+  @override
+  String get noDefaultApps => 'No saved file-type defaults yet.';
+
+  @override
+  String get uninstallAction => 'Uninstall';
+
+  @override
+  String get restoreBuiltInAction => 'Restore Built-in';
+
+  @override
+  String get resetAction => 'Reset';
+
+  @override
+  String get untitledFile => 'Untitled';
+
+  @override
+  String get saveAsEllipsis => 'Save As…';
+
+  @override
+  String get closeTabTooltip => 'Close window';
 }

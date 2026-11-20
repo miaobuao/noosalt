@@ -1,39 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/widgets.dart';
 
 import '../bridge/gateway.dart';
 import '../rust/api/dto.dart';
 import '../ui/navigation/workspace_route.dart';
-
-enum InspectorTab { content, history }
-
-class DirectoryCrumb {
-  final String name;
-  final String domainHex;
-  final String resourceHex;
-
-  const DirectoryCrumb({
-    required this.name,
-    required this.domainHex,
-    required this.resourceHex,
-  });
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is DirectoryCrumb &&
-          runtimeType == other.runtimeType &&
-          name == other.name &&
-          domainHex == other.domainHex &&
-          resourceHex == other.resourceHex;
-
-  @override
-  int get hashCode => Object.hash(name, domainHex, resourceHex);
-}
 
 class WorkspaceController extends ChangeNotifier {
   final ClientGateway gateway;
@@ -47,37 +19,28 @@ class WorkspaceController extends ChangeNotifier {
   NodeStatusDto? status;
   List<SpaceSummaryDto> spaces = const [];
   SpaceSummaryDto? selectedSpace;
-  List<DirectoryCrumb> breadcrumbs = const [];
-  List<DirectoryEntryDto> entries = const [];
-  DirectoryEntryDto? selectedEntry;
-  FileContentDto? openedFile;
-  List<FileVersionDto> fileVersions = const [];
   List<MemberDto> members = const [];
   List<ApproverPairingDto> pairings = const [];
   EnrolleePairingDto? enrolleePairing;
-  InspectorTab inspectorTab = InspectorTab.content;
 
   bool initializing = true;
   bool syncingPulse = false;
   bool desktopAutoSelectedOnce = false;
-  bool hasUnsavedEdits = false;
-  bool remoteFileUpdateAvailable = false;
-  bool remoteFileRemoved = false;
-  int reloadGeneration = 0;
+  int spaceEventSeq = 0;
+  int packagesEventSeq = 0;
   ClientErrorCodeDto? errorCode;
   String? errorDetail;
   WorkspaceRoutePath? _pendingRoute;
 
   int _busyCount = 0;
   int _spaceLoadSeq = 0;
-  int _fileLoadSeq = 0;
-  int _fileSaveSeq = 0;
   bool _disposed = false;
 
   StreamSubscription<WatchBatchDto>? _watchSub;
   Timer? _pulseTimer;
   bool _watchRefreshRunning = false;
   bool _watchRefreshPending = false;
+  bool _pendingSpaceNotify = false;
 
   WorkspaceController({
     required this.gateway,
@@ -92,20 +55,6 @@ class WorkspaceController extends ChangeNotifier {
   bool get hasError => errorCode != null || errorDetail != null;
   bool get isOnboarded => status?.userHex != null;
   BigInt? get nodeId => _nodeId;
-
-  String? get currentDirDomainHex {
-    if (breadcrumbs.isNotEmpty) {
-      return breadcrumbs.last.domainHex;
-    }
-    return selectedSpace?.domainHex;
-  }
-
-  String? get currentDirResourceHex {
-    if (breadcrumbs.isNotEmpty) {
-      return breadcrumbs.last.resourceHex;
-    }
-    return selectedSpace?.rootResourceHex;
-  }
 
   bool get canEditSelectedSpace {
     final r = selectedSpace?.role;
@@ -145,33 +94,13 @@ class WorkspaceController extends ChangeNotifier {
     if (space == null) {
       return const WorkspaceRoutePath.root();
     }
-    return WorkspaceRoutePath(
-      spaceHex: space.spaceHex,
-      crumbs: List<DirectoryCrumb>.unmodifiable(breadcrumbs),
-      fileEntryHex: selectedEntry?.entryHex,
-    );
+    return WorkspaceRoutePath(spaceHex: space.spaceHex);
   }
 
   void _safeNotify() {
     if (!_disposed) {
       notifyListeners();
     }
-  }
-
-  void setInspectorTab(InspectorTab tab) {
-    if (inspectorTab == tab) {
-      return;
-    }
-    inspectorTab = tab;
-    _safeNotify();
-  }
-
-  void setHasUnsavedEdits(bool value) {
-    if (hasUnsavedEdits == value) {
-      return;
-    }
-    hasUnsavedEdits = value;
-    _safeNotify();
   }
 
   void clearError() {
@@ -354,11 +283,8 @@ class WorkspaceController extends ChangeNotifier {
       enrolleePairing = await gateway.enrolleePairingStatus(nodeId: id);
       spaces = const [];
       selectedSpace = null;
-      breadcrumbs = const [];
-      entries = const [];
       members = const [];
       pairings = const [];
-      _clearOpenedFileState();
       return;
     }
     enrolleePairing = null;
@@ -384,12 +310,9 @@ class WorkspaceController extends ChangeNotifier {
     }
 
     if (selectedSpace != null) {
-      await _refreshCurrentSpaceContents(background: background);
+      await _refreshCurrentSpaceContents();
     } else {
-      entries = const [];
       members = const [];
-      breadcrumbs = const [];
-      _clearOpenedFileState();
     }
   }
 
@@ -409,118 +332,41 @@ class WorkspaceController extends ChangeNotifier {
     final targetSpaceHex = route.spaceHex;
     if (targetSpaceHex == null || targetSpaceHex.isEmpty) {
       selectedSpace = null;
-      breadcrumbs = const [];
-      _clearOpenedFileState();
-      entries = const [];
       members = const [];
       return;
     }
     final matchingSpace = spaces.where((s) => s.spaceHex == targetSpaceHex);
     if (matchingSpace.isEmpty) {
       selectedSpace = null;
-      breadcrumbs = const [];
-      _clearOpenedFileState();
-      entries = const [];
       members = const [];
       return;
     }
 
     final targetSpace = matchingSpace.first;
     final sameSpace = selectedSpace?.spaceHex == targetSpace.spaceHex;
-    final sameDir = listEquals(breadcrumbs, route.crumbs);
     selectedSpace = targetSpace;
-
-    if (!sameSpace || !sameDir) {
-      breadcrumbs = List<DirectoryCrumb>.from(route.crumbs);
-      _clearOpenedFileState();
-      try {
-        await _refreshCurrentSpaceContents();
-      } catch (_) {
-        breadcrumbs = const [];
-        await _refreshCurrentSpaceContents();
-      }
+    if (!sameSpace) {
+      await _refreshCurrentSpaceContents();
     }
-
-    final targetFileHex = route.fileEntryHex;
-    if (targetFileHex == null || targetFileHex.isEmpty) {
-      _clearOpenedFileState();
-      return;
-    }
-    if (selectedEntry?.entryHex == targetFileHex && openedFile != null) {
-      return;
-    }
-    final matchingFiles = entries.where(
-      (e) => e.entryHex == targetFileHex && e.kind == EntryKindDto.file,
-    );
-    if (matchingFiles.isEmpty) {
-      _clearOpenedFileState();
-      return;
-    }
-    selectedEntry = matchingFiles.first;
-    hasUnsavedEdits = false;
-    remoteFileUpdateAvailable = false;
-    remoteFileRemoved = false;
-    _fileSaveSeq++;
-    await _loadFileDetails(matchingFiles.first);
   }
 
   void clearSelectedSpace() {
-    if (selectedSpace == null &&
-        selectedEntry == null &&
-        breadcrumbs.isEmpty) {
+    if (selectedSpace == null) {
       return;
     }
     desktopAutoSelectedOnce = true;
     selectedSpace = null;
-    breadcrumbs = const [];
-    _clearOpenedFileState();
-    entries = const [];
     members = const [];
     _safeNotify();
   }
 
-  void closeOpenedEntry() {
-    if (selectedEntry == null &&
-        openedFile == null &&
-        fileVersions.isEmpty &&
-        !hasUnsavedEdits &&
-        !remoteFileUpdateAvailable &&
-        !remoteFileRemoved) {
-      return;
-    }
-    _clearOpenedFileState();
-    _safeNotify();
-  }
-
-  void _clearOpenedFileState() {
-    selectedEntry = null;
-    openedFile = null;
-    fileVersions = const [];
-    hasUnsavedEdits = false;
-    remoteFileUpdateAvailable = false;
-    remoteFileRemoved = false;
-    _fileLoadSeq++;
-    _fileSaveSeq++;
-  }
-
-  Future<void> _refreshCurrentSpaceContents({bool background = false}) async {
+  Future<void> _refreshCurrentSpaceContents() async {
     final id = _nodeId;
     final sp = selectedSpace;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null ||
-        sp == null ||
-        domainHex == null ||
-        resourceHex == null ||
-        _disposed) {
+    if (id == null || sp == null || _disposed) {
       return;
     }
     final seq = ++_spaceLoadSeq;
-    final nextEntries = await gateway.listDirectoryByRef(
-      nodeId: id,
-      domainHex: domainHex,
-      resourceHex: resourceHex,
-    );
     final nextMembers = await gateway.domainMembers(
       nodeId: id,
       domainHex: sp.domainHex,
@@ -528,138 +374,12 @@ class WorkspaceController extends ChangeNotifier {
     if (_disposed || seq != _spaceLoadSeq || selectedSpace?.spaceHex != sp.spaceHex) {
       return;
     }
-    entries = nextEntries;
     members = nextMembers;
-
-    if (selectedEntry != null) {
-      final stillThere =
-          entries.where((e) => e.entryHex == selectedEntry!.entryHex);
-      if (stillThere.isEmpty) {
-        if (background && hasUnsavedEdits && openedFile != null) {
-          remoteFileRemoved = true;
-          remoteFileUpdateAvailable = true;
-        } else {
-          _clearOpenedFileState();
-        }
-      } else {
-        remoteFileRemoved = false;
-        selectedEntry = stillThere.first;
-        if (selectedEntry!.kind == EntryKindDto.file) {
-          await _loadFileDetails(
-            selectedEntry!,
-            backgroundRefresh: background,
-          );
-        }
-      }
-    }
   }
 
   Future<void> selectSpace(SpaceSummaryDto space) async {
     selectedSpace = space;
-    breadcrumbs = const [];
-    _clearOpenedFileState();
     await _runBusy(() => _refreshCurrentSpaceContents());
-  }
-
-  Future<void> navigateBreadcrumb(int depth) async {
-    if (selectedSpace == null) {
-      return;
-    }
-    breadcrumbs = breadcrumbs.sublist(0, depth.clamp(0, breadcrumbs.length));
-    _clearOpenedFileState();
-    await _runBusy(() => _refreshCurrentSpaceContents());
-  }
-
-  Future<void> openEntry(DirectoryEntryDto entry) async {
-    if (entry.kind == EntryKindDto.directory) {
-      breadcrumbs = [
-        ...breadcrumbs,
-        DirectoryCrumb(
-          name: entry.name,
-          domainHex: entry.domainHex,
-          resourceHex: entry.resourceHex,
-        ),
-      ];
-      _clearOpenedFileState();
-      await _runBusy(() => _refreshCurrentSpaceContents());
-      return;
-    }
-    if (entry.kind == EntryKindDto.unknown) {
-      return;
-    }
-    selectedEntry = entry;
-    hasUnsavedEdits = false;
-    remoteFileUpdateAvailable = false;
-    remoteFileRemoved = false;
-    _fileSaveSeq++;
-    await _runBusy(() => _loadFileDetails(entry));
-  }
-
-  Future<void> reloadOpenedFile() async {
-    final entry = selectedEntry;
-    if (entry == null || entry.kind != EntryKindDto.file) {
-      return;
-    }
-    reloadGeneration++;
-    hasUnsavedEdits = false;
-    remoteFileUpdateAvailable = false;
-    remoteFileRemoved = false;
-    _fileSaveSeq++;
-    await _runBusy(() => _loadFileDetails(entry));
-  }
-
-  Future<void> _loadFileDetails(
-    DirectoryEntryDto entry, {
-    bool backgroundRefresh = false,
-  }) async {
-    final id = _nodeId;
-    if (id == null || _disposed) {
-      return;
-    }
-    final seq = ++_fileLoadSeq;
-    FileContentDto? nextOpened;
-    try {
-      nextOpened = await gateway.readFileBytes(
-        nodeId: id,
-        domainHex: entry.domainHex,
-        resourceHex: entry.resourceHex,
-      );
-    } on ClientErrorDto catch (e) {
-      if (e.code == ClientErrorCodeDto.missingObject) {
-        nextOpened = null;
-      } else {
-        rethrow;
-      }
-    }
-    final nextVersions = await gateway.fileHistory(
-      nodeId: id,
-      domainHex: entry.domainHex,
-      resourceHex: entry.resourceHex,
-    );
-    if (_disposed ||
-        seq != _fileLoadSeq ||
-        selectedEntry?.entryHex != entry.entryHex) {
-      return;
-    }
-
-    if (backgroundRefresh && hasUnsavedEdits && openedFile != null) {
-      fileVersions = nextVersions;
-      if (nextOpened == null) {
-        if (nextVersions.isNotEmpty &&
-            nextVersions.last.versionHex != openedFile!.versionHex) {
-          remoteFileUpdateAvailable = true;
-        }
-        return;
-      }
-      if (nextOpened.versionHex != openedFile!.versionHex) {
-        remoteFileUpdateAvailable = true;
-      }
-      return;
-    }
-
-    openedFile = nextOpened;
-    fileVersions = nextVersions;
-    remoteFileUpdateAvailable = false;
   }
 
   Future<void> createSpace(String name) async {
@@ -670,182 +390,7 @@ class WorkspaceController extends ChangeNotifier {
     await _runBusy(() async {
       final created = await gateway.createSpace(nodeId: id, name: name.trim());
       selectedSpace = created;
-      breadcrumbs = const [];
-      _clearOpenedFileState();
       await refreshAll();
-    });
-  }
-
-  Future<void> createFolder(String name) async {
-    final id = _nodeId;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null || domainHex == null || resourceHex == null) {
-      return;
-    }
-    await _runBusy(() async {
-      await gateway.createDirectoryIn(
-        nodeId: id,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        name: name.trim(),
-      );
-      await _refreshCurrentSpaceContents();
-    });
-  }
-
-  Future<void> createFile(String name, List<int> bytes) async {
-    final id = _nodeId;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null || domainHex == null || resourceHex == null) {
-      return;
-    }
-    await _runBusy(() async {
-      final trimmed = name.trim();
-      final saved = await gateway.writeFileIn(
-        nodeId: id,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        name: trimmed,
-        data: bytes,
-      );
-      await _refreshCurrentSpaceContents();
-      var created = entries.where(
-        (e) =>
-            e.domainHex == saved.domainHex &&
-            e.resourceHex == saved.resourceHex,
-      );
-      if (created.isEmpty) {
-        created = entries.where((e) => e.name == trimmed);
-      }
-      if (created.isNotEmpty) {
-        selectedEntry = created.first;
-        hasUnsavedEdits = false;
-        remoteFileUpdateAvailable = false;
-        remoteFileRemoved = false;
-        _fileSaveSeq++;
-        await _loadFileDetails(created.first);
-      }
-    });
-  }
-
-  Future<void> importFilesBatch(
-    List<({String name, List<int> bytes})> items,
-  ) async {
-    final id = _nodeId;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null || domainHex == null || resourceHex == null || items.isEmpty) {
-      return;
-    }
-    await _runBusy(() async {
-      FileSavedDto? lastSaved;
-      String? lastName;
-      for (final item in items) {
-        final trimmed = item.name.trim();
-        if (trimmed.isEmpty) {
-          continue;
-        }
-        lastSaved = await gateway.writeFileIn(
-          nodeId: id,
-          domainHex: domainHex,
-          resourceHex: resourceHex,
-          name: trimmed,
-          data: item.bytes,
-        );
-        lastName = trimmed;
-      }
-      await _refreshCurrentSpaceContents();
-      if (lastSaved != null || lastName != null) {
-        var created = lastSaved == null
-            ? const Iterable<DirectoryEntryDto>.empty()
-            : entries.where(
-                (e) =>
-                    e.domainHex == lastSaved!.domainHex &&
-                    e.resourceHex == lastSaved.resourceHex,
-              );
-        if (created.isEmpty && lastName != null) {
-          created = entries.where((e) => e.name == lastName);
-        }
-        if (created.isNotEmpty) {
-          selectedEntry = created.first;
-          hasUnsavedEdits = false;
-          remoteFileUpdateAvailable = false;
-          remoteFileRemoved = false;
-          _fileSaveSeq++;
-          await _loadFileDetails(created.first);
-        }
-      }
-    });
-  }
-
-  Future<void> saveOpenedTextFile(String text) async {
-    final id = _nodeId;
-    final entry = selectedEntry;
-    if (id == null || entry == null || entry.kind != EntryKindDto.file) {
-      return;
-    }
-    final saveSeq = ++_fileSaveSeq;
-    final expectedEntryHex = entry.entryHex;
-    final expectedDomainHex = entry.domainHex;
-    final expectedResourceHex = entry.resourceHex;
-    await _runBusy(() async {
-      await gateway.saveFileBytes(
-        nodeId: id,
-        domainHex: expectedDomainHex,
-        resourceHex: expectedResourceHex,
-        data: utf8.encode(text),
-      );
-      if (_disposed ||
-          saveSeq != _fileSaveSeq ||
-          selectedEntry?.entryHex != expectedEntryHex ||
-          selectedEntry?.resourceHex != expectedResourceHex) {
-        return;
-      }
-      remoteFileUpdateAvailable = false;
-      remoteFileRemoved = false;
-      await _loadFileDetails(entry);
-    });
-  }
-
-  Future<void> renameEntry(DirectoryEntryDto entry, String newName) async {
-    final id = _nodeId;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null || domainHex == null || resourceHex == null) {
-      return;
-    }
-    await _runBusy(() async {
-      await gateway.renameEntryIn(
-        nodeId: id,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        entryHex: entry.entryHex,
-        newName: newName.trim(),
-      );
-      await _refreshCurrentSpaceContents();
-    });
-  }
-
-  Future<void> removeEntry(DirectoryEntryDto entry) async {
-    final id = _nodeId;
-    final domainHex = currentDirDomainHex;
-    final resourceHex = currentDirResourceHex;
-    if (id == null || domainHex == null || resourceHex == null) {
-      return;
-    }
-    await _runBusy(() async {
-      await gateway.removeEntryIn(
-        nodeId: id,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        entryHex: entry.entryHex,
-      );
-      if (selectedEntry?.entryHex == entry.entryHex) {
-        _clearOpenedFileState();
-      }
-      await _refreshCurrentSpaceContents();
     });
   }
 
@@ -942,8 +487,6 @@ class WorkspaceController extends ChangeNotifier {
       }
       if (joined != null) {
         selectedSpace = joined;
-        breadcrumbs = const [];
-        _clearOpenedFileState();
         await _refreshCurrentSpaceContents();
       }
       return joined;
@@ -959,6 +502,7 @@ class WorkspaceController extends ChangeNotifier {
     await _runBusy(() async {
       await gateway.triggerSync(nodeId: id);
       await refreshAll();
+      spaceEventSeq++;
     });
   }
 
@@ -981,6 +525,21 @@ class WorkspaceController extends ChangeNotifier {
     if (cancelFuture != null) {
       unawaited(cancelFuture.catchError((_) {}));
     }
+  }
+
+  bool _batchTouchesSpaceData(WatchBatchDto batch) {
+    if (batch.lagged) return true;
+    for (final ev in batch.events) {
+      if (ev.kind == WatchEventKindDto.spaceChanged ||
+          ev.kind == WatchEventKindDto.resourceUpdated ||
+          ev.kind == WatchEventKindDto.domainConverged ||
+          ev.kind == WatchEventKindDto.peerSynced ||
+          ev.kind == WatchEventKindDto.operationUpdated ||
+          ev.kind == WatchEventKindDto.realtimeDelta) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<void> _startWatchFromCursor(BigInt id, BigInt cursor) async {
@@ -1010,6 +569,9 @@ class WorkspaceController extends ChangeNotifier {
           return;
         }
         if (batch.events.isNotEmpty || batch.lagged) {
+          if (_batchTouchesSpaceData(batch)) {
+            _pendingSpaceNotify = true;
+          }
           _triggerPulse();
           _scheduleWatchRefresh();
         }
@@ -1049,6 +611,10 @@ class WorkspaceController extends ChangeNotifier {
           } catch (_) {
             // Transient mid-transfer sync states converge on subsequent events.
           }
+          if (_pendingSpaceNotify) {
+            _pendingSpaceNotify = false;
+            spaceEventSeq++;
+          }
           _safeNotify();
         } while (_watchRefreshPending && _nodeId != null && !_disposed);
       } finally {
@@ -1087,6 +653,289 @@ class WorkspaceController extends ChangeNotifier {
       _safeNotify();
     }
   }
+
+  BigInt _requireActiveNodeId() {
+    final id = _nodeId;
+    if (id == null) {
+      throw StateError('Workspace node is not open.');
+    }
+    return id;
+  }
+
+  Future<Uint8List> readSysAsset(String path) => gateway.readSysAsset(path: path);
+
+  Future<LaunchedProcessDto> procSpawnDesktop(
+    String spaceHex, {
+    bool forceBuiltin = false,
+  }) =>
+      gateway.procSpawnDesktop(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+        forceBuiltin: forceBuiltin,
+      );
+
+  Future<LaunchedProcessDto> procSpawnApp({
+    required BigInt desktopPid,
+    required String appId,
+  }) =>
+      gateway.procSpawnApp(
+        nodeId: _requireActiveNodeId(),
+        desktopPid: desktopPid,
+        appId: appId,
+      );
+
+  Future<List<ProcessSummaryDto>> procList(String spaceHex) =>
+      gateway.procList(nodeId: _requireActiveNodeId(), spaceHex: spaceHex);
+
+  Future<List<BigInt>> procKill(BigInt pid) async {
+    final id = _nodeId;
+    if (id == null) {
+      return const <BigInt>[];
+    }
+    return gateway.procKill(nodeId: id, pid: pid);
+  }
+
+  Future<List<VfsMountDto>> procGrantMount({
+    required BigInt pid,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  }) =>
+      gateway.procGrantMount(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        mountPoint: mountPoint,
+        spaceSubpath: spaceSubpath,
+        writable: writable,
+      );
+
+  Future<List<PackageSummaryDto>> pkgListInstalled(String spaceHex) =>
+      gateway.pkgListInstalled(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+      );
+
+  Future<List<PackageSummaryDto>> pkgListCatalog(String spaceHex) =>
+      gateway.pkgListCatalog(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+      );
+
+  Future<PackageSummaryDto> pkgInspectCatalog(String spaceHex, String appId) =>
+      gateway.pkgInspectCatalog(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+        appId: appId,
+      );
+
+  Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+    required String spaceHex,
+    required String appId,
+    required List<AppMountSpecDto> approvedMounts,
+    List<String> approvedCapabilities = const [],
+    required int installedAtMs,
+  }) async {
+    final outcome = await gateway.pkgInstallOrUpdate(
+      nodeId: _requireActiveNodeId(),
+      spaceHex: spaceHex,
+      appId: appId,
+      approvedMounts: approvedMounts,
+      approvedCapabilities: approvedCapabilities,
+      installedAtMs: BigInt.from(installedAtMs),
+    );
+    packagesEventSeq++;
+    _safeNotify();
+    return outcome;
+  }
+
+  Future<PackageUninstallOutcomeDto> pkgUninstall(
+    String spaceHex,
+    String appId,
+  ) async {
+    final outcome = await gateway.pkgUninstall(
+      nodeId: _requireActiveNodeId(),
+      spaceHex: spaceHex,
+      appId: appId,
+    );
+    packagesEventSeq++;
+    _safeNotify();
+    return outcome;
+  }
+
+  Future<OpenResolutionDto> sysResolveOpen({
+    required BigInt callerPid,
+    required String path,
+    required String action,
+    bool forceChooser = false,
+  }) =>
+      gateway.sysResolveOpen(
+        nodeId: _requireActiveNodeId(),
+        callerPid: callerPid,
+        path: path,
+        action: action,
+        forceChooser: forceChooser,
+      );
+
+  Future<CommittedOpenDto> sysCommitOpen({
+    required BigInt callerPid,
+    required BigInt desktopPid,
+    required String path,
+    required String action,
+    required String targetAppId,
+    OpenPrefScopeDto? savePrefScope,
+    OpenPrefMatchKindDto? savePrefMatchKind,
+  }) =>
+      gateway.sysCommitOpen(
+        nodeId: _requireActiveNodeId(),
+        callerPid: callerPid,
+        desktopPid: desktopPid,
+        path: path,
+        action: action,
+        targetAppId: targetAppId,
+        savePrefScope: savePrefScope,
+        savePrefMatchKind: savePrefMatchKind,
+      );
+
+  Future<OpenTargetDto> sysCommitSaveAs({
+    required BigInt callerPid,
+    required String dirSubpath,
+    required String fileName,
+    required List<int> data,
+  }) =>
+      gateway.sysCommitSaveAs(
+        nodeId: _requireActiveNodeId(),
+        callerPid: callerPid,
+        dirSubpath: dirSubpath,
+        fileName: fileName,
+        data: data,
+      );
+
+  Future<List<OpenPrefEntryDto>> prefsListOpenWith(String spaceHex) =>
+      gateway.prefsListOpenWith(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+      );
+
+  Future<void> prefsClearOpenWith({
+    required String spaceHex,
+    required OpenPrefScopeDto scope,
+    required OpenPrefMatchKindDto matchKind,
+    required String key,
+  }) =>
+      gateway.prefsClearOpenWith(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+        scope: scope,
+        matchKind: matchKind,
+        key: key,
+      );
+
+  Future<VfsStatDto> vfsStat(BigInt pid, String path) =>
+      gateway.vfsStat(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<List<VfsDirEntryDto>> vfsReaddir(BigInt pid, String path) =>
+      gateway.vfsReaddir(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<Uint8List> vfsRead(BigInt pid, String path) =>
+      gateway.vfsRead(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsWrite(BigInt pid, String path, List<int> data) =>
+      gateway.vfsWrite(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        data: data,
+      );
+
+  Future<void> vfsMkdir(BigInt pid, String path) =>
+      gateway.vfsMkdir(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsRemove(BigInt pid, String path) =>
+      gateway.vfsRemove(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsRename(BigInt pid, String from, String to) =>
+      gateway.vfsRename(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        from: from,
+        to: to,
+      );
+
+  Future<List<VfsMountDto>> vfsListMounts(BigInt pid) =>
+      gateway.vfsListMounts(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+      );
+
+  Future<List<FileVersionDto>> vfsFileHistory(BigInt pid, String path) =>
+      gateway.vfsFileHistory(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<CrdtDocStateDto> crdtOpen(BigInt pid, String path) =>
+      gateway.crdtOpen(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<CrdtDocStateDto> crdtApplyEdit(
+    BigInt pid,
+    String path,
+    String editJson,
+  ) =>
+      gateway.crdtApplyEdit(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        editJson: editJson,
+      );
+
+  Future<CrdtShallowExportDto> crdtExportShallowSnapshot(
+    BigInt pid,
+    String path,
+    String destPath,
+  ) =>
+      gateway.crdtExportShallowSnapshot(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  Future<ShellExecDto> shellExec(
+    BigInt pid,
+    String command, {
+    String? cwd,
+  }) =>
+      gateway.shellExec(
+        nodeId: _requireActiveNodeId(),
+        pid: pid,
+        cwd: cwd,
+        command: command,
+      );
 
   Future<void> disposeNode() async {
     _pulseTimer?.cancel();

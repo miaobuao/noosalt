@@ -51,7 +51,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get pasteInviteBundle => '粘贴空间邀请码';
 
   @override
-  String get optionalUserHexPlaceholder => '指定接收方公钥（可选）';
+  String get optionalUserHexPlaceholder => '指定成员身份 ID（可选）';
 
   @override
   String get pendingRequests => '待审批';
@@ -265,7 +265,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get emptyFile => '空文档';
 
   @override
-  String get bundleReady => '捆绑码已就绪';
+  String get bundleReady => '邀请码';
 
   @override
   String get noPendingRequests => '暂无待审批请求';
@@ -384,4 +384,248 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get errInternal => '工作区发生内部错误。';
+
+  @override
+  String get systemApps => '系统应用';
+
+  @override
+  String get installedApps => '已安装应用';
+
+  @override
+  String get noInstalledApps => '暂未安装空间应用';
+
+  @override
+  String get selectAppPrompt => '选择一个应用开始使用。';
+
+  @override
+  String get grantDirectory => '授权目录';
+
+  @override
+  String get refreshApps => '刷新';
+
+  @override
+  String get mountsLabel => '挂载点';
+
+  @override
+  String get installStatusBuiltIn => '内置';
+
+  @override
+  String get installStatusNotInstalled => '未安装';
+
+  @override
+  String get installStatusInstalled => '已安装';
+
+  @override
+  String get installStatusUpdateAvailable => '有可用更新';
+
+  @override
+  String get installPackageTitle => '安装应用';
+
+  @override
+  String get updatePackageTitle => '更新应用';
+
+  @override
+  String get installPackageSubtitle =>
+      '安装前请核对应用请求的目录、权限与文件关联能力，系统将在本地生成只读固定快照。';
+
+  @override
+  String get updatePackageSubtitle => '空间中的应用源码已变更，请在更新本地快照前核对新哈希与权限。';
+
+  @override
+  String get installPackageAction => '安装';
+
+  @override
+  String get updatePackageAction => '更新';
+
+  @override
+  String get sourceHashLabel => '源码哈希 (BLAKE3)';
+
+  @override
+  String get installedHashLabel => '已安装快照哈希';
+
+  @override
+  String get requestedMountsLabel => '请求的目录权限';
+
+  @override
+  String get requestedCapabilitiesLabel => '请求的高级权限';
+
+  @override
+  String get declaredFileHandlersLabel => '文件打开声明';
+
+  @override
+  String get declaredServicesLabel => '后台服务声明';
+
+  @override
+  String get capProcManage => '管理桌面窗口与进程';
+
+  @override
+  String get capPkgRead => '查看已安装应用';
+
+  @override
+  String get capPkgManage => '安装、更新与卸载应用';
+
+  @override
+  String get capSysOpen => '调用系统关联应用打开文件';
+
+  @override
+  String get capSysSaveAs => '通过系统保存弹窗另存文件';
+
+  @override
+  String get capPrefsManage => '管理默认应用打开方式';
+
+  @override
+  String get capHostPickFiles => '从本机选择导入文件';
+
+  @override
+  String get capShellExec => '执行虚拟终端命令';
+
+  @override
+  String get capServiceBackground => '运行后台服务';
+
+  @override
+  String get useBuiltInDesktop => '使用内置桌面';
+
+  @override
+  String get overridesBuiltInNotice => '将替换本空间中该应用的内置版本。';
+
+  @override
+  String get writableMount => '读写';
+
+  @override
+  String get readOnlyMount => '只读';
+
+  @override
+  String get openWithTitle => '打开方式';
+
+  @override
+  String get openWithScopeSpace => '当前空间';
+
+  @override
+  String get openWithScopeGlobal => '全局默认';
+
+  @override
+  String get openWithJustOnce => '仅此一次';
+
+  @override
+  String get openWithAlways => '始终使用';
+
+  @override
+  String get openWithNoHandlerTitle => '无可用应用';
+
+  @override
+  String openWithNoHandlerBody(String mime) {
+    return '已安装的应用中暂无可处理“$mime”的应用，请在应用商店安装对应应用。';
+  }
+
+  @override
+  String get saveAsTitle => '另存为';
+
+  @override
+  String get saveAsDirectoryLabel => '空间目录';
+
+  @override
+  String get saveAsFileNameLabel => '文件名';
+
+  @override
+  String get saveAsAction => '保存';
+
+  @override
+  String get grantMountTitle => '授予目录访问权限';
+
+  @override
+  String get grantMountBody => '允许此运行中的应用进程挂载当前空间的指定目录？';
+
+  @override
+  String get mountPointLabel => '挂载路径';
+
+  @override
+  String get spaceSubpathLabel => '空间目录';
+
+  @override
+  String get allowWriteLabel => '允许写入此目录';
+
+  @override
+  String get grantAccess => '确认授权';
+
+  @override
+  String get onlineStatus => '在线';
+
+  @override
+  String get syncingStatus => '同步中…';
+
+  @override
+  String get offlineStatus => '离线';
+
+  @override
+  String get copyIdentityTooltip => '复制身份 ID';
+
+  @override
+  String get youLabel => '我';
+
+  @override
+  String get latestVersion => '当前';
+
+  @override
+  String versionNumber(int number) {
+    return 'v$number';
+  }
+
+  @override
+  String mergedBranches(int count) {
+    return '合并自 $count 个分支';
+  }
+
+  @override
+  String get unsavedLabel => '未保存';
+
+  @override
+  String get restrictRecipientLabel => '仅限指定成员领取';
+
+  @override
+  String get appNameFiles => '文件';
+
+  @override
+  String get appNameTextEditor => '文本编辑器';
+
+  @override
+  String get appNameAppStore => '应用商店';
+
+  @override
+  String get openWithAction => '打开方式…';
+
+  @override
+  String get packagesTab => '应用列表';
+
+  @override
+  String get defaultAppsTab => '默认打开方式';
+
+  @override
+  String get spacePackagesLabel => '空间应用';
+
+  @override
+  String get systemPackagesLabel => '系统内置';
+
+  @override
+  String get noSpacePackages => '当前空间的 /space/apps 目录暂无可安装应用。';
+
+  @override
+  String get noDefaultApps => '暂无已保存的默认打开方式。';
+
+  @override
+  String get uninstallAction => '卸载';
+
+  @override
+  String get restoreBuiltInAction => '恢复内置版';
+
+  @override
+  String get resetAction => '重置';
+
+  @override
+  String get untitledFile => '未命名';
+
+  @override
+  String get saveAsEllipsis => '另存为…';
+
+  @override
+  String get closeTabTooltip => '关闭窗口';
 }
