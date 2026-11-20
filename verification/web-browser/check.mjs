@@ -218,42 +218,68 @@ async function createIdentity(page) {
   await page.getByRole("button", { name: "New Space", exact: true }).first().waitFor({ timeout: 25000 });
 }
 
+async function getDesktopAndFilesFrames(page) {
+  const outerIframeEl = page.locator("iframe[data-space-hex]").first();
+  await outerIframeEl.waitFor({ timeout: 25000 });
+  const desktopFrame = page.frameLocator("iframe[data-space-hex]").first();
+  const filesIframeEl = desktopFrame.locator('noosalt-app iframe[data-app-id="files"]').first();
+  await filesIframeEl.waitFor({ timeout: 25000 });
+  const filesFrame = desktopFrame.frameLocator('noosalt-app iframe[data-app-id="files"]').first();
+  await filesFrame.locator("#newFileBtn").waitFor({ timeout: 20000 });
+  return { outerIframeEl, desktopFrame, filesIframeEl, filesFrame };
+}
+
 async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
   await page.getByRole("button", { name: "New Space", exact: true }).first().click();
   await fillFlutterTextBox(page, spaceName);
   await page.getByRole("button", { name: "Create", exact: true }).click();
 
-  const newFileBtn = page.getByRole("button", { name: "New File", exact: true }).first();
-  await newFileBtn.waitFor({ timeout: 20000 });
-  await newFileBtn.click();
-  await fillFlutterTextBox(page, fileName);
-  await page.getByRole("button", { name: "Create", exact: true }).click();
+  const { desktopFrame, filesFrame } = await getDesktopAndFilesFrames(page);
+  await filesFrame.locator("#newFileBtn").click();
+  const modalInput = filesFrame.locator('.ns-modal input[type="text"]');
+  await modalInput.waitFor({ timeout: 15000 });
+  await modalInput.fill(fileName);
+  await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
-  await page.getByRole("button", { name: "Save", exact: true }).waitFor({ timeout: 20000 });
-  await fillFlutterTextBox(page, content);
-  const saveBtn = page.getByRole("button", { name: "Save", exact: true });
+  const editorFrame = desktopFrame
+    .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+    .first();
+  const editor = editorFrame.locator("#editor");
+  await editor.waitFor({ state: "visible", timeout: 25000 });
+  await editor.fill(content);
+  const saveBtn = editorFrame.locator("#saveBtn");
   await saveBtn.click();
-  await waitForButtonEnabled(page, "Save", 20000);
-  // Confirm persisted file version length via History tab (Strict IDB commit + reload).
+  await editorFrame.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
+  // Confirm persisted file version length via History tab inside Text Editor.
   const byteLen = Buffer.byteLength(content, "utf8");
-  await page.getByRole("button", { name: "History", exact: true }).first().click();
-  await page
+  await editorFrame.locator("#tabHistoryBtn").click();
+  await editorFrame
+    .locator("#historyView")
     .getByText(new RegExp(`\\b${byteLen} B\\b`))
     .first()
     .waitFor({ timeout: 20000 });
-  await page.getByRole("button", { name: "Content", exact: true }).first().click();
-  await page.getByRole("button", { name: "Save", exact: true }).waitFor({ timeout: 20000 });
+  await editorFrame.locator("#tabContentBtn").click();
+  await editor.waitFor({ state: "visible", timeout: 20000 });
 }
 
-async function openSpaceAndFile(page, spaceName, fileName) {
+async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } = {}) {
   await page.getByRole("button", { name: new RegExp(spaceName) }).first().click();
-  await page.getByRole("button", { name: new RegExp(fileName) }).first().waitFor({ timeout: 20000 });
-  await page.getByRole("button", { name: new RegExp(fileName) }).first().click();
-  await page.getByRole("button", { name: "Save", exact: true }).waitFor({ timeout: 20000 });
+  const { desktopFrame, filesFrame } = await getDesktopAndFilesFrames(page);
+  const entryBtn = filesFrame
+    .locator("#entries")
+    .getByRole("button", { name: fileName, exact: true })
+    .first();
+  await entryBtn.waitFor({ timeout });
+  await entryBtn.click();
+  const editorFrame = desktopFrame
+    .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+    .first();
+  await editorFrame.locator("#editor").waitFor({ state: "visible", timeout });
+  return editorFrame;
 }
 
 async function testMultiTabWebLocks(browser, baseUrl) {
-  console.log("[1/4] Running Scenario 1: multi-tab Web Locks contention & recovery...");
+  console.log("[1/5] Running Scenario 1: multi-tab Web Locks contention & recovery...");
   const ctx = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
@@ -284,12 +310,8 @@ async function testMultiTabWebLocks(browser, baseUrl) {
       (await tabB.getByText("Workspace storage is already open in another window.").count()) === 0,
       "Tab B must unlock once Tab A releases Web Lock",
     );
-    await openSpaceAndFile(tabB, "Lock Space", "lock.txt");
-    // Focus editor to ensure Flutter materializes text input value for inspection.
-    const boxes = tabB.locator('[role="textbox"], input, textarea');
-    await boxes.last().click({ force: true });
-    await sleep(100);
-    const val = await readEditorText(tabB);
+    const lockFilesFrame = await openSpaceAndFile(tabB, "Lock Space", "lock.txt");
+    const val = await lockFilesFrame.locator("#editor").inputValue();
     assert(val.includes("committed-before-tab-b"), `Expected persisted file content, got: ${JSON.stringify(val)}`);
     console.log("  -> Scenario 1 passed.");
   } finally {
@@ -298,7 +320,7 @@ async function testMultiTabWebLocks(browser, baseUrl) {
 }
 
 async function testCrossTabIdbBlocked(browser, baseUrl) {
-  console.log("[2/4] Running Scenario 2: real cross-tab IndexedDB versionchange & blocked...");
+  console.log("[2/5] Running Scenario 2: real cross-tab IndexedDB versionchange & blocked...");
   const ctx = await browser.newContext({ locale: "en-US" });
   try {
     const blankUrl = `${baseUrl}/__test_blank.html`;
@@ -372,7 +394,7 @@ function findPidsByCmdline(needle) {
 }
 
 async function testSigkillCrashRecovery(chromium, executablePath, baseUrl) {
-  console.log("[3/4] Running Scenario 3: Chromium SIGKILL crash & cold IndexedDB/KEK recovery...");
+  console.log("[3/5] Running Scenario 3: Chromium SIGKILL crash & cold IndexedDB/KEK recovery...");
   const userDataDir = fs.mkdtempSync("/tmp/noosalt-pw-crash-");
   let ctx1 = null;
   let ctx2 = null;
@@ -420,10 +442,8 @@ async function testSigkillCrashRecovery(chromium, executablePath, baseUrl) {
       (await page2.getByText("Workspace storage is already open in another window.").count()) === 0,
       "OS crash must release Web Lock automatically on restart",
     );
-    await openSpaceAndFile(page2, "Crash Space", "durable.txt");
-    await page2.locator('[role="textbox"], input, textarea').last().click({ force: true });
-    await sleep(100);
-    const recovered = await readEditorText(page2);
+    const crashFilesFrame = await openSpaceAndFile(page2, "Crash Space", "durable.txt");
+    const recovered = await crashFilesFrame.locator("#editor").inputValue();
     assert(
       recovered.includes("survived-sigkill-v1"),
       `Expected recovered file content after SIGKILL, got: ${JSON.stringify(recovered)}`,
@@ -458,10 +478,10 @@ async function waitForClipboardHex(page, timeoutMs = 10000) {
 
 async function testDualBrowserRelaySync(browser, baseUrl) {
   if (process.env.NOOSALT_SKIP_RELAY_E2E === "1") {
-    console.log("[4/4] Skipped Scenario 4 (NOOSALT_SKIP_RELAY_E2E=1).");
+    console.log("[4/5] Skipped Scenario 4 (NOOSALT_SKIP_RELAY_E2E=1).");
     return;
   }
-  console.log("[4/4] Running Scenario 4: dual isolated browser pairing & encrypted Relay sync...");
+  console.log("[4/5] Running Scenario 4: dual isolated browser pairing & encrypted Relay sync...");
   const ctxA = await browser.newContext({
     locale: "en-US",
     viewport: { width: 1280, height: 800 },
@@ -518,10 +538,8 @@ async function testDualBrowserRelaySync(browser, baseUrl) {
 
     await pageB.getByRole("button", { name: "New Space", exact: true }).first().waitFor({ timeout: 60000 });
     await pageB.getByRole("button", { name: /Relay Space/ }).first().waitFor({ timeout: 60000 });
-    await openSpaceAndFile(pageB, "Relay Space", "synced.txt");
-    await pageB.locator('[role="textbox"], input, textarea').last().click({ force: true });
-    await sleep(100);
-    const syncedContent = await readEditorText(pageB);
+    const relayFilesFrame = await openSpaceAndFile(pageB, "Relay Space", "synced.txt", { timeout: 60000 });
+    const syncedContent = await relayFilesFrame.locator("#editor").inputValue();
     assert(
       syncedContent.includes("browser-to-browser-relay-ok"),
       `Expected synced file content on Browser B, got: ${JSON.stringify(syncedContent)}`,
@@ -530,6 +548,308 @@ async function testDualBrowserRelaySync(browser, baseUrl) {
   } finally {
     await ctxA.close();
     await ctxB.close();
+  }
+}
+
+async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
+  console.log("[5/5] Running Scenario 5: OS Kernel, App Store, Single-File Open-With, Save As & Sandbox...");
+  const ctx = await browser.newContext({
+    locale: "en-US",
+    viewport: { width: 1280, height: 840 },
+    permissions: ["clipboard-read", "clipboard-write"],
+  });
+  try {
+    const page = await ctx.newPage();
+    await bootApp(page, `${baseUrl}/?profile=pw-desktop`);
+    await createIdentity(page);
+
+    await page.getByRole("button", { name: "New Space", exact: true }).first().click();
+    await fillFlutterTextBox(page, "Desktop Space");
+    await page.getByRole("button", { name: "Create", exact: true }).click();
+
+    // 1. Single Desktop entry & sandbox + design token checks.
+    const { outerIframeEl, desktopFrame, filesIframeEl, filesFrame } = await getDesktopAndFilesFrames(page);
+    assert(
+      (await page.getByRole("button", { name: "Desktop", exact: true }).count()) === 0,
+      "Legacy dual-track Desktop toggle must not exist in outer Flutter chrome",
+    );
+    const outerSandbox = await outerIframeEl.getAttribute("sandbox");
+    assert(
+      outerSandbox === "allow-scripts",
+      `Expected outer desktop iframe sandbox="allow-scripts", got ${JSON.stringify(outerSandbox)}`,
+    );
+    assert(
+      (await outerIframeEl.getAttribute("data-app-id")) === "desktop",
+      "Expected outer iframe to launch with data-app-id=desktop",
+    );
+    const filesSandbox = await filesIframeEl.getAttribute("sandbox");
+    assert(
+      filesSandbox === "allow-scripts",
+      `Expected auto-launched Files app iframe sandbox="allow-scripts", got ${JSON.stringify(filesSandbox)}`,
+    );
+
+    const desktopPrimary = await desktopFrame
+      .locator(":root")
+      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ns-primary").trim());
+    const filesSurface = await filesFrame
+      .locator(":root")
+      .evaluate((el) => getComputedStyle(el).getPropertyValue("--ns-surface").trim());
+    assert(desktopPrimary.length > 0, "Expected --ns-primary injected on Desktop");
+    assert(filesSurface.length > 0, "Expected --ns-surface injected on Files App");
+
+    // 2. Verify Dock lists ONLY the 3 built-in userland apps (no crdt-pad / terminal / sample-app).
+    const dockLaunchIds = await desktopFrame
+      .locator("[data-app-launch]")
+      .evaluateAll((els) => els.map((e) => e.getAttribute("data-app-launch")));
+    assert(
+      dockLaunchIds.join(",") === "files,text-editor,app-store",
+      `Expected only built-in dock [files,text-editor,app-store], got ${JSON.stringify(dockLaunchIds)}`,
+    );
+
+    // 3. Create notes.md in Files -> auto-opens Text Editor via sys.open -> keep-alive & reuse check.
+    await filesFrame.locator("#newFileBtn").click();
+    const fileModalInput = filesFrame.locator('.ns-modal input[type="text"]');
+    await fileModalInput.waitFor({ timeout: 15000 });
+    await fileModalInput.fill("notes.md");
+    await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
+
+    const notesEditor = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+      .first();
+    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 25000 });
+    await notesEditor.locator("#editor").fill("hello-os-kernel");
+    await notesEditor.locator("#saveBtn").click();
+    await notesEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
+
+    const notesByteLen = Buffer.byteLength("hello-os-kernel", "utf8");
+    await notesEditor.locator("#tabHistoryBtn").click();
+    await notesEditor.locator("#historyView").getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
+    await notesEditor.locator("#tabContentBtn").click();
+
+    // Switch to Files tab (keep-alive) and re-click notes.md -> reuses existing Text Editor window.
+    await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).waitFor({ timeout: 15000 });
+    await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
+    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    assert(
+      (await desktopFrame.locator('noosalt-app iframe[data-app-id="text-editor"]').count()) === 1,
+      "Expected re-opening notes.md to reuse the single open Text Editor window",
+    );
+
+    // 4. Multi-instance blank Text Editor + Trusted Save As modal.
+    await desktopFrame.locator('[data-app-launch="text-editor"]').click();
+    await desktopFrame
+      .locator('noosalt-app iframe[data-app-id="text-editor"]')
+      .nth(1)
+      .waitFor({ timeout: 20000 });
+    const scratchEditor = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+      .first();
+    await scratchEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    await scratchEditor.locator("#editor").fill("scratch-saved-via-host");
+    await scratchEditor.locator("#saveBtn").click();
+
+    await page.getByText("Save As").first().waitFor({ timeout: 15000 });
+    await fillFlutterTextBox(page, "scratch.txt", { nth: -1 });
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await scratchEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
+
+    await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
+
+    // 5. Dogfood custom app creation inside /space/apps/custom-editor via Files + Text Editor.
+    const createSubdir = async (dirName) => {
+      await filesFrame.locator("#newFolderBtn").click();
+      const dirInput = filesFrame.locator('.ns-modal input[type="text"]');
+      await dirInput.waitFor({ timeout: 15000 });
+      await dirInput.fill(dirName);
+      await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
+      const dirBtn = filesFrame.locator("#entries").getByRole("button", { name: dirName, exact: true }).first();
+      await dirBtn.waitFor({ timeout: 15000 });
+      await dirBtn.click();
+    };
+    await createSubdir("apps");
+    await createSubdir("custom-editor");
+
+    const createAndSaveFileInCwd = async (name, bodyText) => {
+      await filesFrame.locator("#newFileBtn").click();
+      const inp = filesFrame.locator('.ns-modal input[type="text"]');
+      await inp.waitFor({ timeout: 15000 });
+      await inp.fill(name);
+      await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
+      const ed = desktopFrame
+        .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+        .first();
+      await ed.locator("#editor").waitFor({ state: "visible", timeout: 20000 });
+      await ed.locator("#editor").fill(bodyText);
+      await ed.locator("#saveBtn").click();
+      await ed.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
+      await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+      await filesFrame.locator("#entries").getByRole("button", { name, exact: true }).waitFor({ timeout: 15000 });
+    };
+
+    const customManifest = JSON.stringify(
+      {
+        schema_version: 1,
+        id: "custom-editor",
+        name: "Custom Editor",
+        version: "1",
+        entry: "index.html",
+        description: "Test custom markdown viewer",
+        ui_kit: true,
+        launch_mode: "multi_instance",
+        capabilities: [],
+        requested_mounts: [],
+        file_handlers: [
+          {
+            id: "md-open",
+            actions: ["view", "edit"],
+            mime_types: ["text/markdown"],
+            extensions: [".md"],
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    const customHtml = [
+      "<!doctype html>",
+      '<html><head><meta charset="utf-8"><title>Custom Editor</title></head>',
+      "<body>",
+      '  <div id="snap">SNAP_V1</div>',
+      '  <pre id="content"></pre>',
+      '  <div id="varStatus"></div>',
+      '  <div id="egressStatus"></div>',
+      "  <script>",
+      "    (async function() {",
+      "      await noosalt.ready();",
+      '      await noosalt.vfs.writeText("/var/seen.txt", "VAR_OK");',
+      '      document.getElementById("varStatus").textContent = await noosalt.vfs.readText("/var/seen.txt");',
+      "      const tgt = noosalt.sys.launchTarget();",
+      "      if (tgt && tgt.path) {",
+      '        document.getElementById("content").textContent = await noosalt.vfs.readText(tgt.path);',
+      "      }",
+      "      try {",
+      '        await fetch("https://example.com/");',
+      '        document.getElementById("egressStatus").textContent = "EGRESS_UNEXPECTED_OK";',
+      "      } catch (e) {",
+      '        document.getElementById("egressStatus").textContent = "EGRESS_BLOCKED:" + (e && e.message ? e.message : String(e));',
+      "      }",
+      "    })();",
+      "  </" + "script>",
+      "</body></html>",
+    ].join("\n");
+
+    await createAndSaveFileInCwd("manifest.json", customManifest);
+    await createAndSaveFileInCwd("index.html", customHtml);
+
+    // 6. Uninstalled Space app must NOT appear on Dock or hijack notes.md.
+    await desktopFrame.locator("#refreshBtn").click();
+    await sleep(250);
+    assert(
+      (await desktopFrame.locator('[data-app-launch="custom-editor"]').count()) === 0,
+      "Uninstalled Space app must never appear on Desktop Dock",
+    );
+    await filesFrame.locator("#breadcrumbs button").first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
+    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    assert(
+      (await page.getByText("Open with").count()) === 0,
+      "Uninstalled Space app must not trigger Open With chooser or hijack sys.open",
+    );
+
+    // 7. Open App Store -> inspect & install custom-editor via Trusted Flutter Install modal.
+    await desktopFrame.locator('[data-app-launch="app-store"]').click();
+    const storeFrame = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="app-store"]')
+      .first();
+    const customCard = storeFrame.locator('[data-pkg-id="custom-editor"]');
+    await customCard.waitFor({ timeout: 20000 });
+    await customCard.getByText("Not Installed", { exact: true }).waitFor({ timeout: 15000 });
+    await storeFrame.locator('[data-pkg-install="custom-editor"]').click();
+
+    await page.getByText("Install App").waitFor({ timeout: 15000 });
+    await page.getByText("Source Hash (BLAKE3)").waitFor({ timeout: 10000 });
+    await page.getByText("File Handlers").waitFor({ timeout: 10000 });
+    await page.getByRole("button", { name: "Install", exact: true }).click();
+
+    await customCard.getByText("Installed", { exact: true }).waitFor({ timeout: 20000 });
+    await desktopFrame.locator('[data-app-launch="custom-editor"]').waitFor({ timeout: 20000 });
+
+    // 8. Click notes.md -> Trusted Open With chooser -> select Custom Editor + Always -> isolated /open & /var & zero egress.
+    await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
+    await page.getByText("Open with").first().waitFor({ timeout: 15000 });
+    await page.getByText("Custom Editor").first().click();
+    await page.getByRole("button", { name: "Always", exact: true }).click();
+
+    const customIframeEl = desktopFrame
+      .locator('noosalt-app:not(.hidden) iframe[data-app-id="custom-editor"]')
+      .first();
+    await customIframeEl.waitFor({ timeout: 20000 });
+    assert(
+      (await customIframeEl.getAttribute("sandbox")) === "allow-scripts",
+      "Custom app iframe must stay sandboxed with allow-scripts only",
+    );
+    const customFrame = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="custom-editor"]')
+      .first();
+    await customFrame.locator("#snap").getByText("SNAP_V1").waitFor({ timeout: 15000 });
+    await customFrame.locator("#content").getByText("hello-os-kernel").waitFor({ timeout: 15000 });
+    await customFrame.locator("#varStatus").getByText("VAR_OK").waitFor({ timeout: 15000 });
+    await customFrame.locator("#egressStatus").getByText(/^EGRESS_BLOCKED:/).waitFor({ timeout: 15000 });
+
+    // 9. Mutate /space/apps/custom-editor/index.html -> installed snapshot stays SNAP_V1 while App Store reports Update Available.
+    await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "apps", exact: true }).click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "custom-editor", exact: true }).click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "index.html", exact: true }).click();
+
+    const indexEditor = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="text-editor"]')
+      .first();
+    await indexEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    await indexEditor.locator("#editor").fill(customHtml.replace("SNAP_V1", "SNAP_V2_TAMPERED"));
+    await indexEditor.locator("#saveBtn").click();
+    await indexEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
+
+    await desktopFrame.locator('.win-tab[data-window-app="custom-editor"] [data-window-close]').first().click();
+    await desktopFrame.locator('[data-app-launch="custom-editor"]').click();
+    await customFrame.locator("#snap").getByText("SNAP_V1").waitFor({ timeout: 20000 });
+    assert(
+      (await customFrame.locator("#snap").textContent()) === "SNAP_V1",
+      "Space source mutation must never silently overwrite installed local snapshot",
+    );
+
+    await desktopFrame.locator('.win-tab[data-window-app="app-store"] .win-tab-btn').first().click();
+    await customCard.getByText("Update Available", { exact: true }).waitFor({ timeout: 20000 });
+
+    // 10. Reset Default Apps preference + Uninstall custom-editor -> disappears from Dock & notes.md reverts to Text Editor.
+    await storeFrame.locator("#tabDefaultsBtn").click();
+    const clearBtn = storeFrame.locator('[data-clear-pref*=".md"]').first();
+    await clearBtn.waitFor({ timeout: 15000 });
+    await clearBtn.click();
+    await storeFrame.locator("#tabPackagesBtn").click();
+    await storeFrame.locator('[data-pkg-uninstall="custom-editor"]').click();
+
+    await customCard.getByText("Not Installed", { exact: true }).waitFor({ timeout: 20000 });
+    await sleep(250);
+    assert(
+      (await desktopFrame.locator('[data-app-launch="custom-editor"]').count()) === 0,
+      "Uninstalled app must disappear from Desktop Dock",
+    );
+
+    await desktopFrame.locator('.win-tab[data-window-app="files"] .win-tab-btn').first().click();
+    await filesFrame.locator("#breadcrumbs button").first().click();
+    await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
+    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 20000 });
+    assert(
+      (await notesEditor.locator("#editor").inputValue()).includes("hello-os-kernel"),
+      "After uninstalling custom-editor, clicking notes.md must auto-open built-in Text Editor",
+    );
+    console.log("  -> Scenario 5 passed.");
+  } finally {
+    await ctx.close();
   }
 }
 
@@ -552,6 +872,7 @@ async function main() {
 
     browser = await chromium.launch({ executablePath, headless: true });
     await testDualBrowserRelaySync(browser, baseUrl);
+    await testOsKernelAppStoreAndOpenWith(browser, baseUrl);
     console.log("All Playwright real-browser checks passed.");
   } finally {
     if (browser) {
