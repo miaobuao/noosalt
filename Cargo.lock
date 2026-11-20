@@ -938,6 +938,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "device-session"
+version = "0.1.0"
+dependencies = [
+ "identity-root",
+ "iroh",
+ "net-transport",
+ "protocol-crypto",
+ "protocol-types",
+ "replica-kernel",
+ "tokio",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "diatomic-waker"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
