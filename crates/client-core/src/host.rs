@@ -12,11 +12,11 @@ use std::net::SocketAddr;
 use std::ops::Deref;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Component, Path, PathBuf};
-#[cfg(target_arch = "wasm32")]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use crdt_doc::{CrdtDoc, DocEdit};
 use identity_root::RecoveryCard;
 #[cfg(not(target_arch = "wasm32"))]
 use iroh::RelayMode;
@@ -64,6 +64,12 @@ use crate::keyhost::{
 use crate::keyhost::{load_or_create_endpoint_key, load_subject_hint, save_subject_hint};
 use crate::model::*;
 use crate::{CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE};
+use space_apps::{
+    ApprovedMount, CAP_SHELL_EXEC, LaunchMode, MatchTier, OpenDecisionKind as CoreOpenDecision,
+    OpenPrefMatchKind, OpenPrefScope, PackageInstallStatus, ProcessKind, ProcessManager,
+};
+use space_shell::ShellSession;
+use space_vfs::{StaticTreeBackend, VfsError, VfsNodeKind as CoreVfsNodeKind, VfsPath};
 use zeroize::Zeroizing;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -160,6 +166,8 @@ struct NodeEntry {
     data_dir: NodeDirectory,
     relay_enabled: bool,
     handle: RuntimeHandle<HostRepo, HostObjects>,
+    vfs_apps: Arc<ProcessManager<HostRepo, HostObjects>>,
+    shells: Arc<tokio::sync::Mutex<BTreeMap<u64, ShellSession>>>,
     #[cfg(target_arch = "wasm32")]
     lease: Option<NamespaceLease>,
 }
@@ -167,6 +175,7 @@ struct NodeEntry {
 #[cfg(target_arch = "wasm32")]
 impl Drop for NodeEntry {
     fn drop(&mut self) {
+        self.vfs_apps.invalidate_all();
         if let Some(lease) = self.lease.take() {
             let _ = lease.begin_close();
             self.handle.begin_shutdown();
@@ -231,6 +240,32 @@ fn get_node(
         entry.data_dir.clone(),
         entry.relay_enabled,
         entry.handle.clone(),
+    ))
+}
+
+#[expect(clippy::type_complexity)]
+fn get_node_vfs(
+    node_id: u64,
+) -> Result<
+    (
+        NodeDirectory,
+        RuntimeHandle<HostRepo, HostObjects>,
+        Arc<ProcessManager<HostRepo, HostObjects>>,
+        Arc<tokio::sync::Mutex<BTreeMap<u64, ShellSession>>>,
+    ),
+    ClientError,
+> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        entry.data_dir.clone(),
+        entry.handle.clone(),
+        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.shells),
     ))
 }
 
@@ -1667,6 +1702,10 @@ pub async fn open_node(
             name: data_dir.clone(),
         };
 
+        let sys = Arc::new(
+            StaticTreeBackend::from_assets(sys_apps::system_assets())
+                .map_err(|e| map_vfs_error("init sys assets", e))?,
+        );
         #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))]
         let mut cfg = RuntimeConfig::new(CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE);
         #[cfg(target_arch = "wasm32")]
@@ -1713,6 +1752,8 @@ pub async fn open_node(
             NodeEntry {
                 data_dir: directory,
                 relay_enabled,
+                vfs_apps: Arc::new(ProcessManager::new(handle.clone(), sys)),
+                shells: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
                 handle,
                 #[cfg(target_arch = "wasm32")]
                 lease: Some(lease),
@@ -1787,6 +1828,10 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
         } else {
             Ok(())
         };
+        entry.vfs_apps.invalidate_all();
+        if let Ok(mut shells) = entry.shells.try_lock() {
+            shells.clear();
+        }
         entry.handle.begin_shutdown();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -2665,6 +2710,956 @@ pub fn subscribe_events(
         n0_future::task::spawn(task_fut);
     }
     Ok(())
+}
+
+pub async fn lock_node(node_id: u64) -> Result<LockState, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, vfs_apps, shells) = get_node_vfs(node_id)?;
+        let lock_state = handle
+            .lock()
+            .map_err(|e| ClientError::from_runtime("lock node", &e))?;
+        vfs_apps.invalidate_all();
+        shells.lock().await.clear();
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_lock_state(lock_state))
+    })
+    .await
+}
+
+fn map_vfs_error(op: &str, err: VfsError) -> ClientError {
+    let msg = format!("{op}: {err}");
+    match err {
+        VfsError::NotFound => ClientError::not_found(msg),
+        VfsError::MissingObject => ClientError::new(ClientErrorCode::MissingObject, msg),
+        VfsError::PermissionDenied | VfsError::ReadOnly | VfsError::SessionInvalidated => {
+            ClientError::new(ClientErrorCode::PermissionDenied, msg)
+        }
+        VfsError::AlreadyExists => ClientError::new(ClientErrorCode::AlreadyExists, msg),
+        VfsError::InvalidPath
+        | VfsError::InvalidInput(_)
+        | VfsError::NotADirectory
+        | VfsError::IsADirectory => ClientError::invalid_input(msg),
+        VfsError::Backend(_) => ClientError::internal(msg),
+    }
+}
+
+fn map_vfs_kind(kind: CoreVfsNodeKind) -> VfsNodeKind {
+    match kind {
+        CoreVfsNodeKind::File => VfsNodeKind::File,
+        CoreVfsNodeKind::Directory => VfsNodeKind::Directory,
+        CoreVfsNodeKind::CrdtDoc => VfsNodeKind::CrdtDoc,
+    }
+}
+
+fn map_launch_mode(m: LaunchMode) -> LaunchModeKind {
+    match m {
+        LaunchMode::SingleInstance => LaunchModeKind::SingleInstance,
+        LaunchMode::MultiInstance => LaunchModeKind::MultiInstance,
+    }
+}
+
+fn map_process_kind(k: ProcessKind) -> ProcessKindInfo {
+    match k {
+        ProcessKind::Gui => ProcessKindInfo::Gui,
+        ProcessKind::Service => ProcessKindInfo::Service,
+    }
+}
+
+fn map_install_status(s: PackageInstallStatus) -> PackageInstallStatusKind {
+    match s {
+        PackageInstallStatus::BuiltIn => PackageInstallStatusKind::BuiltIn,
+        PackageInstallStatus::NotInstalled => PackageInstallStatusKind::NotInstalled,
+        PackageInstallStatus::Installed => PackageInstallStatusKind::Installed,
+        PackageInstallStatus::UpdateAvailable => PackageInstallStatusKind::UpdateAvailable,
+    }
+}
+
+fn map_pref_scope(s: OpenPrefScope) -> OpenPrefScopeKind {
+    match s {
+        OpenPrefScope::Global => OpenPrefScopeKind::Global,
+        OpenPrefScope::Space => OpenPrefScopeKind::Space,
+    }
+}
+
+fn unmap_pref_scope(s: OpenPrefScopeKind) -> OpenPrefScope {
+    match s {
+        OpenPrefScopeKind::Global => OpenPrefScope::Global,
+        OpenPrefScopeKind::Space => OpenPrefScope::Space,
+    }
+}
+
+fn map_pref_match_kind(k: OpenPrefMatchKind) -> OpenPrefMatchKindInfo {
+    match k {
+        OpenPrefMatchKind::Extension => OpenPrefMatchKindInfo::Extension,
+        OpenPrefMatchKind::MimeExact => OpenPrefMatchKindInfo::MimeExact,
+        OpenPrefMatchKind::MimeFamily => OpenPrefMatchKindInfo::MimeFamily,
+    }
+}
+
+fn unmap_pref_match_kind(k: OpenPrefMatchKindInfo) -> OpenPrefMatchKind {
+    match k {
+        OpenPrefMatchKindInfo::Extension => OpenPrefMatchKind::Extension,
+        OpenPrefMatchKindInfo::MimeExact => OpenPrefMatchKind::MimeExact,
+        OpenPrefMatchKindInfo::MimeFamily => OpenPrefMatchKind::MimeFamily,
+    }
+}
+
+fn map_package_summary(p: space_apps::PackageSummary) -> PackageSummaryInfo {
+    PackageSummaryInfo {
+        app_id: p.app_id,
+        name: p.name,
+        version: p.version,
+        entry: p.entry,
+        description: p.description,
+        ui_kit: p.ui_kit,
+        launch_mode: map_launch_mode(p.launch_mode),
+        built_in: p.built_in,
+        overrides_built_in: p.overrides_built_in,
+        source_path: p.source_path,
+        install_status: map_install_status(p.install_status),
+        installed_hash_hex: p.installed_hash_hex,
+        source_hash_hex: p.source_hash_hex,
+        requested_mounts: p
+            .requested_mounts
+            .into_iter()
+            .map(|m| AppMountSpec {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect(),
+        approved_mounts: p
+            .approved_mounts
+            .into_iter()
+            .map(|m| AppMountSpec {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect(),
+        requested_capabilities: p.requested_capabilities,
+        approved_capabilities: p.approved_capabilities,
+        file_handlers: p
+            .file_handlers
+            .into_iter()
+            .map(|h| FileHandlerInfo {
+                id: h.id,
+                actions: h.actions,
+                mime_types: h.mime_types,
+                extensions: h.extensions,
+            })
+            .collect(),
+        services: p
+            .services
+            .into_iter()
+            .map(|s| ServiceSpecInfo {
+                id: s.id,
+                entry: s.entry,
+                triggers: s.triggers,
+            })
+            .collect(),
+    }
+}
+
+fn map_open_target(t: space_apps::OpenTargetInfo) -> OpenTargetInfo {
+    OpenTargetInfo {
+        handle_id: t.handle_id,
+        path: t.path,
+        display_path: t.display_path,
+        name: t.name,
+        mime: t.mime,
+        action: t.action,
+        writable: t.writable,
+    }
+}
+
+fn map_launched_process(l: space_apps::LaunchedProcess) -> LaunchedProcessInfo {
+    LaunchedProcessInfo {
+        pid: l.pid,
+        ppid: l.ppid,
+        kind: map_process_kind(l.kind),
+        app_id: l.app_id,
+        name: l.name,
+        ui_kit: l.ui_kit,
+        launch_mode: map_launch_mode(l.launch_mode),
+        built_in: l.built_in,
+        tree_hash_hex: l.tree_hash_hex,
+        entry_path: l.entry_path,
+        entry_html: l.entry_html,
+        mounts: map_mounts(l.mounts),
+        capabilities: l.capabilities,
+    }
+}
+
+fn map_mounts(mounts: Vec<space_vfs::MountInfo>) -> Vec<VfsMountInfo> {
+    mounts
+        .into_iter()
+        .map(|m| VfsMountInfo {
+            mount_point: m.mount_point.as_str().to_owned(),
+            readonly: !m.writable,
+            source: m.label,
+        })
+        .collect()
+}
+
+fn doc_state_info(
+    doc: &CrdtDoc,
+    tips: Vec<protocol_types::FileVersionId>,
+) -> Result<CrdtDocStateInfo, ClientError> {
+    let mut map_obj = serde_json::Map::new();
+    for (k, v) in doc.map().iter() {
+        map_obj.insert(k.to_owned(), v.to_json());
+    }
+    let list_arr: Vec<serde_json::Value> = doc.list().iter().map(|v| v.to_json()).collect();
+    let map_json = serde_json::to_string(&map_obj)
+        .map_err(|e| ClientError::internal(format!("serialize crdt map: {e}")))?;
+    let list_json = serde_json::to_string(&list_arr)
+        .map_err(|e| ClientError::internal(format!("serialize crdt list: {e}")))?;
+    let frontiers = doc
+        .frontiers()
+        .as_set()
+        .iter()
+        .map(|id| {
+            format!(
+                "{}:{}:{}",
+                id.lamport,
+                hex::encode(id.replica.as_bytes()),
+                id.seq
+            )
+        })
+        .collect();
+    let tips = tips
+        .into_iter()
+        .map(|v| hex::encode(v.fact_id().object_id().as_bytes()))
+        .collect();
+    Ok(CrdtDocStateInfo {
+        text: doc.text(),
+        map_json,
+        list_json,
+        frontiers,
+        tips,
+        op_count: doc.op_count() as u64,
+    })
+}
+
+pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
+    let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("sys asset path", e))?;
+    let bytes = sys_apps::read_system_asset(vfs_path.as_str())
+        .ok_or_else(|| ClientError::not_found(format!("missing sys asset '{path}'")))?;
+    Ok(bytes.to_vec())
+}
+
+pub async fn proc_spawn_desktop(
+    node_id: u64,
+    space_hex: String,
+    force_builtin: bool,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, handle, pm, _) = get_node_vfs(node_id)?;
+        let status = handle
+            .status_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("node status", &e))?;
+        if status.lock_state != HostLockState::Unlocked {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "node is locked",
+            ));
+        }
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let spaces = handle
+            .list_spaces_committed()
+            .await
+            .map_err(|e| ClientError::from_runtime("list spaces", &e))?;
+        if !spaces.iter().any(|s| s.space == space) {
+            return Err(ClientError::not_found(format!(
+                "unknown space '{space_hex}'"
+            )));
+        }
+        let launched = pm
+            .spawn_desktop(space, force_builtin)
+            .await
+            .map_err(|e| map_vfs_error("spawn desktop", e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn proc_spawn_app(
+    node_id: u64,
+    desktop_pid: u64,
+    app_id: String,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let launched = pm
+            .spawn_app(desktop_pid, &app_id)
+            .await
+            .map_err(|e| map_vfs_error("spawn app", e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn proc_list(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<ProcessSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let list = pm
+            .list_processes(space)
+            .map_err(|e| map_vfs_error("list processes", e))?;
+        Ok(list
+            .into_iter()
+            .map(|p| ProcessSummaryInfo {
+                pid: p.pid,
+                ppid: p.ppid,
+                kind: map_process_kind(p.kind),
+                app_id: p.app_id,
+                name: p.name,
+                space_hex: p.space_hex,
+                built_in: p.built_in,
+                active_target: p.active_target.map(map_open_target),
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, shells) = get_node_vfs(node_id)?;
+        let killed = pm
+            .kill_process(pid)
+            .map_err(|e| map_vfs_error("kill process", e))?;
+        if !killed.is_empty() {
+            let mut guard = shells.lock().await;
+            for p in &killed {
+                guard.remove(p);
+            }
+        }
+        Ok(killed)
+    })
+    .await
+}
+
+pub async fn proc_grant_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let mounts = pm
+            .grant_process_mount(pid, &mount_point, &space_subpath, writable)
+            .await
+            .map_err(|e| map_vfs_error("grant mount", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn pkg_list_installed(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<PackageSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let list = pm
+            .list_installed_packages(space)
+            .await
+            .map_err(|e| map_vfs_error("list installed packages", e))?;
+        Ok(list.into_iter().map(map_package_summary).collect())
+    })
+    .await
+}
+
+pub async fn pkg_list_catalog(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<PackageSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let list = pm
+            .list_catalog_packages(space)
+            .await
+            .map_err(|e| map_vfs_error("list package catalog", e))?;
+        Ok(list.into_iter().map(map_package_summary).collect())
+    })
+    .await
+}
+
+pub async fn pkg_inspect_catalog(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+) -> Result<PackageSummaryInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let pkg = pm
+            .inspect_catalog_package(space, &app_id)
+            .await
+            .map_err(|e| map_vfs_error("inspect package", e))?;
+        Ok(map_package_summary(pkg))
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pkg_install_or_update(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+    approved_mounts: Vec<AppMountSpec>,
+    approved_capabilities: Vec<String>,
+    installed_at_ms: u64,
+) -> Result<PackageInstallOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, shells) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let mounts = approved_mounts
+            .into_iter()
+            .map(|m| ApprovedMount {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect();
+        let outcome = pm
+            .install_or_update_package(
+                space,
+                &app_id,
+                mounts,
+                approved_capabilities,
+                installed_at_ms,
+            )
+            .await
+            .map_err(|e| map_vfs_error("install package", e))?;
+        if !outcome.killed_pids.is_empty() {
+            let mut guard = shells.lock().await;
+            for p in &outcome.killed_pids {
+                guard.remove(p);
+            }
+        }
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(PackageInstallOutcomeInfo {
+            summary: map_package_summary(outcome.summary),
+            killed_pids: outcome.killed_pids,
+        })
+    })
+    .await
+}
+
+pub async fn pkg_uninstall(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+) -> Result<PackageUninstallOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, shells) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let outcome = pm
+            .uninstall_package(space, &app_id)
+            .await
+            .map_err(|e| map_vfs_error("uninstall package", e))?;
+        if !outcome.killed_pids.is_empty() {
+            let mut guard = shells.lock().await;
+            for p in &outcome.killed_pids {
+                guard.remove(p);
+            }
+        }
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(PackageUninstallOutcomeInfo {
+            removed: outcome.removed,
+            killed_pids: outcome.killed_pids,
+        })
+    })
+    .await
+}
+
+pub async fn sys_resolve_open(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+    action: String,
+    force_chooser: bool,
+) -> Result<OpenResolutionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let res = pm
+            .resolve_open(caller_pid, &path, &action, force_chooser)
+            .await
+            .map_err(|e| map_vfs_error("resolve open", e))?;
+        Ok(OpenResolutionInfo {
+            path: res.path,
+            file_name: res.file_name,
+            mime: res.mime,
+            extension: res.extension,
+            action: res.action,
+            writable: res.writable,
+            decision: match res.decision {
+                CoreOpenDecision::AutoLaunch => OpenDecisionKind::AutoLaunch,
+                CoreOpenDecision::Choose => OpenDecisionKind::Choose,
+                CoreOpenDecision::NoHandler => OpenDecisionKind::NoHandler,
+            },
+            auto_app_id: res.auto_app_id,
+            active_pref_scope: res.active_pref_scope.map(map_pref_scope),
+            active_pref_app_id: res.active_pref_app_id,
+            candidates: res
+                .candidates
+                .into_iter()
+                .map(|c| OpenHandlerCandidateInfo {
+                    app_id: c.app_id,
+                    name: c.name,
+                    built_in: c.built_in,
+                    handler_id: c.handler_id,
+                    tier: match c.tier {
+                        MatchTier::Exact => OpenHandlerMatchTierKind::Exact,
+                        MatchTier::Family => OpenHandlerMatchTierKind::Family,
+                        MatchTier::Fallback => OpenHandlerMatchTierKind::Fallback,
+                    },
+                    match_reason: c.match_reason,
+                })
+                .collect(),
+        })
+    })
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sys_commit_open(
+    node_id: u64,
+    caller_pid: u64,
+    desktop_pid: u64,
+    path: String,
+    action: String,
+    target_app_id: String,
+    save_pref_scope: Option<OpenPrefScopeKind>,
+    save_pref_match_kind: Option<OpenPrefMatchKindInfo>,
+) -> Result<CommittedOpenInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let save_pref = match (save_pref_scope, save_pref_match_kind) {
+            (Some(s), Some(k)) => Some((unmap_pref_scope(s), unmap_pref_match_kind(k))),
+            (Some(s), None) => Some((unmap_pref_scope(s), OpenPrefMatchKind::Extension)),
+            _ => None,
+        };
+        let committed = pm
+            .commit_open(
+                caller_pid,
+                desktop_pid,
+                &path,
+                &action,
+                &target_app_id,
+                save_pref,
+            )
+            .await
+            .map_err(|e| map_vfs_error("commit open", e))?;
+        if save_pref.is_some() {
+            flush_if_web_for_handle(&dir, &handle).await?;
+        }
+        Ok(CommittedOpenInfo {
+            reused_existing: committed.reused_existing,
+            launched: committed.launched.map(map_launched_process),
+            pid: committed.pid,
+            target: map_open_target(committed.target),
+        })
+    })
+    .await
+}
+
+pub async fn sys_commit_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    dir_subpath: String,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<OpenTargetInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let target = pm
+            .commit_save_as(caller_pid, &dir_subpath, &file_name, &data)
+            .await
+            .map_err(|e| map_vfs_error("save as", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(map_open_target(target))
+    })
+    .await
+}
+
+pub async fn prefs_list_open_with(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<OpenPrefEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let list = pm
+            .list_open_with_prefs(space)
+            .await
+            .map_err(|e| map_vfs_error("list open-with prefs", e))?;
+        Ok(list
+            .into_iter()
+            .map(|p| OpenPrefEntryInfo {
+                scope: map_pref_scope(p.scope),
+                match_kind: map_pref_match_kind(p.match_kind),
+                key: p.key,
+                app_id: p.app_id,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn prefs_clear_open_with(
+    node_id: u64,
+    space_hex: String,
+    scope: OpenPrefScopeKind,
+    match_kind: OpenPrefMatchKindInfo,
+    key: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        pm.clear_open_with_pref(
+            space,
+            unmap_pref_scope(scope),
+            unmap_pref_match_kind(match_kind),
+            &key,
+        )
+        .await
+        .map_err(|e| map_vfs_error("clear open-with pref", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs stat pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs stat path", e))?;
+        let st = proc_ref
+            .namespace
+            .stat(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs stat", e))?;
+        Ok(VfsStatInfo {
+            path: st.path.as_str().to_owned(),
+            kind: map_vfs_kind(st.kind),
+            size: st.size,
+            readonly: st.readonly,
+            version_hex: st.version_hex,
+            resource_hex: st.resource_hex,
+            entry_hex: st.entry_hex,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_readdir(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<VfsDirEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs readdir pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs readdir path", e))?;
+        let items = proc_ref
+            .namespace
+            .readdir(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs readdir", e))?;
+        Ok(items
+            .into_iter()
+            .map(|e| VfsDirEntryInfo {
+                name: e.name,
+                kind: map_vfs_kind(e.kind),
+                size: e.size,
+                readonly: e.readonly,
+                resource_hex: e.resource_hex,
+                entry_hex: e.entry_hex,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn vfs_read(node_id: u64, pid: u64, path: String) -> Result<Vec<u8>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs read pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs read path", e))?;
+        proc_ref
+            .namespace
+            .read(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs read", e))
+    })
+    .await
+}
+
+pub async fn vfs_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs write pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs write path", e))?;
+        proc_ref
+            .namespace
+            .write(&vfs_path, &data)
+            .await
+            .map_err(|e| map_vfs_error("vfs write", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_mkdir(node_id: u64, pid: u64, path: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs mkdir pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs mkdir path", e))?;
+        proc_ref
+            .namespace
+            .mkdir(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs mkdir", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs remove pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs remove path", e))?;
+        proc_ref
+            .namespace
+            .remove(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs remove", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_rename(
+    node_id: u64,
+    pid: u64,
+    from: String,
+    to: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs rename pid", e))?;
+        let from_path = VfsPath::parse(&from).map_err(|e| map_vfs_error("vfs rename from", e))?;
+        let to_path = VfsPath::parse(&to).map_err(|e| map_vfs_error("vfs rename to", e))?;
+        proc_ref
+            .namespace
+            .rename(&from_path, &to_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs rename", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_list_mounts(node_id: u64, pid: u64) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs mounts pid", e))?;
+        let mounts = proc_ref
+            .namespace
+            .mounts()
+            .map_err(|e| map_vfs_error("vfs mounts", e))?;
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn vfs_file_history(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<FileVersionInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs history pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs history path", e))?;
+        let versions = proc_ref
+            .file_history(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("vfs history", e))?;
+        Ok(versions
+            .into_iter()
+            .map(|v| FileVersionInfo {
+                version_hex: v.version_hex,
+                author_user_hex: v.author_user_hex,
+                author_device_hex: v.author_device_hex,
+                total_length: v.total_length,
+                parent_count: v.parent_count,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn crdt_open(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<CrdtDocStateInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("crdt open pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("crdt open path", e))?;
+        let opened = proc_ref
+            .open_crdt_doc(&vfs_path)
+            .await
+            .map_err(|e| map_vfs_error("crdt open", e))?;
+        doc_state_info(&opened.doc, opened.tips)
+    })
+    .await
+}
+
+pub async fn crdt_apply_edit(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    edit_json: String,
+) -> Result<CrdtDocStateInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("crdt edit pid", e))?;
+        let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("crdt edit path", e))?;
+        let edit: DocEdit = serde_json::from_str(&edit_json)
+            .map_err(|e| ClientError::invalid_input(format!("invalid crdt edit json: {e}")))?;
+        let (doc, _target, tips) = proc_ref
+            .apply_crdt_edit(&vfs_path, edit)
+            .await
+            .map_err(|e| map_vfs_error("crdt edit", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        doc_state_info(&doc, tips)
+    })
+    .await
+}
+
+pub async fn crdt_export_shallow_snapshot(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    dest_path: String,
+) -> Result<CrdtShallowExportInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, _) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("crdt shallow pid", e))?;
+        let src_vfs = VfsPath::parse(&path).map_err(|e| map_vfs_error("crdt shallow src", e))?;
+        let dst_vfs =
+            VfsPath::parse(&dest_path).map_err(|e| map_vfs_error("crdt shallow dst", e))?;
+        let (clean_doc, bytes) = proc_ref
+            .export_crdt_shallow_snapshot(&src_vfs, &dst_vfs)
+            .await
+            .map_err(|e| map_vfs_error("crdt shallow export", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        let state = doc_state_info(&clean_doc, Vec::new())?;
+        Ok(CrdtShallowExportInfo {
+            dest_path,
+            byte_len: bytes.len() as u64,
+            state,
+        })
+    })
+    .await
+}
+
+pub async fn shell_exec(
+    node_id: u64,
+    pid: u64,
+    cwd: Option<String>,
+    command: String,
+) -> Result<ShellExecInfo, ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm, shells) = get_node_vfs(node_id)?;
+        let proc_ref = pm.process(pid).map_err(|e| map_vfs_error("shell pid", e))?;
+        if !proc_ref.has_capability(CAP_SHELL_EXEC) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "process lacks shell.exec capability",
+            ));
+        }
+        let mut shell = {
+            let mut guard = shells.lock().await;
+            guard.remove(&pid).unwrap_or_default()
+        };
+        if let Some(raw_cwd) = cwd {
+            let p = VfsPath::parse(&raw_cwd).map_err(|e| map_vfs_error("shell cwd", e))?;
+            let stat = proc_ref
+                .namespace
+                .stat(&p)
+                .await
+                .map_err(|e| map_vfs_error("shell cwd", e))?;
+            if stat.kind != CoreVfsNodeKind::Directory {
+                return Err(ClientError::invalid_input("cwd is not a directory"));
+            }
+            shell.cwd = p;
+        }
+        let out = shell.execute(&proc_ref.namespace, &command).await;
+        if !proc_ref.namespace.is_invalidated() {
+            let mut guard = shells.lock().await;
+            guard.insert(pid, shell);
+        }
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(ShellExecInfo {
+            stdout: out.stdout,
+            stderr: out.stderr,
+            exit_code: out.exit_code,
+            cwd: out.cwd.as_str().to_owned(),
+        })
+    })
+    .await
 }
 
 #[cfg(all(test, target_arch = "wasm32"))]

@@ -211,3 +211,248 @@ pub struct BundlePreview {
     pub id_hex: String,
     pub addrs: Vec<String>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsNodeKind {
+    File,
+    Directory,
+    CrdtDoc,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsStatInfo {
+    pub path: String,
+    pub kind: VfsNodeKind,
+    pub size: u64,
+    pub readonly: bool,
+    pub version_hex: Option<String>,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsDirEntryInfo {
+    pub name: String,
+    pub kind: VfsNodeKind,
+    pub size: u64,
+    pub readonly: bool,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsMountInfo {
+    pub mount_point: String,
+    pub readonly: bool,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppMountSpec {
+    pub mount_point: String,
+    pub space_subpath: String,
+    pub writable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchModeKind {
+    SingleInstance,
+    MultiInstance,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessKindInfo {
+    Gui,
+    Service,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageInstallStatusKind {
+    BuiltIn,
+    NotInstalled,
+    Installed,
+    UpdateAvailable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileHandlerInfo {
+    pub id: String,
+    pub actions: Vec<String>,
+    pub mime_types: Vec<String>,
+    pub extensions: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceSpecInfo {
+    pub id: String,
+    pub entry: String,
+    pub triggers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageSummaryInfo {
+    pub app_id: String,
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub description: Option<String>,
+    pub ui_kit: bool,
+    pub launch_mode: LaunchModeKind,
+    pub built_in: bool,
+    pub overrides_built_in: bool,
+    pub source_path: String,
+    pub install_status: PackageInstallStatusKind,
+    pub installed_hash_hex: Option<String>,
+    pub source_hash_hex: String,
+    pub requested_mounts: Vec<AppMountSpec>,
+    pub approved_mounts: Vec<AppMountSpec>,
+    pub requested_capabilities: Vec<String>,
+    pub approved_capabilities: Vec<String>,
+    pub file_handlers: Vec<FileHandlerInfo>,
+    pub services: Vec<ServiceSpecInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenTargetInfo {
+    pub handle_id: String,
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub mime: String,
+    pub action: String,
+    pub writable: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessSummaryInfo {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKindInfo,
+    pub app_id: String,
+    pub name: String,
+    pub space_hex: String,
+    pub built_in: bool,
+    pub active_target: Option<OpenTargetInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchedProcessInfo {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKindInfo,
+    pub app_id: String,
+    pub name: String,
+    pub ui_kit: bool,
+    pub launch_mode: LaunchModeKind,
+    pub built_in: bool,
+    pub tree_hash_hex: String,
+    pub entry_path: String,
+    pub entry_html: String,
+    pub mounts: Vec<VfsMountInfo>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenPrefScopeKind {
+    Global,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenPrefMatchKindInfo {
+    Extension,
+    MimeExact,
+    MimeFamily,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenPrefEntryInfo {
+    pub scope: OpenPrefScopeKind,
+    pub match_kind: OpenPrefMatchKindInfo,
+    pub key: String,
+    pub app_id: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenHandlerMatchTierKind {
+    Exact,
+    Family,
+    Fallback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenHandlerCandidateInfo {
+    pub app_id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub handler_id: String,
+    pub tier: OpenHandlerMatchTierKind,
+    pub match_reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenDecisionKind {
+    AutoLaunch,
+    Choose,
+    NoHandler,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenResolutionInfo {
+    pub path: String,
+    pub file_name: String,
+    pub mime: String,
+    pub extension: String,
+    pub action: String,
+    pub writable: bool,
+    pub decision: OpenDecisionKind,
+    pub auto_app_id: Option<String>,
+    pub active_pref_scope: Option<OpenPrefScopeKind>,
+    pub active_pref_app_id: Option<String>,
+    pub candidates: Vec<OpenHandlerCandidateInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedOpenInfo {
+    pub reused_existing: bool,
+    pub launched: Option<LaunchedProcessInfo>,
+    pub pid: u64,
+    pub target: OpenTargetInfo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstallOutcomeInfo {
+    pub summary: PackageSummaryInfo,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUninstallOutcomeInfo {
+    pub removed: bool,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtDocStateInfo {
+    pub text: String,
+    pub map_json: String,
+    pub list_json: String,
+    pub frontiers: Vec<String>,
+    pub tips: Vec<String>,
+    pub op_count: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtShallowExportInfo {
+    pub dest_path: String,
+    pub byte_len: u64,
+    pub state: CrdtDocStateInfo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellExecInfo {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub cwd: String,
+}

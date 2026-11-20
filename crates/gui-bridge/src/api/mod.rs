@@ -311,6 +311,326 @@ pub async fn watch_events(
         .map_err(Into::into)
 }
 
+pub async fn lock_node(node_id: u64) -> Result<LockStateDto, ClientErrorDto> {
+    host::lock_node(node_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientErrorDto> {
+    host::read_sys_asset(path).await.map_err(Into::into)
+}
+
+pub async fn proc_spawn_desktop(
+    node_id: u64,
+    space_hex: String,
+    force_builtin: bool,
+) -> Result<LaunchedProcessDto, ClientErrorDto> {
+    host::proc_spawn_desktop(node_id, space_hex, force_builtin)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn proc_spawn_app(
+    node_id: u64,
+    desktop_pid: u64,
+    app_id: String,
+) -> Result<LaunchedProcessDto, ClientErrorDto> {
+    host::proc_spawn_app(node_id, desktop_pid, app_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn proc_list(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<ProcessSummaryDto>, ClientErrorDto> {
+    host::proc_list(node_id, space_hex)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientErrorDto> {
+    host::proc_kill(node_id, pid).await.map_err(Into::into)
+}
+
+pub async fn proc_grant_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
+    host::proc_grant_mount(node_id, pid, mount_point, space_subpath, writable)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn pkg_list_installed(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
+    host::pkg_list_installed(node_id, space_hex)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn pkg_list_catalog(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<PackageSummaryDto>, ClientErrorDto> {
+    host::pkg_list_catalog(node_id, space_hex)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn pkg_inspect_catalog(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+) -> Result<PackageSummaryDto, ClientErrorDto> {
+    host::pkg_inspect_catalog(node_id, space_hex, app_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pkg_install_or_update(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+    approved_mounts: Vec<AppMountSpecDto>,
+    approved_capabilities: Vec<String>,
+    installed_at_ms: u64,
+) -> Result<PackageInstallOutcomeDto, ClientErrorDto> {
+    let mounts = approved_mounts.into_iter().map(Into::into).collect();
+    host::pkg_install_or_update(
+        node_id,
+        space_hex,
+        app_id,
+        mounts,
+        approved_capabilities,
+        installed_at_ms,
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn pkg_uninstall(
+    node_id: u64,
+    space_hex: String,
+    app_id: String,
+) -> Result<PackageUninstallOutcomeDto, ClientErrorDto> {
+    host::pkg_uninstall(node_id, space_hex, app_id)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn sys_resolve_open(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+    action: String,
+    force_chooser: bool,
+) -> Result<OpenResolutionDto, ClientErrorDto> {
+    host::sys_resolve_open(node_id, caller_pid, path, action, force_chooser)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn sys_commit_open(
+    node_id: u64,
+    caller_pid: u64,
+    desktop_pid: u64,
+    path: String,
+    action: String,
+    target_app_id: String,
+    save_pref_scope: Option<OpenPrefScopeDto>,
+    save_pref_match_kind: Option<OpenPrefMatchKindDto>,
+) -> Result<CommittedOpenDto, ClientErrorDto> {
+    host::sys_commit_open(
+        node_id,
+        caller_pid,
+        desktop_pid,
+        path,
+        action,
+        target_app_id,
+        save_pref_scope.map(Into::into),
+        save_pref_match_kind.map(Into::into),
+    )
+    .await
+    .map(Into::into)
+    .map_err(Into::into)
+}
+
+pub async fn sys_commit_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    dir_subpath: String,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<OpenTargetDto, ClientErrorDto> {
+    host::sys_commit_save_as(node_id, caller_pid, dir_subpath, file_name, data)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn prefs_list_open_with(
+    node_id: u64,
+    space_hex: String,
+) -> Result<Vec<OpenPrefEntryDto>, ClientErrorDto> {
+    host::prefs_list_open_with(node_id, space_hex)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn prefs_clear_open_with(
+    node_id: u64,
+    space_hex: String,
+    scope: OpenPrefScopeDto,
+    match_kind: OpenPrefMatchKindDto,
+    key: String,
+) -> Result<(), ClientErrorDto> {
+    host::prefs_clear_open_with(node_id, space_hex, scope.into(), match_kind.into(), key)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatDto, ClientErrorDto> {
+    host::vfs_stat(node_id, pid, path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn vfs_readdir(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<VfsDirEntryDto>, ClientErrorDto> {
+    host::vfs_readdir(node_id, pid, path)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn vfs_read(node_id: u64, pid: u64, path: String) -> Result<Vec<u8>, ClientErrorDto> {
+    host::vfs_read(node_id, pid, path).await.map_err(Into::into)
+}
+
+pub async fn vfs_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_write(node_id, pid, path, data)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_mkdir(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {
+    host::vfs_mkdir(node_id, pid, path)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {
+    host::vfs_remove(node_id, pid, path)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_rename(
+    node_id: u64,
+    pid: u64,
+    from: String,
+    to: String,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_rename(node_id, pid, from, to)
+        .await
+        .map_err(Into::into)
+}
+
+pub async fn vfs_list_mounts(node_id: u64, pid: u64) -> Result<Vec<VfsMountDto>, ClientErrorDto> {
+    host::vfs_list_mounts(node_id, pid)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn vfs_file_history(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<FileVersionDto>, ClientErrorDto> {
+    host::vfs_file_history(node_id, pid, path)
+        .await
+        .map(|items| items.into_iter().map(Into::into).collect())
+        .map_err(Into::into)
+}
+
+pub async fn crdt_open(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<CrdtDocStateDto, ClientErrorDto> {
+    host::crdt_open(node_id, pid, path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn crdt_apply_edit(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    edit_json: String,
+) -> Result<CrdtDocStateDto, ClientErrorDto> {
+    host::crdt_apply_edit(node_id, pid, path, edit_json)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn crdt_export_shallow_snapshot(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    dest_path: String,
+) -> Result<CrdtShallowExportDto, ClientErrorDto> {
+    host::crdt_export_shallow_snapshot(node_id, pid, path, dest_path)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
+pub async fn shell_exec(
+    node_id: u64,
+    pid: u64,
+    cwd: Option<String>,
+    command: String,
+) -> Result<ShellExecDto, ClientErrorDto> {
+    host::shell_exec(node_id, pid, cwd, command)
+        .await
+        .map(Into::into)
+        .map_err(Into::into)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -259,3 +259,311 @@ Stream<WatchBatchDto> watchEvents({
   nodeId: nodeId,
   cursor: cursor,
 );
+
+Future<LockStateDto> lockNode({required BigInt nodeId}) =>
+    GuiBridgeLib.instance.api.crateApiLockNode(nodeId: nodeId);
+
+Future<Uint8List> readSysAsset({required String path}) =>
+    GuiBridgeLib.instance.api.crateApiReadSysAsset(path: path);
+
+Future<LaunchedProcessDto> procSpawnDesktop({
+  required BigInt nodeId,
+  required String spaceHex,
+  required bool forceBuiltin,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnDesktop(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  forceBuiltin: forceBuiltin,
+);
+
+Future<LaunchedProcessDto> procSpawnApp({
+  required BigInt nodeId,
+  required BigInt desktopPid,
+  required String appId,
+}) => GuiBridgeLib.instance.api.crateApiProcSpawnApp(
+  nodeId: nodeId,
+  desktopPid: desktopPid,
+  appId: appId,
+);
+
+Future<List<ProcessSummaryDto>> procList({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiProcList(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<Uint64List> procKill({required BigInt nodeId, required BigInt pid}) =>
+    GuiBridgeLib.instance.api.crateApiProcKill(nodeId: nodeId, pid: pid);
+
+Future<List<VfsMountDto>> procGrantMount({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String mountPoint,
+  required String spaceSubpath,
+  required bool writable,
+}) => GuiBridgeLib.instance.api.crateApiProcGrantMount(
+  nodeId: nodeId,
+  pid: pid,
+  mountPoint: mountPoint,
+  spaceSubpath: spaceSubpath,
+  writable: writable,
+);
+
+Future<List<PackageSummaryDto>> pkgListInstalled({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiPkgListInstalled(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<List<PackageSummaryDto>> pkgListCatalog({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiPkgListCatalog(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<PackageSummaryDto> pkgInspectCatalog({
+  required BigInt nodeId,
+  required String spaceHex,
+  required String appId,
+}) => GuiBridgeLib.instance.api.crateApiPkgInspectCatalog(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  appId: appId,
+);
+
+Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
+  required BigInt nodeId,
+  required String spaceHex,
+  required String appId,
+  required List<AppMountSpecDto> approvedMounts,
+  required List<String> approvedCapabilities,
+  required BigInt installedAtMs,
+}) => GuiBridgeLib.instance.api.crateApiPkgInstallOrUpdate(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  appId: appId,
+  approvedMounts: approvedMounts,
+  approvedCapabilities: approvedCapabilities,
+  installedAtMs: installedAtMs,
+);
+
+Future<PackageUninstallOutcomeDto> pkgUninstall({
+  required BigInt nodeId,
+  required String spaceHex,
+  required String appId,
+}) => GuiBridgeLib.instance.api.crateApiPkgUninstall(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  appId: appId,
+);
+
+Future<OpenResolutionDto> sysResolveOpen({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String path,
+  required String action,
+  required bool forceChooser,
+}) => GuiBridgeLib.instance.api.crateApiSysResolveOpen(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  path: path,
+  action: action,
+  forceChooser: forceChooser,
+);
+
+Future<CommittedOpenDto> sysCommitOpen({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required BigInt desktopPid,
+  required String path,
+  required String action,
+  required String targetAppId,
+  OpenPrefScopeDto? savePrefScope,
+  OpenPrefMatchKindDto? savePrefMatchKind,
+}) => GuiBridgeLib.instance.api.crateApiSysCommitOpen(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  desktopPid: desktopPid,
+  path: path,
+  action: action,
+  targetAppId: targetAppId,
+  savePrefScope: savePrefScope,
+  savePrefMatchKind: savePrefMatchKind,
+);
+
+Future<OpenTargetDto> sysCommitSaveAs({
+  required BigInt nodeId,
+  required BigInt callerPid,
+  required String dirSubpath,
+  required String fileName,
+  required List<int> data,
+}) => GuiBridgeLib.instance.api.crateApiSysCommitSaveAs(
+  nodeId: nodeId,
+  callerPid: callerPid,
+  dirSubpath: dirSubpath,
+  fileName: fileName,
+  data: data,
+);
+
+Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiPrefsListOpenWith(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<void> prefsClearOpenWith({
+  required BigInt nodeId,
+  required String spaceHex,
+  required OpenPrefScopeDto scope,
+  required OpenPrefMatchKindDto matchKind,
+  required String key,
+}) => GuiBridgeLib.instance.api.crateApiPrefsClearOpenWith(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  scope: scope,
+  matchKind: matchKind,
+  key: key,
+);
+
+Future<VfsStatDto> vfsStat({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsStat(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<List<VfsDirEntryDto>> vfsReaddir({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsReaddir(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<Uint8List> vfsRead({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsRead(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<void> vfsWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required List<int> data,
+}) => GuiBridgeLib.instance.api.crateApiVfsWrite(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  data: data,
+);
+
+Future<void> vfsMkdir({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsMkdir(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<void> vfsRemove({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsRemove(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<void> vfsRename({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String from,
+  required String to,
+}) => GuiBridgeLib.instance.api.crateApiVfsRename(
+  nodeId: nodeId,
+  pid: pid,
+  from: from,
+  to: to,
+);
+
+Future<List<VfsMountDto>> vfsListMounts({
+  required BigInt nodeId,
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiVfsListMounts(nodeId: nodeId, pid: pid);
+
+Future<List<FileVersionDto>> vfsFileHistory({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsFileHistory(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<CrdtDocStateDto> crdtOpen({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiCrdtOpen(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<CrdtDocStateDto> crdtApplyEdit({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required String editJson,
+}) => GuiBridgeLib.instance.api.crateApiCrdtApplyEdit(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  editJson: editJson,
+);
+
+Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required String destPath,
+}) => GuiBridgeLib.instance.api.crateApiCrdtExportShallowSnapshot(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  destPath: destPath,
+);
+
+Future<ShellExecDto> shellExec({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? cwd,
+  required String command,
+}) => GuiBridgeLib.instance.api.crateApiShellExec(
+  nodeId: nodeId,
+  pid: pid,
+  cwd: cwd,
+  command: command,
+);

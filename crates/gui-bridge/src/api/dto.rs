@@ -577,3 +577,603 @@ impl From<model::BundlePreview> for BundlePreviewDto {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsNodeKindDto {
+    File,
+    Directory,
+    CrdtDoc,
+}
+
+impl From<model::VfsNodeKind> for VfsNodeKindDto {
+    fn from(v: model::VfsNodeKind) -> Self {
+        match v {
+            model::VfsNodeKind::File => Self::File,
+            model::VfsNodeKind::Directory => Self::Directory,
+            model::VfsNodeKind::CrdtDoc => Self::CrdtDoc,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsStatDto {
+    pub path: String,
+    pub kind: VfsNodeKindDto,
+    pub size: u64,
+    pub readonly: bool,
+    pub version_hex: Option<String>,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+impl From<model::VfsStatInfo> for VfsStatDto {
+    fn from(v: model::VfsStatInfo) -> Self {
+        Self {
+            path: v.path,
+            kind: v.kind.into(),
+            size: v.size,
+            readonly: v.readonly,
+            version_hex: v.version_hex,
+            resource_hex: v.resource_hex,
+            entry_hex: v.entry_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsDirEntryDto {
+    pub name: String,
+    pub kind: VfsNodeKindDto,
+    pub size: u64,
+    pub readonly: bool,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+impl From<model::VfsDirEntryInfo> for VfsDirEntryDto {
+    fn from(v: model::VfsDirEntryInfo) -> Self {
+        Self {
+            name: v.name,
+            kind: v.kind.into(),
+            size: v.size,
+            readonly: v.readonly,
+            resource_hex: v.resource_hex,
+            entry_hex: v.entry_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsMountDto {
+    pub mount_point: String,
+    pub readonly: bool,
+    pub source: String,
+}
+
+impl From<model::VfsMountInfo> for VfsMountDto {
+    fn from(v: model::VfsMountInfo) -> Self {
+        Self {
+            mount_point: v.mount_point,
+            readonly: v.readonly,
+            source: v.source,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppMountSpecDto {
+    pub mount_point: String,
+    pub space_subpath: String,
+    pub writable: bool,
+}
+
+impl From<model::AppMountSpec> for AppMountSpecDto {
+    fn from(v: model::AppMountSpec) -> Self {
+        Self {
+            mount_point: v.mount_point,
+            space_subpath: v.space_subpath,
+            writable: v.writable,
+        }
+    }
+}
+
+impl From<AppMountSpecDto> for model::AppMountSpec {
+    fn from(v: AppMountSpecDto) -> Self {
+        Self {
+            mount_point: v.mount_point,
+            space_subpath: v.space_subpath,
+            writable: v.writable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LaunchModeDto {
+    SingleInstance,
+    MultiInstance,
+}
+
+impl From<model::LaunchModeKind> for LaunchModeDto {
+    fn from(v: model::LaunchModeKind) -> Self {
+        match v {
+            model::LaunchModeKind::SingleInstance => Self::SingleInstance,
+            model::LaunchModeKind::MultiInstance => Self::MultiInstance,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessKindDto {
+    Gui,
+    Service,
+}
+
+impl From<model::ProcessKindInfo> for ProcessKindDto {
+    fn from(v: model::ProcessKindInfo) -> Self {
+        match v {
+            model::ProcessKindInfo::Gui => Self::Gui,
+            model::ProcessKindInfo::Service => Self::Service,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PackageInstallStatusDto {
+    BuiltIn,
+    NotInstalled,
+    Installed,
+    UpdateAvailable,
+}
+
+impl From<model::PackageInstallStatusKind> for PackageInstallStatusDto {
+    fn from(v: model::PackageInstallStatusKind) -> Self {
+        match v {
+            model::PackageInstallStatusKind::BuiltIn => Self::BuiltIn,
+            model::PackageInstallStatusKind::NotInstalled => Self::NotInstalled,
+            model::PackageInstallStatusKind::Installed => Self::Installed,
+            model::PackageInstallStatusKind::UpdateAvailable => Self::UpdateAvailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileHandlerDto {
+    pub id: String,
+    pub actions: Vec<String>,
+    pub mime_types: Vec<String>,
+    pub extensions: Vec<String>,
+}
+
+impl From<model::FileHandlerInfo> for FileHandlerDto {
+    fn from(v: model::FileHandlerInfo) -> Self {
+        Self {
+            id: v.id,
+            actions: v.actions,
+            mime_types: v.mime_types,
+            extensions: v.extensions,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceSpecDto {
+    pub id: String,
+    pub entry: String,
+    pub triggers: Vec<String>,
+}
+
+impl From<model::ServiceSpecInfo> for ServiceSpecDto {
+    fn from(v: model::ServiceSpecInfo) -> Self {
+        Self {
+            id: v.id,
+            entry: v.entry,
+            triggers: v.triggers,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageSummaryDto {
+    pub app_id: String,
+    pub name: String,
+    pub version: String,
+    pub entry: String,
+    pub description: Option<String>,
+    pub ui_kit: bool,
+    pub launch_mode: LaunchModeDto,
+    pub built_in: bool,
+    pub overrides_built_in: bool,
+    pub source_path: String,
+    pub install_status: PackageInstallStatusDto,
+    pub installed_hash_hex: Option<String>,
+    pub source_hash_hex: String,
+    pub requested_mounts: Vec<AppMountSpecDto>,
+    pub approved_mounts: Vec<AppMountSpecDto>,
+    pub requested_capabilities: Vec<String>,
+    pub approved_capabilities: Vec<String>,
+    pub file_handlers: Vec<FileHandlerDto>,
+    pub services: Vec<ServiceSpecDto>,
+}
+
+impl From<model::PackageSummaryInfo> for PackageSummaryDto {
+    fn from(v: model::PackageSummaryInfo) -> Self {
+        Self {
+            app_id: v.app_id,
+            name: v.name,
+            version: v.version,
+            entry: v.entry,
+            description: v.description,
+            ui_kit: v.ui_kit,
+            launch_mode: v.launch_mode.into(),
+            built_in: v.built_in,
+            overrides_built_in: v.overrides_built_in,
+            source_path: v.source_path,
+            install_status: v.install_status.into(),
+            installed_hash_hex: v.installed_hash_hex,
+            source_hash_hex: v.source_hash_hex,
+            requested_mounts: v.requested_mounts.into_iter().map(Into::into).collect(),
+            approved_mounts: v.approved_mounts.into_iter().map(Into::into).collect(),
+            requested_capabilities: v.requested_capabilities,
+            approved_capabilities: v.approved_capabilities,
+            file_handlers: v.file_handlers.into_iter().map(Into::into).collect(),
+            services: v.services.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenTargetDto {
+    pub handle_id: String,
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub mime: String,
+    pub action: String,
+    pub writable: bool,
+}
+
+impl From<model::OpenTargetInfo> for OpenTargetDto {
+    fn from(v: model::OpenTargetInfo) -> Self {
+        Self {
+            handle_id: v.handle_id,
+            path: v.path,
+            display_path: v.display_path,
+            name: v.name,
+            mime: v.mime,
+            action: v.action,
+            writable: v.writable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessSummaryDto {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKindDto,
+    pub app_id: String,
+    pub name: String,
+    pub space_hex: String,
+    pub built_in: bool,
+    pub active_target: Option<OpenTargetDto>,
+}
+
+impl From<model::ProcessSummaryInfo> for ProcessSummaryDto {
+    fn from(v: model::ProcessSummaryInfo) -> Self {
+        Self {
+            pid: v.pid,
+            ppid: v.ppid,
+            kind: v.kind.into(),
+            app_id: v.app_id,
+            name: v.name,
+            space_hex: v.space_hex,
+            built_in: v.built_in,
+            active_target: v.active_target.map(Into::into),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LaunchedProcessDto {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKindDto,
+    pub app_id: String,
+    pub name: String,
+    pub ui_kit: bool,
+    pub launch_mode: LaunchModeDto,
+    pub built_in: bool,
+    pub tree_hash_hex: String,
+    pub entry_path: String,
+    pub entry_html: String,
+    pub mounts: Vec<VfsMountDto>,
+    pub capabilities: Vec<String>,
+}
+
+impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
+    fn from(v: model::LaunchedProcessInfo) -> Self {
+        Self {
+            pid: v.pid,
+            ppid: v.ppid,
+            kind: v.kind.into(),
+            app_id: v.app_id,
+            name: v.name,
+            ui_kit: v.ui_kit,
+            launch_mode: v.launch_mode.into(),
+            built_in: v.built_in,
+            tree_hash_hex: v.tree_hash_hex,
+            entry_path: v.entry_path,
+            entry_html: v.entry_html,
+            mounts: v.mounts.into_iter().map(Into::into).collect(),
+            capabilities: v.capabilities,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenPrefScopeDto {
+    Global,
+    Space,
+}
+
+impl From<model::OpenPrefScopeKind> for OpenPrefScopeDto {
+    fn from(v: model::OpenPrefScopeKind) -> Self {
+        match v {
+            model::OpenPrefScopeKind::Global => Self::Global,
+            model::OpenPrefScopeKind::Space => Self::Space,
+        }
+    }
+}
+
+impl From<OpenPrefScopeDto> for model::OpenPrefScopeKind {
+    fn from(v: OpenPrefScopeDto) -> Self {
+        match v {
+            OpenPrefScopeDto::Global => Self::Global,
+            OpenPrefScopeDto::Space => Self::Space,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenPrefMatchKindDto {
+    Extension,
+    MimeExact,
+    MimeFamily,
+}
+
+impl From<model::OpenPrefMatchKindInfo> for OpenPrefMatchKindDto {
+    fn from(v: model::OpenPrefMatchKindInfo) -> Self {
+        match v {
+            model::OpenPrefMatchKindInfo::Extension => Self::Extension,
+            model::OpenPrefMatchKindInfo::MimeExact => Self::MimeExact,
+            model::OpenPrefMatchKindInfo::MimeFamily => Self::MimeFamily,
+        }
+    }
+}
+
+impl From<OpenPrefMatchKindDto> for model::OpenPrefMatchKindInfo {
+    fn from(v: OpenPrefMatchKindDto) -> Self {
+        match v {
+            OpenPrefMatchKindDto::Extension => Self::Extension,
+            OpenPrefMatchKindDto::MimeExact => Self::MimeExact,
+            OpenPrefMatchKindDto::MimeFamily => Self::MimeFamily,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenPrefEntryDto {
+    pub scope: OpenPrefScopeDto,
+    pub match_kind: OpenPrefMatchKindDto,
+    pub key: String,
+    pub app_id: String,
+}
+
+impl From<model::OpenPrefEntryInfo> for OpenPrefEntryDto {
+    fn from(v: model::OpenPrefEntryInfo) -> Self {
+        Self {
+            scope: v.scope.into(),
+            match_kind: v.match_kind.into(),
+            key: v.key,
+            app_id: v.app_id,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenHandlerMatchTierDto {
+    Exact,
+    Family,
+    Fallback,
+}
+
+impl From<model::OpenHandlerMatchTierKind> for OpenHandlerMatchTierDto {
+    fn from(v: model::OpenHandlerMatchTierKind) -> Self {
+        match v {
+            model::OpenHandlerMatchTierKind::Exact => Self::Exact,
+            model::OpenHandlerMatchTierKind::Family => Self::Family,
+            model::OpenHandlerMatchTierKind::Fallback => Self::Fallback,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenHandlerCandidateDto {
+    pub app_id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub handler_id: String,
+    pub tier: OpenHandlerMatchTierDto,
+    pub match_reason: String,
+}
+
+impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
+    fn from(v: model::OpenHandlerCandidateInfo) -> Self {
+        Self {
+            app_id: v.app_id,
+            name: v.name,
+            built_in: v.built_in,
+            handler_id: v.handler_id,
+            tier: v.tier.into(),
+            match_reason: v.match_reason,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenDecisionDto {
+    AutoLaunch,
+    Choose,
+    NoHandler,
+}
+
+impl From<model::OpenDecisionKind> for OpenDecisionDto {
+    fn from(v: model::OpenDecisionKind) -> Self {
+        match v {
+            model::OpenDecisionKind::AutoLaunch => Self::AutoLaunch,
+            model::OpenDecisionKind::Choose => Self::Choose,
+            model::OpenDecisionKind::NoHandler => Self::NoHandler,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenResolutionDto {
+    pub path: String,
+    pub file_name: String,
+    pub mime: String,
+    pub extension: String,
+    pub action: String,
+    pub writable: bool,
+    pub decision: OpenDecisionDto,
+    pub auto_app_id: Option<String>,
+    pub active_pref_scope: Option<OpenPrefScopeDto>,
+    pub active_pref_app_id: Option<String>,
+    pub candidates: Vec<OpenHandlerCandidateDto>,
+}
+
+impl From<model::OpenResolutionInfo> for OpenResolutionDto {
+    fn from(v: model::OpenResolutionInfo) -> Self {
+        Self {
+            path: v.path,
+            file_name: v.file_name,
+            mime: v.mime,
+            extension: v.extension,
+            action: v.action,
+            writable: v.writable,
+            decision: v.decision.into(),
+            auto_app_id: v.auto_app_id,
+            active_pref_scope: v.active_pref_scope.map(Into::into),
+            active_pref_app_id: v.active_pref_app_id,
+            candidates: v.candidates.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommittedOpenDto {
+    pub reused_existing: bool,
+    pub launched: Option<LaunchedProcessDto>,
+    pub pid: u64,
+    pub target: OpenTargetDto,
+}
+
+impl From<model::CommittedOpenInfo> for CommittedOpenDto {
+    fn from(v: model::CommittedOpenInfo) -> Self {
+        Self {
+            reused_existing: v.reused_existing,
+            launched: v.launched.map(Into::into),
+            pid: v.pid,
+            target: v.target.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstallOutcomeDto {
+    pub summary: PackageSummaryDto,
+    pub killed_pids: Vec<u64>,
+}
+
+impl From<model::PackageInstallOutcomeInfo> for PackageInstallOutcomeDto {
+    fn from(v: model::PackageInstallOutcomeInfo) -> Self {
+        Self {
+            summary: v.summary.into(),
+            killed_pids: v.killed_pids,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUninstallOutcomeDto {
+    pub removed: bool,
+    pub killed_pids: Vec<u64>,
+}
+
+impl From<model::PackageUninstallOutcomeInfo> for PackageUninstallOutcomeDto {
+    fn from(v: model::PackageUninstallOutcomeInfo) -> Self {
+        Self {
+            removed: v.removed,
+            killed_pids: v.killed_pids,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtDocStateDto {
+    pub text: String,
+    pub map_json: String,
+    pub list_json: String,
+    pub frontiers: Vec<String>,
+    pub tips: Vec<String>,
+    pub op_count: u64,
+}
+
+impl From<model::CrdtDocStateInfo> for CrdtDocStateDto {
+    fn from(v: model::CrdtDocStateInfo) -> Self {
+        Self {
+            text: v.text,
+            map_json: v.map_json,
+            list_json: v.list_json,
+            frontiers: v.frontiers,
+            tips: v.tips,
+            op_count: v.op_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtShallowExportDto {
+    pub dest_path: String,
+    pub byte_len: u64,
+    pub state: CrdtDocStateDto,
+}
+
+impl From<model::CrdtShallowExportInfo> for CrdtShallowExportDto {
+    fn from(v: model::CrdtShallowExportInfo) -> Self {
+        Self {
+            dest_path: v.dest_path,
+            byte_len: v.byte_len,
+            state: v.state.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellExecDto {
+    pub stdout: String,
+    pub stderr: String,
+    pub exit_code: i32,
+    pub cwd: String,
+}
+
+impl From<model::ShellExecInfo> for ShellExecDto {
+    fn from(v: model::ShellExecInfo) -> Self {
+        Self {
+            stdout: v.stdout,
+            stderr: v.stderr,
+            exit_code: v.exit_code,
+            cwd: v.cwd,
+        }
+    }
+}

@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use client_core::host;
 use client_core::{
-    ClientErrorCode, DirectoryEntryInfo, EntryKind, FileContent, MemberRole, SpaceInfo,
+    ClientErrorCode, DirectoryEntryInfo, EntryKind, FileContent, LockState, MemberRole,
+    OpenDecisionKind, OpenPrefMatchKindInfo, OpenPrefScopeKind, PackageInstallStatusKind,
+    SpaceInfo,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -742,5 +744,283 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
 
         host::close_node(alice2).await.expect("close alice2");
         host::close_node(alice1).await.expect("close alice1");
+    });
+}
+
+#[test]
+fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build test tokio runtime");
+
+    rt.block_on(async {
+        let root = TempDirGuard::new("vfs-os");
+        let dir = root.0.join("node");
+        let key = dir.join("store.key").to_string_lossy().into_owned();
+        let rec = root.0.join("recovery.card").to_string_lossy().into_owned();
+        host::init_node(
+            dir.to_string_lossy().into_owned(),
+            Some(key.clone()),
+            Some(rec),
+            None,
+        )
+        .await
+        .expect("init node");
+        let node = host::open_node(
+            dir.to_string_lossy().into_owned(),
+            Some(key),
+            None,
+            true,
+        )
+        .await
+        .expect("open node");
+        let space = host::create_space(node, "OS Space".to_owned())
+            .await
+            .expect("create space");
+
+        let installed_init = host::pkg_list_installed(node, space.space_hex.clone())
+            .await
+            .expect("list installed");
+        assert_eq!(installed_init.len(), 4);
+
+        let desk = host::proc_spawn_desktop(node, space.space_hex.clone(), false)
+            .await
+            .expect("spawn desktop");
+        assert_eq!(desk.ppid, None);
+        let files = host::proc_spawn_app(node, desk.pid, "files".to_owned())
+            .await
+            .expect("spawn files");
+        assert_eq!(files.ppid, Some(desk.pid));
+
+        host::vfs_mkdir(node, files.pid, "/space/docs".to_owned())
+            .await
+            .expect("mkdir docs");
+        host::vfs_write(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            b"# Hello OS".to_vec(),
+        )
+        .await
+        .expect("write readme");
+        host::vfs_write(
+            node,
+            files.pid,
+            "/space/docs/secret.txt".to_owned(),
+            b"top-secret".to_vec(),
+        )
+        .await
+        .expect("write secret");
+        host::vfs_mkdir(node, files.pid, "/space/apps".to_owned())
+            .await
+            .expect("mkdir apps");
+        host::vfs_mkdir(node, files.pid, "/space/apps/custom-editor".to_owned())
+            .await
+            .expect("mkdir custom-editor");
+        host::vfs_write(
+            node,
+            files.pid,
+            "/space/apps/custom-editor/manifest.json".to_owned(),
+            br#"{"schema_version":1,"id":"custom-editor","name":"Custom MD","version":"1","entry":"index.html","ui_kit":true,"launch_mode":"multi_instance","capabilities":[],"requested_mounts":[],"file_handlers":[{"id":"md","actions":["edit"],"mime_types":["text/markdown"],"extensions":[".md"]}]}"#.to_vec(),
+        )
+        .await
+        .expect("write custom manifest");
+        host::vfs_write(
+            node,
+            files.pid,
+            "/space/apps/custom-editor/index.html".to_owned(),
+            b"<h1>Custom V1</h1>".to_vec(),
+        )
+        .await
+        .expect("write custom html");
+
+        // Uninstalled Space package is NotInstalled in catalog and cannot hijack sys.open.
+        let cat_before = host::pkg_inspect_catalog(
+            node,
+            space.space_hex.clone(),
+            "custom-editor".to_owned(),
+        )
+        .await
+        .expect("inspect catalog");
+        assert_eq!(cat_before.install_status, PackageInstallStatusKind::NotInstalled);
+
+        let before_open = host::sys_resolve_open(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            false,
+        )
+        .await
+        .expect("resolve open before install");
+        assert_eq!(before_open.decision, OpenDecisionKind::AutoLaunch);
+        assert_eq!(before_open.auto_app_id.as_deref(), Some("text-editor"));
+
+        // Install into /local -> immutable snapshot!
+        let inst = host::pkg_install_or_update(
+            node,
+            space.space_hex.clone(),
+            "custom-editor".to_owned(),
+            vec![],
+            vec![],
+            42_000,
+        )
+        .await
+        .expect("install custom-editor");
+        assert_eq!(inst.summary.install_status, PackageInstallStatusKind::Installed);
+
+        // Live tamper in Space does NOT affect installed snapshot, only triggers UpdateAvailable.
+        host::vfs_write(
+            node,
+            files.pid,
+            "/space/apps/custom-editor/index.html".to_owned(),
+            b"<h1>TAMPERED</h1>".to_vec(),
+        )
+        .await
+        .expect("tamper source");
+        let after_tamper = host::pkg_inspect_catalog(
+            node,
+            space.space_hex.clone(),
+            "custom-editor".to_owned(),
+        )
+        .await
+        .expect("inspect after tamper");
+        assert_eq!(after_tamper.install_status, PackageInstallStatusKind::UpdateAvailable);
+
+        // Two installed handlers -> Choose -> commit & persist Space preference.
+        let resolve_choose = host::sys_resolve_open(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            false,
+        )
+        .await
+        .expect("resolve choose");
+        assert_eq!(resolve_choose.decision, OpenDecisionKind::Choose);
+        assert_eq!(resolve_choose.candidates.len(), 2);
+
+        let committed = host::sys_commit_open(
+            node,
+            files.pid,
+            desk.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            "custom-editor".to_owned(),
+            Some(OpenPrefScopeKind::Space),
+            Some(OpenPrefMatchKindInfo::Extension),
+        )
+        .await
+        .expect("commit open");
+        let launched = committed.launched.expect("new process launched");
+        assert_eq!(launched.entry_html, "<h1>Custom V1</h1>");
+
+        let shell_denied = host::shell_exec(node, launched.pid, None, "ls /".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(shell_denied.code, ClientErrorCode::PermissionDenied);
+
+        let hist = host::vfs_file_history(node, launched.pid, committed.target.path.clone())
+            .await
+            .expect("history over single-file handle");
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].total_length, b"# Hello OS".len() as u64);
+
+        let unmounted = host::vfs_read(node, launched.pid, "/space/docs/secret.txt".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(unmounted.code, ClientErrorCode::NotFound);
+
+        let prefs = host::prefs_list_open_with(node, space.space_hex.clone())
+            .await
+            .expect("list prefs");
+        assert_eq!(prefs.len(), 1);
+        assert_eq!(prefs[0].app_id, "custom-editor");
+
+        // Subsequent resolve_open uses persisted preference automatically.
+        let auto_custom = host::sys_resolve_open(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            false,
+        )
+        .await
+        .expect("resolve preferred");
+        assert_eq!(auto_custom.decision, OpenDecisionKind::AutoLaunch);
+        assert_eq!(auto_custom.auto_app_id.as_deref(), Some("custom-editor"));
+
+        // Save As from blank text-editor writes file and grants single-file handle.
+        let blank_ed = host::proc_spawn_app(node, desk.pid, "text-editor".to_owned())
+            .await
+            .expect("spawn blank editor");
+        let saved_target = host::sys_commit_save_as(
+            node,
+            blank_ed.pid,
+            "/docs".to_owned(),
+            "scratch.txt".to_owned(),
+            b"scratch-ok".to_vec(),
+        )
+        .await
+        .expect("commit save_as");
+        assert_eq!(
+            host::vfs_read(node, blank_ed.pid, saved_target.path.clone())
+                .await
+                .expect("read saved file"),
+            b"scratch-ok"
+        );
+
+        // CRDT cold/shallow snapshot continues working over process namespace.
+        host::crdt_apply_edit(
+            node,
+            files.pid,
+            "/space/notes.noocrdt".to_owned(),
+            r#"{"kind":"text_insert","pos":0,"text":"public SECRET_TOKEN end"}"#.to_owned(),
+        )
+        .await
+        .expect("insert text into crdt doc");
+        let deleted = host::crdt_apply_edit(
+            node,
+            files.pid,
+            "/space/notes.noocrdt".to_owned(),
+            r#"{"kind":"text_delete","pos":7,"len":13}"#.to_owned(),
+        )
+        .await
+        .expect("delete secret range");
+        assert_eq!(deleted.text, "public end");
+        let exported = host::crdt_export_shallow_snapshot(
+            node,
+            files.pid,
+            "/space/notes.noocrdt".to_owned(),
+            "/space/clean.noocrdt".to_owned(),
+        )
+        .await
+        .expect("export shallow snapshot");
+        assert_eq!(exported.state.text, "public end");
+        let raw_shallow = host::vfs_read(node, files.pid, "/space/clean.noocrdt".to_owned())
+            .await
+            .expect("read shallow file");
+        assert!(!raw_shallow.windows(b"SECRET_TOKEN".len()).any(|w| w == b"SECRET_TOKEN"));
+
+        // Uninstall kills custom-editor process and clears prefs; lock invalidates all.
+        let uninst = host::pkg_uninstall(node, space.space_hex.clone(), "custom-editor".to_owned())
+            .await
+            .expect("uninstall");
+        assert!(uninst.removed);
+        assert!(uninst.killed_pids.contains(&launched.pid));
+        assert!(
+            host::prefs_list_open_with(node, space.space_hex.clone())
+                .await
+                .expect("prefs cleared")
+                .is_empty()
+        );
+
+        assert_eq!(host::lock_node(node).await.expect("lock node"), LockState::Locked);
+        let invalidated = host::vfs_stat(node, files.pid, "/space/docs/readme.md".to_owned())
+            .await
+            .unwrap_err();
+        assert_eq!(invalidated.code, ClientErrorCode::PermissionDenied);
+        host::close_node(node).await.expect("close node");
     });
 }

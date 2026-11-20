@@ -599,6 +599,7 @@ dependencies = [
 name = "client-core"
 version = "0.1.0"
 dependencies = [
+ "crdt-doc",
  "hex",
  "identity-root",
  "iroh",
@@ -612,6 +613,12 @@ dependencies = [
  "protocol-types",
  "replica-kernel",
  "rustix",
+ "serde",
+ "serde_json",
+ "space-apps",
+ "space-shell",
+ "space-vfs",
+ "sys-apps",
  "tokio",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
