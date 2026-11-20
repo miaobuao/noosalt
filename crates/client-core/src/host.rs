@@ -696,6 +696,37 @@ fn map_event(entry: &SequencedEvent) -> WatchEvent {
             None,
             hex::encode(endpoint.as_bytes()),
         ),
+        ProductEvent::RealtimeDeltaReceived {
+            target,
+            author,
+            update,
+        } => (
+            WatchEventKind::RealtimeDelta,
+            Some(hex::encode(target.domain.as_bytes())),
+            None,
+            Some(hex::encode(target.resource.as_bytes())),
+            format!(
+                "realtime-delta:{}:{}",
+                hex::encode(author.device.as_bytes()),
+                hex::encode(update)
+            ),
+        ),
+        ProductEvent::RealtimePresenceReceived {
+            target,
+            author,
+            cursor,
+            selection_end,
+            status,
+        } => (
+            WatchEventKind::RealtimePresence,
+            Some(hex::encode(target.domain.as_bytes())),
+            None,
+            Some(hex::encode(target.resource.as_bytes())),
+            format!(
+                "realtime-presence:{}:{cursor}:{selection_end}:{status}",
+                hex::encode(author.device.as_bytes()),
+            ),
+        ),
         ProductEvent::LocalRetired { subject } => (
             WatchEventKind::LocalRetired,
             None,

@@ -197,6 +197,8 @@ pub enum WatchEventKindDto {
     InvitationUpdated,
     PeerSynced,
     LocalRetired,
+    RealtimeDelta,
+    RealtimePresence,
 }
 
 impl From<model::WatchEventKind> for WatchEventKindDto {
@@ -212,6 +214,8 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
             model::WatchEventKind::InvitationUpdated => Self::InvitationUpdated,
             model::WatchEventKind::PeerSynced => Self::PeerSynced,
             model::WatchEventKind::LocalRetired => Self::LocalRetired,
+            model::WatchEventKind::RealtimeDelta => Self::RealtimeDelta,
+            model::WatchEventKind::RealtimePresence => Self::RealtimePresence,
         }
     }
 }

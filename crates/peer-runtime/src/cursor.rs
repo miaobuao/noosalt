@@ -68,6 +68,18 @@ pub enum ProductEvent {
         endpoint: EndpointId,
         changed: bool,
     },
+    RealtimeDeltaReceived {
+        target: ResourceRef,
+        author: Subject,
+        update: Vec<u8>,
+    },
+    RealtimePresenceReceived {
+        target: ResourceRef,
+        author: Subject,
+        cursor: u64,
+        selection_end: u64,
+        status: String,
+    },
     LocalRetired {
         subject: Subject,
     },
@@ -94,7 +106,9 @@ impl ProductEvent {
                 Self::DomainConverged { domain, .. }
                 | Self::SpaceChanged { domain, .. }
                 | Self::InvitationUpdated { domain, .. } => *domain == dom,
-                Self::ResourceUpdated { target, .. } => target.domain == dom,
+                Self::ResourceUpdated { target, .. }
+                | Self::RealtimeDeltaReceived { target, .. }
+                | Self::RealtimePresenceReceived { target, .. } => target.domain == dom,
                 Self::OperationUpdated {
                     domain, resource, ..
                 } => *domain == Some(dom) || resource.is_some_and(|r| r.domain == dom),
@@ -110,7 +124,11 @@ impl ProductEvent {
                     *space == Some(sp) || *domain == sp.default_domain()
                 }
                 Self::DomainConverged { domain, .. } => *domain == sp.default_domain(),
-                Self::ResourceUpdated { target, .. } => target.domain == sp.default_domain(),
+                Self::ResourceUpdated { target, .. }
+                | Self::RealtimeDeltaReceived { target, .. }
+                | Self::RealtimePresenceReceived { target, .. } => {
+                    target.domain == sp.default_domain()
+                }
                 Self::OperationUpdated {
                     space,
                     domain,
@@ -128,7 +146,9 @@ impl ProductEvent {
                 | Self::LocalRetired { .. } => false,
             },
             ObserveScope::Resource(target_ref) => match self {
-                Self::ResourceUpdated { target, .. } => *target == target_ref,
+                Self::ResourceUpdated { target, .. }
+                | Self::RealtimeDeltaReceived { target, .. }
+                | Self::RealtimePresenceReceived { target, .. } => *target == target_ref,
                 Self::OperationUpdated { resource, .. } => *resource == Some(target_ref),
                 Self::HostChanged { .. }
                 | Self::DomainConverged { .. }

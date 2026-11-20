@@ -186,7 +186,8 @@ fn map_runtime_error(err: &RuntimeError) -> ClientErrorCode {
     match err {
         RuntimeError::Rule(r) => map_rule_error(r),
         RuntimeError::Intent(i) => map_intent_error(i),
-        RuntimeError::Transport(_) => ClientErrorCode::NetworkError,
+        RuntimeError::Transport(_) | RuntimeError::Session(_) => ClientErrorCode::NetworkError,
+        RuntimeError::Crdt(_) => ClientErrorCode::InvalidInput,
         RuntimeError::KeyHost(k) => map_key_host_error(k),
         RuntimeError::Repository(r) => map_repo_error(*r),
         RuntimeError::Product(p) => match p {

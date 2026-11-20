@@ -117,6 +117,8 @@ pub enum RuntimeError {
     Transport(TransportError),
     KeyHost(KeyHostError),
     Repository(RepositoryError),
+    Crdt(crdt_doc::CrdtError),
+    Session(device_session::SessionError),
     Io(std::io::ErrorKind),
     Shutdown,
     LockPoisoned,
@@ -162,6 +164,18 @@ impl From<KeyHostError> for RuntimeError {
 impl From<RepositoryError> for RuntimeError {
     fn from(value: RepositoryError) -> Self {
         Self::Repository(value)
+    }
+}
+
+impl From<crdt_doc::CrdtError> for RuntimeError {
+    fn from(value: crdt_doc::CrdtError) -> Self {
+        Self::Crdt(value)
+    }
+}
+
+impl From<device_session::SessionError> for RuntimeError {
+    fn from(value: device_session::SessionError) -> Self {
+        Self::Session(value)
     }
 }
 
@@ -1469,6 +1483,95 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         Ok(out)
     }
 
+    pub fn merge_file(
+        &self,
+        import: FileImportId,
+        target: ResourceRef,
+        parents: Vec<FileVersionId>,
+        bytes: &[u8],
+    ) -> Result<FileSaveReceipt, RuntimeError> {
+        let out = self.inner.with_state(|state| {
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let receipt = host.merge_file(import, target, parents, bytes, entropy)?;
+            events.append(ProductEvent::OperationUpdated {
+                operation: receipt.operation,
+                domain: Some(target.domain),
+                space: None,
+                resource: Some(target),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(receipt.version.fact_id()),
+            });
+            Ok(receipt)
+        })?;
+        self.inner.notify_sync_work();
+        Ok(out)
+    }
+
+    pub fn list_file_tips(&self, target: ResourceRef) -> Result<Vec<FileVersionId>, RuntimeError> {
+        self.inner
+            .with_committed_state_now(|state| Ok(state.host_mut()?.list_file_tips(target)?))
+    }
+
+    pub async fn list_file_tips_committed(
+        &self,
+        target: ResourceRef,
+    ) -> Result<Vec<FileVersionId>, RuntimeError> {
+        self.inner
+            .with_committed_state(|state| Ok(state.host_mut()?.list_file_tips(target)?))
+            .await
+    }
+
+    pub async fn broadcast_crdt_delta(
+        &self,
+        target: ResourceRef,
+        update: Vec<u8>,
+    ) -> Result<usize, RuntimeError> {
+        let (envelope, peers) = self
+            .inner
+            .with_committed_state(|state| {
+                let RuntimeState { host, entropy, .. } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let (commitment, secret) = host.load_domain_phase_secret(target.domain)?;
+                let mut rand = [0_u8; 32];
+                entropy.fill_256_bits(&mut rand).map_err(|_| {
+                    RuntimeError::Product(ProductError::Crypto(
+                        protocol_crypto::CryptoError::EntropyUnavailable,
+                    ))
+                })?;
+                let mut nonce = [0_u8; 12];
+                nonce.copy_from_slice(&rand[..12]);
+                let envelope = crdt_doc::seal_realtime_payload(
+                    target,
+                    commitment,
+                    &secret,
+                    nonce,
+                    &crdt_doc::RealtimePlaintext::Delta { update },
+                )?;
+                let peers = host.domain_peer_endpoints(target.domain)?;
+                Ok((envelope, peers))
+            })
+            .await?;
+
+        let mut sent = 0_usize;
+        for (peer_subject, peer_ep) in peers {
+            if send_realtime_to_peer(&self.inner, peer_subject, peer_ep, &envelope)
+                .await
+                .is_ok()
+            {
+                sent += 1;
+            }
+        }
+        Ok(sent)
+    }
+
     pub fn read_file(&self, target: ResourceRef) -> Result<FileReadResult, RuntimeError> {
         self.inner
             .with_committed_state_now(|state| Ok(state.host_mut()?.read_file(target)?))
@@ -1478,9 +1581,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
         target: ResourceRef,
     ) -> Result<FileReadResult, RuntimeError> {
-        self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.read_file(target)?))
-            .await
+        self.inner.with_committed_state(|_| Ok(())).await?;
+        with_web_object_prefetch(&self.inner, |state| {
+            Ok(state.host_mut()?.read_file(target)?)
+        })
+        .await
     }
 
     pub fn read_file_version(
@@ -1498,11 +1603,58 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
         version: FileVersionId,
     ) -> Result<FileReadResult, RuntimeError> {
+        self.inner.with_committed_state(|_| Ok(())).await?;
+        with_web_object_prefetch(&self.inner, |state| {
+            Ok(state.host_mut()?.read_file_version(target, version)?)
+        })
+        .await
+    }
+
+    pub fn get_local_app_record(
+        &self,
+        purpose: protocol_types::local::LocalRecordPurpose,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
+        self.inner.with_committed_state_now(|state| {
+            Ok(state.host_mut()?.get_local_app_record(purpose, key)?)
+        })
+    }
+
+    pub async fn get_local_app_record_committed(
+        &self,
+        purpose: protocol_types::local::LocalRecordPurpose,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, RuntimeError> {
         self.inner
             .with_committed_state(|state| {
-                Ok(state.host_mut()?.read_file_version(target, version)?)
+                Ok(state.host_mut()?.get_local_app_record(purpose, key)?)
             })
             .await
+    }
+
+    pub fn put_local_app_record(
+        &self,
+        purpose: protocol_types::local::LocalRecordPurpose,
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<(), RuntimeError> {
+        self.inner.with_state(|state| {
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            Ok(host.put_local_app_record(purpose, key, value, entropy)?)
+        })
+    }
+
+    pub fn delete_local_app_record(
+        &self,
+        purpose: protocol_types::local::LocalRecordPurpose,
+        key: &[u8],
+    ) -> Result<(), RuntimeError> {
+        self.inner.with_state(|state| {
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            Ok(host.delete_local_app_record(purpose, key, entropy)?)
+        })
     }
 
     pub fn list_file_history(
@@ -2263,7 +2415,11 @@ async fn handle_incoming_transport<
             let _ = handle_incoming_replication(&inner, &remotes, transport, permit).await;
             None
         }
-        TransportProtocol::RealtimeCrdt | TransportProtocol::Custom(_) => {
+        TransportProtocol::RealtimeCrdt => {
+            let _ = handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await;
+            None
+        }
+        TransportProtocol::Custom(_) => {
             let mut transport = transport;
             transport.close();
             None
@@ -2535,6 +2691,220 @@ async fn handle_incoming_replication<
         }
     }
     while handlers.next().await.is_some() {}
+    Ok(())
+}
+
+async fn send_realtime_to_peer<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    peer_subject: Subject,
+    peer_ep: EndpointId,
+    envelope: &crdt_doc::RealtimeEnvelope,
+) -> Result<(), RuntimeError> {
+    let addr = sync::peer_addr_for(inner, peer_ep)?;
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let (transport, watcher) = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+        () = sleep(HANDSHAKE_TIMEOUT) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+        res = inner.endpoint.connect_realtime_crdt(addr) => res?,
+    };
+    let _watch_task = AbortOnDropHandle::new(spawn(watcher));
+    let handshake = inner
+        .with_committed_state(|state| {
+            let profile = state.protocol_profile;
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let r = host
+                .host_mut()
+                .with_local_device(|session, caller, _signer| {
+                    Ok(transport.into_observed().begin_device_session_for_alpn(
+                        session.kernel()?,
+                        caller,
+                        profile,
+                        peer_subject,
+                        crdt_doc::REALTIME_CRDT_ALPN,
+                        entropy,
+                    ))
+                });
+            let _ = host.reauthenticate_caller();
+            Ok(r??)
+        })
+        .await?;
+    let hello = inner
+        .committed_transport(None, async {
+            handshake
+                .exchange_hello()
+                .await
+                .map_err(TransportError::from)
+        })
+        .await?;
+    let proving = inner
+        .with_committed_state(|state| {
+            let host = state.host_mut()?;
+            let r = host
+                .host_mut()
+                .with_local_device(|session, _, signer| Ok(hello.prove(session.kernel()?, signer)));
+            let _ = host.reauthenticate_caller();
+            Ok(r??)
+        })
+        .await?;
+    let proof = inner
+        .committed_transport(None, async {
+            proving.exchange_proof().await.map_err(TransportError::from)
+        })
+        .await?;
+    let device_conn = inner
+        .with_committed_session(|session| {
+            proof
+                .finish(session.kernel()?)
+                .map_err(TransportError::from)
+        })
+        .await?;
+    crdt_doc::send_realtime_envelope(&device_conn, envelope).await?;
+    Ok(())
+}
+
+async fn handle_incoming_realtime_crdt<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    remotes: &[TransportAddr],
+    transport: TransportConnection,
+    permit: OwnedSemaphorePermit,
+) -> Result<(), TransportError> {
+    let peer_ep = transport.peer_endpoint();
+    let observed = transport.into_observed();
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let auth_res: Result<(device_session::DeviceConnection, Subject), TransportError> = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
+        res = async {
+            let (handshake, peer_subject) = inner
+                .with_committed_state(|state| {
+                    let profile = state.protocol_profile;
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let peer_subject = host
+                        .host()
+                        .session()?
+                        .kernel()?
+                        .subject_for_endpoint(peer_ep)?;
+                    let res = host
+                        .host_mut()
+                        .with_local_device(|session, caller, _signer| {
+                            Ok(observed.begin_device_session_for_alpn(
+                                session.kernel()?,
+                                caller,
+                                profile,
+                                peer_subject,
+                                crdt_doc::REALTIME_CRDT_ALPN,
+                                entropy,
+                            ))
+                        });
+                    let _ = host.reauthenticate_caller();
+                    let handshake = res??;
+                    Ok((handshake, peer_subject))
+                })
+                .await
+                .map_err(runtime_to_transport)?;
+
+            let hello = inner
+                .committed_transport(None, async {
+                    handshake.exchange_hello().await.map_err(TransportError::from)
+                })
+                .await?;
+            let proving = inner
+                .with_committed_state(|state| {
+                    let host = state.host_mut()?;
+                    let res = host.host_mut().with_local_device(|session, _, signer| {
+                        Ok(hello.prove(session.kernel()?, signer))
+                    });
+                    let _ = host.reauthenticate_caller();
+                    Ok(res??)
+                })
+                .await
+                .map_err(runtime_to_transport)?;
+            let proof = inner
+                .committed_transport(None, async {
+                    proving.exchange_proof().await.map_err(TransportError::from)
+                })
+                .await?;
+            let conn = inner
+                .with_committed_session(|session| {
+                    proof.finish(session.kernel()?).map_err(TransportError::from)
+                })
+                .await?;
+            Ok((conn, peer_subject))
+        } => res,
+    };
+    drop(permit);
+    let (mut connection, peer_subject) = auth_res?;
+    let _ = inner.with_state(|state| {
+        for addr in remotes {
+            state.record_peer_hint(peer_ep, addr.clone());
+        }
+        Ok(())
+    });
+
+    while !*shutdown_rx.borrow() && !inner.is_shutdown() {
+        let recv = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = crdt_doc::recv_realtime_envelope(&connection) => res,
+        };
+        let Ok((target, envelope)) = recv else {
+            break;
+        };
+        let require_write = envelope.kind == 0;
+        let opened = inner
+            .with_committed_state(|state| {
+                let host = state.host_mut()?;
+                let (commitment, secret) =
+                    host.authorize_realtime_peer(peer_subject, target.domain, require_write)?;
+                if commitment != envelope.phase_commitment {
+                    return Err(RuntimeError::Rule(RuleError::NotAuthorized));
+                }
+                let payload = crdt_doc::open_realtime_payload(&envelope, &secret)?;
+                Ok(payload)
+            })
+            .await;
+        if let Ok(payload) = opened {
+            let _ = inner.with_state(|state| {
+                match payload {
+                    crdt_doc::RealtimePlaintext::Delta { update } => {
+                        state.emit(ProductEvent::RealtimeDeltaReceived {
+                            target,
+                            author: peer_subject,
+                            update,
+                        });
+                    }
+                    crdt_doc::RealtimePlaintext::Presence {
+                        author,
+                        cursor,
+                        selection_end,
+                        status,
+                    } => {
+                        if author == peer_subject {
+                            state.emit(ProductEvent::RealtimePresenceReceived {
+                                target,
+                                author,
+                                cursor,
+                                selection_end,
+                                status,
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    connection.close();
     Ok(())
 }
 

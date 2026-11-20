@@ -522,3 +522,305 @@ async fn forward_only_admission_and_sparse_seal_proof_persistence() {
     let offline_read = reopened.read_file(f_post).unwrap();
     assert_eq!(offline_read.bytes, b"after seal");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_divergence_merge_and_revoked_branch_exclusion() {
+    let (_d_a1, alice1_subj, alice1, alice1_addrs) =
+        spawn_initialized_node("merge-alice1", 64).await;
+    let (_d_a2, alice2, _) = spawn_blank_node("merge-alice2", 64).await;
+    let (_d_b, bob_subj, bob, _bob_addrs) = spawn_initialized_node("merge-bob", 64).await;
+    let mut entropy = OsEntropy::open().unwrap();
+
+    // Pair Alice's second device so Alice1 and Alice2 share the same user identity.
+    let offer = alice1.create_pairing_offer().unwrap();
+    let ceremony = offer.ceremony;
+    alice2
+        .join_pairing(offer, alice1_addrs.clone())
+        .await
+        .unwrap();
+    poll_until("alice2 pairing verified", Duration::from_secs(10), || {
+        alice1
+            .list_approver_pairings()
+            .ok()?
+            .into_iter()
+            .find(|p| p.ceremony == ceremony && p.verified)
+    })
+    .await;
+    alice1.approve_pairing(ceremony).unwrap();
+    let alice2_subj = poll_until("alice2 unlocked subject", Duration::from_secs(15), || {
+        alice2.status().ok()?.subject
+    })
+    .await;
+
+    // Create shared domain and admit Bob as Editor.
+    let domain = AccessDomainId::from_bytes(rand_32(&mut entropy));
+    alice1
+        .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), domain)
+        .unwrap();
+    let inv = alice1
+        .create_domain_invitation(domain, Role::Editor, false, Some(bob_subj.user))
+        .unwrap();
+    bob.claim_invitation(inv, alice1_addrs.clone())
+        .await
+        .unwrap();
+    bob.register_peer_addr(alice1.endpoint_id(), alice1_addrs.clone())
+        .unwrap();
+
+    poll_until(
+        "all three devices ready in domain",
+        Duration::from_secs(15),
+        || {
+            let a1 = alice1.domain_summary(domain).ok()?;
+            let a2 = alice2.domain_summary(domain).ok()?;
+            let b = bob.domain_summary(domain).ok()?;
+            if a1.crypto_ready
+                && a2.crypto_ready
+                && b.crypto_ready
+                && a1.members.contains_key(&bob_subj.user)
+                && b.members.contains_key(&bob_subj.user)
+            {
+                Some(())
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+
+    // Create common base version v0 and propagate to all three devices.
+    let doc = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes(rand_32(&mut entropy)),
+    };
+    let v0 = alice1
+        .create_file(FileImportId::from_bytes(rand_32(&mut entropy)), doc, b"v0")
+        .unwrap();
+    alice1.sync_now().unwrap();
+    alice2.sync_now().unwrap();
+    bob.sync_now().unwrap();
+    poll_until("all devices read v0", Duration::from_secs(15), || {
+        let _ = alice2.read_file(doc).ok()?;
+        let _ = bob.read_file(doc).ok()?;
+        Some(())
+    })
+    .await;
+
+    // Concurrent edits from v0 on all three devices -> 3 diverged DAG tips.
+    let v_a1 = alice1
+        .save_file(
+            FileImportId::from_bytes(rand_32(&mut entropy)),
+            doc,
+            v0.version,
+            b"alice1 branch",
+        )
+        .unwrap();
+    let v_a2 = alice2
+        .save_file(
+            FileImportId::from_bytes(rand_32(&mut entropy)),
+            doc,
+            v0.version,
+            b"alice2 branch",
+        )
+        .unwrap();
+    let v_bob = bob
+        .save_file(
+            FileImportId::from_bytes(rand_32(&mut entropy)),
+            doc,
+            v0.version,
+            b"bob branch",
+        )
+        .unwrap();
+
+    poll_until(
+        "alice1 observes all 3 diverged tips",
+        Duration::from_secs(15),
+        || {
+            alice1.sync_now().ok()?;
+            alice2.sync_now().ok()?;
+            bob.sync_now().ok()?;
+            let tips = alice1.list_file_tips(doc).ok()?;
+            if tips.contains(&v_a1.version)
+                && tips.contains(&v_a2.version)
+                && tips.contains(&v_bob.version)
+                && tips.len() == 3
+            {
+                Some(())
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+
+    // Retire Alice2; its unsealed branch v_a2 must drop out of eligible tips immediately
+    // while Alice1's and Bob's current branches stay valid tips.
+    alice1
+        .with_host(|host, ent| {
+            let nonce = IntentNonce::from_bytes(rand_32(ent));
+            Ok(host.retire_device(
+                OperationId::from_bytes(rand_32(ent)),
+                PROTO_PROFILE,
+                alice2_subj.device,
+                nonce,
+                ent,
+            )?)
+        })
+        .unwrap();
+
+    let tips_after_revoke = alice1.list_file_tips_committed(doc).await.unwrap();
+    assert_eq!(tips_after_revoke.len(), 2);
+    assert!(tips_after_revoke.contains(&v_a1.version));
+    assert!(tips_after_revoke.contains(&v_bob.version));
+    assert!(!tips_after_revoke.contains(&v_a2.version));
+
+    // Attempting to merge including the retired device's ineligible version must fail closed.
+    let revoked_merge = alice1.merge_file(
+        FileImportId::from_bytes(rand_32(&mut entropy)),
+        doc,
+        vec![v_a1.version, v_a2.version],
+        b"should fail",
+    );
+    assert!(revoked_merge.is_err());
+
+    // Merge the two remaining eligible tips cleanly.
+    let v_merged = alice1
+        .merge_file(
+            FileImportId::from_bytes(rand_32(&mut entropy)),
+            doc,
+            vec![v_a1.version, v_bob.version],
+            b"merged alice1+bob",
+        )
+        .unwrap();
+    assert_eq!(
+        alice1.list_file_tips_committed(doc).await.unwrap(),
+        vec![v_merged.version]
+    );
+    let history = alice1.list_file_history_committed(doc).await.unwrap();
+    let merged_entry = history
+        .versions
+        .iter()
+        .find(|entry| entry.version == v_merged.version)
+        .expect("merged version present in history");
+    assert_eq!(
+        merged_entry.parents,
+        protocol_types::CanonicalSet::new(vec![v_a1.version.fact_id(), v_bob.version.fact_id()])
+    );
+
+    // Wait for Bob to observe both Alice2's retirement and the multi-parent merge.
+    poll_until(
+        "bob converges on merged file",
+        Duration::from_secs(15),
+        || {
+            bob.sync_now().ok()?;
+            let tips = bob.list_file_tips(doc).ok()?;
+            let read = bob.read_file(doc).ok()?;
+            if tips == vec![v_merged.version] && read.bytes == b"merged alice1+bob" {
+                Some(())
+            } else {
+                None
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        bob.list_file_tips_committed(doc).await.unwrap(),
+        vec![v_merged.version]
+    );
+    assert_eq!(
+        alice1_subj.user,
+        alice1.status().unwrap().subject.unwrap().user
+    );
+
+    bob.shutdown().await;
+    alice1.shutdown().await;
+    alice2.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn realtime_crdt_delta_authenticates_peers_and_rejects_non_members() {
+    let (_d_a, _alice_subj, alice, alice_addrs) = spawn_initialized_node("crdt-alice", 64).await;
+    let (_d_b, bob_subj, bob, bob_addrs) = spawn_initialized_node("crdt-bob", 64).await;
+    let (_d_c, _eve_subj, eve, _eve_addrs) = spawn_initialized_node("crdt-eve", 64).await;
+    let mut entropy = OsEntropy::open().unwrap();
+
+    let domain = AccessDomainId::from_bytes(rand_32(&mut entropy));
+    alice
+        .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), domain)
+        .unwrap();
+    let inv = alice
+        .create_domain_invitation(domain, Role::Editor, false, Some(bob_subj.user))
+        .unwrap();
+    bob.claim_invitation(inv, alice_addrs.clone())
+        .await
+        .unwrap();
+    bob.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
+        .unwrap();
+    alice
+        .register_peer_addr(bob.endpoint_id(), bob_addrs)
+        .unwrap();
+    eve.register_peer_addr(alice.endpoint_id(), alice_addrs)
+        .unwrap();
+
+    poll_until(
+        "bob admitted for realtime crdt",
+        Duration::from_secs(15),
+        || {
+            let a = alice.domain_summary(domain).ok()?;
+            let b = bob.domain_summary(domain).ok()?;
+            (a.crypto_ready && b.crypto_ready && a.members.contains_key(&bob_subj.user))
+                .then_some(())
+        },
+    )
+    .await;
+
+    let doc_ref = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes(rand_32(&mut entropy)),
+    };
+    let mut doc_a = crdt_doc::CrdtDoc::new();
+    let delta = doc_a
+        .edit_text_insert(
+            crdt_doc::ReplicaId::from_bytes([0xaa; 32]),
+            0,
+            "hello realtime",
+        )
+        .unwrap();
+
+    let bob_cursor = bob.latest_cursor();
+    let sent = alice
+        .broadcast_crdt_delta(doc_ref, delta.clone())
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+
+    let received = poll_until(
+        "bob receives RealtimeDeltaReceived",
+        Duration::from_secs(10),
+        || {
+            let ObservationBatch::Events { events, .. } = bob
+                .observe(ObserveScope::Resource(doc_ref), bob_cursor)
+                .ok()?
+            else {
+                return None;
+            };
+            events.into_iter().find_map(|entry| match entry.event {
+                ProductEvent::RealtimeDeltaReceived { target, update, .. } if target == doc_ref => {
+                    Some(update)
+                }
+                _ => None,
+            })
+        },
+    )
+    .await;
+
+    let mut doc_b = crdt_doc::CrdtDoc::new();
+    doc_b.apply_update(&received).unwrap();
+    assert_eq!(doc_b.text(), "hello realtime");
+
+    // Non-member Eve cannot obtain phase secret or broadcast into Alice's domain.
+    assert!(eve.broadcast_crdt_delta(doc_ref, delta).await.is_err());
+
+    eve.shutdown().await;
+    bob.shutdown().await;
+    alice.shutdown().await;
+}

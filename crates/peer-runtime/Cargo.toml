@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 futures-util.workspace = true
+crdt-doc.workspace = true
+device-session.workspace = true
 iroh.workspace = true
 local-repository.workspace = true
 n0-future.workspace = true

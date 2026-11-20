@@ -59,6 +59,8 @@ pub enum WatchEventKind {
     InvitationUpdated,
     PeerSynced,
     LocalRetired,
+    RealtimeDelta,
+    RealtimePresence,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
