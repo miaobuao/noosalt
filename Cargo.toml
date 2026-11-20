@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/client-core", "crates/gui-bridge"]
+members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/space-apps", "crates/client-core", "crates/gui-bridge"]
 
 [workspace.package]
 edition = "2024"
@@ -11,6 +11,7 @@ license = "AGPL-3.0-only"
 client-core = { path = "crates/client-core" }
 crdt-doc = { path = "crates/crdt-doc" }
 space-vfs = { path = "crates/space-vfs" }
+space-apps = { path = "crates/space-apps" }
 protocol-types = { path = "crates/protocol-types" }
 protocol-crypto = { path = "crates/protocol-crypto" }
 identity-root = { path = "crates/identity-root" }

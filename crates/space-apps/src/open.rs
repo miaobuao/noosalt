@@ -1,0 +1,339 @@
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::content_type::ContentTypeInfo;
+use crate::manifest::FileHandlerSpec;
+use crate::package::PackageSummary;
+use crate::prefs::{OpenPrefMatchKind, OpenPrefScope, OpenWithPrefEntry};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+pub enum MatchTier {
+    Exact,
+    Family,
+    Fallback,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenHandlerCandidate {
+    pub app_id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub handler_id: String,
+    pub tier: MatchTier,
+    pub match_reason: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum OpenDecisionKind {
+    AutoLaunch,
+    Choose,
+    NoHandler,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenResolution {
+    pub path: String,
+    pub file_name: String,
+    pub mime: String,
+    pub extension: String,
+    pub action: String,
+    pub writable: bool,
+    pub decision: OpenDecisionKind,
+    pub auto_app_id: Option<String>,
+    pub active_pref_scope: Option<OpenPrefScope>,
+    pub active_pref_app_id: Option<String>,
+    pub candidates: Vec<OpenHandlerCandidate>,
+}
+
+fn match_handler_tier(
+    handler: &FileHandlerSpec,
+    content: &ContentTypeInfo,
+    action: &str,
+) -> Option<(MatchTier, String)> {
+    if !handler.actions.is_empty() && !handler.actions.iter().any(|a| a == action) {
+        return None;
+    }
+
+    if !content.extension.is_empty() && handler.extensions.iter().any(|e| e == &content.extension) {
+        return Some((MatchTier::Exact, format!("extension:{}", content.extension)));
+    }
+
+    if handler.mime_types.iter().any(|m| m == &content.mime) {
+        return Some((MatchTier::Exact, format!("mime:{}", content.mime)));
+    }
+
+    if let Some((family, _)) = content.mime.split_once('/') {
+        let family_glob = format!("{family}/*");
+        if handler.mime_types.iter().any(|m| m == &family_glob) {
+            return Some((MatchTier::Family, format!("family:{family_glob}")));
+        }
+    }
+
+    if handler.mime_types.iter().any(|m| m == "*/*") {
+        return Some((MatchTier::Fallback, "fallback:*/*".to_owned()));
+    }
+
+    None
+}
+
+/// Parameters describing an open-target resolution request.
+#[derive(Clone, Debug)]
+pub struct OpenResolveRequest<'a> {
+    pub path: &'a str,
+    pub file_name: &'a str,
+    pub content: &'a ContentTypeInfo,
+    pub action: &'a str,
+    pub writable: bool,
+    pub force_chooser: bool,
+}
+
+/// Match ONLY installed packages against kernel-verified content metadata.
+/// Enforces specificity tiers (Exact > Family > Fallback), ignores any caller or
+/// package priority hints, and ensures Fallback handlers never auto-launch silently.
+pub fn resolve_open_candidates(
+    installed: &[PackageSummary],
+    prefs: &[OpenWithPrefEntry],
+    req: &OpenResolveRequest<'_>,
+) -> OpenResolution {
+    let content = req.content;
+    let action = req.action;
+    let mut candidates = Vec::new();
+    for pkg in installed {
+        if pkg.app_id == "desktop" {
+            continue;
+        }
+        let mut best: Option<(MatchTier, String, String)> = None;
+        for handler in &pkg.file_handlers {
+            if let Some((tier, reason)) = match_handler_tier(handler, content, action) {
+                let replace = best
+                    .as_ref()
+                    .is_none_or(|(prev_tier, _, _)| tier < *prev_tier);
+                if replace {
+                    best = Some((tier, handler.id.clone(), reason));
+                }
+            }
+        }
+        if let Some((tier, handler_id, match_reason)) = best {
+            candidates.push(OpenHandlerCandidate {
+                app_id: pkg.app_id.clone(),
+                name: pkg.name.clone(),
+                built_in: pkg.built_in,
+                handler_id,
+                tier,
+                match_reason,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        a.tier
+            .cmp(&b.tier)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.app_id.cmp(&b.app_id))
+    });
+
+    let candidate_ids: BTreeSet<&str> = candidates.iter().map(|c| c.app_id.as_str()).collect();
+    let mime_family = content
+        .mime
+        .split_once('/')
+        .map(|(f, _)| format!("{f}/*"))
+        .unwrap_or_default();
+
+    let mut matched_pref: Option<(OpenPrefScope, String)> = None;
+    for scope in [OpenPrefScope::Space, OpenPrefScope::Global] {
+        let keys: Vec<(OpenPrefMatchKind, &str)> = [
+            (!content.extension.is_empty())
+                .then_some((OpenPrefMatchKind::Extension, content.extension.as_str())),
+            Some((OpenPrefMatchKind::MimeExact, content.mime.as_str())),
+            (!mime_family.is_empty())
+                .then_some((OpenPrefMatchKind::MimeFamily, mime_family.as_str())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+
+        for (kind, key) in keys {
+            if let Some(pref) = prefs.iter().find(|p| {
+                p.scope == scope
+                    && p.match_kind == kind
+                    && p.key == key
+                    && candidate_ids.contains(p.app_id.as_str())
+            }) {
+                matched_pref = Some((scope, pref.app_id.clone()));
+                break;
+            }
+        }
+        if matched_pref.is_some() {
+            break;
+        }
+    }
+
+    let (active_pref_scope, active_pref_app_id) = match matched_pref {
+        Some((s, app)) => (Some(s), Some(app)),
+        None => (None, None),
+    };
+
+    let (decision, auto_app_id) = if candidates.is_empty() {
+        (OpenDecisionKind::NoHandler, None)
+    } else if req.force_chooser {
+        (OpenDecisionKind::Choose, None)
+    } else if let Some(ref pref_app) = active_pref_app_id {
+        (OpenDecisionKind::AutoLaunch, Some(pref_app.clone()))
+    } else {
+        let non_fallback: Vec<&OpenHandlerCandidate> = candidates
+            .iter()
+            .filter(|c| c.tier != MatchTier::Fallback)
+            .collect();
+        if non_fallback.len() == 1 {
+            (
+                OpenDecisionKind::AutoLaunch,
+                Some(non_fallback[0].app_id.clone()),
+            )
+        } else {
+            (OpenDecisionKind::Choose, None)
+        }
+    };
+
+    OpenResolution {
+        path: req.path.to_owned(),
+        file_name: req.file_name.to_owned(),
+        mime: content.mime.clone(),
+        extension: content.extension.clone(),
+        action: action.to_owned(),
+        writable: req.writable,
+        decision,
+        auto_app_id,
+        active_pref_scope,
+        active_pref_app_id,
+        candidates,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::manifest::LaunchMode;
+    use crate::package::PackageInstallStatus;
+
+    use super::*;
+
+    fn pkg_with_handlers(
+        id: &str,
+        built_in: bool,
+        handlers: Vec<FileHandlerSpec>,
+    ) -> PackageSummary {
+        PackageSummary {
+            app_id: id.to_owned(),
+            name: id.to_owned(),
+            version: "1".to_owned(),
+            entry: "index.html".to_owned(),
+            description: None,
+            ui_kit: true,
+            launch_mode: LaunchMode::MultiInstance,
+            built_in,
+            overrides_built_in: false,
+            source_path: format!("/apps/{id}"),
+            install_status: if built_in {
+                PackageInstallStatus::BuiltIn
+            } else {
+                PackageInstallStatus::Installed
+            },
+            installed_hash_hex: None,
+            source_hash_hex: "00".to_owned(),
+            requested_mounts: Vec::new(),
+            approved_mounts: Vec::new(),
+            requested_capabilities: Vec::new(),
+            approved_capabilities: Vec::new(),
+            file_handlers: handlers,
+            services: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fallback_never_auto_launches_and_space_pref_overrides_global() {
+        let fallback_only = vec![pkg_with_handlers(
+            "hex",
+            false,
+            vec![FileHandlerSpec {
+                id: "any".into(),
+                actions: vec!["view".into()],
+                mime_types: vec!["*/*".into()],
+                extensions: Vec::new(),
+            }],
+        )];
+        let content = ContentTypeInfo {
+            mime: "application/octet-stream".into(),
+            extension: ".bin".into(),
+        };
+        let res = resolve_open_candidates(
+            &fallback_only,
+            &[],
+            &OpenResolveRequest {
+                path: "/space/blob.bin",
+                file_name: "blob.bin",
+                content: &content,
+                action: "view",
+                writable: false,
+                force_chooser: false,
+            },
+        );
+        assert_eq!(res.decision, OpenDecisionKind::Choose);
+        assert_eq!(res.auto_app_id, None);
+
+        let two_editors = vec![
+            pkg_with_handlers(
+                "text-editor",
+                true,
+                vec![FileHandlerSpec {
+                    id: "te".into(),
+                    actions: vec!["edit".into()],
+                    mime_types: vec!["text/*".into()],
+                    extensions: vec![".md".into()],
+                }],
+            ),
+            pkg_with_handlers(
+                "md-pro",
+                false,
+                vec![FileHandlerSpec {
+                    id: "mp".into(),
+                    actions: vec!["edit".into()],
+                    mime_types: vec!["text/markdown".into()],
+                    extensions: vec![".md".into()],
+                }],
+            ),
+        ];
+        let prefs = vec![
+            OpenWithPrefEntry {
+                scope: OpenPrefScope::Global,
+                match_kind: OpenPrefMatchKind::Extension,
+                key: ".md".into(),
+                app_id: "text-editor".into(),
+            },
+            OpenWithPrefEntry {
+                scope: OpenPrefScope::Space,
+                match_kind: OpenPrefMatchKind::Extension,
+                key: ".md".into(),
+                app_id: "md-pro".into(),
+            },
+        ];
+        let md_content = ContentTypeInfo {
+            mime: "text/markdown".into(),
+            extension: ".md".into(),
+        };
+        let chosen = resolve_open_candidates(
+            &two_editors,
+            &prefs,
+            &OpenResolveRequest {
+                path: "/space/notes.md",
+                file_name: "notes.md",
+                content: &md_content,
+                action: "edit",
+                writable: true,
+                force_chooser: false,
+            },
+        );
+        assert_eq!(chosen.decision, OpenDecisionKind::AutoLaunch);
+        assert_eq!(chosen.auto_app_id.as_deref(), Some("md-pro"));
+        assert_eq!(chosen.active_pref_scope, Some(OpenPrefScope::Space));
+    }
+}
