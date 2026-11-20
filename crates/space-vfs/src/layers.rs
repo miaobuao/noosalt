@@ -1,0 +1,397 @@
+use std::sync::Arc;
+
+use net_transport::ScopedFuture;
+
+use crate::{VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+
+/// Enforces strict read-only semantics on any underlying backend.
+pub struct ReadOnlyBackend {
+    inner: Arc<dyn VfsBackend>,
+}
+
+impl ReadOnlyBackend {
+    pub fn new(inner: Arc<dyn VfsBackend>) -> Self {
+        Self { inner }
+    }
+}
+
+impl VfsBackend for ReadOnlyBackend {
+    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+        Box::pin(async move {
+            let mut st = self.inner.stat(path).await?;
+            st.readonly = true;
+            Ok(st)
+        })
+    }
+
+    fn readdir<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        Box::pin(async move {
+            let mut items = self.inner.readdir(path).await?;
+            for item in &mut items {
+                item.readonly = true;
+            }
+            Ok(items)
+        })
+    }
+
+    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        self.inner.read(path)
+    }
+
+    fn write<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _from: &'a VfsPath,
+        _to: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+}
+
+/// Jails all operations beneath a fixed root prefix in the wrapped backend.
+/// Because relative paths undergo `VfsPath` validation before rebase, escaping
+/// above `root` is structurally impossible.
+pub struct SubtreeBackend {
+    inner: Arc<dyn VfsBackend>,
+    root: VfsPath,
+}
+
+impl SubtreeBackend {
+    pub fn new(inner: Arc<dyn VfsBackend>, root: VfsPath) -> Self {
+        Self { inner, root }
+    }
+
+    fn translate(&self, rel: &VfsPath) -> Result<VfsPath, VfsError> {
+        if rel.is_root() {
+            return Ok(self.root.clone());
+        }
+        let mut out = self.root.clone();
+        for seg in rel.segments() {
+            out = out.join_segment(seg)?;
+        }
+        Ok(out)
+    }
+}
+
+impl VfsBackend for SubtreeBackend {
+    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            let mut st = self.inner.stat(&full).await?;
+            st.path = path.clone();
+            Ok(st)
+        })
+    }
+
+    fn readdir<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.readdir(&full).await
+        })
+    }
+
+    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.read(&full).await
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.write(&full, data).await
+        })
+    }
+
+    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.mkdir(&full).await
+        })
+    }
+
+    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.remove(&full).await
+        })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        from: &'a VfsPath,
+        to: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full_from = self.translate(from)?;
+            let full_to = self.translate(to)?;
+            self.inner.rename(&full_from, &full_to).await
+        })
+    }
+}
+
+/// Virtual 1-file capability directory bound to one explicit target file inside
+/// an underlying backend. Mountable at `/open/<handle_id>` so a sandboxed
+/// process can read/write `<file_name>` using ordinary path operations without
+/// receiving directory traversal or sibling visibility in the host Space.
+pub struct SingleFileBackend {
+    inner: Arc<dyn VfsBackend>,
+    target_path: VfsPath,
+    file_name: String,
+    writable: bool,
+}
+
+impl SingleFileBackend {
+    pub fn new(
+        inner: Arc<dyn VfsBackend>,
+        target_path: VfsPath,
+        file_name: impl Into<String>,
+        writable: bool,
+    ) -> Self {
+        Self {
+            inner,
+            target_path,
+            file_name: file_name.into(),
+            writable,
+        }
+    }
+
+    fn matches_file(&self, rel: &VfsPath) -> bool {
+        !rel.is_root()
+            && rel.segments().count() == 1
+            && rel.segments().next() == Some(self.file_name.as_str())
+    }
+}
+
+impl VfsBackend for SingleFileBackend {
+    fn stat<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Ok(VfsStat {
+                    path: VfsPath::root(),
+                    kind: VfsNodeKind::Directory,
+                    size: 0,
+                    readonly: true,
+                    version_hex: None,
+                    resource_hex: None,
+                    entry_hex: None,
+                });
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            let mut st = self.inner.stat(&self.target_path).await?;
+            st.path = path.clone();
+            if !self.writable {
+                st.readonly = true;
+            }
+            Ok(st)
+        })
+    }
+
+    fn readdir<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+        Box::pin(async move {
+            if self.matches_file(path) {
+                return Err(VfsError::NotADirectory);
+            }
+            if !path.is_root() {
+                return Err(VfsError::NotFound);
+            }
+            let entry = match self.inner.stat(&self.target_path).await {
+                Ok(st) => VfsDirEntry {
+                    name: self.file_name.clone(),
+                    kind: st.kind,
+                    size: st.size,
+                    readonly: !self.writable || st.readonly,
+                    resource_hex: st.resource_hex,
+                    entry_hex: st.entry_hex,
+                },
+                Err(VfsError::MissingObject) => VfsDirEntry {
+                    name: self.file_name.clone(),
+                    kind: VfsNodeKind::File,
+                    size: 0,
+                    readonly: !self.writable,
+                    resource_hex: None,
+                    entry_hex: None,
+                },
+                Err(e) => return Err(e),
+            };
+            Ok(vec![entry])
+        })
+    }
+
+    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner.read(&self.target_path).await
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner.write(&self.target_path, data).await
+        })
+    }
+
+    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn rename<'a>(
+        &'a self,
+        _from: &'a VfsPath,
+        _to: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::{MemoryBackend, StaticTreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath};
+
+    use super::{SingleFileBackend, SubtreeBackend};
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn single_file_backend_isolates_siblings_and_enforces_writability() {
+        let mem = Arc::new(MemoryBackend::new());
+        mem.mkdir(&VfsPath::parse("/docs").unwrap()).await.unwrap();
+        mem.write(&VfsPath::parse("/docs/target.txt").unwrap(), b"hello")
+            .await
+            .unwrap();
+        mem.write(&VfsPath::parse("/docs/secret.txt").unwrap(), b"top-secret")
+            .await
+            .unwrap();
+
+        let ro = SingleFileBackend::new(
+            mem.clone(),
+            VfsPath::parse("/docs/target.txt").unwrap(),
+            "target.txt",
+            false,
+        );
+        let root_items = ro.readdir(&VfsPath::root()).await.unwrap();
+        assert_eq!(root_items.len(), 1);
+        assert_eq!(root_items[0].name, "target.txt");
+        assert!(root_items[0].readonly);
+        assert_eq!(
+            ro.read(&VfsPath::parse("/target.txt").unwrap())
+                .await
+                .unwrap(),
+            b"hello"
+        );
+        assert_eq!(
+            ro.read(&VfsPath::parse("/secret.txt").unwrap()).await,
+            Err(VfsError::NotFound)
+        );
+        assert_eq!(
+            ro.write(&VfsPath::parse("/target.txt").unwrap(), b"x")
+                .await,
+            Err(VfsError::ReadOnly)
+        );
+
+        let rw = SingleFileBackend::new(
+            mem.clone(),
+            VfsPath::parse("/docs/target.txt").unwrap(),
+            "target.txt",
+            true,
+        );
+        rw.write(&VfsPath::parse("/target.txt").unwrap(), b"updated")
+            .await
+            .unwrap();
+        assert_eq!(
+            mem.read(&VfsPath::parse("/docs/target.txt").unwrap())
+                .await
+                .unwrap(),
+            b"updated"
+        );
+        assert_eq!(
+            rw.write(&VfsPath::parse("/other.txt").unwrap(), b"nope")
+                .await,
+            Err(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            rw.remove(&VfsPath::parse("/target.txt").unwrap()).await,
+            Err(VfsError::PermissionDenied)
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn static_tree_and_subtree_work_without_embedded_assets() {
+        let tree = Arc::new(
+            StaticTreeBackend::from_assets(&[
+                ("/apps/demo/manifest.json", b"{}" as &[u8]),
+                ("/sdk/noosalt.js", b"console.log(1)"),
+            ])
+            .unwrap(),
+        );
+        let apps = tree
+            .readdir(&VfsPath::parse("/apps").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].name, "demo");
+        assert_eq!(apps[0].kind, VfsNodeKind::Directory);
+        let sub = SubtreeBackend::new(tree, VfsPath::parse("/apps/demo").unwrap());
+        assert_eq!(
+            sub.read(&VfsPath::parse("/manifest.json").unwrap())
+                .await
+                .unwrap(),
+            b"{}"
+        );
+    }
+}
