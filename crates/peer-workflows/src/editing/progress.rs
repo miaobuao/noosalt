@@ -15,7 +15,7 @@ use super::FileEditStatus;
 use crate::store::EncryptedStore;
 use crate::{FileImportOrigin, IntentError};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct EditBinding {
     pub subject: Subject,
     pub status: FileEditStatus,
@@ -25,7 +25,7 @@ pub(crate) struct EditBinding {
 
 impl EditBinding {
     pub fn consistent(&self) -> bool {
-        let status = self.status;
+        let status = &self.status;
         matches!(status.origin, FileImportOrigin::ByteRange { start, end, .. } if start <= end)
             && status.consumed_input <= status.input_length
             && status.pieces < status.revision.get()
@@ -50,7 +50,7 @@ impl WireValue for EditBinding {
         encoder.array(13);
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
-        let status = self.status;
+        let status = &self.status;
         status.id.encode(encoder);
         status.target.encode(encoder);
         status.origin.encode(encoder);
@@ -166,7 +166,7 @@ impl FileEdit {
     }
 
     pub fn consistent(&self) -> bool {
-        let status = self.binding.status;
+        let status = &self.binding.status;
         let pending = self
             .pending
             .as_ref()

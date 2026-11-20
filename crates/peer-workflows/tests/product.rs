@@ -1145,6 +1145,35 @@ fn sqlite_and_file_objects_reopen_locked_and_preserve_spaces_and_files() {
             &mut entropy,
         )
         .unwrap();
+        assert!(matches!(
+            host.put_local_app_record(
+                protocol_types::local::LocalRecordPurpose::StoreCheck,
+                b"bad",
+                b"1",
+                &mut entropy
+            ),
+            Err(ProductError::InvalidInput)
+        ));
+        host.put_local_app_record(
+            protocol_types::local::LocalRecordPurpose::AppVarEntry,
+            b"space/app/k1",
+            b"v1",
+            &mut entropy,
+        )
+        .unwrap();
+        host.put_local_app_record(
+            protocol_types::local::LocalRecordPurpose::AppVarEntry,
+            b"space/app/k2",
+            b"v2",
+            &mut entropy,
+        )
+        .unwrap();
+        host.delete_local_app_record(
+            protocol_types::local::LocalRecordPurpose::AppVarEntry,
+            b"space/app/k2",
+            &mut entropy,
+        )
+        .unwrap();
     }
 
     let mut reopened = Host::open_existing(
@@ -1176,5 +1205,40 @@ fn sqlite_and_file_objects_reopen_locked_and_preserve_spaces_and_files() {
     assert_eq!(
         reopened.read_file(file_target).unwrap().bytes,
         b"persisted across restart"
+    );
+    assert_eq!(
+        reopened
+            .get_local_app_record(
+                protocol_types::local::LocalRecordPurpose::AppVarEntry,
+                b"space/app/k1"
+            )
+            .unwrap(),
+        Some(b"v1".to_vec())
+    );
+    assert_eq!(
+        reopened
+            .get_local_app_record(
+                protocol_types::local::LocalRecordPurpose::AppVarEntry,
+                b"space/app/k2"
+            )
+            .unwrap(),
+        None
+    );
+    reopened
+        .put_local_app_record(
+            protocol_types::local::LocalRecordPurpose::AppVarEntry,
+            b"space/app/k2",
+            b"v2-revived",
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(
+        reopened
+            .get_local_app_record(
+                protocol_types::local::LocalRecordPurpose::AppVarEntry,
+                b"space/app/k2"
+            )
+            .unwrap(),
+        Some(b"v2-revived".to_vec())
     );
 }

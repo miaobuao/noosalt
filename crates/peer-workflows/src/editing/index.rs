@@ -22,7 +22,7 @@ impl EditIndex {
         if !binding.consistent() {
             return Err(IntentError::InvalidFileEdit);
         }
-        let new = binding.status;
+        let new = &binding.status;
         let Some(previous) = self.get(binding.subject, new.id) else {
             return if new.revision == RecordRevision::FIRST
                 && new.consumed_input == 0
@@ -35,7 +35,7 @@ impl EditIndex {
                 Err(IntentError::InvalidFileEdit)
             };
         };
-        let old = previous.status;
+        let old = &previous.status;
         if old.root.is_some()
             || old.revision.next() != Some(new.revision)
             || old.target != new.target

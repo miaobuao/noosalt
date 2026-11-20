@@ -334,6 +334,79 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             Ok(session.history_key_grant_status(caller, operation)?)
         })
     }
+
+    pub fn load_domain_phase_secret(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<
+        (
+            protocol_types::envelope::PhaseSecretCommitment,
+            protocol_crypto::PhaseSecret,
+        ),
+        ProductError,
+    > {
+        self.with_session_and_objects(|session, _, caller| {
+            let handle = session.kernel()?.open_phase_secret_handle(caller, domain)?;
+            let commitment = session.kernel()?.phase_secret_binding(&handle)?.commitment;
+            let secret = session.load_phase_secret(caller, &handle)?;
+            Ok((commitment, secret))
+        })
+    }
+
+    pub fn authorize_realtime_peer(
+        &mut self,
+        peer: replica_kernel::Subject,
+        domain: AccessDomainId,
+        require_write: bool,
+    ) -> Result<
+        (
+            protocol_types::envelope::PhaseSecretCommitment,
+            protocol_crypto::PhaseSecret,
+        ),
+        ProductError,
+    > {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let local = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read(local.user)?;
+            let members = authority.member_roles()?;
+            let role = members.get(&peer.user).ok_or(RuleError::NotAuthorized)?;
+            if require_write && *role == Role::Viewer {
+                return Err(RuleError::NotAuthorized.into());
+            }
+            let _ = kernel.identity(peer.user)?.current_device(peer.device)?;
+            let handle = kernel.open_phase_secret_handle(caller, domain)?;
+            let commitment = kernel.phase_secret_binding(&handle)?.commitment;
+            let secret = session.load_phase_secret(caller, &handle)?;
+            Ok((commitment, secret))
+        })
+    }
+
+    pub fn domain_peer_endpoints(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<(replica_kernel::Subject, protocol_types::EndpointId)>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let local = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read(local.user)?;
+            let members = authority.member_roles()?;
+            let mut out = Vec::new();
+            for user in members.keys() {
+                if let Ok(identity) = kernel.identity(*user) {
+                    for dev in identity.active_devices()? {
+                        let subj = dev.registration().subject;
+                        if subj != local {
+                            out.push((subj, dev.registration().endpoint));
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
 }
 
 pub(crate) fn ensure_domain_created<R: Repository>(

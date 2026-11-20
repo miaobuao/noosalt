@@ -1,5 +1,5 @@
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use protocol_types::{FileVersionId, IntentDigest, ProtocolProfileId, ResourceRef};
+use protocol_types::{CanonicalSet, FileVersionId, IntentDigest, ProtocolProfileId, ResourceRef};
 use replica_kernel::files::FileContentRef;
 use zeroize::Zeroizing;
 
@@ -21,6 +21,11 @@ pub enum FileWriteIntent {
         target: ResourceRef,
         source: FileVersionId,
     },
+    Merge {
+        target: ResourceRef,
+        parents: CanonicalSet<FileVersionId>,
+        content: FileContentRef,
+    },
 }
 
 impl FileWriteIntent {
@@ -33,6 +38,11 @@ impl FileWriteIntent {
                 target, content, ..
             } => target.domain == content.domain(),
             Self::Restore { .. } => true,
+            Self::Merge {
+                target,
+                parents,
+                content,
+            } => !parents.as_slice().is_empty() && target.domain == content.domain(),
         }
     }
 
@@ -40,7 +50,8 @@ impl FileWriteIntent {
         match self {
             Self::Create { target, .. }
             | Self::Save { target, .. }
-            | Self::Restore { target, .. } => *target,
+            | Self::Restore { target, .. }
+            | Self::Merge { target, .. } => *target,
         }
     }
 
@@ -58,7 +69,7 @@ impl FileWriteIntent {
 impl WireValue for FileWriteIntent {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(match self {
-            Self::Create { .. } | Self::Save { .. } => 5,
+            Self::Create { .. } | Self::Save { .. } | Self::Merge { .. } => 5,
             Self::Restore { .. } => 4,
         });
         SchemaVersion.encode(encoder);
@@ -88,6 +99,16 @@ impl WireValue for FileWriteIntent {
                 target.encode(encoder);
                 source.encode(encoder);
             }
+            Self::Merge {
+                target,
+                parents,
+                content,
+            } => {
+                encoder.unsigned(3);
+                target.encode(encoder);
+                parents.encode(encoder);
+                content.encode(encoder);
+            }
         }
     }
 
@@ -108,6 +129,11 @@ impl WireValue for FileWriteIntent {
             (4, 2) => Self::Restore {
                 target: ResourceRef::decode(decoder)?,
                 source: FileVersionId::decode(decoder)?,
+            },
+            (5, 3) => Self::Merge {
+                target: ResourceRef::decode(decoder)?,
+                parents: CanonicalSet::decode(decoder)?,
+                content: FileContentRef::decode(decoder)?,
             },
             _ => return Err(DecodeError::UnsupportedProfile),
         };

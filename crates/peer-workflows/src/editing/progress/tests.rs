@@ -125,12 +125,12 @@ fn edit_index_only_accepts_fixed_inputs_monotonic_progress_and_one_output_ordina
     let edit = fixture();
     let mut index = EditIndex::default();
     index.validate(&edit.binding).unwrap();
-    index.record(edit.binding);
-    let mut next = edit.binding;
+    index.record(edit.binding.clone());
+    let mut next = edit.binding.clone();
     next.status.revision = RecordRevision::FIRST.next().unwrap();
     index.validate(&next).unwrap();
     for corruption in 0..8 {
-        let mut changed = next;
+        let mut changed = next.clone();
         match corruption {
             0 => changed.status.revision = RecordRevision::FIRST,
             1 => changed.status.input_length += 1,
@@ -149,7 +149,7 @@ fn edit_index_only_accepts_fixed_inputs_monotonic_progress_and_one_output_ordina
     next.status.consumed_input = 2;
     next.status.root = Some(edit.binding.source);
     index.validate(&next).unwrap();
-    index.record(next);
+    index.record(next.clone());
     next.status.revision = next.status.revision.next().unwrap();
     assert_eq!(index.validate(&next), Err(IntentError::InvalidFileEdit));
 }

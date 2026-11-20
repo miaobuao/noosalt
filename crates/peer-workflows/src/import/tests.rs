@@ -125,7 +125,7 @@ fn import_directory_requires_ordered_progress_and_the_exact_published_piece_not_
     binding.status.phase = FileImportPhase::Closing;
     binding.status.ready = true;
     work.update_import(&binding).unwrap();
-    let mut next = binding;
+    let mut next = binding.clone();
     next.status.revision = next.status.revision.next().unwrap();
     next.status.incorporated = 1;
     next.status.pieces = 1;
@@ -143,7 +143,7 @@ fn import_directory_requires_ordered_progress_and_the_exact_published_piece_not_
     work.complete(&piece).unwrap();
     work.update_import(&next).unwrap();
     assert!(work.update_import(&binding).is_err());
-    let mut done = next;
+    let mut done = next.clone();
     done.status.revision = done.status.revision.next().unwrap();
     done.status.phase = FileImportPhase::Constructed;
     done.status.ready = false;
@@ -158,12 +158,12 @@ fn import_directory_requires_ordered_progress_and_the_exact_published_piece_not_
     work.stage(&root).unwrap();
     assert!(work.update_import(&done).is_err());
     work.complete(&root).unwrap();
-    let mut wrong = done;
+    let mut wrong = done.clone();
     wrong.status.root = Some(ObjectId::from_bytes([11; 32]));
     assert!(work.update_import(&wrong).is_err());
     work.update_import(&done).unwrap();
     assert_eq!(work.imports.next_pending(binding.subject), None);
-    let mut reopened = done;
+    let mut reopened = done.clone();
     reopened.status.revision = reopened.status.revision.next().unwrap();
     reopened.status.phase = FileImportPhase::Receiving;
     reopened.status.root = None;
@@ -191,9 +191,9 @@ fn private_input_origins_are_closed_and_range_provenance_cannot_drift_during_pro
     let identity = "93".repeat(32);
     for (origin, expected) in [
         (FileImportOrigin::Whole { base: None }, "8200f6".to_owned()),
-        (whole, format!("82005820{identity}")),
+        (whole.clone(), format!("82005820{identity}")),
         (
-            range,
+            range.clone(),
             format!("84015820{identity}1b80000000000000001bffffffffffffffff"),
         ),
         (
@@ -234,7 +234,7 @@ fn private_input_origins_are_closed_and_range_provenance_cannot_drift_during_pro
         assert!(FileImportOrigin::from_canonical_bytes(&invalid).is_err());
     }
     let mut original = import();
-    original.binding.status.origin = range;
+    original.binding.status.origin = range.clone();
     let bytes = Zeroizing::new(original.to_canonical_bytes());
     let mut original = FileImport::from_canonical_bytes(&bytes).unwrap();
     assert_eq!(original.binding.status.origin, range);
@@ -258,6 +258,22 @@ fn private_input_origins_are_closed_and_range_provenance_cannot_drift_during_pro
         original.binding.status.origin = changed;
         assert!(work.update_import(&original.binding).is_err());
     }
-    original.binding.status.origin = range;
+    original.binding.status.origin = range.clone();
     work.update_import(&original.binding).unwrap();
+
+    let v1 = FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([0x11; 32])));
+    let v2 = FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([0x22; 32])));
+    let merge = FileImportOrigin::WholeMerge {
+        parents: protocol_types::CanonicalSet::new(vec![v2, v1, v1]),
+    };
+    assert_eq!(merge.base(), None);
+    assert_eq!(merge.range(), None);
+    assert_eq!(merge.parents(), Some([v1, v2].as_slice()));
+    let encoded = merge.to_canonical_bytes();
+    assert_eq!(FileImportOrigin::from_canonical_bytes(&encoded), Ok(merge));
+    let empty_merge = FileImportOrigin::WholeMerge {
+        parents: protocol_types::CanonicalSet::new(Vec::new()),
+    };
+    assert!(!empty_merge.consistent());
+    assert!(FileImportOrigin::from_canonical_bytes(&[0x82, 0x02, 0x80]).is_err());
 }

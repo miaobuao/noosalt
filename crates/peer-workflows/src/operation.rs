@@ -1,7 +1,7 @@
 use protocol_crypto::EntropySource;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
-use protocol_types::{LocalRecordId, OperationId};
+use protocol_types::{CanonicalSet, LocalRecordId, OperationId};
 use replica_kernel::Subject;
 use replica_kernel::files::{ResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{Repository, StoredRecord};
@@ -115,6 +115,21 @@ impl FileOperation {
             }
             FileWriteIntent::Restore { source, .. } => {
                 fact.parents.as_slice().len() == 1 && version.adopted_from == Some(source.fact_id())
+            }
+            FileWriteIntent::Merge {
+                parents, content, ..
+            } => {
+                let expected = CanonicalSet::new(
+                    parents
+                        .as_slice()
+                        .iter()
+                        .map(|parent| parent.fact_id())
+                        .collect(),
+                );
+                !parents.as_slice().is_empty()
+                    && fact.parents == expected
+                    && version.content == *content
+                    && version.adopted_from.is_none()
             }
         }
     }

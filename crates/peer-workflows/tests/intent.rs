@@ -78,7 +78,8 @@ fn file_intents_have_frozen_bytes_and_distinct_request_digests() {
         match &mut changed_target {
             FileWriteIntent::Create { target, .. }
             | FileWriteIntent::Save { target, .. }
-            | FileWriteIntent::Restore { target, .. } => {
+            | FileWriteIntent::Restore { target, .. }
+            | FileWriteIntent::Merge { target, .. } => {
                 target.domain = AccessDomainId::from_bytes([5; 32]);
             }
         }
@@ -112,7 +113,7 @@ fn intent_decoding_rejects_truncation_unknown_versions_shapes_and_noncanonical_i
             FileWriteIntent::from_canonical_bytes(&trailing),
             Err(DecodeError::TrailingData)
         );
-        for (offset, value) in [(0, 0x86), (1, 2), (2, 3)] {
+        for (offset, value) in [(0, 0x86), (1, 2), (2, 4)] {
             let mut invalid = bytes.clone();
             invalid[offset] = value;
             assert_eq!(
@@ -133,4 +134,37 @@ fn intent_decoding_rejects_truncation_unknown_versions_shapes_and_noncanonical_i
         ]),
         Err(DecodeError::Truncated | DecodeError::IntegerOverflow)
     ));
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn merge_file_intent_round_trips_and_rejects_empty_parents() {
+    use protocol_types::CanonicalSet;
+
+    let target = ResourceRef {
+        domain: AccessDomainId::from_bytes([1; 32]),
+        resource: ResourceId::from_bytes([2; 32]),
+    };
+    let v1 = FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([3; 32])));
+    let v2 = FileVersionId::from_fact_id(FactId::from_object_id(ObjectId::from_bytes([4; 32])));
+    let merge = FileWriteIntent::Merge {
+        target,
+        parents: CanonicalSet::new(vec![v2, v1]),
+        content: content(16),
+    };
+    let bytes = Zeroizing::new(merge.to_canonical_bytes());
+    assert_eq!(
+        FileWriteIntent::from_canonical_bytes(&bytes).as_ref(),
+        Ok(&merge)
+    );
+    let empty = FileWriteIntent::Merge {
+        target,
+        parents: CanonicalSet::new(Vec::new()),
+        content: content(16),
+    };
+    let empty_bytes = Zeroizing::new(empty.to_canonical_bytes());
+    assert_eq!(
+        FileWriteIntent::from_canonical_bytes(&empty_bytes),
+        Err(DecodeError::InvalidValue)
+    );
 }

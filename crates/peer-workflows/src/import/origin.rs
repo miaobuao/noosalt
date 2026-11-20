@@ -1,11 +1,11 @@
 use std::ops::Range;
 
-use protocol_types::FileVersionId;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, WireValue};
+use protocol_types::{CanonicalSet, FileVersionId};
 
 /// Fixed private input provenance, never permission to fetch the base. A range
 /// import constructs only replacement bytes, not the edited file's final tree.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileImportOrigin {
     Whole {
         base: Option<FileVersionId>,
@@ -15,27 +15,39 @@ pub enum FileImportOrigin {
         start: u64,
         end: u64,
     },
+    WholeMerge {
+        parents: CanonicalSet<FileVersionId>,
+    },
 }
 
 impl FileImportOrigin {
-    pub fn base(self) -> Option<FileVersionId> {
+    pub fn base(&self) -> Option<FileVersionId> {
         match self {
-            Self::Whole { base } => base,
-            Self::ByteRange { base, .. } => Some(base),
+            Self::Whole { base } => *base,
+            Self::ByteRange { base, .. } => Some(*base),
+            Self::WholeMerge { .. } => None,
         }
     }
 
-    pub fn range(self) -> Option<Range<u64>> {
+    pub fn parents(&self) -> Option<&[FileVersionId]> {
         match self {
-            Self::Whole { .. } => None,
-            Self::ByteRange { start, end, .. } => Some(start..end),
+            Self::Whole { .. } | Self::ByteRange { .. } => None,
+            Self::WholeMerge { parents } => Some(parents.as_slice()),
         }
     }
 
-    pub(crate) fn consistent(self) -> bool {
+    pub fn range(&self) -> Option<Range<u64>> {
+        match self {
+            Self::Whole { .. } | Self::WholeMerge { .. } => None,
+            Self::ByteRange { start, end, .. } => Some(*start..*end),
+        }
+    }
+
+    pub(crate) fn consistent(&self) -> bool {
         match self {
             Self::Whole { .. } => true,
             Self::ByteRange { start, end, .. } => start <= end,
+            Self::WholeMerge { parents } => !parents.as_slice().is_empty(),
         }
     }
 }
@@ -59,6 +71,11 @@ impl WireValue for FileImportOrigin {
                 encoder.unsigned(*start);
                 encoder.unsigned(*end);
             }
+            Self::WholeMerge { parents } => {
+                encoder.array(2);
+                encoder.unsigned(2);
+                parents.encode(encoder);
+            }
         }
     }
 
@@ -72,6 +89,9 @@ impl WireValue for FileImportOrigin {
                 base: FileVersionId::decode(decoder)?,
                 start: decoder.unsigned()?,
                 end: decoder.unsigned()?,
+            },
+            (2, 2) => Self::WholeMerge {
+                parents: CanonicalSet::decode(decoder)?,
             },
             _ => return Err(DecodeError::UnsupportedProfile),
         };

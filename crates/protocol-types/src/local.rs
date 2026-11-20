@@ -72,6 +72,14 @@ pub enum LocalRecordPurpose {
     Invitation,
     /// Durable single-writer management request queue entry.
     ManagementOutbox,
+    /// Approved sandboxed app directory mount grants.
+    AppGrant,
+    /// Pinned sandboxed app BLAKE3 source tree digest.
+    AppPin,
+    /// Per-(space, app) encrypted private variable storage entry.
+    AppVarEntry,
+    /// User-scoped encrypted Local FS storage entry (`/local`).
+    LocalFsEntry,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -97,6 +105,10 @@ impl WireValue for LocalRecordPurpose {
             Self::PairingCeremony => 17,
             Self::Invitation => 18,
             Self::ManagementOutbox => 19,
+            Self::AppGrant => 20,
+            Self::AppPin => 21,
+            Self::AppVarEntry => 22,
+            Self::LocalFsEntry => 23,
         });
     }
 
@@ -122,6 +134,10 @@ impl WireValue for LocalRecordPurpose {
             17 => Ok(Self::PairingCeremony),
             18 => Ok(Self::Invitation),
             19 => Ok(Self::ManagementOutbox),
+            20 => Ok(Self::AppGrant),
+            21 => Ok(Self::AppPin),
+            22 => Ok(Self::AppVarEntry),
+            23 => Ok(Self::LocalFsEntry),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

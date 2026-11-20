@@ -343,6 +343,36 @@ impl FileIntentService {
                 version.adopted_from = Some(source.id());
                 (source.body().profile, vec![current], version)
             }
+            FileWriteIntent::Merge {
+                parents, content, ..
+            } => {
+                if parents.as_slice().is_empty() {
+                    return Err(RuleError::InvalidResourceMetadata);
+                }
+                let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
+                let mut expected_profile = None;
+                let mut parent_ids = Vec::with_capacity(parents.as_slice().len());
+                for parent in parents.as_slice() {
+                    let fact = kernel.read_fact(&handle, parent.fact_id())?;
+                    if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
+                        return Err(RuleError::WrongResourceKind);
+                    }
+                    match expected_profile {
+                        None => expected_profile = Some(fact.body().profile),
+                        Some(profile) if profile == fact.body().profile => {}
+                        Some(_) => return Err(RuleError::InvalidResourceMetadata),
+                    }
+                    parent_ids.push(fact.id());
+                }
+                (
+                    expected_profile.ok_or(RuleError::InvalidResourceMetadata)?,
+                    parent_ids,
+                    FileVersion {
+                        content: content.clone(),
+                        adopted_from: None,
+                    },
+                )
+            }
         };
         Ok(FileVersionProposal {
             target,

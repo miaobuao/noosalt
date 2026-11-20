@@ -16,7 +16,7 @@ pub(crate) use progress::{EditBinding, FileEdit, PendingInput, same_root};
 /// Progress over a fixed, already preserved replacement input. Incorporated
 /// bytes include the rewritten original seams, not only the replacement.
 /// A constructed root is not full body validity, a save receipt or a backup.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileEditStatus {
     pub id: FileImportId,
     pub target: ResourceRef,

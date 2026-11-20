@@ -44,7 +44,7 @@ impl<R: Repository> ResourceSession<R> {
         }
         self.check_object_repository(objects)?;
         let input = self.file_edit_input(handle, id)?;
-        let status = input.binding.status;
+        let status = input.binding.status.clone();
         let base = status.origin.base().ok_or(IntentError::InvalidFileEdit)?;
         let range = status.origin.range().ok_or(IntentError::InvalidFileEdit)?;
         let proofs = self.cached_resource_seal_proofs(status.target)?;
@@ -121,7 +121,7 @@ impl<R: Repository> ResourceSession<R> {
         let input = self.file_edit_input(handle, assembly.id)?;
         let edit = self.load_file_edit(handle, &input)?;
         self.check_edit_guard(assembly, &edit)?;
-        let status = edit.binding.status;
+        let status = edit.binding.status.clone();
         if status.root.is_some() {
             return Ok(None);
         }
@@ -278,7 +278,7 @@ impl<R: Repository> ResourceSession<R> {
         if assembly.guard.version.subject() != edit.binding.subject {
             return Err(RuleError::WrongSubject.into());
         }
-        let status = edit.binding.status;
+        let status = edit.binding.status.clone();
         if assembly.id != status.id
             || assembly.guard.version.target() != status.target
             || Some(assembly.guard.version.version())
@@ -359,7 +359,7 @@ impl<R: Repository> ResourceSession<R> {
         if !edit.consistent() {
             return Err(IntentError::InvalidFileEdit);
         }
-        let binding = edit.binding;
+        let binding = edit.binding.clone();
         let key = FileEdit::record_key(&self.store, binding.subject, binding.status.id)?;
         let write = self.store.prepare_write(
             key,
@@ -368,8 +368,9 @@ impl<R: Repository> ResourceSession<R> {
             &edit,
             entropy,
         )?;
+        let status = binding.status.clone();
         let event = SessionEvent::FileEdit(binding);
         self.apply_and_persist(event, vec![write], entropy)?;
-        Ok(binding.status)
+        Ok(status)
     }
 }

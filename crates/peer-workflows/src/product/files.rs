@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -167,6 +167,15 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     base: origin_base,
                     content,
                 },
+                (None, base, FileImportOrigin::WholeMerge { parents })
+                    if base.is_none_or(|b| parents.as_slice().contains(&b)) =>
+                {
+                    FileWriteIntent::Merge {
+                        target: result.status.target,
+                        parents,
+                        content,
+                    }
+                }
                 _ => return Err(ProductError::InvalidInput),
             };
             commit_file_intent(
@@ -251,6 +260,55 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
         self.write_whole_file(import, target, None, Some(base), bytes, entropy)
+    }
+
+    pub fn merge_file(
+        &mut self,
+        import: FileImportId,
+        target: ResourceRef,
+        parents: Vec<FileVersionId>,
+        bytes: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileSaveReceipt, ProductError> {
+        if parents.is_empty() {
+            return Err(ProductError::InvalidInput);
+        }
+        let parents = CanonicalSet::new(parents);
+        self.with_services(|session, objects, caller, files, _| {
+            let work = session.kernel()?.open_local_work(caller)?;
+            let handle = session
+                .kernel()?
+                .open_domain_index_handle(caller, target.domain)?;
+            let index = session.load_domain_index_key(caller, &handle)?;
+            let result = ingest_bytes_and_construct(
+                session,
+                objects,
+                &work,
+                import,
+                target,
+                FileImportOrigin::WholeMerge {
+                    parents: parents.clone(),
+                },
+                &index,
+                bytes,
+                entropy,
+            )?;
+            let content = FileContentRef::new(Arc::new(result.root))?;
+            let intent = FileWriteIntent::Merge {
+                target,
+                parents,
+                content,
+            };
+            commit_file_intent(
+                session,
+                objects,
+                caller,
+                files,
+                OperationId::for_file_import(import),
+                intent,
+                entropy,
+            )
+        })
     }
 
     fn write_whole_file(
@@ -413,6 +471,35 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 current,
                 versions,
             })
+        })
+    }
+
+    pub fn list_file_tips(
+        &mut self,
+        target: ResourceRef,
+    ) -> Result<Vec<FileVersionId>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let proofs = session.cached_resource_seal_proofs(target)?;
+            let kernel = session.kernel()?;
+            let handle = kernel.open_read(caller, target.domain, target.resource, &proofs)?;
+            let history = kernel.file_history(&handle)?;
+            let mut has_eligible_child = BTreeSet::new();
+            let mut eligible = Vec::with_capacity(history.versions().len());
+            for id in history.versions() {
+                let fact = kernel.read_fact(&handle, *id)?;
+                if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
+                    return Err(RuleError::WrongResourceKind.into());
+                }
+                for parent in fact.body().parents.as_slice() {
+                    has_eligible_child.insert(*parent);
+                }
+                eligible.push(*id);
+            }
+            Ok(eligible
+                .into_iter()
+                .filter(|id| !has_eligible_child.contains(id))
+                .map(FileVersionId::from_fact_id)
+                .collect())
         })
     }
 

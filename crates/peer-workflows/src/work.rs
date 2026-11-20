@@ -292,8 +292,8 @@ pub(crate) struct WorkIndex {
 impl WorkIndex {
     pub fn validate_edit(&self, binding: &EditBinding) -> Result<(), IntentError> {
         self.edits.validate(binding)?;
-        let status = binding.status;
-        let import = self
+        let status = &binding.status;
+        let import = &self
             .imports
             .get(binding.subject, status.id)
             .ok_or(IntentError::InvalidFileEdit)?
@@ -327,11 +327,11 @@ impl WorkIndex {
 
     pub fn update_import(&mut self, binding: &ImportBinding) -> Result<(), IntentError> {
         self.imports.validate(binding)?;
-        let status = binding.status;
+        let status = &binding.status;
         let previous = self
             .imports
             .get(binding.subject, status.id)
-            .map(|entry| entry.status);
+            .map(|entry| entry.status.clone());
         if let Some(previous) = previous
             && status.pieces > previous.pieces
         {
@@ -349,7 +349,7 @@ impl WorkIndex {
                 return Err(IntentError::InvalidFileImport);
             }
         }
-        self.imports.record(*binding);
+        self.imports.record(binding.clone());
         Ok(())
     }
 

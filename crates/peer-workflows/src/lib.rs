@@ -1,6 +1,7 @@
 //! Recoverable product workflows above the resource kernel. Encrypted operation
 //! records are durable workflow data, never capabilities or file-save receipts.
 
+mod app_records;
 mod control_evidence;
 mod control_work;
 mod crypto_ready;

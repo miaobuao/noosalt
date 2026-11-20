@@ -54,7 +54,7 @@ impl WireValue for FileImportPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileImportStatus {
     pub id: FileImportId,
     pub target: ResourceRef,
@@ -69,7 +69,7 @@ pub struct FileImportStatus {
     pub revision: RecordRevision,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileImportAppend {
     /// Only this prefix of the submitted slice crossed the durable barrier.
     pub accepted: usize,
@@ -85,7 +85,7 @@ pub struct FileImportResult {
     pub root: ManifestDescriptor,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ImportBinding {
     pub subject: Subject,
     pub status: FileImportStatus,
@@ -93,7 +93,7 @@ pub(crate) struct ImportBinding {
 
 impl ImportBinding {
     fn consistent(&self) -> bool {
-        let status = self.status;
+        let status = &self.status;
         status.origin.consistent()
             && status.incorporated <= status.received
             && status.received - status.incorporated <= MAX_CHUNK_BYTES
@@ -116,7 +116,7 @@ impl WireValue for ImportBinding {
         encoder.array(12);
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
-        let status = self.status;
+        let status = &self.status;
         status.id.encode(encoder);
         status.target.encode(encoder);
         status.origin.encode(encoder);
@@ -211,7 +211,7 @@ impl FileImport {
                 status: FileImportStatus {
                     id,
                     target: input.target,
-                    origin: input.origin,
+                    origin: input.origin.clone(),
                     received: 0,
                     incorporated: 0,
                     pieces: 0,
@@ -258,7 +258,7 @@ impl FileImport {
     }
 
     pub fn consistent(&self) -> bool {
-        let status = self.binding.status;
+        let status = &self.binding.status;
         self.binding.consistent()
             && self.index.domain() == status.target.domain
             && self.chunker.matches_index(&self.index)
@@ -336,7 +336,7 @@ impl ImportIndex {
     }
 
     pub fn validate(&self, binding: &ImportBinding) -> Result<(), IntentError> {
-        let new = binding.status;
+        let new = &binding.status;
         if !binding.consistent() {
             return Err(IntentError::InvalidFileImport);
         }
@@ -353,7 +353,7 @@ impl ImportIndex {
                 Err(IntentError::InvalidFileImport)
             };
         };
-        let old = previous.status;
+        let old = &previous.status;
         if new.target != old.target
             || new.origin != old.origin
             || old.revision.next() != Some(new.revision)
@@ -394,16 +394,15 @@ impl ImportIndex {
     }
 
     pub fn record(&mut self, binding: ImportBinding) {
-        let status = binding.status;
-        self.entries
-            .entry(binding.subject)
-            .or_default()
-            .insert(status.id, binding);
-        let pending = self.pending.entry(binding.subject).or_default();
-        if status.ready {
-            pending.insert(status.id);
+        let subject = binding.subject;
+        let id = binding.status.id;
+        let ready = binding.status.ready;
+        self.entries.entry(subject).or_default().insert(id, binding);
+        let pending = self.pending.entry(subject).or_default();
+        if ready {
+            pending.insert(id);
         } else {
-            pending.remove(&status.id);
+            pending.remove(&id);
         }
     }
 

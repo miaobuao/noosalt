@@ -186,7 +186,7 @@ impl SessionEvent {
                 if binding.status.revision == RecordRevision::FIRST {
                     retention.protect(binding.protection())?;
                 }
-                work.edits.record(*binding);
+                work.edits.record(binding.clone());
             }
             Self::CachePhaseSecret(observation) => {
                 kernel

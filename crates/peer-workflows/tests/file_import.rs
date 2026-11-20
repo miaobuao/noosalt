@@ -134,7 +134,7 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
     retry.push(0xff);
     assert_eq!(
         session.append_file_import(&owner, IMPORT, 0, &retry, &mut NoEntropy),
-        Ok(first)
+        Ok(first.clone())
     );
     retry[0] ^= 1;
     assert_eq!(
@@ -233,24 +233,27 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
     assert_eq!(retry.status, status);
     assert_eq!(
         session.begin_file_import(&owner, IMPORT, &request, &mut NoEntropy),
-        Ok(status)
+        Ok(status.clone())
     );
     let wrong_index = DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]);
     for changed in [
         FileImportInput {
             origin: FileImportOrigin::Whole { base: None },
-            ..request
+            target: request.target,
+            index: request.index,
         },
         FileImportInput {
             index: &wrong_index,
-            ..request
+            target: request.target,
+            origin: request.origin.clone(),
         },
         FileImportInput {
             target: ResourceRef {
                 resource: ResourceId::from_bytes([1; 32]),
                 ..target()
             },
-            ..request
+            origin: request.origin.clone(),
+            index: request.index,
         },
     ] {
         assert_eq!(
@@ -329,7 +332,7 @@ fn range_input_is_preserved_without_a_baseline_and_retries_bind_the_full_private
     assert_eq!(append.status.origin, request.origin);
     assert_eq!(
         session.append_file_import(&owner, IMPORT, 0, BYTES, &mut NoEntropy),
-        Ok(append)
+        Ok(append.clone())
     );
     for origin in [
         FileImportOrigin::Whole { base: Some(base) },
@@ -362,7 +365,7 @@ fn range_input_is_preserved_without_a_baseline_and_retries_bind_the_full_private
         );
         assert_eq!(
             session.file_import_status(&owner, IMPORT),
-            Ok(append.status)
+            Ok(append.status.clone())
         );
     }
     let mut session = ResourceSession::open(

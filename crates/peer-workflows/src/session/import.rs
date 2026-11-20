@@ -57,7 +57,7 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<FileImportAppend, IntentError> {
         let mut import = self.load_file_import(handle, id)?;
-        let status = import.binding.status;
+        let status = import.binding.status.clone();
         if let Some(receipt) = &import.receipt
             && offset == receipt.offset
         {
@@ -104,7 +104,7 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<FileImportStatus, IntentError> {
         let mut import = self.load_file_import(handle, id)?;
-        let status = import.binding.status;
+        let status = import.binding.status.clone();
         if status.phase != FileImportPhase::Receiving {
             return Ok(status);
         }
@@ -127,7 +127,7 @@ impl<R: Repository> ResourceSession<R> {
     ) -> Result<Option<FileImportStatus>, IntentError> {
         self.work_subject_for_stage(objects, handle)?;
         let mut import = self.load_file_import(handle, id)?;
-        let status = import.binding.status;
+        let status = import.binding.status.clone();
         if !status.ready {
             return Ok(None);
         }
@@ -280,7 +280,7 @@ impl<R: Repository> ResourceSession<R> {
         if !import.consistent() {
             return Err(IntentError::InvalidFileImport);
         }
-        let binding = import.binding;
+        let binding = import.binding.clone();
         let key = FileImport::record_key(&self.store, binding.subject, binding.status.id)?;
         let write = self.store.prepare_write(
             key,
@@ -289,8 +289,9 @@ impl<R: Repository> ResourceSession<R> {
             &import,
             entropy,
         )?;
+        let status = binding.status.clone();
         let event = SessionEvent::FileImport(binding);
         self.apply_and_persist(event, vec![write], entropy)?;
-        Ok(binding.status)
+        Ok(status)
     }
 }
