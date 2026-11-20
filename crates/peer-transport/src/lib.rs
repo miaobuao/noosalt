@@ -109,7 +109,8 @@ pub use user_control::{
     UserControlOpening, UserControlReply, UserControlRequest, UserControlServer,
 };
 
-/// The adapter owns a dedicated endpoint and only accepts explicit protocol ALPNs.
+/// The adapter owns a dedicated endpoint and accepts explicit protocol ALPNs.
 pub const ALPN: &[u8] = b"noosalt/replication/1";
 pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
 pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";
+pub const REALTIME_CRDT_ALPN: &[u8] = b"noosalt/realtime-crdt/1";

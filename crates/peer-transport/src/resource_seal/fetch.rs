@@ -157,7 +157,6 @@ impl<'c> ResourceSealFetch<'c> {
         };
         let proof = self
             .owner
-            .transport
             .while_current(self.intake.invalidated(), async {
                 ResourceSealOpening {
                     owner: self.owner.clone(),

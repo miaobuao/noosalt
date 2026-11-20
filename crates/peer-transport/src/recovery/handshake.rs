@@ -130,12 +130,7 @@ impl RecoveryVerifierHandshake {
         let peer = self
             .transport
             .while_current(self.start.invalidated(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 streams
                     .send
@@ -199,12 +194,7 @@ impl RecoveryProverHandshake {
         let (challenge, streams) = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.accept_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 let received = streams
                     .recv

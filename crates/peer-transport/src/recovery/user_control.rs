@@ -80,11 +80,7 @@ impl RecoveryVerifierConnection {
         let (send, recv) = self
             .transport
             .while_current(self.session().invalidated(), async {
-                self.transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)
+                self.transport.accept_bi().await
             })
             .await?;
         Ok(RecoveryStream {
@@ -143,13 +139,7 @@ impl<'c> RecoveryControlOpening<'c> {
             .connection
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .connection
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.connection.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(
                     &mut streams.send,

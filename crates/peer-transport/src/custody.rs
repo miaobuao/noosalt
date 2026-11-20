@@ -179,7 +179,6 @@ impl<'c> CustodyClient<'c> {
         let owner = &self.channel.owner;
         let payload = request.to_canonical_bytes();
         let bytes = owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(&mut self.channel.streams.send, &payload).await?;
                 read_frame(&mut self.channel.streams.recv, self.maximum_response)

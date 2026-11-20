@@ -181,7 +181,6 @@ impl<'c> MetadataClient<'c> {
         let bytes = self
             .channel
             .owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
@@ -226,7 +225,6 @@ impl<'c> MetadataServer<'c> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 self.source.invalidated(),
                 read_frame(

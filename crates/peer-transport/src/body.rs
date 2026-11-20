@@ -174,7 +174,6 @@ impl<'c> BodyClient<'c> {
         let bytes = self
             .channel
             .owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
@@ -201,7 +200,6 @@ impl<'c, 'k> BodyServer<'c, 'k> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 self.body.invalidated(),
                 read_frame(

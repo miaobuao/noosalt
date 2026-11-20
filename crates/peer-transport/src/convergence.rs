@@ -377,7 +377,6 @@ impl<'c> DomainConvergence<'c> {
             State::ControlOpening { opening, discovery } => {
                 let client = self
                     .connection
-                    .transport
                     .while_current(discovery.invalidated(), opening.open())
                     .await?;
                 State::ControlStart { client, discovery }
@@ -391,7 +390,6 @@ impl<'c> DomainConvergence<'c> {
             } => {
                 let client = self
                     .connection
-                    .transport
                     .while_current(parent.invalidated()?, opening.open())
                     .await?;
                 State::UserStart {
@@ -410,7 +408,6 @@ impl<'c> DomainConvergence<'c> {
                 let invalidated = parent.invalidated()?;
                 let fetch = self
                     .connection
-                    .transport
                     .while_current(invalidated, fetch.exchange())
                     .await?;
                 State::User {
@@ -423,7 +420,6 @@ impl<'c> DomainConvergence<'c> {
             State::SealOpening { opening, round } => {
                 let client = self
                     .connection
-                    .transport
                     .while_current(round.invalidated(), opening.open())
                     .await?;
                 State::SealStart { client, round }

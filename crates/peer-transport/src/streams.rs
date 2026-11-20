@@ -46,14 +46,8 @@ pub(crate) struct Channel<'c, S> {
 impl<'c, S: WireValue> Channel<'c, S> {
     pub async fn open(owner: ConnectionOwner<'c>, scope: S) -> Result<Self, TransportError> {
         let streams = owner
-            .transport
             .while_current(owner.session().invalidated(), async {
-                let (send, recv) = owner
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = owner.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(&mut streams.send, &scope.to_canonical_bytes()).await?;
                 Ok(streams)
@@ -73,7 +67,6 @@ impl<'c, S: WireValue> Channel<'c, S> {
         invalidated: impl Future<Output = ()>,
     ) -> Result<Vec<u8>, TransportError> {
         self.owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(&mut self.streams.send, request).await?;
                 read_frame(&mut self.streams.recv, maximum_response)
@@ -90,7 +83,6 @@ impl<'c, S: WireValue> Channel<'c, S> {
     ) -> Result<Option<Vec<u8>>, TransportError> {
         let Some(bytes) = self
             .owner
-            .transport
             .while_current(invalidated, read_frame(&mut self.streams.recv, maximum))
             .await?
         else {
@@ -133,14 +125,7 @@ impl DeviceConnection {
     /// Cancelling this wait does not consume a stream until it returns Ready.
     pub async fn accept_replica_stream(&self) -> Result<ReplicaStream<'_>, TransportError> {
         let (send, recv) = self
-            .transport
-            .while_current(self.session().invalidated(), async {
-                self.transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)
-            })
+            .while_current(self.session().invalidated(), self.accept_bi())
             .await?;
         Ok(ReplicaStream {
             owner: ConnectionOwner::Borrowed(self),
@@ -164,7 +149,6 @@ impl<'c> ReplicaStream<'c> {
     pub async fn receive_scope(mut self) -> Result<ReplicaIncoming<'c>, TransportError> {
         let bytes = self
             .owner
-            .transport
             .while_current(self.owner.session().invalidated(), async {
                 read_frame(&mut self.streams.recv, ReplicaStreamScope::MAX_ENCODED_LEN)
                     .await?

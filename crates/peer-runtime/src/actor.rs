@@ -2263,6 +2263,11 @@ async fn handle_incoming_transport<
             let _ = handle_incoming_replication(&inner, &remotes, transport, permit).await;
             None
         }
+        TransportProtocol::RealtimeCrdt | TransportProtocol::Custom(_) => {
+            let mut transport = transport;
+            transport.close();
+            None
+        }
     };
 
     if let Some(_keep_conn) = _keep_inv {

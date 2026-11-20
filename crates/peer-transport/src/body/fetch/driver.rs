@@ -203,7 +203,6 @@ impl<'c> FetchDriver<'c> {
             .channel
             .owner;
         owner
-            .transport
             .while_current(invalidated, async {
                 wait.await;
                 Ok(())

@@ -107,13 +107,7 @@ impl<'c> RecoveryCustodyOpening<'c> {
             .connection
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .connection
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.connection.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(
                     &mut streams.send,

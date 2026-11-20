@@ -91,7 +91,6 @@ impl ResourceSealClient<'_> {
     pub async fn receive(mut self) -> Result<ResourceSealProof, TransportError> {
         let owner = &self.channel.owner;
         owner
-            .transport
             .while_current(owner.session().invalidated(), async {
                 let bytes = read_frame(&mut self.channel.streams.recv, self.maximum_response)
                     .await?
@@ -126,7 +125,6 @@ impl<'c> ResourceSealIncoming<'c> {
     pub async fn receive(mut self) -> Result<ResourceSealRequest<'c>, TransportError> {
         let owner = &self.channel.owner;
         let extra = owner
-            .transport
             .while_current(
                 owner.session().invalidated(),
                 read_frame(&mut self.channel.streams.recv, 0),

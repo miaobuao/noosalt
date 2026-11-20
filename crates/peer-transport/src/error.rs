@@ -1,10 +1,12 @@
 use std::collections::TryReserveError;
 use std::fmt;
 
+use device_session::SessionError;
 use iroh::endpoint::{
     BindError, ClosedStream, ConnectError, ConnectingError, ConnectionError, ReadError,
     ReadExactError, ReadToEndError, WriteError,
 };
+use net_transport::NetError;
 use peer_workflows::IntentError;
 use protocol_types::codec::DecodeError;
 use replica_kernel::RuleError;
@@ -48,6 +50,40 @@ impl From<RuleError> for TransportError {
 impl From<DecodeError> for TransportError {
     fn from(error: DecodeError) -> Self {
         Self::Decode(error)
+    }
+}
+
+impl From<NetError> for TransportError {
+    fn from(error: NetError) -> Self {
+        match error {
+            NetError::Bind(e) => Self::Bind(e),
+            NetError::Connect(e) => Self::Connect(e),
+            NetError::Accept(e) => Self::Accept(e),
+            NetError::Connection(e) => Self::Connection(e),
+            NetError::Write(e) => Self::Write(e),
+            NetError::ReadExact(e) => Self::ReadExact(e),
+            NetError::Read(e) => Self::Read(e),
+            NetError::ReadToEnd(e) => Self::ReadToEnd(e),
+            NetError::Finish(e) => Self::Finish(e),
+            NetError::ReceiveBudget { declared, maximum } => {
+                Self::ReceiveBudget { declared, maximum }
+            }
+            NetError::Allocation(e) => Self::Allocation(e),
+            NetError::UnexpectedEnd => Self::UnexpectedEnd,
+            NetError::Finished => Self::Finished,
+            NetError::WriteZero => Self::WriteZero,
+            NetError::WrongProtocol | NetError::ProtocolRejected => Self::WrongProtocol,
+        }
+    }
+}
+
+impl From<SessionError> for TransportError {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::Net(e) => Self::from(e),
+            SessionError::Rule(e) => Self::Rule(e),
+            SessionError::Decode(e) => Self::Decode(e),
+        }
     }
 }
 

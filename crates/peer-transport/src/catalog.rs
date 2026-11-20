@@ -241,7 +241,6 @@ impl<'c> UserCatalogServer<'c> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 invalidated,
                 read_frame(
@@ -316,7 +315,6 @@ impl<'c> UserCatalogResponder<'c> {
             self.server
                 .channel
                 .owner
-                .transport
                 .while_current(invalidated, async {
                     write_frame(&mut self.server.channel.streams.send, &frame).await
                 })
@@ -438,7 +436,6 @@ impl<'c> DomainCatalogServer<'c> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 invalidated,
                 read_frame(
@@ -514,7 +511,6 @@ impl<'c> DomainCatalogResponder<'c> {
             self.server
                 .channel
                 .owner
-                .transport
                 .while_current(invalidated, async {
                     write_frame(&mut self.server.channel.streams.send, &frame).await
                 })

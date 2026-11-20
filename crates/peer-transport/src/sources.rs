@@ -38,7 +38,7 @@ impl DeviceSourceQueue {
         connection: Arc<DeviceConnection>,
     ) -> Result<bool, TransportError> {
         kernel.check_device_session(connection.session(), connection.observation())?;
-        if !self.peers.insert(connection.transport.peer_endpoint()) {
+        if !self.peers.insert(connection.peer_endpoint()) {
             return Ok(false);
         }
         self.connections.push_back(connection);
@@ -59,7 +59,7 @@ impl DeviceSourceQueue {
             kernel.check_device_session(connection.session(), connection.observation())
         {
             let connection = self.connections.pop_front().unwrap();
-            self.peers.remove(&connection.transport.peer_endpoint());
+            self.peers.remove(&connection.peer_endpoint());
             return Err(error.into());
         }
         let connection = Arc::clone(connection);
@@ -78,7 +78,7 @@ impl DeviceSourceQueue {
         if self.connections.len() == before {
             return false;
         }
-        self.peers.remove(&connection.transport.peer_endpoint());
+        self.peers.remove(&connection.peer_endpoint());
         true
     }
 }

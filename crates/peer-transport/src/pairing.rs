@@ -157,12 +157,7 @@ impl PairingInitiator {
         let (streams, challenge) = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(&mut streams.send, &hello_bytes).await?;
                 let bytes = read_frame(&mut streams.recv, PairingApproverChallenge::ENCODED_LEN)
@@ -246,12 +241,7 @@ impl PairingEnrolleeConnection {
     ) -> Result<PairingPollResponse, TransportError> {
         self.transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(
                     &mut streams.send,
@@ -277,12 +267,7 @@ impl PairingResponder {
         let (streams, hello) = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.accept_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 let bytes = read_frame(&mut streams.recv, PairingEnrolleeHello::MAX_ENCODED_LEN)
                     .await?
@@ -409,12 +394,7 @@ impl PairingApproverConnection {
         let streams = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.accept_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 let bytes = read_frame(&mut streams.recv, PairingPollRequest::ENCODED_LEN)
                     .await?

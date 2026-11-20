@@ -386,7 +386,6 @@ async fn delay<'a>(
 ) -> Outcome<'a> {
     attempt
         .owner
-        .transport
         .while_current(attempt.invalidated()?, async {
             wake.await;
             Ok(())

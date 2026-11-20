@@ -6,6 +6,8 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+device-session.workspace = true
+net-transport.workspace = true
 protocol-types.workspace = true
 replica-kernel.workspace = true
 protocol-crypto.workspace = true

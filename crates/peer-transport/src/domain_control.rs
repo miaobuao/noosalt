@@ -140,7 +140,6 @@ impl<'c> DomainControlClient<'c> {
     ) -> Result<(Self, ReplicaDomainControlResponse), TransportError> {
         let owner = &self.channel.owner;
         let bytes = owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
@@ -174,7 +173,6 @@ impl<'c> DomainControlServer<'c> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 self.view.invalidated(),
                 read_frame(

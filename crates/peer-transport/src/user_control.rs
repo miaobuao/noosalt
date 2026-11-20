@@ -117,7 +117,6 @@ impl<'c> UserControlClient<'c> {
     ) -> Result<(Self, ReplicaUserControlResponse), TransportError> {
         let owner = &self.channel.owner;
         let bytes = owner
-            .transport
             .while_current(invalidated, async {
                 write_frame(
                     &mut self.channel.streams.send,
@@ -148,7 +147,6 @@ impl<'c> UserControlServer<'c> {
         let Some(bytes) = self
             .channel
             .owner
-            .transport
             .while_current(
                 self.channel.owner.session().invalidated(),
                 read_frame(

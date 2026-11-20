@@ -135,12 +135,7 @@ impl InvitationInitiator {
         let (streams, challenge) = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .open_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.open_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 write_frame(&mut streams.send, &hello_bytes).await?;
                 let bytes = read_frame(&mut streams.recv, InvitationChallenge::ENCODED_LEN)
@@ -228,12 +223,7 @@ impl InvitationResponder {
         let (streams, hello) = self
             .transport
             .while_current(std::future::pending(), async {
-                let (send, recv) = self
-                    .transport
-                    .connection
-                    .accept_bi()
-                    .await
-                    .map_err(TransportError::Connection)?;
+                let (send, recv) = self.transport.accept_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
                 let bytes = read_frame(&mut streams.recv, InvitationHello::ENCODED_LEN)
                     .await?

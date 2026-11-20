@@ -2957,10 +2957,12 @@ dependencies = [
 name = "peer-transport"
 version = "0.1.0"
 dependencies = [
+ "device-session",
  "futures-util",
  "identity-root",
  "iroh",
  "local-repository",
+ "net-transport",
  "peer-workflows",
  "protocol-crypto",
  "protocol-types",

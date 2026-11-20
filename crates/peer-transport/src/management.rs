@@ -180,7 +180,6 @@ impl<'c> ManagementServer<'c> {
         let bytes = self
             .channel
             .owner
-            .transport
             .while_current(invalidated, async {
                 read_frame(&mut self.channel.streams.recv, maximum_request_bytes)
                     .await?
@@ -265,7 +264,6 @@ impl<'c> ManagementResponder<'c> {
             self.server
                 .channel
                 .owner
-                .transport
                 .while_current(invalidated, async {
                     write_frame(&mut self.server.channel.streams.send, &frame).await?;
                     self.server.channel.streams.finish()?;
