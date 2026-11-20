@@ -3899,6 +3899,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "space-shell"
+version = "0.1.0"
+dependencies = [
+ "crdt-doc",
+ "protocol-types",
+ "serde",
+ "serde_json",
+ "space-vfs",
+ "tokio",
+ "wasm-bindgen-test",
+]
+
+[[package]]
 name = "space-vfs"
 version = "0.1.0"
 dependencies = [
