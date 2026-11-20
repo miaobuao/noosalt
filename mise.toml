@@ -1,6 +1,7 @@
 [tools]
 rust = "1.99.1"
 node = "24.21.0"
+"npm:wrangler" = "4.160.0"
 flutter = "3.47.9"
 java = "temurin-21.0.13+9.0.LTS"
 "http:tlaplus" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", format = "raw", bin = "tla2tools.jar" }
@@ -74,6 +75,11 @@ run = [
   "bash -lc 'WASM_OUT=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")/wasm32-unknown-unknown/release/gui_bridge.wasm\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$WASM_OUT\"'",
   "bash -lc 'cd apps/gui && flutter build web --no-web-resources-cdn'",
 ]
+
+[tasks.deploy-web]
+description = "Build and deploy Flutter Web to Cloudflare Workers"
+depends = ["build-web"]
+run = "wrangler deploy"
 
 [tasks.check-formal]
 description = "Check bounded kernel safety, progress and Rust trace conformance"
