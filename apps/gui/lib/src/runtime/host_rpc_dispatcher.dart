@@ -1,0 +1,1517 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import '../bridge/web_shell_service.dart';
+import '../rust/api/dto.dart';
+import '../state/workspace_controller.dart';
+import '../ui/screens/app_modals.dart';
+import '../ui/screens/file_import.dart';
+
+const String capWm = 'com.noosalt.wm@1';
+const String capPkgRead = 'com.noosalt.pkg@1:read';
+const String capPkgManage = 'com.noosalt.pkg@1:manage';
+const String capBindingsManage = 'com.noosalt.bindings@1';
+const String capIntentOpen = 'com.noosalt.intent@1:open';
+const String capIntentSaveAs = 'com.noosalt.intent@1:save_as';
+const String capIntentPickFiles = 'com.noosalt.intent@1:pick_files';
+const String capShellExec = 'com.noosalt.shell@1';
+const String capMembersRead = 'com.noosalt.members@1:read';
+const String capMembersManage = 'com.noosalt.members@1:manage';
+
+class HostRpcException implements Exception {
+  final ClientErrorCodeDto code;
+  final String message;
+
+  const HostRpcException(this.code, this.message);
+
+  @override
+  String toString() => '${clientErrorCodeWire(code)}: $message';
+}
+
+class LaunchDescriptor {
+  final String? launchUrl;
+  final String? attachNonce;
+
+  const LaunchDescriptor({this.launchUrl, this.attachNonce});
+}
+
+abstract interface class HostUiDelegate {
+  Future<PackageApprovalResult?> showPackageApproval(
+    PackageSummaryDto summary, {
+    required bool isUpdate,
+  });
+
+  Future<OpenWithChoiceResult?> showOpenWithChooser(
+    OpenResolutionDto resolution,
+  );
+
+  Future<SaveAsResult?> showSaveAs({String? suggestedName});
+
+  Future<AppMountSpecDto?> showDynamicMountGrant({
+    required String appName,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  });
+
+  Future<List<ImportedFilePayload>> pickFiles();
+
+  Future<TrustedInviteResult?> showTrustedInvite({
+    required String spaceName,
+    required MemberRoleDto requestedRole,
+    String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
+    required Future<InvitationCreatedDto> Function(
+      MemberRoleDto role,
+      String? expectedUserHex,
+      int? maxUses,
+      BigInt? expiresAtUnixSecs,
+    )
+    onConfirm,
+  });
+}
+
+abstract interface class HostProcessTransportDelegate {
+  Future<LaunchDescriptor> onChildSpawned(
+    LaunchedProcessDto launched, {
+    OpenTargetDto? initialTarget,
+  });
+
+  Future<void> onProcessKilled(BigInt pid);
+
+  void pushEvent(BigInt pid, String eventName, Map<String, Object?> payload);
+}
+
+class HostRpcDispatcher {
+  final WorkspaceController controller;
+  final BigInt nodeId;
+  SpaceSummaryDto _space;
+  final HostUiDelegate uiDelegate;
+  final HostProcessTransportDelegate transportDelegate;
+  final bool useWebShell;
+  final void Function()? onDesktopKilled;
+
+  final WebShellService _webShell = WebShellService();
+  LaunchedProcessDto? _desktopProc;
+  final Map<BigInt, LaunchedProcessDto> _childProcs = {};
+  final Map<BigInt, OpenTargetDto> _initialTargets = {};
+  BigInt? _activeWindowPid;
+  Map<String, String> _tokens = const {};
+  Map<String, Object?> _env = const {};
+  bool _isDark = false;
+  String? _lastHostUpdateJson;
+  bool _disposed = false;
+
+  HostRpcDispatcher({
+    required this.controller,
+    required this.nodeId,
+    required this._space,
+    required this.uiDelegate,
+    required this.transportDelegate,
+    required this.useWebShell,
+    this.onDesktopKilled,
+  });
+
+  SpaceSummaryDto get space => _space;
+  LaunchedProcessDto? get desktopProc => _desktopProc;
+  BigInt? get activeWindowPid => _activeWindowPid;
+  Map<String, String> get tokens => _tokens;
+  Map<String, Object?> get env => _env;
+  bool get isDark => _isDark;
+  bool get isDisposed => _disposed;
+
+  LaunchedProcessDto? processForPid(BigInt pid) {
+    if (_desktopProc?.pid == pid) return _desktopProc;
+    return _childProcs[pid];
+  }
+
+  OpenTargetDto? initialTargetForPid(BigInt pid) => _initialTargets[pid];
+
+  List<BigInt> get allLivePids => <BigInt>[
+    if (_desktopProc != null) _desktopProc!.pid,
+    ..._childProcs.keys,
+  ];
+
+  void registerDesktop(LaunchedProcessDto desktop) {
+    _desktopProc = desktop;
+    _childProcs.clear();
+    _initialTargets.clear();
+    _activeWindowPid = null;
+    _lastHostUpdateJson = null;
+  }
+
+  void updateSpace(SpaceSummaryDto space) {
+    _space = space;
+  }
+
+  void updateDesignState({
+    required Map<String, String> tokens,
+    required Map<String, Object?> env,
+    required bool isDark,
+  }) {
+    _tokens = tokens;
+    _env = env;
+    _isDark = isDark;
+  }
+
+  void broadcastHostUpdate({bool force = false}) {
+    if (_disposed) return;
+    final meta = <String, Object?>{'env': _env, 'tokens': _tokens};
+    final serialized = jsonEncode(meta);
+    if (!force && serialized == _lastHostUpdateJson) {
+      return;
+    }
+    _lastHostUpdateJson = serialized;
+    for (final pid in allLivePids) {
+      transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
+        'meta': meta,
+      });
+    }
+  }
+
+  void broadcastSpaceChanged(int seq) {
+    if (_disposed) return;
+    for (final pid in allLivePids) {
+      transportDelegate.pushEvent(pid, 'space-changed', <String, Object?>{
+        'seq': seq,
+      });
+    }
+  }
+
+  void broadcastPackagesChanged(int seq) {
+    if (_disposed) return;
+    for (final pid in allLivePids) {
+      transportDelegate.pushEvent(pid, 'packages-changed', <String, Object?>{
+        'seq': seq,
+      });
+    }
+  }
+
+  Map<String, Object?> buildSessionMeta(
+    LaunchedProcessDto proc, {
+    OpenTargetDto? launchTarget,
+  }) {
+    final target = launchTarget ?? _initialTargets[proc.pid];
+    return <String, Object?>{
+      'abiVersion': 1,
+      'pid': proc.pid.toInt(),
+      'ppid': proc.ppid?.toInt(),
+      'appId': proc.appId,
+      'name': proc.name,
+      'iconDataUrl': proc.iconDataUrl,
+      'accent': proc.accent,
+      'kind': _processKindWire(proc.kind),
+      'builtIn': proc.builtIn,
+      'mounts': mountsToList(proc.mounts),
+      'capabilities': proc.capabilities,
+      if (target != null) 'launchTarget': openTargetToMap(target),
+      'env': _env,
+      'tokens': _tokens,
+    };
+  }
+
+  /// Window metadata + opaque launch descriptor ONLY.
+  /// NEVER exposes child `entryHtml` or `appFiles`.
+  Map<String, Object?> buildSafeLaunchedProcessMap(
+    LaunchedProcessDto p,
+    LaunchDescriptor descriptor,
+  ) => <String, Object?>{
+    'pid': p.pid.toInt(),
+    'ppid': p.ppid?.toInt(),
+    'kind': _processKindWire(p.kind),
+    'appId': p.appId,
+    'name': p.name,
+    'iconDataUrl': p.iconDataUrl,
+    'accent': p.accent,
+    'uiKit': p.uiKit,
+    'launchMode': _launchModeWire(p.launchMode),
+    'builtIn': p.builtIn,
+    'treeHashHex': p.treeHashHex,
+    'entryPath': p.entryPath,
+    'mounts': mountsToList(p.mounts),
+    'capabilities': p.capabilities,
+    if (descriptor.launchUrl != null) 'launchUrl': descriptor.launchUrl,
+    if (descriptor.attachNonce != null) 'attachNonce': descriptor.attachNonce,
+  };
+
+  ({String errorCode, String errorMessage}) encodeRpcError(Object err) {
+    if (err is ClientErrorDto) {
+      return (
+        errorCode: clientErrorCodeWire(err.code),
+        errorMessage: err.message,
+      );
+    }
+    if (err is HostRpcException) {
+      return (
+        errorCode: clientErrorCodeWire(err.code),
+        errorMessage: err.message,
+      );
+    }
+    if (err is WebShellRpcException) {
+      return (
+        errorCode: clientErrorCodeWire(err.code),
+        errorMessage: err.message,
+      );
+    }
+    if (err is ArgumentError) {
+      return (
+        errorCode: 'InvalidInput',
+        errorMessage: err.message?.toString() ?? err.toString(),
+      );
+    }
+    return (errorCode: 'Internal', errorMessage: err.toString());
+  }
+
+  Future<void> dispose() async {
+    _disposed = true;
+    _webShell.disposeAll();
+    final pidsToTeardown = List<BigInt>.of(allLivePids);
+    _childProcs.clear();
+    _initialTargets.clear();
+    _activeWindowPid = null;
+    _desktopProc = null;
+    for (final pid in pidsToTeardown) {
+      try {
+        await transportDelegate.onProcessKilled(pid);
+      } catch (_) {}
+    }
+  }
+
+  BigInt? _parseOptionalBigInt(Object? raw) {
+    if (raw is BigInt) return raw;
+    if (raw is int) return BigInt.from(raw);
+    if (raw is num) return BigInt.from(raw.toInt());
+    if (raw is String) return BigInt.tryParse(raw);
+    return null;
+  }
+
+  Uint8List _extractBytesParam(
+    Map<String, dynamic> params, {
+    String primaryKey = 'bytes',
+  }) {
+    final primary = params[primaryKey];
+    if (primary is Uint8List) return primary;
+    if (primary is List<int>) return Uint8List.fromList(primary);
+    if (primary is List) {
+      return Uint8List.fromList(primary.map((e) => (e as num).toInt()).toList());
+    }
+    if (params.containsKey('base64') && params['base64'] != null) {
+      return Uint8List.fromList(base64Decode(params['base64'].toString()));
+    }
+    if (params.containsKey('text') && params['text'] != null) {
+      return Uint8List.fromList(utf8.encode(params['text'].toString()));
+    }
+    return Uint8List(0);
+  }
+
+  String _launchModeWire(LaunchModeDto m) => switch (m) {
+    LaunchModeDto.singleInstance => 'single_instance',
+    LaunchModeDto.multiInstance => 'multi_instance',
+  };
+
+  String _processKindWire(ProcessKindDto k) => switch (k) {
+    ProcessKindDto.gui => 'Gui',
+    ProcessKindDto.service => 'Service',
+  };
+
+  String _installStatusWire(PackageInstallStatusDto s) => switch (s) {
+    PackageInstallStatusDto.builtIn => 'BuiltIn',
+    PackageInstallStatusDto.notInstalled => 'NotInstalled',
+    PackageInstallStatusDto.installed => 'Installed',
+    PackageInstallStatusDto.updateAvailable => 'UpdateAvailable',
+  };
+
+  String _bindingScopeWire(BindingScopeDto s) => switch (s) {
+    BindingScopeDto.global => 'Global',
+    BindingScopeDto.space => 'Space',
+  };
+
+  String _bindingMatchKindWire(BindingMatchKindDto k) => switch (k) {
+    BindingMatchKindDto.contract => 'Contract',
+    BindingMatchKindDto.extension_ => 'Extension',
+    BindingMatchKindDto.mimeExact => 'MimeExact',
+    BindingMatchKindDto.mimeFamily => 'MimeFamily',
+  };
+
+  String _unitKindWire(UnitKindDto k) => switch (k) {
+    UnitKindDto.surface => 'Surface',
+    UnitKindDto.service => 'Service',
+    UnitKindDto.oneshot => 'Oneshot',
+  };
+
+  String _unitActivationWire(UnitActivationDto a) => switch (a) {
+    UnitActivationDto.manual => 'Manual',
+    UnitActivationDto.onDemand => 'OnDemand',
+    UnitActivationDto.eager => 'Eager',
+  };
+
+  BindingScopeDto _parseBindingScope(String raw) => switch (raw) {
+    'Global' => BindingScopeDto.global,
+    'Space' => BindingScopeDto.space,
+    _ => throw ArgumentError('invalid binding scope: $raw'),
+  };
+
+  BindingMatchKindDto _parseBindingMatchKind(String raw) => switch (raw) {
+    'Contract' => BindingMatchKindDto.contract,
+    'Extension' => BindingMatchKindDto.extension_,
+    'MimeExact' => BindingMatchKindDto.mimeExact,
+    'MimeFamily' => BindingMatchKindDto.mimeFamily,
+    _ => throw ArgumentError('invalid binding matchKind: $raw'),
+  };
+
+  String _vfsKindWire(VfsNodeKindDto k) => switch (k) {
+    VfsNodeKindDto.file => 'File',
+    VfsNodeKindDto.directory => 'Directory',
+    VfsNodeKindDto.crdtDoc => 'CrdtDoc',
+  };
+
+  String _memberRoleWire(MemberRoleDto r) => switch (r) {
+    MemberRoleDto.owner => 'Owner',
+    MemberRoleDto.manager => 'Manager',
+    MemberRoleDto.editor => 'Editor',
+    MemberRoleDto.viewer => 'Viewer',
+  };
+
+  String _shellPtyStatusWire(ShellPtyStatusDto s) => switch (s) {
+    ShellPtyStatusDto.idle => 'Idle',
+    ShellPtyStatusDto.exited => 'Exited',
+  };
+
+  MemberRoleDto _parseInviteRole(String raw) => switch (raw) {
+    'Manager' => MemberRoleDto.manager,
+    'Editor' => MemberRoleDto.editor,
+    'Viewer' => MemberRoleDto.viewer,
+    _ => throw ArgumentError('invalid invite role: $raw'),
+  };
+
+  Map<String, Object?> _mountSpecToMap(AppMountSpecDto m) => {
+    'mountPoint': m.mountPoint,
+    'spaceSubpath': m.spaceSubpath,
+    'writable': m.writable,
+  };
+
+  List<Map<String, Object?>> mountsToList(List<VfsMountDto> ms) => ms
+      .map(
+        (m) => <String, Object?>{
+          'mountPoint': m.mountPoint,
+          'writable': !m.readonly,
+          'source': m.source,
+        },
+      )
+      .toList();
+
+  Map<String, Object?> _packageSummaryToMap(PackageSummaryDto p) => {
+    'appId': p.appId,
+    'name': p.name,
+    'version': p.version,
+    'entry': p.entry,
+    'description': p.description,
+    'iconDataUrl': p.iconDataUrl,
+    'accent': p.accent,
+    'uiKit': p.uiKit,
+    'launchMode': _launchModeWire(p.launchMode),
+    'builtIn': p.builtIn,
+    'sourcePath': p.sourcePath,
+    'installStatus': _installStatusWire(p.installStatus),
+    'installedHashHex': p.installedHashHex,
+    'sourceHashHex': p.sourceHashHex,
+    'requestedMounts': p.requestedMounts.map(_mountSpecToMap).toList(),
+    'approvedMounts': p.approvedMounts.map(_mountSpecToMap).toList(),
+    'requestedCapabilities': p.requestedCapabilities,
+    'approvedCapabilities': p.approvedCapabilities,
+    'fileHandlers': p.fileHandlers
+        .map(
+          (h) => <String, Object?>{
+            'id': h.id,
+            'actions': h.actions,
+            'mimeTypes': h.mimeTypes,
+            'extensions': h.extensions,
+          },
+        )
+        .toList(),
+    'services': p.services
+        .map(
+          (s) => <String, Object?>{
+            'id': s.id,
+            'entry': s.entry,
+            'triggers': s.triggers,
+          },
+        )
+        .toList(),
+    'provides': p.provides,
+    'units': p.units
+        .map(
+          (u) => <String, Object?>{
+            'id': u.id,
+            'kind': _unitKindWire(u.kind),
+            'activation': _unitActivationWire(u.activation),
+            'launchMode': _launchModeWire(u.launchMode),
+            'provides': u.provides,
+          },
+        )
+        .toList(),
+  };
+
+  Map<String, Object?> openTargetToMap(OpenTargetDto t) => {
+    'handleId': t.handleId,
+    'path': t.path,
+    'displayPath': t.displayPath,
+    'name': t.name,
+    'mime': t.mime,
+    'action': t.action,
+    'writable': t.writable,
+  };
+
+  Map<String, Object?> _processSummaryToMap(ProcessSummaryDto p) => {
+    'pid': p.pid.toInt(),
+    'ppid': p.ppid?.toInt(),
+    'kind': _processKindWire(p.kind),
+    'appId': p.appId,
+    'name': p.name,
+    'spaceHex': p.spaceHex,
+    'builtIn': p.builtIn,
+    'activeTarget':
+        p.activeTarget != null ? openTargetToMap(p.activeTarget!) : null,
+  };
+
+  Map<String, Object?> _crdtToMap(CrdtDocStateDto s) => {
+    'text': s.text,
+    'map': jsonDecode(s.mapJson),
+    'list': jsonDecode(s.listJson),
+    'frontiers': s.frontiers,
+    'tips': s.tips,
+    'opCount': s.opCount.toInt(),
+  };
+
+  void _requireCapability(LaunchedProcessDto proc, String capability) {
+    if (!proc.capabilities.contains(capability)) {
+      throw HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: $capability required',
+      );
+    }
+  }
+
+  void _requireAnyCapability(
+    LaunchedProcessDto proc,
+    List<String> capabilities,
+  ) {
+    if (!capabilities.any(proc.capabilities.contains)) {
+      throw HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: ${capabilities.first} required',
+      );
+    }
+  }
+
+  void _requireDesktopWm(BigInt callerPid, LaunchedProcessDto callerApp) {
+    if (_desktopProc == null ||
+        callerPid != _desktopProc!.pid ||
+        !callerApp.capabilities.contains(capWm)) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: $capWm required',
+      );
+    }
+  }
+
+  String _requirePathParam(
+    Map<String, dynamic> params, [
+    String key = 'path',
+  ]) {
+    final raw = params[key]?.toString().trim() ?? '';
+    if (raw.isEmpty) {
+      throw HostRpcException(
+        ClientErrorCodeDto.invalidInput,
+        '$key is required',
+      );
+    }
+    return raw;
+  }
+
+  LaunchedProcessDto _withUpdatedMounts(
+    LaunchedProcessDto cur,
+    List<VfsMountDto> mounts,
+  ) => LaunchedProcessDto(
+    pid: cur.pid,
+    ppid: cur.ppid,
+    kind: cur.kind,
+    appId: cur.appId,
+    name: cur.name,
+    iconDataUrl: cur.iconDataUrl,
+    accent: cur.accent,
+    uiKit: cur.uiKit,
+    launchMode: cur.launchMode,
+    builtIn: cur.builtIn,
+    treeHashHex: cur.treeHashHex,
+    entryPath: cur.entryPath,
+    entryHtml: cur.entryHtml,
+    appFiles: cur.appFiles,
+    mounts: mounts,
+    capabilities: cur.capabilities,
+  );
+
+  Future<void> _handleKilledPids(List<BigInt> killedPids) async {
+    var desktopKilled = false;
+    for (final k in killedPids) {
+      _childProcs.remove(k);
+      _initialTargets.remove(k);
+      _webShell.invalidatePid(k);
+      if (_activeWindowPid == k) {
+        _activeWindowPid = null;
+      }
+      if (_desktopProc?.pid == k) {
+        desktopKilled = true;
+      }
+      try {
+        await transportDelegate.onProcessKilled(k);
+      } catch (_) {}
+    }
+    if (desktopKilled && !_disposed) {
+      _desktopProc = null;
+      onDesktopKilled?.call();
+    }
+  }
+
+  WebShellVfsBridge _webShellVfsBridge(BigInt pid) => WebShellVfsBridge(
+    stat: (path) => controller.vfsStat(pid, path, nodeId: nodeId),
+    readdir: (path) => controller.vfsReaddir(pid, path, nodeId: nodeId),
+    read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
+    write: (path, data) => controller.vfsWrite(pid, path, data, nodeId: nodeId),
+    mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
+    remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
+    rename: (from, to) => controller.vfsRename(pid, from, to, nodeId: nodeId),
+  );
+
+  /// Dispatch an authenticated RPC directly on behalf of [callerPid].
+  /// Caller identity is bound to the per-process transport (never proxied).
+  Future<Object?> dispatch(
+    BigInt callerPid,
+    String method,
+    Map<String, dynamic> params,
+  ) async {
+    if (_disposed) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.sessionInvalidated,
+        'host session disposed',
+      );
+    }
+
+    final desk = _desktopProc;
+    final targetApp = processForPid(callerPid);
+    if (desk == null || targetApp == null) {
+      throw const HostRpcException(
+        ClientErrorCodeDto.permissionDenied,
+        'permission denied: unknown process',
+      );
+    }
+    final pid = targetApp.pid;
+    final desktopCanManageProcs = desk.capabilities.contains(capWm);
+
+    switch (method) {
+      case 'proc.spawn':
+        _requireDesktopWm(callerPid, targetApp);
+        final appId = params['appId']?.toString() ?? '';
+        final launched = await controller.procSpawnApp(
+          desktopPid: desk.pid,
+          appId: appId,
+          nodeId: nodeId,
+        );
+        _childProcs[launched.pid] = launched;
+        _activeWindowPid = launched.pid;
+        final descriptor = await transportDelegate.onChildSpawned(launched);
+        return buildSafeLaunchedProcessMap(launched, descriptor);
+
+      case 'proc.list':
+        _requireDesktopWm(callerPid, targetApp);
+        final list = await controller.procList(pid, nodeId: nodeId);
+        return list.map(_processSummaryToMap).toList();
+
+      case 'proc.kill':
+        _requireDesktopWm(callerPid, targetApp);
+        final killPid = _parseOptionalBigInt(params['pid']);
+        if (killPid == null || killPid == desk.pid) {
+          return const <int>[];
+        }
+        final killed = await controller.procKill(killPid, nodeId: nodeId);
+        await _handleKilledPids(killed);
+        return killed.map((k) => k.toInt()).toList();
+
+      case 'wm.setActiveWindow':
+        _requireDesktopWm(callerPid, targetApp);
+        final rawPid = params['pid'];
+        if (rawPid == null) {
+          _activeWindowPid = null;
+          return null;
+        }
+        final nextPid = _parseOptionalBigInt(rawPid);
+        if (nextPid != null &&
+            (nextPid == desk.pid || _childProcs.containsKey(nextPid))) {
+          _activeWindowPid = nextPid;
+        }
+        return null;
+
+      case 'wm.grantMount':
+        _requireDesktopWm(callerPid, targetApp);
+        final targetPid = _parseOptionalBigInt(params['targetPid']);
+        final child = targetPid != null ? _childProcs[targetPid] : null;
+        if (targetPid == null || child == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.notFound,
+            'target process not found',
+          );
+        }
+        final mp = params['mountPoint']?.toString() ?? '/space/shared';
+        final sub = params['spaceSubpath']?.toString() ?? '/';
+        final writable = params['writable'] == true;
+        final appName = params['appName']?.toString().trim();
+        final spec = await uiDelegate.showDynamicMountGrant(
+          appName: (appName != null && appName.isNotEmpty)
+              ? appName
+              : child.name,
+          mountPoint: mp,
+          spaceSubpath: sub,
+          writable: writable,
+        );
+        if (spec == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.cancelled,
+            'cancelled',
+          );
+        }
+        final updated = await controller.procGrantMount(
+          pid: targetPid,
+          mountPoint: spec.mountPoint,
+          spaceSubpath: spec.spaceSubpath,
+          writable: spec.writable,
+          nodeId: nodeId,
+        );
+        final existing = _childProcs[targetPid];
+        if (existing != null) {
+          _childProcs[targetPid] = _withUpdatedMounts(existing, updated);
+        }
+        final mountsWire = mountsToList(updated);
+        transportDelegate.pushEvent(targetPid, 'host-update', <String, Object?>{
+          'meta': <String, Object?>{'mounts': mountsWire},
+        });
+        transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+          'payload': <String, Object?>{
+            'kind': 'mounts-updated',
+            'pid': targetPid.toInt(),
+            'mounts': mountsWire,
+          },
+        });
+        return mountsWire;
+
+      case 'pkg.listInstalled':
+        _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
+        final installed = await controller.pkgListInstalled(
+          pid,
+          nodeId: nodeId,
+        );
+        return installed.map(_packageSummaryToMap).toList();
+
+      case 'pkg.listCatalog':
+        _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
+        final catalog = await controller.pkgListCatalog(pid, nodeId: nodeId);
+        return catalog.map(_packageSummaryToMap).toList();
+
+      case 'pkg.inspect':
+        _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
+        final appId = params['appId']?.toString() ?? '';
+        final summary = await controller.pkgInspectCatalog(
+          pid,
+          appId,
+          nodeId: nodeId,
+        );
+        return _packageSummaryToMap(summary);
+
+      case 'pkg.install':
+      case 'pkg.update':
+        _requireCapability(targetApp, capPkgManage);
+        final appId = params['appId']?.toString() ?? '';
+        final summary = await controller.pkgInspectCatalog(
+          pid,
+          appId,
+          nodeId: nodeId,
+        );
+        final approval = await uiDelegate.showPackageApproval(
+          summary,
+          isUpdate:
+              method == 'pkg.update' ||
+              summary.installStatus == PackageInstallStatusDto.updateAvailable,
+        );
+        if (approval == null) {
+          return <String, Object?>{'cancelled': true};
+        }
+        final outcome = await controller.pkgInstallOrUpdate(
+          pid: pid,
+          appId: appId,
+          approvedMounts: approval.mounts,
+          approvedCapabilities: approval.capabilities,
+          installedAtMs: DateTime.now().millisecondsSinceEpoch,
+          nodeId: nodeId,
+        );
+        await _handleKilledPids(outcome.killedPids);
+        return <String, Object?>{
+          'summary': _packageSummaryToMap(outcome.summary),
+          'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+        };
+
+      case 'pkg.uninstall':
+        _requireCapability(targetApp, capPkgManage);
+        final appId = params['appId']?.toString() ?? '';
+        final outcome = await controller.pkgUninstall(
+          pid,
+          appId,
+          nodeId: nodeId,
+        );
+        await _handleKilledPids(outcome.killedPids);
+        return <String, Object?>{
+          'removed': outcome.removed,
+          'killedPids': outcome.killedPids.map((k) => k.toInt()).toList(),
+        };
+
+      case 'bindings.list':
+        _requireAnyCapability(targetApp, const [capBindingsManage, capWm]);
+        final bindings = await controller.bindingsList(pid, nodeId: nodeId);
+        return bindings
+            .map(
+              (b) => <String, Object?>{
+                'scope': _bindingScopeWire(b.scope),
+                'matchKind': _bindingMatchKindWire(b.matchKind),
+                'key': b.key,
+                'targetPackageId': b.targetPackageId,
+                'targetUnitId': b.targetUnitId,
+              },
+            )
+            .toList();
+
+      case 'bindings.set':
+        _requireCapability(targetApp, capBindingsManage);
+        await controller.bindingsSet(
+          pid: pid,
+          scope: _parseBindingScope(params['scope']?.toString() ?? ''),
+          matchKind: _parseBindingMatchKind(
+            params['matchKind']?.toString() ?? '',
+          ),
+          key: params['key']?.toString() ?? '',
+          targetPackageId: params['targetPackageId']?.toString() ?? '',
+          targetUnitId: params['targetUnitId']?.toString(),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'bindings.clear':
+        _requireCapability(targetApp, capBindingsManage);
+        await controller.bindingsClear(
+          pid: pid,
+          scope: _parseBindingScope(params['scope']?.toString() ?? ''),
+          matchKind: _parseBindingMatchKind(
+            params['matchKind']?.toString() ?? '',
+          ),
+          key: params['key']?.toString() ?? '',
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'sys.open':
+        if (!targetApp.capabilities.contains(capIntentOpen) ||
+            !desktopCanManageProcs) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capIntentOpen required',
+          );
+        }
+        if (pid != desk.pid &&
+            _activeWindowPid != null &&
+            pid != _activeWindowPid) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: background window cannot steal focus',
+          );
+        }
+        final path = params['path']?.toString() ?? '';
+        final action = params['action']?.toString() ?? 'edit';
+        final forceChooser = params['forceChooser'] == true;
+        final res = await controller.sysResolveOpen(
+          callerPid: pid,
+          path: path,
+          action: action,
+          forceChooser: forceChooser,
+          nodeId: nodeId,
+        );
+        if (res.decision == OpenDecisionDto.noHandler) {
+          return <String, Object?>{
+            'status': 'no_handler',
+            'mime': res.mime,
+          };
+        }
+        final String targetAppId;
+        BindingScopeDto? saveScope;
+        BindingMatchKindDto? saveMatchKind;
+        if (res.decision == OpenDecisionDto.autoLaunch &&
+            res.autoAppId != null) {
+          targetAppId = res.autoAppId!;
+        } else {
+          final choice = await uiDelegate.showOpenWithChooser(res);
+          if (choice == null) {
+            return <String, Object?>{
+              'status': 'cancelled',
+              'mime': res.mime,
+            };
+          }
+          targetAppId = choice.appId;
+          saveScope = choice.saveScope;
+          saveMatchKind = choice.saveMatchKind;
+        }
+        final committed = await controller.sysCommitOpen(
+          callerPid: pid,
+          desktopPid: desk.pid,
+          path: res.path,
+          action: res.action,
+          targetAppId: targetAppId,
+          saveBindingScope: saveScope,
+          saveBindingMatchKind: saveMatchKind,
+          nodeId: nodeId,
+        );
+
+        final targetWire = openTargetToMap(committed.target);
+        Map<String, Object?> processMap;
+        if (!committed.reusedExisting && committed.launched != null) {
+          final launchedChild = committed.launched!;
+          _childProcs[launchedChild.pid] = launchedChild;
+          _initialTargets[launchedChild.pid] = committed.target;
+          final descriptor = await transportDelegate.onChildSpawned(
+            launchedChild,
+            initialTarget: committed.target,
+          );
+          processMap = buildSafeLaunchedProcessMap(launchedChild, descriptor);
+        } else {
+          final reusedProc = _childProcs[committed.pid];
+          processMap = reusedProc != null
+              ? buildSafeLaunchedProcessMap(reusedProc, const LaunchDescriptor())
+              : <String, Object?>{'pid': committed.pid.toInt()};
+          transportDelegate.pushEvent(
+            committed.pid,
+            'open-target',
+            <String, Object?>{'target': targetWire},
+          );
+        }
+
+        _activeWindowPid = committed.pid;
+        transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+          'payload': <String, Object?>{
+            'kind': 'window-opened',
+            'reusedExisting': committed.reusedExisting,
+            'process': processMap,
+            'target': targetWire,
+          },
+        });
+        return <String, Object?>{
+          'status': 'opened',
+          'mime': res.mime,
+          'targetName': committed.target.name,
+        };
+
+      case 'sys.saveAs':
+        _requireCapability(targetApp, capIntentSaveAs);
+        final rawSuggested = params['suggestedName']?.toString().trim();
+        final picked = await uiDelegate.showSaveAs(suggestedName: rawSuggested);
+        if (picked == null) {
+          return null;
+        }
+        final data = _extractBytesParam(params);
+        final target = await controller.sysCommitSaveAs(
+          callerPid: pid,
+          dirSubpath: picked.dirSubpath,
+          fileName: picked.fileName,
+          data: data,
+          nodeId: nodeId,
+        );
+        final targetWire = openTargetToMap(target);
+        if (pid != desk.pid) {
+          transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+            'payload': <String, Object?>{
+              'kind': 'target-updated',
+              'pid': pid.toInt(),
+              'target': targetWire,
+            },
+          });
+        }
+        return targetWire;
+
+      case 'sys.requestMount':
+        final mp = params['mountPoint']?.toString() ?? '/space/shared';
+        final sub = params['spaceSubpath']?.toString() ?? '/';
+        final writable = params['writable'] == true;
+        final spec = await uiDelegate.showDynamicMountGrant(
+          appName: targetApp.name,
+          mountPoint: mp,
+          spaceSubpath: sub,
+          writable: writable,
+        );
+        if (spec == null) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.cancelled,
+            'cancelled',
+          );
+        }
+        final updated = await controller.procGrantMount(
+          pid: pid,
+          mountPoint: spec.mountPoint,
+          spaceSubpath: spec.spaceSubpath,
+          writable: spec.writable,
+          nodeId: nodeId,
+        );
+        if (pid == desk.pid) {
+          _desktopProc = _withUpdatedMounts(desk, updated);
+        } else {
+          final existing = _childProcs[pid];
+          if (existing != null) {
+            _childProcs[pid] = _withUpdatedMounts(existing, updated);
+          }
+        }
+        final mountsWire = mountsToList(updated);
+        transportDelegate.pushEvent(pid, 'host-update', <String, Object?>{
+          'meta': <String, Object?>{'mounts': mountsWire},
+        });
+        if (pid != desk.pid) {
+          transportDelegate.pushEvent(desk.pid, 'wm-event', <String, Object?>{
+            'payload': <String, Object?>{
+              'kind': 'mounts-updated',
+              'pid': pid.toInt(),
+              'mounts': mountsWire,
+            },
+          });
+        }
+        return mountsWire;
+
+      case 'sys.pickFiles':
+        _requireCapability(targetApp, capIntentPickFiles);
+        final picked = await uiDelegate.pickFiles();
+        return picked
+            .map(
+              (f) => <String, Object?>{
+                'name': f.name,
+                'bytes': Uint8List.fromList(f.bytes),
+              },
+            )
+            .toList();
+
+      case 'sys.connect':
+      case 'sys.disconnect':
+        throw const HostRpcException(
+          ClientErrorCodeDto.unsupported,
+          'service connection bus is not yet active',
+        );
+
+      case 'vfs.stat':
+        final st = await controller.vfsStat(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'path': st.path,
+          'kind': _vfsKindWire(st.kind),
+          'size': st.size.toInt(),
+          'readonly': st.readonly,
+          'versionHex': st.versionHex,
+          'resourceHex': st.resourceHex,
+          'entryHex': st.entryHex,
+        };
+
+      case 'vfs.readdir':
+        final entries = await controller.vfsReaddir(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return entries
+            .map(
+              (e) => <String, Object?>{
+                'name': e.name,
+                'kind': _vfsKindWire(e.kind),
+                'size': e.size.toInt(),
+                'readonly': e.readonly,
+                'resourceHex': e.resourceHex,
+                'entryHex': e.entryHex,
+              },
+            )
+            .toList();
+
+      case 'vfs.read':
+        final bytes = await controller.vfsRead(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        final encoding = params['encoding']?.toString();
+        if (encoding == 'bytes') {
+          return <String, Object?>{'bytes': bytes};
+        }
+        if (encoding == 'base64') {
+          return <String, Object?>{'base64': base64Encode(bytes)};
+        }
+        return <String, Object?>{
+          'text': utf8.decode(bytes, allowMalformed: true),
+        };
+
+      case 'vfs.write':
+        final path = _requirePathParam(params);
+        final data = _extractBytesParam(params);
+        await controller.vfsWrite(pid, path, data, nodeId: nodeId);
+        return null;
+
+      case 'vfs.open':
+        final handleId = await controller.vfsOpen(
+          pid,
+          params['path']?.toString() ?? '/',
+          writable: params['writable'] == true,
+          nodeId: nodeId,
+        );
+        return handleId.toInt();
+
+      case 'vfs.readRange':
+        final handleId = _parseOptionalBigInt(params['handleId']);
+        final offset = _parseOptionalBigInt(params['offset']) ?? BigInt.zero;
+        final len = _parseOptionalBigInt(params['len']) ?? BigInt.zero;
+        if (handleId == null) {
+          throw ArgumentError('handleId is required');
+        }
+        final chunk = await controller.vfsReadRange(
+          pid,
+          handleId,
+          offset,
+          len,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'data': chunk.data,
+          'totalSize': chunk.totalSize.toInt(),
+          'eof': chunk.eof,
+        };
+
+      case 'vfs.writeCas':
+        final path = _requirePathParam(params);
+        final expectedVer = params['expectedVersionHex']?.toString();
+        final data = _extractBytesParam(params);
+        return controller.vfsWriteCas(
+          pid,
+          path,
+          data,
+          expectedVersionHex: expectedVer,
+          nodeId: nodeId,
+        );
+
+      case 'vfs.close':
+        final handleId = _parseOptionalBigInt(params['handleId']);
+        if (handleId == null) {
+          throw ArgumentError('handleId is required');
+        }
+        await controller.vfsClose(pid, handleId, nodeId: nodeId);
+        return null;
+
+      case 'vfs.readTips':
+        final tips = await controller.vfsReadTips(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return tips
+            .map(
+              (t) => <String, Object?>{
+                'versionHex': t.versionHex,
+                'size': t.size.toInt(),
+              },
+            )
+            .toList();
+
+      case 'vfs.mergeWrite':
+        final path = _requirePathParam(params);
+        final rawParents = params['parentVersionHexes'];
+        final parents = rawParents is List
+            ? rawParents.map((e) => e.toString()).toList()
+            : <String>[];
+        final data = _extractBytesParam(params);
+        return controller.vfsMergeWrite(
+          pid,
+          path,
+          parents,
+          data,
+          nodeId: nodeId,
+        );
+
+      case 'vfs.mkdir':
+        await controller.vfsMkdir(pid, _requirePathParam(params), nodeId: nodeId);
+        return null;
+
+      case 'vfs.remove':
+        await controller.vfsRemove(
+          pid,
+          _requirePathParam(params),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'vfs.rename':
+        await controller.vfsRename(
+          pid,
+          _requirePathParam(params, 'from'),
+          _requirePathParam(params, 'to'),
+          nodeId: nodeId,
+        );
+        return null;
+
+      case 'vfs.mounts':
+        final ms = await controller.vfsListMounts(pid, nodeId: nodeId);
+        return mountsToList(ms);
+
+      case 'vfs.history':
+        final versions = await controller.vfsFileHistory(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return versions
+            .map(
+              (v) => <String, Object?>{
+                'versionHex': v.versionHex,
+                'authorUserHex': v.authorUserHex,
+                'authorDeviceHex': v.authorDeviceHex,
+                'totalLength': v.totalLength.toInt(),
+                'parentCount': v.parentCount.toInt(),
+              },
+            )
+            .toList();
+
+      case 'crdt.open':
+        final doc = await controller.crdtOpen(
+          pid,
+          params['path']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return _crdtToMap(doc);
+
+      case 'crdt.edit':
+        final editRaw = params['edit'];
+        final editJson =
+            editRaw is String ? editRaw : jsonEncode(editRaw ?? const {});
+        final doc = await controller.crdtApplyEdit(
+          pid,
+          params['path']?.toString() ?? '/',
+          editJson,
+          nodeId: nodeId,
+        );
+        return _crdtToMap(doc);
+
+      case 'crdt.shallowSnapshot':
+        final res = await controller.crdtExportShallowSnapshot(
+          pid,
+          params['path']?.toString() ?? '/',
+          params['destPath']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'destPath': res.destPath,
+          'byteLen': res.byteLen.toInt(),
+          'state': _crdtToMap(res.state),
+        };
+
+      case 'crdt.cleanSnapshot':
+        final res = await controller.crdtExportCleanSnapshot(
+          pid,
+          params['path']?.toString() ?? '/',
+          params['destPath']?.toString() ?? '/',
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'destPath': res.destPath,
+          'byteLen': res.byteLen.toInt(),
+          'state': _crdtToMap(res.state),
+        };
+
+      case 'shell.exec':
+        _requireCapability(targetApp, capShellExec);
+        if (useWebShell) {
+          final res = await _webShell.exec(
+            pid,
+            _webShellVfsBridge(pid),
+            cwd: params['cwd']?.toString(),
+            command: params['command']?.toString() ?? '',
+          );
+          return <String, Object?>{
+            'stdout': res.stdout,
+            'stderr': res.stderr,
+            'exitCode': res.exitCode,
+            'cwd': res.cwd,
+          };
+        }
+        final res = await controller.shellExec(
+          pid,
+          params['command']?.toString() ?? '',
+          cwd: params['cwd']?.toString(),
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'stdout': res.stdout,
+          'stderr': res.stderr,
+          'exitCode': res.exitCode,
+          'cwd': res.cwd,
+        };
+
+      case 'shell.ptyOpen':
+        _requireCapability(targetApp, capShellExec);
+        final rows = (params['rows'] as num?)?.toInt() ?? 24;
+        final cols = (params['cols'] as num?)?.toInt() ?? 80;
+        final initialCwd = params['initialCwd']?.toString();
+        if (useWebShell) {
+          final opened = await _webShell.ptyOpen(
+            pid,
+            _webShellVfsBridge(pid),
+            initialCwd: initialCwd,
+            rows: rows,
+            cols: cols,
+          );
+          return <String, Object?>{
+            'ptyId': opened.ptyId,
+            'status': opened.status,
+            'exitCode': opened.exitCode,
+            'output': opened.output,
+          };
+        }
+        final opened = await controller.shellPtyOpen(
+          pid,
+          initialCwd: initialCwd,
+          rows: rows,
+          cols: cols,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'ptyId': opened.ptyId.toInt(),
+          'status': _shellPtyStatusWire(opened.status),
+          'exitCode': opened.exitCode,
+          'output': opened.output,
+        };
+
+      case 'shell.ptyWrite':
+        _requireCapability(targetApp, capShellExec);
+        final ptyId = _parseOptionalBigInt(params['ptyId']);
+        if (ptyId == null) {
+          throw ArgumentError('ptyId is required');
+        }
+        final inputBytes = _extractBytesParam(params, primaryKey: 'input');
+        if (useWebShell) {
+          final polled = await _webShell.ptyWrite(
+            pid,
+            ptyId.toInt(),
+            inputBytes,
+          );
+          return <String, Object?>{
+            'status': polled.status,
+            'exitCode': polled.exitCode,
+            'output': polled.output,
+          };
+        }
+        final polled = await controller.shellPtyWrite(
+          pid,
+          ptyId,
+          inputBytes,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'status': _shellPtyStatusWire(polled.status),
+          'exitCode': polled.exitCode,
+          'output': polled.output,
+        };
+
+      case 'shell.ptyResize':
+        _requireCapability(targetApp, capShellExec);
+        final ptyId = _parseOptionalBigInt(params['ptyId']);
+        if (ptyId == null) {
+          throw ArgumentError('ptyId is required');
+        }
+        final rows = (params['rows'] as num?)?.toInt() ?? 24;
+        final cols = (params['cols'] as num?)?.toInt() ?? 80;
+        if (useWebShell) {
+          await _webShell.ptyResize(pid, ptyId.toInt(), rows, cols);
+          return null;
+        }
+        await controller.shellPtyResize(pid, ptyId, rows, cols, nodeId: nodeId);
+        return null;
+
+      case 'shell.ptyTranscript':
+        _requireCapability(targetApp, capShellExec);
+        final ptyId = _parseOptionalBigInt(params['ptyId']);
+        if (ptyId == null) {
+          throw ArgumentError('ptyId is required');
+        }
+        if (useWebShell) {
+          final records = await _webShell.ptyTranscript(pid, ptyId.toInt());
+          return records
+              .map(
+                (r) => <String, Object?>{
+                  'command': r.command,
+                  'output': r.output,
+                  'outputTruncated': r.outputTruncated,
+                  'exitCode': r.exitCode,
+                },
+              )
+              .toList();
+        }
+        final records = await controller.shellPtyTranscript(
+          pid,
+          ptyId,
+          nodeId: nodeId,
+        );
+        return records
+            .map(
+              (r) => <String, Object?>{
+                'command': r.command,
+                'output': r.output,
+                'outputTruncated': r.outputTruncated,
+                'exitCode': r.exitCode,
+              },
+            )
+            .toList();
+
+      case 'shell.ptyClose':
+        _requireCapability(targetApp, capShellExec);
+        final ptyId = _parseOptionalBigInt(params['ptyId']);
+        if (ptyId == null) {
+          throw ArgumentError('ptyId is required');
+        }
+        if (useWebShell) {
+          await _webShell.ptyClose(pid, ptyId.toInt());
+          return null;
+        }
+        await controller.shellPtyClose(pid, ptyId, nodeId: nodeId);
+        return null;
+
+      case 'members.list':
+        if (!(targetApp.capabilities.contains(capMembersRead) ||
+            targetApp.capabilities.contains(capMembersManage))) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: $capMembersRead required',
+          );
+        }
+        final list = await controller.membersList(pid, nodeId: nodeId);
+        return list
+            .map(
+              (m) => <String, Object?>{
+                'userHex': m.userHex,
+                'role': _memberRoleWire(m.role),
+                'isOwner': m.isOwner,
+              },
+            )
+            .toList();
+
+      case 'members.createInvite':
+        _requireCapability(targetApp, capMembersManage);
+        final requestedRole = _parseInviteRole(
+          params['role']?.toString() ?? 'Editor',
+        );
+        final allowed = invitableRolesForRole(_space.role);
+        if (!allowed.contains(requestedRole)) {
+          throw HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'permission denied: current role cannot invite ${_memberRoleWire(requestedRole)}',
+          );
+        }
+        final rawExpected = params['expectedUserHex']?.toString().trim();
+        final expectedUserHex =
+            (rawExpected == null || rawExpected.isEmpty) ? null : rawExpected;
+        final rawMaxUses = params['maxUses'];
+        final int? parsedMaxUses = rawMaxUses is int
+            ? rawMaxUses
+            : (rawMaxUses is num
+                ? rawMaxUses.toInt()
+                : int.tryParse(rawMaxUses?.toString() ?? ''));
+        final int? maxUses = expectedUserHex == null ? parsedMaxUses : null;
+        final rawExpiry = params['expiresAtUnixSecs'];
+        final BigInt? expiresAtUnixSecs = rawExpiry is int
+            ? BigInt.from(rawExpiry)
+            : (rawExpiry is num
+                ? BigInt.from(rawExpiry.toInt())
+                : (rawExpiry != null
+                    ? BigInt.tryParse(rawExpiry.toString())
+                    : null));
+        final res = await uiDelegate.showTrustedInvite(
+          spaceName: _space.name,
+          requestedRole: requestedRole,
+          expectedUserHex: expectedUserHex,
+          maxUses: maxUses,
+          expiresAtUnixSecs: expiresAtUnixSecs,
+          onConfirm: (role, exp, uses, expAt) =>
+              controller.membersCreateInvitation(
+                pid: pid,
+                role: role,
+                expectedUserHex: exp,
+                maxUses: uses,
+                expiresAtUnixSecs: expAt,
+                nodeId: nodeId,
+              ),
+        );
+        if (res == null) {
+          return <String, Object?>{'cancelled': true};
+        }
+        return <String, Object?>{
+          'created': true,
+          'invitationHex': res.invitationHex,
+          'domainHex': res.domainHex,
+          'role': _memberRoleWire(res.role),
+          'restricted': res.restricted,
+        };
+
+      case 'members.listGrants':
+        _requireCapability(targetApp, capMembersManage);
+        final grants = await controller.membersListGrants(pid, nodeId: nodeId);
+        return grants
+            .map(
+              (g) => <String, Object?>{
+                'grantIdHex': g.grantIdHex,
+                'domainHex': g.domainHex,
+                'spaceHex': g.spaceHex,
+                'issuerHex': g.issuerHex,
+                'role': _memberRoleWire(g.role),
+                'includeHistory': g.includeHistory,
+                'audienceKind': g.audienceKind == GrantAudienceDto.open
+                    ? 'open'
+                    : 'targeted',
+                'targetUserHex': g.targetUserHex,
+                'maxUses': g.maxUses,
+                'expiresAtUnixSecs': g.expiresAtUnixSecs?.toInt(),
+                'uses': g.uses,
+                'revoked': g.revoked,
+                'expired': g.expired,
+                'exhausted': g.exhausted,
+              },
+            )
+            .toList();
+
+      case 'members.revokeGrant':
+        _requireCapability(targetApp, capMembersManage);
+        final grantIdHex = params['grantIdHex']?.toString().trim() ?? '';
+        if (grantIdHex.isEmpty) {
+          throw ArgumentError('grantIdHex is required');
+        }
+        final actionRes = await controller.membersRevokeGrant(
+          pid,
+          grantIdHex,
+          nodeId: nodeId,
+        );
+        return <String, Object?>{
+          'executed': actionRes.executed,
+          'controlHex': actionRes.controlHex,
+          'operationHex': actionRes.operationHex,
+        };
+
+      default:
+        throw ArgumentError('unsupported RPC method: $method');
+    }
+  }
+}

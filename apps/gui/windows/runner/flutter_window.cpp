@@ -25,6 +25,8 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  webview_plugin_ = std::make_unique<NoosaltWebViewPlugin>(
+      flutter_controller_->engine()->messenger(), GetHandle());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -40,6 +42,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (webview_plugin_) {
+    webview_plugin_->DisposeAll();
+    webview_plugin_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

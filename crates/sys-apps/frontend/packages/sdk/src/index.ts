@@ -3,7 +3,6 @@ import type { NoosaltApi, NoosaltErrorCode } from "./types";
 export * from "./types";
 export * from "./pathUtil";
 export * from "./transferables";
-export * from "./htmlShell";
 export * from "./prefs";
 
 export const PKG_DESKTOP = "com.noosalt.desktop" as const;

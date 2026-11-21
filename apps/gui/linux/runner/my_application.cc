@@ -6,6 +6,7 @@
 #endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "noosalt_webview_plugin.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -88,7 +89,15 @@ static void my_application_activate(GApplication* application) {
   gdk_rgba_parse(&background_color, prefer_dark ? "#131316" : "#f7f8fa");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
-  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  GtkWidget* overlay = gtk_overlay_new();
+  gtk_container_add(GTK_CONTAINER(overlay), GTK_WIDGET(view));
+  GtkWidget* overlay_fixed = gtk_fixed_new();
+  gtk_widget_show(overlay_fixed);
+  gtk_overlay_add_overlay(GTK_OVERLAY(overlay), overlay_fixed);
+  gtk_overlay_set_overlay_pass_through(GTK_OVERLAY(overlay), overlay_fixed,
+                                       TRUE);
+  gtk_widget_show(overlay);
+  gtk_container_add(GTK_CONTAINER(window), overlay);
 
   // Show the window when Flutter renders.
   // Requires the view to be realized so we can start rendering.
@@ -97,6 +106,7 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  noosalt_webview_plugin_register(FL_PLUGIN_REGISTRY(view), overlay_fixed);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

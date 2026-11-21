@@ -5,8 +5,68 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/main.dart';
 import 'package:gui/src/bridge/gateway.dart';
+import 'package:gui/src/runtime/app_web_surface_driver.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
+import 'package:gui/src/ui/screens/desktop_surface.dart';
+
+class _RecordingWebSurfaceDriver implements AppWebSurfaceDriver {
+  final List<String> createdViewIds = [];
+  final List<String> loadedUrls = [];
+  final List<bool> visibilityHistory = [];
+  final List<Rect> boundsHistory = [];
+  final List<String> disposedViewIds = [];
+  int snapshotCalls = 0;
+
+  @override
+  Future<bool> create({
+    required String viewId,
+    required Rect bounds,
+    required bool visible,
+    String? initialUrl,
+  }) async {
+    createdViewIds.add(viewId);
+    boundsHistory.add(bounds);
+    visibilityHistory.add(visible);
+    if (initialUrl != null) loadedUrls.add(initialUrl);
+    return true;
+  }
+
+  @override
+  Future<void> setBounds({
+    required String viewId,
+    required Rect bounds,
+  }) async {
+    boundsHistory.add(bounds);
+  }
+
+  @override
+  Future<void> setVisible({
+    required String viewId,
+    required bool visible,
+  }) async {
+    visibilityHistory.add(visible);
+  }
+
+  @override
+  Future<void> loadUrl({
+    required String viewId,
+    required String url,
+  }) async {
+    loadedUrls.add(url);
+  }
+
+  @override
+  Future<Uint8List?> snapshot({required String viewId}) async {
+    snapshotCalls++;
+    return null;
+  }
+
+  @override
+  Future<void> dispose({required String viewId}) async {
+    disposedViewIds.add(viewId);
+  }
+}
 
 class _RecordingClientGateway implements ClientGateway {
   final Stream<WatchBatchDto> _watchStream;
@@ -23,8 +83,11 @@ class _RecordingClientGateway implements ClientGateway {
       int? maxUses,
       BigInt? expiresAtUnixSecs,
     })
-  > inviteCalls = [];
+  >
+  inviteCalls = [];
   final List<String> revokedGrantIds = [];
+  final List<({BigInt pid, String mountPoint, String spaceSubpath, bool writable})>
+  grantMountCalls = [];
   List<SpaceGrantDto> grants = [
     const SpaceGrantDto(
       grantIdHex: 'deadbeef11223344deadbeef11223344',
@@ -69,8 +132,7 @@ class _RecordingClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      BigInt.one;
+  }) async => BigInt.one;
 
   @override
   Future<void> closeNode({required BigInt nodeId}) async {}
@@ -81,24 +143,23 @@ class _RecordingClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      AccountsWorkspaceDto(
-        rootDir: rootDir,
-        activeAccountId: '0123456789abcdef0123456789abcdef',
-        accounts: [
-          AccountSessionDto(
-            accountId: '0123456789abcdef0123456789abcdef',
-            userHex: _ownerHex,
-            deviceHex: 'dev_1',
-            nodeId: BigInt.one,
-            createdAtMs: BigInt.one,
-          ),
-        ],
-        preferences: const ClientPreferencesDto(
-          themeMode: ClientThemeModeDto.system,
-          locale: ClientLocaleDto.system,
-        ),
-      );
+  }) async => AccountsWorkspaceDto(
+    rootDir: rootDir,
+    activeAccountId: '0123456789abcdef0123456789abcdef',
+    accounts: [
+      AccountSessionDto(
+        accountId: '0123456789abcdef0123456789abcdef',
+        userHex: _ownerHex,
+        deviceHex: 'dev_1',
+        nodeId: BigInt.one,
+        createdAtMs: BigInt.one,
+      ),
+    ],
+    preferences: const ClientPreferencesDto(
+      themeMode: ClientThemeModeDto.system,
+      locale: ClientLocaleDto.system,
+    ),
+  );
 
   @override
   Future<AccountSessionDto> createAccountSlot({
@@ -107,8 +168,7 @@ class _RecordingClientGateway implements ClientGateway {
     String? bindAddr,
     required bool noRelay,
     String? label,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<AccountSessionDto> reopenAccount({
@@ -117,23 +177,20 @@ class _RecordingClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<String> setActiveAccount({
     required String rootDir,
     required String accountId,
-  }) async =>
-      accountId;
+  }) async => accountId;
 
   @override
   Future<String?> renameAccount({
     required String rootDir,
     required String accountId,
     String? label,
-  }) async =>
-      label;
+  }) async => label;
 
   @override
   Future<AccountsWorkspaceDto> removeAccount({
@@ -142,8 +199,7 @@ class _RecordingClientGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      throw UnimplementedError();
+  }) async => throw UnimplementedError();
 
   @override
   Future<void> closeAccountsWorkspace({required String rootDir}) async {}
@@ -152,19 +208,17 @@ class _RecordingClientGateway implements ClientGateway {
   Future<ClientPreferencesDto> updateClientPreferences({
     required String rootDir,
     required ClientPreferencesDto preferences,
-  }) async =>
-      preferences;
+  }) async => preferences;
 
   @override
   Future<BundlePreviewDto> inspectPairingBundle({
     required String bundleHex,
-  }) async =>
-      const BundlePreviewDto(
-        kind: BundleKindDto.pairing,
-        idHex: 'ceremony_1',
-        userHex: _ownerHex,
-        addrs: [],
-      );
+  }) async => const BundlePreviewDto(
+    kind: BundleKindDto.pairing,
+    idHex: 'ceremony_1',
+    userHex: _ownerHex,
+    addrs: [],
+  );
 
   @override
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId}) async =>
@@ -180,14 +234,13 @@ class _RecordingClientGateway implements ClientGateway {
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async => [
-        _space,
-      ];
+    _space,
+  ];
 
   @override
   Future<List<PendingInvitationDto>> listPendingInvitations({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<void> cancelPendingInvitation({
@@ -198,15 +251,13 @@ class _RecordingClientGateway implements ClientGateway {
   @override
   Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<SpaceGrantDto>> listSpaceGrants({
     required BigInt nodeId,
     required String spaceHex,
-  }) async =>
-      List<SpaceGrantDto>.of(grants);
+  }) async => List<SpaceGrantDto>.of(grants);
 
   @override
   Future<ManagementActionResultDto> revokeSpaceGrant({
@@ -237,35 +288,30 @@ class _RecordingClientGateway implements ClientGateway {
               : g,
         )
         .toList(growable: false);
-    return const ManagementActionResultDto(
-      executed: true,
-    );
+    return const ManagementActionResultDto(executed: true);
   }
 
   @override
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      List<SpaceGrantDto>.of(grants);
+  }) async => List<SpaceGrantDto>.of(grants);
 
   @override
   Future<ManagementActionResultDto> membersRevokeGrant({
     required BigInt nodeId,
     required BigInt pid,
     required String grantIdHex,
-  }) =>
-      revokeSpaceGrant(
-        nodeId: nodeId,
-        spaceHex: _space.spaceHex,
-        grantIdHex: grantIdHex,
-      );
+  }) => revokeSpaceGrant(
+    nodeId: nodeId,
+    spaceHex: _space.spaceHex,
+    grantIdHex: grantIdHex,
+  );
 
   @override
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) async =>
@@ -278,8 +324,7 @@ class _RecordingClientGateway implements ClientGateway {
   Stream<WatchBatchDto> watchEvents({
     required BigInt nodeId,
     required BigInt cursor,
-  }) =>
-      _watchStream;
+  }) => _watchStream;
 
   @override
   Future<LaunchedProcessDto> procSpawnDesktop({
@@ -302,7 +347,7 @@ class _RecordingClientGateway implements ClientGateway {
       builtIn: true,
       treeHashHex: '00',
       entryPath: '/app/index.html',
-      entryHtml: '<html></html>',
+      entryHtml: '<!doctype html><html><head></head><body>Desktop</body></html>',
       appFiles: const [],
       mounts: const [],
       capabilities: const [
@@ -333,7 +378,7 @@ class _RecordingClientGateway implements ClientGateway {
       builtIn: true,
       treeHashHex: '11',
       entryPath: '/app/index.html',
-      entryHtml: '<html></html>',
+      entryHtml: '<!doctype html><html><head></head><body>SECRET_CHILD_HTML</body></html>',
       appFiles: const [],
       mounts: const [],
       capabilities: appId == 'com.noosalt.members'
@@ -346,97 +391,48 @@ class _RecordingClientGateway implements ClientGateway {
   }
 
   @override
+  Future<List<VfsMountDto>> procGrantMount({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String mountPoint,
+    required String spaceSubpath,
+    required bool writable,
+  }) async {
+    grantMountCalls.add((
+      pid: pid,
+      mountPoint: mountPoint,
+      spaceSubpath: spaceSubpath,
+      writable: writable,
+    ));
+    return [
+      VfsMountDto(
+        mountPoint: mountPoint,
+        readonly: !writable,
+        source: 'space:$spaceSubpath',
+      ),
+    ];
+  }
+
+  @override
   Future<List<PackageSummaryDto>> pkgListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      [
-        const PackageSummaryDto(
-          appId: 'com.noosalt.files',
-          name: 'Files',
-          version: '1',
-          entry: 'index.html',
-          uiKit: true,
-          launchMode: LaunchModeDto.singleInstance,
-          builtIn: true,
-          sourcePath: '/sys/apps/com.noosalt.files',
-          installStatus: PackageInstallStatusDto.builtIn,
-          sourceHashHex: '01',
-          requestedMounts: [],
-          approvedMounts: [],
-          requestedCapabilities: [
-            'com.noosalt.intent@1:pick_files',
-            'com.noosalt.intent@1:open',
-          ],
-          approvedCapabilities: [
-            'com.noosalt.intent@1:pick_files',
-            'com.noosalt.intent@1:open',
-          ],
-          fileHandlers: [],
-          services: [],
-          provides: [],
-          units: [],
-        ),
-        const PackageSummaryDto(
-          appId: 'com.noosalt.members',
-          name: 'Members',
-          version: '1',
-          entry: 'index.html',
-          uiKit: true,
-          launchMode: LaunchModeDto.singleInstance,
-          builtIn: true,
-          sourcePath: '/sys/apps/com.noosalt.members',
-          installStatus: PackageInstallStatusDto.builtIn,
-          sourceHashHex: '02',
-          requestedMounts: [],
-          approvedMounts: [],
-          requestedCapabilities: [
-            'com.noosalt.members@1:read',
-            'com.noosalt.members@1:manage',
-          ],
-          approvedCapabilities: [
-            'com.noosalt.members@1:read',
-            'com.noosalt.members@1:manage',
-          ],
-          fileHandlers: [],
-          services: [],
-          provides: [],
-          units: [],
-        ),
-      ];
-
-  @override
-  Future<List<VfsDirEntryDto>> vfsReaddir({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String path,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<BigInt>> procKill({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      [pid];
+  }) async => [pid];
 
   @override
   Future<List<MemberDto>> membersList({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      const [
-        MemberDto(
-          userHex: _ownerHex,
-          role: MemberRoleDto.owner,
-          isOwner: true,
-        ),
-        MemberDto(
-          userHex: _editorHex,
-          role: MemberRoleDto.editor,
-          isOwner: false,
-        ),
-      ];
+  }) async => const [
+    MemberDto(userHex: _ownerHex, role: MemberRoleDto.owner, isOwner: true),
+    MemberDto(userHex: _editorHex, role: MemberRoleDto.editor, isOwner: false),
+  ];
 
   @override
   Future<InvitationCreatedDto> membersCreateInvitation({
@@ -470,21 +466,27 @@ class _RecordingClientGateway implements ClientGateway {
 
 void main() {
   testWidgets(
-    'self-hosted Members desktop app replaces outer top bar, isolates invite bundle in trusted modal, and supports Safe Mode',
+    'unified AppWebSurface boots per-pid origin, isolates invite secret in trusted modal, occludes on modals/menus, and supports Safe Mode',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 840);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
 
+      final fakeDriver = _RecordingWebSurfaceDriver();
+      AppWebSurfaceDriver.testFactoryOverride = () => fakeDriver;
+      addTearDown(() {
+        AppWebSurfaceDriver.testFactoryOverride = null;
+      });
+
       String? clipboardText;
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-        if (call.method == 'Clipboard.setData') {
-          clipboardText = (call.arguments as Map)['text'] as String?;
-        }
-        return null;
-      });
+            if (call.method == 'Clipboard.setData') {
+              clipboardText = (call.arguments as Map)['text'] as String?;
+            }
+            return null;
+          });
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -502,60 +504,74 @@ void main() {
 
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pump();
 
-      // 1. Outer Space top bar & outer Members button must be gone.
+      // 1. Outer Space top bar & outer Members button must be gone; native WebView loaded loopback URL.
       expect(
         find.byKey(const ValueKey('desktop_space_members_button')),
         findsNothing,
       );
       expect(find.widgetWithText(FilledButton, 'Members'), findsNothing);
       expect(gateway.spawnDesktopForceBuiltinCalls, [false]);
-
-      // 2. Open Members from Dock inside DesktopSurface.
-      await tester.tap(find.text('Members').first);
-      await tester.pumpAndSettle();
-
-      expect(find.text('aaaaaa…aaaaaa'), findsOneWidget);
-      expect(find.text('bbbbbb…bbbbbb'), findsOneWidget);
-
-      // Search filter isolates matching member (owner chip stays collapsed inside Space Rail).
-      await tester.enterText(
-        find.byKey(const ValueKey('native_members_search_field')),
-        'bbbb',
+      expect(fakeDriver.createdViewIds, isNotEmpty);
+      expect(fakeDriver.loadedUrls, hasLength(1));
+      expect(
+        fakeDriver.loadedUrls.single,
+        matches(RegExp(r'^http://localhost:\d+/s/[0-9a-f]{64}/index\.html$')),
       );
-      await tester.pump();
-      expect(find.text('aaaaaa…aaaaaa'), findsNothing);
-      expect(find.text('bbbbbb…bbbbbb'), findsOneWidget);
 
-      // Expanding the Space Rail reveals the owner identity ID in the top-left profile header.
-      await tester.tap(find.byKey(const ValueKey('desktop_sidebar_toggle')));
-      await tester.pumpAndSettle();
-      expect(find.text('aaaaaa…aaaaaa'), findsOneWidget);
-      await tester.tap(find.byKey(const ValueKey('desktop_sidebar_toggle')));
-      await tester.pumpAndSettle();
+      final surfaceState = tester.state<DesktopSurfaceState>(
+        find.byType(DesktopSurface),
+      );
+      final dispatcher = surfaceState.dispatcher!;
+      final desktopPid = dispatcher.desktopProc!.pid;
 
-      // 3. Request invitation -> Trusted modal review -> Confirm -> Copy secret -> Done.
-      await tester.tap(
-        find.byKey(const ValueKey('native_members_create_invite_button')),
+      // 2. Desktop spawns Members via HostRpcDispatcher -> opaque launchUrl ONLY (zero entryHtml/appFiles).
+      final spawned = await tester.runAsync(
+        () => dispatcher.dispatch(desktopPid, 'proc.spawn', {
+          'appId': 'com.noosalt.members',
+        }),
+      );
+      final spawnedMap = spawned! as Map<String, Object?>;
+      expect(spawnedMap.containsKey('entryHtml'), isFalse);
+      expect(spawnedMap.containsKey('appFiles'), isFalse);
+      expect(
+        spawnedMap['launchUrl'],
+        matches(RegExp(r'^http://localhost:\d+/s/[0-9a-f]{64}/index\.html$')),
+      );
+      expect(spawnedMap['launchUrl'], isNot(fakeDriver.loadedUrls.single));
+      final membersPid = BigInt.from(spawnedMap['pid']! as int);
+
+      // Members lists space members directly via its own authenticated pid.
+      final members = await dispatcher.dispatch(membersPid, 'members.list', {});
+      expect(members, hasLength(2));
+
+      // 3. Members requests invitation -> Trusted modal opens and native WebView hides!
+      final inviteFuture = dispatcher.dispatch(
+        membersPid,
+        'members.createInvite',
+        {'role': 'Editor', 'maxUses': 1},
       );
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('trusted_invite_dialog')), findsOneWidget);
       expect(find.text('Confirm Space Invitation'), findsOneWidget);
       expect(find.text('Include existing files & history'), findsOneWidget);
+      expect(surfaceState.isCovered, isTrue);
+      expect(fakeDriver.visibilityHistory.last, isFalse);
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_confirm')));
       await tester.pumpAndSettle();
 
       expect(gateway.inviteCalls, hasLength(1));
+      expect(gateway.inviteCalls.single.pid, membersPid);
       expect(gateway.inviteCalls.single.role, MemberRoleDto.editor);
       expect(gateway.inviteCalls.single.maxUses, 1);
       expect(gateway.inviteCalls.single.expiresAtUnixSecs, isNull);
 
-      expect(
-        find.byKey(const ValueKey('trusted_invite_copy_code')),
-        findsOneWidget,
-      );
       await tester.tap(find.byKey(const ValueKey('trusted_invite_copy_code')));
       await tester.pump();
       expect(clipboardText, _RecordingClientGateway._secretBundleHex);
@@ -563,20 +579,32 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('trusted_invite_done')));
       await tester.pumpAndSettle();
 
-      // Secret bundle must NEVER remain visible inside _NativeMembersApp.
-      expect(find.textContaining('cafebabe'), findsNothing);
-      expect(find.textContaining('#12345678'), findsOneWidget);
+      final inviteReply = (await inviteFuture)! as Map<String, Object?>;
+      expect(inviteReply['created'], isTrue);
+      expect(inviteReply['invitationHex'], _RecordingClientGateway._invitationHex);
+      expect(inviteReply.toString(), isNot(contains('cafebabe')));
+      expect(surfaceState.isCovered, isFalse);
+      expect(fakeDriver.visibilityHistory.last, isTrue);
 
-      // 4. Long-press Space item to enter Safe Mode (forceBuiltin: true) and exit cleanly.
+      // 4. Long-press Space item opens showMenu -> bumps rootModalDepth -> occludes WebView -> Safe Mode toggle.
       await tester.longPress(
         find.byKey(const ValueKey('space_nav_item_space_alpha')),
       );
       await tester.pumpAndSettle();
+      expect(controller.rootModalDepth.value, greaterThan(0));
+      expect(surfaceState.isCovered, isTrue);
+      expect(fakeDriver.visibilityHistory.last, isFalse);
+
       await tester.tap(
         find.byKey(const ValueKey('space_safe_mode_menu_space_alpha')),
       );
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
+      await tester.pump();
 
+      expect(controller.rootModalDepth.value, 0);
       expect(gateway.spawnDesktopForceBuiltinCalls, [false, true]);
       expect(
         find.byKey(const ValueKey('safe_mode_banner_space_alpha')),
@@ -587,24 +615,39 @@ void main() {
         find.byKey(const ValueKey('exit_safe_mode_button_space_alpha')),
       );
       await tester.pumpAndSettle();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
+      );
       expect(gateway.spawnDesktopForceBuiltinCalls, [false, true, false]);
       expect(
         find.byKey(const ValueKey('safe_mode_banner_space_alpha')),
         findsNothing,
       );
 
-      controller.dispose();
+      await tester.runAsync(() async {
+        controller.dispose();
+      });
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
+      expect(fakeDriver.disposedViewIds, isNotEmpty);
     },
   );
 
   testWidgets(
-    'Members composer forwards Open maxUses & expiry and revokes issued grants',
+    'Members RPC forwards Open maxUses & expiry, revokes grants, and desktop wm.grantMount confirms via trusted modal',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 900);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
       addTearDown(tester.view.resetDevicePixelRatio);
+
+      final fakeDriver = _RecordingWebSurfaceDriver();
+      AppWebSurfaceDriver.testFactoryOverride = () => fakeDriver;
+      addTearDown(() {
+        AppWebSurfaceDriver.testFactoryOverride = null;
+      });
 
       final watchController = StreamController<WatchBatchDto>.broadcast();
       addTearDown(watchController.close);
@@ -618,19 +661,34 @@ void main() {
 
       await tester.pumpWidget(ClientGuiApp(controller: controller));
       await tester.pumpAndSettle();
-
-      await tester.tap(find.text('Members').first);
-      await tester.pumpAndSettle();
-
-      await tester.tap(
-        find.byKey(const ValueKey('native_members_max_uses_unlimited')),
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 40)),
       );
-      await tester.pump();
-      await tester.tap(find.byKey(const ValueKey('native_members_expiry_24h')));
-      await tester.pump();
 
-      await tester.tap(
-        find.byKey(const ValueKey('native_members_create_invite_button')),
+      final surfaceState = tester.state<DesktopSurfaceState>(
+        find.byType(DesktopSurface),
+      );
+      final dispatcher = surfaceState.dispatcher!;
+      final desktopPid = dispatcher.desktopProc!.pid;
+
+      final spawned = (await tester.runAsync(
+        () => dispatcher.dispatch(desktopPid, 'proc.spawn', {
+          'appId': 'com.noosalt.members',
+        }),
+      ))! as Map<String, Object?>;
+      final membersPid = BigInt.from(spawned['pid']! as int);
+
+      final expirySecs =
+          DateTime.now().add(const Duration(hours: 24)).millisecondsSinceEpoch ~/
+          1000;
+      final inviteFuture = dispatcher.dispatch(
+        membersPid,
+        'members.createInvite',
+        {
+          'role': 'Editor',
+          'maxUses': null,
+          'expiresAtUnixSecs': expirySecs,
+        },
       );
       await tester.pumpAndSettle();
 
@@ -640,30 +698,54 @@ void main() {
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_confirm')));
       await tester.pumpAndSettle();
-
       expect(gateway.inviteCalls, hasLength(1));
       expect(gateway.inviteCalls.single.maxUses, isNull);
-      expect(gateway.inviteCalls.single.expiresAtUnixSecs, isNotNull);
+      expect(gateway.inviteCalls.single.expiresAtUnixSecs, BigInt.from(expirySecs));
 
       await tester.tap(find.byKey(const ValueKey('trusted_invite_done')));
       await tester.pumpAndSettle();
+      await inviteFuture;
 
-      final revokeFinder = find.byKey(
-        const ValueKey('revoke_grant_deadbeef11223344deadbeef11223344'),
-      );
-      await tester.ensureVisible(revokeFinder);
-      await tester.tap(revokeFinder);
+      // Revoke grant via Members RPC.
+      final revokeRes = (await dispatcher.dispatch(
+        membersPid,
+        'members.revokeGrant',
+        {'grantIdHex': 'deadbeef11223344deadbeef11223344'},
+      ))! as Map<String, Object?>;
+      expect(revokeRes['executed'], isTrue);
+      expect(gateway.revokedGrantIds, ['deadbeef11223344deadbeef11223344']);
+
+      final updatedGrants =
+          (await dispatcher.dispatch(membersPid, 'members.listGrants', {}))!
+              as List;
+      expect((updatedGrants.single as Map)['revoked'], isTrue);
+
+      // Desktop triggers wm.grantMount -> trusted modal confirms -> mount granted.
+      final mountFuture = dispatcher.dispatch(desktopPid, 'wm.grantMount', {
+        'targetPid': membersPid.toInt(),
+        'mountPoint': '/space/shared',
+        'spaceSubpath': '/docs',
+        'writable': true,
+      });
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('mount_grant_confirm')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('mount_grant_confirm')));
       await tester.pumpAndSettle();
 
-      expect(
-        gateway.revokedGrantIds,
-        ['deadbeef11223344deadbeef11223344'],
-      );
-      expect(find.text('Revoked'), findsOneWidget);
-      expect(revokeFinder, findsNothing);
+      final mounts = (await mountFuture)! as List;
+      expect(mounts, hasLength(1));
+      expect((mounts.single as Map)['mountPoint'], '/space/shared');
+      expect(gateway.grantMountCalls, hasLength(1));
+      expect(gateway.grantMountCalls.single.pid, membersPid);
+      expect(gateway.grantMountCalls.single.spaceSubpath, '/docs');
 
-      controller.dispose();
+      await tester.runAsync(() async {
+        controller.dispose();
+      });
       await tester.pumpWidget(const SizedBox.shrink());
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 30)),
+      );
     },
   );
 }

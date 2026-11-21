@@ -5,7 +5,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "node scripts/build-all.mjs",
-    "test": "node --test apps/com.noosalt.desktop/tests/fuzzy.test.mjs packages/sdk/tests/htmlShell.test.mjs packages/sdk/tests/runtime.test.mjs"
+    "test": "node --test apps/com.noosalt.desktop/tests/fuzzy.test.mjs apps/com.noosalt.desktop/tests/childHost.test.mjs packages/sdk/tests/runtime.test.mjs"
   },
   "devDependencies": {
     "solid-js": "1.9.20",

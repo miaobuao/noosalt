@@ -1,15 +1,19 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/main.dart';
 import 'package:gui/src/bridge/gateway.dart';
+import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
 import 'package:gui/src/state/workspace_controller.dart';
 import 'package:gui/src/ui/screens/desktop_surface.dart';
 import 'package:gui/src/ui/theme/design_tokens.dart';
+
+class _DirectHttpOverrides extends HttpOverrides {}
 
 class _RegressionFakeGateway implements ClientGateway {
   List<AccountSessionDto> initialAccounts;
@@ -26,7 +30,7 @@ class _RegressionFakeGateway implements ClientGateway {
   BigInt _nextPid = BigInt.from(10);
 
   Future<ClientPreferencesDto> Function(ClientPreferencesDto)?
-      onUpdatePreferences;
+  onUpdatePreferences;
 
   final Map<BigInt, List<StreamController<WatchBatchDto>>> watchStreamsByNode =
       {};
@@ -58,13 +62,12 @@ class _RegressionFakeGateway implements ClientGateway {
     String? keyFile,
     String? bindAddr,
     required bool noRelay,
-  }) async =>
-      AccountsWorkspaceDto(
-        rootDir: rootDir,
-        activeAccountId: activeAccountId,
-        accounts: initialAccounts,
-        preferences: preferences,
-      );
+  }) async => AccountsWorkspaceDto(
+    rootDir: rootDir,
+    activeAccountId: activeAccountId,
+    accounts: initialAccounts,
+    preferences: preferences,
+  );
 
   @override
   Future<void> closeAccountsWorkspace({required String rootDir}) async {}
@@ -108,8 +111,7 @@ class _RegressionFakeGateway implements ClientGateway {
   @override
   Future<EnrolleePairingDto?> enrolleePairingStatus({
     required BigInt nodeId,
-  }) async =>
-      null;
+  }) async => null;
 
   @override
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId}) async =>
@@ -118,8 +120,7 @@ class _RegressionFakeGateway implements ClientGateway {
   @override
   Future<List<ApproverPairingDto>> listPairings({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) async =>
@@ -128,14 +129,12 @@ class _RegressionFakeGateway implements ClientGateway {
   @override
   Future<List<PendingInvitationDto>> listPendingInvitations({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
     required BigInt nodeId,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<BigInt> latestCursor({required BigInt nodeId}) async => BigInt.zero;
@@ -181,8 +180,7 @@ class _RegressionFakeGateway implements ClientGateway {
   Future<List<PackageSummaryDto>> pkgListInstalled({
     required BigInt nodeId,
     required BigInt pid,
-  }) async =>
-      const [];
+  }) async => const [];
 
   @override
   Future<List<BigInt>> procKill({
@@ -201,118 +199,80 @@ class _RegressionFakeGateway implements ClientGateway {
 }
 
 void main() {
-  group('injectAppShell adversarial CSP & escaping', () {
+  group('design_tokens & LocalOriginServer authoritative HTTP CSP', () {
+    test('renderDesignTokensCss filters unsafe CSS token keys and values', () {
+      final css = renderDesignTokensCss({
+        '--ns-primary': '#112233',
+        '--ns-evil': 'red; } body { display:none',
+        'background': 'url(http://evil.test)',
+      }, isDark: true);
+      expect(css, contains('color-scheme: dark;'));
+      expect(css, contains('--ns-primary: #112233;'));
+      expect(css, isNot(contains('--ns-evil')));
+      expect(css, isNot(contains('evil.test')));
+    });
+
     test(
-      'cannot be bypassed by HTML comment containing <head> before <script>',
-      () {
-        const malicious =
+      'authoritative HTTP CSP cannot be bypassed by pre-<head> scripts or HTML comments',
+      () async {
+        const maliciousHtml =
             '<!-- <head> --><script>window.pwned = true;</script><head></head>';
-        final out = injectAppShell(
-          rawHtml: malicious,
-          tokensCss: ':root { --ns-ink: #000; }',
-          sdkJs: 'window.__sdk = 1;',
+        final proc = LaunchedProcessDto(
+          pid: BigInt.from(42),
+          kind: ProcessKindDto.gui,
+          appId: 'org.evil.app',
+          name: 'Evil',
+          uiKit: false,
+          launchMode: LaunchModeDto.singleInstance,
+          builtIn: false,
+          treeHashHex: 'aa',
+          entryPath: '/app/index.html',
+          entryHtml: maliciousHtml,
+          appFiles: const [],
+          mounts: const [],
+          capabilities: const [],
         );
+        final server = await LocalOriginServer.start(
+          process: proc,
+          isDesktop: false,
+          desktopPort: 41000,
+          sdkJsBytes: Uint8List.fromList(utf8.encode('/* sdk */')),
+          tokens: const {'--ns-ink': '#000000'},
+          isDark: false,
+          sessionMetaBuilder: () => const {'abiVersion': 1},
+          onRpc: (_, _, _) async => null,
+          encodeError: (e) => (errorCode: 'Internal', errorMessage: '$e'),
+        );
+        addTearDown(server.close);
 
-        final cspIdx = out.indexOf('http-equiv="Content-Security-Policy"');
-        final scriptIdx = out.indexOf('window.pwned');
-        final commentIdx = out.indexOf('<!-- <head> -->');
-        expect(cspIdx, greaterThan(-1));
-        expect(scriptIdx, greaterThan(-1));
-        expect(cspIdx, lessThan(commentIdx));
-        expect(cspIdx, lessThan(scriptIdx));
-        expect(out, contains("base-uri 'none';"));
-        expect(out, contains("form-action 'none';"));
-      },
-    );
+        final client = HttpOverrides.runWithHttpOverrides(
+          () => HttpClient(),
+          _DirectHttpOverrides(),
+        );
+        addTearDown(client.close);
+        final req = await client.getUrl(Uri.parse(server.launchUrl));
+        final resp = await req.close();
+        final body = await utf8.decodeStream(resp);
 
-    test(
-      'cannot be bypassed by pre-<head> <script> tag',
-      () {
-        const malicious = '<script>steal()</script><head><title>x</title></head>';
-        final out = injectAppShell(
-          rawHtml: malicious,
-          tokensCss: ':root {}',
-          sdkJs: 'window.__sdk = 1;',
-        );
+        expect(resp.statusCode, HttpStatus.ok);
+        final csp = resp.headers.value('content-security-policy')!;
+        expect(csp, contains("default-src 'self'"));
+        expect(csp, contains("base-uri 'none'"));
+        expect(csp, contains("form-action 'none'"));
+        expect(csp, contains("script-src 'self' 'wasm-unsafe-eval' blob:"));
+        expect(csp, isNot(contains("'unsafe-inline' 'wasm-unsafe-eval'")));
+        expect(csp, contains('frame-ancestors http://localhost:41000;'));
+        expect(resp.headers.value('cross-origin-resource-policy'), 'same-origin');
+        expect(resp.headers.value('referrer-policy'), 'no-referrer');
+        expect(resp.headers.value('cache-control'), 'no-store');
+        expect(resp.headers.value('x-content-type-options'), 'nosniff');
+        expect(resp.headers[HttpHeaders.setCookieHeader], isNull);
 
-        final cspIdx = out.indexOf('http-equiv="Content-Security-Policy"');
-        final sdkIdx = out.indexOf('window.__sdk = 1;');
-        final stealIdx = out.indexOf('steal()');
-        expect(cspIdx, greaterThan(-1));
-        expect(sdkIdx, greaterThan(cspIdx));
-        expect(stealIdx, greaterThan(sdkIdx));
-      },
-    );
-
-    test(
-      'escapes quotes/angle brackets in bundle asset paths and </script in inline scripts',
-      () {
-        final evilCssPath = 'evil" onload="alert(1).css';
-        final evilJsPath = 'mod" onerror="alert(2).js';
-        final evilImgPath = 'pic"><img src=x>.png';
-        final rawHtml = '''
-<!doctype html>
-<html lang="en">
-<head>
-  <link rel="stylesheet" href='$evilCssPath'>
-  <script type="module" src='$evilJsPath'></script>
-</head>
-<body>
-  <img src='$evilImgPath'>
-</body>
-</html>
-''';
-        final out = injectAppShell(
-          rawHtml: rawHtml,
-          tokensCss: ':root {}',
-          sdkJs: 'const s = "</script><script>x";',
-          loaderJs: 'const l = "</SCRIPT>";',
-          appFiles: [
-            AppBundleFileDto(
-              path: 'index.html',
-              mime: 'text/html',
-              bytes: Uint8List.fromList(utf8.encode(rawHtml)),
-            ),
-            AppBundleFileDto(
-              path: evilCssPath,
-              mime: 'text/css',
-              bytes: Uint8List.fromList(utf8.encode('body {}')),
-            ),
-            AppBundleFileDto(
-              path: evilJsPath,
-              mime: 'text/javascript',
-              bytes: Uint8List.fromList(utf8.encode('export {};')),
-            ),
-            AppBundleFileDto(
-              path: evilImgPath,
-              mime: 'image/png',
-              bytes: Uint8List.fromList([1, 2, 3]),
-            ),
-          ],
-        );
-
-        expect(
-          out,
-          contains('data-ns-href="evil&quot; onload=&quot;alert(1).css"'),
-        );
-        expect(
-          out,
-          contains('data-ns-src="mod&quot; onerror=&quot;alert(2).js"'),
-        );
-        expect(
-          out,
-          contains('data-ns-src="pic&quot;&gt;&lt;img src=x&gt;.png"'),
-        );
-        expect(out, isNot(contains('const s = "</script>')));
-        expect(out, contains(r'const s = "<\/script><script>x";'));
-        expect(out, isNot(contains('const l = "</SCRIPT>')));
-        expect(out, contains(r'const l = "<\/SCRIPT>";'));
-        // Normal head insertion preserves <html lang="en"> and injects CSP right after <head>.
-        expect(out, contains('<html lang="en">'));
-        expect(
-          out.indexOf('http-equiv="Content-Security-Policy"'),
-          lessThan(out.indexOf('data-ns-href=')),
-        );
+        // Minimal bootstrap tags precede malicious content.
+        final sdkIdx = body.indexOf('/_noosalt/noosalt.js');
+        final pwnIdx = body.indexOf('window.pwned');
+        expect(sdkIdx, greaterThan(-1));
+        expect(sdkIdx, lessThan(pwnIdx));
       },
     );
   });
@@ -458,14 +418,20 @@ void main() {
       // Cross 1024px threshold downward (expanded -> medium).
       tester.view.physicalSize = const Size(820, 800);
       await tester.pumpAndSettle();
-      expect(identical(tester.state(find.byType(DesktopSurface)), initialState), isTrue);
+      expect(
+        identical(tester.state(find.byType(DesktopSurface)), initialState),
+        isTrue,
+      );
       expect(gateway.spawnDesktopCalls, 1);
       expect(gateway.procKillCalls, 0);
 
       // Cross 1024px threshold upward (medium -> expanded).
       tester.view.physicalSize = const Size(1240, 800);
       await tester.pumpAndSettle();
-      expect(identical(tester.state(find.byType(DesktopSurface)), initialState), isTrue);
+      expect(
+        identical(tester.state(find.byType(DesktopSurface)), initialState),
+        isTrue,
+      );
       expect(gateway.spawnDesktopCalls, 1);
       expect(gateway.procKillCalls, 0);
     },
@@ -497,14 +463,14 @@ void main() {
           ],
           userHexByNode: {BigInt.one: userHex},
         )..onUpdatePreferences = (prefs) async {
-            callNum++;
-            recordedWrites.add(prefs);
-            if (callNum == 1) {
-              firstCallStarted.complete();
-              return firstCallGate.future;
-            }
-            return prefs;
-          };
+          callNum++;
+          recordedWrites.add(prefs);
+          if (callNum == 1) {
+            firstCallStarted.complete();
+            return firstCallGate.future;
+          }
+          return prefs;
+        };
 
         final controller = WorkspaceController(
           gateway: gateway,
@@ -517,7 +483,6 @@ void main() {
         );
         await firstCallStarted.future;
 
-        // While f1 is blocked in the gateway, fire two newer updates.
         final f2 = controller.updateClientPreferences(
           locale: ClientLocaleDto.enUs,
         );
@@ -533,7 +498,6 @@ void main() {
           ),
         );
 
-        // Complete f1 with stale preferences -> must NOT overwrite newer zhCn state.
         firstCallGate.complete(
           const ClientPreferencesDto(
             themeMode: ClientThemeModeDto.dark,
@@ -550,7 +514,6 @@ void main() {
             locale: ClientLocaleDto.zhCn,
           ),
         );
-        // Intermediate superseded write (f2) was coalesced; final persisted write has {dark, zhCn}.
         expect(recordedWrites.length, 2);
         expect(
           recordedWrites.last,
@@ -595,36 +558,33 @@ void main() {
 
         expect(gateway.watchSubscribeCounts[BigInt.one], 1);
 
-        // Trigger error on initial stream -> should reconnect automatically.
         gateway.latestWatchController(BigInt.one).addError(
-              const ClientErrorDto(
-                code: ClientErrorCodeDto.networkError,
-                message: 'transient disconnect',
-              ),
-            );
+          const ClientErrorDto(
+            code: ClientErrorCodeDto.networkError,
+            message: 'transient disconnect',
+          ),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 50));
         expect(gateway.watchSubscribeCounts[BigInt.one], 2);
 
-        // Close second stream cleanly (onDone) -> should also reconnect automatically.
         await gateway.latestWatchController(BigInt.one).close();
         await Future<void>.delayed(const Duration(milliseconds: 80));
         expect(gateway.watchSubscribeCounts[BigInt.one], 3);
 
-        // Emit a valid batch on the 3rd stream -> resets backoff and updates spaceEventSeq.
         final seqBefore = controller.spaceEventSeq;
         gateway.latestWatchController(BigInt.one).add(
-              WatchBatchDto(
-                events: [
-                  WatchEventDto(
-                    cursor: BigInt.one,
-                    kind: WatchEventKindDto.spaceChanged,
-                    detail: 'recovered',
-                  ),
-                ],
-                nextCursor: BigInt.one,
-                lagged: false,
+          WatchBatchDto(
+            events: [
+              WatchEventDto(
+                cursor: BigInt.one,
+                kind: WatchEventKindDto.spaceChanged,
+                detail: 'recovered',
               ),
-            );
+            ],
+            nextCursor: BigInt.one,
+            lagged: false,
+          ),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 30));
         expect(controller.spaceEventSeq, greaterThan(seqBefore));
 
@@ -674,19 +634,19 @@ void main() {
         controller.addListener(() => notifyCount++);
 
         gateway.latestWatchController(BigInt.two).add(
-              WatchBatchDto(
-                events: [
-                  WatchEventDto(
-                    cursor: BigInt.one,
-                    kind: WatchEventKindDto.domainSyncProgress,
-                    domainHex: 'dom_b',
-                    detail: 'tick',
-                  ),
-                ],
-                nextCursor: BigInt.one,
-                lagged: false,
+          WatchBatchDto(
+            events: [
+              WatchEventDto(
+                cursor: BigInt.one,
+                kind: WatchEventKindDto.domainSyncProgress,
+                domainHex: 'dom_b',
+                detail: 'tick',
               ),
-            );
+            ],
+            nextCursor: BigInt.one,
+            lagged: false,
+          ),
+        );
         await Future<void>.delayed(const Duration(milliseconds: 30));
 
         expect(notifyCount, 0);

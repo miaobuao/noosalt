@@ -1,0 +1,836 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
+
+import '../rust/api/dto.dart';
+import '../ui/theme/design_tokens.dart';
+
+const String noosaltFrameMime = 'application/x-noosalt-frame';
+
+typedef LocalOriginRpcHandler = Future<Object?> Function(
+  BigInt pid,
+  String method,
+  Map<String, dynamic> params,
+);
+
+typedef LocalOriginErrorEncoder =
+    ({String errorCode, String errorMessage}) Function(Object error);
+
+/// Encodes a binary RPC frame:
+/// [4B big-endian uint32 JSON metadata length][UTF-8 JSON header][raw payload bytes].
+Uint8List encodeNoosaltFrame(
+  Map<String, Object?> header,
+  Uint8List payload,
+) {
+  final headerBytes = utf8.encode(jsonEncode(header));
+  final out = Uint8List(4 + headerBytes.length + payload.length);
+  final bd = ByteData.sublistView(out);
+  bd.setUint32(0, headerBytes.length, Endian.big);
+  out.setRange(4, 4 + headerBytes.length, headerBytes);
+  out.setRange(4 + headerBytes.length, out.length, payload);
+  return out;
+}
+
+/// Decodes a binary RPC frame produced by [encodeNoosaltFrame] or `runtime.ts`.
+({Map<String, dynamic> header, Uint8List payload}) decodeNoosaltFrame(
+  Uint8List bytes,
+) {
+  if (bytes.length < 4) {
+    throw const FormatException('truncated noosalt binary frame');
+  }
+  final bd = ByteData.sublistView(bytes);
+  final metaLen = bd.getUint32(0, Endian.big);
+  if (4 + metaLen > bytes.length) {
+    throw const FormatException('invalid noosalt binary frame length');
+  }
+  final headerJson = utf8.decode(Uint8List.sublistView(bytes, 4, 4 + metaLen));
+  final decoded = jsonDecode(headerJson);
+  if (decoded is! Map<String, dynamic>) {
+    throw const FormatException('invalid noosalt binary frame header');
+  }
+  final payload = Uint8List.fromList(
+    Uint8List.sublistView(bytes, 4 + metaLen),
+  );
+  return (header: decoded, payload: payload);
+}
+
+String _mintRandom256BitHex() {
+  final rng = Random.secure();
+  final buf = StringBuffer();
+  for (var i = 0; i < 32; i++) {
+    buf.write(rng.nextInt(256).toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
+}
+
+bool _constantTimeEquals(String a, String b) {
+  if (a.length != b.length) return false;
+  var diff = 0;
+  for (var i = 0; i < a.length; i++) {
+    diff |= a.codeUnitAt(i) ^ b.codeUnitAt(i);
+  }
+  return diff == 0;
+}
+
+int? _findHeadCloseAfterOpen(String html, int openStart) {
+  String? quote;
+  for (var i = openStart + 1; i < html.length; i++) {
+    final ch = html[i];
+    if (quote != null) {
+      if (ch == quote) quote = null;
+      continue;
+    }
+    if (ch == '"' || ch == "'") {
+      quote = ch;
+    } else if (ch == '>') {
+      return i;
+    }
+  }
+  return null;
+}
+
+bool _isAsciiWs(int u) =>
+    u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0D || u == 0x0C;
+
+/// Inserts minimal `<head>` bootstrap tags (`/_noosalt/noosalt.js`,
+/// `/_noosalt/tokens.css`, optional `/_noosalt/ui.css`) without rewriting
+/// application scripts/styles/images. CSP is enforced authoritatively via HTTP.
+String _injectMinimalOriginHead(
+  String rawHtml, {
+  required bool includeUiKit,
+}) {
+  final bootstrap = StringBuffer()
+    ..write('<script src="/_noosalt/noosalt.js"></script>')
+    ..write(
+      '<link id="noosalt-tokens-link" rel="stylesheet" href="/_noosalt/tokens.css">',
+    );
+  if (includeUiKit) {
+    bootstrap.write('<link rel="stylesheet" href="/_noosalt/ui.css">');
+  }
+  final tags = bootstrap.toString();
+
+  final len = rawHtml.length;
+  var pos = 0;
+  var seenDoctype = false;
+  var seenHtml = false;
+  int? insertOffset;
+
+  while (pos < len) {
+    while (pos < len && _isAsciiWs(rawHtml.codeUnitAt(pos))) {
+      pos++;
+    }
+    if (pos >= len || rawHtml.codeUnitAt(pos) != 0x3C) break;
+    if (rawHtml.startsWith('<!--', pos)) {
+      final end = rawHtml.indexOf('-->', pos + 4);
+      if (end == -1) break;
+      pos = end + 3;
+      continue;
+    }
+    if (!seenDoctype && !seenHtml) {
+      if (RegExp(r'<!doctype\b', caseSensitive: false)
+              .matchAsPrefix(rawHtml, pos) !=
+          null) {
+        final end = _findHeadCloseAfterOpen(rawHtml, pos);
+        if (end == null) break;
+        seenDoctype = true;
+        pos = end + 1;
+        continue;
+      }
+    }
+    if (!seenHtml) {
+      if (RegExp(r'<html(?=\s|>|/)', caseSensitive: false)
+              .matchAsPrefix(rawHtml, pos) !=
+          null) {
+        final end = _findHeadCloseAfterOpen(rawHtml, pos);
+        if (end == null || rawHtml.codeUnitAt(end - 1) == 0x2F) break;
+        seenHtml = true;
+        pos = end + 1;
+        continue;
+      }
+    }
+    if (RegExp(r'<head(?=\s|>|/)', caseSensitive: false)
+            .matchAsPrefix(rawHtml, pos) !=
+        null) {
+      final end = _findHeadCloseAfterOpen(rawHtml, pos);
+      if (end != null && rawHtml.codeUnitAt(end - 1) != 0x2F) {
+        insertOffset = end + 1;
+      }
+    }
+    break;
+  }
+
+  if (insertOffset != null) {
+    return rawHtml.replaceRange(insertOffset, insertOffset, tags);
+  }
+  return '<!doctype html><html><head>$tags</head><body>$rawHtml</body></html>';
+}
+
+/// Per-process loopback origin server enforcing RFC 6454 origin isolation,
+/// authoritative HTTP CSP, single-use boot route, closure-scoped RPC token,
+/// raw binary framing, and authenticated WebSocket push events.
+class LocalOriginServer {
+  final BigInt pid;
+  final LaunchedProcessDto process;
+  final bool isDesktop;
+  final int? desktopPort;
+  final int port;
+  final String bootSecret;
+  final String rpcToken;
+  final HttpServer _v4Server;
+  final HttpServer? _v6Server;
+  final Uint8List _sdkJsBytes;
+  final Uint8List? _uiKitCssBytes;
+  final Map<String, Object?> Function() _sessionMetaBuilder;
+  final LocalOriginRpcHandler _onRpc;
+  final LocalOriginErrorEncoder _encodeError;
+
+  final Map<String, AppBundleFileDto> _filesByRelPath = {};
+  final Set<WebSocket> _authenticatedSockets = {};
+  final Set<WebSocket> _allSockets = {};
+  Map<String, String> _tokens;
+  bool _isDark;
+  bool _bootSecretConsumed = false;
+  bool _closed = false;
+
+  late final Set<String> _allowedHosts;
+  late final Set<String> _allowedOrigins;
+  late final String _cspHeaderValue;
+
+  LocalOriginServer._({
+    required this.pid,
+    required this.process,
+    required this.isDesktop,
+    required this.desktopPort,
+    required this.port,
+    required this.bootSecret,
+    required this.rpcToken,
+    required this._v4Server,
+    required this._v6Server,
+    required this._sdkJsBytes,
+    required this._uiKitCssBytes,
+    required this._tokens,
+    required this._isDark,
+    required this._sessionMetaBuilder,
+    required this._onRpc,
+    required this._encodeError,
+  }) {
+    _allowedHosts = <String>{
+      'localhost:$port',
+      '127.0.0.1:$port',
+      '[::1]:$port',
+    };
+    _allowedOrigins = <String>{
+      'http://localhost:$port',
+      'http://127.0.0.1:$port',
+      'http://[::1]:$port',
+    };
+    if (isDesktop) {
+      _cspHeaderValue =
+          "default-src 'self'; base-uri 'none'; form-action 'none'; "
+          "script-src 'self' 'wasm-unsafe-eval' blob:; "
+          "style-src 'self' 'unsafe-inline' blob:; "
+          "img-src 'self' data: blob:; "
+          "font-src 'self' data: blob:; "
+          "media-src 'self' data: blob:; "
+          "connect-src 'self' ws://localhost:$port; "
+          "frame-ancestors 'none'; "
+          "frame-src http://localhost:*;";
+    } else {
+      final ancestor = desktopPort != null
+          ? 'http://localhost:$desktopPort'
+          : "'none'";
+      _cspHeaderValue =
+          "default-src 'self'; base-uri 'none'; form-action 'none'; "
+          "script-src 'self' 'wasm-unsafe-eval' blob:; "
+          "style-src 'self' 'unsafe-inline' blob:; "
+          "img-src 'self' data: blob:; "
+          "font-src 'self' data: blob:; "
+          "media-src 'self' data: blob:; "
+          "connect-src 'self' ws://localhost:$port; "
+          "frame-ancestors $ancestor;";
+    }
+
+    final entryDir = _dirOf(_normalizeRel(process.entryPath));
+    for (final f in process.appFiles) {
+      final clean = _normalizeRel(f.path);
+      if (clean.isEmpty) continue;
+      _filesByRelPath[clean] = f;
+      if (entryDir.isNotEmpty && clean.startsWith('$entryDir/')) {
+        _filesByRelPath[clean.substring(entryDir.length + 1)] = f;
+      }
+    }
+
+    _v4Server.listen(_handleRequest, onError: (_) {});
+    _v6Server?.listen(_handleRequest, onError: (_) {});
+  }
+
+  static Future<LocalOriginServer> start({
+    required LaunchedProcessDto process,
+    required bool isDesktop,
+    int? desktopPort,
+    required Uint8List sdkJsBytes,
+    Uint8List? uiKitCssBytes,
+    required Map<String, String> tokens,
+    required bool isDark,
+    required Map<String, Object?> Function() sessionMetaBuilder,
+    required LocalOriginRpcHandler onRpc,
+    required LocalOriginErrorEncoder encodeError,
+  }) async {
+    final v4 = await HttpServer.bind(
+      InternetAddress.loopbackIPv4,
+      0,
+      shared: false,
+    );
+    final port = v4.port;
+    HttpServer? v6;
+    try {
+      v6 = await HttpServer.bind(
+        InternetAddress.loopbackIPv6,
+        port,
+        shared: false,
+      );
+    } catch (_) {
+      v6 = null;
+    }
+
+    return LocalOriginServer._(
+      pid: process.pid,
+      process: process,
+      isDesktop: isDesktop,
+      desktopPort: desktopPort,
+      port: port,
+      bootSecret: _mintRandom256BitHex(),
+      rpcToken: _mintRandom256BitHex(),
+      v4Server: v4,
+      v6Server: v6,
+      sdkJsBytes: sdkJsBytes,
+      uiKitCssBytes: uiKitCssBytes,
+      tokens: tokens,
+      isDark: isDark,
+      sessionMetaBuilder: sessionMetaBuilder,
+      onRpc: onRpc,
+      encodeError: encodeError,
+    );
+  }
+
+  String get origin => 'http://localhost:$port';
+
+  String get launchUrl => 'http://localhost:$port/s/$bootSecret/index.html';
+
+  String get cspHeaderValue => _cspHeaderValue;
+
+  bool get isClosed => _closed;
+
+  void updateTokens(Map<String, String> tokens, {required bool isDark}) {
+    _tokens = tokens;
+    _isDark = isDark;
+  }
+
+  void pushEvent(String eventName, Map<String, Object?> extra) {
+    if (_closed || _authenticatedSockets.isEmpty) return;
+    final payload = jsonEncode(<String, Object?>{
+      'event': eventName,
+      ...extra,
+    });
+    for (final ws in List<WebSocket>.of(_authenticatedSockets)) {
+      try {
+        ws.add(payload);
+      } catch (_) {
+        _authenticatedSockets.remove(ws);
+      }
+    }
+  }
+
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    final sockets = List<WebSocket>.of(_allSockets);
+    _authenticatedSockets.clear();
+    _allSockets.clear();
+    for (final ws in sockets) {
+      try {
+        await ws.close(WebSocketStatus.goingAway, 'process terminated');
+      } catch (_) {}
+    }
+    try {
+      await _v4Server.close(force: true);
+    } catch (_) {}
+    try {
+      await _v6Server?.close(force: true);
+    } catch (_) {}
+  }
+
+  static String _normalizeRel(String raw) {
+    var trimmed = raw.replaceFirst(RegExp(r'^/+'), '');
+    if (trimmed.startsWith('app/')) {
+      trimmed = trimmed.substring(4);
+    }
+    return trimmed;
+  }
+
+  static String _dirOf(String rel) {
+    final idx = rel.lastIndexOf('/');
+    return idx == -1 ? '' : rel.substring(0, idx);
+  }
+
+  void _applySecurityHeaders(HttpResponse res) {
+    res.headers.set('Content-Security-Policy', _cspHeaderValue);
+    res.headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+    res.headers.set('Referrer-Policy', 'no-referrer');
+    res.headers.set('Cache-Control', 'no-store');
+    res.headers.set('X-Content-Type-Options', 'nosniff');
+    res.headers.removeAll(HttpHeaders.setCookieHeader);
+  }
+
+  bool _isAllowedHost(HttpRequest req) {
+    final host = req.headers.value(HttpHeaders.hostHeader)?.trim().toLowerCase();
+    return host != null && _allowedHosts.contains(host);
+  }
+
+  bool _isAllowedOrigin(HttpRequest req) {
+    final originHeader = req.headers.value('origin')?.trim().toLowerCase();
+    return originHeader != null && _allowedOrigins.contains(originHeader);
+  }
+
+  Future<void> _sendStatus(
+    HttpResponse res,
+    int statusCode, [
+    String? body,
+  ]) async {
+    _applySecurityHeaders(res);
+    res.statusCode = statusCode;
+    if (body != null) {
+      res.headers.contentType = ContentType.text;
+      res.write(body);
+    }
+    await res.close();
+  }
+
+  Future<void> _handleRequest(HttpRequest req) async {
+    if (_closed) {
+      try {
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+      } catch (_) {}
+      return;
+    }
+
+    try {
+      if (!_isAllowedHost(req)) {
+        await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden host');
+        return;
+      }
+
+      final path = req.uri.path;
+
+      // Reject CORS preflight requests outright.
+      if (req.method == 'OPTIONS') {
+        await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+        return;
+      }
+
+      if (path == '/_noosalt/rpc') {
+        await _handleRpc(req);
+        return;
+      }
+
+      if (path == '/_noosalt/events') {
+        await _handleEventsWs(req);
+        return;
+      }
+
+      if (req.method != 'GET' && req.method != 'HEAD') {
+        await _sendStatus(
+          req.response,
+          HttpStatus.methodNotAllowed,
+          'method not allowed',
+        );
+        return;
+      }
+
+      if (path == '/_noosalt/noosalt.js') {
+        await _handleSdkBootstrap(req);
+        return;
+      }
+
+      if (path == '/_noosalt/tokens.css') {
+        _applySecurityHeaders(req.response);
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'text/css; charset=utf-8',
+        );
+        req.response.write(renderDesignTokensCss(_tokens, isDark: _isDark));
+        await req.response.close();
+        return;
+      }
+
+      if (path == '/_noosalt/ui.css') {
+        _applySecurityHeaders(req.response);
+        req.response.statusCode = HttpStatus.ok;
+        req.response.headers.set(
+          HttpHeaders.contentTypeHeader,
+          'text/css; charset=utf-8',
+        );
+        if (_uiKitCssBytes != null) {
+          req.response.add(_uiKitCssBytes);
+        }
+        await req.response.close();
+        return;
+      }
+
+      if (path.startsWith('/s/')) {
+        await _handleBootEntry(req, path);
+        return;
+      }
+
+      await _handleStaticAsset(req, path);
+    } catch (_) {
+      try {
+        await _sendStatus(
+          req.response,
+          HttpStatus.internalServerError,
+          'internal error',
+        );
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _handleBootEntry(HttpRequest req, String path) async {
+    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+    if (segments.length < 2 || segments[0] != 's') {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+      return;
+    }
+    final providedSecret = segments[1];
+    final validSuffix =
+        segments.length == 2 ||
+        (segments.length == 3 && segments[2] == 'index.html');
+    if (!validSuffix ||
+        _bootSecretConsumed ||
+        !_constantTimeEquals(providedSecret, bootSecret)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden');
+      return;
+    }
+    _bootSecretConsumed = true;
+    final html = _injectMinimalOriginHead(
+      process.entryHtml,
+      includeUiKit: process.uiKit && _uiKitCssBytes != null,
+    );
+    _applySecurityHeaders(req.response);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'text/html; charset=utf-8',
+    );
+    req.response.add(utf8.encode(html));
+    await req.response.close();
+  }
+
+  Future<void> _handleSdkBootstrap(HttpRequest req) async {
+    final bootConfig = <String, Object?>{
+      'rpcUrl': '/_noosalt/rpc',
+      'eventsUrl': 'ws://localhost:$port/_noosalt/events',
+      'rpcToken': rpcToken,
+      'meta': _sessionMetaBuilder(),
+    };
+    final sdkSource = utf8.decode(_sdkJsBytes, allowMalformed: true);
+    final wrapped =
+        '(function(__NOOSALT_BOOT__){\n$sdkSource\n})(${jsonEncode(bootConfig)});\n';
+    _applySecurityHeaders(req.response);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'text/javascript; charset=utf-8',
+    );
+    req.response.add(utf8.encode(wrapped));
+    await req.response.close();
+  }
+
+  Future<void> _handleStaticAsset(HttpRequest req, String path) async {
+    if (path.contains('..') || path.contains('\x00') || path.startsWith('/_noosalt/')) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'not found');
+      return;
+    }
+    final rel = path.replaceFirst(RegExp(r'^/+'), '');
+    final file = _filesByRelPath[rel];
+    if (file == null) {
+      await _sendStatus(req.response, HttpStatus.notFound, 'not found');
+      return;
+    }
+    _applySecurityHeaders(req.response);
+    req.response.statusCode = HttpStatus.ok;
+    req.response.headers.set(
+      HttpHeaders.contentTypeHeader,
+      file.mime.isNotEmpty ? file.mime : 'application/octet-stream',
+    );
+    req.response.add(file.bytes);
+    await req.response.close();
+  }
+
+  Future<void> _handleRpc(HttpRequest req) async {
+    if (req.method != 'POST') {
+      await _sendStatus(
+        req.response,
+        HttpStatus.methodNotAllowed,
+        'method not allowed',
+      );
+      return;
+    }
+    if (!_isAllowedOrigin(req)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
+      return;
+    }
+    final providedToken = req.headers.value('x-noosalt-token');
+    if (providedToken == null || !_constantTimeEquals(providedToken, rpcToken)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
+      return;
+    }
+
+    final bodyBuilder = BytesBuilder(copy: false);
+    await for (final chunk in req) {
+      bodyBuilder.add(chunk);
+    }
+    final rawBody = bodyBuilder.takeBytes();
+
+    final contentType =
+        (req.headers.value(HttpHeaders.contentTypeHeader) ?? '').toLowerCase();
+    final String method;
+    final Map<String, dynamic> params;
+
+    try {
+      if (contentType.startsWith(noosaltFrameMime)) {
+        final decoded = decodeNoosaltFrame(rawBody);
+        method = decoded.header['method']?.toString() ?? '';
+        final rawParams = decoded.header['params'];
+        params = rawParams is Map
+            ? Map<String, dynamic>.from(rawParams)
+            : <String, dynamic>{};
+        final binaryKey =
+            decoded.header['binaryKey']?.toString() ?? 'bytes';
+        params[binaryKey] = decoded.payload;
+      } else if (contentType.startsWith('application/json') ||
+          contentType.isEmpty) {
+        final decoded = jsonDecode(utf8.decode(rawBody));
+        if (decoded is! Map<String, dynamic>) {
+          throw const FormatException('RPC body must be a JSON object');
+        }
+        method = decoded['method']?.toString() ?? '';
+        final rawParams = decoded['params'];
+        params = rawParams is Map
+            ? Map<String, dynamic>.from(rawParams)
+            : <String, dynamic>{};
+      } else {
+        await _sendStatus(
+          req.response,
+          HttpStatus.unsupportedMediaType,
+          'unsupported content type',
+        );
+        return;
+      }
+    } catch (err) {
+      await _sendJsonRpcResponse(req.response, <String, Object?>{
+        'ok': false,
+        'errorCode': 'InvalidInput',
+        'errorMessage': err.toString(),
+      });
+      return;
+    }
+
+    try {
+      final result = await _onRpc(pid, method, params);
+      if (_closed) return;
+      await _sendRpcSuccess(req.response, method, result);
+    } catch (err) {
+      if (_closed) return;
+      final encoded = _encodeError(err);
+      await _sendJsonRpcResponse(req.response, <String, Object?>{
+        'ok': false,
+        'errorCode': encoded.errorCode,
+        'errorMessage': encoded.errorMessage,
+        'error': '${encoded.errorCode}: ${encoded.errorMessage}',
+      });
+    }
+  }
+
+  Future<void> _sendRpcSuccess(
+    HttpResponse res,
+    String method,
+    Object? result,
+  ) async {
+    // 1. Multi-file binary response (sys.pickFiles)
+    if (method == 'sys.pickFiles' && result is List) {
+      final fileMetas = <Map<String, Object?>>[];
+      final payloadBuilder = BytesBuilder(copy: false);
+      var offset = 0;
+      for (final item in result) {
+        if (item is Map) {
+          final name = item['name']?.toString() ?? '';
+          final rawBytes = item['bytes'];
+          final bytes = rawBytes is Uint8List
+              ? rawBytes
+              : (rawBytes is List<int>
+                    ? Uint8List.fromList(rawBytes)
+                    : Uint8List(0));
+          fileMetas.add(<String, Object?>{
+            'name': name,
+            'offset': offset,
+            'length': bytes.length,
+          });
+          payloadBuilder.add(bytes);
+          offset += bytes.length;
+        }
+      }
+      final frame = encodeNoosaltFrame(<String, Object?>{
+        'ok': true,
+        'binaryMode': 'files',
+        'files': fileMetas,
+      }, payloadBuilder.takeBytes());
+      _applySecurityHeaders(res);
+      res.statusCode = HttpStatus.ok;
+      res.headers.set(HttpHeaders.contentTypeHeader, noosaltFrameMime);
+      res.add(frame);
+      await res.close();
+      return;
+    }
+
+    // 2. Single-buffer binary field responses
+    // (vfs.read bytes, vfs.readRange data, shell.ptyOpen/ptyWrite output)
+    if (result is Map<String, Object?>) {
+      String? binaryKey;
+      Uint8List? binaryPayload;
+      for (final key in const ['bytes', 'data', 'output']) {
+        final v = result[key];
+        if (v is Uint8List) {
+          binaryKey = key;
+          binaryPayload = v;
+          break;
+        }
+      }
+      if (binaryKey != null && binaryPayload != null) {
+        final scalarResult = <String, Object?>{
+          for (final e in result.entries)
+            if (e.key != binaryKey) e.key: e.value,
+        };
+        final frame = encodeNoosaltFrame(<String, Object?>{
+          'ok': true,
+          'binaryMode': 'field',
+          'binaryKey': binaryKey,
+          'result': scalarResult,
+        }, binaryPayload);
+        _applySecurityHeaders(res);
+        res.statusCode = HttpStatus.ok;
+        res.headers.set(HttpHeaders.contentTypeHeader, noosaltFrameMime);
+        res.add(frame);
+        await res.close();
+        return;
+      }
+    }
+
+    // 3. Scalar JSON response
+    await _sendJsonRpcResponse(res, <String, Object?>{
+      'ok': true,
+      'result': result,
+    });
+  }
+
+  Future<void> _sendJsonRpcResponse(
+    HttpResponse res,
+    Map<String, Object?> payload,
+  ) async {
+    _applySecurityHeaders(res);
+    res.statusCode = HttpStatus.ok;
+    res.headers.set(
+      HttpHeaders.contentTypeHeader,
+      'application/json; charset=utf-8',
+    );
+    res.add(utf8.encode(jsonEncode(payload)));
+    await res.close();
+  }
+
+  Future<void> _handleEventsWs(HttpRequest req) async {
+    if (!_isAllowedOrigin(req)) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden origin');
+      return;
+    }
+    final headerToken = req.headers.value('x-noosalt-token');
+    final preAuthenticated =
+        headerToken != null && _constantTimeEquals(headerToken, rpcToken);
+    if (headerToken != null && !preAuthenticated) {
+      await _sendStatus(req.response, HttpStatus.forbidden, 'forbidden token');
+      return;
+    }
+    if (!WebSocketTransformer.isUpgradeRequest(req)) {
+      await _sendStatus(
+        req.response,
+        HttpStatus.badRequest,
+        'websocket upgrade required',
+      );
+      return;
+    }
+
+    _applySecurityHeaders(req.response);
+    final ws = await WebSocketTransformer.upgrade(req);
+    if (_closed) {
+      await ws.close(WebSocketStatus.goingAway, 'server closed');
+      return;
+    }
+    _allSockets.add(ws);
+    var authed = preAuthenticated;
+    if (authed) {
+      _authenticatedSockets.add(ws);
+    }
+
+    Timer? authTimer;
+    if (!authed) {
+      authTimer = Timer(const Duration(seconds: 5), () {
+        if (!authed) {
+          _allSockets.remove(ws);
+          unawaited(ws.close(4403, 'auth timeout'));
+        }
+      });
+    }
+
+    ws.listen(
+      (dynamic data) {
+        if (authed) return;
+        if (data is! String) {
+          authTimer?.cancel();
+          _allSockets.remove(ws);
+          unawaited(ws.close(4403, 'forbidden'));
+          return;
+        }
+        try {
+          final parsed = jsonDecode(data);
+          if (parsed is Map &&
+              parsed['type'] == 'auth' &&
+              parsed['token'] is String &&
+              _constantTimeEquals(parsed['token'] as String, rpcToken)) {
+            authed = true;
+            authTimer?.cancel();
+            if (!_closed) {
+              _authenticatedSockets.add(ws);
+            }
+            return;
+          }
+        } catch (_) {}
+        authTimer?.cancel();
+        _allSockets.remove(ws);
+        unawaited(ws.close(4403, 'forbidden'));
+      },
+      onDone: () {
+        authTimer?.cancel();
+        _authenticatedSockets.remove(ws);
+        _allSockets.remove(ws);
+      },
+      onError: (_) {
+        authTimer?.cancel();
+        _authenticatedSockets.remove(ws);
+        _allSockets.remove(ws);
+      },
+      cancelOnError: true,
+    );
+  }
+}

@@ -9,13 +9,76 @@ import type {
   ShellPtyOpenResult,
   ShellPtyPollResult,
   VfsReadChunk,
+  WmEvent,
 } from "./types.ts";
 import { collectTransferables } from "./transferables.ts";
 
+export const NOOSALT_FRAME_MIME = "application/x-noosalt-frame";
+
+export interface NativeBootConfig {
+  rpcUrl: string;
+  eventsUrl: string;
+  rpcToken: string;
+  meta: Partial<SessionMeta>;
+}
+
+declare const __NOOSALT_BOOT__: NativeBootConfig | undefined;
+declare const __NOOSALT_WEB_ATTACH_NONCE__: string | undefined;
+
+export interface RuntimeWebSocketLike {
+  onopen: ((ev: unknown) => void) | null;
+  onmessage: ((ev: { data: unknown }) => void) | null;
+  onclose: ((ev: unknown) => void) | null;
+  onerror: ((ev: unknown) => void) | null;
+  send(data: string): void;
+  close(): void;
+}
+
 export interface RuntimeHostEnv {
   globalTarget?: { noosalt?: NoosaltApi };
-  win?: Pick<Window, "addEventListener" | "removeEventListener" | "parent">;
+  win?: Pick<Window, "addEventListener" | "removeEventListener" | "parent"> & {
+    top?: Pick<Window, "postMessage"> | null;
+    history?: Pick<History, "replaceState">;
+  };
   doc?: Pick<Document, "documentElement" | "head" | "getElementById" | "createElement">;
+  nativeBoot?: NativeBootConfig;
+  webAttachNonce?: string;
+  fetchImpl?: typeof fetch;
+  webSocketFactory?: (url: string) => RuntimeWebSocketLike;
+  messageChannelFactory?: () => { port1: MessagePort; port2: MessagePort };
+}
+
+export function encodeBinaryRpcFrame(
+  header: Record<string, unknown>,
+  payload: Uint8Array,
+): Uint8Array {
+  const headerBytes = new TextEncoder().encode(JSON.stringify(header));
+  const out = new Uint8Array(4 + headerBytes.byteLength + payload.byteLength);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, headerBytes.byteLength, false);
+  out.set(headerBytes, 4);
+  out.set(payload, 4 + headerBytes.byteLength);
+  return out;
+}
+
+export function decodeBinaryRpcFrame(buf: ArrayBuffer): {
+  header: Record<string, unknown>;
+  payload: Uint8Array;
+} {
+  if (buf.byteLength < 4) {
+    throw new Error("truncated noosalt binary frame");
+  }
+  const view = new DataView(buf);
+  const metaLen = view.getUint32(0, false);
+  if (4 + metaLen > buf.byteLength) {
+    throw new Error("invalid noosalt binary frame metadata length");
+  }
+  const headerJson = new TextDecoder("utf-8").decode(
+    new Uint8Array(buf, 4, metaLen),
+  );
+  const header = JSON.parse(headerJson) as Record<string, unknown>;
+  const payload = new Uint8Array(buf, 4 + metaLen);
+  return { header, payload };
 }
 
 export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
@@ -24,9 +87,22 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     (globalThis as unknown as { noosalt?: NoosaltApi });
   if (g.noosalt) return g.noosalt;
 
-  const win = hostEnv?.win ?? window;
+  const win = (hostEnv?.win ?? window) as RuntimeHostEnv["win"] & {
+    addEventListener: Window["addEventListener"];
+    removeEventListener: Window["removeEventListener"];
+    parent: Window["parent"];
+  };
   const doc = hostEnv?.doc ?? document;
   const textEncoder = new TextEncoder();
+
+  const nativeBoot =
+    hostEnv?.nativeBoot ??
+    (typeof __NOOSALT_BOOT__ !== "undefined" ? __NOOSALT_BOOT__ : undefined);
+  const webAttachNonce =
+    hostEnv?.webAttachNonce ??
+    (typeof __NOOSALT_WEB_ATTACH_NONCE__ !== "undefined"
+      ? __NOOSALT_WEB_ATTACH_NONCE__
+      : undefined);
 
   class RuntimeNoosaltError extends Error {
     readonly code: NoosaltErrorCode;
@@ -57,7 +133,9 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   function normalizeContentBytes(content: Uint8Array | string): Uint8Array {
-    return typeof content === "string" ? textEncoder.encode(content) : toUint8Array(content);
+    return typeof content === "string"
+      ? textEncoder.encode(content)
+      : toUint8Array(content);
   }
 
   function stripCallOptions<T extends Record<string, unknown>>(
@@ -74,6 +152,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   }
 
   let hostPort: MessagePort | null = null;
+  let transportReady = false;
   let sessionMeta: SessionMeta = { abiVersion: 1 };
   let nextId = 1;
   const pending = new Map<
@@ -84,6 +163,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   const spaceChangeListeners = new Set<(msg: unknown) => void>();
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(msg: unknown) => void>();
+  const wmEventListeners = new Set<(ev: WmEvent) => void>();
   let readyResolve!: (meta: SessionMeta) => void;
   const readyPromise = new Promise<SessionMeta>((resolve) => {
     readyResolve = resolve;
@@ -178,45 +258,259 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     }
   }
 
-  function attachPort(port: MessagePort, meta: Partial<SessionMeta>): void {
-    if (hostPort !== null) return;
-    hostPort = port;
+  function handleHostEvent(msg: Record<string, unknown>): boolean {
+    if (msg.event === "host-update") {
+      const nextMeta = (msg.meta as Partial<SessionMeta>) || {};
+      if (nextMeta.env) {
+        sessionMeta.env = Object.assign({}, sessionMeta.env || {}, nextMeta.env);
+      }
+      if (nextMeta.tokens) {
+        sessionMeta.tokens = Object.assign(
+          {},
+          sessionMeta.tokens || {},
+          nextMeta.tokens,
+        );
+      }
+      if (Array.isArray(nextMeta.mounts)) {
+        sessionMeta.mounts = nextMeta.mounts;
+      }
+      applyDesignTokens(sessionMeta.tokens, sessionMeta.env);
+      notifyEnvListeners();
+      return true;
+    }
+    if (msg.event === "space-changed") {
+      notifySet(spaceChangeListeners, msg);
+      return true;
+    }
+    if (msg.event === "open-target") {
+      const tgt = (msg.target as OpenTarget) || null;
+      sessionMeta.launchTarget = tgt;
+      if (tgt) notifySet(openTargetListeners, tgt);
+      return true;
+    }
+    if (msg.event === "packages-changed") {
+      notifySet(packagesChangeListeners, msg);
+      return true;
+    }
+    if (msg.event === "wm-event") {
+      const ev = (msg.payload ?? msg) as WmEvent;
+      if (ev && typeof ev.kind === "string") {
+        notifySet(wmEventListeners, ev);
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function finalizeSessionInit(meta: Partial<SessionMeta>): void {
+    transportReady = true;
     sessionMeta = Object.assign({ abiVersion: 1 as const }, meta || {});
     applyDesignTokens(sessionMeta.tokens, sessionMeta.env);
+    readyResolve(sessionMeta);
+    notifyEnvListeners();
+    if (sessionMeta.launchTarget) {
+      notifySet(openTargetListeners, sessionMeta.launchTarget);
+    }
+  }
+
+  // ---- Transport 1: Native Per-Process Loopback HTTP/WS Direct Binary RPC ----
+  let nativeWs: RuntimeWebSocketLike | null = null;
+  let nativeDisposed = false;
+  let wsReconnectDelayMs = 250;
+
+  function connectNativeEvents(boot: NativeBootConfig): void {
+    if (nativeDisposed) return;
+    const factory =
+      hostEnv?.webSocketFactory ??
+      (typeof WebSocket !== "undefined"
+        ? (url: string) => new WebSocket(url) as unknown as RuntimeWebSocketLike
+        : null);
+    if (!factory) return;
+
+    let ws: RuntimeWebSocketLike;
+    try {
+      ws = factory(boot.eventsUrl);
+    } catch {
+      return;
+    }
+    nativeWs = ws;
+    ws.onopen = () => {
+      wsReconnectDelayMs = 250;
+      try {
+        ws.send(JSON.stringify({ type: "auth", token: boot.rpcToken }));
+      } catch {
+        // Ignore send errors on closing socket.
+      }
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data !== "string") return;
+      try {
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg && typeof msg === "object") {
+          handleHostEvent(msg);
+        }
+      } catch {
+        // Ignore malformed event payloads.
+      }
+    };
+    ws.onclose = () => {
+      if (nativeWs === ws) nativeWs = null;
+      if (nativeDisposed) return;
+      const delay = wsReconnectDelayMs;
+      wsReconnectDelayMs = Math.min(2000, wsReconnectDelayMs * 2);
+      setTimeout(() => connectNativeEvents(boot), delay);
+    };
+    ws.onerror = () => {
+      // Handled by onclose reconnect.
+    };
+  }
+
+  function extractRequestBinaryParam(
+    params: Record<string, unknown>,
+  ): { binaryKey: string; payload: Uint8Array; scalarParams: Record<string, unknown> } | null {
+    for (const key of ["bytes", "input", "data"]) {
+      const val = params[key];
+      if (val instanceof Uint8Array || ArrayBuffer.isView(val)) {
+        const scalarParams: Record<string, unknown> = {};
+        for (const k of Object.keys(params)) {
+          if (k !== key) scalarParams[k] = params[k];
+        }
+        return {
+          binaryKey: key,
+          payload: toUint8Array(val),
+          scalarParams,
+        };
+      }
+    }
+    return null;
+  }
+
+  async function callNative<T = unknown>(
+    boot: NativeBootConfig,
+    method: string,
+    params?: Record<string, unknown>,
+    extra?: Record<string, unknown>,
+    opts?: CallOptions,
+  ): Promise<T> {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+    }
+    const fetchFn = hostEnv?.fetchImpl ?? fetch;
+    const mergedParams = Object.assign({}, params || {});
+    const binaryPart = extractRequestBinaryParam(mergedParams);
+    const headers: Record<string, string> = {
+      "X-Noosalt-Token": boot.rpcToken,
+    };
+    let body: BodyInit;
+    if (binaryPart) {
+      headers["Content-Type"] = NOOSALT_FRAME_MIME;
+      const frame = encodeBinaryRpcFrame(
+        Object.assign(
+          {
+            method,
+            params: binaryPart.scalarParams,
+            binaryKey: binaryPart.binaryKey,
+          },
+          extra || {},
+        ),
+        binaryPart.payload,
+      );
+      body = frame.buffer.slice(
+        frame.byteOffset,
+        frame.byteOffset + frame.byteLength,
+      ) as ArrayBuffer;
+    } else {
+      headers["Content-Type"] = "application/json";
+      body = JSON.stringify(
+        Object.assign({ method, params: mergedParams }, extra || {}),
+      );
+    }
+
+    let response: Response;
+    try {
+      response = await fetchFn(boot.rpcUrl, {
+        method: "POST",
+        headers,
+        body,
+        signal,
+      });
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      }
+      throw new RuntimeNoosaltError(
+        "NetworkError",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+
+    const contentType = (response.headers.get("content-type") || "").toLowerCase();
+    if (!response.ok) {
+      if (response.status === 403) {
+        throw new RuntimeNoosaltError("PermissionDenied", "permission denied");
+      }
+      throw new RuntimeNoosaltError(
+        "Internal",
+        `rpc http error: ${response.status}`,
+      );
+    }
+
+    if (contentType.startsWith(NOOSALT_FRAME_MIME)) {
+      const buf = await response.arrayBuffer();
+      const { header, payload } = decodeBinaryRpcFrame(buf);
+      if (!header.ok) {
+        const rawCode =
+          typeof header.errorCode === "string" && header.errorCode
+            ? (header.errorCode as NoosaltErrorCode)
+            : "Internal";
+        const errMsg = String(header.errorMessage ?? header.error ?? "rpc error");
+        throw new RuntimeNoosaltError(rawCode, errMsg);
+      }
+      if (header.binaryMode === "files") {
+        const metaFiles = Array.isArray(header.files)
+          ? (header.files as Array<{ name: string; offset: number; length: number }>)
+          : [];
+        return metaFiles.map((f) => ({
+          name: f.name,
+          bytes: new Uint8Array(
+            payload.buffer,
+            payload.byteOffset + f.offset,
+            f.length,
+          ),
+        })) as unknown as T;
+      }
+      const binaryKey =
+        typeof header.binaryKey === "string" ? header.binaryKey : "bytes";
+      const baseResult =
+        header.result && typeof header.result === "object"
+          ? Object.assign({}, header.result as Record<string, unknown>)
+          : {};
+      baseResult[binaryKey] = payload;
+      return baseResult as unknown as T;
+    }
+
+    const json = (await response.json()) as Record<string, unknown>;
+    if (json.ok) {
+      return json.result as T;
+    }
+    const rawCode =
+      typeof json.errorCode === "string" && json.errorCode
+        ? (json.errorCode as NoosaltErrorCode)
+        : "Internal";
+    const errMsg = String(json.errorMessage ?? json.error ?? "rpc error");
+    throw new RuntimeNoosaltError(rawCode, errMsg);
+  }
+
+  // ---- Transport 2: Web MessagePort (Direct to window.top or parent) ----
+  function wirePort(port: MessagePort): void {
     port.onmessage = (ev: MessageEvent) => {
       const msg = ev.data as Record<string, unknown> | null;
       if (!msg) return;
-      if (msg.event === "host-update") {
-        const nextMeta = (msg.meta as Partial<SessionMeta>) || {};
-        if (nextMeta.env) {
-          sessionMeta.env = Object.assign({}, sessionMeta.env || {}, nextMeta.env);
-        }
-        if (nextMeta.tokens) {
-          sessionMeta.tokens = Object.assign(
-            {},
-            sessionMeta.tokens || {},
-            nextMeta.tokens,
-          );
-        }
-        if (Array.isArray(nextMeta.mounts)) {
-          sessionMeta.mounts = nextMeta.mounts;
-        }
-        applyDesignTokens(sessionMeta.tokens, sessionMeta.env);
-        notifyEnvListeners();
-        return;
-      }
-      if (msg.event === "space-changed") {
-        notifySet(spaceChangeListeners, msg);
-        return;
-      }
-      if (msg.event === "open-target") {
-        const tgt = (msg.target as OpenTarget) || null;
-        sessionMeta.launchTarget = tgt;
-        if (tgt) notifySet(openTargetListeners, tgt);
-        return;
-      }
-      if (msg.event === "packages-changed") {
-        notifySet(packagesChangeListeners, msg);
+      if (handleHostEvent(msg)) {
         return;
       }
       if (typeof msg.id !== "number") return;
@@ -236,27 +530,77 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       }
     };
     if (typeof port.start === "function") port.start();
-    readyResolve(sessionMeta);
-    notifyEnvListeners();
-    if (sessionMeta.launchTarget) {
-      notifySet(openTargetListeners, sessionMeta.launchTarget);
-    }
   }
 
-  function onInitMessage(ev: MessageEvent): void {
-    if (ev.source !== win.parent) return;
+  function attachPort(port: MessagePort, meta: Partial<SessionMeta>): void {
     if (hostPort !== null) return;
-    const data = (ev.data || {}) as { type?: string; meta?: Partial<SessionMeta> };
-    if (
-      (data.type === "noosalt:init" || data.type === "noosalt:desktop-init") &&
-      ev.ports &&
-      ev.ports[0]
-    ) {
-      win.removeEventListener("message", onInitMessage);
-      attachPort(ev.ports[0], data.meta || {});
-    }
+    hostPort = port;
+    wirePort(port);
+    finalizeSessionInit(meta);
   }
-  win.addEventListener("message", onInitMessage);
+
+  if (nativeBoot) {
+    try {
+      win.history?.replaceState(null, "", "/");
+    } catch {
+      // Ignore environments without history.replaceState.
+    }
+    win.addEventListener(
+      "pagehide",
+      () => {
+        nativeDisposed = true;
+        try {
+          nativeWs?.close();
+        } catch {
+          // Ignore close errors on unload.
+        }
+      },
+      { once: true },
+    );
+    finalizeSessionInit(nativeBoot.meta || {});
+    connectNativeEvents(nativeBoot);
+  } else if (webAttachNonce) {
+    const chFactory =
+      hostEnv?.messageChannelFactory ?? (() => new MessageChannel());
+    const ch = chFactory();
+    const topTarget = win.top ?? win.parent;
+    let initialized = false;
+    ch.port1.onmessage = (ev: MessageEvent) => {
+      const data = (ev.data || {}) as {
+        type?: string;
+        meta?: Partial<SessionMeta>;
+      };
+      if (initialized) return;
+      if (data.type === "noosalt:init") {
+        initialized = true;
+        attachPort(ch.port1, data.meta || {});
+      }
+    };
+    if (typeof ch.port1.start === "function") ch.port1.start();
+    topTarget?.postMessage(
+      { type: "noosalt:attach", attachNonce: webAttachNonce },
+      "*",
+      [ch.port2],
+    );
+  } else {
+    function onInitMessage(ev: MessageEvent): void {
+      if (ev.source !== win.parent) return;
+      if (hostPort !== null) return;
+      const data = (ev.data || {}) as {
+        type?: string;
+        meta?: Partial<SessionMeta>;
+      };
+      if (
+        (data.type === "noosalt:init" || data.type === "noosalt:desktop-init") &&
+        ev.ports &&
+        ev.ports[0]
+      ) {
+        win.removeEventListener("message", onInitMessage);
+        attachPort(ev.ports[0], data.meta || {});
+      }
+    }
+    win.addEventListener("message", onInitMessage);
+  }
 
   async function call<T = unknown>(
     method: string,
@@ -264,6 +608,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     extra?: Record<string, unknown>,
     opts?: CallOptions,
   ): Promise<T> {
+    if (nativeBoot) {
+      await readyPromise;
+      return callNative<T>(nativeBoot, method, params, extra, opts);
+    }
     const signal = opts?.signal;
     if (signal?.aborted) {
       throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
@@ -323,7 +671,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     onEnvChange: (fn) => {
       if (typeof fn !== "function") return () => {};
       envListeners.add(fn);
-      if (hostPort) {
+      if (transportReady) {
         try {
           fn({ ...sessionMeta, env: currentEnvCopy() });
         } catch {
@@ -341,7 +689,7 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     onOpenTarget: (fn) => {
       if (typeof fn !== "function") return () => {};
       openTargetListeners.add(fn);
-      if (hostPort && sessionMeta.launchTarget) {
+      if (transportReady && sessionMeta.launchTarget) {
         try {
           fn(sessionMeta.launchTarget);
         } catch {
@@ -392,7 +740,12 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         );
-        if (res && typeof res === "object" && "bytes" in res && res.bytes !== undefined) {
+        if (
+          res &&
+          typeof res === "object" &&
+          "bytes" in res &&
+          res.bytes !== undefined
+        ) {
           return toUint8Array(res.bytes);
         }
         return toUint8Array(res);
@@ -519,7 +872,10 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         );
         return (list || []).map((f) => ({
           name: f.name,
-          bytes: toUint8Array((f as unknown as { bytes?: unknown; base64?: string }).bytes ?? (f as unknown as { base64?: string }).base64),
+          bytes: toUint8Array(
+            (f as unknown as { bytes?: unknown; base64?: string }).bytes ??
+              (f as unknown as { base64?: string }).base64,
+          ),
         }));
       },
       launchTarget: () => sessionMeta.launchTarget || null,
@@ -545,12 +901,26 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       },
       list: (opts) => call("proc.list", {}, undefined, opts),
       kill: (pid, opts) => call("proc.kill", { pid }, undefined, opts),
-      proxy: <T = unknown>(
-        targetPid: number,
-        method: string,
-        params?: Record<string, unknown>,
-        opts?: CallOptions,
-      ) => call<T>(method, params, { proxyPid: targetPid }, opts),
+    },
+    wm: {
+      setActiveWindow: (pid, opts) =>
+        call("wm.setActiveWindow", { pid }, undefined, opts),
+      grantMount: (targetPid, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        return call(
+          "wm.grantMount",
+          Object.assign({ targetPid }, rest),
+          undefined,
+          callOpts,
+        );
+      },
+      onWindowEvent: (fn) => {
+        if (typeof fn !== "function") return () => {};
+        wmEventListeners.add(fn);
+        return () => wmEventListeners.delete(fn);
+      },
     },
     shell: {
       exec: (cwd, command, opts) =>

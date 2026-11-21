@@ -82,12 +82,6 @@ export interface UnitSummary {
   provides: string[];
 }
 
-export interface AppBundleFileWire {
-  path: string;
-  mime: string;
-  base64: string;
-}
-
 export interface OpenTarget {
   handleId: string;
   path: string;
@@ -136,11 +130,35 @@ export interface LaunchedProcess {
   builtIn: boolean;
   treeHashHex: string;
   entryPath: string;
-  entryHtml: string;
-  appFiles: AppBundleFileWire[];
   mounts: VfsMountInfo[];
   capabilities: string[];
+  launchUrl?: string | null;
+  attachNonce?: string | null;
 }
+
+export interface WmWindowOpenedEvent {
+  kind: "window-opened";
+  reusedExisting: boolean;
+  process: LaunchedProcess;
+  target: OpenTarget | null;
+}
+
+export interface WmTargetUpdatedEvent {
+  kind: "target-updated";
+  pid: number;
+  target: OpenTarget;
+}
+
+export interface WmMountsUpdatedEvent {
+  kind: "mounts-updated";
+  pid: number;
+  mounts: VfsMountInfo[];
+}
+
+export type WmEvent =
+  | WmWindowOpenedEvent
+  | WmTargetUpdatedEvent
+  | WmMountsUpdatedEvent;
 
 export interface ProcessSummary {
   pid: number;
@@ -214,9 +232,6 @@ export interface SysOpenResult {
   status: "opened" | "no_handler" | "cancelled";
   mime?: string | null;
   targetName?: string | null;
-  reusedExisting?: boolean;
-  process?: LaunchedProcess;
-  target?: OpenTarget;
 }
 
 export interface CrdtDocState {
@@ -465,12 +480,20 @@ export interface NoosaltApi {
     spawn: (appId: string, opts?: Record<string, unknown>) => Promise<LaunchedProcess>;
     list: (opts?: CallOptions) => Promise<ProcessSummary[]>;
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
-    proxy: <T = unknown>(
+  };
+  wm: {
+    setActiveWindow: (pid: number | null, opts?: CallOptions) => Promise<void>;
+    grantMount: (
       targetPid: number,
-      method: string,
-      params?: Record<string, unknown>,
-      opts?: CallOptions,
-    ) => Promise<T>;
+      opts?: {
+        mountPoint?: string;
+        spaceSubpath?: string;
+        writable?: boolean;
+        appName?: string;
+        signal?: AbortSignal;
+      },
+    ) => Promise<VfsMountInfo[]>;
+    onWindowEvent: (fn: (ev: WmEvent) => void) => () => void;
   };
   shell: {
     exec: (

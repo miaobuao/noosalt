@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
 add_executable(${BINARY_NAME}
   "main.cc"
   "my_application.cc"
+  "noosalt_webview_plugin.cc"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
 )
 
@@ -22,5 +23,11 @@ add_definitions(-DAPPLICATION_ID="${APPLICATION_ID}")
 # Add dependency libraries. Add any application-specific dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter)
 target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
+if(WEBKIT2GTK_FOUND)
+  target_compile_definitions(${BINARY_NAME} PRIVATE NOOSALT_HAS_WEBKIT2GTK=1)
+  target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::WEBKIT2GTK)
+else()
+  message(STATUS "webkit2gtk-4.1 not found; building noosalt_webview_plugin with headless fallback")
+endif()
 
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")

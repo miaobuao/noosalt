@@ -111,22 +111,68 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         position = const RelativeRect.fromLTRB(24, 24, 24, 24);
       }
     }
-    final action = await showMenu<_SpaceMenuAction>(
-      context: itemContext,
-      position: position,
-      items: [
-        if (canEditIcon)
+    widget.controller.rootModalDepth.value++;
+    final _SpaceMenuAction? action;
+    try {
+      action = await showMenu<_SpaceMenuAction>(
+        context: itemContext,
+        position: position,
+        items: [
+          if (canEditIcon)
+            PopupMenuItem<_SpaceMenuAction>(
+              key: ValueKey('space_set_icon_menu_${space.spaceHex}'),
+              value: _SpaceMenuAction.setIcon,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.image_outlined, size: 18),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      l10n.setSpaceIcon,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (canEditIcon && hasCustomIcon)
+            PopupMenuItem<_SpaceMenuAction>(
+              key: ValueKey('space_reset_icon_menu_${space.spaceHex}'),
+              value: _SpaceMenuAction.resetIcon,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(Icons.restart_alt_rounded, size: 18),
+                  const SizedBox(width: 10),
+                  Flexible(
+                    child: Text(
+                      l10n.resetSpaceIcon,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (canEditIcon) const PopupMenuDivider(),
           PopupMenuItem<_SpaceMenuAction>(
-            key: ValueKey('space_set_icon_menu_${space.spaceHex}'),
-            value: _SpaceMenuAction.setIcon,
+            key: ValueKey('space_safe_mode_menu_${space.spaceHex}'),
+            value: _SpaceMenuAction.toggleSafeMode,
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.image_outlined, size: 18),
+                Icon(
+                  isSafe
+                      ? Icons.shield_outlined
+                      : Icons.admin_panel_settings_outlined,
+                  size: 18,
+                ),
                 const SizedBox(width: 10),
                 Flexible(
                   child: Text(
-                    l10n.setSpaceIcon,
+                    isSafe ? l10n.exitSafeMode : l10n.openInSafeMode,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -134,51 +180,12 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
               ],
             ),
           ),
-        if (canEditIcon && hasCustomIcon)
-          PopupMenuItem<_SpaceMenuAction>(
-            key: ValueKey('space_reset_icon_menu_${space.spaceHex}'),
-            value: _SpaceMenuAction.resetIcon,
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(Icons.restart_alt_rounded, size: 18),
-                const SizedBox(width: 10),
-                Flexible(
-                  child: Text(
-                    l10n.resetSpaceIcon,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        if (canEditIcon) const PopupMenuDivider(),
-        PopupMenuItem<_SpaceMenuAction>(
-          key: ValueKey('space_safe_mode_menu_${space.spaceHex}'),
-          value: _SpaceMenuAction.toggleSafeMode,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Icon(
-                isSafe
-                    ? Icons.shield_outlined
-                    : Icons.admin_panel_settings_outlined,
-                size: 18,
-              ),
-              const SizedBox(width: 10),
-              Flexible(
-                child: Text(
-                  isSafe ? l10n.exitSafeMode : l10n.openInSafeMode,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ],
-    );
+        ],
+      );
+    } finally {
+      final depth = widget.controller.rootModalDepth.value;
+      widget.controller.rootModalDepth.value = depth > 0 ? depth - 1 : 0;
+    }
     if (action == null || !mounted) return;
     switch (action) {
       case _SpaceMenuAction.setIcon:

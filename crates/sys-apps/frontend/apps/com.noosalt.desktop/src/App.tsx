@@ -14,8 +14,7 @@ import {
   type LaunchedProcess,
   type OpenTarget,
   type PackageSummary,
-  type SysOpenResult,
-  type VfsMountInfo,
+  type WmEvent,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
 import { AppIcon } from "@noosalt/ui";
@@ -30,7 +29,6 @@ import {
 import {
   NoosaltAppElement,
   registerChildHostElement,
-  type SdkBundleAssets,
 } from "./rpc/childHost";
 import {
   clampWindowRect,
@@ -76,10 +74,14 @@ export function App() {
   }
 
   let windowsHostEl: HTMLDivElement | undefined;
-  let sdkAssets: SdkBundleAssets = { sdkJs: "", loaderJs: "", uiKitCss: "" };
   let spawning = false;
   let autoBootDone = false;
   let nextZ = 10;
+
+  function syncActiveWindow(pid: number | null) {
+    setActivePid(pid);
+    noosalt.wm.setActiveWindow(pid).catch(() => {});
+  }
 
   const effectiveLayout = createMemo<LayoutMode>(() =>
     isNarrow() ? "single" : layoutMode(),
@@ -88,12 +90,6 @@ export function App() {
   const activeWindow = createMemo(
     () => windows().find((w) => w.pid === activePid()) || null,
   );
-
-  const openAppIds = createMemo(() => {
-    const set = new Set<string>();
-    for (const w of windows()) set.add(w.appId);
-    return set;
-  });
 
   const nonMinimizedWindows = createMemo(() =>
     windows().filter((w) => !w.minimized()),
@@ -174,7 +170,7 @@ export function App() {
     }
     nextZ += 1;
     win.setZIndex(nextZ);
-    setActivePid(pid);
+    syncActiveWindow(pid);
     setRecentOrder((prev) => [pid, ...prev.filter((id) => id !== pid)]);
   }
 
@@ -194,7 +190,7 @@ export function App() {
       if (nextPid === null && remaining.length > 0) {
         nextPid = remaining[remaining.length - 1].pid;
       }
-      setActivePid(nextPid);
+      syncActiveWindow(nextPid);
     }
   }
 
@@ -215,7 +211,6 @@ export function App() {
     if (existing) {
       if (target) {
         existing.setTarget(target);
-        existing.el.pushOpenTarget(target);
       }
       focusWindow(existing.pid);
       return existing;
@@ -238,38 +233,35 @@ export function App() {
       nextZ,
     );
     setWindows((prev) => [...prev, win]);
-    el.mountProcess(launchResult, target || null, sdkAssets, {
-      getActivePid: () => activePid(),
-      onCommittedOpen: (res) => handleCommittedOpen(res),
-      onSaveAsTarget: (pid, nextTarget) => {
-        const targetWin = windows().find((w) => w.pid === pid);
-        targetWin?.setTarget(nextTarget);
-      },
-      onMountsUpdated: (pid, nextMounts) => {
-        const targetWin = windows().find((w) => w.pid === pid);
-        targetWin?.setLaunch((prev) => ({ ...prev, mounts: nextMounts }));
-      },
-    });
+    el.mountProcess(launchResult);
     focusWindow(win.pid);
     return win;
   }
 
-  function handleCommittedOpen(res: SysOpenResult) {
-    const proc = res.process;
-    if (!proc) return;
-    const target = res.target || null;
-    if (res.reusedExisting) {
-      const existing = windows().find((w) => w.pid === proc.pid);
-      if (existing) {
-        if (target) {
-          existing.setTarget(target);
-          existing.el.pushOpenTarget(target);
+  function handleWmEvent(ev: WmEvent) {
+    if (ev.kind === "window-opened") {
+      if (ev.reusedExisting) {
+        const existing = windows().find((w) => w.pid === ev.process.pid);
+        if (existing) {
+          if (ev.target) {
+            existing.setTarget(ev.target);
+          }
+          focusWindow(existing.pid);
+          return;
         }
-        focusWindow(existing.pid);
-        return;
       }
+      createWindow(ev.process, ev.target || null);
+      return;
     }
-    createWindow(proc, target);
+    if (ev.kind === "target-updated") {
+      const targetWin = windows().find((w) => w.pid === ev.pid);
+      targetWin?.setTarget(ev.target);
+      return;
+    }
+    if (ev.kind === "mounts-updated") {
+      const targetWin = windows().find((w) => w.pid === ev.pid);
+      targetWin?.setLaunch((prev) => ({ ...prev, mounts: ev.mounts }));
+    }
   }
 
   async function closeWindow(pid: number) {
@@ -299,7 +291,7 @@ export function App() {
     if (activePid() === pid) {
       const nonMin = nextList.filter((w) => !w.minimized());
       const next = nonMin[Math.min(idx, nonMin.length - 1)] || nonMin[0] || null;
-      setActivePid(next ? next.pid : null);
+      syncActiveWindow(next ? next.pid : null);
     }
   }
 
@@ -323,7 +315,7 @@ export function App() {
       setRecentOrder((prev) => prev.filter((id) => !goneSet.has(id)));
       if (activePid() !== null && !kept.some((w) => w.pid === activePid())) {
         const next = kept.find((w) => !w.minimized()) || null;
-        setActivePid(next ? next.pid : null);
+        syncActiveWindow(next ? next.pid : null);
       }
     } catch {
       // Ignore transient poll errors.
@@ -372,19 +364,14 @@ export function App() {
     const win = activeWindow();
     if (!win) return;
     try {
-      const updatedMounts = await noosalt.proc.proxy<VfsMountInfo[]>(
-        win.pid,
-        "sys.requestMount",
-        {
-          appName: displayAppName(win.launch(), dict()),
-          mountPoint: "/space/shared",
-          spaceSubpath: "/",
-          writable: true,
-        },
-      );
+      const updatedMounts = await noosalt.wm.grantMount(win.pid, {
+        appName: displayAppName(win.launch(), dict()),
+        mountPoint: "/space/shared",
+        spaceSubpath: "/",
+        writable: true,
+      });
       if (updatedMounts) {
         win.setLaunch((prev) => ({ ...prev, mounts: updatedMounts }));
-        win.el.pushHostUpdate({ mounts: updatedMounts });
       }
     } catch {
       // Cancelled or denied.
@@ -428,41 +415,21 @@ export function App() {
     const onMedia = (ev: MediaQueryListEvent) => setIsNarrow(ev.matches);
     mq.addEventListener("change", onMedia);
 
-    const offEnv = noosalt.onEnvChange(() => {
-      const meta = { env: noosalt.env(), tokens: noosalt.tokens() };
-      for (const w of windows()) {
-        w.el.pushHostUpdate(meta);
-      }
-    });
-    const offSpace = noosalt.onSpaceChange((msg) => {
-      for (const w of windows()) {
-        w.el.pushSpaceChange(msg);
-      }
-    });
-    const offPkg = noosalt.onPackagesChange((msg) => {
+    const offPkg = noosalt.onPackagesChange(() => {
       refreshPackages().catch(() => {});
-      for (const w of windows()) {
-        w.el.pushPackagesChange(msg);
-      }
+    });
+    const offWm = noosalt.wm.onWindowEvent((ev) => {
+      handleWmEvent(ev);
     });
     onCleanup(() => {
       mq.removeEventListener("change", onMedia);
-      offEnv();
-      offSpace();
       offPkg();
+      offWm();
       prefsSaver.dispose();
     });
 
     noosalt.ready().then(async () => {
-      const [[sdkJs, loaderJs, uiKitCss], prefs] = await Promise.all([
-        Promise.all([
-          noosalt.vfs.readText("/sys/sdk/noosalt.js"),
-          noosalt.vfs.readText("/sys/sdk/loader.js"),
-          noosalt.vfs.readText("/sys/sdk/ui.css"),
-        ]),
-        loadDesktopPrefs(),
-      ]);
-      sdkAssets = { sdkJs, loaderJs, uiKitCss };
+      const prefs = await loadDesktopPrefs();
       setLayoutMode(prefs.layoutMode);
       setSplitRatio(prefs.splitRatio);
       setUnpinnedAppIds(prefs.unpinnedAppIds);
@@ -495,7 +462,7 @@ export function App() {
     if (effectiveLayout() === "single" && windows().length > 0) {
       const vis = nonMinimizedWindows();
       if (vis.length > 0 && !vis.some((w) => w.pid === activePid())) {
-        setActivePid(vis[vis.length - 1].pid);
+        syncActiveWindow(vis[vis.length - 1].pid);
       }
     }
   });
