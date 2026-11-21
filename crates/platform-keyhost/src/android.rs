@@ -9,9 +9,10 @@ use jni::JNIEnv;
 use jni::JavaVM;
 use jni::errors::Error as JniError;
 use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
-use local_repository::WriterLock;
-use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-use protocol_crypto::{EntropySource, LocalStoreKey};
+use local_repository::{RepositoryError, WriterLock};
+use protocol_crypto::{
+    EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey, StoreKeyHost,
+};
 use protocol_types::LocalStoreId;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, RenameFlags, openat, renameat_with, statat, unlinkat,
@@ -514,11 +515,11 @@ fn unavailable(_: impl std::fmt::Display) -> KeyHostError {
     KeyHostError::Unavailable
 }
 
-fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
+fn map_writer_error(error: RepositoryError) -> KeyHostError {
     match error {
-        replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-        replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-        replica_kernel::repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
+        RepositoryError::Busy => KeyHostError::Busy,
+        RepositoryError::Corrupt => KeyHostError::InvalidKey,
+        RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
         _ => KeyHostError::Unavailable,
     }
 }

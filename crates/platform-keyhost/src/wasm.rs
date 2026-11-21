@@ -13,8 +13,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Poll, Waker};
 
 use js_sys::{Array, ArrayBuffer, Function, Object, Reflect, Uint8Array};
-use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-use protocol_crypto::{EntropySource, LocalStoreKey};
+use protocol_crypto::{
+    EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey, StoreKeyHost,
+};
 use protocol_types::LocalStoreId;
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
 use wasm_bindgen_futures::JsFuture;

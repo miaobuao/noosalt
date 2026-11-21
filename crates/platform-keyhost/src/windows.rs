@@ -3,9 +3,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use local_repository::WriterLock;
-use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-use protocol_crypto::{EntropySource, LocalStoreKey};
+use local_repository::{RepositoryError, WriterLock};
+use protocol_crypto::{
+    EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey, StoreKeyHost,
+};
 use protocol_types::LocalStoreId;
 use windows_sys::Win32::Foundation::{
     CRYPT_E_BAD_MSG, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED, ERROR_FILE_EXISTS,
@@ -416,11 +417,11 @@ fn read_blob(path: &Path) -> Result<Option<Vec<u8>>, KeyHostError> {
     Ok(Some(bytes))
 }
 
-fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
+fn map_writer_error(error: RepositoryError) -> KeyHostError {
     match error {
-        replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-        replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-        replica_kernel::repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
+        RepositoryError::Busy => KeyHostError::Busy,
+        RepositoryError::Corrupt => KeyHostError::InvalidKey,
+        RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
         _ => KeyHostError::Unavailable,
     }
 }

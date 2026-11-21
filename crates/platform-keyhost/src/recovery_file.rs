@@ -1,11 +1,11 @@
 fn map_writer_error(
-    error: replica_kernel::repository::RepositoryError,
-) -> peer_workflows::RecoveryMaterialError {
-    use peer_workflows::RecoveryMaterialError as Error;
+    error: local_repository::RepositoryError,
+) -> identity_root::RecoveryMaterialError {
+    use identity_root::RecoveryMaterialError as Error;
     match error {
-        replica_kernel::repository::RepositoryError::Busy => Error::Busy,
-        replica_kernel::repository::RepositoryError::Corrupt => Error::InvalidMaterial,
-        replica_kernel::repository::RepositoryError::OutcomeUnknown => Error::OutcomeUnknown,
+        local_repository::RepositoryError::Busy => Error::Busy,
+        local_repository::RepositoryError::Corrupt => Error::InvalidMaterial,
+        local_repository::RepositoryError::OutcomeUnknown => Error::OutcomeUnknown,
         _ => Error::Unavailable,
     }
 }
@@ -13,8 +13,8 @@ fn map_writer_error(
 #[cfg(test)]
 mod writer_error_tests {
     use super::map_writer_error;
-    use peer_workflows::RecoveryMaterialError as Error;
-    use replica_kernel::repository::RepositoryError;
+    use identity_root::RecoveryMaterialError as Error;
+    use local_repository::RepositoryError;
 
     #[test]
     fn writer_error_mapping_preserves_outcome_unknown() {
@@ -43,13 +43,12 @@ mod unix_host {
     use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
 
-    use identity_root::{RecoveryCard, RecoveryCardBytes};
-    use local_repository::WriterLock;
-    use peer_workflows::{
-        KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError as Error, RecoveryMaterialHost,
-        RecoveryMaterialReceipt, RecoverySetupRequest,
+    use identity_root::{
+        RecoveryCard, RecoveryCardBytes, RecoveryMaterial, RecoveryMaterialError as Error,
+        RecoveryMaterialHost, RecoveryMaterialReceipt, RecoverySetupRequest,
     };
-    use protocol_crypto::EntropySource;
+    use local_repository::WriterLock;
+    use protocol_crypto::{EntropySource, KeyHostInteraction};
     use protocol_types::RecoveryTargetId;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
     use zeroize::Zeroizing;
@@ -458,14 +457,12 @@ mod unix_host {
 }
 
 #[cfg(all(test, target_os = "linux"))]
-use identity_root::RecoveryCard;
-#[cfg(all(test, target_os = "linux"))]
-use peer_workflows::{
-    KeyHostInteraction, RecoveryMaterialError as Error, RecoveryMaterialHost,
-    RecoveryMaterialReceipt, RecoverySetupRequest,
+use identity_root::{
+    RecoveryCard, RecoveryMaterialError as Error, RecoveryMaterialHost, RecoveryMaterialReceipt,
+    RecoverySetupRequest,
 };
 #[cfg(all(test, target_os = "linux"))]
-use protocol_crypto::EntropySource;
+use protocol_crypto::{EntropySource, KeyHostInteraction};
 #[cfg(all(test, target_os = "linux"))]
 use protocol_types::RecoveryTargetId;
 #[cfg(all(test, target_os = "linux"))]
@@ -486,13 +483,12 @@ mod windows_host {
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
 
-    use identity_root::RecoveryCard;
-    use local_repository::WriterLock;
-    use peer_workflows::{
-        KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError as Error, RecoveryMaterialHost,
+    use identity_root::{
+        RecoveryCard, RecoveryMaterial, RecoveryMaterialError as Error, RecoveryMaterialHost,
         RecoveryMaterialReceipt, RecoverySetupRequest,
     };
-    use protocol_crypto::EntropySource;
+    use local_repository::WriterLock;
+    use protocol_crypto::{EntropySource, KeyHostInteraction};
     use protocol_types::RecoveryTargetId;
     use zeroize::Zeroizing;
 

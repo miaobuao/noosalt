@@ -7,6 +7,7 @@ mod device;
 mod error;
 mod hpke;
 mod index;
+mod keyhost;
 mod local;
 mod metadata;
 mod object;
@@ -32,6 +33,9 @@ pub use hpke::{
     seal_history_key_envelope, seal_index_envelope, seal_key_envelope, seal_recovery_key_envelope,
 };
 pub use index::{ChunkFingerprint, DomainIndexKey};
+pub use keyhost::{
+    KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
+};
 pub use local::{LocalStoreKey, open_local_record, seal_local_record};
 pub use metadata::{
     open_fact_metadata, open_signed_fact_metadata, seal_fact_metadata, sign_fact_envelope,

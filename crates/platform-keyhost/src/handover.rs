@@ -1,11 +1,10 @@
 use zeroize::Zeroizing;
 
-use identity_root::RecoveryCard;
-use peer_workflows::{
-    KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError as Error, RecoveryMaterialHost,
+use identity_root::{
+    RecoveryCard, RecoveryMaterial, RecoveryMaterialError as Error, RecoveryMaterialHost,
     RecoveryMaterialReceipt, RecoverySetupRequest,
 };
-use protocol_crypto::{EntropySource, RecoveryMaterialBinding};
+use protocol_crypto::{EntropySource, KeyHostInteraction, RecoveryMaterialBinding};
 use protocol_types::{IdentityProfileId, OperationId, RecoveryCardId, RecoveryTargetId};
 
 const HANDOVER_TARGET_DOMAIN: &[u8] = b"resource-approved-recovery-handover-target-v1";

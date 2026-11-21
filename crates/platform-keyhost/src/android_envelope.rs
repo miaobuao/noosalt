@@ -1,4 +1,4 @@
-use peer_workflows::KeyHostError;
+use protocol_crypto::KeyHostError;
 use protocol_types::LocalStoreId;
 
 pub(crate) const MAX_SEALED_BLOB_LEN: usize = 4096;

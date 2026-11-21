@@ -1,5 +1,4 @@
-use peer_workflows::KeyHostError;
-use protocol_crypto::LocalStoreKey;
+use protocol_crypto::{KeyHostError, LocalStoreKey};
 use protocol_types::LocalStoreId;
 use protocol_types::codec::{Decoder, Encoder, SchemaVersion, WireValue};
 use zeroize::Zeroizing;
@@ -38,11 +37,11 @@ pub(crate) fn same(first: &LocalStoreKey, second: &LocalStoreKey) -> bool {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
+pub(crate) fn map_writer_error(error: local_repository::RepositoryError) -> KeyHostError {
     match error {
-        replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-        replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-        replica_kernel::repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
+        local_repository::RepositoryError::Busy => KeyHostError::Busy,
+        local_repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
+        local_repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
         _ => KeyHostError::Unavailable,
     }
 }
@@ -78,7 +77,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn writer_error_mapping_preserves_outcome_unknown() {
-        use replica_kernel::repository::RepositoryError;
+        use local_repository::RepositoryError;
         assert_eq!(map_writer_error(RepositoryError::Busy), KeyHostError::Busy);
         assert_eq!(
             map_writer_error(RepositoryError::Corrupt),

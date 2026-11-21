@@ -7,8 +7,10 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use local_repository::WriterLock;
-    use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-    use protocol_crypto::{EntropySource, LocalStoreKey};
+    use protocol_crypto::{
+        EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey,
+        StoreKeyHost,
+    };
     use protocol_types::LocalStoreId;
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
     use zeroize::Zeroizing;
@@ -450,8 +452,10 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     use local_repository::WriterLock;
-    use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-    use protocol_crypto::{EntropySource, LocalStoreKey};
+    use protocol_crypto::{
+        EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey,
+        StoreKeyHost,
+    };
     use protocol_types::LocalStoreId;
     use zeroize::Zeroizing;
 

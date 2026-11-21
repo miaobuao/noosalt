@@ -3,6 +3,7 @@
 mod encrypted_card;
 mod recovery;
 mod recovery_card;
+mod recovery_target;
 
 pub use encrypted_card::{
     Argon2idParams, ENCRYPTED_CARD_ARMOR_PREFIX, EncryptedRecoveryCard,
@@ -12,3 +13,7 @@ pub use encrypted_card::{
 pub use protocol_crypto::{EntropySource, EntropyUnavailable};
 pub use recovery::{IdentityError, RecoveryPhrase, RecoveryWords};
 pub use recovery_card::{RecoveryCard, RecoveryCardBytes};
+pub use recovery_target::{
+    RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost, RecoveryMaterialReceipt,
+    RecoverySetupRequest,
+};

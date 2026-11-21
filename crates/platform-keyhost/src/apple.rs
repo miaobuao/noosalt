@@ -9,9 +9,10 @@ use core_foundation::string::CFString;
 use core_foundation_sys::base::{CFGetTypeID, CFRelease, CFTypeRef};
 use core_foundation_sys::data::CFDataRef;
 use core_foundation_sys::string::CFStringRef;
-use local_repository::WriterLock;
-use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-use protocol_crypto::{EntropySource, LocalStoreKey};
+use local_repository::{RepositoryError, WriterLock};
+use protocol_crypto::{
+    EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey, StoreKeyHost,
+};
 use protocol_types::LocalStoreId;
 use security_framework_sys::access_control::kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
 use security_framework_sys::item::{
@@ -296,11 +297,11 @@ fn map_keychain_error(code: i32) -> KeyHostError {
     }
 }
 
-fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
+fn map_writer_error(error: RepositoryError) -> KeyHostError {
     match error {
-        replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-        replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-        replica_kernel::repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
+        RepositoryError::Busy => KeyHostError::Busy,
+        RepositoryError::Corrupt => KeyHostError::InvalidKey,
+        RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
         _ => KeyHostError::Unavailable,
     }
 }

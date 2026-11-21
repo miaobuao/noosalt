@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
-use peer_workflows::{KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost};
-use protocol_crypto::{EntropySource, LocalStoreKey};
+use protocol_crypto::{
+    EntropySource, KeyHostError, KeyHostInteraction, LocalStoreKey, ProtectedStoreKey, StoreKeyHost,
+};
 use protocol_types::LocalStoreId;
 use secret_service::blocking::{Collection, Item, SecretService};
 use secret_service::{EncryptionType, Error};

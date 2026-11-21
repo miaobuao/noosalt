@@ -7,13 +7,15 @@ license.workspace = true
 
 [dependencies]
 hex.workspace = true
-replica-kernel.workspace = true
-peer-workflows.workspace = true
 protocol-crypto.workspace = true
 protocol-types.workspace = true
 identity-root.workspace = true
 zeroize.workspace = true
 blake3.workspace = true
+
+[dev-dependencies]
+peer-workflows.workspace = true
+replica-kernel.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 local-repository.workspace = true
