@@ -135,6 +135,8 @@ run = [
   "node verification/signed-grants/check.mjs",
   "node verification/gossip-rotation/check.mjs",
   "node verification/key-distribution/check.mjs",
+  "node verification/process-manager/check.mjs",
+  "node verification/web-storage/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -163,4 +165,6 @@ run = [
   "node verification/signed-grants/check.mjs --mutations",
   "node verification/gossip-rotation/check.mjs --mutations",
   "node verification/key-distribution/check.mjs --mutations",
+  "node verification/process-manager/check.mjs --mutations",
+  "node verification/web-storage/check.mjs --mutations",
 ]
