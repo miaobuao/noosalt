@@ -22,21 +22,10 @@ class AppLocalizationsEn extends AppLocalizations {
   String get joinSpace => 'Join Space';
 
   @override
-  String get membersAndInvite => 'Members & Invite';
-
-  @override
   String get createIdentity => 'Create Identity';
 
   @override
   String get pairDevice => 'Pair Device';
-
-  @override
-  String get pairing => 'Pairing';
-
-  @override
-  String pairingWithCount(int count) {
-    return 'Pairing ($count)';
-  }
 
   @override
   String get offerCode => 'Pairing Offer';
@@ -52,9 +41,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get optionalUserHexPlaceholder => 'Specific member ID (optional)';
-
-  @override
-  String get pendingRequests => 'Pending';
 
   @override
   String get approve => 'Approve';
@@ -90,9 +76,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get syncNow => 'Sync';
 
   @override
-  String get locked => 'Locked';
-
-  @override
   String get awaitingApproval => 'Awaiting Approval';
 
   @override
@@ -103,11 +86,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get ceremonyIdLabel => 'Pairing ID';
-
-  @override
-  String awaitingApprovalFor(String code) {
-    return 'Awaiting Approval · $code';
-  }
 
   @override
   String get pairingRejectedStatus => 'Pairing was rejected';
@@ -153,13 +131,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryFileSaved => 'Saved';
-
-  @override
-  String get remoteFileUpdated => 'A newer synced version is available.';
-
-  @override
-  String get remoteFileRemoved =>
-      'This file was removed remotely. Your unsaved edits are preserved.';
 
   @override
   String get reload => 'Reload';
@@ -238,24 +209,10 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String parentsCount(int count) {
-    String _temp0 = intl.Intl.pluralLogic(
-      count,
-      locale: localeName,
-      other: '$count parents',
-      one: '1 parent',
-    );
-    return '$_temp0';
-  }
-
-  @override
   String get noSpaces => 'No Spaces';
 
   @override
   String get emptyFolder => 'Empty';
-
-  @override
-  String get selectFile => 'No Selection';
 
   @override
   String get noHistoryYet => 'No history';
@@ -266,19 +223,7 @@ class AppLocalizationsEn extends AppLocalizations {
   }
 
   @override
-  String get dropFilesHere => 'Drop to upload';
-
-  @override
-  String get back => 'Back';
-
-  @override
-  String get inspector => 'Editor';
-
-  @override
   String get preview => 'Preview';
-
-  @override
-  String get emptyFile => 'Empty document';
 
   @override
   String get bundleReady => 'Invitation Code';
@@ -336,29 +281,6 @@ class AppLocalizationsEn extends AppLocalizations {
   @override
   String get rejectPairingBody =>
       'This pairing request will be permanently rejected.';
-
-  @override
-  String overwriteFileTitle(String name) {
-    return 'Replace \"$name\"?';
-  }
-
-  @override
-  String get overwriteFileBody =>
-      'A file with this name already exists in this folder.';
-
-  @override
-  String get discardChangesTitle => 'Discard unsaved changes?';
-
-  @override
-  String discardChangesBody(String name) {
-    return 'Your edits to \"$name\" have not been saved.';
-  }
-
-  @override
-  String get discard => 'Discard';
-
-  @override
-  String get replace => 'Replace';
 
   @override
   String get editorPlaceholder => 'Start writing…';
@@ -504,9 +426,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get capSysSaveAs => 'Save files via system chooser';
 
   @override
-  String get capPrefsManage => 'Manage default app associations';
-
-  @override
   String get capHostPickFiles => 'Import files from this device';
 
   @override
@@ -517,10 +436,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get useBuiltInDesktop => 'Use Built-in Desktop';
-
-  @override
-  String get overridesBuiltInNotice =>
-      'Replaces the built-in version of this app for this Space.';
 
   @override
   String get writableMount => 'Read & Write';
@@ -598,23 +513,9 @@ class AppLocalizationsEn extends AppLocalizations {
   String get youLabel => 'You';
 
   @override
-  String get latestVersion => 'Latest';
-
-  @override
   String versionNumber(int number) {
     return 'v$number';
   }
-
-  @override
-  String mergedBranches(int count) {
-    return 'Merged ($count)';
-  }
-
-  @override
-  String get unsavedLabel => 'Unsaved';
-
-  @override
-  String get restrictRecipientLabel => 'Restrict to specific member';
 
   @override
   String get appNameFiles => 'Files';
@@ -701,9 +602,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get uninstallAction => 'Uninstall';
-
-  @override
-  String get restoreBuiltInAction => 'Restore Built-in';
 
   @override
   String get resetAction => 'Reset';
@@ -851,9 +749,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get noDevices => 'No devices recorded';
 
   @override
-  String get joiningSpaceTitle => 'Joining space…';
-
-  @override
   String get joiningSpaceWaitingHost => 'Waiting for host approval…';
 
   @override
@@ -878,9 +773,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get collapseSidebar => 'Collapse sidebar';
-
-  @override
-  String get myIdentityTitle => 'Your Identity';
 
   @override
   String get joiningSpaceApplying => 'Applying…';
@@ -1049,14 +941,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get switchToExistingAccount => 'Switch to this account';
 
   @override
-  String get accountBusyNotice =>
-      'This account is already open in another window.';
-
-  @override
   String get copyIdentityId => 'Copy identity ID';
-
-  @override
-  String get backToAccounts => 'Back to accounts';
 
   @override
   String get appNameTerminal => 'Terminal';
@@ -1173,9 +1058,6 @@ class AppLocalizationsEn extends AppLocalizations {
   String get unnamedAccount => 'Unnamed account';
 
   @override
-  String get accountProfileLabel => 'Profile';
-
-  @override
   String get identityIdLabel => 'Identity ID';
 
   @override
@@ -1197,9 +1079,6 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get listeningAddressesLabel => 'Listening addresses';
-
-  @override
-  String get dangerZoneLabel => 'Danger zone';
 
   @override
   String get aboutClientSummary =>

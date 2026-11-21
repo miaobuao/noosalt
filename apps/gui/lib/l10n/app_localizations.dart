@@ -122,12 +122,6 @@ abstract class AppLocalizations {
   /// **'Join Space'**
   String get joinSpace;
 
-  /// No description provided for @membersAndInvite.
-  ///
-  /// In en, this message translates to:
-  /// **'Members & Invite'**
-  String get membersAndInvite;
-
   /// No description provided for @createIdentity.
   ///
   /// In en, this message translates to:
@@ -139,18 +133,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Pair Device'**
   String get pairDevice;
-
-  /// No description provided for @pairing.
-  ///
-  /// In en, this message translates to:
-  /// **'Pairing'**
-  String get pairing;
-
-  /// No description provided for @pairingWithCount.
-  ///
-  /// In en, this message translates to:
-  /// **'Pairing ({count})'**
-  String pairingWithCount(int count);
 
   /// No description provided for @offerCode.
   ///
@@ -181,12 +163,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Specific member ID (optional)'**
   String get optionalUserHexPlaceholder;
-
-  /// No description provided for @pendingRequests.
-  ///
-  /// In en, this message translates to:
-  /// **'Pending'**
-  String get pendingRequests;
 
   /// No description provided for @approve.
   ///
@@ -254,12 +230,6 @@ abstract class AppLocalizations {
   /// **'Sync'**
   String get syncNow;
 
-  /// No description provided for @locked.
-  ///
-  /// In en, this message translates to:
-  /// **'Locked'**
-  String get locked;
-
   /// No description provided for @awaitingApproval.
   ///
   /// In en, this message translates to:
@@ -283,12 +253,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Pairing ID'**
   String get ceremonyIdLabel;
-
-  /// No description provided for @awaitingApprovalFor.
-  ///
-  /// In en, this message translates to:
-  /// **'Awaiting Approval · {code}'**
-  String awaitingApprovalFor(String code);
 
   /// No description provided for @pairingRejectedStatus.
   ///
@@ -373,18 +337,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Saved'**
   String get recoveryFileSaved;
-
-  /// No description provided for @remoteFileUpdated.
-  ///
-  /// In en, this message translates to:
-  /// **'A newer synced version is available.'**
-  String get remoteFileUpdated;
-
-  /// No description provided for @remoteFileRemoved.
-  ///
-  /// In en, this message translates to:
-  /// **'This file was removed remotely. Your unsaved edits are preserved.'**
-  String get remoteFileRemoved;
 
   /// No description provided for @reload.
   ///
@@ -518,12 +470,6 @@ abstract class AppLocalizations {
   /// **'{count, plural, =1{1 member} other{{count} members}}'**
   String memberCount(int count);
 
-  /// No description provided for @parentsCount.
-  ///
-  /// In en, this message translates to:
-  /// **'{count, plural, =1{1 parent} other{{count} parents}}'**
-  String parentsCount(int count);
-
   /// No description provided for @noSpaces.
   ///
   /// In en, this message translates to:
@@ -535,12 +481,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Empty'**
   String get emptyFolder;
-
-  /// No description provided for @selectFile.
-  ///
-  /// In en, this message translates to:
-  /// **'No Selection'**
-  String get selectFile;
 
   /// No description provided for @noHistoryYet.
   ///
@@ -554,35 +494,11 @@ abstract class AppLocalizations {
   /// **'Binary ({count} B)'**
   String binaryFile(int count);
 
-  /// No description provided for @dropFilesHere.
-  ///
-  /// In en, this message translates to:
-  /// **'Drop to upload'**
-  String get dropFilesHere;
-
-  /// No description provided for @back.
-  ///
-  /// In en, this message translates to:
-  /// **'Back'**
-  String get back;
-
-  /// No description provided for @inspector.
-  ///
-  /// In en, this message translates to:
-  /// **'Editor'**
-  String get inspector;
-
   /// No description provided for @preview.
   ///
   /// In en, this message translates to:
   /// **'Preview'**
   String get preview;
-
-  /// No description provided for @emptyFile.
-  ///
-  /// In en, this message translates to:
-  /// **'Empty document'**
-  String get emptyFile;
 
   /// No description provided for @bundleReady.
   ///
@@ -679,42 +595,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'This pairing request will be permanently rejected.'**
   String get rejectPairingBody;
-
-  /// No description provided for @overwriteFileTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Replace \"{name}\"?'**
-  String overwriteFileTitle(String name);
-
-  /// No description provided for @overwriteFileBody.
-  ///
-  /// In en, this message translates to:
-  /// **'A file with this name already exists in this folder.'**
-  String get overwriteFileBody;
-
-  /// No description provided for @discardChangesTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Discard unsaved changes?'**
-  String get discardChangesTitle;
-
-  /// No description provided for @discardChangesBody.
-  ///
-  /// In en, this message translates to:
-  /// **'Your edits to \"{name}\" have not been saved.'**
-  String discardChangesBody(String name);
-
-  /// No description provided for @discard.
-  ///
-  /// In en, this message translates to:
-  /// **'Discard'**
-  String get discard;
-
-  /// No description provided for @replace.
-  ///
-  /// In en, this message translates to:
-  /// **'Replace'**
-  String get replace;
 
   /// No description provided for @editorPlaceholder.
   ///
@@ -986,12 +866,6 @@ abstract class AppLocalizations {
   /// **'Save files via system chooser'**
   String get capSysSaveAs;
 
-  /// No description provided for @capPrefsManage.
-  ///
-  /// In en, this message translates to:
-  /// **'Manage default app associations'**
-  String get capPrefsManage;
-
   /// No description provided for @capHostPickFiles.
   ///
   /// In en, this message translates to:
@@ -1015,12 +889,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Use Built-in Desktop'**
   String get useBuiltInDesktop;
-
-  /// No description provided for @overridesBuiltInNotice.
-  ///
-  /// In en, this message translates to:
-  /// **'Replaces the built-in version of this app for this Space.'**
-  String get overridesBuiltInNotice;
 
   /// No description provided for @writableMount.
   ///
@@ -1166,35 +1034,11 @@ abstract class AppLocalizations {
   /// **'You'**
   String get youLabel;
 
-  /// No description provided for @latestVersion.
-  ///
-  /// In en, this message translates to:
-  /// **'Latest'**
-  String get latestVersion;
-
   /// No description provided for @versionNumber.
   ///
   /// In en, this message translates to:
   /// **'v{number}'**
   String versionNumber(int number);
-
-  /// No description provided for @mergedBranches.
-  ///
-  /// In en, this message translates to:
-  /// **'Merged ({count})'**
-  String mergedBranches(int count);
-
-  /// No description provided for @unsavedLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Unsaved'**
-  String get unsavedLabel;
-
-  /// No description provided for @restrictRecipientLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Restrict to specific member'**
-  String get restrictRecipientLabel;
 
   /// No description provided for @appNameFiles.
   ///
@@ -1363,12 +1207,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Uninstall'**
   String get uninstallAction;
-
-  /// No description provided for @restoreBuiltInAction.
-  ///
-  /// In en, this message translates to:
-  /// **'Restore Built-in'**
-  String get restoreBuiltInAction;
 
   /// No description provided for @resetAction.
   ///
@@ -1628,12 +1466,6 @@ abstract class AppLocalizations {
   /// **'No devices recorded'**
   String get noDevices;
 
-  /// No description provided for @joiningSpaceTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Joining space…'**
-  String get joiningSpaceTitle;
-
   /// No description provided for @joiningSpaceWaitingHost.
   ///
   /// In en, this message translates to:
@@ -1681,12 +1513,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Collapse sidebar'**
   String get collapseSidebar;
-
-  /// No description provided for @myIdentityTitle.
-  ///
-  /// In en, this message translates to:
-  /// **'Your Identity'**
-  String get myIdentityTitle;
 
   /// No description provided for @joiningSpaceApplying.
   ///
@@ -1982,23 +1808,11 @@ abstract class AppLocalizations {
   /// **'Switch to this account'**
   String get switchToExistingAccount;
 
-  /// No description provided for @accountBusyNotice.
-  ///
-  /// In en, this message translates to:
-  /// **'This account is already open in another window.'**
-  String get accountBusyNotice;
-
   /// No description provided for @copyIdentityId.
   ///
   /// In en, this message translates to:
   /// **'Copy identity ID'**
   String get copyIdentityId;
-
-  /// No description provided for @backToAccounts.
-  ///
-  /// In en, this message translates to:
-  /// **'Back to accounts'**
-  String get backToAccounts;
 
   /// No description provided for @appNameTerminal.
   ///
@@ -2222,12 +2036,6 @@ abstract class AppLocalizations {
   /// **'Unnamed account'**
   String get unnamedAccount;
 
-  /// No description provided for @accountProfileLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Profile'**
-  String get accountProfileLabel;
-
   /// No description provided for @identityIdLabel.
   ///
   /// In en, this message translates to:
@@ -2257,12 +2065,6 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Listening addresses'**
   String get listeningAddressesLabel;
-
-  /// No description provided for @dangerZoneLabel.
-  ///
-  /// In en, this message translates to:
-  /// **'Danger zone'**
-  String get dangerZoneLabel;
 
   /// No description provided for @aboutClientSummary.
   ///

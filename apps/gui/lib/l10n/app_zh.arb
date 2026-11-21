@@ -4,24 +4,13 @@
   "spaces": "空间",
   "newSpace": "新建空间",
   "joinSpace": "加入空间",
-  "membersAndInvite": "成员与邀请",
   "createIdentity": "创建身份",
   "pairDevice": "配对设备",
-  "pairing": "设备配对",
-  "pairingWithCount": "设备配对 ({count})",
-  "@pairingWithCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "offerCode": "配对码",
   "joinOffer": "加入配对",
   "pastePairingBundle": "粘贴设备配对码",
   "pasteInviteBundle": "粘贴空间邀请码",
   "optionalUserHexPlaceholder": "指定成员身份 ID（可选）",
-  "pendingRequests": "待审批",
   "approve": "批准",
   "reject": "拒绝",
   "approved": "已批准",
@@ -33,19 +22,10 @@
   "copyCode": "复制",
   "copied": "已复制",
   "syncNow": "同步",
-  "locked": "已锁定",
   "awaitingApproval": "等待批准",
   "pairingConnecting": "正在连接并验证设备…",
   "deviceIdLabel": "设备标识",
   "ceremonyIdLabel": "配对标识",
-  "awaitingApprovalFor": "等待批准 · {code}",
-  "@awaitingApprovalFor": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "pairingRejectedStatus": "配对请求已被拒绝",
   "resetPairing": "重置配对",
   "retry": "重试",
@@ -60,8 +40,6 @@
   "copyRecoveryText": "复制恢复密文",
   "recoverySavedConfirm": "我已妥善保存",
   "recoveryFileSaved": "已保存",
-  "remoteFileUpdated": "检测到同步后的新版本。",
-  "remoteFileRemoved": "该文件已在远端移除，当前未保存的修改已保留。",
   "reload": "重新加载",
   "root": "根目录",
   "newFolder": "新建文件夹",
@@ -98,17 +76,8 @@
       }
     }
   },
-  "parentsCount": "{count} 个父版本",
-  "@parentsCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "noSpaces": "暂无空间",
   "emptyFolder": "空目录",
-  "selectFile": "未选择文件",
   "noHistoryYet": "暂无历史版本",
   "binaryFile": "二进制（{count} 字节）",
   "@binaryFile": {
@@ -118,11 +87,7 @@
       }
     }
   },
-  "dropFilesHere": "拖放至此上传",
-  "back": "返回",
-  "inspector": "编辑器",
   "preview": "预览",
-  "emptyFile": "空文档",
   "bundleReady": "邀请码",
   "noPendingRequests": "暂无待审批请求",
   "pairingHistory": "配对记录",
@@ -153,26 +118,6 @@
   "approvePairingBody": "批准后，该设备将共享你的身份并访问全部空间。",
   "rejectPairingTitle": "拒绝该配对请求？",
   "rejectPairingBody": "拒绝后该配对请求将立即失效。",
-  "overwriteFileTitle": "覆盖“{name}”？",
-  "@overwriteFileTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "overwriteFileBody": "当前目录已存在同名文件，继续将写入新版本覆盖当前内容。",
-  "discardChangesTitle": "放弃未保存的修改？",
-  "discardChangesBody": "对“{name}”的修改尚未保存。",
-  "@discardChangesBody": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "discard": "放弃",
-  "replace": "覆盖",
   "editorPlaceholder": "开始输入…",
   "versionTag": "#{code}",
   "@versionTag": {
@@ -225,12 +170,10 @@
   "capPkgManage": "安装、更新与卸载应用",
   "capSysOpen": "调用系统关联应用打开文件",
   "capSysSaveAs": "通过系统保存弹窗另存文件",
-  "capPrefsManage": "管理默认应用打开方式",
   "capHostPickFiles": "从本机选择导入文件",
   "capShellExec": "执行虚拟终端命令",
   "capServiceBackground": "运行后台服务",
   "useBuiltInDesktop": "使用内置桌面",
-  "overridesBuiltInNotice": "将替换本空间中该应用的内置版本。",
   "writableMount": "读写",
   "readOnlyMount": "只读",
   "openWithTitle": "打开方式",
@@ -262,7 +205,6 @@
   "offlineStatus": "离线",
   "copyIdentityTooltip": "复制身份 ID",
   "youLabel": "我",
-  "latestVersion": "当前",
   "versionNumber": "v{number}",
   "@versionNumber": {
     "placeholders": {
@@ -271,16 +213,6 @@
       }
     }
   },
-  "mergedBranches": "合并自 {count} 个分支",
-  "@mergedBranches": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "unsavedLabel": "未保存",
-  "restrictRecipientLabel": "仅限指定成员领取",
   "appNameFiles": "文件",
   "appNameTextEditor": "文本编辑器",
   "appNameMembers": "成员",
@@ -309,7 +241,6 @@
   "noSpacePackages": "当前空间的 /space/apps 目录暂无可安装应用。",
   "noDefaultApps": "暂无已保存的默认打开方式。",
   "uninstallAction": "卸载",
-  "restoreBuiltInAction": "恢复内置版",
   "resetAction": "重置",
   "untitledFile": "未命名",
   "saveAsEllipsis": "另存为…",
@@ -374,7 +305,6 @@
   "retireDeviceBody": "移除后该设备将永久失去此身份与所有空间的访问权限。",
   "deviceRetirementQueuedNotice": "移除请求已加入队列，将在同步后生效。",
   "noDevices": "暂无设备记录",
-  "joiningSpaceTitle": "正在加入空间…",
   "joiningSpaceWaitingHost": "等待管理节点确认…",
   "joiningSpaceSyncing": "正在同步空间数据…",
   "technicalDetails": "技术详情",
@@ -390,7 +320,6 @@
   },
   "expandSidebar": "展开侧边栏",
   "collapseSidebar": "收起侧边栏",
-  "myIdentityTitle": "我的身份",
   "joiningSpaceApplying": "申请中…",
   "joiningSpaceCancelTooltip": "取消申请",
   "joiningSpaceProgressMeta": "正在同步目录",
@@ -471,9 +400,7 @@
   "pairingInProgress": "设备配对中",
   "duplicateIdentityNotice": "该身份已在本设备上使用",
   "switchToExistingAccount": "切换到该账号",
-  "accountBusyNotice": "该账号已在另一个窗口中打开。",
   "copyIdentityId": "复制身份 ID",
-  "backToAccounts": "返回账号列表",
   "appNameTerminal": "终端",
   "capBindingsManage": "管理默认契约与文件打开绑定",
   "capRealtime": "使用实时协作通道",
@@ -518,7 +445,6 @@
   "languageEnglish": "English",
   "languageChinese": "简体中文",
   "unnamedAccount": "未命名账号",
-  "accountProfileLabel": "账号资料",
   "identityIdLabel": "身份 ID",
   "localAccountsCount": "{count} 个本地账号",
   "@localAccountsCount": {
@@ -531,7 +457,6 @@
   "workspaceStorageLabel": "数据目录",
   "nodeEndpointLabel": "节点端点",
   "listeningAddressesLabel": "监听地址",
-  "dangerZoneLabel": "危险操作",
   "aboutClientSummary": "去中心化端到端加密协作空间",
   "devicesCountSummary": "{count} 台设备",
   "@devicesCountSummary": {

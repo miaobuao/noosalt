@@ -4,24 +4,13 @@
   "spaces": "Spaces",
   "newSpace": "New Space",
   "joinSpace": "Join Space",
-  "membersAndInvite": "Members & Invite",
   "createIdentity": "Create Identity",
   "pairDevice": "Pair Device",
-  "pairing": "Pairing",
-  "pairingWithCount": "Pairing ({count})",
-  "@pairingWithCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "offerCode": "Pairing Offer",
   "joinOffer": "Join Pairing",
   "pastePairingBundle": "Paste pairing code",
   "pasteInviteBundle": "Paste invitation code",
   "optionalUserHexPlaceholder": "Specific member ID (optional)",
-  "pendingRequests": "Pending",
   "approve": "Approve",
   "reject": "Reject",
   "approved": "Approved",
@@ -33,19 +22,10 @@
   "copyCode": "Copy",
   "copied": "Copied",
   "syncNow": "Sync",
-  "locked": "Locked",
   "awaitingApproval": "Awaiting Approval",
   "pairingConnecting": "Connecting & verifying device…",
   "deviceIdLabel": "Device ID",
   "ceremonyIdLabel": "Pairing ID",
-  "awaitingApprovalFor": "Awaiting Approval · {code}",
-  "@awaitingApprovalFor": {
-    "placeholders": {
-      "code": {
-        "type": "String"
-      }
-    }
-  },
   "pairingRejectedStatus": "Pairing was rejected",
   "resetPairing": "Reset",
   "retry": "Retry",
@@ -60,8 +40,6 @@
   "copyRecoveryText": "Copy Recovery Text",
   "recoverySavedConfirm": "I Have Saved It",
   "recoveryFileSaved": "Saved",
-  "remoteFileUpdated": "A newer synced version is available.",
-  "remoteFileRemoved": "This file was removed remotely. Your unsaved edits are preserved.",
   "reload": "Reload",
   "root": "Root",
   "newFolder": "New Folder",
@@ -98,17 +76,8 @@
       }
     }
   },
-  "parentsCount": "{count, plural, =1{1 parent} other{{count} parents}}",
-  "@parentsCount": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
   "noSpaces": "No Spaces",
   "emptyFolder": "Empty",
-  "selectFile": "No Selection",
   "noHistoryYet": "No history",
   "binaryFile": "Binary ({count} B)",
   "@binaryFile": {
@@ -118,11 +87,7 @@
       }
     }
   },
-  "dropFilesHere": "Drop to upload",
-  "back": "Back",
-  "inspector": "Editor",
   "preview": "Preview",
-  "emptyFile": "Empty document",
   "bundleReady": "Invitation Code",
   "noPendingRequests": "No pending requests",
   "pairingHistory": "Records",
@@ -153,26 +118,6 @@
   "approvePairingBody": "This device will share your identity and access all Spaces.",
   "rejectPairingTitle": "Reject pairing request?",
   "rejectPairingBody": "This pairing request will be permanently rejected.",
-  "overwriteFileTitle": "Replace \"{name}\"?",
-  "@overwriteFileTitle": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "overwriteFileBody": "A file with this name already exists in this folder.",
-  "discardChangesTitle": "Discard unsaved changes?",
-  "discardChangesBody": "Your edits to \"{name}\" have not been saved.",
-  "@discardChangesBody": {
-    "placeholders": {
-      "name": {
-        "type": "String"
-      }
-    }
-  },
-  "discard": "Discard",
-  "replace": "Replace",
   "editorPlaceholder": "Start writing…",
   "versionTag": "#{code}",
   "@versionTag": {
@@ -225,12 +170,10 @@
   "capPkgManage": "Install, update & uninstall apps",
   "capSysOpen": "Open files with system apps",
   "capSysSaveAs": "Save files via system chooser",
-  "capPrefsManage": "Manage default app associations",
   "capHostPickFiles": "Import files from this device",
   "capShellExec": "Run virtual shell commands",
   "capServiceBackground": "Run background services",
   "useBuiltInDesktop": "Use Built-in Desktop",
-  "overridesBuiltInNotice": "Replaces the built-in version of this app for this Space.",
   "writableMount": "Read & Write",
   "readOnlyMount": "Read Only",
   "openWithTitle": "Open with",
@@ -262,7 +205,6 @@
   "offlineStatus": "Offline",
   "copyIdentityTooltip": "Copy identity ID",
   "youLabel": "You",
-  "latestVersion": "Latest",
   "versionNumber": "v{number}",
   "@versionNumber": {
     "placeholders": {
@@ -271,16 +213,6 @@
       }
     }
   },
-  "mergedBranches": "Merged ({count})",
-  "@mergedBranches": {
-    "placeholders": {
-      "count": {
-        "type": "int"
-      }
-    }
-  },
-  "unsavedLabel": "Unsaved",
-  "restrictRecipientLabel": "Restrict to specific member",
   "appNameFiles": "Files",
   "appNameTextEditor": "Text Editor",
   "appNameMembers": "Members",
@@ -309,7 +241,6 @@
   "noSpacePackages": "No custom apps published in /space/apps yet.",
   "noDefaultApps": "No saved file-type defaults yet.",
   "uninstallAction": "Uninstall",
-  "restoreBuiltInAction": "Restore Built-in",
   "resetAction": "Reset",
   "untitledFile": "Untitled",
   "saveAsEllipsis": "Save As…",
@@ -374,7 +305,6 @@
   "retireDeviceBody": "This device will lose access to your identity and Spaces permanently.",
   "deviceRetirementQueuedNotice": "Device retirement queued and will apply on sync.",
   "noDevices": "No devices recorded",
-  "joiningSpaceTitle": "Joining space…",
   "joiningSpaceWaitingHost": "Waiting for host approval…",
   "joiningSpaceSyncing": "Syncing space data…",
   "technicalDetails": "Technical details",
@@ -390,7 +320,6 @@
   },
   "expandSidebar": "Expand sidebar",
   "collapseSidebar": "Collapse sidebar",
-  "myIdentityTitle": "Your Identity",
   "joiningSpaceApplying": "Applying…",
   "joiningSpaceCancelTooltip": "Cancel invitation",
   "joiningSpaceProgressMeta": "Syncing metadata",
@@ -471,9 +400,7 @@
   "pairingInProgress": "Pairing in progress",
   "duplicateIdentityNotice": "This identity is already present on this device",
   "switchToExistingAccount": "Switch to this account",
-  "accountBusyNotice": "This account is already open in another window.",
   "copyIdentityId": "Copy identity ID",
-  "backToAccounts": "Back to accounts",
   "appNameTerminal": "Terminal",
   "capBindingsManage": "Manage default contract & file bindings",
   "capRealtime": "Collaborate over realtime channels",
@@ -518,7 +445,6 @@
   "languageEnglish": "English",
   "languageChinese": "简体中文",
   "unnamedAccount": "Unnamed account",
-  "accountProfileLabel": "Profile",
   "identityIdLabel": "Identity ID",
   "localAccountsCount": "{count, plural, =1{1 local account} other{{count} local accounts}}",
   "@localAccountsCount": {
@@ -531,7 +457,6 @@
   "workspaceStorageLabel": "Data directory",
   "nodeEndpointLabel": "Node endpoint",
   "listeningAddressesLabel": "Listening addresses",
-  "dangerZoneLabel": "Danger zone",
   "aboutClientSummary": "Decentralized end-to-end encrypted workspace",
   "devicesCountSummary": "{count, plural, =1{1 device} other{{count} devices}}",
   "@devicesCountSummary": {

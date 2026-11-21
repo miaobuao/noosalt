@@ -1,0 +1,312 @@
+part of 'workspace_controller.dart';
+
+mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
+  Future<VfsStatDto> vfsStat(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsStat(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<List<VfsDirEntryDto>> vfsReaddir(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReaddir(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<Uint8List> vfsRead(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsRead(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsWrite(
+    BigInt pid,
+    String path,
+    List<int> data, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        data: data,
+      );
+
+  Future<void> vfsMkdir(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsMkdir(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsRemove(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsRemove(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<void> vfsRename(
+    BigInt pid,
+    String from,
+    String to, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsRename(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        from: from,
+        to: to,
+      );
+
+  Future<BigInt> vfsOpen(
+    BigInt pid,
+    String path, {
+    bool writable = false,
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsOpen(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        writable: writable,
+      );
+
+  Future<VfsReadChunkDto> vfsReadRange(
+    BigInt pid,
+    BigInt handleId,
+    BigInt offset,
+    BigInt len, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReadRange(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        handleId: handleId,
+        offset: offset,
+        len: len,
+      );
+
+  Future<String?> vfsWriteCas(
+    BigInt pid,
+    String path,
+    List<int> data, {
+    String? expectedVersionHex,
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsWriteCas(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        data: data,
+        expectedVersionHex: expectedVersionHex,
+      );
+
+  Future<void> vfsClose(
+    BigInt pid,
+    BigInt handleId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsClose(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        handleId: handleId,
+      );
+
+  Future<List<VfsFileTipDto>> vfsReadTips(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReadTips(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<String?> vfsMergeWrite(
+    BigInt pid,
+    String path,
+    List<String> parentVersionHexes,
+    List<int> data, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsMergeWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        parentVersionHexes: parentVersionHexes,
+        data: data,
+      );
+
+  Future<List<VfsMountDto>> vfsListMounts(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsListMounts(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+      );
+
+  Future<List<FileVersionDto>> vfsFileHistory(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsFileHistory(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<CrdtDocStateDto> crdtOpen(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.crdtOpen(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<CrdtDocStateDto> crdtApplyEdit(
+    BigInt pid,
+    String path,
+    String editJson, {
+    BigInt? nodeId,
+  }) =>
+      gateway.crdtApplyEdit(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        editJson: editJson,
+      );
+
+  Future<CrdtShallowExportDto> crdtExportShallowSnapshot(
+    BigInt pid,
+    String path,
+    String destPath, {
+    BigInt? nodeId,
+  }) =>
+      gateway.crdtExportShallowSnapshot(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  Future<CrdtShallowExportDto> crdtExportCleanSnapshot(
+    BigInt pid,
+    String path,
+    String destPath, {
+    BigInt? nodeId,
+  }) =>
+      gateway.crdtExportCleanSnapshot(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  Future<ShellExecDto> shellExec(
+    BigInt pid,
+    String command, {
+    String? cwd,
+    BigInt? nodeId,
+  }) =>
+      gateway.shellExec(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        cwd: cwd,
+        command: command,
+      );
+
+  Future<ShellPtyOpenDto> shellPtyOpen(
+    BigInt pid, {
+    String? initialCwd,
+    int rows = 24,
+    int cols = 80,
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyOpen(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        initialCwd: initialCwd,
+        rows: rows,
+        cols: cols,
+      );
+
+  Future<ShellPtyPollDto> shellPtyWrite(
+    BigInt pid,
+    BigInt ptyId,
+    List<int> input, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+        input: input,
+      );
+
+  Future<void> shellPtyResize(
+    BigInt pid,
+    BigInt ptyId,
+    int rows,
+    int cols, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyResize(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+        rows: rows,
+        cols: cols,
+      );
+
+  Future<List<ShellCommandRecordDto>> shellPtyTranscript(
+    BigInt pid,
+    BigInt ptyId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyTranscript(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+      );
+
+  Future<void> shellPtyClose(
+    BigInt pid,
+    BigInt ptyId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyClose(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+      );
+}

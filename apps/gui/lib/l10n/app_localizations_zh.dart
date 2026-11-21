@@ -22,21 +22,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get joinSpace => '加入空间';
 
   @override
-  String get membersAndInvite => '成员与邀请';
-
-  @override
   String get createIdentity => '创建身份';
 
   @override
   String get pairDevice => '配对设备';
-
-  @override
-  String get pairing => '设备配对';
-
-  @override
-  String pairingWithCount(int count) {
-    return '设备配对 ($count)';
-  }
 
   @override
   String get offerCode => '配对码';
@@ -52,9 +41,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get optionalUserHexPlaceholder => '指定成员身份 ID（可选）';
-
-  @override
-  String get pendingRequests => '待审批';
 
   @override
   String get approve => '批准';
@@ -90,9 +76,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get syncNow => '同步';
 
   @override
-  String get locked => '已锁定';
-
-  @override
   String get awaitingApproval => '等待批准';
 
   @override
@@ -103,11 +86,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get ceremonyIdLabel => '配对标识';
-
-  @override
-  String awaitingApprovalFor(String code) {
-    return '等待批准 · $code';
-  }
 
   @override
   String get pairingRejectedStatus => '配对请求已被拒绝';
@@ -150,12 +128,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get recoveryFileSaved => '已保存';
-
-  @override
-  String get remoteFileUpdated => '检测到同步后的新版本。';
-
-  @override
-  String get remoteFileRemoved => '该文件已在远端移除，当前未保存的修改已保留。';
 
   @override
   String get reload => '重新加载';
@@ -228,18 +200,10 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String parentsCount(int count) {
-    return '$count 个父版本';
-  }
-
-  @override
   String get noSpaces => '暂无空间';
 
   @override
   String get emptyFolder => '空目录';
-
-  @override
-  String get selectFile => '未选择文件';
 
   @override
   String get noHistoryYet => '暂无历史版本';
@@ -250,19 +214,7 @@ class AppLocalizationsZh extends AppLocalizations {
   }
 
   @override
-  String get dropFilesHere => '拖放至此上传';
-
-  @override
-  String get back => '返回';
-
-  @override
-  String get inspector => '编辑器';
-
-  @override
   String get preview => '预览';
-
-  @override
-  String get emptyFile => '空文档';
 
   @override
   String get bundleReady => '邀请码';
@@ -315,28 +267,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get rejectPairingBody => '拒绝后该配对请求将立即失效。';
-
-  @override
-  String overwriteFileTitle(String name) {
-    return '覆盖“$name”？';
-  }
-
-  @override
-  String get overwriteFileBody => '当前目录已存在同名文件，继续将写入新版本覆盖当前内容。';
-
-  @override
-  String get discardChangesTitle => '放弃未保存的修改？';
-
-  @override
-  String discardChangesBody(String name) {
-    return '对“$name”的修改尚未保存。';
-  }
-
-  @override
-  String get discard => '放弃';
-
-  @override
-  String get replace => '覆盖';
 
   @override
   String get editorPlaceholder => '开始输入…';
@@ -476,9 +406,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capSysSaveAs => '通过系统保存弹窗另存文件';
 
   @override
-  String get capPrefsManage => '管理默认应用打开方式';
-
-  @override
   String get capHostPickFiles => '从本机选择导入文件';
 
   @override
@@ -489,9 +416,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get useBuiltInDesktop => '使用内置桌面';
-
-  @override
-  String get overridesBuiltInNotice => '将替换本空间中该应用的内置版本。';
 
   @override
   String get writableMount => '读写';
@@ -568,23 +492,9 @@ class AppLocalizationsZh extends AppLocalizations {
   String get youLabel => '我';
 
   @override
-  String get latestVersion => '当前';
-
-  @override
   String versionNumber(int number) {
     return 'v$number';
   }
-
-  @override
-  String mergedBranches(int count) {
-    return '合并自 $count 个分支';
-  }
-
-  @override
-  String get unsavedLabel => '未保存';
-
-  @override
-  String get restrictRecipientLabel => '仅限指定成员领取';
 
   @override
   String get appNameFiles => '文件';
@@ -669,9 +579,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get uninstallAction => '卸载';
-
-  @override
-  String get restoreBuiltInAction => '恢复内置版';
 
   @override
   String get resetAction => '重置';
@@ -810,9 +717,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get noDevices => '暂无设备记录';
 
   @override
-  String get joiningSpaceTitle => '正在加入空间…';
-
-  @override
   String get joiningSpaceWaitingHost => '等待管理节点确认…';
 
   @override
@@ -837,9 +741,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get collapseSidebar => '收起侧边栏';
-
-  @override
-  String get myIdentityTitle => '我的身份';
 
   @override
   String get joiningSpaceApplying => '申请中…';
@@ -1000,13 +901,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get switchToExistingAccount => '切换到该账号';
 
   @override
-  String get accountBusyNotice => '该账号已在另一个窗口中打开。';
-
-  @override
   String get copyIdentityId => '复制身份 ID';
-
-  @override
-  String get backToAccounts => '返回账号列表';
 
   @override
   String get appNameTerminal => '终端';
@@ -1122,9 +1017,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get unnamedAccount => '未命名账号';
 
   @override
-  String get accountProfileLabel => '账号资料';
-
-  @override
   String get identityIdLabel => '身份 ID';
 
   @override
@@ -1140,9 +1032,6 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get listeningAddressesLabel => '监听地址';
-
-  @override
-  String get dangerZoneLabel => '危险操作';
 
   @override
   String get aboutClientSummary => '去中心化端到端加密协作空间';
