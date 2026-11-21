@@ -27,14 +27,15 @@ EXTENDS Integers, FiniteSets
  One locally cached file handle is modeled; failure does not replace it. Hot
  fragments check generations/instance/binding, not proofs or history walks.
  CurrentMaterial opens the selected head's original recipient envelope while
- its metadata may be pending. It checks the exact current recipient cut, not
- full seal readiness; receipt changes neither admission nor confirmation.
- This fixture inherits an existing phase through a pending grant. Receiving
- a newly rotated pending phase, material transactions and cold replay remain
- covered by service API regressions, not by this model's abstract cache bit.
+ its metadata may be pending. It checks the unretired recipient cut (additive
+ device enrollments do not stall existing devices, while any retired recipient
+ fails closed), not full seal readiness; receipt changes neither admission nor
+ confirmation. This fixture inherits an existing phase through a pending grant.
+ Receiving a newly rotated pending phase, material transactions and cold replay
+ remain covered by service API regressions, not by this model's abstract cache bit.
  AncestorMaterial names control 1 explicitly, including after control 2 clears
  the head distribution. It still requires a live selected source, current
- projected participants and the complete original recipient identity cut.
+ projected participants and the unretired original recipient cut.
  Rejoined Bob may receive his original envelope without regaining admission.
  Inventory observations also replay canonical snapshot pages, repeated cursors
  and scope-bound commitments/root probes of the same exact set through the
@@ -98,7 +99,7 @@ HistoryFacts == {fact \in (IF scenario \in {3, 14, 15} THEN {0, 1, 3} ELSE {0, 1
 HistoryOK(kind) == ScopeOK(kind) /\ (\A fact \in HistoryFacts : Disclosed(fact))
 SecretOK == ServiceOK /\ ReadyNow /\ ~Recovery /\ stage = 1 /\ Actor \in {0, 1}
 AncestorMaterialOK == ~Locked /\ ~Frozen /\ ~Forked /\ ~Recovery /\ Actor \in {0, 1}
-    /\ ~(scenario \in {9, 14, 15} /\ Changed)
+    /\ ~(scenario \in {14, 15} /\ Changed)
 CurrentMaterialOK == ServiceOK /\ stage = 1 /\ ~Recovery
     /\ ~(scenario \in {14, 15} /\ Changed)
 
@@ -130,7 +131,7 @@ ExpectedIntakeFact == ExpectedService
 ExpectedCurrentMaterial == scenario \in {3, 14, 15} /\ stage = 1
     /\ ~(scenario \in {14, 15} /\ change > 0)
 ExpectedAncestorMaterial == scenario # 2 /\ ~(scenario = 10 /\ change = 1)
-    /\ ~(scenario \in {6, 7, 8, 9, 14, 15} /\ change > 0)
+    /\ ~(scenario \in {6, 7, 8, 14, 15} /\ change > 0)
 ExpectedHistoryFacts == IF scenario = 7 /\ change > 0 THEN {0}
     ELSE IF scenario \in {3, 14, 15} /\ stage = 1 /\ ~(scenario = 14 /\ Changed)
         THEN {0, 1, 3} ELSE {0, 1}

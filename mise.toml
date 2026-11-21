@@ -43,7 +43,7 @@ run = [
 
 [tasks.check-ui]
 description = "Analyze and test Flutter client GUI"
-run = "bash -lc 'cd apps/gui && flutter analyze --no-pub && flutter test'"
+run = "bash -lc 'cd apps/gui && flutter analyze --no-pub && flutter test && node --test test/gui_bridge_worker_test.mjs'"
 
 [tasks.check]
 description = "Check protocol contracts, identity rules and bounded kernel models"
@@ -132,6 +132,8 @@ run = [
   "node verification/custody-service/check.mjs",
   "node verification/pairing-outbox/check.mjs",
   "node verification/anti-entropy-cursor/check.mjs",
+  "node verification/signed-grants/check.mjs",
+  "node verification/gossip-rotation/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -157,4 +159,6 @@ run = [
   "node verification/custody-service/check.mjs --mutations",
   "node verification/pairing-outbox/check.mjs --mutations",
   "node verification/anti-entropy-cursor/check.mjs --mutations",
+  "node verification/signed-grants/check.mjs --mutations",
+  "node verification/gossip-rotation/check.mjs --mutations",
 ]

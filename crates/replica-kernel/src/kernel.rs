@@ -381,14 +381,25 @@ impl Kernel {
         self.invalidate_control_checkpoint_digest();
         if was_forked || is_forked {
             self.refresh_scope_dependencies(domain);
+            self.scope_dependencies.invalidate_domain(domain);
         } else {
             match &record.request.body.action.change {
                 DomainChange::SetMember {
                     user,
                     role: Some(_),
-                }
-                | DomainChange::AdmitMemberWithGrant { user, .. } => {
+                } => {
                     self.scope_dependencies.add_user(domain, *user);
+                }
+                DomainChange::AdmitMemberWithGrant {
+                    user, phase_grant, ..
+                } => {
+                    self.scope_dependencies.add_user(domain, *user);
+                    if phase_grant.is_some() {
+                        self.scope_dependencies.invalidate_domain(domain);
+                    }
+                }
+                DomainChange::GrantPhaseAccess { .. } => {
+                    self.scope_dependencies.invalidate_domain(domain);
                 }
                 DomainChange::SetMember { role: None, .. }
                 | DomainChange::Seal
@@ -427,6 +438,14 @@ impl Kernel {
             DomainChange::SetMember { user, role: None } => Some(*user),
             _ => None,
         };
+        let invalidates_phase_grants = matches!(
+            &record.request.body.action.change,
+            DomainChange::GrantPhaseAccess { .. }
+                | DomainChange::AdmitMemberWithGrant {
+                    phase_grant: Some(_),
+                    ..
+                }
+        );
         if additions.domain() != domain || additions.commitment() != record.request.body.action.seal
         {
             return Err(RuleError::NonClosedSeal);
@@ -441,10 +460,16 @@ impl Kernel {
         self.invalidate_control_checkpoint_digest();
         if is_forked {
             self.refresh_scope_dependencies(domain);
-        } else if let Some(user) = removed_user
-            && !still_in_scope
-        {
-            self.scope_dependencies.remove_user(domain, user);
+            self.scope_dependencies.invalidate_domain(domain);
+        } else {
+            if let Some(user) = removed_user
+                && !still_in_scope
+            {
+                self.scope_dependencies.remove_user(domain, user);
+            }
+            if invalidates_phase_grants {
+                self.scope_dependencies.invalidate_domain(domain);
+            }
         }
         Ok(())
     }
@@ -544,10 +569,14 @@ impl Kernel {
             .ok_or(RuleError::NotAuthorized)?;
         let previous = authority.generation();
         let id = authority.recover(recovery, &host)?;
-        if previous != authority.generation() {
+        let changed = previous != authority.generation();
+        if changed {
             self.invalidate_control_checkpoint_digest();
         }
         self.refresh_scope_dependencies(recovery.domain);
+        if changed {
+            self.scope_dependencies.invalidate_domain(recovery.domain);
+        }
         Ok(id)
     }
 

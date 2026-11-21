@@ -641,4 +641,61 @@ impl ManagementOutboxIndex {
             .map(|entry| entry.id)
             .collect()
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(self.entries.len() as u64);
+        for entry in self.entries.values() {
+            encoder.array(8);
+            SchemaVersion.encode(encoder);
+            entry.id.encode(encoder);
+            entry.requester.encode(encoder);
+            entry.intent.encode(encoder);
+            entry.nonce.encode(encoder);
+            entry.request.encode(encoder);
+            entry.phase.encode(encoder);
+            encoder.unsigned(entry.revisions);
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let count = decoder.array_len()?;
+        let mut entries = BTreeMap::new();
+        for _ in 0..count {
+            decoder.array(8)?;
+            SchemaVersion::decode(decoder)?;
+            let id = OperationId::decode(decoder)?;
+            let requester = Subject::decode(decoder)?;
+            let intent = OutboxIntent::decode(decoder)?;
+            let nonce = IntentNonce::decode(decoder)?;
+            let request = OutboxRequest::decode(decoder)?;
+            let phase = OutboxPhase::decode(decoder)?;
+            let revisions = decoder.unsigned()?;
+            if revisions == 0
+                || request.scope() != intent.scope_for(requester)
+                || request.requester_ref().subject != requester
+                || request.nonce() != nonce
+                || Self::check_request_matches_intent(&intent, &request).is_err()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            if entries
+                .insert(
+                    id,
+                    OutboxEntry {
+                        id,
+                        requester,
+                        intent,
+                        nonce,
+                        request,
+                        phase,
+                        revisions,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        Ok(Self { entries })
+    }
 }

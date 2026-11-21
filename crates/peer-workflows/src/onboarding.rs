@@ -192,6 +192,72 @@ impl UserSetupState {
         status.identity = Some(identity);
         Ok(())
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        match self.status {
+            None => encoder.array(0),
+            Some(status) => {
+                encoder.array(1);
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                status.request.encode(encoder);
+                match status.material {
+                    Some(receipt) => receipt.encode(encoder),
+                    None => encoder.null(),
+                }
+                match status.identity {
+                    Some(identity) => {
+                        encoder.array(1);
+                        encoder.array(2);
+                        identity.subject.encode(encoder);
+                        identity.genesis.encode(encoder);
+                    }
+                    None => encoder.array(0),
+                }
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.array_len()? {
+            0 => Ok(Self { status: None }),
+            1 => {
+                decoder.array(4)?;
+                SchemaVersion::decode(decoder)?;
+                let request = RecoverySetupRequest::decode(decoder)?;
+                let material: Option<RecoveryMaterialReceipt> = decoder.optional()?;
+                if let Some(receipt) = material
+                    && (receipt.request != request || receipt.material.profile != request.profile)
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let identity = match decoder.array_len()? {
+                    0 => None,
+                    1 => {
+                        decoder.array(2)?;
+                        let subject = Subject::decode(decoder)?;
+                        let genesis = UserControlId::decode(decoder)?;
+                        let Some(receipt) = material else {
+                            return Err(DecodeError::InvalidValue);
+                        };
+                        if subject.user != receipt.material.user {
+                            return Err(DecodeError::InvalidValue);
+                        }
+                        Some(UserSetupIdentity { subject, genesis })
+                    }
+                    _ => return Err(DecodeError::InvalidValue),
+                };
+                Ok(Self {
+                    status: Some(UserSetupStatus {
+                        request,
+                        material,
+                        identity,
+                    }),
+                })
+            }
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
 }
 
 impl WireValue for UserSetupEvent {

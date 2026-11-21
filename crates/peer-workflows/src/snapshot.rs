@@ -1,0 +1,359 @@
+use std::collections::BTreeMap;
+
+use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use protocol_types::local::RecordRevision;
+use protocol_types::{LocalRecordId, ObjectId};
+use replica_kernel::ControlTransition;
+use replica_kernel::files::SignedResourceFact;
+use replica_kernel::retention::{ObjectDescriptor, ProtectionRoot};
+
+use crate::control_work::DomainControlWorkIndex;
+use crate::custody::CustodyIndex;
+use crate::invitation::InvitationIndex;
+use crate::journal::{SessionCheckpoint, SessionEvent};
+use crate::onboarding::UserSetupState;
+use crate::outbox::ManagementOutboxIndex;
+use crate::pairing::PairingIndex;
+use crate::protection::ProtectionIndex;
+use crate::seal_cache::ResourceSealProofIndex;
+use crate::work::WorkIndex;
+
+pub(crate) const SNAPSHOT_LOCATOR: &[u8] = b"session-snapshot-v1";
+pub(crate) const SESSION_SNAPSHOT_INTERVAL: u64 = 256;
+
+/// Minimal cryptographic replay entry needed to reconstruct `Kernel` and
+/// `ControlEvidenceIndex` from scratch without scanning ephemeral journal entries.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum KernelReplayEntry {
+    Control {
+        sequence: u64,
+        entry_id: ObjectId,
+        transition: ControlTransition,
+    },
+    Admit(SignedResourceFact),
+    RetainHistory(SignedResourceFact),
+    PrepareFileCandidate(SignedResourceFact),
+}
+
+impl KernelReplayEntry {
+    pub fn from_session_event(
+        sequence: u64,
+        entry_id: ObjectId,
+        event: &SessionEvent,
+    ) -> Option<Self> {
+        match event {
+            SessionEvent::Control(transition) => Some(Self::Control {
+                sequence,
+                entry_id,
+                transition: transition.clone(),
+            }),
+            SessionEvent::Admit(fact) => Some(Self::Admit(fact.clone())),
+            SessionEvent::RetainHistory(fact) => Some(Self::RetainHistory(fact.clone())),
+            SessionEvent::PrepareFileCandidate(fact) => {
+                Some(Self::PrepareFileCandidate(fact.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl WireValue for KernelReplayEntry {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::Control {
+                sequence,
+                entry_id,
+                transition,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(0);
+                encoder.unsigned(*sequence);
+                entry_id.encode(encoder);
+                transition.encode(encoder);
+            }
+            Self::Admit(fact) => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                fact.encode(encoder);
+            }
+            Self::RetainHistory(fact) => {
+                encoder.array(2);
+                encoder.unsigned(2);
+                fact.encode(encoder);
+            }
+            Self::PrepareFileCandidate(fact) => {
+                encoder.array(2);
+                encoder.unsigned(3);
+                fact.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.array_len()?;
+        match (len, decoder.unsigned()?) {
+            (4, 0) => {
+                let sequence = decoder.unsigned()?;
+                if sequence == 0 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::Control {
+                    sequence,
+                    entry_id: ObjectId::decode(decoder)?,
+                    transition: ControlTransition::decode(decoder)?,
+                })
+            }
+            (2, 1) => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
+            (2, 2) => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
+            (2, 3) => Ok(Self::PrepareFileCandidate(SignedResourceFact::decode(
+                decoder,
+            )?)),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+/// Encrypted compacted session state at `sequence`. Replaying `kernel_replay`
+/// still performs full cryptographic `Kernel` verification on cold start while
+/// eliminating ephemeral journal entries up to `sequence`.
+pub(crate) struct SessionSnapshotV1 {
+    pub sequence: u64,
+    pub tail: ObjectId,
+    pub checkpoint: SessionCheckpoint,
+    pub retention_events: u64,
+    pub effects: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+    pub kernel_replay: Vec<KernelReplayEntry>,
+    pub retention_objects: Vec<ObjectDescriptor>,
+    pub retention_roots: Vec<ProtectionRoot>,
+    pub retention_deleting: Vec<ObjectId>,
+    pub work: WorkIndex,
+    pub user_setup: UserSetupState,
+    pub control_work: DomainControlWorkIndex,
+    pub protection: ProtectionIndex,
+    pub custody: CustodyIndex,
+    pub outbox: ManagementOutboxIndex,
+    pub pairing: PairingIndex,
+    pub invitations: InvitationIndex,
+    pub seal_cache: ResourceSealProofIndex,
+}
+
+/// Borrowed view used to encode `SessionSnapshotV1` directly from live session
+/// indices without cloning large in-memory index structures.
+pub(crate) struct SessionSnapshotRef<'a> {
+    pub sequence: u64,
+    pub tail: ObjectId,
+    pub checkpoint: &'a SessionCheckpoint,
+    pub retention_events: u64,
+    pub effects: &'a BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+    pub kernel_replay: &'a [KernelReplayEntry],
+    pub retention_objects: Vec<ObjectDescriptor>,
+    pub retention_roots: Vec<ProtectionRoot>,
+    pub retention_deleting: Vec<ObjectId>,
+    pub work: &'a WorkIndex,
+    pub user_setup: &'a UserSetupState,
+    pub control_work: &'a DomainControlWorkIndex,
+    pub protection: &'a ProtectionIndex,
+    pub custody: &'a CustodyIndex,
+    pub outbox: &'a ManagementOutboxIndex,
+    pub pairing: &'a PairingIndex,
+    pub invitations: &'a InvitationIndex,
+    pub seal_cache: &'a ResourceSealProofIndex,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn encode_snapshot_fields(
+    encoder: &mut Encoder,
+    sequence: u64,
+    tail: ObjectId,
+    checkpoint: &SessionCheckpoint,
+    retention_events: u64,
+    effects: &BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+    kernel_replay: &[KernelReplayEntry],
+    retention_objects: &[ObjectDescriptor],
+    retention_roots: &[ProtectionRoot],
+    retention_deleting: &[ObjectId],
+    work: &WorkIndex,
+    user_setup: &UserSetupState,
+    control_work: &DomainControlWorkIndex,
+    protection: &ProtectionIndex,
+    custody: &CustodyIndex,
+    outbox: &ManagementOutboxIndex,
+    pairing: &PairingIndex,
+    invitations: &InvitationIndex,
+    seal_cache: &ResourceSealProofIndex,
+) {
+    encoder.array(19);
+    SchemaVersion.encode(encoder);
+    encoder.unsigned(sequence);
+    tail.encode(encoder);
+    checkpoint.encode(encoder);
+    encoder.unsigned(retention_events);
+    encoder.array(effects.len() as u64);
+    for (key, (revision, fingerprint)) in effects {
+        encoder.array(3);
+        key.encode(encoder);
+        revision.encode(encoder);
+        fingerprint.encode(encoder);
+    }
+    encoder.array(kernel_replay.len() as u64);
+    for entry in kernel_replay {
+        entry.encode(encoder);
+    }
+    encoder.array(retention_objects.len() as u64);
+    for obj in retention_objects {
+        obj.encode(encoder);
+    }
+    encoder.array(retention_roots.len() as u64);
+    for root in retention_roots {
+        root.encode(encoder);
+    }
+    encoder.array(retention_deleting.len() as u64);
+    for id in retention_deleting {
+        id.encode(encoder);
+    }
+    work.encode_snapshot(encoder);
+    user_setup.encode_snapshot(encoder);
+    control_work.encode_snapshot(encoder);
+    protection.encode_snapshot(encoder);
+    custody.encode_snapshot(encoder);
+    outbox.encode_snapshot(encoder);
+    pairing.encode_snapshot(encoder);
+    invitations.encode_snapshot(encoder);
+    seal_cache.encode_snapshot(encoder);
+}
+
+impl WireValue for SessionSnapshotRef<'_> {
+    fn encode(&self, encoder: &mut Encoder) {
+        encode_snapshot_fields(
+            encoder,
+            self.sequence,
+            self.tail,
+            self.checkpoint,
+            self.retention_events,
+            self.effects,
+            self.kernel_replay,
+            &self.retention_objects,
+            &self.retention_roots,
+            &self.retention_deleting,
+            self.work,
+            self.user_setup,
+            self.control_work,
+            self.protection,
+            self.custody,
+            self.outbox,
+            self.pairing,
+            self.invitations,
+            self.seal_cache,
+        );
+    }
+
+    fn decode(_decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Err(DecodeError::UnsupportedProfile)
+    }
+}
+
+impl WireValue for SessionSnapshotV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encode_snapshot_fields(
+            encoder,
+            self.sequence,
+            self.tail,
+            &self.checkpoint,
+            self.retention_events,
+            &self.effects,
+            &self.kernel_replay,
+            &self.retention_objects,
+            &self.retention_roots,
+            &self.retention_deleting,
+            &self.work,
+            &self.user_setup,
+            &self.control_work,
+            &self.protection,
+            &self.custody,
+            &self.outbox,
+            &self.pairing,
+            &self.invitations,
+            &self.seal_cache,
+        );
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(19)?;
+        SchemaVersion::decode(decoder)?;
+        let sequence = decoder.unsigned()?;
+        if sequence == 0 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let tail = ObjectId::decode(decoder)?;
+        let checkpoint = SessionCheckpoint::decode(decoder)?;
+        let retention_events = decoder.unsigned()?;
+        if retention_events != checkpoint.retention {
+            return Err(DecodeError::InvalidValue);
+        }
+        let effects_len = decoder.array_len()?;
+        let mut effects = BTreeMap::new();
+        for _ in 0..effects_len {
+            decoder.array(3)?;
+            let key = LocalRecordId::decode(decoder)?;
+            if effects
+                .last_key_value()
+                .is_some_and(|(last, _)| *last >= key)
+            {
+                return Err(DecodeError::NonCanonical);
+            }
+            effects.insert(
+                key,
+                (RecordRevision::decode(decoder)?, ObjectId::decode(decoder)?),
+            );
+        }
+        let replay_len = decoder.array_len()?;
+        let mut kernel_replay = Vec::new();
+        for _ in 0..replay_len {
+            kernel_replay.push(KernelReplayEntry::decode(decoder)?);
+        }
+        let objects_len = decoder.array_len()?;
+        let mut retention_objects = Vec::new();
+        for _ in 0..objects_len {
+            retention_objects.push(ObjectDescriptor::decode(decoder)?);
+        }
+        let roots_len = decoder.array_len()?;
+        let mut retention_roots = Vec::new();
+        for _ in 0..roots_len {
+            retention_roots.push(ProtectionRoot::decode(decoder)?);
+        }
+        let deleting_len = decoder.array_len()?;
+        let mut retention_deleting = Vec::new();
+        for _ in 0..deleting_len {
+            retention_deleting.push(ObjectId::decode(decoder)?);
+        }
+        let work = WorkIndex::decode_snapshot(decoder)?;
+        let user_setup = UserSetupState::decode_snapshot(decoder)?;
+        let control_work = DomainControlWorkIndex::decode_snapshot(decoder)?;
+        let protection = ProtectionIndex::decode_snapshot(decoder)?;
+        let custody = CustodyIndex::decode_snapshot(decoder)?;
+        let outbox = ManagementOutboxIndex::decode_snapshot(decoder)?;
+        let pairing = PairingIndex::decode_snapshot(decoder)?;
+        let invitations = InvitationIndex::decode_snapshot(decoder)?;
+        let seal_cache = ResourceSealProofIndex::decode_snapshot(decoder)?;
+        Ok(Self {
+            sequence,
+            tail,
+            checkpoint,
+            retention_events,
+            effects,
+            kernel_replay,
+            retention_objects,
+            retention_roots,
+            retention_deleting,
+            work,
+            user_setup,
+            control_work,
+            protection,
+            custody,
+            outbox,
+            pairing,
+            invitations,
+            seal_cache,
+        })
+    }
+}

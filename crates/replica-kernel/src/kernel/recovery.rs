@@ -1040,6 +1040,31 @@ fn historical_domain_devices(
             }
         }
     }
+    if let DomainChange::GrantPhaseAccess { grant } = &request.action.change {
+        let plan = &grant.plan;
+        let (&target_user, _) = plan
+            .identities
+            .iter()
+            .next()
+            .ok_or(RuleError::RecipientsMismatch)?;
+        if !authority.has_member_at(plan.base, target_user)? {
+            return Err(RuleError::NotAuthorized);
+        }
+        if plan.domain != authority.domain()
+            || plan.identities.len() != 1
+            || recipients_at_in(identities, &plan.identities)? != plan.recipients
+            || !plan
+                .recipients
+                .iter()
+                .eq(grant.envelopes.iter().map(|e| &e.recipient))
+            || !plan
+                .recipients
+                .iter()
+                .eq(grant.index_envelopes.iter().map(|e| &e.recipient))
+        {
+            return Err(RuleError::RecipientsMismatch);
+        }
+    }
     Ok((requester, verified_host, next_host))
 }
 

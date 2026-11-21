@@ -335,7 +335,9 @@ fn reconcile_skips_stale_history_grants_after_device_update() {
         .reconcile_domain_materials(&bob_caller, DOMAIN, &mut Entropy(0x90))
         .unwrap();
     assert!(reconciled.cached_phase_secrets.contains(&fixture.source));
-    assert_eq!(reconciled.cached_phase_secrets.len(), 2);
+    // Additive enrollment does not retire bob's original device, so bob reconciles
+    // the historical grant, the prior phase distribution, and the new phase distribution.
+    assert_eq!(reconciled.cached_phase_secrets.len(), 3);
     assert!(reconciled.cached_domain_index.is_some());
     recipient.open_crypto_ready(&bob_caller, DOMAIN).unwrap();
 }

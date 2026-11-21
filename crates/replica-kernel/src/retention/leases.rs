@@ -125,7 +125,7 @@ impl Retention {
             entry.revision = generation;
             if entry.references == 0 {
                 self.unresolved.remove(&id);
-                if let Some(children) = &entry.children {
+                if let Some(children) = entry.children() {
                     pending.extend(children.as_slice());
                 }
             }

@@ -330,6 +330,15 @@ fn ancestor_preflight_rejects_cached_material_after_fork_removal_recovery_or_ide
             }
             3 => {
                 let device = DeviceSigningKey::generate(&mut Entropy(0x85)).unwrap();
+                let new_bob = Subject {
+                    user: bob.subject.user,
+                    device: device.device_id(),
+                };
+                let next_bob_mgr = ManagementSigningKey::generate(
+                    ControlScope::User(bob.subject.user),
+                    &mut Entropy(0x87),
+                )
+                .unwrap();
                 receiver
                     .apply_control(
                         ControlTransition::ObserveUser(Box::new(user_record(
@@ -345,8 +354,10 @@ fn ancestor_preflight_rejects_cached_material_after_fork_removal_recovery_or_ide
                                     )
                                     .unwrap(),
                                 ],
-                                retire: CanonicalSet::new(vec![]),
-                                next_manager: None,
+                                retire: CanonicalSet::new(vec![bob.subject.device]),
+                                next_manager: Some(
+                                    Appointment::new(1, new_bob, &next_bob_mgr).unwrap(),
+                                ),
                             },
                             0x85,
                         ))),

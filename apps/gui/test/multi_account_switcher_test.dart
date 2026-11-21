@@ -210,7 +210,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
   }
 
   @override
-  BundlePreviewDto inspectPairingBundle({required String bundleHex}) {
+  Future<BundlePreviewDto> inspectPairingBundle({
+    required String bundleHex,
+  }) async {
     final u = pairingBundleUserMap[bundleHex];
     if (u == null) {
       throw const ClientErrorDto(
@@ -227,7 +229,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
   }
 
   @override
-  RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput}) {
+  Future<RecoveryCardPreviewDto> inspectRecoveryCard({
+    required List<int> cardInput,
+  }) async {
     final text = utf8.decode(cardInput).trim();
     final u = recoveryCardUserMap[text];
     if (u == null) {
@@ -244,7 +248,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
   }
 
   @override
-  BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex}) =>
+  Future<BundlePreviewDto> inspectRecoveryAssistBundle({
+    required String bundleHex,
+  }) async =>
       const BundlePreviewDto(
         kind: BundleKindDto.recoveryAssist,
         idHex: 'ep_assist',

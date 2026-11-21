@@ -416,4 +416,27 @@ impl ImportIndex {
     pub fn next_pending(&self, subject: Subject) -> Option<FileImportId> {
         self.pending.get(&subject)?.first().copied()
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        let total: usize = self.entries.values().map(BTreeMap::len).sum();
+        encoder.array(total as u64);
+        for entries in self.entries.values() {
+            for binding in entries.values() {
+                binding.encode(encoder);
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let count = decoder.array_len()?;
+        let mut index = Self::default();
+        for _ in 0..count {
+            let binding = ImportBinding::decode(decoder)?;
+            if index.get(binding.subject, binding.status.id).is_some() {
+                return Err(DecodeError::InvalidValue);
+            }
+            index.record(binding);
+        }
+        Ok(index)
+    }
 }

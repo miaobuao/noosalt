@@ -745,4 +745,163 @@ impl PairingIndex {
     pub fn enrollee(&self) -> Option<&EnrolleePairingState> {
         self.enrollee.as_ref()
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.approver.len() as u64);
+        for state in self.approver.values() {
+            encoder.array(12);
+            state.ceremony.encode(encoder);
+            state.approver.encode(encoder);
+            state.protocol_profile.encode(encoder);
+            state.identity_profile.encode(encoder);
+            state.approver_endpoint.encode(encoder);
+            encoder.unsigned(match state.phase {
+                ApproverPairingPhase::Offered => 0,
+                ApproverPairingPhase::Challenged => 1,
+                ApproverPairingPhase::Verified => 2,
+                ApproverPairingPhase::Approved => 3,
+                ApproverPairingPhase::Rejected => 4,
+            });
+            encoder.boolean(state.verified);
+            match &state.registration {
+                Some(reg) => reg.encode(encoder),
+                None => encoder.null(),
+            }
+            match &state.enrollee_challenge {
+                Some(c) => {
+                    encoder.array(1);
+                    encoder.bytes(c);
+                }
+                None => encoder.array(0),
+            }
+            match &state.approver_challenge {
+                Some(c) => {
+                    encoder.array(1);
+                    encoder.bytes(c);
+                }
+                None => encoder.array(0),
+            }
+            match state.operation {
+                Some(op) => op.encode(encoder),
+                None => encoder.null(),
+            }
+            encoder.boolean(state.dismissed);
+        }
+        match &self.enrollee {
+            None => encoder.array(0),
+            Some(state) => {
+                encoder.array(1);
+                encoder.array(9);
+                state.ceremony.encode(encoder);
+                state.offer_user.encode(encoder);
+                state.identity_profile.encode(encoder);
+                state.protocol_profile.encode(encoder);
+                state.approver.encode(encoder);
+                state.approver_endpoint.encode(encoder);
+                state.registration.encode(encoder);
+                encoder.bytes(&state.enrollee_challenge);
+                encoder.unsigned(match state.phase {
+                    EnrolleePairingPhase::Initialized => 0,
+                    EnrolleePairingPhase::ApproverVerified => 1,
+                    EnrolleePairingPhase::Enrolled => 2,
+                    EnrolleePairingPhase::Rejected => 3,
+                });
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let approver_count = decoder.array_len()?;
+        let mut approver = BTreeMap::new();
+        for _ in 0..approver_count {
+            decoder.array(12)?;
+            let ceremony = PairingCeremonyId::decode(decoder)?;
+            let approver_subject = Subject::decode(decoder)?;
+            let protocol_profile = ProtocolProfileId::decode(decoder)?;
+            let identity_profile = IdentityProfileId::decode(decoder)?;
+            let approver_endpoint = EndpointId::decode(decoder)?;
+            let phase = match decoder.unsigned()? {
+                0 => ApproverPairingPhase::Offered,
+                1 => ApproverPairingPhase::Challenged,
+                2 => ApproverPairingPhase::Verified,
+                3 => ApproverPairingPhase::Approved,
+                4 => ApproverPairingPhase::Rejected,
+                _ => return Err(DecodeError::UnsupportedProfile),
+            };
+            let verified = decoder.boolean()?;
+            let registration: Option<DeviceRegistration> = decoder.optional()?;
+            let enrollee_challenge = match decoder.array_len()? {
+                0 => None,
+                1 => Some(decoder.fixed_bytes::<32>()?),
+                _ => return Err(DecodeError::InvalidValue),
+            };
+            let approver_challenge = match decoder.array_len()? {
+                0 => None,
+                1 => Some(decoder.fixed_bytes::<32>()?),
+                _ => return Err(DecodeError::InvalidValue),
+            };
+            let operation: Option<OperationId> = decoder.optional()?;
+            let dismissed = decoder.boolean()?;
+            if approver
+                .insert(
+                    ceremony,
+                    ApproverPairingState {
+                        ceremony,
+                        approver: approver_subject,
+                        protocol_profile,
+                        identity_profile,
+                        approver_endpoint,
+                        phase,
+                        verified,
+                        registration,
+                        enrollee_challenge,
+                        approver_challenge,
+                        operation,
+                        dismissed,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        let enrollee = match decoder.array_len()? {
+            0 => None,
+            1 => {
+                decoder.array(9)?;
+                let ceremony = PairingCeremonyId::decode(decoder)?;
+                let offer_user = UserId::decode(decoder)?;
+                let identity_profile = IdentityProfileId::decode(decoder)?;
+                let protocol_profile = ProtocolProfileId::decode(decoder)?;
+                let approver_ref = DeviceRef::decode(decoder)?;
+                let approver_endpoint = EndpointId::decode(decoder)?;
+                let registration = DeviceRegistration::decode(decoder)?;
+                let enrollee_challenge = decoder.fixed_bytes::<32>()?;
+                let phase = match decoder.unsigned()? {
+                    0 => EnrolleePairingPhase::Initialized,
+                    1 => EnrolleePairingPhase::ApproverVerified,
+                    2 => EnrolleePairingPhase::Enrolled,
+                    3 => EnrolleePairingPhase::Rejected,
+                    _ => return Err(DecodeError::UnsupportedProfile),
+                };
+                Some(EnrolleePairingState {
+                    ceremony,
+                    offer_user,
+                    identity_profile,
+                    protocol_profile,
+                    approver: approver_ref,
+                    approver_endpoint,
+                    registration,
+                    enrollee_challenge,
+                    phase,
+                })
+            }
+            _ => return Err(DecodeError::InvalidValue),
+        };
+        Ok(Self { approver, enrollee })
+    }
 }

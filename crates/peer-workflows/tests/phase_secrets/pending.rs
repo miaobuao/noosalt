@@ -260,6 +260,33 @@ fn material_preflight_rejects_nonmembers_forks_stale_plans_and_lock_before_priva
             &[&alice, &bob],
             0xf0,
         );
+        let extra_alice = DeviceSigningKey::generate(&mut Entropy(0x61)).unwrap();
+        if mode == 2 {
+            let enroll_extra = user_record(
+                &alice,
+                alice.genesis.id(),
+                DeviceChanges {
+                    enroll: vec![
+                        DeviceRegistration::sign(
+                            alice.subject.user,
+                            EndpointId::from_bytes([0x61; 32]),
+                            [0x62; 32],
+                            &extra_alice,
+                        )
+                        .unwrap(),
+                    ],
+                    retire: CanonicalSet::new(vec![]),
+                    next_manager: None,
+                },
+                0x61,
+            );
+            session
+                .apply_control(
+                    ControlTransition::ObserveUser(Box::new(enroll_extra)),
+                    &mut Entropy(0x62),
+                )
+                .unwrap();
+        }
         let fork = domain_record(
             session.kernel().unwrap(),
             &alice,
@@ -286,21 +313,12 @@ fn material_preflight_rejects_nonmembers_forks_stale_plans_and_lock_before_priva
                 RuleError::ControlFork
             }
             2 => {
-                let device = DeviceSigningKey::generate(&mut Entropy(0x65)).unwrap();
                 let change = user_record(
                     &alice,
-                    alice.genesis.id(),
+                    alice.reference(session.kernel().unwrap()).control,
                     DeviceChanges {
-                        enroll: vec![
-                            DeviceRegistration::sign(
-                                alice.subject.user,
-                                EndpointId::from_bytes([0x65; 32]),
-                                [0x66; 32],
-                                &device,
-                            )
-                            .unwrap(),
-                        ],
-                        retire: CanonicalSet::new(vec![]),
+                        enroll: vec![],
+                        retire: CanonicalSet::new(vec![extra_alice.device_id()]),
                         next_manager: None,
                     },
                     0x65,

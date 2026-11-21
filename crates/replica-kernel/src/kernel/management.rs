@@ -100,18 +100,21 @@ impl Kernel {
         // must use every selected recipient frontier known now.
         match &request.body.action.change {
             DomainChange::RotateSecret { distribution } => {
-                self.require_current_recipients(&distribution.plan)?
+                self.require_exact_current_recipients(&distribution.plan)?
             }
             DomainChange::GrantHistory { grant } => {
-                self.require_current_recipients(&grant.plan.recipients)?
+                self.require_exact_current_recipients(&grant.plan.recipients)?
             }
             DomainChange::AdmitMemberWithGrant {
                 grant, phase_grant, ..
             } => {
                 self.current_bound(grant.issuer)?;
                 if let Some(pg) = phase_grant {
-                    self.require_current_recipients(&pg.plan)?;
+                    self.require_exact_current_recipients(&pg.plan)?;
                 }
+            }
+            DomainChange::GrantPhaseAccess { grant } => {
+                self.require_exact_current_recipients(&grant.plan)?;
             }
             _ => {}
         }
@@ -161,6 +164,18 @@ impl Kernel {
             if let Some(pg) = phase_grant {
                 self.validate_phase_access_grant_at(authority, *user, pg)?;
             }
+        }
+        if let DomainChange::GrantPhaseAccess { grant } = &request.action.change {
+            let (&target_user, _) = grant
+                .plan
+                .identities
+                .iter()
+                .next()
+                .ok_or(RuleError::RecipientsMismatch)?;
+            if !authority.has_member_at(grant.plan.base, target_user)? {
+                return Err(RuleError::NotAuthorized);
+            }
+            self.validate_phase_access_grant_at(authority, target_user, grant)?;
         }
         Ok(ControlDevices {
             requester,

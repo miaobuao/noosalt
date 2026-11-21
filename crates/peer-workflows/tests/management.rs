@@ -256,10 +256,17 @@ fn new_key_signatures_recheck_identity_cuts_without_rejecting_original_historica
                 &mut Entropy(0x69),
             )
             .unwrap();
-        assert!(matches!(
-            session.open_crypto_ready(&caller, DOMAIN),
-            Err(IntentError::Rule(RuleError::StaleGeneration))
-        ));
+        if retirement {
+            assert!(matches!(
+                session.open_crypto_ready(&caller, DOMAIN),
+                Err(IntentError::Rule(RuleError::StaleGeneration))
+            ));
+        } else {
+            assert!(!matches!(
+                session.open_crypto_ready(&caller, DOMAIN),
+                Err(IntentError::Rule(RuleError::StaleGeneration))
+            ));
+        }
         let fresh = session
             .kernel()
             .unwrap()

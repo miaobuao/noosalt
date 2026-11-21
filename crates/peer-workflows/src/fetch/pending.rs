@@ -64,4 +64,17 @@ impl PendingFetches {
     pub(super) fn ids(&self) -> impl Iterator<Item = FileFetchId> + '_ {
         self.links.keys().copied()
     }
+
+    pub(super) fn fifo_ids(&self) -> Vec<FileFetchId> {
+        let Some(head) = self.head else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(self.links.len());
+        let mut current = head;
+        for _ in 0..self.links.len() {
+            out.push(current);
+            current = self.links[&current].next;
+        }
+        out
+    }
 }

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::envelope::{
@@ -221,6 +221,7 @@ pub(crate) struct PhaseKeySource {
     pub distribution: KeyDistribution,
     binding: OnceLock<PhaseSecretBinding>,
     index_context: OnceLock<EnvelopeContextV1>,
+    verified_revision: Mutex<Option<crate::lifetime::Revision>>,
 }
 
 impl PhaseKeySource {
@@ -229,6 +230,7 @@ impl PhaseKeySource {
             distribution,
             binding: OnceLock::new(),
             index_context: OnceLock::new(),
+            verified_revision: Mutex::new(None),
         }
     }
 
@@ -240,6 +242,21 @@ impl PhaseKeySource {
     pub fn index_context(&self) -> &EnvelopeContextV1 {
         self.index_context
             .get_or_init(|| self.distribution.plan.index_context())
+    }
+
+    pub fn is_verified_at(&self, revision: &crate::lifetime::Revision) -> bool {
+        self.verified_revision
+            .lock()
+            .expect("phase key verified revision poisoned")
+            .as_ref()
+            .is_some_and(|cached| cached == revision)
+    }
+
+    pub fn mark_verified_at(&self, revision: crate::lifetime::Revision) {
+        *self
+            .verified_revision
+            .lock()
+            .expect("phase key verified revision poisoned") = Some(revision);
     }
 }
 

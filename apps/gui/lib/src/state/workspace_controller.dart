@@ -595,12 +595,12 @@ class WorkspaceController extends ChangeNotifier {
     }
   }
 
-  void discardPreparedRecoveryCard(String preparationId) {
+  Future<void> discardPreparedRecoveryCard(String preparationId) async {
     if (preparationId.isEmpty) {
       return;
     }
     try {
-      gateway.discardPreparedRecoveryCard(preparationId: preparationId);
+      await gateway.discardPreparedRecoveryCard(preparationId: preparationId);
     } catch (_) {}
   }
 
@@ -640,15 +640,15 @@ class WorkspaceController extends ChangeNotifier {
     return created;
   }
 
-  RecoveryCardPreviewDto inspectRecoveryCard(List<int> cardInput) {
+  Future<RecoveryCardPreviewDto> inspectRecoveryCard(List<int> cardInput) {
     return gateway.inspectRecoveryCard(cardInput: cardInput);
   }
 
-  BundlePreviewDto inspectRecoveryAssistBundle(String bundleHex) {
+  Future<BundlePreviewDto> inspectRecoveryAssistBundle(String bundleHex) {
     return gateway.inspectRecoveryAssistBundle(bundleHex: bundleHex);
   }
 
-  BundlePreviewDto inspectPairingBundle(String bundleHex) {
+  Future<BundlePreviewDto> inspectPairingBundle(String bundleHex) {
     return gateway.inspectPairingBundle(bundleHex: bundleHex);
   }
 

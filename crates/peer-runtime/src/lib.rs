@@ -9,7 +9,7 @@ pub use cursor::{
 
 pub mod actor;
 pub mod entropy;
-mod gossip;
+pub mod gossip;
 mod sync;
 
 pub use actor::{RuntimeConfig, RuntimeError, RuntimeHandle, SyncPolicy};

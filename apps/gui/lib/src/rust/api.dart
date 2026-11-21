@@ -8,28 +8,31 @@ import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-ParsedSpacePathDto validateSpacePath({required String raw}) =>
+Future<ParsedSpacePathDto> validateSpacePath({required String raw}) =>
     GuiBridgeLib.instance.api.crateApiValidateSpacePath(raw: raw);
 
-BundlePreviewDto inspectPairingBundle({required String bundleHex}) =>
+Future<BundlePreviewDto> inspectPairingBundle({required String bundleHex}) =>
     GuiBridgeLib.instance.api.crateApiInspectPairingBundle(
       bundleHex: bundleHex,
     );
 
-BundlePreviewDto inspectInvitationBundle({required String bundleHex}) =>
+Future<BundlePreviewDto> inspectInvitationBundle({required String bundleHex}) =>
     GuiBridgeLib.instance.api.crateApiInspectInvitationBundle(
       bundleHex: bundleHex,
     );
 
-BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex}) =>
-    GuiBridgeLib.instance.api.crateApiInspectRecoveryAssistBundle(
-      bundleHex: bundleHex,
-    );
+Future<BundlePreviewDto> inspectRecoveryAssistBundle({
+  required String bundleHex,
+}) => GuiBridgeLib.instance.api.crateApiInspectRecoveryAssistBundle(
+  bundleHex: bundleHex,
+);
 
-RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput}) =>
+Future<RecoveryCardPreviewDto> inspectRecoveryCard({
+  required List<int> cardInput,
+}) =>
     GuiBridgeLib.instance.api.crateApiInspectRecoveryCard(cardInput: cardInput);
 
-void discardPreparedRecoveryCard({required String preparationId}) =>
+Future<void> discardPreparedRecoveryCard({required String preparationId}) =>
     GuiBridgeLib.instance.api.crateApiDiscardPreparedRecoveryCard(
       preparationId: preparationId,
     );

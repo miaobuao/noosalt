@@ -317,9 +317,23 @@ fn identity_cut_drift_blocks_new_grants_and_current_publication_not_original_his
             &protocol_types::seal::HistorySealIndex::empty(DOMAIN),
         )
         .unwrap();
+    // Additive enrollment blocks signing stale candidates, but does not stall
+    // publication of an already-accepted grant; only the new device lacks access.
+    kernel
+        .open_history_key_publication(&caller, DOMAIN, control)
+        .unwrap();
+    let new_bob = kernel
+        .authenticate(
+            Subject {
+                user: bob.user,
+                device: protocol_crypto::DeviceSigner::device_id(&key),
+            },
+            &key,
+        )
+        .unwrap();
     assert!(matches!(
-        kernel.open_history_key_publication(&caller, DOMAIN, control),
-        Err(RuleError::StaleGeneration)
+        kernel.open_historical_phase_secret_handle(&new_bob, DOMAIN, control),
+        Err(RuleError::NotAuthorized)
     ));
     let fresh = prepare(&kernel, &alice, &bob, policy, &secret);
     assert_eq!(fresh.envelopes.len(), 2);

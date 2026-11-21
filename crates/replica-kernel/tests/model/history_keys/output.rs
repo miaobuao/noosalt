@@ -337,15 +337,20 @@ fn new_device_cuts_invalidate_handles_not_the_users_completed_history_disclosure
         kernel.read_file_version(&handle),
         Err(RuleError::StaleGeneration)
     );
-    assert!(matches!(
-        kernel.open_history_key_publication(&alice.caller(&kernel), DOMAIN, control),
-        Err(RuleError::StaleGeneration)
-    ));
+    // Additive enrollment invalidates held handles, but does not stall existing
+    // recipients or publication; the newly enrolled device still needs a grant.
+    kernel
+        .open_history_key_publication(&alice.caller(&kernel), DOMAIN, control)
+        .unwrap();
     let subject = Subject {
         user: bob.user,
         device: device.device_id(),
     };
     let caller = kernel.authenticate(subject, &device).unwrap();
+    assert!(matches!(
+        kernel.open_historical_phase_secret_handle(&caller, DOMAIN, control),
+        Err(RuleError::NotAuthorized)
+    ));
     let reader = kernel.open_read(&caller, DOMAIN, RESOURCE, &[]).unwrap();
     assert_eq!(kernel.read_fact(&reader, old[0].id()), Ok(&old[0]));
     let handle = kernel
@@ -359,4 +364,23 @@ fn new_device_cuts_invalidate_handles_not_the_users_completed_history_disclosure
         )
         .unwrap();
     assert_eq!(kernel.read_file_version(&handle), Ok(file_version(&old[0])));
+    // Retiring Bob's originally granted device (with management handoff to the
+    // new device) immediately stalls the history grant.
+    let next_bob_manager =
+        ManagementSigningKey::generate(ControlScope::User(bob.user), &mut Entropy(0x82)).unwrap();
+    let retired = user_record(
+        &bob,
+        protocol_types::UserControlId::from_object_id(enrolled.object_id()),
+        DeviceChanges {
+            enroll: vec![],
+            retire: CanonicalSet::new(vec![bob.device.device_id()]),
+            next_manager: Some(Appointment::new(1, subject, &next_bob_manager).unwrap()),
+        },
+        6,
+    );
+    kernel.observe_user(&retired).unwrap();
+    assert!(matches!(
+        kernel.open_history_key_publication(&alice.caller(&kernel), DOMAIN, control),
+        Err(RuleError::StaleGeneration)
+    ));
 }

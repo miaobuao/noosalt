@@ -5,7 +5,8 @@ use protocol_crypto::{DeviceSigner, EntropySource, LocalStoreKey};
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::seal::{HistorySealIndex, ResourceSealProof};
 use protocol_types::{
-    AccessDomainId, DomainControlId, FactId, LocalStoreId, ResourceKind, ResourceRef,
+    AccessDomainId, DomainControlId, FactId, LocalRecordId, LocalStoreId, ObjectId, ResourceKind,
+    ResourceRef,
 };
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
 use replica_kernel::replication::{AuthenticatedConnection, ReplicaDomainCatalogResponse};
@@ -31,6 +32,10 @@ use crate::pairing::PairingIndex;
 use crate::protection::{ProtectionChanges, ProtectionIndex};
 use crate::replication::BodyDemands;
 use crate::seal_cache::{CachedResourceSealProof, ResourceSealProofIndex};
+use crate::snapshot::{
+    KernelReplayEntry, SESSION_SNAPSHOT_INTERVAL, SNAPSHOT_LOCATOR, SessionSnapshotRef,
+    SessionSnapshotV1,
+};
 use crate::store::{ClosedStore, EncryptedStore, GuardedCommitError};
 use crate::work::WorkIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
@@ -87,6 +92,11 @@ pub struct ResourceSession<R: Repository> {
     pending: Option<PendingTransition>,
     blocked: bool,
     locked: bool,
+    kernel_replay: Vec<KernelReplayEntry>,
+    effects: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)>,
+    retention_events: u64,
+    last_snapshot_sequence: u64,
+    snapshot_revision: Option<RecordRevision>,
 }
 
 struct PendingTransition {
@@ -236,6 +246,11 @@ impl<R: Repository> ResourceSession<R> {
             pending: None,
             blocked: true,
             locked: false,
+            kernel_replay: Vec::new(),
+            effects: BTreeMap::new(),
+            retention_events: 0,
+            last_snapshot_sequence: 0,
+            snapshot_revision: None,
         };
         match session.recover(entropy) {
             Ok(()) => Ok(session),
@@ -346,7 +361,82 @@ impl<R: Repository> ResourceSession<R> {
         writes: Vec<RecordWrite>,
         entropy: &mut impl EntropySource,
     ) -> Result<(), IntentError> {
-        self.persist_event_with_deferred(event, writes, None, entropy)
+        self.persist_event_with_deferred(event, writes, None, entropy)?;
+        if !self.locked
+            && !self.blocked
+            && self.pending.is_none()
+            && self
+                .frontier
+                .count
+                .saturating_sub(self.last_snapshot_sequence)
+                >= SESSION_SNAPSHOT_INTERVAL
+        {
+            self.compact_snapshot(entropy)?;
+        }
+        Ok(())
+    }
+
+    /// Encrypt and persist a compacted snapshot of the current session state at
+    /// `self.frontier.count`, enabling fast recovery without replaying earlier
+    /// ephemeral journal entries. Returns `Ok(true)` if a new snapshot was written.
+    pub fn compact_snapshot(
+        &mut self,
+        entropy: &mut impl EntropySource,
+    ) -> Result<bool, IntentError> {
+        self.check_ready()?;
+        if self.locked {
+            return Err(replica_kernel::RuleError::Locked.into());
+        }
+        if self.blocked
+            || self.pending.is_some()
+            || self.frontier.count == 0
+            || self.frontier.count <= self.last_snapshot_sequence
+        {
+            return Ok(false);
+        }
+        let Some(tail) = self.frontier.tail else {
+            return Err(IntentError::InvalidSessionState);
+        };
+        let (retention_objects, retention_roots, retention_deleting) =
+            self.retention.snapshot_state();
+        let snapshot = SessionSnapshotRef {
+            sequence: self.frontier.count,
+            tail,
+            checkpoint: &self.frontier.checkpoint,
+            retention_events: self.retention_events,
+            effects: &self.effects,
+            kernel_replay: &self.kernel_replay,
+            retention_objects,
+            retention_roots,
+            retention_deleting,
+            work: &self.work,
+            user_setup: &self.user_setup,
+            control_work: &self.control_work,
+            protection: &self.protection,
+            custody: &self.custody,
+            outbox: &self.outbox,
+            pairing: &self.pairing,
+            invitations: &self.invitations,
+            seal_cache: &self.seal_cache,
+        };
+        let key = self
+            .store
+            .record_key(LocalRecordPurpose::SessionSnapshot, SNAPSHOT_LOCATOR)?;
+        let write = self.store.prepare_write(
+            key,
+            LocalRecordPurpose::SessionSnapshot,
+            self.snapshot_revision,
+            &snapshot,
+            entropy,
+        )?;
+        let next_revision = write.revision()?;
+        if let Err(error) = self.store.commit(vec![write]) {
+            self.blocked = true;
+            return Err(error);
+        }
+        self.last_snapshot_sequence = self.frontier.count;
+        self.snapshot_revision = Some(next_revision);
+        Ok(true)
     }
 
     pub(crate) fn persist_file_candidate(
@@ -567,6 +657,13 @@ impl<R: Repository> ResourceSession<R> {
         self.user_setup
             .observe_local_initialization(&entry, &self.store)?;
         self.control_evidence.observe(count, entry_id, &entry.event);
+        if let Some(replay_entry) =
+            KernelReplayEntry::from_session_event(count, entry_id, &entry.event)
+        {
+            self.kernel_replay.push(replay_entry);
+        }
+        self.effects.extend(entry.effects);
+        self.retention_events = frontier.checkpoint.retention;
         self.frontier = frontier;
         self.pending = None;
         self.blocked = false;
@@ -594,69 +691,236 @@ impl<R: Repository> ResourceSession<R> {
         if frontier.count.checked_add(1) != Some(stored.revision.get()) {
             return Err(IntentError::InvalidSessionState);
         }
+        let snapshot_key = self
+            .store
+            .record_key(LocalRecordPurpose::SessionSnapshot, SNAPSHOT_LOCATOR)?;
+        let loaded_snapshot = self
+            .store
+            .read::<SessionSnapshotV1>(snapshot_key, LocalRecordPurpose::SessionSnapshot)?;
+
         let mut kernel = Kernel::new(entropy)?;
-        let mut retention = Retention::new(entropy)?;
-        let mut work = WorkIndex::default();
-        let mut user_setup = UserSetupState::default();
-        let mut control_work = DomainControlWorkIndex::default();
-        let mut protection = ProtectionIndex::default();
-        let mut custody = CustodyIndex::default();
+        let mut retention;
+        let mut work;
+        let mut user_setup;
+        let mut control_work;
+        let mut protection;
+        let mut custody;
         let mut control_evidence = ControlEvidenceIndex::default();
-        let mut outbox = ManagementOutboxIndex::default();
-        let mut pairing = PairingIndex::default();
-        let mut invitations = InvitationIndex::default();
-        let mut seal_cache = ResourceSealProofIndex::default();
-        let mut retention_events = 0_u64;
-        let mut previous = None;
-        let mut effects = BTreeMap::new();
-        for sequence in 1..=frontier.count {
-            let key = self
-                .store
-                .record_key(LocalRecordPurpose::SessionEntry, &sequence.to_be_bytes())?;
-            let (entry, record) = self
-                .store
-                .read::<SessionEntry>(key, LocalRecordPurpose::SessionEntry)?
-                .ok_or(IntentError::InvalidSessionState)?;
-            if record.revision != RecordRevision::FIRST || entry.previous != previous {
+        let mut outbox;
+        let mut pairing;
+        let mut invitations;
+        let mut seal_cache;
+        let mut retention_events;
+        let mut previous;
+        let mut effects;
+        let mut kernel_replay;
+        let last_snapshot_sequence;
+        let snapshot_revision;
+
+        if let Some((snapshot, snapshot_record)) = loaded_snapshot {
+            if snapshot.sequence > frontier.count {
                 return Err(IntentError::InvalidSessionState);
             }
-            entry.event.apply(
-                &mut kernel,
-                &mut retention,
-                &mut work,
-                &mut user_setup,
-                &mut control_work,
-                &mut protection,
-                &mut custody,
-                &mut outbox,
-                &mut pairing,
-                &mut invitations,
-                &mut seal_cache,
-                &self.store,
-            )?;
-            user_setup.observe_local_initialization(&entry, &self.store)?;
-            // Later metadata may need this immutable material. Confirm its
-            // original effect before advancing, not from a later observation.
-            self.confirm_replayed_phase_material(&entry)?;
-            self.confirm_replayed_recovery_bundle(&entry)?;
-            self.confirm_replayed_custody_bundle(&entry)?;
-            self.confirm_replayed_pairing_ceremony(&entry)?;
-            self.confirm_replayed_invitation(&entry)?;
-            let entry_id = entry.id();
-            control_evidence.observe(sequence, entry_id, &entry.event);
-            retention_events = retention_events
-                .checked_add(u64::from(entry.event.has_retention_effect()))
+            let start_seq = snapshot
+                .sequence
+                .checked_add(1)
                 .ok_or(RepositoryError::CounterExhausted)?;
-            previous = Some(entry_id);
-            effects.extend(entry.effects);
+            previous = Some(snapshot.tail);
+            let mut tail_entries = Vec::new();
+            let mut tail_overridden: BTreeMap<LocalRecordId, RecordRevision> = BTreeMap::new();
+            for sequence in start_seq..=frontier.count {
+                let key = self
+                    .store
+                    .record_key(LocalRecordPurpose::SessionEntry, &sequence.to_be_bytes())?;
+                let (entry, record) = self
+                    .store
+                    .read::<SessionEntry>(key, LocalRecordPurpose::SessionEntry)?
+                    .ok_or(IntentError::InvalidSessionState)?;
+                if record.revision != RecordRevision::FIRST || entry.previous != previous {
+                    return Err(IntentError::InvalidSessionState);
+                }
+                let entry_id = entry.id();
+                for (&eff_key, &(eff_rev, _)) in &entry.effects {
+                    tail_overridden.entry(eff_key).or_insert(eff_rev);
+                }
+                previous = Some(entry_id);
+                tail_entries.push((sequence, entry_id, entry));
+            }
+            if previous != frontier.tail {
+                return Err(IntentError::InvalidSessionState);
+            }
+            // Confirm snapshot effects not overwritten by the tail before
+            // replaying kernel entries that read immutable stored material.
+            for (&key, &(revision, fingerprint)) in &snapshot.effects {
+                if let Some(&tail_rev) = tail_overridden.get(&key) {
+                    if tail_rev.get() <= revision.get() {
+                        return Err(IntentError::InvalidSessionState);
+                    }
+                } else {
+                    self.store.verify_effect(key, revision, fingerprint)?;
+                }
+            }
+            for replay_item in &snapshot.kernel_replay {
+                match replay_item {
+                    KernelReplayEntry::Control {
+                        sequence,
+                        entry_id,
+                        transition,
+                    } => {
+                        if *sequence > snapshot.sequence {
+                            return Err(IntentError::InvalidSessionState);
+                        }
+                        crate::facts::apply_control(&mut kernel, &self.store, transition)?;
+                        control_evidence.observe_transition(*sequence, *entry_id, transition);
+                    }
+                    KernelReplayEntry::Admit(fact) => {
+                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        kernel.replay_admission(&opened)?;
+                    }
+                    KernelReplayEntry::RetainHistory(fact) => {
+                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        kernel.retain_history_candidate(&opened)?;
+                    }
+                    KernelReplayEntry::PrepareFileCandidate(fact) => {
+                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        kernel.replay_file_preparation(&opened)?;
+                    }
+                }
+            }
+            retention = Retention::restore_snapshot(
+                snapshot.retention_objects,
+                snapshot.retention_roots,
+                snapshot.retention_deleting,
+                entropy,
+            )?;
+            work = snapshot.work;
+            user_setup = snapshot.user_setup;
+            control_work = snapshot.control_work;
+            protection = snapshot.protection;
+            custody = snapshot.custody;
+            outbox = snapshot.outbox;
+            pairing = snapshot.pairing;
+            invitations = snapshot.invitations;
+            seal_cache = snapshot.seal_cache;
+            retention_events = snapshot.retention_events;
+            if SessionCheckpoint::of(&kernel, retention_events) != snapshot.checkpoint {
+                return Err(IntentError::InvalidSessionState);
+            }
+            effects = snapshot.effects;
+            kernel_replay = snapshot.kernel_replay;
+            last_snapshot_sequence = snapshot.sequence;
+            snapshot_revision = Some(snapshot_record.revision);
+
+            let mut tail_effects = BTreeMap::new();
+            for (sequence, entry_id, entry) in tail_entries {
+                entry.event.apply(
+                    &mut kernel,
+                    &mut retention,
+                    &mut work,
+                    &mut user_setup,
+                    &mut control_work,
+                    &mut protection,
+                    &mut custody,
+                    &mut outbox,
+                    &mut pairing,
+                    &mut invitations,
+                    &mut seal_cache,
+                    &self.store,
+                )?;
+                user_setup.observe_local_initialization(&entry, &self.store)?;
+                self.confirm_replayed_phase_material(&entry)?;
+                self.confirm_replayed_recovery_bundle(&entry)?;
+                self.confirm_replayed_custody_bundle(&entry)?;
+                self.confirm_replayed_pairing_ceremony(&entry)?;
+                self.confirm_replayed_invitation(&entry)?;
+                control_evidence.observe(sequence, entry_id, &entry.event);
+                if let Some(replay_item) =
+                    KernelReplayEntry::from_session_event(sequence, entry_id, &entry.event)
+                {
+                    kernel_replay.push(replay_item);
+                }
+                retention_events = retention_events
+                    .checked_add(u64::from(entry.event.has_retention_effect()))
+                    .ok_or(RepositoryError::CounterExhausted)?;
+                tail_effects.extend(entry.effects.iter().map(|(&k, &v)| (k, v)));
+                effects.extend(entry.effects);
+            }
+            check_frontier(&kernel, &frontier, retention_events)?;
+            for (key, (revision, fingerprint)) in tail_effects {
+                self.store.verify_effect(key, revision, fingerprint)?;
+            }
+        } else {
+            retention = Retention::new(entropy)?;
+            work = WorkIndex::default();
+            user_setup = UserSetupState::default();
+            control_work = DomainControlWorkIndex::default();
+            protection = ProtectionIndex::default();
+            custody = CustodyIndex::default();
+            outbox = ManagementOutboxIndex::default();
+            pairing = PairingIndex::default();
+            invitations = InvitationIndex::default();
+            seal_cache = ResourceSealProofIndex::default();
+            retention_events = 0_u64;
+            previous = None;
+            effects = BTreeMap::new();
+            kernel_replay = Vec::new();
+            last_snapshot_sequence = 0;
+            snapshot_revision = None;
+            for sequence in 1..=frontier.count {
+                let key = self
+                    .store
+                    .record_key(LocalRecordPurpose::SessionEntry, &sequence.to_be_bytes())?;
+                let (entry, record) = self
+                    .store
+                    .read::<SessionEntry>(key, LocalRecordPurpose::SessionEntry)?
+                    .ok_or(IntentError::InvalidSessionState)?;
+                if record.revision != RecordRevision::FIRST || entry.previous != previous {
+                    return Err(IntentError::InvalidSessionState);
+                }
+                entry.event.apply(
+                    &mut kernel,
+                    &mut retention,
+                    &mut work,
+                    &mut user_setup,
+                    &mut control_work,
+                    &mut protection,
+                    &mut custody,
+                    &mut outbox,
+                    &mut pairing,
+                    &mut invitations,
+                    &mut seal_cache,
+                    &self.store,
+                )?;
+                user_setup.observe_local_initialization(&entry, &self.store)?;
+                // Later metadata may need this immutable material. Confirm its
+                // original effect before advancing, not from a later observation.
+                self.confirm_replayed_phase_material(&entry)?;
+                self.confirm_replayed_recovery_bundle(&entry)?;
+                self.confirm_replayed_custody_bundle(&entry)?;
+                self.confirm_replayed_pairing_ceremony(&entry)?;
+                self.confirm_replayed_invitation(&entry)?;
+                let entry_id = entry.id();
+                control_evidence.observe(sequence, entry_id, &entry.event);
+                if let Some(replay_item) =
+                    KernelReplayEntry::from_session_event(sequence, entry_id, &entry.event)
+                {
+                    kernel_replay.push(replay_item);
+                }
+                retention_events = retention_events
+                    .checked_add(u64::from(entry.event.has_retention_effect()))
+                    .ok_or(RepositoryError::CounterExhausted)?;
+                previous = Some(entry_id);
+                effects.extend(entry.effects);
+            }
+            if previous != frontier.tail {
+                return Err(IntentError::InvalidSessionState);
+            }
+            check_frontier(&kernel, &frontier, retention_events)?;
+            for (&key, &(revision, fingerprint)) in &effects {
+                self.store.verify_effect(key, revision, fingerprint)?;
+            }
         }
-        if previous != frontier.tail {
-            return Err(IntentError::InvalidSessionState);
-        }
-        check_frontier(&kernel, &frontier, retention_events)?;
-        for (key, (revision, fingerprint)) in effects {
-            self.store.verify_effect(key, revision, fingerprint)?;
-        }
+        let committed_retention_events = retention_events;
         if let Some(pending) = &self.pending {
             let entry =
                 SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
@@ -713,6 +977,11 @@ impl<R: Repository> ResourceSession<R> {
         self.invitations = invitations;
         self.seal_cache = seal_cache;
         self.frontier = frontier;
+        self.kernel_replay = kernel_replay;
+        self.effects = effects;
+        self.retention_events = committed_retention_events;
+        self.last_snapshot_sequence = last_snapshot_sequence;
+        self.snapshot_revision = snapshot_revision;
         if self.pending.is_some() {
             self.persist_pending(entropy)
         } else {

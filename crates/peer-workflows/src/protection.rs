@@ -1104,6 +1104,113 @@ impl ProtectionIndex {
             }
         }
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.targets.len() as u64);
+        for (&(owner, _), target) in &self.targets {
+            encoder.array(4);
+            owner.encode(encoder);
+            target.id.encode(encoder);
+            target.spec.encode(encoder);
+            target.phase.encode(encoder);
+        }
+        encoder.array(self.plans.len() as u64);
+        for plan in self.plans.values() {
+            encoder.array(2);
+            plan.binding.encode(encoder);
+            encoder.array(plan.replicas.len() as u64);
+            for replica in plan.replicas.values() {
+                encoder.array(5);
+                replica.destination.encode(encoder);
+                replica.actor.encode(encoder);
+                replica.custodian_store.encode(encoder);
+                replica.receipt.encode(encoder);
+                encoder.unsigned(match replica.phase {
+                    CustodyReplicaPhase::ReceiptRecorded => 0,
+                    CustodyReplicaPhase::ReplicaVerified => 1,
+                    CustodyReplicaPhase::CheckFailed => 2,
+                });
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let target_count = decoder.array_len()?;
+        let mut targets = BTreeMap::new();
+        for _ in 0..target_count {
+            decoder.array(4)?;
+            let owner = UserId::decode(decoder)?;
+            let id = RecoveryTargetId::decode(decoder)?;
+            let spec = RecoveryTargetSpec::decode(decoder)?;
+            let phase = RecoveryTargetPhase::decode(decoder)?;
+            if targets
+                .insert((owner, id), StoredTarget { id, spec, phase })
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        let plan_count = decoder.array_len()?;
+        let mut plans = BTreeMap::new();
+        let mut backups = BTreeMap::new();
+        for _ in 0..plan_count {
+            decoder.array(2)?;
+            let binding = FileProtectionBinding::decode(decoder)?;
+            let replica_count = decoder.array_len()?;
+            let mut replicas = BTreeMap::new();
+            for _ in 0..replica_count {
+                decoder.array(5)?;
+                let destination = RecoveryTargetId::decode(decoder)?;
+                let actor = CustodyActor::decode(decoder)?;
+                let custodian_store = LocalStoreId::decode(decoder)?;
+                let receipt = ObjectId::decode(decoder)?;
+                let phase = match decoder.unsigned()? {
+                    0 => CustodyReplicaPhase::ReceiptRecorded,
+                    1 => CustodyReplicaPhase::ReplicaVerified,
+                    2 => CustodyReplicaPhase::CheckFailed,
+                    _ => return Err(DecodeError::UnsupportedProfile),
+                };
+                if replicas
+                    .insert(
+                        destination,
+                        StoredReplica {
+                            destination,
+                            actor,
+                            custodian_store,
+                            receipt,
+                            phase,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+            }
+            let owner = binding.requester.user;
+            let key = plan_key(owner, binding.target, binding.version);
+            if backups
+                .insert((owner, binding.backup), (binding.target, binding.version))
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+            if plans
+                .insert(key, FileProtectionPlan { binding, replicas })
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        Ok(Self {
+            targets,
+            plans,
+            backups,
+        })
+    }
 }
 
 #[cfg(test)]

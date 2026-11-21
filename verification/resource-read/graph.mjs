@@ -71,8 +71,9 @@ export function checkCoverage(traces) {
     ancestorMaterialDoesNotRestoreOutput: outcome(3, 12, 0, 0, (o) => o[0] === 2 && o[3] === 1),
     ancestorMaterialDoesNotAdmitRejoinedMember: outcome(12, 15, 0, 1, (o, to) =>
       o[4] === 1 && to[5] === 0 && to[3] === 1),
-    cachedAncestorMaterialStillChecksSourceAndRecipients: [6, 7, 8, 9, 14, 15].every((scenario) =>
+    cachedAncestorMaterialStillChecksSourceAndRecipients: [6, 7, 8, 14, 15].every((scenario) =>
       outcome(scenario, 15, 0, 0, (o) => o[4] === 1 && o[3] === 1)),
+    additiveEnrollmentPreservesAncestorMaterial: outcome(9, 15, 0, 1, (o) => o[4] === 1 && o[3] === 1),
     intakeRequiresAdmittedMember: outcome(2, 13, 0, 0, (o) => o[2] === 0),
     intakeCanPreserveClosedCandidate: outcome(3, 13, 0, 3, (o) => o[0] === 2),
     completedSourceGrantAuthorizesIntake: outcome(1, 13, 0, 3, (o) => o[2] === 1),

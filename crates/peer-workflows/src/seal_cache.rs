@@ -141,4 +141,31 @@ impl ResourceSealProofIndex {
         authority.check_resource_seal_proof(control, proof.resource, proof)?;
         Ok(true)
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(self.proofs.len() as u64);
+        for (&(domain, _, control), proof) in &self.proofs {
+            CachedResourceSealProof {
+                domain,
+                control,
+                proof: proof.clone(),
+            }
+            .encode(encoder);
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let count = decoder.array_len()?;
+        let mut proofs = BTreeMap::new();
+        for _ in 0..count {
+            let item = CachedResourceSealProof::decode(decoder)?;
+            if proofs
+                .insert((item.domain, item.proof.resource, item.control), item.proof)
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        Ok(Self { proofs })
+    }
 }

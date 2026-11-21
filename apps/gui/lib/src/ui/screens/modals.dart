@@ -211,7 +211,9 @@ class _RecoveryCardHandoverModalState
   void dispose() {
     final prep = _prepared;
     if (prep != null && !_completed) {
-      widget.controller.discardPreparedRecoveryCard(prep.preparationId);
+      unawaited(
+        widget.controller.discardPreparedRecoveryCard(prep.preparationId),
+      );
       prep.cardBytes.fillRange(0, prep.cardBytes.length, 0);
     }
     _passwordController.removeListener(_onFormChanged);
@@ -245,7 +247,9 @@ class _RecoveryCardHandoverModalState
     );
     if (!mounted) {
       if (prepared != null) {
-        widget.controller.discardPreparedRecoveryCard(prepared.preparationId);
+        unawaited(
+          widget.controller.discardPreparedRecoveryCard(prepared.preparationId),
+        );
         prepared.cardBytes.fillRange(0, prepared.cardBytes.length, 0);
       }
       return;
@@ -344,7 +348,9 @@ class _RecoveryCardHandoverModalState
     TextInput.finishAutofillContext(shouldSave: false);
     final prep = _prepared;
     if (prep != null && !_completed) {
-      widget.controller.discardPreparedRecoveryCard(prep.preparationId);
+      unawaited(
+        widget.controller.discardPreparedRecoveryCard(prep.preparationId),
+      );
       prep.cardBytes.fillRange(0, prep.cardBytes.length, 0);
       _prepared = null;
     }

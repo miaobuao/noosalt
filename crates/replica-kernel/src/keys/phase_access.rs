@@ -1,4 +1,4 @@
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::envelope::{EnvelopeContextV1, KeyEnvelopeV1};
@@ -76,6 +76,7 @@ pub(crate) struct PhaseAccessGrantSource {
     pub grant: PhaseAccessGrant,
     phase_context: OnceLock<EnvelopeContextV1>,
     index_context: OnceLock<EnvelopeContextV1>,
+    verified_revision: Mutex<Option<crate::lifetime::Revision>>,
 }
 
 impl PhaseAccessGrantSource {
@@ -84,6 +85,7 @@ impl PhaseAccessGrantSource {
             grant,
             phase_context: OnceLock::new(),
             index_context: OnceLock::new(),
+            verified_revision: Mutex::new(None),
         }
     }
 
@@ -94,5 +96,20 @@ impl PhaseAccessGrantSource {
     pub fn index_context(&self) -> &EnvelopeContextV1 {
         self.index_context
             .get_or_init(|| self.grant.plan.index_context())
+    }
+
+    pub fn is_verified_at(&self, revision: &crate::lifetime::Revision) -> bool {
+        self.verified_revision
+            .lock()
+            .expect("phase grant verified revision poisoned")
+            .as_ref()
+            .is_some_and(|cached| cached == revision)
+    }
+
+    pub fn mark_verified_at(&self, revision: crate::lifetime::Revision) {
+        *self
+            .verified_revision
+            .lock()
+            .expect("phase grant verified revision poisoned") = Some(revision);
     }
 }

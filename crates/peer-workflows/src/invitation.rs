@@ -679,4 +679,158 @@ impl InvitationIndex {
     ) -> Option<(SignedGrantV1, [u8; 32])> {
         self.ephemeral_challenges.remove(key)
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.inviter.len() as u64);
+        for state in self.inviter.values() {
+            encoder.array(5);
+            state.grant.encode(encoder);
+            match state.space {
+                Some(space) => space.encode(encoder),
+                None => encoder.null(),
+            }
+            encoder.unsigned(match state.phase {
+                InviterInvitationPhase::Active => 0,
+                InviterInvitationPhase::Consumed => 1,
+                InviterInvitationPhase::Revoked => 2,
+            });
+            match state.claimer {
+                Some(claimer) => claimer.encode(encoder),
+                None => encoder.null(),
+            }
+            match state.operation {
+                Some(op) => op.encode(encoder),
+                None => encoder.null(),
+            }
+        }
+        encoder.array(self.claimer.len() as u64);
+        for state in self.claimer.values() {
+            encoder.array(15);
+            state.invitation.encode(encoder);
+            state.claimer.encode(encoder);
+            state.inviter.encode(encoder);
+            state.domain.encode(encoder);
+            state.domain_genesis.encode(encoder);
+            match state.space {
+                Some(space) => space.encode(encoder),
+                None => encoder.null(),
+            }
+            state.role.encode(encoder);
+            encoder.boolean(state.include_history);
+            state.phase.encode(encoder);
+            match state.host {
+                Some(host) => host.encode(encoder),
+                None => encoder.null(),
+            }
+            match &state.hint_space_name {
+                Some(name) => encoder.text(name),
+                None => encoder.null(),
+            }
+            match state.expires_at_unix_secs {
+                Some(ts) => encoder.unsigned(ts),
+                None => encoder.null(),
+            }
+            match state.responder {
+                Some(r) => r.encode(encoder),
+                None => encoder.null(),
+            }
+            match state.responder_endpoint {
+                Some(ep) => ep.encode(encoder),
+                None => encoder.null(),
+            }
+            encoder.boolean(state.dismissed);
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let inviter_count = decoder.array_len()?;
+        let mut inviter = BTreeMap::new();
+        for _ in 0..inviter_count {
+            decoder.array(5)?;
+            let grant = SignedGrantV1::decode(decoder)?;
+            if grant.admit_member().is_none() {
+                return Err(DecodeError::InvalidValue);
+            }
+            let space: Option<SpaceId> = decoder.optional()?;
+            let phase = match decoder.unsigned()? {
+                0 => InviterInvitationPhase::Active,
+                1 => InviterInvitationPhase::Consumed,
+                2 => InviterInvitationPhase::Revoked,
+                _ => return Err(DecodeError::UnsupportedProfile),
+            };
+            let claimer: Option<Subject> = decoder.optional()?;
+            let operation: Option<OperationId> = decoder.optional()?;
+            let id = grant.grant_id;
+            if inviter
+                .insert(
+                    id,
+                    InviterInvitationState {
+                        grant,
+                        space,
+                        phase,
+                        claimer,
+                        operation,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        let claimer_count = decoder.array_len()?;
+        let mut claimer = BTreeMap::new();
+        for _ in 0..claimer_count {
+            decoder.array(15)?;
+            let invitation = InvitationId::decode(decoder)?;
+            let claimer_subject = Subject::decode(decoder)?;
+            let inviter_subject = Subject::decode(decoder)?;
+            let domain = AccessDomainId::decode(decoder)?;
+            let domain_genesis = DomainControlId::decode(decoder)?;
+            let space: Option<SpaceId> = decoder.optional()?;
+            let role = Role::decode(decoder)?;
+            let include_history = decoder.boolean()?;
+            let phase = ClaimerInvitationPhase::decode(decoder)?;
+            let host: Option<Subject> = decoder.optional()?;
+            let hint_space_name = decoder.optional_text()?.map(str::to_owned);
+            let expires_at_unix_secs = decoder.optional_unsigned()?;
+            let responder: Option<Subject> = decoder.optional()?;
+            let responder_endpoint: Option<EndpointId> = decoder.optional()?;
+            let dismissed = decoder.boolean()?;
+            if claimer
+                .insert(
+                    invitation,
+                    ClaimerInvitationState {
+                        invitation,
+                        claimer: claimer_subject,
+                        inviter: inviter_subject,
+                        domain,
+                        domain_genesis,
+                        space,
+                        role,
+                        include_history,
+                        phase,
+                        host,
+                        hint_space_name,
+                        expires_at_unix_secs,
+                        responder,
+                        responder_endpoint,
+                        dismissed,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        Ok(Self {
+            inviter,
+            claimer,
+            ephemeral_challenges: BTreeMap::new(),
+            ephemeral_order: VecDeque::new(),
+        })
+    }
 }

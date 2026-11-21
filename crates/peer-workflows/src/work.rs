@@ -401,6 +401,65 @@ impl WorkIndex {
     pub fn next_pending(&self, subject: Subject) -> Option<ObjectWorkId> {
         self.pending.get(&subject)?.first().copied()
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(5);
+        SchemaVersion.encode(encoder);
+        let total: usize = self.entries.values().map(BTreeMap::len).sum();
+        encoder.array(total as u64);
+        for entries in self.entries.values() {
+            for (binding, phase) in entries.values() {
+                encoder.array(2);
+                binding.encode(encoder);
+                encoder.unsigned(match phase {
+                    ObjectWorkPhase::Staged => 0,
+                    ObjectWorkPhase::Published => 1,
+                });
+            }
+        }
+        self.imports.encode_snapshot(encoder);
+        self.edits.encode_snapshot(encoder);
+        self.fetches.encode_snapshot(encoder);
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(5)?;
+        SchemaVersion::decode(decoder)?;
+        let count = decoder.array_len()?;
+        let mut entries: BTreeMap<Subject, BTreeMap<ObjectWorkId, (WorkBinding, ObjectWorkPhase)>> =
+            BTreeMap::new();
+        let mut pending: BTreeMap<Subject, BTreeSet<ObjectWorkId>> = BTreeMap::new();
+        for _ in 0..count {
+            decoder.array(2)?;
+            let binding = WorkBinding::decode(decoder)?;
+            let phase = match decoder.unsigned()? {
+                0 => ObjectWorkPhase::Staged,
+                1 => ObjectWorkPhase::Published,
+                _ => return Err(DecodeError::UnsupportedProfile),
+            };
+            let subject_entries = entries.entry(binding.subject).or_default();
+            if subject_entries.contains_key(&binding.id) {
+                return Err(DecodeError::InvalidValue);
+            }
+            if phase == ObjectWorkPhase::Staged {
+                pending
+                    .entry(binding.subject)
+                    .or_default()
+                    .insert(binding.id);
+            }
+            subject_entries.insert(binding.id, (binding, phase));
+        }
+        let imports = ImportIndex::decode_snapshot(decoder)?;
+        let edits = EditIndex::decode_snapshot(decoder)?;
+        let fetches = crate::fetch::FetchIndex::decode_snapshot(decoder)?;
+        Ok(Self {
+            entries,
+            pending,
+            imports,
+            edits,
+            fetches,
+        })
+    }
 }
 
 #[cfg(test)]

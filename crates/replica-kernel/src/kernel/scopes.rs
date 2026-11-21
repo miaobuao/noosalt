@@ -95,6 +95,12 @@ impl ScopeDependencies {
             }
         }
     }
+
+    pub fn invalidate_domain(&mut self, domain: AccessDomainId) {
+        if let Some(scope) = self.scopes.get_mut(&domain) {
+            scope.revision = Lifetime::default();
+        }
+    }
 }
 
 #[cfg(test)]

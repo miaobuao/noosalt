@@ -114,7 +114,9 @@ class _FakeClientGateway implements ClientGateway {
       preferences;
 
   @override
-  BundlePreviewDto inspectPairingBundle({required String bundleHex}) =>
+  Future<BundlePreviewDto> inspectPairingBundle({
+    required String bundleHex,
+  }) async =>
       const BundlePreviewDto(
         kind: BundleKindDto.pairing,
         idHex: 'ceremony_1',

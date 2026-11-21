@@ -272,10 +272,24 @@ fn historical_phase_sources_share_immutable_bindings_without_reviving_current_qu
             .historical_phase_secret_source(DOMAIN, successor)
             .unwrap(),
     ));
-    enroll(&mut kernel, &owner);
+    let (extra_dev, _) = enroll(&mut kernel, &owner);
+    // Additive enrollment does not stall existing devices; the newly enrolled
+    // device lacks an envelope until granted or rotated.
+    kernel
+        .open_phase_secret_handle(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    let extra_caller = kernel
+        .authenticate(
+            Subject {
+                user: owner.user,
+                device: extra_dev.device_id(),
+            },
+            &extra_dev,
+        )
+        .unwrap();
     assert!(matches!(
-        kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
-        Err(RuleError::StaleGeneration)
+        kernel.open_phase_secret_handle(&extra_caller, DOMAIN),
+        Err(RuleError::NotAuthorized)
     ));
     assert_eq!(
         kernel.historical_phase_secret_source(DOMAIN, policy),
@@ -543,14 +557,25 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
         .unwrap();
     enroll(&mut kernel, &outsider);
     kernel.key_envelope(&publication, owner.subject()).unwrap();
-    enroll(&mut kernel, &owner);
+    let (extra_dev, _extra_recv) = enroll(&mut kernel, &owner);
+    // Held handles are invalidated by any member identity change...
     assert!(matches!(
         kernel.key_envelope(&publication, owner.subject()),
         Err(RuleError::StaleGeneration)
     ));
+    // ...but strictly additive device enrollment does NOT stall existing devices
+    // when reopening handles; only the newly enrolled device lacks an envelope.
+    kernel
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    let extra_subject = Subject {
+        user: owner.user,
+        device: extra_dev.device_id(),
+    };
+    let extra_caller = kernel.authenticate(extra_subject, &extra_dev).unwrap();
     assert!(matches!(
-        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
-        Err(RuleError::StaleGeneration)
+        kernel.open_phase_secret_handle(&extra_caller, DOMAIN),
+        Err(RuleError::NotAuthorized)
     ));
     let fresh = prepare(&kernel, &owner, 50);
     assert_eq!(fresh.distribution().plan.recipients.len(), 2);
@@ -993,5 +1018,396 @@ fn recovered_identity_cuts_keep_losing_branch_retirements_out_of_recipient_plans
                 .iter()
                 .any(|recipient| recipient.device == extra.device_id())
         );
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn additive_enrollment_does_not_stall_existing_devices_and_grant_phase_access_onboards_in_o1() {
+    use protocol_types::codec::WireValue;
+    use replica_kernel::authority::Authority;
+
+    let owner = Actor::new(1);
+    let member = Actor::new(20);
+    let outsider = Actor::new(40);
+    let (mut kernel, manager) = setup(&[&owner, &member, &outsider]);
+    let add_member = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::SetMember {
+            user: member.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        1,
+    );
+    apply_domain(&mut kernel, &add_member);
+
+    let index_key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
+    let prepared = prepare(&kernel, &owner, 30);
+    let rotate_rec = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
+    apply_domain(&mut kernel, &rotate_rec);
+    let phase_before = kernel.authority(DOMAIN).unwrap().current_phase().unwrap();
+
+    // Open handles before enrollment.
+    let owner_pub = kernel
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    let member_phase = kernel
+        .open_phase_secret_handle(&member.caller(&kernel), DOMAIN)
+        .unwrap();
+
+    // Member enrolls a second device (strictly additive).
+    let (member_dev2, member_recv2) = enroll(&mut kernel, &member);
+
+    // Held handles are invalidated by ScopeDependencies::invalidate(member).
+    assert!(matches!(
+        kernel.key_envelope(&owner_pub, owner.subject()),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert!(matches!(
+        kernel.phase_secret_binding(&member_phase),
+        Err(RuleError::StaleGeneration)
+    ));
+
+    // Existing devices (owner + member dev1) do NOT stall when reopening handles.
+    let reopened_pub = kernel
+        .open_key_publication(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    kernel.key_envelope(&reopened_pub, owner.subject()).unwrap();
+    let owner_secret = kernel
+        .open_current_phase_secret(&owner.caller(&kernel), DOMAIN, &owner.receiving)
+        .unwrap();
+    assert_eq!(
+        owner_secret.expose_secret(),
+        prepared.secret().expose_secret()
+    );
+    let member_secret = kernel
+        .open_current_phase_secret(&member.caller(&kernel), DOMAIN, &member.receiving)
+        .unwrap();
+    assert_eq!(
+        member_secret.expose_secret(),
+        prepared.secret().expose_secret()
+    );
+
+    // Newly enrolled device gets NotAuthorized until GrantPhaseAccess settles.
+    let dev2_subject = Subject {
+        user: member.user,
+        device: member_dev2.device_id(),
+    };
+    let dev2_caller = kernel.authenticate(dev2_subject, &member_dev2).unwrap();
+    assert!(matches!(
+        kernel.open_phase_secret_handle(&dev2_caller, DOMAIN),
+        Err(RuleError::NotAuthorized)
+    ));
+
+    // Issue O(1) DomainChange::GrantPhaseAccess for member (without bumping phase).
+    let grant = kernel
+        .prepare_phase_access_grant(
+            &owner.caller(&kernel),
+            DOMAIN,
+            member.user,
+            IntentNonce::from_bytes([77; 32]),
+            prepared.secret(),
+            &index_key,
+            &mut Entropy(78),
+        )
+        .unwrap();
+    let grant_change = DomainChange::GrantPhaseAccess {
+        grant: Box::new(grant.clone()),
+    };
+    // Verify canonical CBOR round-trip for DomainChange::GrantPhaseAccess (tag 8).
+    let encoded_change = grant_change.to_canonical_bytes();
+    assert_eq!(
+        DomainChange::from_canonical_bytes(&encoded_change),
+        Ok(grant_change.clone())
+    );
+
+    let grant_record = domain_record(&kernel, &owner, &owner, &manager, grant_change, vec![], 2);
+    Authority::precheck_control(&grant_record, DOMAIN).unwrap();
+    apply_domain(&mut kernel, &grant_record);
+
+    // Phase number MUST NOT have bumped!
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().current_phase().unwrap(),
+        phase_before
+    );
+
+    // Newly enrolled device now decrypts both PhaseSecret and DomainIndexKey in O(1).
+    let dev2_secret = kernel
+        .open_current_phase_secret(&dev2_caller, DOMAIN, &member_recv2)
+        .unwrap();
+    assert_eq!(
+        dev2_secret.expose_secret(),
+        prepared.secret().expose_secret()
+    );
+    let dev2_index_handle = kernel
+        .open_domain_index_handle(&dev2_caller, DOMAIN)
+        .unwrap();
+    let dev2_index = kernel
+        .decrypt_domain_index_key(&dev2_index_handle, &member_recv2)
+        .unwrap();
+    assert_eq!(dev2_index.expose_secret(), index_key.expose_secret());
+
+    // Precheck & authority reject GrantPhaseAccess for non-member or mismatched binding.
+    let outsider_grant = kernel
+        .prepare_phase_access_grant(
+            &owner.caller(&kernel),
+            DOMAIN,
+            outsider.user,
+            IntentNonce::from_bytes([79; 32]),
+            prepared.secret(),
+            &index_key,
+            &mut Entropy(80),
+        )
+        .unwrap();
+    let outsider_rec = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::GrantPhaseAccess {
+            grant: Box::new(outsider_grant),
+        },
+        vec![],
+        3,
+    );
+    assert_eq!(
+        kernel.observe_domain(DOMAIN, &outsider_rec),
+        Err(RuleError::NotAuthorized)
+    );
+
+    let mut bad_binding = grant.clone();
+    bad_binding.source_binding.context.phase += 1;
+    let bad_binding_rec = domain_record(
+        &kernel,
+        &owner,
+        &owner,
+        &manager,
+        DomainChange::GrantPhaseAccess {
+            grant: Box::new(bad_binding),
+        },
+        vec![],
+        4,
+    );
+    assert_eq!(
+        Authority::precheck_control(&bad_binding_rec, DOMAIN),
+        Err(RuleError::WrongScope)
+    );
+    assert_eq!(
+        kernel.observe_domain(DOMAIN, &bad_binding_rec),
+        Err(RuleError::WrongScope)
+    );
+
+    // CRITICAL SECURITY GUARANTEE: Retiring the newly granted device IMMEDIATELY
+    // triggers fail-closed StaleGeneration for EVERY device (including owner!).
+    retire(&mut kernel, &member, member_dev2.device_id());
+    assert!(matches!(
+        kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert!(matches!(
+        kernel.open_phase_secret_handle(&member.caller(&kernel), DOMAIN),
+        Err(RuleError::StaleGeneration)
+    ));
+    assert!(matches!(
+        kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
+        Err(RuleError::StaleGeneration)
+    ));
+
+    // Rotating the secret clears StaleGeneration and excludes the retired device.
+    let rotated = prepare(&kernel, &owner, 90);
+    assert_eq!(rotated.distribution().plan.recipients.len(), 2);
+    let rotate_rec2 = rotate(&kernel, &owner, &manager, rotated.distribution().clone());
+    apply_domain(&mut kernel, &rotate_rec2);
+    assert_eq!(
+        kernel.authority(DOMAIN).unwrap().current_phase().unwrap(),
+        phase_before + 1
+    );
+    kernel
+        .open_phase_secret_handle(&owner.caller(&kernel), DOMAIN)
+        .unwrap();
+    kernel
+        .open_phase_secret_handle(&member.caller(&kernel), DOMAIN)
+        .unwrap();
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn pending_phase_access_grant_and_recovery_fail_closed_when_granted_device_retires() {
+    // Part 1: Pending GrantPhaseAccess path.
+    {
+        let owner = Actor::new(1);
+        let member = Actor::new(20);
+        let (mut kernel, manager) = setup(&[&owner, &member]);
+        let add_member = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::SetMember {
+                user: member.user,
+                role: Some(Role::Editor),
+            },
+            vec![],
+            1,
+        );
+        apply_domain(&mut kernel, &add_member);
+
+        let index_key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
+        let prepared = prepare(&kernel, &owner, 30);
+        let rotate_rec = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
+        apply_domain(&mut kernel, &rotate_rec);
+
+        // Warm PhaseKeySource::verified_revision while Ready.
+        kernel
+            .open_phase_secret_handle(&owner.caller(&kernel), DOMAIN)
+            .unwrap();
+
+        // Enroll member's second device, prepare GrantPhaseAccess covering it,
+        // and observe it in Kernel as pending (WaitingSeal).
+        let (member_dev2, _) = enroll(&mut kernel, &member);
+        let grant = kernel
+            .prepare_phase_access_grant(
+                &owner.caller(&kernel),
+                DOMAIN,
+                member.user,
+                IntentNonce::from_bytes([77; 32]),
+                prepared.secret(),
+                &index_key,
+                &mut Entropy(78),
+            )
+            .unwrap();
+        let grant_record = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::GrantPhaseAccess {
+                grant: Box::new(grant),
+            },
+            vec![],
+            2,
+        );
+        let grant_id = kernel.observe_domain(DOMAIN, &grant_record).unwrap();
+
+        assert!(matches!(
+            kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
+            Err(RuleError::WaitingSeal)
+        ));
+        kernel
+            .phase_material_evidence(&owner.caller(&kernel), DOMAIN)
+            .unwrap();
+
+        // Retiring the granted device while GrantPhaseAccess is still pending must
+        // fail closed immediately for phase_material_evidence and post-finish opens.
+        retire(&mut kernel, &member, member_dev2.device_id());
+        assert!(matches!(
+            kernel.phase_material_evidence(&owner.caller(&kernel), DOMAIN),
+            Err(RuleError::StaleGeneration)
+        ));
+
+        kernel
+            .finish_domain(
+                DOMAIN,
+                grant_id,
+                &protocol_types::seal::HistorySealIndex::empty(DOMAIN),
+            )
+            .unwrap();
+        assert!(matches!(
+            kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
+            Err(RuleError::StaleGeneration)
+        ));
+    }
+
+    // Part 2: Same-scope_users fork + recover_domain cache-invalidation path.
+    {
+        let owner = Actor::new(2);
+        let member = Actor::new(22);
+        let (mut kernel, manager) = setup(&[&owner, &member]);
+        let add_member = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::SetMember {
+                user: member.user,
+                role: Some(Role::Editor),
+            },
+            vec![],
+            1,
+        );
+        apply_domain(&mut kernel, &add_member);
+
+        let index_key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
+        let prepared = prepare(&kernel, &owner, 31);
+        let rotate_rec = rotate(&kernel, &owner, &manager, prepared.distribution().clone());
+        let rotate_id = apply_domain(&mut kernel, &rotate_rec);
+
+        let (member_dev2, _) = enroll(&mut kernel, &member);
+        let grant = kernel
+            .prepare_phase_access_grant(
+                &owner.caller(&kernel),
+                DOMAIN,
+                member.user,
+                IntentNonce::from_bytes([79; 32]),
+                prepared.secret(),
+                &index_key,
+                &mut Entropy(80),
+            )
+            .unwrap();
+
+        // Two conflicting child controls off rotate_rec with identical scope_users = {owner, member}.
+        let revoke_rec = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::RevokeGrant {
+                grant_id: InvitationId::from_bytes([0x88; 32]),
+            },
+            vec![],
+            2,
+        );
+        let grant_rec = domain_record(
+            &kernel,
+            &owner,
+            &owner,
+            &manager,
+            DomainChange::GrantPhaseAccess {
+                grant: Box::new(grant),
+            },
+            vec![],
+            3,
+        );
+
+        // Apply Branch A (without grant_rec) first, retire member_dev2, and warm verified_revision.
+        apply_domain(&mut kernel, &revoke_rec);
+        retire(&mut kernel, &member, member_dev2.device_id());
+        kernel
+            .open_phase_secret_handle(&owner.caller(&kernel), DOMAIN)
+            .unwrap();
+
+        // Observe and finish Branch B (grant_rec referencing retired member_dev2), then recover onto it.
+        let grant_id = apply_domain(&mut kernel, &grant_rec);
+        let replacement =
+            ManagementSigningKey::generate(ControlScope::Domain(DOMAIN), &mut Entropy(125))
+                .unwrap();
+        let restore = recovery(&kernel, &owner, grant_id, &replacement, 5);
+        kernel.recover_domain(&restore).unwrap();
+
+        // DomainRecovery closes the phase (`WaitingKeys`) and selects grant_rec in
+        // selected_history, so historical phase_material_evidence_at fails closed
+        // with StaleGeneration because grant_rec references retired member_dev2.
+        assert!(matches!(
+            kernel.open_phase_secret_handle(&owner.caller(&kernel), DOMAIN),
+            Err(RuleError::WaitingKeys)
+        ));
+        assert!(matches!(
+            kernel.phase_material_evidence_at(&owner.caller(&kernel), DOMAIN, rotate_id),
+            Err(RuleError::StaleGeneration)
+        ));
     }
 }

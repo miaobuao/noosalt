@@ -50,6 +50,9 @@ class _OnboardingViewState extends State<OnboardingView>
   bool _assistBundleValid = false;
   ClientErrorCodeDto? _assistInspectErrorCode;
   String? _assistInspectErrorDetail;
+  int _pairingInspectGen = 0;
+  int _cardInspectGen = 0;
+  int _assistInspectGen = 0;
 
   @override
   void initState() {
@@ -63,17 +66,38 @@ class _OnboardingViewState extends State<OnboardingView>
   void _onBundleChanged() {
     final trimmed = _bundleController.text.trim();
     final nextHas = trimmed.isNotEmpty;
-    String? nextUserHex;
-    if (nextHas) {
-      try {
-        nextUserHex = widget.controller.inspectPairingBundle(trimmed).userHex;
-      } catch (_) {
-        nextUserHex = null;
+    final gen = ++_pairingInspectGen;
+    if (!nextHas) {
+      if (_hasBundleInput || _pairingPreviewUserHex != null) {
+        setState(() {
+          _hasBundleInput = false;
+          _pairingPreviewUserHex = null;
+        });
       }
+      return;
     }
-    if (nextHas != _hasBundleInput || nextUserHex != _pairingPreviewUserHex) {
+    if (!_hasBundleInput || _pairingPreviewUserHex != null) {
       setState(() {
-        _hasBundleInput = nextHas;
+        _hasBundleInput = true;
+        _pairingPreviewUserHex = null;
+      });
+    }
+    unawaited(_inspectPairingBundle(trimmed, gen));
+  }
+
+  Future<void> _inspectPairingBundle(String trimmed, int gen) async {
+    String? nextUserHex;
+    try {
+      final preview = await widget.controller.inspectPairingBundle(trimmed);
+      nextUserHex = preview.userHex;
+    } catch (_) {
+      nextUserHex = null;
+    }
+    if (!mounted || gen != _pairingInspectGen) {
+      return;
+    }
+    if (nextUserHex != _pairingPreviewUserHex) {
+      setState(() {
         _pairingPreviewUserHex = nextUserHex;
       });
     }
@@ -93,6 +117,7 @@ class _OnboardingViewState extends State<OnboardingView>
     _pickedCardName = null;
     final trimmed = _recoveryArmorController.text.trim();
     if (trimmed.isEmpty) {
+      ++_cardInspectGen;
       setState(() {
         _cardPreview = null;
         _cardInspectErrorCode = null;
@@ -100,24 +125,43 @@ class _OnboardingViewState extends State<OnboardingView>
       });
       return;
     }
-    _runInspectCard(utf8.encode(trimmed));
+    if (_cardPreview != null ||
+        _cardInspectErrorCode != null ||
+        _cardInspectErrorDetail != null) {
+      setState(() {
+        _cardPreview = null;
+        _cardInspectErrorCode = null;
+        _cardInspectErrorDetail = null;
+      });
+    }
+    unawaited(_runInspectCard(utf8.encode(trimmed)));
   }
 
-  void _runInspectCard(List<int> bytes) {
+  Future<void> _runInspectCard(List<int> bytes) async {
+    final gen = ++_cardInspectGen;
     try {
-      final preview = widget.controller.inspectRecoveryCard(bytes);
+      final preview = await widget.controller.inspectRecoveryCard(bytes);
+      if (!mounted || gen != _cardInspectGen) {
+        return;
+      }
       setState(() {
         _cardPreview = preview;
         _cardInspectErrorCode = null;
         _cardInspectErrorDetail = null;
       });
     } on ClientErrorDto catch (e) {
+      if (!mounted || gen != _cardInspectGen) {
+        return;
+      }
       setState(() {
         _cardPreview = null;
         _cardInspectErrorCode = e.code;
         _cardInspectErrorDetail = e.message;
       });
     } catch (e) {
+      if (!mounted || gen != _cardInspectGen) {
+        return;
+      }
       setState(() {
         _cardPreview = null;
         _cardInspectErrorCode = ClientErrorCodeDto.invalidInput;
@@ -128,6 +172,7 @@ class _OnboardingViewState extends State<OnboardingView>
 
   void _onRecoveryAssistChanged() {
     final trimmed = _recoveryAssistController.text.trim();
+    final gen = ++_assistInspectGen;
     if (trimmed.isEmpty) {
       setState(() {
         _assistBundleValid = false;
@@ -136,20 +181,42 @@ class _OnboardingViewState extends State<OnboardingView>
       });
       return;
     }
+    if (_assistBundleValid ||
+        _assistInspectErrorCode != null ||
+        _assistInspectErrorDetail != null) {
+      setState(() {
+        _assistBundleValid = false;
+        _assistInspectErrorCode = null;
+        _assistInspectErrorDetail = null;
+      });
+    }
+    unawaited(_inspectRecoveryAssistBundle(trimmed, gen));
+  }
+
+  Future<void> _inspectRecoveryAssistBundle(String trimmed, int gen) async {
     try {
-      widget.controller.inspectRecoveryAssistBundle(trimmed);
+      await widget.controller.inspectRecoveryAssistBundle(trimmed);
+      if (!mounted || gen != _assistInspectGen) {
+        return;
+      }
       setState(() {
         _assistBundleValid = true;
         _assistInspectErrorCode = null;
         _assistInspectErrorDetail = null;
       });
     } on ClientErrorDto catch (e) {
+      if (!mounted || gen != _assistInspectGen) {
+        return;
+      }
       setState(() {
         _assistBundleValid = false;
         _assistInspectErrorCode = e.code;
         _assistInspectErrorDetail = e.message;
       });
     } catch (e) {
+      if (!mounted || gen != _assistInspectGen) {
+        return;
+      }
       setState(() {
         _assistBundleValid = false;
         _assistInspectErrorCode = ClientErrorCodeDto.invalidInput;
@@ -193,11 +260,15 @@ class _OnboardingViewState extends State<OnboardingView>
     setState(() {
       _pickedCardBytes = bytes;
       _pickedCardName = file.name;
+      _cardPreview = null;
+      _cardInspectErrorCode = null;
+      _cardInspectErrorDetail = null;
     });
-    _runInspectCard(bytes);
+    unawaited(_runInspectCard(bytes));
   }
 
   void _clearPickedCardFile() {
+    ++_cardInspectGen;
     setState(() {
       _pickedCardBytes = null;
       _pickedCardName = null;

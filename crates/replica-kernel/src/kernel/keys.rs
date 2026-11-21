@@ -147,7 +147,7 @@ impl Kernel {
             recipients: self.recipients_at(&identities)?,
             identities,
         };
-        self.require_current_recipients(&plan)?;
+        self.require_exact_current_recipients(&plan)?;
         let secret = PhaseSecret::generate(entropy)?;
         let context = plan.context();
         let envelopes = plan
@@ -215,7 +215,7 @@ impl Kernel {
             recipients: self.recipients_at(&identities)?,
             identities,
         };
-        self.require_current_recipients(&plan)?;
+        self.require_exact_current_recipients(&plan)?;
         let context = plan.context();
         let envelopes = plan
             .recipients
@@ -539,6 +539,38 @@ impl Kernel {
         Ok(source)
     }
 
+    fn verify_phase_recipients_unretired(
+        &self,
+        authority: &Authority,
+        source: &PhaseKeySource,
+    ) -> Result<(), RuleError> {
+        let current_rev = authority
+            .is_current_key_source(source)
+            .then(|| self.scope_dependencies.revision(authority.domain()))
+            .flatten();
+        if let Some(rev) = current_rev
+            && source.is_verified_at(rev)
+        {
+            return Ok(());
+        }
+        self.require_no_retired_recipients(&source.distribution.plan)?;
+        for pg in authority.matching_phase_grants(source.binding().distribution) {
+            if let Some(rev) = current_rev
+                && pg.is_verified_at(rev)
+            {
+                continue;
+            }
+            self.require_no_retired_recipients(&pg.grant.plan)?;
+            if let Some(rev) = current_rev {
+                pg.mark_verified_at(rev.clone());
+            }
+        }
+        if let Some(rev) = current_rev {
+            source.mark_verified_at(rev.clone());
+        }
+        Ok(())
+    }
+
     fn resolve_phase_envelope<'a>(
         &self,
         authority: &'a Authority,
@@ -546,8 +578,8 @@ impl Kernel {
         subject: Subject,
         require_index: bool,
     ) -> Result<ResolvedPhaseEnvelope<'a>, RuleError> {
+        self.verify_phase_recipients_unretired(authority, source)?;
         if let Ok(env) = envelope_for(&source.distribution.envelopes, subject) {
-            self.require_current_recipients(&source.distribution.plan)?;
             let index = if require_index {
                 Some((
                     source.index_context(),
@@ -565,7 +597,6 @@ impl Kernel {
         let pg = authority
             .phase_grant_for(subject, source.binding().distribution)
             .ok_or(RuleError::NotAuthorized)?;
-        self.require_current_recipients(&pg.grant.plan)?;
         let env = envelope_for(&pg.grant.envelopes, subject)?;
         let index = if require_index {
             Some((
@@ -682,7 +713,10 @@ impl Kernel {
         Ok(recipients)
     }
 
-    pub(super) fn require_current_recipients(&self, plan: &RecipientPlan) -> Result<(), RuleError> {
+    pub(super) fn require_exact_current_recipients(
+        &self,
+        plan: &RecipientPlan,
+    ) -> Result<(), RuleError> {
         let mut recipients = Vec::new();
         for (user, frontier) in &plan.identities {
             let identity = self.identity(*user)?;
@@ -696,6 +730,28 @@ impl Kernel {
         recipients.sort();
         if recipients != plan.recipients {
             return Err(RuleError::StaleGeneration);
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_no_retired_recipients(
+        &self,
+        plan: &RecipientPlan,
+    ) -> Result<(), RuleError> {
+        for user in plan.identities.keys() {
+            let identity = self.identity(*user)?;
+            if identity.current_control().is_err() {
+                return Err(RuleError::StaleGeneration);
+            }
+        }
+        for expected in &plan.recipients {
+            let device = self
+                .identity(expected.user)?
+                .current_device(expected.device)
+                .map_err(|_| RuleError::StaleGeneration)?;
+            if recipient(&device) != *expected {
+                return Err(RuleError::StaleGeneration);
+            }
         }
         Ok(())
     }

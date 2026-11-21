@@ -173,6 +173,29 @@ impl Authority {
                 }
             }
             DomainChange::RevokeGrant { .. } => {}
+            DomainChange::GrantPhaseAccess { grant } => {
+                if grant.plan.domain != expected_domain
+                    || grant.plan.base != request.predecessor
+                    || grant.plan.phase != grant.source_binding.context.phase
+                    || grant.plan.profile != grant.source_binding.context.profile
+                    || grant.plan.identities.len() != 1
+                {
+                    return Err(RuleError::WrongScope);
+                }
+                if !grant
+                    .plan
+                    .recipients
+                    .iter()
+                    .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                    || !grant
+                        .plan
+                        .recipients
+                        .iter()
+                        .eq(grant.index_envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
         }
         Ok(())
     }
@@ -262,6 +285,20 @@ impl Authority {
                 {
                     return Err(RuleError::RecipientsMismatch);
                 }
+            }
+            DomainChange::GrantPhaseAccess { grant }
+                if !grant
+                    .plan
+                    .recipients
+                    .iter()
+                    .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                    || !grant
+                        .plan
+                        .recipients
+                        .iter()
+                        .eq(grant.index_envelopes.iter().map(|e| &e.recipient)) =>
+            {
+                return Err(RuleError::RecipientsMismatch);
             }
             _ => {}
         }

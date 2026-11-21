@@ -103,49 +103,111 @@ pub(crate) fn refresh_domain_for_member<R: Repository>(
         _ => true,
     };
     if needs_rotate {
-        let rotate_op = OperationId::from_bytes(derive_id(
-            "noosalt-refresh-rotate-op-v1",
-            trigger,
-            domain,
-            None,
-            target_user,
-        ));
-        let rotate_nonce = IntentNonce::from_bytes(derive_id(
-            "noosalt-refresh-rotate-nonce-v1",
-            trigger,
-            domain,
-            None,
-            target_user,
-        ));
-        if session.domain_rotation_status(caller, rotate_op).is_err() {
-            let kernel = session.kernel()?;
-            let authority = kernel.authority(domain)?;
-            let base = authority.current_control()?;
-            let seal = kernel.current_seal_index(caller, domain)?;
-            session.prepare_domain_rotation_with_stored_key(
+        let mut granted_phase_access = false;
+        if matches!(mode, RefreshMode::MemberActive { .. })
+            && session
+                .kernel()?
+                .open_phase_secret_handle(caller, domain)
+                .is_ok()
+        {
+            let grant_nonce = IntentNonce::from_bytes(derive_id(
+                "noosalt-refresh-phase-grant-v1",
+                trigger,
+                domain,
+                None,
+                target_user,
+            ));
+            if let Some(grant) = session.build_optional_phase_access_grant(
                 caller,
-                rotate_op,
-                DomainRotationIntent {
-                    domain,
-                    base,
-                    profile,
-                    nonce: rotate_nonce,
-                    seal,
-                },
+                domain,
+                target_user,
+                true,
+                grant_nonce,
                 entropy,
-            )?;
-        }
-        let target_phase = session.domain_rotation_status(caller, rotate_op)?.phase;
-        match session.advance_domain_rotation_with_stored_keys(caller, rotate_op, entropy) {
-            Ok(_) => {}
-            Err(IntentError::Rule(RuleError::StaleGeneration))
-                if session
+            )? {
+                let (predecessor, term, requester_ref, seal) = {
+                    let kernel = session.kernel()?;
+                    let authority = kernel.authority(domain)?;
+                    (
+                        authority.current_control()?,
+                        authority.manager()?.term,
+                        kernel
+                            .identity(caller_subject.user)?
+                            .current_device(caller_subject.device)?
+                            .reference(),
+                        kernel.current_seal_index(caller, domain)?,
+                    )
+                };
+                let request = session.sign_domain_proposal_request(
+                    caller_subject,
+                    domain,
+                    predecessor,
+                    term,
+                    requester_ref,
+                    grant_nonce,
+                    DomainProposal {
+                        change: DomainChange::GrantPhaseAccess { grant },
+                        seal: seal.commitment(),
+                    },
+                )?;
+                let record =
+                    session.issue_domain_control_with_stored_key(caller, request, entropy)?;
+                let control = DomainControlId::from_object_id(record.object_id());
+                if !session
                     .kernel()?
                     .authority(domain)?
-                    .qualified_phase()
-                    .is_ok_and(|p| p >= target_phase)
-                    && session.open_crypto_ready(caller, domain).is_ok() => {}
-            Err(error) => return Err(error),
+                    .is_control_ready(control)?
+                {
+                    session.finish_domain(domain, control, &seal, entropy)?;
+                }
+                granted_phase_access = true;
+            }
+        }
+        if !granted_phase_access {
+            let rotate_op = OperationId::from_bytes(derive_id(
+                "noosalt-refresh-rotate-op-v1",
+                trigger,
+                domain,
+                None,
+                target_user,
+            ));
+            let rotate_nonce = IntentNonce::from_bytes(derive_id(
+                "noosalt-refresh-rotate-nonce-v1",
+                trigger,
+                domain,
+                None,
+                target_user,
+            ));
+            if session.domain_rotation_status(caller, rotate_op).is_err() {
+                let kernel = session.kernel()?;
+                let authority = kernel.authority(domain)?;
+                let base = authority.current_control()?;
+                let seal = kernel.current_seal_index(caller, domain)?;
+                session.prepare_domain_rotation_with_stored_key(
+                    caller,
+                    rotate_op,
+                    DomainRotationIntent {
+                        domain,
+                        base,
+                        profile,
+                        nonce: rotate_nonce,
+                        seal,
+                    },
+                    entropy,
+                )?;
+            }
+            let target_phase = session.domain_rotation_status(caller, rotate_op)?.phase;
+            match session.advance_domain_rotation_with_stored_keys(caller, rotate_op, entropy) {
+                Ok(_) => {}
+                Err(IntentError::Rule(RuleError::StaleGeneration))
+                    if session
+                        .kernel()?
+                        .authority(domain)?
+                        .qualified_phase()
+                        .is_ok_and(|p| p >= target_phase)
+                        && session.open_crypto_ready(caller, domain).is_ok() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
 

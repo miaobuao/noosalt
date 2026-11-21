@@ -36,6 +36,7 @@ mod rotation;
 mod seal_cache;
 mod secrets;
 mod session;
+mod snapshot;
 mod startup;
 mod store;
 mod work;

@@ -445,6 +445,13 @@ fn material_evidence_is_selected_current_recipient_data_not_membership_or_a_sour
     assert_eq!(reads.get(), before);
     session.unlock(bob.subject, &bob.device).unwrap();
     let enrolled = DeviceSigningKey::generate(&mut Entropy(0x91)).unwrap();
+    let enrolled_subject = Subject {
+        user: bob.subject.user,
+        device: protocol_crypto::DeviceSigner::device_id(&enrolled),
+    };
+    let next_bob_mgr =
+        ManagementSigningKey::generate(ControlScope::User(bob.subject.user), &mut Entropy(0x94))
+            .unwrap();
     let transition = ControlTransition::ObserveUser(Box::new(user_record(
         &bob,
         bob.genesis.id(),
@@ -458,8 +465,10 @@ fn material_evidence_is_selected_current_recipient_data_not_membership_or_a_sour
                 )
                 .unwrap(),
             ],
-            retire: CanonicalSet::new(vec![]),
-            next_manager: None,
+            retire: CanonicalSet::new(vec![bob.subject.device]),
+            next_manager: Some(
+                replica_kernel::Appointment::new(1, enrolled_subject, &next_bob_mgr).unwrap(),
+            ),
         },
         4,
     )));
@@ -467,7 +476,11 @@ fn material_evidence_is_selected_current_recipient_data_not_membership_or_a_sour
         .apply_control(transition, &mut Entropy(0x93))
         .unwrap();
     let before = reads.get();
-    let caller = bob.caller(session.kernel().unwrap());
+    let caller = session
+        .kernel()
+        .unwrap()
+        .authenticate(enrolled_subject, &enrolled)
+        .unwrap();
     assert!(matches!(
         session.cache_historical_phase_secret_with_stored_key(
             &caller,

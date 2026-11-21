@@ -832,3 +832,177 @@ fn replay_preparation_checks_original_evidence_but_cannot_create_a_control_or_ca
         assert_eq!(kernel.control_checkpoint(), checkpoint);
     }
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn enrolling_second_device_uses_o1_grant_phase_access_and_retiring_triggers_full_rotate() {
+    let alice = Actor::new(0x11);
+    let mut session = setup_rotation(TestRepository::default(), &[&alice]);
+    let caller = alice.caller(session.kernel().unwrap());
+    // setup_rotation already cached alice.device, alice.receiving, domain manager, and DomainIndexKey.
+    session
+        .cache_local_private_key(&caller, &alice.manager, &mut Entropy(0x23))
+        .unwrap();
+    let index_key = DomainIndexKey::from_bytes(DOMAIN, [0x31; 32]);
+
+    // Establish phase 1 via RotateSecret and cache PhaseSecret + DomainIndexKey.
+    let base = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_control()
+        .unwrap();
+    let seal = session
+        .kernel()
+        .unwrap()
+        .current_seal_index(&caller, DOMAIN)
+        .unwrap();
+    session
+        .prepare_domain_rotation_with_stored_key(
+            &caller,
+            OPERATION,
+            DomainRotationIntent {
+                domain: DOMAIN,
+                base,
+                profile: PROFILE,
+                nonce: IntentNonce::from_bytes([0x25; 32]),
+                seal,
+            },
+            &mut Entropy(0x26),
+        )
+        .unwrap();
+    session
+        .advance_domain_rotation_with_stored_keys(&caller, OPERATION, &mut Entropy(0x27))
+        .unwrap();
+    session
+        .cache_current_phase_secret_with_stored_key(&caller, DOMAIN, &mut Entropy(0x28))
+        .unwrap();
+    let phase1 = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_phase()
+        .unwrap();
+    let phase1_handle = session
+        .kernel()
+        .unwrap()
+        .open_phase_secret_handle(&caller, DOMAIN)
+        .unwrap();
+    let phase1_secret = session.load_phase_secret(&caller, &phase1_handle).unwrap();
+
+    // Enroll a second device on Alice via execute_or_enqueue_user_changes ->
+    // refresh_user_domains_on_local_host -> refresh_domain_for_member.
+    let dev2 = DeviceSigningKey::generate(&mut Entropy(0x31)).unwrap();
+    let dev2_recv = HpkeReceivingKey::generate(&mut Entropy(0x32)).unwrap();
+    let dev2_reg = DeviceRegistration::sign(
+        alice.subject.user,
+        EndpointId::from_bytes([0x33; 32]),
+        dev2_recv.public_key(),
+        &dev2,
+    )
+    .unwrap();
+    let dev2_subject = replica_kernel::Subject {
+        user: alice.subject.user,
+        device: dev2.device_id(),
+    };
+    session
+        .execute_or_enqueue_user_changes(
+            &caller,
+            OperationId::from_bytes([0x34; 32]),
+            PROFILE,
+            DeviceChanges {
+                enroll: vec![dev2_reg],
+                retire: CanonicalSet::new(vec![]),
+                next_manager: None,
+            },
+            IntentNonce::from_bytes([0x35; 32]),
+            &mut Entropy(0x36),
+        )
+        .unwrap();
+
+    // O(1) GrantPhaseAccess must NOT bump the domain phase number!
+    let phase_after_enroll = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_phase()
+        .unwrap();
+    assert_eq!(phase_after_enroll, phase1);
+
+    // Newly enrolled device decrypts BOTH PhaseSecret and DomainIndexKey in O(1).
+    let dev2_caller = session
+        .kernel()
+        .unwrap()
+        .authenticate(dev2_subject, &dev2)
+        .unwrap();
+    let decrypted_phase = session
+        .kernel()
+        .unwrap()
+        .open_current_phase_secret(&dev2_caller, DOMAIN, &dev2_recv)
+        .unwrap();
+    assert_eq!(
+        decrypted_phase.expose_secret(),
+        phase1_secret.expose_secret()
+    );
+    let dev2_index_handle = session
+        .kernel()
+        .unwrap()
+        .open_domain_index_handle(&dev2_caller, DOMAIN)
+        .unwrap();
+    let decrypted_index = session
+        .kernel()
+        .unwrap()
+        .decrypt_domain_index_key(&dev2_index_handle, &dev2_recv)
+        .unwrap();
+    assert_eq!(decrypted_index.expose_secret(), index_key.expose_secret());
+
+    // Now retire dev2 -> refresh_domain_for_member MUST detect StaleGeneration
+    // and fall through to a full RotateSecret (incrementing phase and excluding dev2)!
+    session
+        .execute_or_enqueue_user_changes(
+            &caller,
+            OperationId::from_bytes([0x41; 32]),
+            PROFILE,
+            DeviceChanges {
+                enroll: vec![],
+                retire: CanonicalSet::new(vec![dev2.device_id()]),
+                next_manager: None,
+            },
+            IntentNonce::from_bytes([0x42; 32]),
+            &mut Entropy(0x43),
+        )
+        .unwrap();
+
+    let phase_after_retire = session
+        .kernel()
+        .unwrap()
+        .authority(DOMAIN)
+        .unwrap()
+        .current_phase()
+        .unwrap();
+    assert_eq!(phase_after_retire, phase1 + 1);
+
+    // Retired dev2 cannot authenticate or decrypt; Alice dev1 is CryptoReady on phase1 + 1.
+    assert!(
+        session
+            .kernel()
+            .unwrap()
+            .authenticate(dev2_subject, &dev2)
+            .is_err()
+    );
+    let ready = session.open_crypto_ready(&caller, DOMAIN).unwrap();
+    assert!(matches!(
+        session.key_envelope(&ready, dev2_subject),
+        Err(IntentError::Rule(RuleError::NotAuthorized))
+    ));
+    let phase2_handle = session
+        .kernel()
+        .unwrap()
+        .open_phase_secret_handle(&caller, DOMAIN)
+        .unwrap();
+    let phase2_secret = session.load_phase_secret(&caller, &phase2_handle).unwrap();
+    assert_ne!(phase2_secret.expose_secret(), phase1_secret.expose_secret());
+}

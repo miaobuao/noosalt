@@ -608,3 +608,82 @@ fn retention_recovery_encoding_is_strict_and_contains_neither_body_bytes_nor_run
     unsupported[1] = 2;
     assert!(ProtectionRoot::from_canonical_bytes(&unsupported).is_err());
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn snapshot_state_and_restore_snapshot_preserve_closures_roots_and_pending_deletions() {
+    let leaf = object(10, vec![]);
+    let branch = object(11, vec![leaf.id()]);
+    let cache = object(12, vec![]);
+    let missing_id = ObjectId::from_bytes([0xee; 32]);
+
+    let mut original = Retention::new(&mut Entropy(1)).unwrap();
+    original.record_object(&leaf).unwrap();
+    original.record_object(&branch).unwrap();
+    original.record_object(&cache).unwrap();
+    original
+        .protect(root(1, ProtectionReason::LocalOriginal, vec![branch.id()]))
+        .unwrap();
+
+    // Begin deletion of cache BEFORE introducing an unresolved root reference!
+    let plan = original.evaluate(&ids(&[&leaf, &branch, &cache])).unwrap();
+    assert_eq!(plan.objects().collect::<Vec<_>>(), [cache.id()]);
+    original.begin_collection(plan).unwrap();
+    assert_eq!(original.object_state(cache.id()), ObjectState::Deleting);
+
+    // Add a root referencing an unresolved object while `cache` is Deleting.
+    original
+        .protect(root(
+            2,
+            ProtectionReason::UnfinishedOperation,
+            vec![missing_id],
+        ))
+        .unwrap();
+
+    let (objects, roots, deleting) = original.snapshot_state();
+    assert_eq!(objects.len(), 3);
+    assert_eq!(roots.len(), 2);
+    assert_eq!(deleting, vec![cache.id()]);
+
+    let mut restored = Retention::restore_snapshot(
+        objects.clone(),
+        roots.clone(),
+        deleting.clone(),
+        &mut Entropy(2),
+    )
+    .unwrap();
+    assert_eq!(restored.object_state(leaf.id()), ObjectState::Present);
+    assert_eq!(restored.object_state(branch.id()), ObjectState::Present);
+    assert_eq!(restored.object_state(cache.id()), ObjectState::Deleting);
+    assert!(restored.is_protected(branch.id()));
+    assert!(restored.is_protected(leaf.id()));
+    assert!(!restored.is_protected(cache.id()));
+    assert_eq!(
+        restored.pending_deletions().collect::<Vec<_>>(),
+        vec![cache.id()]
+    );
+    assert_eq!(
+        restored.protection_root(RetentionRootId::from_bytes([1; 32])),
+        original.protection_root(RetentionRootId::from_bytes([1; 32]))
+    );
+    assert_eq!(
+        restored.protection_root(RetentionRootId::from_bytes([2; 32])),
+        original.protection_root(RetentionRootId::from_bytes([2; 32]))
+    );
+    // Unresolved reference still blocks evaluation.
+    assert!(matches!(
+        restored.evaluate(&ids(&[&leaf])),
+        Err(RetentionError::IncompleteClosure(id)) if id == missing_id
+    ));
+    // Resuming and finishing deletion works identically on the restored instance.
+    let ticket = restored.resume_deletion(cache.id()).unwrap();
+    restored.finish_deletion(ticket).unwrap();
+    assert_eq!(restored.object_state(cache.id()), ObjectState::Missing);
+    assert_eq!(restored.pending_deletions().len(), 0);
+
+    // Reject restoring a protected object as deleting.
+    assert_eq!(
+        Retention::restore_snapshot(objects, roots, vec![leaf.id()], &mut Entropy(3)).err(),
+        Some(RetentionError::StalePlan)
+    );
+}

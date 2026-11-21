@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use protocol_crypto::EntropySource;
-use protocol_types::cipher::CipherObjectV1;
+use protocol_types::cipher::{CipherHeaderV1, CipherObjectV1};
 use protocol_types::{CanonicalSet, ObjectId, RetentionRootId};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,11 +61,17 @@ pub enum ObjectState {
 
 #[derive(Default)]
 struct ObjectEntry {
-    children: Option<CanonicalSet<ObjectId>>,
+    header: Option<CipherHeaderV1>,
     /// Root/lease references plus edges from protected parents, not all parents.
     references: u64,
     deleting: Option<u64>,
     revision: u64,
+}
+
+impl ObjectEntry {
+    fn children(&self) -> Option<&CanonicalSet<ObjectId>> {
+        self.header.as_ref().map(|header| &header.storage_children)
+    }
 }
 
 mod leases;
@@ -140,7 +146,7 @@ impl Retention {
     pub fn object_state(&self, id: ObjectId) -> ObjectState {
         match self.objects.get(&id) {
             Some(entry) if entry.deleting.is_some() => ObjectState::Deleting,
-            Some(entry) if entry.children.is_some() => ObjectState::Present,
+            Some(entry) if entry.header.is_some() => ObjectState::Present,
             _ => ObjectState::Missing,
         }
     }
@@ -187,11 +193,7 @@ impl Retention {
     ) -> Result<ObjectId, RetentionError> {
         self.check_publication(descriptor)?;
         let id = descriptor.id;
-        if let Some(children) = self
-            .objects
-            .get(&id)
-            .and_then(|entry| entry.children.as_ref())
-        {
+        if let Some(children) = self.objects.get(&id).and_then(ObjectEntry::children) {
             return if children == &descriptor.header.storage_children {
                 Ok(id)
             } else {
@@ -211,7 +213,7 @@ impl Retention {
         let generation = self.next_generation()?;
         self.add_references(increments, generation);
         let entry = self.objects.entry(id).or_default();
-        entry.children = Some(children.clone());
+        entry.header = Some(descriptor.header.clone());
         entry.revision = generation;
         self.unresolved.remove(&id);
         self.generation = generation;
@@ -300,7 +302,7 @@ impl Retention {
             let entry = self
                 .objects
                 .get(id)
-                .filter(|entry| entry.children.is_some())
+                .filter(|entry| entry.header.is_some())
                 .ok_or(RetentionError::MissingObject(*id))?;
             if entry.references == 0 && entry.deleting.is_none() {
                 objects.insert(*id, entry.revision);
@@ -423,7 +425,7 @@ impl Retention {
                 .ok_or(RetentionError::CounterExhausted)?;
             if references == 0
                 && *increment == 1
-                && let Some(children) = entry.and_then(|entry| entry.children.as_ref())
+                && let Some(children) = entry.and_then(ObjectEntry::children)
             {
                 pending.extend(children.as_slice());
             }
@@ -436,10 +438,72 @@ impl Retention {
             let entry = self.objects.entry(id).or_default();
             entry.references += increment;
             entry.revision = generation;
-            if entry.children.is_none() {
+            if entry.header.is_none() {
                 self.unresolved.insert(id);
             }
         }
+    }
+
+    /// Capture live present/deleting descriptors, active protection roots, and
+    /// pending deletions in canonical sorted order. Ephemeral leases are omitted.
+    pub fn snapshot_state(&self) -> (Vec<ObjectDescriptor>, Vec<ProtectionRoot>, Vec<ObjectId>) {
+        let objects = self
+            .objects
+            .iter()
+            .filter_map(|(&id, entry)| {
+                entry.header.as_ref().map(|header| ObjectDescriptor {
+                    id,
+                    header: header.clone(),
+                })
+            })
+            .collect();
+        let roots = self.roots.values().cloned().collect();
+        let deleting = self.deleting.iter().copied().collect();
+        (objects, roots, deleting)
+    }
+
+    /// Restore a fresh `Retention` instance from a validated snapshot, rebuilding
+    /// all reference counts, unresolved closure markers, and deletion barriers.
+    pub fn restore_snapshot(
+        objects: Vec<ObjectDescriptor>,
+        roots: Vec<ProtectionRoot>,
+        deleting: Vec<ObjectId>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Self, RetentionError> {
+        let mut retention = Self::new(entropy)?;
+        let mut seen_objects = BTreeSet::new();
+        for descriptor in objects {
+            if !seen_objects.insert(descriptor.id) {
+                return Err(RetentionError::InvalidObject);
+            }
+            retention.record_descriptor(&descriptor)?;
+        }
+        let mut seen_roots = BTreeSet::new();
+        for root in roots {
+            if !seen_roots.insert(root.id) {
+                return Err(RetentionError::RootConflict);
+            }
+            retention.protect(root)?;
+        }
+        for id in deleting {
+            let entry = retention
+                .objects
+                .get(&id)
+                .ok_or(RetentionError::MissingObject(id))?;
+            if entry.header.is_none() {
+                return Err(RetentionError::MissingObject(id));
+            }
+            if entry.references > 0 || entry.deleting.is_some() {
+                return Err(RetentionError::StalePlan);
+            }
+            let generation = retention.next_generation()?;
+            let entry = retention.objects.get_mut(&id).unwrap();
+            entry.deleting = Some(generation);
+            entry.revision = generation;
+            retention.deleting.insert(id);
+            retention.generation = generation;
+        }
+        Ok(retention)
     }
 }
 

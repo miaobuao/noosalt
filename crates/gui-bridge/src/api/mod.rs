@@ -1,13 +1,11 @@
 pub mod dto;
 
 use client_core::host;
-use flutter_rust_bridge::frb;
 
 pub use dto::*;
 
 use crate::frb_generated::StreamSink;
 
-#[frb(sync)]
 pub fn validate_space_path(raw: String) -> Result<ParsedSpacePathDto, ClientErrorDto> {
     let parsed = client_core::parse_space_path(&raw)?;
     Ok(ParsedSpacePathDto {
@@ -16,21 +14,18 @@ pub fn validate_space_path(raw: String) -> Result<ParsedSpacePathDto, ClientErro
     })
 }
 
-#[frb(sync)]
 pub fn inspect_pairing_bundle(bundle_hex: String) -> Result<BundlePreviewDto, ClientErrorDto> {
     client_core::inspect_pairing_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
 
-#[frb(sync)]
 pub fn inspect_invitation_bundle(bundle_hex: String) -> Result<BundlePreviewDto, ClientErrorDto> {
     client_core::inspect_invitation_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
 
-#[frb(sync)]
 pub fn inspect_recovery_assist_bundle(
     bundle_hex: String,
 ) -> Result<BundlePreviewDto, ClientErrorDto> {
@@ -39,7 +34,6 @@ pub fn inspect_recovery_assist_bundle(
         .map_err(Into::into)
 }
 
-#[frb(sync)]
 pub fn inspect_recovery_card(
     card_input: Vec<u8>,
 ) -> Result<RecoveryCardPreviewDto, ClientErrorDto> {
@@ -48,7 +42,6 @@ pub fn inspect_recovery_card(
         .map_err(Into::into)
 }
 
-#[frb(sync)]
 pub fn discard_prepared_recovery_card(preparation_id: String) {
     host::discard_prepared_recovery_card(preparation_id);
 }

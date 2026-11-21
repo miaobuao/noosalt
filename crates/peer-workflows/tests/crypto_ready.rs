@@ -568,15 +568,9 @@ fn lock_recovery_scoped_identity_and_uncertain_transactions_recheck_before_mater
         };
         let reads = model.reads.get();
         let result = session.open_crypto_ready(&caller, DOMAIN);
-        if mode == 2 {
-            assert!(matches!(
-                result,
-                Err(IntentError::Rule(RuleError::StaleGeneration))
-            ));
-            assert_eq!(model.reads.get(), reads);
-        } else {
-            result.unwrap();
-            assert_eq!(model.reads.get(), reads + 2);
-        }
+        // Strictly additive enrollment (mode 2) invalidated the held handle
+        // above, but does not stall existing devices when reopening CryptoReady.
+        result.unwrap();
+        assert_eq!(model.reads.get(), reads + 2);
     }
 }

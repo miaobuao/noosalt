@@ -175,6 +175,91 @@ impl FetchIndex {
         let id = self.pending.get_mut(&subject)?.next()?;
         Some(self.get(subject, id).expect("pending fetch status"))
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        let total: usize = self.entries.values().map(BTreeMap::len).sum();
+        encoder.array(total as u64);
+        for (&subject, entries) in &self.entries {
+            for status in entries.values() {
+                FetchBinding {
+                    subject,
+                    status: status.clone(),
+                }
+                .encode(encoder);
+            }
+        }
+        let non_empty_pending: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&subject, pf)| {
+                let ids = pf.fifo_ids();
+                (!ids.is_empty()).then_some((subject, ids))
+            })
+            .collect();
+        encoder.array(non_empty_pending.len() as u64);
+        for (subject, ids) in non_empty_pending {
+            encoder.array(2);
+            subject.encode(encoder);
+            encoder.array(ids.len() as u64);
+            for id in ids {
+                id.encode(encoder);
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        let count = decoder.array_len()?;
+        let mut entries: BTreeMap<Subject, BTreeMap<FileFetchId, FileFetchStatus>> =
+            BTreeMap::new();
+        let mut expected_pending: BTreeMap<Subject, std::collections::BTreeSet<FileFetchId>> =
+            BTreeMap::new();
+        for _ in 0..count {
+            let binding = FetchBinding::decode(decoder)?;
+            if !binding.status.intent.consistent() {
+                return Err(DecodeError::InvalidValue);
+            }
+            let subject_entries = entries.entry(binding.subject).or_default();
+            if subject_entries.contains_key(&binding.status.id) {
+                return Err(DecodeError::InvalidValue);
+            }
+            if binding.status.phase == FileFetchPhase::Pending {
+                expected_pending
+                    .entry(binding.subject)
+                    .or_default()
+                    .insert(binding.status.id);
+            }
+            subject_entries.insert(binding.status.id, binding.status);
+        }
+        let pending_count = decoder.array_len()?;
+        let mut pending: BTreeMap<Subject, PendingFetches> = BTreeMap::new();
+        for _ in 0..pending_count {
+            decoder.array(2)?;
+            let subject = Subject::decode(decoder)?;
+            if pending.contains_key(&subject) {
+                return Err(DecodeError::InvalidValue);
+            }
+            let id_count = decoder.array_len()?;
+            let mut pf = PendingFetches::default();
+            let mut seen = std::collections::BTreeSet::new();
+            for _ in 0..id_count {
+                let id = FileFetchId::decode(decoder)?;
+                if !seen.insert(id) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                pf.insert(id);
+            }
+            if expected_pending.remove(&subject).as_ref() != Some(&seen) {
+                return Err(DecodeError::InvalidValue);
+            }
+            pending.insert(subject, pf);
+        }
+        if !expected_pending.is_empty() {
+            return Err(DecodeError::InvalidValue);
+        }
+        Ok(Self { entries, pending })
+    }
 }
 
 #[cfg(test)]

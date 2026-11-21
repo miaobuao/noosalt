@@ -9,7 +9,7 @@ abstract interface class ClientGateway {
     String? hint,
   });
 
-  void discardPreparedRecoveryCard({required String preparationId});
+  Future<void> discardPreparedRecoveryCard({required String preparationId});
 
   Future<void> exportRecoveryCardFile({
     required String targetPath,
@@ -22,11 +22,15 @@ abstract interface class ClientGateway {
     required String preparationId,
   });
 
-  RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput});
+  Future<RecoveryCardPreviewDto> inspectRecoveryCard({
+    required List<int> cardInput,
+  });
 
-  BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex});
+  Future<BundlePreviewDto> inspectRecoveryAssistBundle({
+    required String bundleHex,
+  });
 
-  BundlePreviewDto inspectPairingBundle({required String bundleHex});
+  Future<BundlePreviewDto> inspectPairingBundle({required String bundleHex});
 
   Future<NodeInitDto> recoverNodeIdentity({
     required BigInt nodeId,
@@ -580,7 +584,7 @@ class FrbClientGateway implements ClientGateway {
   }) => frb.prepareEncryptedRecoveryCard(password: password, hint: hint);
 
   @override
-  void discardPreparedRecoveryCard({required String preparationId}) =>
+  Future<void> discardPreparedRecoveryCard({required String preparationId}) =>
       frb.discardPreparedRecoveryCard(preparationId: preparationId);
 
   @override
@@ -604,15 +608,17 @@ class FrbClientGateway implements ClientGateway {
   );
 
   @override
-  RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput}) =>
-      frb.inspectRecoveryCard(cardInput: cardInput);
+  Future<RecoveryCardPreviewDto> inspectRecoveryCard({
+    required List<int> cardInput,
+  }) => frb.inspectRecoveryCard(cardInput: cardInput);
 
   @override
-  BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex}) =>
-      frb.inspectRecoveryAssistBundle(bundleHex: bundleHex);
+  Future<BundlePreviewDto> inspectRecoveryAssistBundle({
+    required String bundleHex,
+  }) => frb.inspectRecoveryAssistBundle(bundleHex: bundleHex);
 
   @override
-  BundlePreviewDto inspectPairingBundle({required String bundleHex}) =>
+  Future<BundlePreviewDto> inspectPairingBundle({required String bundleHex}) =>
       frb.inspectPairingBundle(bundleHex: bundleHex);
 
   @override

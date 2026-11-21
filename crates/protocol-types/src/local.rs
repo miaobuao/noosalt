@@ -80,6 +80,8 @@ pub enum LocalRecordPurpose {
     AppVarEntry,
     /// User-scoped encrypted Local FS storage entry (`/local`).
     LocalFsEntry,
+    /// Encrypted compacted state snapshot of a local session.
+    SessionSnapshot,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -109,6 +111,7 @@ impl WireValue for LocalRecordPurpose {
             Self::AppPin => 21,
             Self::AppVarEntry => 22,
             Self::LocalFsEntry => 23,
+            Self::SessionSnapshot => 24,
         });
     }
 
@@ -138,6 +141,7 @@ impl WireValue for LocalRecordPurpose {
             21 => Ok(Self::AppPin),
             22 => Ok(Self::AppVarEntry),
             23 => Ok(Self::LocalFsEntry),
+            24 => Ok(Self::SessionSnapshot),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -277,5 +281,24 @@ impl WireValue for EncryptedLocalRecordV1 {
             nonce,
             ciphertext: ciphertext.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn session_snapshot_purpose_has_canonical_tag_24() {
+        assert_eq!(
+            LocalRecordPurpose::SessionSnapshot.to_canonical_bytes(),
+            [0x18, 24]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 24]),
+            Ok(LocalRecordPurpose::SessionSnapshot)
+        );
+        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 25]).is_err());
     }
 }

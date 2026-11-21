@@ -422,6 +422,7 @@ enum InboundTopicEvent {
     },
     DomainLagged {
         domain: AccessDomainId,
+        commitment: PhaseSecretCommitment,
     },
     DomainNeighborUp {
         domain: AccessDomainId,
@@ -449,6 +450,129 @@ enum InboundTopicEvent {
     },
 }
 
+/// Outcome of reconciling a domain's desired active gossip phase commitment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReconcilePhaseOutcome {
+    /// Already subscribed to this commitment; active and draining sets unchanged.
+    Unchanged,
+    /// Activated the commitment when no prior active commitment existed.
+    Subscribed,
+    /// Rotated from `retired` (moved into draining) to the newly active commitment.
+    Rotated { retired: PhaseSecretCommitment },
+}
+
+/// Pure, deterministic per-domain gossip phase-rotation, drain-window,
+/// anti-replay watermark, and lag-recovery state machine.
+///
+/// Shared directly between production `run_gossip_loop` and formal trace conformance.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GossipTopicModel {
+    active: Option<PhaseSecretCommitment>,
+    draining: BTreeSet<[u8; 32]>,
+    last_seen_seq: BTreeMap<EndpointId, u64>,
+    control_dirty: bool,
+    catalog_dirty: bool,
+}
+
+impl GossipTopicModel {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn active(&self) -> Option<PhaseSecretCommitment> {
+        self.active
+    }
+
+    pub fn is_draining(&self, topic: PhaseSecretCommitment) -> bool {
+        self.draining.contains(topic.as_bytes())
+    }
+
+    pub fn draining_count(&self) -> usize {
+        self.draining.len()
+    }
+
+    pub fn is_open(&self, topic: PhaseSecretCommitment) -> bool {
+        self.active == Some(topic) || self.is_draining(topic)
+    }
+
+    pub fn last_seen_seq(&self, sender: EndpointId) -> u64 {
+        self.last_seen_seq.get(&sender).copied().unwrap_or(0)
+    }
+
+    pub fn last_seen_watermarks(&self) -> &BTreeMap<EndpointId, u64> {
+        &self.last_seen_seq
+    }
+
+    pub fn control_dirty(&self) -> bool {
+        self.control_dirty
+    }
+
+    pub fn catalog_dirty(&self) -> bool {
+        self.catalog_dirty
+    }
+
+    pub fn is_full_dirty(&self) -> bool {
+        self.control_dirty && self.catalog_dirty
+    }
+
+    pub fn clear_dirty(&mut self) {
+        self.control_dirty = false;
+        self.catalog_dirty = false;
+    }
+
+    pub fn reconcile_phase(&mut self, topic: PhaseSecretCommitment) -> ReconcilePhaseOutcome {
+        if self.active == Some(topic) {
+            return ReconcilePhaseOutcome::Unchanged;
+        }
+        let retired = self.active.replace(topic);
+        if let Some(prev) = retired {
+            self.draining.insert(*prev.as_bytes());
+        }
+        self.draining.remove(topic.as_bytes());
+        match retired {
+            Some(retired) => ReconcilePhaseOutcome::Rotated { retired },
+            None => ReconcilePhaseOutcome::Subscribed,
+        }
+    }
+
+    pub fn deliver_hint(
+        &mut self,
+        topic: PhaseSecretCommitment,
+        sender: EndpointId,
+        seq: u64,
+    ) -> bool {
+        if !self.is_open(topic) {
+            return false;
+        }
+        if !accept_inbound_seq(&mut self.last_seen_seq, sender, seq) {
+            return false;
+        }
+        self.catalog_dirty = true;
+        true
+    }
+
+    pub fn expire_drain(&mut self, topic: PhaseSecretCommitment) -> bool {
+        self.draining.remove(topic.as_bytes())
+    }
+
+    pub fn handle_lag(&mut self, topic: PhaseSecretCommitment) -> bool {
+        if !self.is_open(topic) {
+            return false;
+        }
+        self.control_dirty = true;
+        self.catalog_dirty = true;
+        true
+    }
+
+    pub fn reset(&mut self) {
+        self.active = None;
+        self.draining.clear();
+        self.last_seen_seq.clear();
+        self.control_dirty = false;
+        self.catalog_dirty = false;
+    }
+}
+
 struct DomainSub {
     commitment: PhaseSecretCommitment,
     topic_id: TopicId,
@@ -456,8 +580,17 @@ struct DomainSub {
     sender: GossipSender,
     joined_peers: BTreeSet<EndpointId>,
     active_neighbors: BTreeSet<EndpointId>,
-    last_seen_seq: BTreeMap<EndpointId, u64>,
     pending_hint: Option<SyncHintKind>,
+    _forwarder: AbortOnDropHandle<()>,
+}
+
+struct RetiringDomainSub {
+    domain: AccessDomainId,
+    commitment: PhaseSecretCommitment,
+    topic_id: TopicId,
+    key: Zeroizing<[u8; 32]>,
+    until: Instant,
+    _sender: GossipSender,
     _forwarder: AbortOnDropHandle<()>,
 }
 
@@ -656,7 +789,7 @@ fn spawn_domain_forwarder(
                     content: msg.content,
                     delivered_from: EndpointId::from_bytes(*msg.delivered_from.as_bytes()),
                 },
-                Ok(GossipEvent::Lagged) => InboundTopicEvent::DomainLagged { domain },
+                Ok(GossipEvent::Lagged) => InboundTopicEvent::DomainLagged { domain, commitment },
                 Ok(GossipEvent::NeighborUp(peer)) => InboundTopicEvent::DomainNeighborUp {
                     domain,
                     commitment,
@@ -810,6 +943,24 @@ async fn broadcast_user_hint<R, O>(
     }
 }
 
+fn expire_due_retiring(
+    now: Instant,
+    retiring: &mut Vec<RetiringDomainSub>,
+    domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
+) {
+    let mut idx = 0;
+    while idx < retiring.len() {
+        if retiring[idx].until <= now {
+            let expired = retiring.swap_remove(idx);
+            if let Some(model) = domain_models.get_mut(&expired.domain) {
+                model.expire_drain(expired.commitment);
+            }
+        } else {
+            idx += 1;
+        }
+    }
+}
+
 pub(crate) async fn run_gossip_loop<R, O>(
     inner: Arc<RuntimeInner<R, O>>,
     mut outbound_rx: mpsc::UnboundedReceiver<OutboundGossipEvent>,
@@ -821,9 +972,10 @@ pub(crate) async fn run_gossip_loop<R, O>(
     let local_ep = inner.endpoint.id();
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel();
 
+    let mut domain_models: BTreeMap<AccessDomainId, GossipTopicModel> = BTreeMap::new();
     let mut domain_subs: BTreeMap<AccessDomainId, DomainSub> = BTreeMap::new();
     let mut user_sub: Option<UserSub> = None;
-    let mut retiring: Vec<(Instant, GossipSender)> = Vec::new();
+    let mut retiring: Vec<RetiringDomainSub> = Vec::new();
     let mut seq: u64 = crate::actor::current_unix_secs()
         .saturating_mul(1_000)
         .max(1);
@@ -833,8 +985,8 @@ pub(crate) async fn run_gossip_loop<R, O>(
             break;
         }
         let now = Instant::now();
-        retiring.retain(|(until, _)| *until > now);
-        let retire_wait = retiring.iter().map(|(until, _)| *until).min();
+        expire_due_retiring(now, &mut retiring, &mut domain_models);
+        let retire_wait = retiring.iter().map(|entry| entry.until).min();
 
         tokio::select! {
             biased;
@@ -846,7 +998,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                 }
             }, if retire_wait.is_some() => {
                 let now = Instant::now();
-                retiring.retain(|(until, _)| *until > now);
+                expire_due_retiring(now, &mut retiring, &mut domain_models);
             }
             out = outbound_rx.recv() => {
                 let Some(cmd) = out else {
@@ -854,6 +1006,10 @@ pub(crate) async fn run_gossip_loop<R, O>(
                 };
                 match cmd {
                     OutboundGossipEvent::ResetAllTopics => {
+                        for model in domain_models.values_mut() {
+                            model.reset();
+                        }
+                        domain_models.clear();
                         domain_subs.clear();
                         user_sub = None;
                         retiring.clear();
@@ -863,6 +1019,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                             &inner,
                             local_ep,
                             &inbound_tx,
+                            &mut domain_models,
                             &mut domain_subs,
                             &mut user_sub,
                             &mut retiring,
@@ -877,6 +1034,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                                 &inner,
                                 local_ep,
                                 &inbound_tx,
+                                &mut domain_models,
                                 &mut domain_subs,
                                 &mut user_sub,
                                 &mut retiring,
@@ -898,6 +1056,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                                 &inner,
                                 local_ep,
                                 &inbound_tx,
+                                &mut domain_models,
                                 &mut domain_subs,
                                 &mut user_sub,
                                 &mut retiring,
@@ -965,7 +1124,9 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         handle_inbound_topic_event(
                             &inner,
                             local_ep,
-                            &mut domain_subs,
+                            &mut domain_models,
+                            &domain_subs,
+                            &retiring,
                             user_sub.as_mut(),
                             other,
                         );
@@ -976,13 +1137,15 @@ pub(crate) async fn run_gossip_loop<R, O>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn reconcile_subscriptions<R, O>(
     inner: &RuntimeInner<R, O>,
     local_ep: EndpointId,
     inbound_tx: &mpsc::UnboundedSender<InboundTopicEvent>,
+    domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
     domain_subs: &mut BTreeMap<AccessDomainId, DomainSub>,
     user_sub: &mut Option<UserSub>,
-    retiring: &mut Vec<(Instant, GossipSender)>,
+    retiring: &mut Vec<RetiringDomainSub>,
     seq: &mut u64,
 ) where
     R: InstallationRepository + Send + 'static,
@@ -1053,12 +1216,24 @@ async fn reconcile_subscriptions<R, O>(
     // Remove domains no longer accessible or present
     let desired_set: BTreeSet<AccessDomainId> = desired_domains.iter().map(|d| d.domain).collect();
     domain_subs.retain(|dom, _| desired_set.contains(dom));
+    retiring.retain(|entry| desired_set.contains(&entry.domain));
+    domain_models.retain(|dom, model| {
+        if desired_set.contains(dom) {
+            true
+        } else {
+            model.reset();
+            false
+        }
+    });
 
     // Reconcile each readable domain topic
     for desired in desired_domains {
-        let existing_matches = domain_subs
+        let existing_matches = domain_models
             .get(&desired.domain)
-            .is_some_and(|cur| cur.commitment == desired.commitment);
+            .is_some_and(|model| model.active() == Some(desired.commitment))
+            && domain_subs
+                .get(&desired.domain)
+                .is_some_and(|cur| cur.commitment == desired.commitment);
         if existing_matches {
             if let Some(cur) = domain_subs.get_mut(&desired.domain) {
                 let mut additions = Vec::new();
@@ -1083,37 +1258,51 @@ async fn reconcile_subscriptions<R, O>(
             continue;
         }
 
-        // If rotating phase on an existing domain, notify remaining peers on the
-        // retiring topic to pull control so they rotate onto the new phase too,
-        // and keep the retiring sender alive briefly until its send queue drains.
-        if let Some(old_sub) = domain_subs.remove(&desired.domain)
-            && let Some(nonce) = next_nonce(inner)
-        {
-            let msg_seq = *seq;
-            *seq = seq.saturating_add(1);
-            let wake = GossipPlaintextV1::DomainHint {
-                sender: local_ep,
-                seq: msg_seq,
-                hint: SyncHintKind::DomainControlUpdated,
-            };
-            if let Some(bytes) = seal_envelope(
-                old_sub.topic_id,
-                old_sub.commitment.as_bytes(),
-                &old_sub.key,
-                nonce,
-                &wake,
-            ) {
-                let _ = old_sub.sender.broadcast(bytes).await;
-                retiring.push((Instant::now() + RETIRED_TOPIC_DRAIN, old_sub.sender));
-            }
-        }
-
         let opts = JoinOptions::with_bootstrap(convert_peers(&desired.bootstrap));
         if let Ok(topic) = inner
             .gossip
             .subscribe_with_opts(desired.topic_id, opts)
             .await
         {
+            // If rotating phase on an existing domain, notify remaining peers on the
+            // retiring topic to pull control so they rotate onto the new phase too,
+            // and keep the retiring topic open briefly until its drain window expires.
+            if let Some(old_sub) = domain_subs.remove(&desired.domain) {
+                if let Some(nonce) = next_nonce(inner) {
+                    let msg_seq = *seq;
+                    *seq = seq.saturating_add(1);
+                    let wake = GossipPlaintextV1::DomainHint {
+                        sender: local_ep,
+                        seq: msg_seq,
+                        hint: SyncHintKind::DomainControlUpdated,
+                    };
+                    if let Some(bytes) = seal_envelope(
+                        old_sub.topic_id,
+                        old_sub.commitment.as_bytes(),
+                        &old_sub.key,
+                        nonce,
+                        &wake,
+                    ) {
+                        let _ = old_sub.sender.broadcast(bytes).await;
+                    }
+                }
+                retiring.push(RetiringDomainSub {
+                    domain: desired.domain,
+                    commitment: old_sub.commitment,
+                    topic_id: old_sub.topic_id,
+                    key: old_sub.key,
+                    until: Instant::now() + RETIRED_TOPIC_DRAIN,
+                    _sender: old_sub.sender,
+                    _forwarder: old_sub._forwarder,
+                });
+            }
+
+            let model = domain_models.entry(desired.domain).or_default();
+            let _ = model.reconcile_phase(desired.commitment);
+            retiring.retain(|entry| {
+                !(entry.domain == desired.domain && entry.commitment == desired.commitment)
+            });
+
             let (sender, receiver) = topic.split();
             let forwarder = spawn_domain_forwarder(
                 desired.domain,
@@ -1130,7 +1319,6 @@ async fn reconcile_subscriptions<R, O>(
                     sender,
                     joined_peers: desired.bootstrap.into_iter().collect(),
                     active_neighbors: BTreeSet::new(),
-                    last_seen_seq: BTreeMap::new(),
                     pending_hint: None,
                     _forwarder: forwarder,
                 },
@@ -1142,7 +1330,9 @@ async fn reconcile_subscriptions<R, O>(
 fn handle_inbound_topic_event<R, O>(
     inner: &RuntimeInner<R, O>,
     local_ep: EndpointId,
-    domain_subs: &mut BTreeMap<AccessDomainId, DomainSub>,
+    domain_models: &mut BTreeMap<AccessDomainId, GossipTopicModel>,
+    domain_subs: &BTreeMap<AccessDomainId, DomainSub>,
+    retiring: &[RetiringDomainSub],
     mut user_sub: Option<&mut UserSub>,
     event: InboundTopicEvent,
 ) where
@@ -1161,23 +1351,37 @@ fn handle_inbound_topic_event<R, O>(
                 content,
                 delivered_from,
             } => {
-                let Some(sub) = domain_subs.get_mut(&domain) else {
+                let Some(model) = domain_models.get_mut(&domain) else {
                     return Ok(());
                 };
-                if sub.commitment != commitment {
+                if !model.is_open(commitment) {
                     return Ok(());
                 }
+                let Some((topic_id, key)) = domain_subs
+                    .get(&domain)
+                    .filter(|sub| sub.commitment == commitment)
+                    .map(|sub| (sub.topic_id, &sub.key))
+                    .or_else(|| {
+                        retiring
+                            .iter()
+                            .find(|entry| entry.domain == domain && entry.commitment == commitment)
+                            .map(|entry| (entry.topic_id, &entry.key))
+                    })
+                else {
+                    return Ok(());
+                };
                 let Some(GossipPlaintextV1::DomainHint { sender, seq, hint }) =
-                    open_envelope(sub.topic_id, sub.commitment.as_bytes(), &sub.key, &content)
+                    open_envelope(topic_id, commitment.as_bytes(), key, &content)
                 else {
                     return Ok(());
                 };
                 if sender == local_ep {
                     return Ok(());
                 }
-                if !accept_inbound_seq(&mut sub.last_seen_seq, sender, seq) {
+                if !model.deliver_hint(commitment, sender, seq) {
                     return Ok(());
                 }
+                model.clear_dirty();
                 let target_peer =
                     resolve_domain_hint_target(state, domain, sender, delivered_from, local_ep);
                 if let Some(peer_ep) = target_peer {
@@ -1194,7 +1398,15 @@ fn handle_inbound_topic_event<R, O>(
                     woke = true;
                 }
             }
-            InboundTopicEvent::DomainLagged { domain } => {
+            InboundTopicEvent::DomainLagged { domain, commitment } => {
+                let Some(model) = domain_models.get_mut(&domain) else {
+                    return Ok(());
+                };
+                if !model.handle_lag(commitment) {
+                    return Ok(());
+                }
+                let full_dirty = model.is_full_dirty();
+                model.clear_dirty();
                 let empty_neighbors = BTreeSet::new();
                 let active_neighbors = domain_subs
                     .get(&domain)
@@ -1212,8 +1424,8 @@ fn handle_inbound_topic_event<R, O>(
                     state.peer_idle.remove(&peer_ep);
                     let entry = state.peer_hints.entry(peer_ep).or_default();
                     let dom = entry.domains.entry(domain).or_default();
-                    dom.control_dirty = true;
-                    dom.catalog_dirty = true;
+                    dom.control_dirty |= full_dirty;
+                    dom.catalog_dirty |= full_dirty;
                     state.sync_state.request_sync(peer_ep);
                     woke = true;
                 }

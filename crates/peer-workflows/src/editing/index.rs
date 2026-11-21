@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use protocol_types::FileImportId;
+use protocol_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use protocol_types::local::RecordRevision;
 use replica_kernel::Subject;
 use replica_kernel::objects::MAX_CHUNK_BYTES;
@@ -71,5 +72,28 @@ impl EditIndex {
             .get(&subject)
             .into_iter()
             .flat_map(|entries| entries.keys().copied())
+    }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        let total: usize = self.entries.values().map(BTreeMap::len).sum();
+        encoder.array(total as u64);
+        for entries in self.entries.values() {
+            for binding in entries.values() {
+                binding.encode(encoder);
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let count = decoder.array_len()?;
+        let mut index = Self::default();
+        for _ in 0..count {
+            let binding = EditBinding::decode(decoder)?;
+            if index.get(binding.subject, binding.status.id).is_some() {
+                return Err(DecodeError::InvalidValue);
+            }
+            index.record(binding);
+        }
+        Ok(index)
     }
 }

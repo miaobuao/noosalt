@@ -656,4 +656,69 @@ impl CustodyIndex {
             }
         }
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(3);
+        SchemaVersion.encode(encoder);
+        encoder.array(self.services.len() as u64);
+        for service in self.services.values() {
+            encoder.array(4);
+            service.destination.encode(encoder);
+            service.approver.encode(encoder);
+            service.spec.encode(encoder);
+            service.phase.encode(encoder);
+        }
+        encoder.array(self.bundles.len() as u64);
+        for held in self.bundles.values() {
+            encoder.array(2);
+            held.binding.encode(encoder);
+            match &held.receipt {
+                Some(receipt) => receipt.encode(encoder),
+                None => encoder.null(),
+            }
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(3)?;
+        SchemaVersion::decode(decoder)?;
+        let service_count = decoder.array_len()?;
+        let mut services = BTreeMap::new();
+        for _ in 0..service_count {
+            decoder.array(4)?;
+            let destination = RecoveryTargetId::decode(decoder)?;
+            let approver = Subject::decode(decoder)?;
+            let spec = LocalCustodySpec::decode(decoder)?;
+            let phase = LocalCustodyPhase::decode(decoder)?;
+            if services
+                .insert(
+                    destination,
+                    StoredCustodyService {
+                        destination,
+                        approver,
+                        spec,
+                        phase,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        let bundle_count = decoder.array_len()?;
+        let mut bundles = BTreeMap::new();
+        for _ in 0..bundle_count {
+            decoder.array(2)?;
+            let binding = CustodyBundleBinding::decode(decoder)?;
+            let receipt: Option<SignedCustodyReceiptV1> = decoder.optional()?;
+            let key = (binding.owner, binding.destination, binding.backup);
+            if bundles
+                .insert(key, HeldCustodyBundle { binding, receipt })
+                .is_some()
+            {
+                return Err(DecodeError::InvalidValue);
+            }
+        }
+        Ok(Self { services, bundles })
+    }
 }

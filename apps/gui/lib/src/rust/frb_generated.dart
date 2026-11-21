@@ -195,7 +195,9 @@ abstract class GuiBridgeLibApi extends BaseApi {
     BigInt? expiresAtUnixSecs,
   });
 
-  void crateApiDiscardPreparedRecoveryCard({required String preparationId});
+  Future<void> crateApiDiscardPreparedRecoveryCard({
+    required String preparationId,
+  });
 
   Future<void> crateApiDismissPairing({
     required BigInt nodeId,
@@ -228,15 +230,19 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required String preparationId,
   });
 
-  BundlePreviewDto crateApiInspectInvitationBundle({required String bundleHex});
-
-  BundlePreviewDto crateApiInspectPairingBundle({required String bundleHex});
-
-  BundlePreviewDto crateApiInspectRecoveryAssistBundle({
+  Future<BundlePreviewDto> crateApiInspectInvitationBundle({
     required String bundleHex,
   });
 
-  RecoveryCardPreviewDto crateApiInspectRecoveryCard({
+  Future<BundlePreviewDto> crateApiInspectPairingBundle({
+    required String bundleHex,
+  });
+
+  Future<BundlePreviewDto> crateApiInspectRecoveryAssistBundle({
+    required String bundleHex,
+  });
+
+  Future<RecoveryCardPreviewDto> crateApiInspectRecoveryCard({
     required List<int> cardInput,
   });
 
@@ -553,7 +559,7 @@ abstract class GuiBridgeLibApi extends BaseApi {
     required ClientPreferencesDto preferences,
   });
 
-  ParsedSpacePathDto crateApiValidateSpacePath({required String raw});
+  Future<ParsedSpacePathDto> crateApiValidateSpacePath({required String raw});
 
   Future<void> crateApiVfsClose({
     required BigInt nodeId,
@@ -1476,13 +1482,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  void crateApiDiscardPreparedRecoveryCard({required String preparationId}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+  Future<void> crateApiDiscardPreparedRecoveryCard({
+    required String preparationId,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(preparationId, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 23)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 23,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_unit,
@@ -1711,15 +1724,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  BundlePreviewDto crateApiInspectInvitationBundle({
+  Future<BundlePreviewDto> crateApiInspectInvitationBundle({
     required String bundleHex,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(bundleHex, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 30)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 30,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bundle_preview_dto,
@@ -1739,13 +1757,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  BundlePreviewDto crateApiInspectPairingBundle({required String bundleHex}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+  Future<BundlePreviewDto> crateApiInspectPairingBundle({
+    required String bundleHex,
+  }) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(bundleHex, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 31)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 31,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bundle_preview_dto,
@@ -1765,15 +1790,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  BundlePreviewDto crateApiInspectRecoveryAssistBundle({
+  Future<BundlePreviewDto> crateApiInspectRecoveryAssistBundle({
     required String bundleHex,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(bundleHex, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 32)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 32,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_bundle_preview_dto,
@@ -1793,15 +1823,20 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  RecoveryCardPreviewDto crateApiInspectRecoveryCard({
+  Future<RecoveryCardPreviewDto> crateApiInspectRecoveryCard({
     required List<int> cardInput,
   }) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_list_prim_u_8_loose(cardInput, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 33)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 33,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_recovery_card_preview_dto,
@@ -3826,13 +3861,18 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       );
 
   @override
-  ParsedSpacePathDto crateApiValidateSpacePath({required String raw}) {
-    return handler.executeSync(
-      SyncTask(
-        callFfi: () {
+  Future<ParsedSpacePathDto> crateApiValidateSpacePath({required String raw}) {
+    return handler.executeNormal(
+      NormalTask(
+        callFfi: (port_) {
           final serializer = SseSerializer(generalizedFrbRustBinding);
           sse_encode_String(raw, serializer);
-          return pdeCallFfi(generalizedFrbRustBinding, serializer, funcId: 89)!;
+          pdeCallFfi(
+            generalizedFrbRustBinding,
+            serializer,
+            funcId: 89,
+            port: port_,
+          );
         },
         codec: SseCodec(
           decodeSuccessData: sse_decode_parsed_space_path_dto,

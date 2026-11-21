@@ -62,6 +62,15 @@ impl ControlEvidenceIndex {
         let SessionEvent::Control(transition) = event else {
             return;
         };
+        self.observe_transition(sequence, entry, transition);
+    }
+
+    pub fn observe_transition(
+        &mut self,
+        sequence: u64,
+        entry: ObjectId,
+        transition: &ControlTransition,
+    ) {
         if let Some(key) = transition_key(transition) {
             // Exact retries retain the first authenticated location.
             self.originals

@@ -115,7 +115,7 @@ impl Kernel {
             return Err(RuleError::StaleGeneration);
         }
         authority.check_history_grant_requester(caller.subject.user, plan)?;
-        self.require_current_recipients(recipients)
+        self.require_exact_current_recipients(recipients)
     }
 
     pub(super) fn validate_history_key_grant(
@@ -236,7 +236,7 @@ impl Kernel {
     ) -> Result<&Arc<HistoryGrantSource>, RuleError> {
         self.current_subject(subject)?;
         let source = self.authority(domain)?.history_material_source(grant)?;
-        self.require_current_recipients(&source.grant.plan.recipients)?;
+        self.require_no_retired_recipients(&source.grant.plan.recipients)?;
         envelope_for(&source.grant.envelopes, subject)?;
         Ok(source)
     }
@@ -254,7 +254,7 @@ impl Kernel {
         for target in source.grant.plan.recipients.identities.keys() {
             authority.can_read(*target)?;
         }
-        self.require_current_recipients(&source.grant.plan.recipients)?;
+        self.require_no_retired_recipients(&source.grant.plan.recipients)?;
         Ok(source)
     }
 

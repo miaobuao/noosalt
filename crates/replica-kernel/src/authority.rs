@@ -146,6 +146,9 @@ pub enum DomainChange {
     RevokeGrant {
         grant_id: InvitationId,
     },
+    GrantPhaseAccess {
+        grant: Box<PhaseAccessGrant>,
+    },
 }
 
 impl DomainChange {
@@ -215,6 +218,11 @@ impl WireValue for DomainChange {
                 encoder.unsigned(7);
                 grant_id.encode(encoder);
             }
+            Self::GrantPhaseAccess { grant } => {
+                encoder.array(2);
+                encoder.unsigned(8);
+                grant.encode(encoder);
+            }
         }
     }
 
@@ -248,6 +256,9 @@ impl WireValue for DomainChange {
             }),
             (2, 7) => Ok(Self::RevokeGrant {
                 grant_id: InvitationId::decode(decoder)?,
+            }),
+            (2, 8) => Ok(Self::GrantPhaseAccess {
+                grant: Box::new(PhaseAccessGrant::decode(decoder)?),
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -380,6 +391,9 @@ impl ControlRecord<DomainProposal> {
                 if let Some(pg) = phase_grant {
                     required.extend(pg.plan.identities.iter().map(|(&u, &c)| (u, c)));
                 }
+            }
+            DomainChange::GrantPhaseAccess { grant } => {
+                required.extend(grant.plan.identities.iter().map(|(&u, &c)| (u, c)));
             }
             DomainChange::Seal
             | DomainChange::SetMember { .. }
@@ -899,6 +913,13 @@ impl Authority {
             .map(|(_, source)| source)
     }
 
+    pub(crate) fn is_current_key_source(&self, source: &PhaseKeySource) -> bool {
+        self.qualified_head()
+            .ok()
+            .and_then(|head| head.state.keys.as_ref())
+            .is_some_and(|keys| std::ptr::eq(keys.as_ref(), source))
+    }
+
     pub(crate) fn matching_phase_grants(
         &self,
         distribution: ObjectId,
@@ -1128,6 +1149,11 @@ impl Authority {
         {
             self.phase_grants
                 .insert(control, Arc::new(PhaseAccessGrantSource::new(*pg.clone())));
+        } else if let DomainChange::GrantPhaseAccess { grant } = &request.action.change {
+            self.phase_grants.insert(
+                control,
+                Arc::new(PhaseAccessGrantSource::new(*grant.clone())),
+            );
         }
         Ok(control)
     }
@@ -1303,6 +1329,37 @@ impl Authority {
                 {
                     return Err(RuleError::RecipientsMismatch);
                 }
+            }
+        }
+        if let DomainChange::GrantPhaseAccess { grant } = &request.action.change {
+            let Some(source) = previous.state.keys.as_ref() else {
+                return Err(RuleError::WaitingKeys);
+            };
+            if grant.plan.domain != self.domain
+                || grant.plan.base != request.predecessor
+                || grant.plan.phase != previous.state.phase
+                || grant.plan.profile != source.distribution.plan.profile
+                || &grant.source_binding != source.binding()
+                || grant.plan.identities.len() != 1
+            {
+                return Err(RuleError::WrongScope);
+            }
+            let (&target_user, _) = grant.plan.identities.iter().next().unwrap();
+            if !previous.state.members.contains_key(&target_user) {
+                return Err(RuleError::NotAuthorized);
+            }
+            if !grant
+                .plan
+                .recipients
+                .iter()
+                .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                || !grant
+                    .plan
+                    .recipients
+                    .iter()
+                    .eq(grant.index_envelopes.iter().map(|e| &e.recipient))
+            {
+                return Err(RuleError::RecipientsMismatch);
             }
         }
         Ok(previous)
@@ -1657,6 +1714,26 @@ impl Authority {
                 }
                 if !state.revoked_grants.insert(*grant_id) {
                     return Err(RuleError::InvalidChange);
+                }
+            }
+            DomainChange::GrantPhaseAccess { grant } => {
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                let Some(source) = &previous.keys else {
+                    return Err(RuleError::WaitingKeys);
+                };
+                if grant.plan.domain != self.domain
+                    || grant.plan.phase != previous.phase
+                    || grant.plan.profile != source.distribution.plan.profile
+                    || &grant.source_binding != source.binding()
+                    || grant.plan.identities.len() != 1
+                {
+                    return Err(RuleError::WrongScope);
+                }
+                let (&target_user, _) = grant.plan.identities.iter().next().unwrap();
+                if !previous.members.contains_key(&target_user) {
+                    return Err(RuleError::NotAuthorized);
                 }
             }
         }

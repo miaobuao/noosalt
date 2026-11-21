@@ -252,6 +252,34 @@ impl DomainControlWorkIndex {
         );
         Ok(status)
     }
+
+    pub fn encode_snapshot(&self, encoder: &mut Encoder) {
+        encoder.array(self.prepared.len() as u64);
+        for item in self.prepared.values() {
+            item.preparation.encode(encoder);
+        }
+    }
+
+    pub fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let count = decoder.array_len()?;
+        let mut prepared = BTreeMap::new();
+        for _ in 0..count {
+            let prep = PreparedDomainControl::decode(decoder)?;
+            let key = (prep.subject(), prep.id);
+            if prepared.contains_key(&key) {
+                return Err(DecodeError::InvalidValue);
+            }
+            let status = prep.status();
+            prepared.insert(
+                key,
+                IndexedDomainControl {
+                    preparation: Arc::new(prep),
+                    status,
+                },
+            );
+        }
+        Ok(Self { prepared })
+    }
 }
 
 #[cfg(test)]
