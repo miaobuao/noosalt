@@ -37,6 +37,15 @@ abstract class GuiBridgeLibApiImplPlatform
   String dco_decode_String(dynamic raw);
 
   @protected
+  AccountSessionDto dco_decode_account_session_dto(dynamic raw);
+
+  @protected
+  AccountsWorkspaceDto dco_decode_accounts_workspace_dto(dynamic raw);
+
+  @protected
+  AppBundleFileDto dco_decode_app_bundle_file_dto(dynamic raw);
+
+  @protected
   AppMountSpecDto dco_decode_app_mount_spec_dto(dynamic raw);
 
   @protected
@@ -46,27 +55,50 @@ abstract class GuiBridgeLibApiImplPlatform
   ApproverPairingPhaseDto dco_decode_approver_pairing_phase_dto(dynamic raw);
 
   @protected
+  BindingEntryDto dco_decode_binding_entry_dto(dynamic raw);
+
+  @protected
+  BindingMatchKindDto dco_decode_binding_match_kind_dto(dynamic raw);
+
+  @protected
+  BindingScopeDto dco_decode_binding_scope_dto(dynamic raw);
+
+  @protected
   bool dco_decode_bool(dynamic raw);
+
+  @protected
+  BindingMatchKindDto dco_decode_box_autoadd_binding_match_kind_dto(
+    dynamic raw,
+  );
+
+  @protected
+  BindingScopeDto dco_decode_box_autoadd_binding_scope_dto(dynamic raw);
+
+  @protected
+  ClientErrorCodeDto dco_decode_box_autoadd_client_error_code_dto(dynamic raw);
 
   @protected
   ClientErrorDto dco_decode_box_autoadd_client_error_dto(dynamic raw);
 
   @protected
+  ClientPreferencesDto dco_decode_box_autoadd_client_preferences_dto(
+    dynamic raw,
+  );
+
+  @protected
   EnrolleePairingDto dco_decode_box_autoadd_enrollee_pairing_dto(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_i_32(dynamic raw);
 
   @protected
   LaunchedProcessDto dco_decode_box_autoadd_launched_process_dto(dynamic raw);
 
   @protected
-  OpenPrefMatchKindDto dco_decode_box_autoadd_open_pref_match_kind_dto(
-    dynamic raw,
-  );
-
-  @protected
-  OpenPrefScopeDto dco_decode_box_autoadd_open_pref_scope_dto(dynamic raw);
-
-  @protected
   OpenTargetDto dco_decode_box_autoadd_open_target_dto(dynamic raw);
+
+  @protected
+  int dco_decode_box_autoadd_u_32(dynamic raw);
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
@@ -84,6 +116,15 @@ abstract class GuiBridgeLibApiImplPlatform
   ClientErrorDto dco_decode_client_error_dto(dynamic raw);
 
   @protected
+  ClientLocaleDto dco_decode_client_locale_dto(dynamic raw);
+
+  @protected
+  ClientPreferencesDto dco_decode_client_preferences_dto(dynamic raw);
+
+  @protected
+  ClientThemeModeDto dco_decode_client_theme_mode_dto(dynamic raw);
+
+  @protected
   CommittedOpenDto dco_decode_committed_open_dto(dynamic raw);
 
   @protected
@@ -93,7 +134,16 @@ abstract class GuiBridgeLibApiImplPlatform
   CrdtShallowExportDto dco_decode_crdt_shallow_export_dto(dynamic raw);
 
   @protected
+  DeviceInfoDto dco_decode_device_info_dto(dynamic raw);
+
+  @protected
   DirectoryEntryDto dco_decode_directory_entry_dto(dynamic raw);
+
+  @protected
+  DomainSyncPhaseDto dco_decode_domain_sync_phase_dto(dynamic raw);
+
+  @protected
+  DomainSyncProgressDto dco_decode_domain_sync_progress_dto(dynamic raw);
 
   @protected
   EnrolleePairingDto dco_decode_enrollee_pairing_dto(dynamic raw);
@@ -117,6 +167,9 @@ abstract class GuiBridgeLibApiImplPlatform
   FileVersionDto dco_decode_file_version_dto(dynamic raw);
 
   @protected
+  GrantAudienceDto dco_decode_grant_audience_dto(dynamic raw);
+
+  @protected
   int dco_decode_i_32(dynamic raw);
 
   @protected
@@ -138,13 +191,30 @@ abstract class GuiBridgeLibApiImplPlatform
   List<String> dco_decode_list_String(dynamic raw);
 
   @protected
+  List<AccountSessionDto> dco_decode_list_account_session_dto(dynamic raw);
+
+  @protected
+  List<AppBundleFileDto> dco_decode_list_app_bundle_file_dto(dynamic raw);
+
+  @protected
   List<AppMountSpecDto> dco_decode_list_app_mount_spec_dto(dynamic raw);
 
   @protected
   List<ApproverPairingDto> dco_decode_list_approver_pairing_dto(dynamic raw);
 
   @protected
+  List<BindingEntryDto> dco_decode_list_binding_entry_dto(dynamic raw);
+
+  @protected
+  List<DeviceInfoDto> dco_decode_list_device_info_dto(dynamic raw);
+
+  @protected
   List<DirectoryEntryDto> dco_decode_list_directory_entry_dto(dynamic raw);
+
+  @protected
+  List<DomainSyncProgressDto> dco_decode_list_domain_sync_progress_dto(
+    dynamic raw,
+  );
 
   @protected
   List<FileHandlerDto> dco_decode_list_file_handler_dto(dynamic raw);
@@ -161,10 +231,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<OpenPrefEntryDto> dco_decode_list_open_pref_entry_dto(dynamic raw);
+  List<PackageSummaryDto> dco_decode_list_package_summary_dto(dynamic raw);
 
   @protected
-  List<PackageSummaryDto> dco_decode_list_package_summary_dto(dynamic raw);
+  List<PendingInvitationDto> dco_decode_list_pending_invitation_dto(
+    dynamic raw,
+  );
 
   @protected
   Uint64List dco_decode_list_prim_u_64_strict(dynamic raw);
@@ -182,10 +254,24 @@ abstract class GuiBridgeLibApiImplPlatform
   List<ServiceSpecDto> dco_decode_list_service_spec_dto(dynamic raw);
 
   @protected
+  List<ShellCommandRecordDto> dco_decode_list_shell_command_record_dto(
+    dynamic raw,
+  );
+
+  @protected
+  List<SpaceGrantDto> dco_decode_list_space_grant_dto(dynamic raw);
+
+  @protected
   List<SpaceSummaryDto> dco_decode_list_space_summary_dto(dynamic raw);
 
   @protected
+  List<UnitSummaryDto> dco_decode_list_unit_summary_dto(dynamic raw);
+
+  @protected
   List<VfsDirEntryDto> dco_decode_list_vfs_dir_entry_dto(dynamic raw);
+
+  @protected
+  List<VfsFileTipDto> dco_decode_list_vfs_file_tip_dto(dynamic raw);
 
   @protected
   List<VfsMountDto> dco_decode_list_vfs_mount_dto(dynamic raw);
@@ -195,6 +281,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LockStateDto dco_decode_lock_state_dto(dynamic raw);
+
+  @protected
+  ManagementActionResultDto dco_decode_management_action_result_dto(
+    dynamic raw,
+  );
 
   @protected
   MemberDto dco_decode_member_dto(dynamic raw);
@@ -218,15 +309,6 @@ abstract class GuiBridgeLibApiImplPlatform
   OpenHandlerMatchTierDto dco_decode_open_handler_match_tier_dto(dynamic raw);
 
   @protected
-  OpenPrefEntryDto dco_decode_open_pref_entry_dto(dynamic raw);
-
-  @protected
-  OpenPrefMatchKindDto dco_decode_open_pref_match_kind_dto(dynamic raw);
-
-  @protected
-  OpenPrefScopeDto dco_decode_open_pref_scope_dto(dynamic raw);
-
-  @protected
   OpenResolutionDto dco_decode_open_resolution_dto(dynamic raw);
 
   @protected
@@ -234,6 +316,19 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   String? dco_decode_opt_String(dynamic raw);
+
+  @protected
+  BindingMatchKindDto? dco_decode_opt_box_autoadd_binding_match_kind_dto(
+    dynamic raw,
+  );
+
+  @protected
+  BindingScopeDto? dco_decode_opt_box_autoadd_binding_scope_dto(dynamic raw);
+
+  @protected
+  ClientErrorCodeDto? dco_decode_opt_box_autoadd_client_error_code_dto(
+    dynamic raw,
+  );
 
   @protected
   ClientErrorDto? dco_decode_opt_box_autoadd_client_error_dto(dynamic raw);
@@ -244,26 +339,21 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  int? dco_decode_opt_box_autoadd_i_32(dynamic raw);
+
+  @protected
   LaunchedProcessDto? dco_decode_opt_box_autoadd_launched_process_dto(
     dynamic raw,
   );
 
   @protected
-  OpenPrefMatchKindDto? dco_decode_opt_box_autoadd_open_pref_match_kind_dto(
-    dynamic raw,
-  );
-
-  @protected
-  OpenPrefScopeDto? dco_decode_opt_box_autoadd_open_pref_scope_dto(dynamic raw);
-
-  @protected
   OpenTargetDto? dco_decode_opt_box_autoadd_open_target_dto(dynamic raw);
 
   @protected
-  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
+  int? dco_decode_opt_box_autoadd_u_32(dynamic raw);
 
   @protected
-  Uint8List? dco_decode_opt_list_prim_u_8_strict(dynamic raw);
+  BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
   PackageInstallOutcomeDto dco_decode_package_install_outcome_dto(dynamic raw);
@@ -286,7 +376,11 @@ abstract class GuiBridgeLibApiImplPlatform
   ParsedSpacePathDto dco_decode_parsed_space_path_dto(dynamic raw);
 
   @protected
-  PreparedRecoveryCardDto dco_decode_prepared_recovery_card_dto(dynamic raw);
+  PendingInvitationDto dco_decode_pending_invitation_dto(dynamic raw);
+
+  @protected
+  PreparedEncryptedRecoveryCardDto
+  dco_decode_prepared_encrypted_recovery_card_dto(dynamic raw);
 
   @protected
   ProcessKindDto dco_decode_process_kind_dto(dynamic raw);
@@ -295,13 +389,40 @@ abstract class GuiBridgeLibApiImplPlatform
   ProcessSummaryDto dco_decode_process_summary_dto(dynamic raw);
 
   @protected
+  RecoveryCardPreviewDto dco_decode_recovery_card_preview_dto(dynamic raw);
+
+  @protected
   ServiceSpecDto dco_decode_service_spec_dto(dynamic raw);
+
+  @protected
+  ShellCommandRecordDto dco_decode_shell_command_record_dto(dynamic raw);
 
   @protected
   ShellExecDto dco_decode_shell_exec_dto(dynamic raw);
 
   @protected
+  ShellPtyOpenDto dco_decode_shell_pty_open_dto(dynamic raw);
+
+  @protected
+  ShellPtyPollDto dco_decode_shell_pty_poll_dto(dynamic raw);
+
+  @protected
+  ShellPtyStatusDto dco_decode_shell_pty_status_dto(dynamic raw);
+
+  @protected
+  SpaceGrantDto dco_decode_space_grant_dto(dynamic raw);
+
+  @protected
   SpaceSummaryDto dco_decode_space_summary_dto(dynamic raw);
+
+  @protected
+  TargetKindDto dco_decode_target_kind_dto(dynamic raw);
+
+  @protected
+  int dco_decode_u_16(dynamic raw);
+
+  @protected
+  int dco_decode_u_32(dynamic raw);
 
   @protected
   BigInt dco_decode_u_64(dynamic raw);
@@ -313,13 +434,28 @@ abstract class GuiBridgeLibApiImplPlatform
   void dco_decode_unit(dynamic raw);
 
   @protected
+  UnitActivationDto dco_decode_unit_activation_dto(dynamic raw);
+
+  @protected
+  UnitKindDto dco_decode_unit_kind_dto(dynamic raw);
+
+  @protected
+  UnitSummaryDto dco_decode_unit_summary_dto(dynamic raw);
+
+  @protected
   VfsDirEntryDto dco_decode_vfs_dir_entry_dto(dynamic raw);
+
+  @protected
+  VfsFileTipDto dco_decode_vfs_file_tip_dto(dynamic raw);
 
   @protected
   VfsMountDto dco_decode_vfs_mount_dto(dynamic raw);
 
   @protected
   VfsNodeKindDto dco_decode_vfs_node_kind_dto(dynamic raw);
+
+  @protected
+  VfsReadChunkDto dco_decode_vfs_read_chunk_dto(dynamic raw);
 
   @protected
   VfsStatDto dco_decode_vfs_stat_dto(dynamic raw);
@@ -345,6 +481,19 @@ abstract class GuiBridgeLibApiImplPlatform
   String sse_decode_String(SseDeserializer deserializer);
 
   @protected
+  AccountSessionDto sse_decode_account_session_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  AccountsWorkspaceDto sse_decode_accounts_workspace_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  AppBundleFileDto sse_decode_app_bundle_file_dto(SseDeserializer deserializer);
+
+  @protected
   AppMountSpecDto sse_decode_app_mount_spec_dto(SseDeserializer deserializer);
 
   @protected
@@ -358,10 +507,41 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  BindingEntryDto sse_decode_binding_entry_dto(SseDeserializer deserializer);
+
+  @protected
+  BindingMatchKindDto sse_decode_binding_match_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BindingScopeDto sse_decode_binding_scope_dto(SseDeserializer deserializer);
+
+  @protected
   bool sse_decode_bool(SseDeserializer deserializer);
 
   @protected
+  BindingMatchKindDto sse_decode_box_autoadd_binding_match_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BindingScopeDto sse_decode_box_autoadd_binding_scope_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ClientErrorCodeDto sse_decode_box_autoadd_client_error_code_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ClientErrorDto sse_decode_box_autoadd_client_error_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ClientPreferencesDto sse_decode_box_autoadd_client_preferences_dto(
     SseDeserializer deserializer,
   );
 
@@ -371,17 +551,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  int sse_decode_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
   LaunchedProcessDto sse_decode_box_autoadd_launched_process_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenPrefMatchKindDto sse_decode_box_autoadd_open_pref_match_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenPrefScopeDto sse_decode_box_autoadd_open_pref_scope_dto(
     SseDeserializer deserializer,
   );
 
@@ -389,6 +562,9 @@ abstract class GuiBridgeLibApiImplPlatform
   OpenTargetDto sse_decode_box_autoadd_open_target_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  int sse_decode_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
@@ -408,6 +584,19 @@ abstract class GuiBridgeLibApiImplPlatform
   ClientErrorDto sse_decode_client_error_dto(SseDeserializer deserializer);
 
   @protected
+  ClientLocaleDto sse_decode_client_locale_dto(SseDeserializer deserializer);
+
+  @protected
+  ClientPreferencesDto sse_decode_client_preferences_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ClientThemeModeDto sse_decode_client_theme_mode_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   CommittedOpenDto sse_decode_committed_open_dto(SseDeserializer deserializer);
 
   @protected
@@ -419,7 +608,20 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  DeviceInfoDto sse_decode_device_info_dto(SseDeserializer deserializer);
+
+  @protected
   DirectoryEntryDto sse_decode_directory_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DomainSyncPhaseDto sse_decode_domain_sync_phase_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  DomainSyncProgressDto sse_decode_domain_sync_progress_dto(
     SseDeserializer deserializer,
   );
 
@@ -447,6 +649,9 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   FileVersionDto sse_decode_file_version_dto(SseDeserializer deserializer);
+
+  @protected
+  GrantAudienceDto sse_decode_grant_audience_dto(SseDeserializer deserializer);
 
   @protected
   int sse_decode_i_32(SseDeserializer deserializer);
@@ -478,6 +683,16 @@ abstract class GuiBridgeLibApiImplPlatform
   List<String> sse_decode_list_String(SseDeserializer deserializer);
 
   @protected
+  List<AccountSessionDto> sse_decode_list_account_session_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<AppBundleFileDto> sse_decode_list_app_bundle_file_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<AppMountSpecDto> sse_decode_list_app_mount_spec_dto(
     SseDeserializer deserializer,
   );
@@ -488,7 +703,22 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<BindingEntryDto> sse_decode_list_binding_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DeviceInfoDto> sse_decode_list_device_info_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<DirectoryEntryDto> sse_decode_list_directory_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<DomainSyncProgressDto> sse_decode_list_domain_sync_progress_dto(
     SseDeserializer deserializer,
   );
 
@@ -511,12 +741,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  List<OpenPrefEntryDto> sse_decode_list_open_pref_entry_dto(
+  List<PackageSummaryDto> sse_decode_list_package_summary_dto(
     SseDeserializer deserializer,
   );
 
   @protected
-  List<PackageSummaryDto> sse_decode_list_package_summary_dto(
+  List<PendingInvitationDto> sse_decode_list_pending_invitation_dto(
     SseDeserializer deserializer,
   );
 
@@ -540,12 +770,32 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  List<ShellCommandRecordDto> sse_decode_list_shell_command_record_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<SpaceGrantDto> sse_decode_list_space_grant_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<SpaceSummaryDto> sse_decode_list_space_summary_dto(
     SseDeserializer deserializer,
   );
 
   @protected
+  List<UnitSummaryDto> sse_decode_list_unit_summary_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   List<VfsDirEntryDto> sse_decode_list_vfs_dir_entry_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  List<VfsFileTipDto> sse_decode_list_vfs_file_tip_dto(
     SseDeserializer deserializer,
   );
 
@@ -559,6 +809,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   LockStateDto sse_decode_lock_state_dto(SseDeserializer deserializer);
+
+  @protected
+  ManagementActionResultDto sse_decode_management_action_result_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   MemberDto sse_decode_member_dto(SseDeserializer deserializer);
@@ -586,17 +841,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  OpenPrefEntryDto sse_decode_open_pref_entry_dto(SseDeserializer deserializer);
-
-  @protected
-  OpenPrefMatchKindDto sse_decode_open_pref_match_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenPrefScopeDto sse_decode_open_pref_scope_dto(SseDeserializer deserializer);
-
-  @protected
   OpenResolutionDto sse_decode_open_resolution_dto(
     SseDeserializer deserializer,
   );
@@ -606,6 +850,21 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   String? sse_decode_opt_String(SseDeserializer deserializer);
+
+  @protected
+  BindingMatchKindDto? sse_decode_opt_box_autoadd_binding_match_kind_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  BindingScopeDto? sse_decode_opt_box_autoadd_binding_scope_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  ClientErrorCodeDto? sse_decode_opt_box_autoadd_client_error_code_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ClientErrorDto? sse_decode_opt_box_autoadd_client_error_dto(
@@ -618,17 +877,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  int? sse_decode_opt_box_autoadd_i_32(SseDeserializer deserializer);
+
+  @protected
   LaunchedProcessDto? sse_decode_opt_box_autoadd_launched_process_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenPrefMatchKindDto? sse_decode_opt_box_autoadd_open_pref_match_kind_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  OpenPrefScopeDto? sse_decode_opt_box_autoadd_open_pref_scope_dto(
     SseDeserializer deserializer,
   );
 
@@ -638,10 +890,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
+  int? sse_decode_opt_box_autoadd_u_32(SseDeserializer deserializer);
 
   @protected
-  Uint8List? sse_decode_opt_list_prim_u_8_strict(SseDeserializer deserializer);
+  BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
   PackageInstallOutcomeDto sse_decode_package_install_outcome_dto(
@@ -672,9 +924,13 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  PreparedRecoveryCardDto sse_decode_prepared_recovery_card_dto(
+  PendingInvitationDto sse_decode_pending_invitation_dto(
     SseDeserializer deserializer,
   );
+
+  @protected
+  PreparedEncryptedRecoveryCardDto
+  sse_decode_prepared_encrypted_recovery_card_dto(SseDeserializer deserializer);
 
   @protected
   ProcessKindDto sse_decode_process_kind_dto(SseDeserializer deserializer);
@@ -685,13 +941,46 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  RecoveryCardPreviewDto sse_decode_recovery_card_preview_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ServiceSpecDto sse_decode_service_spec_dto(SseDeserializer deserializer);
+
+  @protected
+  ShellCommandRecordDto sse_decode_shell_command_record_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   ShellExecDto sse_decode_shell_exec_dto(SseDeserializer deserializer);
 
   @protected
+  ShellPtyOpenDto sse_decode_shell_pty_open_dto(SseDeserializer deserializer);
+
+  @protected
+  ShellPtyPollDto sse_decode_shell_pty_poll_dto(SseDeserializer deserializer);
+
+  @protected
+  ShellPtyStatusDto sse_decode_shell_pty_status_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SpaceGrantDto sse_decode_space_grant_dto(SseDeserializer deserializer);
+
+  @protected
   SpaceSummaryDto sse_decode_space_summary_dto(SseDeserializer deserializer);
+
+  @protected
+  TargetKindDto sse_decode_target_kind_dto(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_u_16(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_u_32(SseDeserializer deserializer);
 
   @protected
   BigInt sse_decode_u_64(SseDeserializer deserializer);
@@ -703,13 +992,30 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_decode_unit(SseDeserializer deserializer);
 
   @protected
+  UnitActivationDto sse_decode_unit_activation_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  UnitKindDto sse_decode_unit_kind_dto(SseDeserializer deserializer);
+
+  @protected
+  UnitSummaryDto sse_decode_unit_summary_dto(SseDeserializer deserializer);
+
+  @protected
   VfsDirEntryDto sse_decode_vfs_dir_entry_dto(SseDeserializer deserializer);
+
+  @protected
+  VfsFileTipDto sse_decode_vfs_file_tip_dto(SseDeserializer deserializer);
 
   @protected
   VfsMountDto sse_decode_vfs_mount_dto(SseDeserializer deserializer);
 
   @protected
   VfsNodeKindDto sse_decode_vfs_node_kind_dto(SseDeserializer deserializer);
+
+  @protected
+  VfsReadChunkDto sse_decode_vfs_read_chunk_dto(SseDeserializer deserializer);
 
   @protected
   VfsStatDto sse_decode_vfs_stat_dto(SseDeserializer deserializer);
@@ -741,6 +1047,24 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_String(String self, SseSerializer serializer);
 
   @protected
+  void sse_encode_account_session_dto(
+    AccountSessionDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_accounts_workspace_dto(
+    AccountsWorkspaceDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_app_bundle_file_dto(
+    AppBundleFileDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_app_mount_spec_dto(
     AppMountSpecDto self,
     SseSerializer serializer,
@@ -759,11 +1083,53 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_binding_entry_dto(
+    BindingEntryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_binding_match_kind_dto(
+    BindingMatchKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_binding_scope_dto(
+    BindingScopeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_bool(bool self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_binding_match_kind_dto(
+    BindingMatchKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_binding_scope_dto(
+    BindingScopeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_client_error_code_dto(
+    ClientErrorCodeDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_box_autoadd_client_error_dto(
     ClientErrorDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_client_preferences_dto(
+    ClientPreferencesDto self,
     SseSerializer serializer,
   );
 
@@ -774,20 +1140,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_box_autoadd_i_32(int self, SseSerializer serializer);
+
+  @protected
   void sse_encode_box_autoadd_launched_process_dto(
     LaunchedProcessDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_open_pref_match_kind_dto(
-    OpenPrefMatchKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_box_autoadd_open_pref_scope_dto(
-    OpenPrefScopeDto self,
     SseSerializer serializer,
   );
 
@@ -796,6 +1153,9 @@ abstract class GuiBridgeLibApiImplPlatform
     OpenTargetDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_box_autoadd_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
@@ -822,6 +1182,24 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_client_locale_dto(
+    ClientLocaleDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_client_preferences_dto(
+    ClientPreferencesDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_client_theme_mode_dto(
+    ClientThemeModeDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_committed_open_dto(
     CommittedOpenDto self,
     SseSerializer serializer,
@@ -840,8 +1218,23 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_device_info_dto(DeviceInfoDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_directory_entry_dto(
     DirectoryEntryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_domain_sync_phase_dto(
+    DomainSyncPhaseDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_domain_sync_progress_dto(
+    DomainSyncProgressDto self,
     SseSerializer serializer,
   );
 
@@ -882,6 +1275,12 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_grant_audience_dto(
+    GrantAudienceDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_i_32(int self, SseSerializer serializer);
 
   @protected
@@ -915,6 +1314,18 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_list_String(List<String> self, SseSerializer serializer);
 
   @protected
+  void sse_encode_list_account_session_dto(
+    List<AccountSessionDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_app_bundle_file_dto(
+    List<AppBundleFileDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_app_mount_spec_dto(
     List<AppMountSpecDto> self,
     SseSerializer serializer,
@@ -927,8 +1338,26 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_binding_entry_dto(
+    List<BindingEntryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_device_info_dto(
+    List<DeviceInfoDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_directory_entry_dto(
     List<DirectoryEntryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_domain_sync_progress_dto(
+    List<DomainSyncProgressDto> self,
     SseSerializer serializer,
   );
 
@@ -957,14 +1386,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_list_open_pref_entry_dto(
-    List<OpenPrefEntryDto> self,
+  void sse_encode_list_package_summary_dto(
+    List<PackageSummaryDto> self,
     SseSerializer serializer,
   );
 
   @protected
-  void sse_encode_list_package_summary_dto(
-    List<PackageSummaryDto> self,
+  void sse_encode_list_pending_invitation_dto(
+    List<PendingInvitationDto> self,
     SseSerializer serializer,
   );
 
@@ -996,14 +1425,38 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_list_shell_command_record_dto(
+    List<ShellCommandRecordDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_space_grant_dto(
+    List<SpaceGrantDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_space_summary_dto(
     List<SpaceSummaryDto> self,
     SseSerializer serializer,
   );
 
   @protected
+  void sse_encode_list_unit_summary_dto(
+    List<UnitSummaryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_list_vfs_dir_entry_dto(
     List<VfsDirEntryDto> self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_list_vfs_file_tip_dto(
+    List<VfsFileTipDto> self,
     SseSerializer serializer,
   );
 
@@ -1021,6 +1474,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_lock_state_dto(LockStateDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_management_action_result_dto(
+    ManagementActionResultDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_member_dto(MemberDto self, SseSerializer serializer);
@@ -1053,24 +1512,6 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_open_pref_entry_dto(
-    OpenPrefEntryDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_open_pref_match_kind_dto(
-    OpenPrefMatchKindDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_open_pref_scope_dto(
-    OpenPrefScopeDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_open_resolution_dto(
     OpenResolutionDto self,
     SseSerializer serializer,
@@ -1081,6 +1522,24 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_opt_String(String? self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_opt_box_autoadd_binding_match_kind_dto(
+    BindingMatchKindDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_binding_scope_dto(
+    BindingScopeDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_client_error_code_dto(
+    ClientErrorCodeDto? self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_opt_box_autoadd_client_error_dto(
@@ -1095,20 +1554,11 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_i_32(int? self, SseSerializer serializer);
+
+  @protected
   void sse_encode_opt_box_autoadd_launched_process_dto(
     LaunchedProcessDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_open_pref_match_kind_dto(
-    OpenPrefMatchKindDto? self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_opt_box_autoadd_open_pref_scope_dto(
-    OpenPrefScopeDto? self,
     SseSerializer serializer,
   );
 
@@ -1119,13 +1569,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
+  void sse_encode_opt_box_autoadd_u_32(int? self, SseSerializer serializer);
 
   @protected
-  void sse_encode_opt_list_prim_u_8_strict(
-    Uint8List? self,
-    SseSerializer serializer,
-  );
+  void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
   void sse_encode_package_install_outcome_dto(
@@ -1164,8 +1611,14 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_prepared_recovery_card_dto(
-    PreparedRecoveryCardDto self,
+  void sse_encode_pending_invitation_dto(
+    PendingInvitationDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_prepared_encrypted_recovery_card_dto(
+    PreparedEncryptedRecoveryCardDto self,
     SseSerializer serializer,
   );
 
@@ -1182,8 +1635,20 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
+  void sse_encode_recovery_card_preview_dto(
+    RecoveryCardPreviewDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_service_spec_dto(
     ServiceSpecDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_shell_command_record_dto(
+    ShellCommandRecordDto self,
     SseSerializer serializer,
   );
 
@@ -1191,10 +1656,40 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_shell_exec_dto(ShellExecDto self, SseSerializer serializer);
 
   @protected
+  void sse_encode_shell_pty_open_dto(
+    ShellPtyOpenDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_shell_pty_poll_dto(
+    ShellPtyPollDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_shell_pty_status_dto(
+    ShellPtyStatusDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_space_grant_dto(SpaceGrantDto self, SseSerializer serializer);
+
+  @protected
   void sse_encode_space_summary_dto(
     SpaceSummaryDto self,
     SseSerializer serializer,
   );
+
+  @protected
+  void sse_encode_target_kind_dto(TargetKindDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_u_16(int self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_u_32(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_64(BigInt self, SseSerializer serializer);
@@ -1206,8 +1701,29 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_unit(void self, SseSerializer serializer);
 
   @protected
+  void sse_encode_unit_activation_dto(
+    UnitActivationDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_unit_kind_dto(UnitKindDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_unit_summary_dto(
+    UnitSummaryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_vfs_dir_entry_dto(
     VfsDirEntryDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_file_tip_dto(
+    VfsFileTipDto self,
     SseSerializer serializer,
   );
 
@@ -1217,6 +1733,12 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_vfs_node_kind_dto(
     VfsNodeKindDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_read_chunk_dto(
+    VfsReadChunkDto self,
     SseSerializer serializer,
   );
 

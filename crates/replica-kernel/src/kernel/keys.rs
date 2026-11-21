@@ -5,7 +5,7 @@ use protocol_crypto::{
     DomainIndexKey, EntropySource, HpkeReceivingKey, PhaseSecret, open_index_envelope,
     seal_index_envelope, seal_key_envelope,
 };
-use protocol_types::envelope::{EnvelopeRecipientV1, KeyEnvelopeV1};
+use protocol_types::envelope::{EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1};
 use protocol_types::{
     AccessDomainId, DomainControlId, IntentNonce, ProtocolProfileId, UserControlId, UserId,
 };
@@ -15,10 +15,16 @@ use crate::authority::Authority;
 use crate::control::next;
 use crate::identity::VerifiedDevice;
 use crate::keys::{
-    DomainIndexBinding, KeyDistribution, PhaseKeySource, PhaseMaterialEvidence, PhaseSecretBinding,
-    RecipientPlan,
+    DomainIndexBinding, KeyDistribution, PhaseAccessGrant, PhaseAccessGrantSource, PhaseKeySource,
+    PhaseMaterialEvidence, PhaseSecretBinding, RecipientPlan,
 };
 use crate::{RuleError, Subject};
+
+struct ResolvedPhaseEnvelope<'a> {
+    context: &'a EnvelopeContextV1,
+    envelope: &'a KeyEnvelopeV1,
+    index: Option<(&'a EnvelopeContextV1, &'a KeyEnvelopeV1)>,
+}
 
 /// Isolated effects for a signed control, not durable CryptoReady. The host
 /// still has to protect the secret and persist the complete control atomically.
@@ -46,6 +52,7 @@ impl PreparedKeyDistribution {
 pub struct KeyPublication {
     phase: PhaseSecretHandle,
     source: Arc<PhaseKeySource>,
+    phase_grants: Vec<Arc<PhaseAccessGrantSource>>,
 }
 
 impl KeyPublication {
@@ -165,6 +172,70 @@ impl Kernel {
         })
     }
 
+    /// Build an O(1) incremental `PhaseAccessGrant` for `target_user`'s current
+    /// devices covering both the active `PhaseSecret` and `DomainIndexKey`.
+    #[expect(clippy::too_many_arguments)]
+    pub fn prepare_phase_access_grant(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        target_user: UserId,
+        nonce: IntentNonce,
+        secret: &PhaseSecret,
+        index: &DomainIndexKey,
+        entropy: &mut impl EntropySource,
+    ) -> Result<PhaseAccessGrant, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        let caller_role = authority
+            .member_roles()?
+            .get(&caller.subject.user)
+            .copied()
+            .ok_or(RuleError::NotAuthorized)?;
+        if !matches!(
+            caller_role,
+            crate::authority::Role::Owner | crate::authority::Role::Manager { .. }
+        ) {
+            return Err(RuleError::NotAuthorized);
+        }
+        let source = authority.key_source()?;
+        let binding = source.binding();
+        if !secret.verify_commitment(&binding.context, binding.commitment) {
+            return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        self.check_domain_index_key(domain, index)?;
+        let mut identities = BTreeMap::new();
+        identities.insert(target_user, self.identity(target_user)?.current_control()?);
+        let plan = RecipientPlan {
+            domain,
+            base: authority.current_control()?,
+            phase: authority.current_phase()?,
+            profile: source.distribution.plan.profile,
+            nonce,
+            recipients: self.recipients_at(&identities)?,
+            identities,
+        };
+        self.require_current_recipients(&plan)?;
+        let context = plan.context();
+        let envelopes = plan
+            .recipients
+            .iter()
+            .map(|recipient| seal_key_envelope(&context, recipient, secret, entropy))
+            .collect::<Result<_, _>>()?;
+        let index_context = plan.index_context();
+        let index_envelopes = plan
+            .recipients
+            .iter()
+            .map(|recipient| seal_index_envelope(&index_context, recipient, index, entropy))
+            .collect::<Result<_, _>>()?;
+        Ok(PhaseAccessGrant {
+            plan,
+            source_binding: binding.clone(),
+            envelopes,
+            index_envelopes,
+        })
+    }
+
     /// Reacquire output qualification from the current complete signed source,
     /// not a retained preparation or a caller-supplied distribution. Any current
     /// reader may relay these recipient-bound bytes; this grants no management
@@ -175,10 +246,13 @@ impl Kernel {
         domain: AccessDomainId,
     ) -> Result<KeyPublication, RuleError> {
         let phase = self.open_phase_secret_handle(caller, domain)?;
-        let source = self.authority(domain)?.key_source()?;
+        let authority = self.authority(domain)?;
+        let source = authority.key_source()?;
+        let phase_grants = authority.matching_phase_grants(source.binding().distribution);
         Ok(KeyPublication {
             phase,
             source: Arc::clone(source),
+            phase_grants,
         })
     }
 
@@ -241,11 +315,14 @@ impl Kernel {
         key: &HpkeReceivingKey,
     ) -> Result<PhaseSecret, RuleError> {
         let binding = self.phase_secret_binding(handle)?;
-        let source = self.authority(binding.context.domain)?.key_source()?;
+        let authority = self.authority(binding.context.domain)?;
+        let source = authority.key_source()?;
+        let resolved = self.resolve_phase_envelope(authority, source, handle.caller, false)?;
         PhaseMaterialEvidence {
             binding,
+            context: resolved.context,
             recipient: recipient(&self.current_subject(handle.caller)?),
-            envelope: envelope_for(&source.distribution.envelopes, handle.caller)?,
+            envelope: resolved.envelope,
         }
         .decrypt(key)
     }
@@ -258,11 +335,13 @@ impl Kernel {
         domain: AccessDomainId,
     ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
         self.check_caller(caller)?;
-        let source = self.phase_material_source(caller.subject, domain)?;
+        let authority = self.authority(domain)?;
+        let (source, context, envelope) = self.phase_material_source(caller.subject, authority)?;
         Ok(PhaseMaterialEvidence {
             binding: source.binding(),
+            context,
             recipient: recipient(&self.current_subject(caller.subject)?),
-            envelope: envelope_for(&source.distribution.envelopes, caller.subject)?,
+            envelope,
         })
     }
 
@@ -273,26 +352,30 @@ impl Kernel {
         subject: Subject,
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
-        if self
-            .phase_material_source(subject, binding.context.domain)?
-            .binding()
-            != binding
-        {
+        let authority = self.authority(binding.context.domain)?;
+        let (source, _, _) = self.phase_material_source(subject, authority)?;
+        if source.binding() != binding {
             return Err(RuleError::WrongScope);
         }
         Ok(())
     }
 
-    fn phase_material_source(
+    fn phase_material_source<'a>(
         &self,
         subject: Subject,
-        domain: AccessDomainId,
-    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        authority: &'a Authority,
+    ) -> Result<
+        (
+            &'a Arc<PhaseKeySource>,
+            &'a EnvelopeContextV1,
+            &'a KeyEnvelopeV1,
+        ),
+        RuleError,
+    > {
         self.current_subject(subject)?;
-        let source = self.authority(domain)?.material_key_source(subject.user)?;
-        self.require_current_recipients(&source.distribution.plan)?;
-        envelope_for(&source.distribution.envelopes, subject)?;
-        Ok(source)
+        let source = authority.material_key_source(subject.user)?;
+        let resolved = self.resolve_phase_envelope(authority, source, subject, false)?;
+        Ok((source, resolved.context, resolved.envelope))
     }
 
     /// Receive an original distribution from an explicit live selected ancestor.
@@ -304,11 +387,14 @@ impl Kernel {
         policy: DomainControlId,
     ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
         self.check_caller(caller)?;
-        let source = self.phase_material_source_at(caller.subject, domain, policy)?;
+        let authority = self.authority(domain)?;
+        let (source, context, envelope) =
+            self.phase_material_source_at(caller.subject, authority, policy)?;
         Ok(PhaseMaterialEvidence {
             binding: source.binding(),
+            context,
             recipient: recipient(&self.current_subject(caller.subject)?),
-            envelope: envelope_for(&source.distribution.envelopes, caller.subject)?,
+            envelope,
         })
     }
 
@@ -320,29 +406,31 @@ impl Kernel {
         policy: DomainControlId,
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
-        if self
-            .phase_material_source_at(subject, binding.context.domain, policy)?
-            .binding()
-            != binding
-        {
+        let authority = self.authority(binding.context.domain)?;
+        let (source, _, _) = self.phase_material_source_at(subject, authority, policy)?;
+        if source.binding() != binding {
             return Err(RuleError::WrongScope);
         }
         Ok(())
     }
 
-    fn phase_material_source_at(
+    fn phase_material_source_at<'a>(
         &self,
         subject: Subject,
-        domain: AccessDomainId,
+        authority: &'a Authority,
         policy: DomainControlId,
-    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+    ) -> Result<
+        (
+            &'a Arc<PhaseKeySource>,
+            &'a EnvelopeContextV1,
+            &'a KeyEnvelopeV1,
+        ),
+        RuleError,
+    > {
         self.current_subject(subject)?;
-        let source = self
-            .authority(domain)?
-            .material_key_source_at(subject.user, policy)?;
-        self.require_current_recipients(&source.distribution.plan)?;
-        envelope_for(&source.distribution.envelopes, subject)?;
-        Ok(source)
+        let source = authority.material_key_source_at(subject.user, policy)?;
+        let resolved = self.resolve_phase_envelope(authority, source, subject, false)?;
+        Ok((source, resolved.context, resolved.envelope))
     }
 
     pub fn open_domain_index_handle(
@@ -380,12 +468,12 @@ impl Kernel {
         key: &HpkeReceivingKey,
     ) -> Result<DomainIndexKey, RuleError> {
         let binding = self.domain_index_binding(handle)?;
+        let authority = self.authority(binding.domain)?;
         let source = self.current_phase_source(handle.caller, binding.domain)?;
-        let distribution = &source.distribution;
+        let resolved = self.resolve_phase_envelope(authority, source, handle.caller, true)?;
+        let (index_context, envelope) = resolved.index.ok_or(RuleError::NotAuthorized)?;
         let expected = recipient(&self.current_subject(handle.caller)?);
-        let envelope = envelope_for(&distribution.index_envelopes, handle.caller)?;
-        let index =
-            open_index_envelope(&distribution.plan.index_context(), &expected, key, envelope)?;
+        let index = open_index_envelope(index_context, &expected, key, envelope)?;
         self.check_domain_index_key(binding.domain, &index)?;
         Ok(index)
     }
@@ -447,11 +535,51 @@ impl Kernel {
         let authority = self.authority(domain)?;
         authority.can_read(subject.user)?;
         let source = authority.key_source()?;
-        let distribution = &source.distribution;
-        self.require_current_recipients(&distribution.plan)?;
-        envelope_for(&distribution.envelopes, subject)?;
-        envelope_for(&distribution.index_envelopes, subject)?;
+        self.resolve_phase_envelope(authority, source, subject, true)?;
         Ok(source)
+    }
+
+    fn resolve_phase_envelope<'a>(
+        &self,
+        authority: &'a Authority,
+        source: &'a PhaseKeySource,
+        subject: Subject,
+        require_index: bool,
+    ) -> Result<ResolvedPhaseEnvelope<'a>, RuleError> {
+        if let Ok(env) = envelope_for(&source.distribution.envelopes, subject) {
+            self.require_current_recipients(&source.distribution.plan)?;
+            let index = if require_index {
+                Some((
+                    source.index_context(),
+                    envelope_for(&source.distribution.index_envelopes, subject)?,
+                ))
+            } else {
+                None
+            };
+            return Ok(ResolvedPhaseEnvelope {
+                context: &source.binding().context,
+                envelope: env,
+                index,
+            });
+        }
+        let pg = authority
+            .phase_grant_for(subject, source.binding().distribution)
+            .ok_or(RuleError::NotAuthorized)?;
+        self.require_current_recipients(&pg.grant.plan)?;
+        let env = envelope_for(&pg.grant.envelopes, subject)?;
+        let index = if require_index {
+            Some((
+                pg.index_context(),
+                envelope_for(&pg.grant.index_envelopes, subject)?,
+            ))
+        } else {
+            None
+        };
+        Ok(ResolvedPhaseEnvelope {
+            context: pg.phase_context(),
+            envelope: env,
+            index,
+        })
     }
 
     /// Recheck immediately before every controlled fragment, including retries.
@@ -461,7 +589,15 @@ impl Kernel {
         recipient: Subject,
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         self.phase_secret_binding(&publication.phase)?;
-        envelope_for(&publication.source.distribution.envelopes, recipient)
+        if let Ok(env) = envelope_for(&publication.source.distribution.envelopes, recipient) {
+            return Ok(env);
+        }
+        for pg in publication.phase_grants.iter().rev() {
+            if let Ok(env) = envelope_for(&pg.grant.envelopes, recipient) {
+                return Ok(env);
+            }
+        }
+        Err(RuleError::NotAuthorized)
     }
 
     pub fn index_key_envelope<'a>(
@@ -471,7 +607,40 @@ impl Kernel {
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         // The same barrier guards both purpose-separated output lists.
         self.key_envelope(publication, recipient)?;
-        envelope_for(&publication.source.distribution.index_envelopes, recipient)
+        if let Ok(env) = envelope_for(&publication.source.distribution.index_envelopes, recipient) {
+            return Ok(env);
+        }
+        for pg in publication.phase_grants.iter().rev() {
+            if let Ok(env) = envelope_for(&pg.grant.index_envelopes, recipient) {
+                return Ok(env);
+            }
+        }
+        Err(RuleError::NotAuthorized)
+    }
+
+    pub(super) fn validate_phase_access_grant_at(
+        &self,
+        authority: &Authority,
+        target_user: UserId,
+        grant: &PhaseAccessGrant,
+    ) -> Result<(), RuleError> {
+        let plan = &grant.plan;
+        if plan.domain != authority.domain()
+            || plan.identities.len() != 1
+            || !plan.identities.contains_key(&target_user)
+            || self.recipients_at(&plan.identities)? != plan.recipients
+            || !plan
+                .recipients
+                .iter()
+                .eq(grant.envelopes.iter().map(|e| &e.recipient))
+            || !plan
+                .recipients
+                .iter()
+                .eq(grant.index_envelopes.iter().map(|e| &e.recipient))
+        {
+            return Err(RuleError::RecipientsMismatch);
+        }
+        Ok(())
     }
 
     pub(super) fn validate_key_distribution_at(
@@ -542,7 +711,7 @@ pub(super) fn recipient(device: &VerifiedDevice) -> EnvelopeRecipientV1 {
     }
 }
 
-pub(super) fn envelope_for(
+pub(crate) fn envelope_for(
     envelopes: &[KeyEnvelopeV1],
     subject: Subject,
 ) -> Result<&KeyEnvelopeV1, RuleError> {

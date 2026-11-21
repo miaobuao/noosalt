@@ -461,3 +461,205 @@ fn pending_seal_can_finish_after_host_retirement_without_restoring_its_authority
     );
     assert_eq!(kernel.work(&caller_work, init.id()).unwrap(), &init);
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn endpoint_reverse_index_tracks_active_retired_recovered_and_duplicate_devices() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let (mut kernel, _) = setup_ready(&[&alice, &bob]);
+
+    // Active device lookup succeeds; unknown endpoint fails with NotAuthorized.
+    assert_eq!(
+        kernel.subject_for_endpoint(alice.genesis.device.endpoint),
+        Ok(alice.subject())
+    );
+    assert_eq!(
+        kernel.subject_for_endpoint(bob.genesis.device.endpoint),
+        Ok(bob.subject())
+    );
+    assert_eq!(
+        kernel.subject_for_endpoint(EndpointId::from_bytes([0xff; 32])),
+        Err(RuleError::NotAuthorized)
+    );
+
+    // Enrolling a second device for Alice and retiring the first updates the index.
+    let alice_second = DeviceSigningKey::generate(&mut Entropy(80)).unwrap();
+    let alice_second_subject = Subject {
+        user: alice.user,
+        device: alice_second.device_id(),
+    };
+    let alice_second_reg = registration(alice.user, &alice_second, 81);
+    let alice_second_endpoint = alice_second_reg.endpoint;
+    let alice_next_mgr =
+        ManagementSigningKey::generate(ControlScope::User(alice.user), &mut Entropy(82)).unwrap();
+    let handoff = user_record(
+        &alice,
+        alice.genesis.id(),
+        DeviceChanges {
+            enroll: vec![alice_second_reg],
+            retire: CanonicalSet::new(vec![alice.subject().device]),
+            next_manager: Some(Appointment::new(1, alice_second_subject, &alice_next_mgr).unwrap()),
+        },
+        11,
+    );
+    let alice_head = kernel.observe_user(&handoff).unwrap();
+    assert_eq!(
+        kernel.subject_for_endpoint(alice.genesis.device.endpoint),
+        Err(RuleError::NotAuthorized)
+    );
+    assert_eq!(
+        kernel.subject_for_endpoint(alice_second_endpoint),
+        Ok(alice_second_subject)
+    );
+
+    // DuplicateDevice when two active subjects register the same EndpointId (Bob registers
+    // a new device sharing Alice's active endpoint).
+    let bob_dup = DeviceSigningKey::generate(&mut Entropy(83)).unwrap();
+    let bob_dup_reg = replica_kernel::identity::DeviceRegistration::sign(
+        bob.user,
+        alice_second_endpoint,
+        [84; 32],
+        &bob_dup,
+    )
+    .unwrap();
+    let bob_enroll = user_record(
+        &bob,
+        bob.genesis.id(),
+        DeviceChanges {
+            enroll: vec![bob_dup_reg],
+            retire: CanonicalSet::new(vec![]),
+            next_manager: None,
+        },
+        12,
+    );
+    let bob_head = kernel.observe_user(&bob_enroll).unwrap();
+    assert_eq!(
+        kernel.subject_for_endpoint(alice_second_endpoint),
+        Err(RuleError::DuplicateDevice)
+    );
+
+    // Retiring Bob's colliding device resolves the DuplicateDevice ambiguity.
+    let bob_retire = ControlRecord::sign(
+        SignedRequest::sign(
+            Request {
+                scope: ControlScope::User(bob.user),
+                predecessor: bob_head,
+                term: 0,
+                requester: DeviceRef {
+                    subject: bob.subject(),
+                    control: bob_head,
+                },
+                nonce: IntentNonce::from_bytes([13; 32]),
+                action: DeviceChanges {
+                    enroll: vec![],
+                    retire: CanonicalSet::new(vec![bob_dup.device_id()]),
+                    next_manager: None,
+                },
+            },
+            &bob.device,
+        )
+        .unwrap(),
+        DeviceRef {
+            subject: bob.subject(),
+            control: bob_head,
+        },
+        &bob.manager,
+    )
+    .unwrap();
+    kernel.observe_user(&bob_retire).unwrap();
+    assert_eq!(
+        kernel.subject_for_endpoint(alice_second_endpoint),
+        Ok(alice_second_subject)
+    );
+
+    // Identity recovery refreshes the endpoint index (retires alice_second, enrolls alice_third).
+    let alice_third = DeviceSigningKey::generate(&mut Entropy(85)).unwrap();
+    let alice_third_subject = Subject {
+        user: alice.user,
+        device: alice_third.device_id(),
+    };
+    let alice_third_reg = registration(alice.user, &alice_third, 86);
+    let alice_third_endpoint = alice_third_reg.endpoint;
+    let alice_rec_mgr =
+        ManagementSigningKey::generate(ControlScope::User(alice.user), &mut Entropy(87)).unwrap();
+    let recovery = UserRecovery::sign(
+        CanonicalSet::new(vec![alice_head]),
+        alice_head,
+        DeviceChanges {
+            enroll: vec![alice_third_reg],
+            retire: CanonicalSet::new(vec![alice_second.device_id()]),
+            next_manager: Some(Appointment::new(2, alice_third_subject, &alice_rec_mgr).unwrap()),
+        },
+        IntentNonce::from_bytes([14; 32]),
+        &alice.root,
+    )
+    .unwrap();
+    kernel.recover_user(&recovery).unwrap();
+    assert_eq!(
+        kernel.subject_for_endpoint(alice_second_endpoint),
+        Err(RuleError::NotAuthorized)
+    );
+    assert_eq!(
+        kernel.subject_for_endpoint(alice_third_endpoint),
+        Ok(alice_third_subject)
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn authority_non_cloning_member_accessors_match_member_roles() {
+    let alice = Actor::new(10);
+    let bob = Actor::new(30);
+    let carol = Actor::new(50);
+    let (mut kernel, domain_manager) = setup_ready(&[&alice, &bob, &carol]);
+
+    let auth = kernel.authority(DOMAIN).unwrap();
+    assert_eq!(
+        auth.member_count().unwrap(),
+        auth.member_roles().unwrap().len()
+    );
+    assert_eq!(auth.member_count().unwrap(), 1);
+    assert_eq!(auth.member_role(alice.user).unwrap(), Some(Role::Owner));
+    assert_eq!(auth.member_role(bob.user).unwrap(), None);
+
+    // Add Bob as Editor: before finish_domain, Bob is unadmitted so member_count / member_role
+    // exclude him just like member_roles().
+    let add_bob = domain_record(
+        &kernel,
+        &alice,
+        &alice,
+        &domain_manager,
+        DomainChange::SetMember {
+            user: bob.user,
+            role: Some(Role::Editor),
+        },
+        vec![],
+        21,
+    );
+    let pending_control = kernel.observe_domain(DOMAIN, &add_bob).unwrap();
+    let auth = kernel.authority(DOMAIN).unwrap();
+    let pending_roles = auth.member_roles().unwrap();
+    assert_eq!(auth.member_count().unwrap(), pending_roles.len());
+    assert_eq!(auth.member_count().unwrap(), 1);
+    assert_eq!(auth.member_role(bob.user).unwrap(), None);
+
+    // After finish_domain admits Bob, member_count / member_role reflect him.
+    kernel
+        .finish_domain(
+            DOMAIN,
+            pending_control,
+            &protocol_types::seal::HistorySealIndex::empty(DOMAIN),
+        )
+        .unwrap();
+    let auth = kernel.authority(DOMAIN).unwrap();
+    let roles = auth.member_roles().unwrap();
+    assert_eq!(auth.member_count().unwrap(), roles.len());
+    assert_eq!(auth.member_count().unwrap(), 2);
+    assert_eq!(
+        auth.member_role(alice.user).unwrap(),
+        roles.get(&alice.user).copied()
+    );
+    assert_eq!(auth.member_role(bob.user).unwrap(), Some(Role::Editor));
+    assert_eq!(auth.member_role(carol.user).unwrap(), None);
+}

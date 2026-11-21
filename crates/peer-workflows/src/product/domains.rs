@@ -263,6 +263,21 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    pub fn domain_members(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<(UserId, BTreeMap<UserId, Role>), ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let subject = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read(subject.user)?;
+            let owner = authority.owner()?;
+            let members = authority.member_roles()?;
+            Ok((owner, members))
+        })
+    }
+
     pub fn list_domains(&mut self) -> Result<Vec<DomainSummary>, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
             let domains = session.kernel()?.domain_ids();
@@ -370,9 +385,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let local = kernel.caller_subject(caller)?;
             let authority = kernel.authority(domain)?;
             authority.can_read(local.user)?;
-            let members = authority.member_roles()?;
-            let role = members.get(&peer.user).ok_or(RuleError::NotAuthorized)?;
-            if require_write && *role == Role::Viewer {
+            let role = authority
+                .member_role(peer.user)?
+                .ok_or(RuleError::NotAuthorized)?;
+            if require_write && role == Role::Viewer {
                 return Err(RuleError::NotAuthorized.into());
             }
             let _ = kernel.identity(peer.user)?.current_device(peer.device)?;
@@ -576,14 +592,7 @@ pub(crate) fn set_domain_member_inner<R: Repository>(
         } else {
             return Err(RuleError::WaitingSeal.into());
         }
-    } else if session
-        .kernel()?
-        .authority(domain)?
-        .member_roles()?
-        .get(&user)
-        .copied()
-        != role
-    {
+    } else if session.kernel()?.authority(domain)?.member_role(user)? != role {
         let seal = session.kernel()?.current_seal_index(caller, domain)?;
         let record = issue_domain_proposal_with_stored_keys(
             session,
@@ -729,7 +738,19 @@ fn space_summary_from_view<R: Repository>(
     domain: AccessDomainId,
     header: &replica_kernel::files::SpaceHeader,
 ) -> Result<SpaceSummary, ProductError> {
-    let domain_summary = build_domain_summary(session, caller, domain)?;
+    let (owner, role, member_count) = {
+        let kernel = session.kernel()?;
+        let subject = kernel.caller_subject(caller)?;
+        let authority = kernel.authority(domain)?;
+        authority.can_read(subject.user)?;
+        let owner = authority.owner()?;
+        let role = authority
+            .member_role(subject.user)?
+            .ok_or(RuleError::NotAuthorized)?;
+        let member_count = authority.member_count()?;
+        (owner, role, member_count)
+    };
+    let crypto_ready = session.open_crypto_ready(caller, domain).is_ok();
     let names = header
         .names()
         .iter()
@@ -743,9 +764,9 @@ fn space_summary_from_view<R: Repository>(
         default_domain: domain,
         root_directory: header.space().root_directory(),
         names,
-        owner: domain_summary.owner,
-        role: domain_summary.role,
-        member_count: domain_summary.members.len(),
-        crypto_ready: domain_summary.crypto_ready,
+        owner,
+        role,
+        member_count,
+        crypto_ready,
     })
 }

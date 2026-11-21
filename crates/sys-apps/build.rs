@@ -1,0 +1,591 @@
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Int(i64),
+    Float,
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(BTreeMap<String, JsonValue>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn parse(mut self) -> Result<JsonValue, String> {
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(format!("trailing bytes at offset {}", self.pos));
+        }
+        Ok(value)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(JsonValue::Str),
+            Some(b't') => self.expect_literal(b"true", JsonValue::Bool),
+            Some(b'f') => self.expect_literal(b"false", JsonValue::Bool),
+            Some(b'n') => self.expect_literal(b"null", JsonValue::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(ch) => Err(format!(
+                "unexpected byte '{}' at offset {}",
+                ch as char, self.pos
+            )),
+            None => Err("unexpected EOF".to_string()),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(format!("invalid literal at offset {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut map = BTreeMap::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected object key string at offset {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at offset {}", self.pos));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(map));
+                }
+                _ => return Err(format!("expected ',' or '}}' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at offset {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1; // '"'
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated escape sequence".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err(format!(
+                                    "unpaired high surrogate at offset {}",
+                                    self.pos
+                                ));
+                            }
+                            self.pos += 2;
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err(format!(
+                                    "invalid low surrogate at offset {}",
+                                    self.pos
+                                ));
+                            }
+                            let combined = 0x10000
+                                + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+                            char::from_u32(combined).ok_or_else(|| {
+                                format!("invalid unicode scalar at offset {}", self.pos)
+                            })?
+                        } else {
+                            char::from_u32(u32::from(code)).ok_or_else(|| {
+                                format!("invalid unicode scalar at offset {}", self.pos)
+                            })?
+                        };
+                        out.push(ch);
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid escape '\\{}' at offset {}",
+                            esc as char, self.pos
+                        ));
+                    }
+                }
+            } else if b < 0x20 {
+                return Err(format!(
+                    "unescaped control byte 0x{b:02x} at offset {}",
+                    self.pos
+                ));
+            } else {
+                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|e| format!("invalid UTF-8: {e}"))?;
+                let ch = s
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unexpected EOF".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated string".to_string())
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, String> {
+        let slice = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
+        let hex_str =
+            std::str::from_utf8(slice).map_err(|_| "invalid \\uXXXX escape".to_string())?;
+        let val = u16::from_str_radix(hex_str, 16)
+            .map_err(|_| format!("invalid hex escape '{hex_str}'"))?;
+        self.pos += 4;
+        Ok(val)
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        let mut is_float = false;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(format!("invalid number at offset {start}")),
+        }
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("expected digit after '.' at offset {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(format!("expected exponent digit at offset {}", self.pos));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let raw = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|e| format!("invalid number UTF-8: {e}"))?;
+        if is_float {
+            raw.parse::<f64>()
+                .map_err(|e| format!("invalid float '{raw}': {e}"))?;
+            Ok(JsonValue::Float)
+        } else {
+            let i = raw
+                .parse::<i64>()
+                .map_err(|e| format!("invalid integer '{raw}': {e}"))?;
+            Ok(JsonValue::Int(i))
+        }
+    }
+}
+
+fn is_valid_reverse_dns_id(id: &str) -> bool {
+    let mut count = 0usize;
+    for seg in id.split('.') {
+        count += 1;
+        let bytes = seg.as_bytes();
+        if bytes.is_empty() {
+            return false;
+        }
+        if !bytes[0].is_ascii_lowercase() {
+            return false;
+        }
+        if !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
+        {
+            return false;
+        }
+        if !bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    count >= 2
+}
+
+fn validate_safe_rel_entry(entry: &str, manifest_path: &Path) -> PathBuf {
+    if entry.is_empty() || entry.starts_with('/') || entry.starts_with('\\') {
+        panic!(
+            "Invalid manifest entry {:?} in {}: must be a non-empty relative path",
+            entry,
+            manifest_path.display()
+        );
+    }
+    let rel = Path::new(entry);
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            _ => panic!(
+                "Invalid manifest entry {:?} in {}: path traversal or non-normal segment not allowed",
+                entry,
+                manifest_path.display()
+            ),
+        }
+    }
+    rel.to_path_buf()
+}
+
+fn validate_app_manifest(app_dir: &Path, dir_name: &str) {
+    let manifest_path = app_dir.join("manifest.json");
+    let raw = fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+    let parsed = JsonParser::new(&raw)
+        .parse()
+        .unwrap_or_else(|e| panic!("invalid JSON in {}: {e}", manifest_path.display()));
+    let obj = match parsed {
+        JsonValue::Object(map) => map,
+        _ => panic!(
+            "invalid manifest {}: root value must be a JSON object",
+            manifest_path.display()
+        ),
+    };
+
+    match obj.get("schema_version") {
+        Some(JsonValue::Int(1)) => {}
+        other => panic!(
+            "invalid manifest {}: schema_version must be integer 1, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    }
+
+    let id = match obj.get("id") {
+        Some(JsonValue::Str(s)) => s.as_str(),
+        other => panic!(
+            "invalid manifest {}: id must be a string, got {:?}",
+            manifest_path.display(),
+            other
+        ),
+    };
+    if id != dir_name {
+        panic!(
+            "invalid manifest {}: id {:?} does not match directory name {:?}",
+            manifest_path.display(),
+            id,
+            dir_name
+        );
+    }
+    if !is_valid_reverse_dns_id(id) {
+        panic!(
+            "invalid manifest {}: id {:?} is not a valid reverse-DNS identifier",
+            manifest_path.display(),
+            id
+        );
+    }
+
+    let mut declared_entries: Vec<String> = Vec::new();
+    if let Some(top_entry) = obj.get("entry") {
+        match top_entry {
+            JsonValue::Str(s) => declared_entries.push(s.clone()),
+            other => panic!(
+                "invalid manifest {}: top-level entry must be a string, got {:?}",
+                manifest_path.display(),
+                other
+            ),
+        }
+    }
+
+    if let Some(units_val) = obj.get("units") {
+        let units = match units_val {
+            JsonValue::Array(arr) if !arr.is_empty() => arr,
+            _ => panic!(
+                "invalid manifest {}: units must be a non-empty array",
+                manifest_path.display()
+            ),
+        };
+        for (idx, unit) in units.iter().enumerate() {
+            let unit_obj = match unit {
+                JsonValue::Object(m) => m,
+                _ => panic!(
+                    "invalid manifest {}: units[{idx}] must be an object",
+                    manifest_path.display()
+                ),
+            };
+            match unit_obj.get("entry") {
+                Some(JsonValue::Str(s)) => declared_entries.push(s.clone()),
+                other => panic!(
+                    "invalid manifest {}: units[{idx}].entry must be a string, got {:?}",
+                    manifest_path.display(),
+                    other
+                ),
+            }
+        }
+    }
+
+    if declared_entries.is_empty() {
+        panic!(
+            "invalid manifest {}: no entry declared (expected top-level entry or units[*].entry)",
+            manifest_path.display()
+        );
+    }
+
+    for entry in declared_entries {
+        let rel = validate_safe_rel_entry(&entry, &manifest_path);
+        let target = app_dir.join(&rel);
+        if !target.is_file() {
+            panic!(
+                "invalid manifest {}: declared entry {:?} does not exist at {}",
+                manifest_path.display(),
+                entry,
+                target.display()
+            );
+        }
+    }
+}
+
+fn validate_all_dist_manifests(dist_dir: &Path) {
+    let apps_dir = dist_dir.join("apps");
+    if !apps_dir.is_dir() {
+        panic!("Missing crates/sys-apps/dist/apps directory. Run 'mise run build-sys-apps' first.");
+    }
+    let mut entries: Vec<_> = fs::read_dir(&apps_dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", apps_dir.display()))
+        .map(|res| res.expect("valid dir entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    let mut validated_count = 0usize;
+    for entry in entries {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let dir_name = entry.file_name().into_string().unwrap_or_else(|_| {
+            panic!("non-UTF-8 app directory name under {}", apps_dir.display())
+        });
+        validate_app_manifest(&path, &dir_name);
+        validated_count += 1;
+    }
+
+    if validated_count == 0 {
+        panic!(
+            "No embedded app directories found in {}",
+            apps_dir.display()
+        );
+    }
+}
+
+fn emit_rerun_recursive(dir: &Path) {
+    if !dir.is_dir() {
+        return;
+    }
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|res| res.expect("valid dir entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let name = entry.file_name();
+        if name == "node_modules" || name == "dist" || name == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            emit_rerun_recursive(&path);
+        } else if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+}
+
+fn collect_recursive(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(String, PathBuf)>,
+    dirs: &mut Vec<PathBuf>,
+) {
+    dirs.push(dir.to_path_buf());
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .map(|res| res.expect("valid dir entry"))
+        .collect();
+    entries.sort_by_key(|e| e.file_name());
+
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_recursive(root, &path, files, dirs);
+        } else if path.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .expect("path inside dist root")
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((format!("/{rel}"), path));
+        }
+    }
+}
+
+fn main() {
+    let manifest_dir =
+        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let frontend_dir = manifest_dir.join("frontend");
+    for rel in ["package.json", "tsconfig.json", "tsconfig.base.json"] {
+        let cfg = frontend_dir.join(rel);
+        if cfg.is_file() {
+            println!("cargo:rerun-if-changed={}", cfg.display());
+        }
+    }
+    for sub in ["apps", "packages", "scripts"] {
+        emit_rerun_recursive(&frontend_dir.join(sub));
+    }
+
+    let dist_dir = manifest_dir.join("dist");
+    println!("cargo:rerun-if-changed={}", dist_dir.display());
+
+    if !dist_dir.is_dir() {
+        panic!("Missing crates/sys-apps/dist artifacts. Run 'mise run build-sys-apps' first.");
+    }
+
+    let required = [
+        "sdk/noosalt.js",
+        "sdk/loader.js",
+        "sdk/ui.css",
+        "apps/com.noosalt.desktop/manifest.json",
+        "apps/com.noosalt.files/manifest.json",
+        "apps/com.noosalt.text-editor/manifest.json",
+        "apps/com.noosalt.members/manifest.json",
+        "apps/com.noosalt.app-store/manifest.json",
+        "apps/com.noosalt.terminal/manifest.json",
+    ];
+    for rel in required {
+        if !dist_dir.join(rel).is_file() {
+            panic!("Missing crates/sys-apps/dist/{rel}. Run 'mise run build-sys-apps' first.");
+        }
+    }
+
+    validate_all_dist_manifests(&dist_dir);
+
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    collect_recursive(&dist_dir, &dist_dir, &mut files, &mut dirs);
+
+    for d in dirs {
+        println!("cargo:rerun-if-changed={}", d.display());
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let generated_path = out_dir.join("generated_assets.rs");
+    let mut out = fs::File::create(&generated_path)
+        .unwrap_or_else(|e| panic!("failed to create {}: {e}", generated_path.display()));
+
+    writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
+    for (vfs_path, abs_path) in &files {
+        println!("cargo:rerun-if-changed={}", abs_path.display());
+        let abs_str = abs_path
+            .canonicalize()
+            .unwrap_or_else(|_| abs_path.clone())
+            .to_string_lossy()
+            .into_owned();
+        writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
+    }
+    writeln!(out, "];").unwrap();
+}

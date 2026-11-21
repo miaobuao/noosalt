@@ -1,0 +1,109 @@
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--ns-surface);
+  color: var(--ns-ink);
+}
+#app {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.file-title-group {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.file-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ns-ink);
+}
+.editor-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#editor {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  background: var(--ns-surface);
+  color: var(--ns-ink);
+  padding: 20px 24px;
+  font-family: var(--ns-font-mono);
+  font-size: 14px;
+  line-height: 1.65;
+  resize: none;
+  outline: none;
+}
+#editor:focus {
+  border: 0;
+  background: var(--ns-surface);
+}
+.history-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: center;
+}
+.history-card {
+  width: 100%;
+  max-width: 640px;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 13px 16px;
+  border-radius: var(--ns-radius-md);
+  background: var(--ns-surface-low);
+}
+.history-ico {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--ns-surface-highest);
+  color: var(--ns-muted);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+.history-ico.latest {
+  background: var(--ns-primary-container);
+  color: var(--ns-on-primary-container);
+}
+.history-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.history-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.history-ver { font-size: 14px; font-weight: 700; color: var(--ns-ink); }
+.history-sub { font-size: 12px; color: var(--ns-muted); }
+.status-card {
+  max-width: 340px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+.hidden { display: none !important; }

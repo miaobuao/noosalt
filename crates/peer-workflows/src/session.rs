@@ -48,6 +48,7 @@ mod invitation;
 mod objects;
 mod onboarding;
 mod outbox;
+pub(crate) use outbox::refresh_user_domains_on_local_host;
 mod pairing;
 mod private_keys;
 pub use private_keys::LocalUserKeys;

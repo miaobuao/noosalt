@@ -20,6 +20,7 @@ use crate::lifetime::Lifetime;
 use crate::{ControlRecord, DeviceRef, RuleError, Subject};
 
 mod keys;
+pub(crate) use keys::envelope_for as envelope_for_slice;
 pub use keys::{DomainIndexHandle, KeyPublication, PhaseSecretHandle, PreparedKeyDistribution};
 mod files;
 pub use files::{DirectoryWritePlan, FileReadHandle, FileReadRequest, FileWritePlan};
@@ -96,6 +97,8 @@ impl PreparedAdmission {
 /// CryptoReady, network publication, or completed protection.
 pub struct Kernel {
     identities: BTreeMap<UserId, Identity>,
+    endpoint_index: BTreeMap<EndpointId, BTreeSet<Subject>>,
+    user_endpoints: BTreeMap<UserId, Vec<(EndpointId, Subject)>>,
     domains: BTreeMap<AccessDomainId, Authority>,
     scope_dependencies: ScopeDependencies,
     files: ResourceHistory,
@@ -116,6 +119,8 @@ impl Kernel {
             .map_err(|_| protocol_crypto::CryptoError::EntropyUnavailable)?;
         Ok(Self {
             identities: BTreeMap::new(),
+            endpoint_index: BTreeMap::new(),
+            user_endpoints: BTreeMap::new(),
             domains: BTreeMap::new(),
             scope_dependencies: ScopeDependencies::default(),
             files: ResourceHistory::default(),
@@ -135,6 +140,7 @@ impl Kernel {
         }
         let user = identity.user();
         self.identities.insert(user, identity);
+        self.refresh_endpoint_index(user);
         self.user_bootstrap = Lifetime::default();
         self.scope_dependencies.invalidate(user);
         self.refresh_management_barriers(user)?;
@@ -176,22 +182,47 @@ impl Kernel {
     /// Revalidate a host caller before a product service accesses its state.
     /// Resolve an active non-retired endpoint to its unique owning `Subject`.
     pub fn subject_for_endpoint(&self, endpoint: EndpointId) -> Result<Subject, RuleError> {
-        let mut matched: Option<Subject> = None;
-        for identity in self.identities.values() {
-            let Ok(devices) = identity.active_devices() else {
-                continue;
-            };
-            for device in devices {
-                if device.registration().endpoint == endpoint {
-                    let subject = device.reference().subject;
-                    if matched.is_some_and(|existing| existing != subject) {
-                        return Err(RuleError::DuplicateDevice);
+        let Some(subjects) = self.endpoint_index.get(&endpoint) else {
+            return Err(RuleError::NotAuthorized);
+        };
+        let mut iter = subjects.iter().copied();
+        let first = iter.next().ok_or(RuleError::NotAuthorized)?;
+        if iter.next().is_some() {
+            return Err(RuleError::DuplicateDevice);
+        }
+        Ok(first)
+    }
+
+    fn refresh_endpoint_index(&mut self, user: UserId) {
+        if let Some(previous) = self.user_endpoints.remove(&user) {
+            for (endpoint, subject) in previous {
+                if let Some(subjects) = self.endpoint_index.get_mut(&endpoint) {
+                    subjects.remove(&subject);
+                    if subjects.is_empty() {
+                        self.endpoint_index.remove(&endpoint);
                     }
-                    matched = Some(subject);
                 }
             }
         }
-        matched.ok_or(RuleError::NotAuthorized)
+        let Some(identity) = self.identities.get(&user) else {
+            return;
+        };
+        let Ok(devices) = identity.active_devices() else {
+            return;
+        };
+        let mut current = Vec::with_capacity(devices.len());
+        for device in devices {
+            let endpoint = device.registration().endpoint;
+            let subject = device.reference().subject;
+            self.endpoint_index
+                .entry(endpoint)
+                .or_default()
+                .insert(subject);
+            current.push((endpoint, subject));
+        }
+        if !current.is_empty() {
+            self.user_endpoints.insert(user, current);
+        }
     }
 
     /// Enumerate deduplicated active remote peer `(Subject, EndpointId)` pairs
@@ -292,6 +323,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.observe(record)?;
         if previous != identity.generation() {
+            self.refresh_endpoint_index(user);
             self.scope_dependencies.invalidate(user);
         }
         self.refresh_management_barriers(user)?;
@@ -306,6 +338,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.recover(recovery)?;
         if previous != identity.generation() {
+            self.refresh_endpoint_index(recovery.user);
             self.scope_dependencies.invalidate(recovery.user);
         }
         self.refresh_management_barriers(recovery.user)?;

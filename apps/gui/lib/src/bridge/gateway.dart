@@ -4,24 +4,48 @@ import '../rust/api.dart' as frb;
 import '../rust/api/dto.dart';
 
 abstract interface class ClientGateway {
-  Future<PreparedRecoveryCardDto> prepareRecoveryCard();
+  Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
+    required String password,
+    String? hint,
+  });
+
+  void discardPreparedRecoveryCard({required String preparationId});
 
   Future<void> exportRecoveryCardFile({
     required String targetPath,
     required String disallowedDataDir,
-    required Uint8List cardBytes,
+    required List<int> cardBytes,
   });
 
-  Future<NodeInitDto> initNode({
-    required String dataDir,
-    String? keyFile,
-    String? recoveryOut,
-    Uint8List? confirmedRecoveryCard,
-  });
-
-  Future<NodeInitDto> initializeNodeIdentity({
+  Future<NodeInitDto> initializeNodeIdentityFromPrepared({
     required BigInt nodeId,
-    required Uint8List confirmedRecoveryCard,
+    required String preparationId,
+  });
+
+  RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput});
+
+  BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex});
+
+  BundlePreviewDto inspectPairingBundle({required String bundleHex});
+
+  Future<NodeInitDto> recoverNodeIdentity({
+    required BigInt nodeId,
+    required List<int> cardInput,
+    required String password,
+    required String assistBundleHex,
+  });
+
+  Future<String> createRecoveryAssistBundle({required BigInt nodeId});
+
+  Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId});
+
+  Future<ManagementActionResultDto> requestManagementHandover({
+    required BigInt nodeId,
+  });
+
+  Future<ManagementActionResultDto> retireDevice({
+    required BigInt nodeId,
+    required String deviceHex,
   });
 
   Future<BigInt> openNode({
@@ -40,6 +64,18 @@ abstract interface class ClientGateway {
   Future<SpaceSummaryDto> createSpace({
     required BigInt nodeId,
     required String name,
+  });
+
+  Future<SpaceSummaryDto> setSpaceIcon({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String fileName,
+    required List<int> bytes,
+  });
+
+  Future<SpaceSummaryDto> clearSpaceIcon({
+    required BigInt nodeId,
+    required String spaceHex,
   });
 
   Future<List<MemberDto>> domainMembers({
@@ -135,11 +171,37 @@ abstract interface class ClientGateway {
     required String spaceHex,
     required MemberRoleDto role,
     String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
   });
 
   Future<InvitationClaimedDto> claimInvitation({
     required BigInt nodeId,
     required String bundleHex,
+  });
+
+  Future<List<PendingInvitationDto>> listPendingInvitations({
+    required BigInt nodeId,
+  });
+
+  Future<void> cancelPendingInvitation({
+    required BigInt nodeId,
+    required String invitationHex,
+  });
+
+  Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
+    required BigInt nodeId,
+  });
+
+  Future<List<SpaceGrantDto>> listSpaceGrants({
+    required BigInt nodeId,
+    required String spaceHex,
+  });
+
+  Future<ManagementActionResultDto> revokeSpaceGrant({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String grantIdHex,
   });
 
   Future<void> triggerSync({required BigInt nodeId});
@@ -158,7 +220,7 @@ abstract interface class ClientGateway {
   Future<LaunchedProcessDto> procSpawnDesktop({
     required BigInt nodeId,
     required String spaceHex,
-    required bool forceBuiltin,
+    required TargetKindDto target,
   });
 
   Future<LaunchedProcessDto> procSpawnApp({
@@ -169,7 +231,7 @@ abstract interface class ClientGateway {
 
   Future<List<ProcessSummaryDto>> procList({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   });
 
   Future<List<BigInt>> procKill({
@@ -187,23 +249,23 @@ abstract interface class ClientGateway {
 
   Future<List<PackageSummaryDto>> pkgListInstalled({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   });
 
   Future<List<PackageSummaryDto>> pkgListCatalog({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   });
 
   Future<PackageSummaryDto> pkgInspectCatalog({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
   });
 
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
@@ -212,7 +274,7 @@ abstract interface class ClientGateway {
 
   Future<PackageUninstallOutcomeDto> pkgUninstall({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
   });
 
@@ -231,8 +293,8 @@ abstract interface class ClientGateway {
     required String path,
     required String action,
     required String targetAppId,
-    OpenPrefScopeDto? savePrefScope,
-    OpenPrefMatchKindDto? savePrefMatchKind,
+    BindingScopeDto? saveBindingScope,
+    BindingMatchKindDto? saveBindingMatchKind,
   });
 
   Future<OpenTargetDto> sysCommitSaveAs({
@@ -243,16 +305,26 @@ abstract interface class ClientGateway {
     required List<int> data,
   });
 
-  Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+  Future<List<BindingEntryDto>> bindingsList({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   });
 
-  Future<void> prefsClearOpenWith({
+  Future<void> bindingsSet({
     required BigInt nodeId,
-    required String spaceHex,
-    required OpenPrefScopeDto scope,
-    required OpenPrefMatchKindDto matchKind,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
+    required String key,
+    required String targetPackageId,
+    String? targetUnitId,
+  });
+
+  Future<void> bindingsClear({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
     required String key,
   });
 
@@ -300,6 +372,49 @@ abstract interface class ClientGateway {
     required String to,
   });
 
+  Future<BigInt> vfsOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required bool writable,
+  });
+
+  Future<VfsReadChunkDto> vfsReadRange({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt handleId,
+    required BigInt offset,
+    required BigInt len,
+  });
+
+  Future<String?> vfsWriteCas({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+    String? expectedVersionHex,
+  });
+
+  Future<void> vfsClose({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt handleId,
+  });
+
+  Future<List<VfsFileTipDto>> vfsReadTips({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  });
+
+  Future<String?> vfsMergeWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<String> parentVersionHexes,
+    required List<int> data,
+  });
+
   Future<List<VfsMountDto>> vfsListMounts({
     required BigInt nodeId,
     required BigInt pid,
@@ -331,11 +446,127 @@ abstract interface class ClientGateway {
     required String destPath,
   });
 
+  Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String destPath,
+  });
+
   Future<ShellExecDto> shellExec({
     required BigInt nodeId,
     required BigInt pid,
     String? cwd,
     required String command,
+  });
+
+  Future<ShellPtyOpenDto> shellPtyOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? initialCwd,
+    required int rows,
+    required int cols,
+  });
+
+  Future<ShellPtyPollDto> shellPtyWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+    required List<int> input,
+  });
+
+  Future<void> shellPtyResize({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+    required int rows,
+    required int cols,
+  });
+
+  Future<List<ShellCommandRecordDto>> shellPtyTranscript({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+  });
+
+  Future<void> shellPtyClose({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+  });
+
+  Future<List<MemberDto>> membersList({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<InvitationCreatedDto> membersCreateInvitation({
+    required BigInt nodeId,
+    required BigInt pid,
+    required MemberRoleDto role,
+    String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
+  });
+
+  Future<List<SpaceGrantDto>> membersListGrants({
+    required BigInt nodeId,
+    required BigInt pid,
+  });
+
+  Future<ManagementActionResultDto> membersRevokeGrant({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String grantIdHex,
+  });
+
+  Future<AccountsWorkspaceDto> openAccountsWorkspace({
+    required String rootDir,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  });
+
+  Future<AccountSessionDto> createAccountSlot({
+    required String rootDir,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+    String? label,
+  });
+
+  Future<AccountSessionDto> reopenAccount({
+    required String rootDir,
+    required String accountId,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  });
+
+  Future<String> setActiveAccount({
+    required String rootDir,
+    required String accountId,
+  });
+
+  Future<String?> renameAccount({
+    required String rootDir,
+    required String accountId,
+    String? label,
+  });
+
+  Future<AccountsWorkspaceDto> removeAccount({
+    required String rootDir,
+    required String accountId,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  });
+
+  Future<void> closeAccountsWorkspace({required String rootDir});
+
+  Future<ClientPreferencesDto> updateClientPreferences({
+    required String rootDir,
+    required ClientPreferencesDto preferences,
   });
 }
 
@@ -343,44 +574,78 @@ class FrbClientGateway implements ClientGateway {
   const FrbClientGateway();
 
   @override
-  Future<PreparedRecoveryCardDto> prepareRecoveryCard() =>
-      Future.sync(() => frb.prepareRecoveryCard());
+  Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
+    required String password,
+    String? hint,
+  }) => frb.prepareEncryptedRecoveryCard(password: password, hint: hint);
+
+  @override
+  void discardPreparedRecoveryCard({required String preparationId}) =>
+      frb.discardPreparedRecoveryCard(preparationId: preparationId);
 
   @override
   Future<void> exportRecoveryCardFile({
     required String targetPath,
     required String disallowedDataDir,
-    required Uint8List cardBytes,
-  }) =>
-      frb.exportRecoveryCardFile(
-        targetPath: targetPath,
-        disallowedDataDir: disallowedDataDir,
-        cardBytes: cardBytes,
-      );
+    required List<int> cardBytes,
+  }) => frb.exportRecoveryCardFile(
+    targetPath: targetPath,
+    disallowedDataDir: disallowedDataDir,
+    cardBytes: cardBytes,
+  );
 
   @override
-  Future<NodeInitDto> initNode({
-    required String dataDir,
-    String? keyFile,
-    String? recoveryOut,
-    Uint8List? confirmedRecoveryCard,
-  }) =>
-      frb.initNode(
-        dataDir: dataDir,
-        keyFile: keyFile,
-        recoveryOut: recoveryOut,
-        confirmedRecoveryCard: confirmedRecoveryCard,
-      );
-
-  @override
-  Future<NodeInitDto> initializeNodeIdentity({
+  Future<NodeInitDto> initializeNodeIdentityFromPrepared({
     required BigInt nodeId,
-    required Uint8List confirmedRecoveryCard,
-  }) =>
-      frb.initializeNodeIdentity(
-        nodeId: nodeId,
-        confirmedRecoveryCard: confirmedRecoveryCard,
-      );
+    required String preparationId,
+  }) => frb.initializeNodeIdentityFromPrepared(
+    nodeId: nodeId,
+    preparationId: preparationId,
+  );
+
+  @override
+  RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput}) =>
+      frb.inspectRecoveryCard(cardInput: cardInput);
+
+  @override
+  BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex}) =>
+      frb.inspectRecoveryAssistBundle(bundleHex: bundleHex);
+
+  @override
+  BundlePreviewDto inspectPairingBundle({required String bundleHex}) =>
+      frb.inspectPairingBundle(bundleHex: bundleHex);
+
+  @override
+  Future<NodeInitDto> recoverNodeIdentity({
+    required BigInt nodeId,
+    required List<int> cardInput,
+    required String password,
+    required String assistBundleHex,
+  }) => frb.recoverNodeIdentity(
+    nodeId: nodeId,
+    cardInput: cardInput,
+    password: password,
+    assistBundleHex: assistBundleHex,
+  );
+
+  @override
+  Future<String> createRecoveryAssistBundle({required BigInt nodeId}) =>
+      frb.createRecoveryAssistBundle(nodeId: nodeId);
+
+  @override
+  Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) =>
+      frb.listDevices(nodeId: nodeId);
+
+  @override
+  Future<ManagementActionResultDto> requestManagementHandover({
+    required BigInt nodeId,
+  }) => frb.requestManagementHandover(nodeId: nodeId);
+
+  @override
+  Future<ManagementActionResultDto> retireDevice({
+    required BigInt nodeId,
+    required String deviceHex,
+  }) => frb.retireDevice(nodeId: nodeId, deviceHex: deviceHex);
 
   @override
   Future<BigInt> openNode({
@@ -414,6 +679,25 @@ class FrbClientGateway implements ClientGateway {
     required String name,
   }) =>
       frb.createSpace(nodeId: nodeId, name: name);
+
+  @override
+  Future<SpaceSummaryDto> setSpaceIcon({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String fileName,
+    required List<int> bytes,
+  }) => frb.setSpaceIcon(
+    nodeId: nodeId,
+    spaceHex: spaceHex,
+    fileName: fileName,
+    bytes: bytes,
+  );
+
+  @override
+  Future<SpaceSummaryDto> clearSpaceIcon({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) => frb.clearSpaceIcon(nodeId: nodeId, spaceHex: spaceHex);
 
   @override
   Future<List<MemberDto>> domainMembers({
@@ -582,12 +866,16 @@ class FrbClientGateway implements ClientGateway {
     required String spaceHex,
     required MemberRoleDto role,
     String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
   }) =>
       frb.createSpaceInvitation(
         nodeId: nodeId,
         spaceHex: spaceHex,
         role: role,
         expectedUserHex: expectedUserHex,
+        maxUses: maxUses,
+        expiresAtUnixSecs: expiresAtUnixSecs,
       );
 
   @override
@@ -596,6 +884,47 @@ class FrbClientGateway implements ClientGateway {
     required String bundleHex,
   }) =>
       frb.claimInvitation(nodeId: nodeId, bundleHex: bundleHex);
+
+  @override
+  Future<List<PendingInvitationDto>> listPendingInvitations({
+    required BigInt nodeId,
+  }) =>
+      frb.listPendingInvitations(nodeId: nodeId);
+
+  @override
+  Future<void> cancelPendingInvitation({
+    required BigInt nodeId,
+    required String invitationHex,
+  }) =>
+      frb.cancelPendingInvitation(
+        nodeId: nodeId,
+        invitationHex: invitationHex,
+      );
+
+  @override
+  Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
+    required BigInt nodeId,
+  }) =>
+      frb.listDomainSyncProgress(nodeId: nodeId);
+
+  @override
+  Future<List<SpaceGrantDto>> listSpaceGrants({
+    required BigInt nodeId,
+    required String spaceHex,
+  }) =>
+      frb.listSpaceGrants(nodeId: nodeId, spaceHex: spaceHex);
+
+  @override
+  Future<ManagementActionResultDto> revokeSpaceGrant({
+    required BigInt nodeId,
+    required String spaceHex,
+    required String grantIdHex,
+  }) =>
+      frb.revokeSpaceGrant(
+        nodeId: nodeId,
+        spaceHex: spaceHex,
+        grantIdHex: grantIdHex,
+      );
 
   @override
   Future<void> triggerSync({required BigInt nodeId}) =>
@@ -624,12 +953,12 @@ class FrbClientGateway implements ClientGateway {
   Future<LaunchedProcessDto> procSpawnDesktop({
     required BigInt nodeId,
     required String spaceHex,
-    required bool forceBuiltin,
+    required TargetKindDto target,
   }) =>
       frb.procSpawnDesktop(
         nodeId: nodeId,
         spaceHex: spaceHex,
-        forceBuiltin: forceBuiltin,
+        target: target,
       );
 
   @override
@@ -647,9 +976,9 @@ class FrbClientGateway implements ClientGateway {
   @override
   Future<List<ProcessSummaryDto>> procList({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   }) =>
-      frb.procList(nodeId: nodeId, spaceHex: spaceHex);
+      frb.procList(nodeId: nodeId, pid: pid);
 
   @override
   Future<List<BigInt>> procKill({
@@ -677,33 +1006,33 @@ class FrbClientGateway implements ClientGateway {
   @override
   Future<List<PackageSummaryDto>> pkgListInstalled({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   }) =>
-      frb.pkgListInstalled(nodeId: nodeId, spaceHex: spaceHex);
+      frb.pkgListInstalled(nodeId: nodeId, pid: pid);
 
   @override
   Future<List<PackageSummaryDto>> pkgListCatalog({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   }) =>
-      frb.pkgListCatalog(nodeId: nodeId, spaceHex: spaceHex);
+      frb.pkgListCatalog(nodeId: nodeId, pid: pid);
 
   @override
   Future<PackageSummaryDto> pkgInspectCatalog({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
   }) =>
       frb.pkgInspectCatalog(
         nodeId: nodeId,
-        spaceHex: spaceHex,
+        pid: pid,
         appId: appId,
       );
 
   @override
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
@@ -711,7 +1040,7 @@ class FrbClientGateway implements ClientGateway {
   }) =>
       frb.pkgInstallOrUpdate(
         nodeId: nodeId,
-        spaceHex: spaceHex,
+        pid: pid,
         appId: appId,
         approvedMounts: approvedMounts,
         approvedCapabilities: approvedCapabilities,
@@ -721,10 +1050,10 @@ class FrbClientGateway implements ClientGateway {
   @override
   Future<PackageUninstallOutcomeDto> pkgUninstall({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
   }) =>
-      frb.pkgUninstall(nodeId: nodeId, spaceHex: spaceHex, appId: appId);
+      frb.pkgUninstall(nodeId: nodeId, pid: pid, appId: appId);
 
   @override
   Future<OpenResolutionDto> sysResolveOpen({
@@ -750,8 +1079,8 @@ class FrbClientGateway implements ClientGateway {
     required String path,
     required String action,
     required String targetAppId,
-    OpenPrefScopeDto? savePrefScope,
-    OpenPrefMatchKindDto? savePrefMatchKind,
+    BindingScopeDto? saveBindingScope,
+    BindingMatchKindDto? saveBindingMatchKind,
   }) =>
       frb.sysCommitOpen(
         nodeId: nodeId,
@@ -760,8 +1089,8 @@ class FrbClientGateway implements ClientGateway {
         path: path,
         action: action,
         targetAppId: targetAppId,
-        savePrefScope: savePrefScope,
-        savePrefMatchKind: savePrefMatchKind,
+        saveBindingScope: saveBindingScope,
+        saveBindingMatchKind: saveBindingMatchKind,
       );
 
   @override
@@ -781,23 +1110,43 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
-  Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+  Future<List<BindingEntryDto>> bindingsList({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   }) =>
-      frb.prefsListOpenWith(nodeId: nodeId, spaceHex: spaceHex);
+      frb.bindingsList(nodeId: nodeId, pid: pid);
 
   @override
-  Future<void> prefsClearOpenWith({
+  Future<void> bindingsSet({
     required BigInt nodeId,
-    required String spaceHex,
-    required OpenPrefScopeDto scope,
-    required OpenPrefMatchKindDto matchKind,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
+    required String key,
+    required String targetPackageId,
+    String? targetUnitId,
+  }) =>
+      frb.bindingsSet(
+        nodeId: nodeId,
+        pid: pid,
+        scope: scope,
+        matchKind: matchKind,
+        key: key,
+        targetPackageId: targetPackageId,
+        targetUnitId: targetUnitId,
+      );
+
+  @override
+  Future<void> bindingsClear({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
     required String key,
   }) =>
-      frb.prefsClearOpenWith(
+      frb.bindingsClear(
         nodeId: nodeId,
-        spaceHex: spaceHex,
+        pid: pid,
         scope: scope,
         matchKind: matchKind,
         key: key,
@@ -862,6 +1211,79 @@ class FrbClientGateway implements ClientGateway {
       frb.vfsRename(nodeId: nodeId, pid: pid, from: from, to: to);
 
   @override
+  Future<BigInt> vfsOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required bool writable,
+  }) =>
+      frb.vfsOpen(nodeId: nodeId, pid: pid, path: path, writable: writable);
+
+  @override
+  Future<VfsReadChunkDto> vfsReadRange({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt handleId,
+    required BigInt offset,
+    required BigInt len,
+  }) =>
+      frb.vfsReadRange(
+        nodeId: nodeId,
+        pid: pid,
+        handleId: handleId,
+        offset: offset,
+        len: len,
+      );
+
+  @override
+  Future<String?> vfsWriteCas({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+    String? expectedVersionHex,
+  }) =>
+      frb.vfsWriteCas(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        data: data,
+        expectedVersionHex: expectedVersionHex,
+      );
+
+  @override
+  Future<void> vfsClose({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt handleId,
+  }) =>
+      frb.vfsClose(nodeId: nodeId, pid: pid, handleId: handleId);
+
+  @override
+  Future<List<VfsFileTipDto>> vfsReadTips({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) =>
+      frb.vfsReadTips(nodeId: nodeId, pid: pid, path: path);
+
+  @override
+  Future<String?> vfsMergeWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<String> parentVersionHexes,
+    required List<int> data,
+  }) =>
+      frb.vfsMergeWrite(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        parentVersionHexes: parentVersionHexes,
+        data: data,
+      );
+
+  @override
   Future<List<VfsMountDto>> vfsListMounts({
     required BigInt nodeId,
     required BigInt pid,
@@ -913,6 +1335,20 @@ class FrbClientGateway implements ClientGateway {
       );
 
   @override
+  Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required String destPath,
+  }) =>
+      frb.crdtExportCleanSnapshot(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  @override
   Future<ShellExecDto> shellExec({
     required BigInt nodeId,
     required BigInt pid,
@@ -925,4 +1361,206 @@ class FrbClientGateway implements ClientGateway {
         cwd: cwd,
         command: command,
       );
+
+  @override
+  Future<ShellPtyOpenDto> shellPtyOpen({
+    required BigInt nodeId,
+    required BigInt pid,
+    String? initialCwd,
+    required int rows,
+    required int cols,
+  }) =>
+      frb.shellPtyOpen(
+        nodeId: nodeId,
+        pid: pid,
+        initialCwd: initialCwd,
+        rows: rows,
+        cols: cols,
+      );
+
+  @override
+  Future<ShellPtyPollDto> shellPtyWrite({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+    required List<int> input,
+  }) =>
+      frb.shellPtyWrite(
+        nodeId: nodeId,
+        pid: pid,
+        ptyId: ptyId,
+        input: input,
+      );
+
+  @override
+  Future<void> shellPtyResize({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+    required int rows,
+    required int cols,
+  }) =>
+      frb.shellPtyResize(
+        nodeId: nodeId,
+        pid: pid,
+        ptyId: ptyId,
+        rows: rows,
+        cols: cols,
+      );
+
+  @override
+  Future<List<ShellCommandRecordDto>> shellPtyTranscript({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+  }) =>
+      frb.shellPtyTranscript(
+        nodeId: nodeId,
+        pid: pid,
+        ptyId: ptyId,
+      );
+
+  @override
+  Future<void> shellPtyClose({
+    required BigInt nodeId,
+    required BigInt pid,
+    required BigInt ptyId,
+  }) =>
+      frb.shellPtyClose(
+        nodeId: nodeId,
+        pid: pid,
+        ptyId: ptyId,
+      );
+
+  @override
+  Future<List<MemberDto>> membersList({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.membersList(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<InvitationCreatedDto> membersCreateInvitation({
+    required BigInt nodeId,
+    required BigInt pid,
+    required MemberRoleDto role,
+    String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
+  }) =>
+      frb.membersCreateInvitation(
+        nodeId: nodeId,
+        pid: pid,
+        role: role,
+        expectedUserHex: expectedUserHex,
+        maxUses: maxUses,
+        expiresAtUnixSecs: expiresAtUnixSecs,
+      );
+
+  @override
+  Future<List<SpaceGrantDto>> membersListGrants({
+    required BigInt nodeId,
+    required BigInt pid,
+  }) =>
+      frb.membersListGrants(nodeId: nodeId, pid: pid);
+
+  @override
+  Future<ManagementActionResultDto> membersRevokeGrant({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String grantIdHex,
+  }) =>
+      frb.membersRevokeGrant(
+        nodeId: nodeId,
+        pid: pid,
+        grantIdHex: grantIdHex,
+      );
+
+  @override
+  Future<AccountsWorkspaceDto> openAccountsWorkspace({
+    required String rootDir,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  }) =>
+      frb.openAccountsWorkspace(
+        rootDir: rootDir,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+      );
+
+  @override
+  Future<AccountSessionDto> createAccountSlot({
+    required String rootDir,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+    String? label,
+  }) =>
+      frb.createAccountSlot(
+        rootDir: rootDir,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+        label: label,
+      );
+
+  @override
+  Future<AccountSessionDto> reopenAccount({
+    required String rootDir,
+    required String accountId,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  }) =>
+      frb.reopenAccount(
+        rootDir: rootDir,
+        accountId: accountId,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+      );
+
+  @override
+  Future<String> setActiveAccount({
+    required String rootDir,
+    required String accountId,
+  }) =>
+      frb.setActiveAccount(rootDir: rootDir, accountId: accountId);
+
+  @override
+  Future<String?> renameAccount({
+    required String rootDir,
+    required String accountId,
+    String? label,
+  }) =>
+      frb.renameAccount(rootDir: rootDir, accountId: accountId, label: label);
+
+  @override
+  Future<AccountsWorkspaceDto> removeAccount({
+    required String rootDir,
+    required String accountId,
+    String? keyFile,
+    String? bindAddr,
+    required bool noRelay,
+  }) =>
+      frb.removeAccount(
+        rootDir: rootDir,
+        accountId: accountId,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+      );
+
+  @override
+  Future<void> closeAccountsWorkspace({required String rootDir}) =>
+      frb.closeAccountsWorkspace(rootDir: rootDir);
+
+  @override
+  Future<ClientPreferencesDto> updateClientPreferences({
+    required String rootDir,
+    required ClientPreferencesDto preferences,
+  }) =>
+      frb.updateClientPreferences(rootDir: rootDir, preferences: preferences);
 }

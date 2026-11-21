@@ -667,6 +667,12 @@ fn isolated_provider_worker() {
         Ok(subject)
     );
     resource.lock().unwrap();
+    host.delete(STORE).unwrap();
+    host.delete(STORE).unwrap();
+    assert_eq!(
+        host.unseal(STORE, NONINTERACTIVE).err(),
+        Some(KeyHostError::UnknownKey)
+    );
     provider.stop(&connection);
     assert_no_secrets(
         &root,

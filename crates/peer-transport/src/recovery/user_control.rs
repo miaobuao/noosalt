@@ -5,7 +5,10 @@ use std::task::{Context, Poll};
 use peer_workflows::ResourceSession;
 use protocol_types::UserControlId;
 use protocol_types::codec::WireValue;
-use protocol_types::replication::{RecoveryStreamScope, RecoveryUserControlRequest};
+use protocol_types::replication::{
+    RecoveryPublishResponse, RecoveryStreamScope, RecoveryUserControlRequest,
+};
+use replica_kernel::identity::UserRecovery;
 use replica_kernel::replication::RecoveryUserControlResponse;
 use replica_kernel::repository::Repository;
 use replica_kernel::{RecoverySessionInvalidated, RuleError};
@@ -21,6 +24,7 @@ use crate::framing::{FrameWrite, StreamPair, read_frame, write_frame};
 pub enum RecoveryIncoming<'c> {
     UserControl(RecoveryControlIncoming<'c>),
     Custody(RecoveryCustodyIncoming<'c>),
+    PublishUserRecovery(RecoveryPublishIncoming<'c>),
 }
 
 /// One accepted recovery stream awaiting its untrusted scope selection.
@@ -115,11 +119,104 @@ impl<'c> RecoveryStream<'c> {
             RecoveryStreamScope::Custody => Ok(RecoveryIncoming::Custody(
                 RecoveryCustodyIncoming::new(self.connection, self.streams),
             )),
+            RecoveryStreamScope::PublishUserRecovery => Ok(RecoveryIncoming::PublishUserRecovery(
+                RecoveryPublishIncoming {
+                    connection: self.connection,
+                    streams: self.streams,
+                },
+            )),
         }
     }
 }
 
+#[must_use]
+pub struct RecoveryPublishIncoming<'c> {
+    connection: &'c RecoveryVerifierConnection,
+    streams: StreamPair,
+}
+
+#[must_use]
+pub struct RecoveryPublishRequest<'c> {
+    connection: &'c RecoveryVerifierConnection,
+    streams: StreamPair,
+    recovery: UserRecovery,
+}
+
+impl<'c> RecoveryPublishIncoming<'c> {
+    pub async fn receive(
+        mut self,
+        max_frame_bytes: usize,
+    ) -> Result<RecoveryPublishRequest<'c>, TransportError> {
+        let bytes = self
+            .connection
+            .transport
+            .while_current(
+                self.connection.session().invalidated(),
+                read_frame(&mut self.streams.recv, max_frame_bytes),
+            )
+            .await?
+            .ok_or(TransportError::UnexpectedEnd)?;
+        let recovery = UserRecovery::from_canonical_bytes(&bytes)?;
+        if recovery.user != self.connection.user() {
+            return Err(TransportError::Rule(RuleError::WrongSubject));
+        }
+        Ok(RecoveryPublishRequest {
+            connection: self.connection,
+            streams: self.streams,
+            recovery,
+        })
+    }
+}
+
+impl<'c> RecoveryPublishRequest<'c> {
+    pub fn recovery(&self) -> &UserRecovery {
+        &self.recovery
+    }
+
+    pub async fn respond(
+        mut self,
+        response: RecoveryPublishResponse,
+    ) -> Result<(), TransportError> {
+        let encoded = response.to_canonical_bytes();
+        self.connection
+            .transport
+            .while_current(self.connection.session().invalidated(), async {
+                write_frame(&mut self.streams.send, &encoded).await?;
+                self.streams.finish()
+            })
+            .await
+    }
+}
+
 impl RecoveryProverConnection {
+    /// Publish a freshly signed `UserRecovery` transition back to the verifier
+    /// peer over the authenticated recovery session.
+    pub async fn publish_user_recovery(
+        &self,
+        recovery: &UserRecovery,
+    ) -> Result<RecoveryPublishResponse, TransportError> {
+        self.ensure_open()?;
+        if recovery.user != self.user() {
+            return Err(TransportError::Rule(RuleError::WrongSubject));
+        }
+        let scope_bytes = RecoveryStreamScope::PublishUserRecovery.to_canonical_bytes();
+        let frame = recovery.to_canonical_bytes();
+        let bytes = self
+            .transport
+            .while_current(std::future::pending(), async {
+                let (send, recv) = self.transport.open_bi().await?;
+                let mut streams = StreamPair::new(send, recv);
+                write_frame(&mut streams.send, &scope_bytes).await?;
+                write_frame(&mut streams.send, &frame).await?;
+                streams.finish()?;
+                read_frame(&mut streams.recv, RecoveryPublishResponse::MAX_ENCODED_LEN)
+                    .await?
+                    .ok_or(TransportError::UnexpectedEnd)
+            })
+            .await?;
+        Ok(RecoveryPublishResponse::from_canonical_bytes(&bytes)?)
+    }
+
     /// The response budget is local receive policy, not a history-size limit.
     pub fn begin_user_control(
         &self,

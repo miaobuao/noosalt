@@ -1,57 +1,56 @@
-//! Causal CRDT documents (RGA Text, LWW Map, RGA List) with deterministic CBOR
-//! encoding, shallow history-stripping snapshots for isolated sharing, and
-//! domain-bound real-time deltas over authenticated device sessions.
+//! Loro-backed collaborative CRDT documents with zero-leakage clean snapshot
+//! isolation and domain-bound real-time deltas over authenticated device sessions.
 
 pub mod doc;
-pub mod id;
-pub mod list;
-pub mod map;
-mod rga;
-pub mod text;
-pub mod value;
+#[cfg(feature = "wire")]
 pub mod wire;
 
 use std::fmt;
 
+pub use doc::{CrdtDoc, DocEdit, ROOT_LIST, ROOT_MAP, ROOT_TEXT};
+pub use loro;
+pub use loro::{
+    ExportMode, Frontiers, ID, ImportStatus, LoroDoc, LoroEncodeError, LoroError, LoroValue,
+    PeerID, VersionVector,
+};
+#[cfg(feature = "wire")]
 use protocol_types::codec::DecodeError;
-
-pub use doc::{CrdtDoc, CrdtOp, DocEdit, OpEnvelope};
-pub use id::{Frontiers, OpId, ReplicaId, VersionVector};
-pub use list::RgaList;
-pub use map::LwwMap;
-pub use text::RgaText;
-pub use value::CrdtValue;
+#[cfg(feature = "wire")]
 pub use wire::{
     MAX_REALTIME_FRAME_BYTES, REALTIME_CRDT_ALPN, RealtimeEnvelope, RealtimePlaintext,
     open_realtime_payload, recv_realtime_envelope, seal_realtime_payload, send_realtime_envelope,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub enum CrdtError {
+    Loro(loro::LoroError),
+    Encode(loro::LoroEncodeError),
+    #[cfg(feature = "wire")]
     Decode(DecodeError),
-    InvalidOp,
-    InvalidCausalOrder,
-    MissingOrigin(OpId),
-    MissingTarget(OpId),
-    ConflictingOp(OpId),
-    OutOfBounds,
+    PendingDependencies,
+    #[cfg(feature = "wire")]
     Crypto,
+    #[cfg(feature = "wire")]
     Transport(String),
+    #[cfg(feature = "wire")]
     Unauthorized,
 }
 
 impl fmt::Display for CrdtError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Decode(err) => write!(f, "crdt decode error: {err}"),
-            Self::InvalidOp => f.write_str("invalid crdt operation"),
-            Self::InvalidCausalOrder => f.write_str("invalid causal ordering or lamport clock"),
-            Self::MissingOrigin(id) => write!(f, "missing origin op {id:?}"),
-            Self::MissingTarget(id) => write!(f, "missing target op {id:?}"),
-            Self::ConflictingOp(id) => write!(f, "conflicting duplicate op {id:?}"),
-            Self::OutOfBounds => f.write_str("crdt index out of bounds"),
+            Self::Loro(err) => write!(f, "loro error: {err}"),
+            Self::Encode(err) => write!(f, "loro encode error: {err}"),
+            #[cfg(feature = "wire")]
+            Self::Decode(err) => write!(f, "crdt wire decode error: {err}"),
+            Self::PendingDependencies => {
+                f.write_str("crdt document snapshot has unresolved causal dependencies")
+            }
+            #[cfg(feature = "wire")]
             Self::Crypto => f.write_str("crdt encryption or authentication failed"),
+            #[cfg(feature = "wire")]
             Self::Transport(msg) => write!(f, "crdt transport error: {msg}"),
+            #[cfg(feature = "wire")]
             Self::Unauthorized => f.write_str("unauthorized realtime crdt operation"),
         }
     }
@@ -59,6 +58,19 @@ impl fmt::Display for CrdtError {
 
 impl std::error::Error for CrdtError {}
 
+impl From<loro::LoroError> for CrdtError {
+    fn from(value: loro::LoroError) -> Self {
+        Self::Loro(value)
+    }
+}
+
+impl From<loro::LoroEncodeError> for CrdtError {
+    fn from(value: loro::LoroEncodeError) -> Self {
+        Self::Encode(value)
+    }
+}
+
+#[cfg(feature = "wire")]
 impl From<DecodeError> for CrdtError {
     fn from(value: DecodeError) -> Self {
         Self::Decode(value)

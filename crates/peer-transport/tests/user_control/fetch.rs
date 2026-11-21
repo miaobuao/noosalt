@@ -583,8 +583,10 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
                 .unwrap();
         }
 
-        let (out, incoming) =
-            tokio::join!(prover_ep.connect(verifier_ep.addr()), verifier_ep.accept());
+        let (out, incoming) = tokio::join!(
+            prover_ep.connect_recovery(verifier_ep.addr()),
+            verifier_ep.accept()
+        );
         let (p_t, pw) = out.unwrap();
         let (v_t, vw) = incoming.unwrap().unwrap();
         let vw = tokio::spawn(vw);
@@ -760,7 +762,8 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
             )
             .unwrap();
 
-        // Reopen cold from SQLite, then upgrade via into_transport() into authenticated DeviceConnections.
+        // Reopen cold from SQLite; recovery transport refuses DeviceSession upgrade,
+        // and a fresh Replication ALPN connection authenticates the recovered device.
         drop(prover_session);
         let mut reopened = ResourceSession::open(
             SqliteRepository::open(&db_path).unwrap(),
@@ -778,8 +781,6 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
                 .current_control(),
             Ok(rec_id)
         );
-        let v_t = v_conn.into_transport();
-        let p_t = p_conn.into_transport();
         let v_caller = sender
             .kernel()
             .unwrap()
@@ -790,6 +791,26 @@ async fn recovery_control_fetch_bootstraps_empty_sqlite_store_resolves_fork_and_
             .unwrap()
             .authenticate(new_subject, &new_device_key)
             .unwrap();
+        assert!(matches!(
+            v_conn.into_transport().begin_device_session(
+                sender.kernel().unwrap(),
+                &v_caller,
+                PROFILE,
+                new_subject,
+                &mut Entropy(0xb7),
+            ),
+            Err(TransportError::WrongProtocol)
+        ));
+        drop(p_conn);
+        vw.await.unwrap();
+        pw.await.unwrap();
+
+        let (out_dev, incoming_dev) =
+            tokio::join!(prover_ep.connect(verifier_ep.addr()), verifier_ep.accept());
+        let (p_t, pw) = out_dev.unwrap();
+        let (v_t, vw) = incoming_dev.unwrap().unwrap();
+        let vw = tokio::spawn(vw);
+        let pw = tokio::spawn(pw);
         let (vh, ph) = (
             v_t.begin_device_session(
                 sender.kernel().unwrap(),

@@ -306,6 +306,24 @@ impl<'a> Decoder<'a> {
         }
     }
 
+    pub fn optional_unsigned(&mut self) -> Result<Option<u64>, DecodeError> {
+        if self.remaining.first() == Some(&0xf6) {
+            self.null()?;
+            Ok(None)
+        } else {
+            self.unsigned().map(Some)
+        }
+    }
+
+    pub fn optional_text(&mut self) -> Result<Option<&'a str>, DecodeError> {
+        if self.remaining.first() == Some(&0xf6) {
+            self.null()?;
+            Ok(None)
+        } else {
+            self.text().map(Some)
+        }
+    }
+
     pub fn remaining_len(&self) -> usize {
         self.remaining.len()
     }

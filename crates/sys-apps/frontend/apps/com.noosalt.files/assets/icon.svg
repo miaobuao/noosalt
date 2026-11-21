@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="files-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60A5FA"/>
+      <stop offset="55%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#1D4ED8"/>
+    </linearGradient>
+    <linearGradient id="files-front" x1="14" y1="22" x2="50" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DBEAFE"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#files-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="1.5"/>
+  <path d="M13 20C13 17.791 14.791 16 17 16H26.2C27.4 16 28.54 16.54 29.3 17.47L31.4 20H47C49.209 20 51 21.791 51 24V44C51 46.209 49.209 48 47 48H17C14.791 48 13 46.209 13 44V20Z" fill="#93C5FD" fill-opacity="0.68"/>
+  <rect x="13" y="22.5" width="38" height="25.5" rx="5.5" fill="url(#files-front)"/>
+  <path d="M16 25.2H48" stroke="#FFFFFF" stroke-opacity="0.7" stroke-width="1.5" stroke-linecap="round"/>
+</svg>

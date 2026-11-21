@@ -129,6 +129,50 @@ mod native {
         }
     }
 
+    impl ClientKeyHost {
+        pub fn delete(&mut self, store: LocalStoreId) -> Result<(), KeyHostError> {
+            match self {
+                #[cfg(target_os = "android")]
+                Self::AndroidKeystore(h) => h.delete(store),
+                #[cfg(target_os = "linux")]
+                Self::SecretService(h) => h.delete(store),
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                Self::AppleKeychain(h) => h.delete(store),
+                #[cfg(windows)]
+                Self::WindowsDpapi(h) => h.delete(store),
+                Self::File(h) => h.delete(store),
+            }
+        }
+    }
+
+    pub fn delete_store_key(
+        data_dir: &Path,
+        key_file: Option<&Path>,
+        store_id: Option<LocalStoreId>,
+    ) -> Result<(), ClientError> {
+        let resolved_key_file = resolve_key_file_path(data_dir, key_file);
+        if let Some(store) = store_id {
+            let mut host = ClientKeyHost::open(data_dir, key_file)
+                .map_err(|err| ClientError::key_host("open key host for delete", &err))?;
+            return host
+                .delete(store)
+                .map_err(|err| ClientError::key_host("delete store key", &err));
+        }
+        if let Some(path) = resolved_key_file {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("remove key file {}: {err}", path.display()),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_or_create_endpoint_key(
         data_dir: &Path,
         entropy: &mut impl EntropySource,
@@ -340,7 +384,7 @@ mod native {
     }
 
     #[cfg(unix)]
-    fn write_secret_atomic(
+    pub(crate) fn write_secret_atomic(
         data_dir: &Path,
         leaf: &std::ffi::OsStr,
         bytes: &[u8],
@@ -395,7 +439,7 @@ mod native {
     }
 
     #[cfg(not(unix))]
-    fn write_secret_atomic(
+    pub(crate) fn write_secret_atomic(
         data_dir: &Path,
         leaf: &std::ffi::OsStr,
         bytes: &[u8],
@@ -442,9 +486,11 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) use native::write_secret_atomic;
+#[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    ClientKeyHost, load_or_create_endpoint_key, load_subject_hint, resolve_key_file_path,
-    save_subject_hint,
+    ClientKeyHost, delete_store_key, load_or_create_endpoint_key, load_subject_hint,
+    resolve_key_file_path, save_subject_hint,
 };
 
 #[cfg(target_arch = "wasm32")]

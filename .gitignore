@@ -5,3 +5,5 @@ __pycache__/
 .DS_Store
 .playwright-*/
 /*.local.toml
+/crates/sys-apps/dist/
+node_modules/

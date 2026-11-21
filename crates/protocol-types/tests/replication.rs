@@ -174,14 +174,27 @@ fn management_request_scope_and_ceremony_operations_are_strict_and_disjoint() {
 
     let raw = [0x91; 32];
     let pair_op = OperationId::for_pairing_enrollment(PairingCeremonyId::from_bytes(raw));
-    let invite_op = OperationId::for_invitation_admission(InvitationId::from_bytes(raw));
+    let grant_id = InvitationId::from_bytes(raw);
+    let user_a = UserId::from_bytes([0x11; 32]);
+    let user_b = UserId::from_bytes([0x22; 32]);
+    let invite_op = OperationId::for_grant_admission(grant_id, user_a);
+    let revoke_op = OperationId::for_grant_revocation(domain, grant_id);
     assert_ne!(pair_op, invite_op);
+    assert_ne!(invite_op, revoke_op);
     assert_ne!(
         pair_op,
         OperationId::for_pairing_enrollment(PairingCeremonyId::from_bytes([0x92; 32]))
     );
     assert_ne!(
         invite_op,
-        OperationId::for_invitation_admission(InvitationId::from_bytes([0x92; 32]))
+        OperationId::for_grant_admission(InvitationId::from_bytes([0x92; 32]), user_a)
+    );
+    assert_ne!(
+        invite_op,
+        OperationId::for_grant_admission(grant_id, user_b)
+    );
+    assert_ne!(
+        revoke_op,
+        OperationId::for_grant_revocation(domain, InvitationId::from_bytes([0x92; 32]))
     );
 }

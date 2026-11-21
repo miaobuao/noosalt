@@ -11,16 +11,17 @@ use protocol_types::envelope::DomainIndexCommitment;
 use protocol_types::seal::HistorySeal;
 use protocol_types::{
     AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
-    ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
+    InvitationId, ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
 };
 
 use crate::control::{ControlAction, next};
 use crate::files::ValidatedSeal;
+use crate::grants::{GrantAudience, SignedGrantV1};
 use crate::identity::VerifiedDevice;
 use crate::journal::{Entry, Journal};
 use crate::keys::{
-    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution, PhaseKeySource,
-    PhaseSecretBinding,
+    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution, PhaseAccessGrant,
+    PhaseAccessGrantSource, PhaseKeySource, PhaseSecretBinding,
 };
 use crate::{
     Appointment, ControlRecord, ControlStatus, DeviceRef, Request, RuleError, SignedRequest,
@@ -136,6 +137,14 @@ pub enum DomainChange {
         manager: Appointment,
         host: DeviceRef,
     },
+    AdmitMemberWithGrant {
+        grant: Box<SignedGrantV1>,
+        user: UserId,
+        phase_grant: Option<Box<PhaseAccessGrant>>,
+    },
+    RevokeGrant {
+        grant_id: InvitationId,
+    },
 }
 
 impl DomainChange {
@@ -186,6 +195,25 @@ impl WireValue for DomainChange {
                 manager.encode(encoder);
                 host.encode(encoder);
             }
+            Self::AdmitMemberWithGrant {
+                grant,
+                user,
+                phase_grant,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(6);
+                grant.encode(encoder);
+                user.encode(encoder);
+                match phase_grant {
+                    Some(pg) => pg.encode(encoder),
+                    None => encoder.null(),
+                }
+            }
+            Self::RevokeGrant { grant_id } => {
+                encoder.array(2);
+                encoder.unsigned(7);
+                grant_id.encode(encoder);
+            }
         }
     }
 
@@ -211,6 +239,14 @@ impl WireValue for DomainChange {
             }),
             (2, 5) => Ok(Self::GrantHistory {
                 grant: Box::new(HistoryKeyGrant::decode(decoder)?),
+            }),
+            (4, 6) => Ok(Self::AdmitMemberWithGrant {
+                grant: Box::new(SignedGrantV1::decode(decoder)?),
+                user: UserId::decode(decoder)?,
+                phase_grant: decoder.optional()?.map(Box::new),
+            }),
+            (2, 7) => Ok(Self::RevokeGrant {
+                grant_id: InvitationId::decode(decoder)?,
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -336,8 +372,17 @@ impl ControlRecord<DomainProposal> {
                         .map(|(&u, &c)| (u, c)),
                 );
             }
+            DomainChange::AdmitMemberWithGrant {
+                grant, phase_grant, ..
+            } => {
+                required.push((grant.issuer.subject.user, grant.issuer.control));
+                if let Some(pg) = phase_grant {
+                    required.extend(pg.plan.identities.iter().map(|(&u, &c)| (u, c)));
+                }
+            }
             DomainChange::Seal
             | DomainChange::SetMember { .. }
+            | DomainChange::RevokeGrant { .. }
             | DomainChange::Handoff { .. }
             | DomainChange::TransferOwnership { .. } => {}
         }
@@ -459,6 +504,8 @@ struct DomainState {
     phase: u64,
     phase_policies: BTreeSet<DomainControlId>,
     keys: Option<Arc<PhaseKeySource>>,
+    revoked_grants: BTreeSet<InvitationId>,
+    grant_uses: BTreeMap<InvitationId, u32>,
 }
 
 /// Exact policy evidence for historical validation, not current service access.
@@ -482,6 +529,9 @@ pub struct Authority {
     // Derived from completed grants on the selected branch, never persisted or
     // accepted independently of their original signed control evidence.
     history_readers: BTreeSet<(ObjectId, UserId)>,
+    phase_grants: BTreeMap<DomainControlId, Arc<PhaseAccessGrantSource>>,
+    phase_grant_readers: BTreeSet<(ObjectId, UserId)>,
+    known_grants: BTreeMap<InvitationId, SignedGrantV1>,
     confirmations: seals::Confirmations,
     management_suspended: bool,
 }
@@ -543,6 +593,8 @@ impl Authority {
             phase: 0,
             phase_policies: BTreeSet::from([genesis.id()]),
             keys: None,
+            revoked_grants: BTreeSet::new(),
+            grant_uses: BTreeMap::new(),
         };
         Ok(Self {
             domain: genesis.domain,
@@ -559,6 +611,9 @@ impl Authority {
             selected_history: history::SelectedHistory::new(genesis.id()),
             history_grants: BTreeMap::new(),
             history_readers: BTreeSet::new(),
+            phase_grants: BTreeMap::new(),
+            phase_grant_readers: BTreeSet::new(),
+            known_grants: BTreeMap::new(),
             confirmations: seals::Confirmations::default(),
             management_suspended: false,
         })
@@ -747,6 +802,99 @@ impl Authority {
         !self.non_empty_seals.is_empty()
     }
 
+    pub fn is_grant_revoked(&self, grant_id: InvitationId) -> Result<bool, RuleError> {
+        Ok(self.journal.current()?.1.revoked_grants.contains(&grant_id))
+    }
+
+    pub fn grant_use_count(&self, grant_id: InvitationId) -> Result<u32, RuleError> {
+        Ok(self
+            .journal
+            .current()?
+            .1
+            .grant_uses
+            .get(&grant_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    pub fn revoked_grants(&self) -> Result<BTreeSet<InvitationId>, RuleError> {
+        Ok(self.journal.current()?.1.revoked_grants.clone())
+    }
+
+    pub fn grant_uses(&self) -> Result<BTreeMap<InvitationId, u32>, RuleError> {
+        Ok(self.journal.current()?.1.grant_uses.clone())
+    }
+
+    pub fn known_grants(&self) -> Vec<SignedGrantV1> {
+        self.known_grants.values().cloned().collect()
+    }
+
+    pub(crate) fn phase_grant_for(
+        &self,
+        subject: Subject,
+        distribution: ObjectId,
+    ) -> Option<&Arc<PhaseAccessGrantSource>> {
+        if self.status() == ControlStatus::Fork {
+            return None;
+        }
+        let head = DomainControlId::from_object_id(*self.journal.heads().first()?);
+        self.phase_grants
+            .iter()
+            .filter(|(grant_control, grant_source)| {
+                self.control_entry(grant_control.object_id()).is_ok()
+                    && self.selected_history.contains(head, **grant_control)
+                    && grant_source.grant.source_binding.distribution == distribution
+                    && crate::kernel::envelope_for_slice(&grant_source.grant.envelopes, subject)
+                        .is_ok()
+            })
+            .max_by_key(|(grant_control, _)| {
+                self.selected_history.depth(**grant_control).unwrap_or(0)
+            })
+            .map(|(_, source)| source)
+    }
+
+    pub(crate) fn matching_phase_grants(
+        &self,
+        distribution: ObjectId,
+    ) -> Vec<Arc<PhaseAccessGrantSource>> {
+        if self.status() == ControlStatus::Fork {
+            return Vec::new();
+        }
+        let Some(&head_obj) = self.journal.heads().first() else {
+            return Vec::new();
+        };
+        let head = DomainControlId::from_object_id(head_obj);
+        self.phase_grants
+            .iter()
+            .filter(|(grant_control, grant_source)| {
+                self.control_entry(grant_control.object_id()).is_ok()
+                    && self.selected_history.contains(head, **grant_control)
+                    && grant_source.grant.source_binding.distribution == distribution
+            })
+            .map(|(_, source)| Arc::clone(source))
+            .collect()
+    }
+
+    pub fn member_count(&self) -> Result<usize, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .members
+            .values()
+            .filter(|member| member.admitted.get().is_some())
+            .count())
+    }
+
+    pub fn member_role(&self, user: UserId) -> Result<Option<Role>, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .members
+            .get(&user)
+            .filter(|member| member.admitted.get().is_some())
+            .map(|member| member.role))
+    }
+
     pub fn member_roles(&self) -> Result<BTreeMap<UserId, Role>, RuleError> {
         let head = self.qualified_head()?;
         Ok(head
@@ -912,6 +1060,13 @@ impl Authority {
         } = &request.action.change
         {
             self.participants.insert(*user);
+        } else if let DomainChange::AdmitMemberWithGrant { grant, user, .. } =
+            &request.action.change
+        {
+            self.participants.insert(*user);
+            self.known_grants
+                .entry(grant.grant_id)
+                .or_insert_with(|| *grant.clone());
         }
         self.pending.insert(id, record.clone());
         let control = DomainControlId::from_object_id(id);
@@ -922,6 +1077,13 @@ impl Authority {
         if let DomainChange::GrantHistory { grant } = &request.action.change {
             self.history_grants
                 .insert(control, Arc::new(HistoryGrantSource::new(*grant.clone())));
+        } else if let DomainChange::AdmitMemberWithGrant {
+            phase_grant: Some(pg),
+            ..
+        } = &request.action.change
+        {
+            self.phase_grants
+                .insert(control, Arc::new(PhaseAccessGrantSource::new(*pg.clone())));
         }
         Ok(control)
     }
@@ -975,15 +1137,19 @@ impl Authority {
     ) -> Result<(), RuleError> {
         if let Some(record) = self.pending.remove(&id.object_id()) {
             self.journal.mark_ready(id.object_id())?;
-            if let DomainChange::SetMember {
-                user,
-                role: Some(_),
-            } = &record.request.body.action.change
-            {
-                let member = &self.journal.get(id.object_id())?.state.members[user];
-                member.admitted.get_or_init(|| ());
+            match &record.request.body.action.change {
+                DomainChange::SetMember {
+                    user,
+                    role: Some(_),
+                }
+                | DomainChange::AdmitMemberWithGrant { user, .. } => {
+                    let member = &self.journal.get(id.object_id())?.state.members[user];
+                    member.admitted.get_or_init(|| ());
+                }
+                _ => {}
             }
             self.index_completed_history_grant(id);
+            self.index_completed_phase_grant(id);
             return Ok(());
         }
         if self.journal.get(id.object_id())?.ready {
@@ -1044,6 +1210,59 @@ impl Authority {
                 return Err(RuleError::WrongScope);
             }
         }
+        if let DomainChange::AdmitMemberWithGrant {
+            grant,
+            user,
+            phase_grant,
+        } = &request.action.change
+        {
+            grant.verify_signature()?;
+            let Some(admit) = grant.admit_member() else {
+                return Err(RuleError::InvalidChange);
+            };
+            if admit.domain != self.domain || admit.domain_genesis != self.index.genesis {
+                return Err(RuleError::WrongScope);
+            }
+            if admit.role == Role::Owner {
+                return Err(RuleError::InvalidChange);
+            }
+            if let GrantAudience::Targeted(expected) = admit.audience
+                && *expected != *user
+            {
+                return Err(RuleError::WrongSubject);
+            }
+            if let Some(pg) = phase_grant {
+                if !admit.include_history {
+                    return Err(RuleError::InvalidChange);
+                }
+                let Some(source) = previous.state.keys.as_ref() else {
+                    return Err(RuleError::WaitingKeys);
+                };
+                if pg.plan.domain != self.domain
+                    || pg.plan.base != request.predecessor
+                    || pg.plan.phase != previous.state.phase
+                    || pg.plan.profile != source.distribution.plan.profile
+                    || &pg.source_binding != source.binding()
+                    || pg.plan.identities.len() != 1
+                    || !pg.plan.identities.contains_key(user)
+                {
+                    return Err(RuleError::WrongScope);
+                }
+                if !pg
+                    .plan
+                    .recipients
+                    .iter()
+                    .eq(pg.envelopes.iter().map(|e| &e.recipient))
+                    || !pg
+                        .plan
+                        .recipients
+                        .iter()
+                        .eq(pg.index_envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+        }
         Ok(previous)
     }
 
@@ -1093,18 +1312,22 @@ impl Authority {
         self.confirmations.check(validated)?;
         self.journal.mark_ready(id.object_id())?;
         self.domain_control = crate::lifetime::Lifetime::default();
-        if let DomainChange::SetMember {
-            user,
-            role: Some(_),
-        } = &record.request.body.action.change
-        {
-            let member = &self.journal.get(id.object_id())?.state.members[user];
-            member.admitted.get_or_init(|| ());
+        match &record.request.body.action.change {
+            DomainChange::SetMember {
+                user,
+                role: Some(_),
+            }
+            | DomainChange::AdmitMemberWithGrant { user, .. } => {
+                let member = &self.journal.get(id.object_id())?.state.members[user];
+                member.admitted.get_or_init(|| ());
+            }
+            _ => {}
         }
         self.confirmations
             .record(id, validated, &self.selected_history);
         self.pending.remove(&id.object_id());
         self.index_completed_history_grant(id);
+        self.index_completed_phase_grant(id);
         Ok(())
     }
 
@@ -1177,6 +1400,11 @@ impl Authority {
                 return Err(RuleError::WrongTerm);
             }
             state.management_keys.extend(&parent_state.management_keys);
+            state.revoked_grants.extend(&parent_state.revoked_grants);
+            for (&grant_id, &uses) in &parent_state.grant_uses {
+                let entry = state.grant_uses.entry(grant_id).or_insert(0);
+                *entry = (*entry).max(uses);
+            }
             phase = phase.max(parent_state.phase);
             // Recovery appoints a writer, not a hidden permission expansion.
             // Preserve every known narrowing, including uncompleted controls;
@@ -1305,6 +1533,86 @@ impl Authority {
                 state.manager = manager.clone();
                 state.phase = next(state.phase)?;
                 state.keys = None;
+            }
+            DomainChange::AdmitMemberWithGrant {
+                grant,
+                user,
+                phase_grant,
+            } => {
+                let Some(admit) = grant.admit_member() else {
+                    return Err(RuleError::InvalidChange);
+                };
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                let issuer_role = previous
+                    .members
+                    .get(&grant.issuer.subject.user)
+                    .map(|member| member.role)
+                    .ok_or(RuleError::NotAuthorized)?;
+                if !issuer_role.can_manage(admit.role) {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if previous.revoked_grants.contains(&grant.grant_id) {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if previous.members.contains_key(user) {
+                    return Err(RuleError::InvalidChange);
+                }
+                let current_uses = previous
+                    .grant_uses
+                    .get(&grant.grant_id)
+                    .copied()
+                    .unwrap_or(0);
+                match admit.audience {
+                    GrantAudience::Targeted(expected) => {
+                        if *expected != *user || current_uses != 0 {
+                            return Err(RuleError::InvalidChange);
+                        }
+                    }
+                    GrantAudience::Open { max_uses } => {
+                        if max_uses.is_some_and(|max| current_uses >= max) {
+                            return Err(RuleError::InvalidChange);
+                        }
+                    }
+                }
+                let next_uses = current_uses
+                    .checked_add(1)
+                    .ok_or(RuleError::InvalidChange)?;
+                state.grant_uses.insert(grant.grant_id, next_uses);
+                state.members.insert(
+                    *user,
+                    DomainMember {
+                        role: admit.role,
+                        admitted: Arc::new(OnceLock::new()),
+                    },
+                );
+                if let Some(pg) = phase_grant {
+                    if !admit.include_history {
+                        return Err(RuleError::InvalidChange);
+                    }
+                    let Some(source) = &previous.keys else {
+                        return Err(RuleError::WaitingKeys);
+                    };
+                    if pg.plan.phase != previous.phase
+                        || &pg.source_binding != source.binding()
+                        || pg.plan.identities.len() != 1
+                        || !pg.plan.identities.contains_key(user)
+                    {
+                        return Err(RuleError::WrongScope);
+                    }
+                } else {
+                    state.phase = next(state.phase)?;
+                    state.keys = None;
+                }
+            }
+            DomainChange::RevokeGrant { grant_id } => {
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if !state.revoked_grants.insert(*grant_id) {
+                    return Err(RuleError::InvalidChange);
+                }
             }
         }
         // Demoting/removing the management host needs an atomic handoff instead.

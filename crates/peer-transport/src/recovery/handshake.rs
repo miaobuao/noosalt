@@ -4,7 +4,9 @@ use std::task::{Context, Poll, Waker};
 
 use protocol_crypto::{EntropySource, RecoverySigner};
 use protocol_types::codec::WireValue;
-use protocol_types::replication::{RecoverySessionChallenge, RecoverySessionProof};
+use protocol_types::replication::{
+    RecoveryHelloV1, RecoverySessionChallenge, RecoverySessionProof,
+};
 use protocol_types::{ProtocolProfileId, UserId};
 use replica_kernel::replication::{AuthenticatedConnection, prove_recovery_session};
 use replica_kernel::{Kernel, RecoverySession, RecoverySessionStart, RuleError};
@@ -50,6 +52,7 @@ pub struct RecoveryPeerProof {
 pub struct RecoveryVerifierConnection {
     pub(crate) transport: TransportConnection,
     session: RecoverySession,
+    user: UserId,
 }
 
 /// Awaits the verifier's root recovery challenge over the encrypted link.
@@ -104,7 +107,7 @@ impl TransportConnection {
         user: UserId,
         entropy: &mut impl EntropySource,
     ) -> Result<RecoveryVerifierHandshake, TransportError> {
-        if self.protocol() != TransportProtocol::Replication {
+        if self.protocol() != TransportProtocol::Recovery {
             return Err(TransportError::WrongProtocol);
         }
         let start = kernel.begin_recovery_session(self.observation(), profile, user, entropy)?;
@@ -118,6 +121,63 @@ impl TransportConnection {
     /// or an enrolled local device.
     pub fn accept_recovery_session(self) -> RecoveryProverHandshake {
         RecoveryProverHandshake { transport: self }
+    }
+
+    /// Cold prover identifies which user it intends to recover over `RECOVERY_ALPN`.
+    pub async fn send_recovery_hello(
+        self,
+        user: UserId,
+    ) -> Result<RecoveryProverHandshake, TransportError> {
+        if self.protocol() != TransportProtocol::Recovery {
+            return Err(TransportError::WrongProtocol);
+        }
+        self.while_current(std::future::pending(), async {
+            let (send, recv) = self.open_bi().await?;
+            let mut streams = StreamPair::new(send, recv);
+            let encoded = RecoveryHelloV1 { user }.to_canonical_bytes();
+            streams
+                .send
+                .write_all(&encoded)
+                .await
+                .map_err(TransportError::Write)?;
+            streams.finish()?;
+            let ack = streams
+                .recv
+                .read_to_end(1)
+                .await
+                .map_err(TransportError::ReadToEnd)?;
+            if !ack.is_empty() {
+                return Err(TransportError::UnexpectedReply);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(RecoveryProverHandshake { transport: self })
+    }
+
+    /// Verifier reads the requested user identifier over `RECOVERY_ALPN` before
+    /// constructing its recovery session challenge.
+    pub async fn receive_recovery_hello(
+        self,
+    ) -> Result<(TransportConnection, UserId), TransportError> {
+        if self.protocol() != TransportProtocol::Recovery {
+            return Err(TransportError::WrongProtocol);
+        }
+        let user = self
+            .while_current(std::future::pending(), async {
+                let (send, recv) = self.accept_bi().await?;
+                let mut streams = StreamPair::new(send, recv);
+                let received = streams
+                    .recv
+                    .read_to_end(RecoveryHelloV1::ENCODED_LEN)
+                    .await
+                    .map_err(TransportError::ReadToEnd)?;
+                let hello = RecoveryHelloV1::from_canonical_bytes(&received)?;
+                streams.finish()?;
+                Ok(hello.user)
+            })
+            .await?;
+        Ok((self, user))
     }
 }
 
@@ -157,11 +217,14 @@ impl RecoveryVerifierHandshake {
 impl RecoveryPeerProof {
     pub fn finish(self, kernel: &Kernel) -> Result<RecoveryVerifierConnection, TransportError> {
         self.transport.observation();
+        let user = self.peer.challenge.user;
         let session = kernel.finish_recovery_session(self.start, &self.peer)?;
-        kernel.check_recovery_session(&session, self.transport.observation())?;
+        let checked_user = kernel.check_recovery_session(&session, self.transport.observation())?;
+        debug_assert_eq!(user, checked_user);
         Ok(RecoveryVerifierConnection {
             transport: self.transport,
             session,
+            user: checked_user,
         })
     }
 }
@@ -173,6 +236,10 @@ impl RecoveryVerifierConnection {
 
     pub fn session(&self) -> &RecoverySession {
         &self.session
+    }
+
+    pub fn user(&self) -> UserId {
+        self.user
     }
 
     pub fn close(&mut self) {
@@ -188,7 +255,7 @@ impl RecoveryVerifierConnection {
 
 impl RecoveryProverHandshake {
     pub async fn receive_challenge(self) -> Result<RecoveryChallenge, TransportError> {
-        if self.transport.protocol() != TransportProtocol::Replication {
+        if self.transport.protocol() != TransportProtocol::Recovery {
             return Err(TransportError::WrongProtocol);
         }
         let (challenge, streams) = self

@@ -126,14 +126,14 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get recoveryCardBody =>
-      'Save your identity recovery card now. It is only shown once during setup and cannot be recovered later.';
+      'Save your password-encrypted recovery card now. Keep both this card and your recovery password safe to restore your identity later.';
 
   @override
   String get recoveryCardUserId => 'Identity ID';
 
   @override
   String get recoveryCardExportRequired =>
-      'Save the file or copy the recovery hex before creating your identity.';
+      'Save the encrypted card file or copy the recovery text before creating your identity.';
 
   @override
   String get recoveryCardSaveInsideDataDir =>
@@ -146,7 +146,7 @@ class AppLocalizationsEn extends AppLocalizations {
   String get saveRecoveryFile => 'Save Card File';
 
   @override
-  String get copyRecoveryHex => 'Copy Hex';
+  String get copyRecoveryText => 'Copy Recovery Text';
 
   @override
   String get recoverySavedConfirm => 'I Have Saved It';
@@ -408,6 +408,13 @@ class AppLocalizationsEn extends AppLocalizations {
       'A conflicting change occurred. Refresh and try again.';
 
   @override
+  String get errWrongPassword => 'Incorrect recovery password.';
+
+  @override
+  String get errUnsupportedCardType =>
+      'This recovery card format is not supported by this version.';
+
+  @override
   String get errInternal => 'Unexpected workspace error.';
 
   @override
@@ -451,11 +458,11 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get installPackageSubtitle =>
-      'Review the folders, capabilities, and handlers this app requests before installing an immutable snapshot locally.';
+      'Review the folders and capabilities this app can access before installing it in your Space.';
 
   @override
   String get updatePackageSubtitle =>
-      'This app\'s source files in the Space changed. Review the new hash and permissions before updating your local snapshot.';
+      'A newer version of this app is ready. Review its permissions before updating.';
 
   @override
   String get installPackageAction => 'Install';
@@ -561,7 +568,7 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get grantMountBody =>
-      'Allow this running app process to mount a directory from the current space?';
+      'Allow this running app to access a folder in this Space?';
 
   @override
   String get mountPointLabel => 'Mount Path';
@@ -616,7 +623,60 @@ class AppLocalizationsEn extends AppLocalizations {
   String get appNameTextEditor => 'Text Editor';
 
   @override
+  String get appNameMembers => 'Members';
+
+  @override
   String get appNameAppStore => 'App Store';
+
+  @override
+  String get capMembersRead => 'View space members and roles';
+
+  @override
+  String get capMembersManage => 'Request space invitations and member changes';
+
+  @override
+  String get confirmInviteTitle => 'Confirm Space Invitation';
+
+  @override
+  String get confirmInviteSubtitle =>
+      'Review the exact invitation scope before signing a one-time invitation code.';
+
+  @override
+  String get inviteSpaceLabel => 'Space';
+
+  @override
+  String get inviteRoleLabel => 'Assigned Role';
+
+  @override
+  String get inviteRecipientLabel => 'Recipient';
+
+  @override
+  String get inviteRecipientAnyone => 'Anyone with this code';
+
+  @override
+  String get inviteHistoryLabel => 'History Access';
+
+  @override
+  String get inviteHistoryIncluded => 'Include existing files & history';
+
+  @override
+  String get inviteSecretNotice =>
+      'Copy this one-time code directly here. It is not shared with sandboxed apps.';
+
+  @override
+  String get done => 'Done';
+
+  @override
+  String get searchMembersPlaceholder => 'Filter members…';
+
+  @override
+  String get openInSafeMode => 'Safe Mode (Built-in Desktop)';
+
+  @override
+  String get exitSafeMode => 'Exit Safe Mode';
+
+  @override
+  String get safeModeBanner => 'Safe Mode · Running built-in system apps';
 
   @override
   String get openWithAction => 'Open with…';
@@ -656,4 +716,515 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get closeTabTooltip => 'Close window';
+
+  @override
+  String get setRecoveryPasswordTitle => 'Protect Your Recovery Card';
+
+  @override
+  String get setRecoveryPasswordBody =>
+      'Set a password to encrypt your recovery card. It is never stored on this device.';
+
+  @override
+  String get recoveryPasswordLabel => 'Recovery Password';
+
+  @override
+  String get recoveryPasswordConfirmLabel => 'Confirm Recovery Password';
+
+  @override
+  String get recoveryPasswordMinHint => 'At least 8 characters';
+
+  @override
+  String get recoveryPasswordMismatch => 'Passwords do not match';
+
+  @override
+  String get recoveryHintLabel => 'Password Hint (Optional)';
+
+  @override
+  String get recoveryHintHelper =>
+      'Stored unencrypted on the card — never include your password.';
+
+  @override
+  String recoveryHintDisplay(String hint) {
+    return 'Hint: $hint';
+  }
+
+  @override
+  String get generateEncryptedCard => 'Generate Encrypted Card';
+
+  @override
+  String get generatingEncryptedCard => 'Encrypting…';
+
+  @override
+  String get recoverIdentity => 'Recover';
+
+  @override
+  String get chooseRecoveryCardFile => 'Choose Card File';
+
+  @override
+  String get pasteRecoveryCardText =>
+      'Or paste encrypted recovery text (noosalt-recovery-v1:...)';
+
+  @override
+  String recoveryCardLoaded(String name) {
+    return 'Loaded: $name';
+  }
+
+  @override
+  String get recoveryAssistCodeLabel => 'Recovery Assist Code';
+
+  @override
+  String get pasteRecoveryAssistBundle =>
+      'Paste recovery assist code from an active device';
+
+  @override
+  String get recoveryAssistHint =>
+      'Open Devices on another online device to copy its Recovery Assist Code.';
+
+  @override
+  String get recoverIdentityAction => 'Verify & Recover';
+
+  @override
+  String get recoveringIdentity => 'Recovering…';
+
+  @override
+  String get devicesAndPairing => 'Devices & Pairing';
+
+  @override
+  String devicesAndPairingWithCount(int count) {
+    return 'Devices ($count)';
+  }
+
+  @override
+  String get pairingTab => 'Pairing';
+
+  @override
+  String get devicesTab => 'Devices';
+
+  @override
+  String get recoveryAssistSectionTitle => 'Recovery Assist';
+
+  @override
+  String get recoveryAssistSectionBody =>
+      'Generate a connection code so another device can sync your identity with your recovery card.';
+
+  @override
+  String get copyRecoveryAssistCode => 'Copy Recovery Assist Code';
+
+  @override
+  String get thisDeviceBadge => 'This device';
+
+  @override
+  String get managementHostBadge => 'Management host';
+
+  @override
+  String get retiredBadge => 'Retired';
+
+  @override
+  String get handoverManagementAction => 'Make Host';
+
+  @override
+  String get handoverManagementTitle => 'Take over management?';
+
+  @override
+  String get handoverManagementBody =>
+      'This device will become the primary management host for your identity.';
+
+  @override
+  String get handoverQueuedNotice =>
+      'Handover queued and will apply when the current host syncs.';
+
+  @override
+  String get retireDeviceAction => 'Retire';
+
+  @override
+  String get retireDeviceTitle => 'Retire this device?';
+
+  @override
+  String get retireDeviceBody =>
+      'This device will lose access to your identity and Spaces permanently.';
+
+  @override
+  String get deviceRetirementQueuedNotice =>
+      'Device retirement queued and will apply on sync.';
+
+  @override
+  String get noDevices => 'No devices recorded';
+
+  @override
+  String get joiningSpaceTitle => 'Joining space…';
+
+  @override
+  String get joiningSpaceWaitingHost => 'Waiting for host approval…';
+
+  @override
+  String get joiningSpaceSyncing => 'Syncing space data…';
+
+  @override
+  String get technicalDetails => 'Technical details';
+
+  @override
+  String get advancedOptions => 'Advanced options';
+
+  @override
+  String get allSpaceFiles => 'All files in this Space';
+
+  @override
+  String spaceFolderPath(String path) {
+    return 'Folder: $path';
+  }
+
+  @override
+  String get expandSidebar => 'Expand sidebar';
+
+  @override
+  String get collapseSidebar => 'Collapse sidebar';
+
+  @override
+  String get myIdentityTitle => 'Your Identity';
+
+  @override
+  String get joiningSpaceApplying => 'Applying…';
+
+  @override
+  String get joiningSpaceCancelTooltip => 'Cancel invitation';
+
+  @override
+  String get joiningSpaceProgressMeta => 'Syncing metadata';
+
+  @override
+  String get joiningSpaceProgressBodies => 'Syncing files';
+
+  @override
+  String get inviteAudienceLabel => 'Invite type';
+
+  @override
+  String get inviteAudienceOpen => 'Open invite';
+
+  @override
+  String get inviteAudienceTargeted => 'Specific member';
+
+  @override
+  String get inviteMaxUsesLabel => 'Use limit';
+
+  @override
+  String get inviteMaxUsesSingle => '1 use';
+
+  @override
+  String get inviteMaxUsesUnlimited => 'Unlimited';
+
+  @override
+  String get inviteMaxUsesCustom => 'Custom';
+
+  @override
+  String get inviteMaxUsesInputHint => 'Uses';
+
+  @override
+  String inviteMaxUsesCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count uses',
+      one: '1 use',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get inviteExpiryLabel => 'Expires';
+
+  @override
+  String get inviteExpiryNever => 'Never';
+
+  @override
+  String get inviteExpiry1h => '1 hour';
+
+  @override
+  String get inviteExpiry24h => '24 hours';
+
+  @override
+  String get inviteExpiry7d => '7 days';
+
+  @override
+  String get inviteExpiryCustom => 'Custom';
+
+  @override
+  String get inviteExpiryDurationHint => 'Duration';
+
+  @override
+  String get inviteExpiryUnitMinutes => 'min';
+
+  @override
+  String get inviteExpiryUnitHours => 'hr';
+
+  @override
+  String get inviteExpiryUnitDays => 'days';
+
+  @override
+  String inviteExpiryAt(String timestamp) {
+    return 'Until $timestamp';
+  }
+
+  @override
+  String get activeInvitesTitle => 'Issued Invitations';
+
+  @override
+  String get noActiveInvites => 'No active invitations yet.';
+
+  @override
+  String get revokeInviteAction => 'Revoke';
+
+  @override
+  String get grantStatusActive => 'Active';
+
+  @override
+  String get grantStatusRevoked => 'Revoked';
+
+  @override
+  String get grantStatusExpired => 'Expired';
+
+  @override
+  String get grantStatusExhausted => 'Used up';
+
+  @override
+  String grantUsesSummary(int uses, int limit) {
+    return '$uses / $limit';
+  }
+
+  @override
+  String grantUsesUnlimitedSummary(int uses) {
+    return '$uses uses';
+  }
+
+  @override
+  String get errDuplicateAccount =>
+      'This identity is already registered in another account on this device.';
+
+  @override
+  String get accountsTitle => 'Accounts';
+
+  @override
+  String get switchAccount => 'Switch account';
+
+  @override
+  String get addAccount => 'Add account';
+
+  @override
+  String get renameAccount => 'Rename account';
+
+  @override
+  String get accountAliasPlaceholder => 'Account display label (optional)';
+
+  @override
+  String get removeAccount => 'Remove local account';
+
+  @override
+  String get removeAccountTitle => 'Permanently remove local account?';
+
+  @override
+  String get removeAccountBody =>
+      'Noosalt is decentralized with no cloud backup. Removing this account permanently deletes its local database, store key, and cached workspace data from this device.';
+
+  @override
+  String get removeAccountSoleDeviceWarning =>
+      'Warning: This is the only active device for this identity. Without your encrypted recovery card or recovery phrase, access to this identity and its spaces cannot be restored.';
+
+  @override
+  String get removeAccountManagementHostWarning =>
+      'Note: This device is currently the management host for this identity. Ensure another device holds management rights or that you have recovery credentials.';
+
+  @override
+  String get activeAccountBadge => 'Active';
+
+  @override
+  String get newAccountSlot => 'Pending setup';
+
+  @override
+  String get pairingInProgress => 'Pairing in progress';
+
+  @override
+  String get duplicateIdentityNotice =>
+      'This identity is already present on this device';
+
+  @override
+  String get switchToExistingAccount => 'Switch to this account';
+
+  @override
+  String get accountBusyNotice =>
+      'This account is already open in another window.';
+
+  @override
+  String get copyIdentityId => 'Copy identity ID';
+
+  @override
+  String get backToAccounts => 'Back to accounts';
+
+  @override
+  String get appNameTerminal => 'Terminal';
+
+  @override
+  String get capBindingsManage => 'Manage default contract & file bindings';
+
+  @override
+  String get capRealtime => 'Collaborate over realtime channels';
+
+  @override
+  String get errReadOnly => 'This location is read-only.';
+
+  @override
+  String get errNotADirectory => 'Path is not a directory.';
+
+  @override
+  String get errIsADirectory => 'Path is a directory.';
+
+  @override
+  String get errSessionInvalidated => 'App session was closed or invalidated.';
+
+  @override
+  String get errCancelled => 'Operation was cancelled.';
+
+  @override
+  String get errUnsupported =>
+      'This operation is not supported in this environment.';
+
+  @override
+  String get bindingKindContract => 'Contract';
+
+  @override
+  String get bindingKindExtension => 'Extension';
+
+  @override
+  String get bindingKindMime => 'MIME';
+
+  @override
+  String get bindingKindMimeFamily => 'MIME Family';
+
+  @override
+  String get useAsDesktopAction => 'Use as Desktop';
+
+  @override
+  String get activeDesktopBadge => 'Active Desktop';
+
+  @override
+  String get resetDesktopAction => 'Reset Desktop';
+
+  @override
+  String get terminalPromptPlaceholder => 'Enter shell command…';
+
+  @override
+  String get terminalRunAction => 'Run';
+
+  @override
+  String get terminalRestartAction => 'Restart';
+
+  @override
+  String get terminalConnecting => 'Starting shell session…';
+
+  @override
+  String terminalExited(String code) {
+    return 'Session exited ($code)';
+  }
+
+  @override
+  String get setSpaceIcon => 'Set Space icon';
+
+  @override
+  String get resetSpaceIcon => 'Reset to default icon';
+
+  @override
+  String get spaceActions => 'Space actions';
+
+  @override
+  String get settingsTitle => 'Settings';
+
+  @override
+  String get settingsAccountSection => 'Account';
+
+  @override
+  String get settingsAppearanceSection => 'Appearance & Language';
+
+  @override
+  String get settingsStorageSection => 'Storage & About';
+
+  @override
+  String get themeLabel => 'Theme';
+
+  @override
+  String get themeSystem => 'System';
+
+  @override
+  String get themeLight => 'Light';
+
+  @override
+  String get themeDark => 'Dark';
+
+  @override
+  String get languageLabel => 'Language';
+
+  @override
+  String get languageSystem => 'System';
+
+  @override
+  String get languageEnglish => 'English';
+
+  @override
+  String get languageChinese => '简体中文';
+
+  @override
+  String get unnamedAccount => 'Unnamed account';
+
+  @override
+  String get accountProfileLabel => 'Profile';
+
+  @override
+  String get identityIdLabel => 'Identity ID';
+
+  @override
+  String localAccountsCount(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count local accounts',
+      one: '1 local account',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get workspaceStorageLabel => 'Data directory';
+
+  @override
+  String get nodeEndpointLabel => 'Node endpoint';
+
+  @override
+  String get listeningAddressesLabel => 'Listening addresses';
+
+  @override
+  String get dangerZoneLabel => 'Danger zone';
+
+  @override
+  String get aboutClientSummary =>
+      'Decentralized end-to-end encrypted workspace';
+
+  @override
+  String devicesCountSummary(int count) {
+    String _temp0 = intl.Intl.pluralLogic(
+      count,
+      locale: localeName,
+      other: '$count devices',
+      one: '1 device',
+    );
+    return '$_temp0';
+  }
+
+  @override
+  String get appNameDesktop => 'Desktop';
+
+  @override
+  String get defaultUntitledFileName => 'untitled.txt';
+
+  @override
+  String get recoveryCardFileTypeLabel => 'Noosalt Recovery Card';
+
+  @override
+  String get serviceTriggerManual => 'manual';
 }

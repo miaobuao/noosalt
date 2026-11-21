@@ -403,6 +403,7 @@ fn ceremony_secret_and_pairing_invitation_signatures_separate_every_domain() {
         DeviceSigningPurpose::PairingAuthentication,
         DeviceSigningPurpose::DomainInvitation,
         DeviceSigningPurpose::InvitationClaim,
+        DeviceSigningPurpose::SignedGrant,
     ];
     for (idx, &purpose) in purposes.iter().enumerate() {
         let sig = device.sign_device(purpose, transcript).unwrap();
@@ -427,4 +428,31 @@ fn ceremony_secret_and_pairing_invitation_signatures_separate_every_domain() {
             }
         }
     }
+
+    let ticket_pk = secret.ticket_public_key();
+    assert_eq!(ticket_pk, secret.ticket_public_key());
+    assert_ne!(ticket_pk, other.ticket_public_key());
+    let ticket_sig = secret.sign_grant_ticket_claim(transcript);
+    CeremonySecret::verify_grant_ticket_claim(&ticket_pk, transcript, &ticket_sig).unwrap();
+    assert_eq!(
+        CeremonySecret::verify_grant_ticket_claim(
+            &other.ticket_public_key(),
+            transcript,
+            &ticket_sig
+        ),
+        Err(CryptoError::InvalidSignature)
+    );
+    assert_eq!(
+        CeremonySecret::verify_grant_ticket_claim(&ticket_pk, b"tampered", &ticket_sig),
+        Err(CryptoError::InvalidSignature)
+    );
+    assert_eq!(
+        verify_ed25519_signature(
+            &ticket_pk,
+            SigningDomain::InvitationClaim,
+            transcript,
+            &ticket_sig
+        ),
+        Err(CryptoError::InvalidSignature)
+    );
 }

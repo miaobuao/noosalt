@@ -1,598 +1,685 @@
-use std::collections::{BTreeMap, BTreeSet};
-
-use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
+use loro::ToJson;
+use loro::{
+    Container, ContainerID, ExpandType, ExportMode, Frontiers, ImportStatus, LoroCounter, LoroDoc,
+    LoroEncodeError, LoroError, LoroList, LoroListValue, LoroMap, LoroMapValue, LoroMovableList,
+    LoroText, LoroTree, LoroValue, PeerID, StyleConfig, TreeParentId, ValueOrContainer,
+    VersionVector,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue, json};
 
 use crate::CrdtError;
-use crate::id::{Frontiers, OpId, ReplicaId, VersionVector};
-use crate::list::RgaList;
-use crate::map::LwwMap;
-use crate::text::RgaText;
-use crate::value::CrdtValue;
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum CrdtOp {
-    TextInsert {
-        after: Option<OpId>,
-        ch: char,
-    },
-    TextDelete {
-        target: OpId,
-    },
-    MapSet {
-        key: String,
-        value: Option<CrdtValue>,
-    },
-    ListInsert {
-        after: Option<OpId>,
-        value: CrdtValue,
-    },
-    ListDelete {
-        target: OpId,
-    },
-}
-
-impl CrdtOp {
-    fn causal_deps(&self) -> impl Iterator<Item = OpId> {
-        let mut deps = [None, None];
-        match self {
-            Self::TextInsert { after, .. } | Self::ListInsert { after, .. } => {
-                deps[0] = *after;
-            }
-            Self::TextDelete { target } | Self::ListDelete { target } => {
-                deps[0] = Some(*target);
-            }
-            Self::MapSet { .. } => {}
-        }
-        deps.into_iter().flatten()
-    }
-}
-
-impl WireValue for CrdtOp {
-    fn encode(&self, encoder: &mut Encoder) {
-        match self {
-            Self::TextInsert { after, ch } => {
-                encoder.array(3);
-                encoder.unsigned(0);
-                if let Some(id) = after {
-                    id.encode(encoder);
-                } else {
-                    encoder.null();
-                }
-                encoder.unsigned(u64::from(u32::from(*ch)));
-            }
-            Self::TextDelete { target } => {
-                encoder.array(2);
-                encoder.unsigned(1);
-                target.encode(encoder);
-            }
-            Self::MapSet { key, value } => {
-                encoder.array(3);
-                encoder.unsigned(2);
-                encoder.text(key);
-                if let Some(v) = value {
-                    v.encode(encoder);
-                } else {
-                    encoder.null();
-                }
-            }
-            Self::ListInsert { after, value } => {
-                encoder.array(3);
-                encoder.unsigned(3);
-                if let Some(id) = after {
-                    id.encode(encoder);
-                } else {
-                    encoder.null();
-                }
-                value.encode(encoder);
-            }
-            Self::ListDelete { target } => {
-                encoder.array(2);
-                encoder.unsigned(4);
-                target.encode(encoder);
-            }
-        }
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let fields = decoder.array_len()?;
-        let tag = decoder.unsigned()?;
-        match (fields, tag) {
-            (3, 0) => {
-                let after = decoder.optional()?;
-                let raw = decoder.unsigned()?;
-                let code = u32::try_from(raw).map_err(|_| DecodeError::InvalidValue)?;
-                let ch = char::from_u32(code).ok_or(DecodeError::InvalidValue)?;
-                Ok(Self::TextInsert { after, ch })
-            }
-            (2, 1) => Ok(Self::TextDelete {
-                target: OpId::decode(decoder)?,
-            }),
-            (3, 2) => Ok(Self::MapSet {
-                key: decoder.text()?.to_owned(),
-                value: decoder.optional()?,
-            }),
-            (3, 3) => Ok(Self::ListInsert {
-                after: decoder.optional()?,
-                value: CrdtValue::decode(decoder)?,
-            }),
-            (2, 4) => Ok(Self::ListDelete {
-                target: OpId::decode(decoder)?,
-            }),
-            _ => Err(DecodeError::UnsupportedProfile),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct OpEnvelope {
-    pub id: OpId,
-    pub parents: BTreeSet<OpId>,
-    pub op: CrdtOp,
-}
-
-impl OpEnvelope {
-    fn validate(&self) -> Result<(), CrdtError> {
-        if !self.id.is_valid() {
-            return Err(CrdtError::InvalidOp);
-        }
-        for parent in &self.parents {
-            if !parent.is_valid() || *parent == self.id || parent.lamport >= self.id.lamport {
-                return Err(CrdtError::InvalidCausalOrder);
-            }
-        }
-        for dep in self.op.causal_deps() {
-            if !dep.is_valid() || dep == self.id || dep.lamport >= self.id.lamport {
-                return Err(CrdtError::InvalidCausalOrder);
-            }
-        }
-        Ok(())
-    }
-}
-
-impl WireValue for OpEnvelope {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(3);
-        self.id.encode(encoder);
-        encoder.array(self.parents.len() as u64);
-        for parent in &self.parents {
-            parent.encode(encoder);
-        }
-        self.op.encode(encoder);
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(3)?;
-        let id = OpId::decode(decoder)?;
-        let plen =
-            usize::try_from(decoder.array_len()?).map_err(|_| DecodeError::IntegerOverflow)?;
-        if plen > decoder.remaining_len() {
-            return Err(DecodeError::Truncated);
-        }
-        let mut parents = BTreeSet::new();
-        let mut prev: Option<OpId> = None;
-        for _ in 0..plen {
-            let parent = OpId::decode(decoder)?;
-            if prev.is_some_and(|p| p >= parent) {
-                return Err(DecodeError::NonCanonical);
-            }
-            prev = Some(parent);
-            parents.insert(parent);
-        }
-        let op = CrdtOp::decode(decoder)?;
-        Ok(Self { id, parents, op })
-    }
-}
+pub const ROOT_TEXT: &str = "text";
+pub const ROOT_MAP: &str = "map";
+pub const ROOT_LIST: &str = "list";
 
 /// High-level local document edit intent.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DocEdit {
     TextInsert { pos: usize, text: String },
     TextDelete { pos: usize, len: usize },
-    MapSet { key: String, value: CrdtValue },
+    MapSet { key: String, value: JsonValue },
     MapDelete { key: String },
-    ListInsert { index: usize, value: CrdtValue },
+    ListInsert { index: usize, value: JsonValue },
     ListDelete { index: usize, count: usize },
 }
 
-/// Causal document combining RGA Text, LWW Map, and RGA List under a single
-/// deterministic op log with shallow snapshot isolation.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+/// Collaborative CRDT document backed by Loro with clean anonymous snapshot
+/// isolation and full access to nested Loro containers via [`Self::inner`].
+#[derive(Debug)]
 pub struct CrdtDoc {
-    text: RgaText,
-    map: LwwMap,
-    list: RgaList,
-    vv: VersionVector,
-    frontiers: Frontiers,
-    ops: BTreeMap<OpId, OpEnvelope>,
-    pending: BTreeMap<OpId, OpEnvelope>,
-    max_lamport: u64,
+    doc: LoroDoc,
+}
+
+impl Default for CrdtDoc {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl CrdtDoc {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            doc: LoroDoc::new(),
+        }
+    }
+
+    pub fn with_peer_id(peer_id: PeerID) -> Result<Self, CrdtError> {
+        let doc = LoroDoc::new();
+        doc.set_peer_id(peer_id)?;
+        Ok(Self { doc })
+    }
+
+    pub fn from_loro(doc: LoroDoc) -> Self {
+        Self { doc }
+    }
+
+    pub fn inner(&self) -> &LoroDoc {
+        &self.doc
+    }
+
+    pub fn into_inner(self) -> LoroDoc {
+        self.doc
+    }
+
+    /// Deep-fork this document into an independent `LoroDoc` with a fresh random `PeerID`.
+    pub fn fork(&self) -> Self {
+        Self {
+            doc: self.doc.fork(),
+        }
+    }
+
+    pub fn peer_id(&self) -> PeerID {
+        self.doc.peer_id()
+    }
+
+    pub fn set_peer_id(&self, peer_id: PeerID) -> Result<(), CrdtError> {
+        self.doc.set_peer_id(peer_id).map_err(Into::into)
+    }
+
+    pub fn from_snapshot(bytes: &[u8]) -> Result<Self, CrdtError> {
+        if bytes.is_empty() {
+            return Err(CrdtError::Loro(LoroError::DecodeError(
+                "empty crdt snapshot".into(),
+            )));
+        }
+        let doc = LoroDoc::new();
+        let status = doc.import(bytes)?;
+        if status.pending.is_some() {
+            return Err(CrdtError::PendingDependencies);
+        }
+        Ok(Self { doc })
+    }
+
+    pub fn from_blobs(blobs: &[Vec<u8>]) -> Result<Self, CrdtError> {
+        if blobs.is_empty() {
+            return Ok(Self::new());
+        }
+        if blobs.iter().any(Vec::is_empty) {
+            return Err(CrdtError::Loro(LoroError::DecodeError(
+                "empty crdt snapshot blob".into(),
+            )));
+        }
+        let doc = LoroDoc::new();
+        let status = doc.import_batch(blobs)?;
+        if status.pending.is_some() {
+            return Err(CrdtError::PendingDependencies);
+        }
+        Ok(Self { doc })
     }
 
     pub fn text(&self) -> String {
-        self.text.to_string()
+        self.doc
+            .try_get_text(ROOT_TEXT)
+            .map(|t| t.to_string())
+            .unwrap_or_default()
     }
 
-    pub fn map(&self) -> &LwwMap {
-        &self.map
+    pub fn map_json(&self) -> JsonMap<String, JsonValue> {
+        match self
+            .doc
+            .try_get_map(ROOT_MAP)
+            .map(|m| m.get_deep_value().to_json_value())
+        {
+            Some(JsonValue::Object(map)) => map,
+            _ => JsonMap::new(),
+        }
     }
 
-    pub fn list(&self) -> Vec<CrdtValue> {
-        self.list.items()
+    pub fn list_json(&self) -> Vec<JsonValue> {
+        match self
+            .doc
+            .try_get_list(ROOT_LIST)
+            .map(|l| l.get_deep_value().to_json_value())
+        {
+            Some(JsonValue::Array(arr)) => arr,
+            _ => Vec::new(),
+        }
     }
 
-    pub fn version_vector(&self) -> &VersionVector {
-        &self.vv
+    pub fn deep_value_json(&self) -> JsonValue {
+        self.doc.get_deep_value().to_json_value()
     }
 
-    pub fn frontiers(&self) -> &Frontiers {
-        &self.frontiers
+    pub fn version_vector(&self) -> VersionVector {
+        self.doc.oplog_vv()
+    }
+
+    pub fn frontiers(&self) -> Frontiers {
+        self.doc.oplog_frontiers()
+    }
+
+    pub fn frontier_strings(&self) -> Vec<String> {
+        self.doc
+            .oplog_frontiers()
+            .iter()
+            .map(|id| format!("{}:{}", id.peer, id.counter))
+            .collect()
     }
 
     pub fn op_count(&self) -> usize {
-        self.ops.len()
+        self.doc.len_ops()
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.pending.len()
+    pub fn is_shallow(&self) -> bool {
+        self.doc.is_shallow()
     }
 
-    fn next_op_id(&mut self, replica: ReplicaId) -> OpId {
-        let lamport = self.max_lamport.saturating_add(1);
-        let seq = self.vv.get(&replica).saturating_add(1);
-        OpId {
-            lamport,
-            replica,
-            seq,
-        }
+    pub fn has_pending_updates(&self) -> Result<bool, CrdtError> {
+        Ok(self.doc.export_pending_updates()?.is_some())
     }
 
-    fn commit_local_op(&mut self, replica: ReplicaId, op: CrdtOp) -> Result<OpEnvelope, CrdtError> {
-        let id = self.next_op_id(replica);
-        let env = OpEnvelope {
-            id,
-            parents: self.frontiers.0.clone(),
-            op,
-        };
-        self.apply_single_validated(env.clone())?;
-        Ok(env)
+    fn commit_and_export_delta<F>(&mut self, mutate: F) -> Result<Vec<u8>, CrdtError>
+    where
+        F: FnOnce(&LoroDoc) -> Result<(), CrdtError>,
+    {
+        self.doc.commit();
+        let before_vv = self.doc.oplog_vv();
+        mutate(&self.doc)?;
+        self.doc.commit();
+        Ok(self.doc.export(ExportMode::updates(&before_vv))?)
     }
 
-    pub fn edit_text_insert(
-        &mut self,
-        replica: ReplicaId,
-        char_pos: usize,
-        text: &str,
-    ) -> Result<Vec<u8>, CrdtError> {
-        let mut after = self.text.origin_for_insert_at(char_pos)?;
-        let mut batch = Vec::with_capacity(text.chars().count());
-        for ch in text.chars() {
-            let env = self.commit_local_op(replica, CrdtOp::TextInsert { after, ch })?;
-            after = Some(env.id);
-            batch.push(env);
-        }
-        Ok(encode_op_batch(&batch))
+    pub fn edit_text_insert(&mut self, char_pos: usize, text: &str) -> Result<Vec<u8>, CrdtError> {
+        self.commit_and_export_delta(|doc| {
+            doc.get_text(ROOT_TEXT).insert(char_pos, text)?;
+            Ok(())
+        })
     }
 
     pub fn edit_text_delete(
         &mut self,
-        replica: ReplicaId,
         char_pos: usize,
         count: usize,
     ) -> Result<Vec<u8>, CrdtError> {
-        let targets = self.text.targets_for_delete(char_pos, count)?;
-        let mut batch = Vec::with_capacity(targets.len());
-        for target in targets {
-            let env = self.commit_local_op(replica, CrdtOp::TextDelete { target })?;
-            batch.push(env);
-        }
-        Ok(encode_op_batch(&batch))
+        self.commit_and_export_delta(|doc| {
+            doc.get_text(ROOT_TEXT).delete(char_pos, count)?;
+            Ok(())
+        })
     }
 
     pub fn set_map(
         &mut self,
-        replica: ReplicaId,
-        key: impl Into<String>,
-        value: CrdtValue,
+        key: impl AsRef<str>,
+        value: JsonValue,
     ) -> Result<Vec<u8>, CrdtError> {
-        let env = self.commit_local_op(
-            replica,
-            CrdtOp::MapSet {
-                key: key.into(),
-                value: Some(value),
-            },
-        )?;
-        Ok(encode_op_batch(&[env]))
-    }
-
-    pub fn delete_map(
-        &mut self,
-        replica: ReplicaId,
-        key: impl Into<String>,
-    ) -> Result<Vec<u8>, CrdtError> {
-        let env = self.commit_local_op(
-            replica,
-            CrdtOp::MapSet {
-                key: key.into(),
-                value: None,
-            },
-        )?;
-        Ok(encode_op_batch(&[env]))
-    }
-
-    pub fn list_insert(
-        &mut self,
-        replica: ReplicaId,
-        index: usize,
-        value: CrdtValue,
-    ) -> Result<Vec<u8>, CrdtError> {
-        let after = self.list.origin_for_insert_at(index)?;
-        let env = self.commit_local_op(replica, CrdtOp::ListInsert { after, value })?;
-        Ok(encode_op_batch(&[env]))
-    }
-
-    pub fn list_delete(
-        &mut self,
-        replica: ReplicaId,
-        index: usize,
-        count: usize,
-    ) -> Result<Vec<u8>, CrdtError> {
-        let targets = self.list.targets_for_delete(index, count)?;
-        let mut batch = Vec::with_capacity(targets.len());
-        for target in targets {
-            let env = self.commit_local_op(replica, CrdtOp::ListDelete { target })?;
-            batch.push(env);
-        }
-        Ok(encode_op_batch(&batch))
-    }
-
-    pub fn apply_edit(&mut self, replica: ReplicaId, edit: DocEdit) -> Result<Vec<u8>, CrdtError> {
-        match edit {
-            DocEdit::TextInsert { pos, text } => self.edit_text_insert(replica, pos, &text),
-            DocEdit::TextDelete { pos, len } => self.edit_text_delete(replica, pos, len),
-            DocEdit::MapSet { key, value } => self.set_map(replica, key, value),
-            DocEdit::MapDelete { key } => self.delete_map(replica, key),
-            DocEdit::ListInsert { index, value } => self.list_insert(replica, index, value),
-            DocEdit::ListDelete { index, count } => self.list_delete(replica, index, count),
-        }
-    }
-
-    pub fn export_snapshot(&self) -> Vec<u8> {
-        let ops: Vec<OpEnvelope> = self.ops.values().cloned().collect();
-        encode_op_batch(&ops)
-    }
-
-    pub fn export_delta_since(&self, remote_vv: &VersionVector) -> Vec<u8> {
-        let ops: Vec<OpEnvelope> = self
-            .ops
-            .values()
-            .filter(|env| !remote_vv.contains(env.id))
-            .cloned()
-            .collect();
-        encode_op_batch(&ops)
-    }
-
-    /// Decode and apply an update batch transactionally: malformed frames,
-    /// wrong schema versions, non-canonical CBOR, or conflicting operations fail
-    /// cleanly without mutating the existing document.
-    pub fn apply_update(&mut self, bytes: &[u8]) -> Result<usize, CrdtError> {
-        let batch = decode_op_batch(bytes)?;
-        let mut seen = BTreeMap::new();
-        for env in &batch {
-            env.validate()?;
-            if let Some(prev) = seen.get(&env.id)
-                && *prev != env
-            {
-                return Err(CrdtError::ConflictingOp(env.id));
-            }
-            if let Some(existing) = self.ops.get(&env.id).or_else(|| self.pending.get(&env.id))
-                && existing != env
-            {
-                return Err(CrdtError::ConflictingOp(env.id));
-            }
-            seen.insert(env.id, env);
-        }
-
-        let mut queued = 0_usize;
-        for env in batch {
-            if self.ops.contains_key(&env.id) || self.pending.contains_key(&env.id) {
-                continue;
-            }
-            self.pending.insert(env.id, env);
-            queued += 1;
-        }
-        self.drain_pending()?;
-        Ok(queued)
-    }
-
-    pub fn merge(&mut self, other: &Self) -> Result<usize, CrdtError> {
-        let snap = other.export_snapshot();
-        self.apply_update(&snap)
-    }
-
-    /// Rebuild only currently visible content under a fresh replica ID with zero
-    /// deleted text, zero tombstones, and zero prior history operations.
-    pub fn export_shallow_snapshot(&self, fresh_replica: ReplicaId) -> Result<Vec<u8>, CrdtError> {
-        let mut clean = Self::new();
-        let text = self.text();
-        if !text.is_empty() {
-            clean.edit_text_insert(fresh_replica, 0, &text)?;
-        }
-        for (key, value) in self.map.iter() {
-            clean.set_map(fresh_replica, key.to_owned(), value.clone())?;
-        }
-        for (idx, item) in self.list.items().into_iter().enumerate() {
-            clean.list_insert(fresh_replica, idx, item)?;
-        }
-        Ok(clean.export_snapshot())
-    }
-
-    pub fn from_snapshot(bytes: &[u8]) -> Result<Self, CrdtError> {
-        let mut doc = Self::new();
-        doc.apply_update(bytes)?;
-        if doc.pending_count() != 0 {
-            return Err(CrdtError::InvalidCausalOrder);
-        }
-        Ok(doc)
-    }
-
-    pub fn to_json_summary(&self) -> JsonValue {
-        let mut map_obj = JsonMap::new();
-        for (k, v) in self.map.iter() {
-            map_obj.insert(k.to_owned(), v.to_json());
-        }
-        let mut vv_obj = JsonMap::new();
-        for (rep, seq) in &self.vv.0 {
-            vv_obj.insert(hex::encode(rep.as_bytes()), json!(*seq));
-        }
-        let list_arr: Vec<JsonValue> = self.list.items().into_iter().map(|v| v.to_json()).collect();
-        json!({
-            "schema_version": 1,
-            "text": self.text(),
-            "map": map_obj,
-            "list": list_arr,
-            "version_vector": vv_obj,
-            "frontier_count": self.frontiers.0.len(),
-            "op_count": self.ops.len(),
-            "pending_count": self.pending.len(),
+        let key = key.as_ref();
+        let loro_val = json_to_loro_value(&value);
+        self.commit_and_export_delta(|doc| {
+            doc.get_map(ROOT_MAP).insert(key, loro_val)?;
+            Ok(())
         })
     }
 
-    fn is_ready(&self, env: &OpEnvelope) -> bool {
-        env.parents.iter().all(|p| self.ops.contains_key(p))
-            && env.op.causal_deps().all(|dep| match &env.op {
-                CrdtOp::TextInsert { .. } | CrdtOp::TextDelete { .. } => self.text.contains_id(dep),
-                CrdtOp::ListInsert { .. } | CrdtOp::ListDelete { .. } => self.list.contains_id(dep),
-                CrdtOp::MapSet { .. } => true,
-            })
+    pub fn delete_map(&mut self, key: impl AsRef<str>) -> Result<Vec<u8>, CrdtError> {
+        let key = key.as_ref();
+        self.commit_and_export_delta(|doc| {
+            doc.get_map(ROOT_MAP).delete(key)?;
+            Ok(())
+        })
     }
 
-    fn drain_pending(&mut self) -> Result<(), CrdtError> {
-        loop {
-            let ready_ids: Vec<OpId> = self
-                .pending
-                .iter()
-                .filter_map(|(id, env)| self.is_ready(env).then_some(*id))
-                .collect();
-            if ready_ids.is_empty() {
-                break;
+    pub fn list_insert(&mut self, index: usize, value: JsonValue) -> Result<Vec<u8>, CrdtError> {
+        let loro_val = json_to_loro_value(&value);
+        self.commit_and_export_delta(|doc| {
+            doc.get_list(ROOT_LIST).insert(index, loro_val)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_delete(&mut self, index: usize, count: usize) -> Result<Vec<u8>, CrdtError> {
+        self.commit_and_export_delta(|doc| {
+            doc.get_list(ROOT_LIST).delete(index, count)?;
+            Ok(())
+        })
+    }
+
+    pub fn apply_edit(&mut self, edit: DocEdit) -> Result<Vec<u8>, CrdtError> {
+        match edit {
+            DocEdit::TextInsert { pos, text } => self.edit_text_insert(pos, &text),
+            DocEdit::TextDelete { pos, len } => self.edit_text_delete(pos, len),
+            DocEdit::MapSet { key, value } => self.set_map(key, value),
+            DocEdit::MapDelete { key } => self.delete_map(key),
+            DocEdit::ListInsert { index, value } => self.list_insert(index, value),
+            DocEdit::ListDelete { index, count } => self.list_delete(index, count),
+        }
+    }
+
+    pub fn export_snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        Ok(self.doc.export(ExportMode::Snapshot)?)
+    }
+
+    pub fn export_delta_since(&self, remote_vv: &VersionVector) -> Result<Vec<u8>, CrdtError> {
+        Ok(self.doc.export(ExportMode::updates(remote_vv))?)
+    }
+
+    /// Loro native causal shallow snapshot pruning history before `frontiers`
+    /// while remaining mergeable with subsequent lineage updates.
+    pub fn export_shallow_snapshot(&self, frontiers: &Frontiers) -> Result<Vec<u8>, CrdtError> {
+        Ok(self.doc.export(ExportMode::shallow_snapshot(frontiers))?)
+    }
+
+    /// Rebuild only currently visible state across all Loro containers into a
+    /// fresh anonymous `LoroDoc`, leaving zero deleted content, tombstones,
+    /// history ops, or prior author `PeerID`s in the exported snapshot.
+    pub fn export_clean_snapshot(&self) -> Result<Vec<u8>, CrdtError> {
+        let self_peer = self.doc.peer_id();
+        let mut clean = LoroDoc::new();
+        while clean.peer_id() == self_peer {
+            clean = LoroDoc::new();
+        }
+        clean.config_default_text_style(Some(StyleConfig {
+            expand: ExpandType::After,
+        }));
+
+        let LoroValue::Map(roots) = self.doc.get_value() else {
+            return Ok(clean.export(ExportMode::Snapshot)?);
+        };
+        let mut root_entries: Vec<(String, ContainerID)> = Vec::with_capacity(roots.len());
+        for (name, val) in roots.iter() {
+            if let LoroValue::Container(cid) = val {
+                root_entries.push((name.clone(), cid.clone()));
             }
-            for id in ready_ids {
-                if let Some(env) = self.pending.remove(&id) {
-                    self.apply_single_validated(env)?;
+        }
+        root_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, cid) in root_entries {
+            let Some(src) = self.doc.get_container(cid) else {
+                continue;
+            };
+            match src {
+                Container::Text(src_text) => {
+                    if !src_text.is_empty() {
+                        copy_text(&src_text, &clean.get_text(name.as_str()))?;
+                    }
+                }
+                Container::Map(src_map) => {
+                    if !src_map.is_empty() {
+                        copy_container(
+                            Container::Map(src_map),
+                            Container::Map(clean.get_map(name.as_str())),
+                        )?;
+                    }
+                }
+                Container::List(src_list) => {
+                    if !src_list.is_empty() {
+                        copy_container(
+                            Container::List(src_list),
+                            Container::List(clean.get_list(name.as_str())),
+                        )?;
+                    }
+                }
+                Container::MovableList(src_mlist) => {
+                    if !src_mlist.is_empty() {
+                        copy_container(
+                            Container::MovableList(src_mlist),
+                            Container::MovableList(clean.get_movable_list(name.as_str())),
+                        )?;
+                    }
+                }
+                Container::Tree(src_tree) => {
+                    if !src_tree.roots().is_empty() {
+                        copy_container(
+                            Container::Tree(src_tree),
+                            Container::Tree(clean.get_tree(name.as_str())),
+                        )?;
+                    }
+                }
+                Container::Counter(src_counter) => {
+                    let v = src_counter.get_value();
+                    if v != 0.0 {
+                        clean.get_counter(name.as_str()).increment(v)?;
+                    }
+                }
+                Container::Unknown(_) => {
+                    return Err(CrdtError::Encode(LoroEncodeError::UnknownContainer));
                 }
             }
         }
-        Ok(())
+
+        clean.commit();
+        Ok(clean.export(ExportMode::Snapshot)?)
     }
 
-    fn apply_single_validated(&mut self, env: OpEnvelope) -> Result<(), CrdtError> {
-        if let Some(existing) = self.ops.get(&env.id) {
-            return if existing == &env {
-                Ok(())
-            } else {
-                Err(CrdtError::ConflictingOp(env.id))
+    pub fn apply_update(&mut self, bytes: &[u8]) -> Result<ImportStatus, CrdtError> {
+        if bytes.is_empty() {
+            return Err(CrdtError::Loro(LoroError::DecodeError(
+                "empty crdt update".into(),
+            )));
+        }
+        self.doc.import(bytes).map_err(Into::into)
+    }
+
+    pub fn merge(&mut self, other: &Self) -> Result<ImportStatus, CrdtError> {
+        let snap = other.export_snapshot()?;
+        self.apply_update(&snap)
+    }
+
+    pub fn to_json_summary(&self) -> JsonValue {
+        let mut vv_obj = JsonMap::new();
+        let mut vv_entries: Vec<(PeerID, i32)> =
+            self.doc.oplog_vv().iter().map(|(&p, &c)| (p, c)).collect();
+        vv_entries.sort_by_key(|(p, _)| *p);
+        for (peer, counter) in vv_entries {
+            vv_obj.insert(peer.to_string(), json!(counter));
+        }
+        json!({
+            "schema_version": 1,
+            "engine": "loro",
+            "text": self.text(),
+            "map": self.map_json(),
+            "list": self.list_json(),
+            "frontiers": self.frontier_strings(),
+            "version_vector": vv_obj,
+            "op_count": self.op_count(),
+            "is_shallow": self.is_shallow(),
+            "has_pending": self.has_pending_updates().unwrap_or(false),
+        })
+    }
+}
+
+/// Explicitly convert `serde_json::Value` to `LoroValue` without interpreting
+/// Loro's internal `"🦜:"` container-marker strings as containers.
+pub fn json_to_loro_value(value: &JsonValue) -> LoroValue {
+    enum Frame<'a> {
+        Array {
+            iter: std::slice::Iter<'a, JsonValue>,
+            out: Vec<LoroValue>,
+        },
+        Object {
+            iter: serde_json::map::Iter<'a>,
+            out: Vec<(String, LoroValue)>,
+            pending_key: String,
+        },
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut current = value;
+
+    loop {
+        let mut resolved = match current {
+            JsonValue::Null => LoroValue::Null,
+            JsonValue::Bool(b) => LoroValue::Bool(*b),
+            JsonValue::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    LoroValue::I64(i)
+                } else {
+                    LoroValue::Double(n.as_f64().unwrap_or(0.0))
+                }
+            }
+            JsonValue::String(s) => LoroValue::String(s.clone().into()),
+            JsonValue::Array(arr) => {
+                let mut iter = arr.iter();
+                if let Some(first) = iter.next() {
+                    stack.push(Frame::Array {
+                        iter,
+                        out: Vec::with_capacity(arr.len()),
+                    });
+                    current = first;
+                    continue;
+                }
+                LoroValue::List(LoroListValue::from_iter(std::iter::empty::<LoroValue>()))
+            }
+            JsonValue::Object(map) => {
+                let mut iter = map.iter();
+                if let Some((first_key, first_val)) = iter.next() {
+                    stack.push(Frame::Object {
+                        iter,
+                        out: Vec::with_capacity(map.len()),
+                        pending_key: first_key.clone(),
+                    });
+                    current = first_val;
+                    continue;
+                }
+                LoroValue::Map(LoroMapValue::from_iter(std::iter::empty::<(
+                    String,
+                    LoroValue,
+                )>()))
+            }
+        };
+
+        loop {
+            let Some(frame) = stack.last_mut() else {
+                return resolved;
             };
+            match frame {
+                Frame::Array { iter, out } => {
+                    out.push(resolved);
+                    if let Some(next_val) = iter.next() {
+                        current = next_val;
+                        break;
+                    }
+                    let Some(Frame::Array { out, .. }) = stack.pop() else {
+                        unreachable!();
+                    };
+                    resolved = LoroValue::List(LoroListValue::from_iter(out));
+                }
+                Frame::Object {
+                    iter,
+                    out,
+                    pending_key,
+                } => {
+                    let key = std::mem::take(pending_key);
+                    out.push((key, resolved));
+                    if let Some((next_key, next_val)) = iter.next() {
+                        *pending_key = next_key.clone();
+                        current = next_val;
+                        break;
+                    }
+                    let Some(Frame::Object { out, .. }) = stack.pop() else {
+                        unreachable!();
+                    };
+                    resolved = LoroValue::Map(LoroMapValue::from_iter(out));
+                }
+            }
         }
-        match &env.op {
-            CrdtOp::TextInsert { after, ch } => {
-                self.text.apply_insert(env.id, *after, *ch)?;
-            }
-            CrdtOp::TextDelete { target } => {
-                self.text.apply_delete(*target)?;
-            }
-            CrdtOp::MapSet { key, value } => {
-                self.map.apply_set(env.id, key.clone(), value.clone());
-            }
-            CrdtOp::ListInsert { after, value } => {
-                self.list.apply_insert(env.id, *after, value.clone())?;
-            }
-            CrdtOp::ListDelete { target } => {
-                self.list.apply_delete(*target)?;
-            }
-        }
-        self.vv.observe(env.id);
-        self.frontiers.advance(env.id, &env.parents);
-        if env.id.lamport > self.max_lamport {
-            self.max_lamport = env.id.lamport;
-        }
-        self.ops.insert(env.id, env);
-        Ok(())
     }
 }
 
-fn encode_op_batch(ops: &[OpEnvelope]) -> Vec<u8> {
-    let mut encoder = Encoder::default();
-    encoder.array(2);
-    SchemaVersion.encode(&mut encoder);
-    encoder.array(ops.len() as u64);
-    for env in ops {
-        env.encode(&mut encoder);
+fn new_detached_like(src: &Container) -> Result<Container, CrdtError> {
+    match src {
+        Container::Text(_) => Ok(Container::Text(LoroText::new())),
+        Container::Map(_) => Ok(Container::Map(LoroMap::new())),
+        Container::List(_) => Ok(Container::List(LoroList::new())),
+        Container::MovableList(_) => Ok(Container::MovableList(LoroMovableList::new())),
+        Container::Tree(_) => Ok(Container::Tree(LoroTree::new())),
+        Container::Counter(_) => Ok(Container::Counter(LoroCounter::new())),
+        Container::Unknown(_) => Err(CrdtError::Encode(LoroEncodeError::UnknownContainer)),
     }
-    encoder.into_bytes()
 }
 
-fn decode_op_batch(bytes: &[u8]) -> Result<Vec<OpEnvelope>, CrdtError> {
-    let mut decoder = Decoder::new(bytes);
-    decoder.array(2)?;
-    SchemaVersion::decode(&mut decoder)?;
-    let count = usize::try_from(decoder.array_len()?).map_err(|_| DecodeError::IntegerOverflow)?;
-    if count > decoder.remaining_len() {
-        return Err(DecodeError::Truncated.into());
+fn copy_container(root_src: Container, root_dst: Container) -> Result<(), CrdtError> {
+    let mut worklist = vec![(root_src, root_dst)];
+    while let Some((src, dst)) = worklist.pop() {
+        match (src, dst) {
+            (Container::Text(s), Container::Text(d)) => copy_text(&s, &d)?,
+            (Container::Map(s), Container::Map(d)) => copy_map(&s, &d, &mut worklist)?,
+            (Container::List(s), Container::List(d)) => copy_list(&s, &d, &mut worklist)?,
+            (Container::MovableList(s), Container::MovableList(d)) => {
+                copy_movable_list(&s, &d, &mut worklist)?
+            }
+            (Container::Tree(s), Container::Tree(d)) => copy_tree(&s, &d, &mut worklist)?,
+            (Container::Counter(s), Container::Counter(d)) => {
+                let v = s.get_value();
+                if v != 0.0 {
+                    d.increment(v)?;
+                }
+            }
+            _ => return Err(CrdtError::Encode(LoroEncodeError::UnknownContainer)),
+        }
     }
-    let mut out = Vec::with_capacity(count);
-    for _ in 0..count {
-        out.push(OpEnvelope::decode(&mut decoder)?);
+    Ok(())
+}
+
+fn copy_text(src: &LoroText, dst: &LoroText) -> Result<(), CrdtError> {
+    let delta = src.to_delta();
+    if !delta.is_empty() {
+        dst.apply_delta(&delta)?;
     }
-    decoder.finish()?;
-    Ok(out)
+    Ok(())
+}
+
+fn copy_map(
+    src: &LoroMap,
+    dst: &LoroMap,
+    worklist: &mut Vec<(Container, Container)>,
+) -> Result<(), CrdtError> {
+    let mut keys: Vec<String> = src.keys().map(|k| k.to_string()).collect();
+    keys.sort();
+    let mut children = Vec::new();
+    for key in keys {
+        let Some(item) = src.get(&key) else {
+            continue;
+        };
+        match item {
+            ValueOrContainer::Value(v) => {
+                dst.insert(&key, v)?;
+            }
+            ValueOrContainer::Container(child) => {
+                let created = new_detached_like(&child)?;
+                let attached = dst.insert_container(&key, created)?;
+                children.push((child, attached));
+            }
+        }
+    }
+    for pair in children.into_iter().rev() {
+        worklist.push(pair);
+    }
+    Ok(())
+}
+
+fn copy_list(
+    src: &LoroList,
+    dst: &LoroList,
+    worklist: &mut Vec<(Container, Container)>,
+) -> Result<(), CrdtError> {
+    let mut children = Vec::new();
+    for i in 0..src.len() {
+        let Some(item) = src.get(i) else {
+            continue;
+        };
+        match item {
+            ValueOrContainer::Value(v) => {
+                dst.push(v)?;
+            }
+            ValueOrContainer::Container(child) => {
+                let created = new_detached_like(&child)?;
+                let attached = dst.push_container(created)?;
+                children.push((child, attached));
+            }
+        }
+    }
+    for pair in children.into_iter().rev() {
+        worklist.push(pair);
+    }
+    Ok(())
+}
+
+fn copy_movable_list(
+    src: &LoroMovableList,
+    dst: &LoroMovableList,
+    worklist: &mut Vec<(Container, Container)>,
+) -> Result<(), CrdtError> {
+    let mut children = Vec::new();
+    for i in 0..src.len() {
+        let Some(item) = src.get(i) else {
+            continue;
+        };
+        match item {
+            ValueOrContainer::Value(v) => {
+                dst.push(v)?;
+            }
+            ValueOrContainer::Container(child) => {
+                let created = new_detached_like(&child)?;
+                let attached = dst.push_container(created)?;
+                children.push((child, attached));
+            }
+        }
+    }
+    for pair in children.into_iter().rev() {
+        worklist.push(pair);
+    }
+    Ok(())
+}
+
+fn copy_tree(
+    src: &LoroTree,
+    dst: &LoroTree,
+    worklist: &mut Vec<(Container, Container)>,
+) -> Result<(), CrdtError> {
+    let use_fi = src.is_fractional_index_enabled();
+    if use_fi {
+        dst.enable_fractional_index(0);
+    }
+    let mut stack: Vec<(loro::TreeID, TreeParentId, usize)> = src
+        .roots()
+        .into_iter()
+        .enumerate()
+        .rev()
+        .map(|(idx, id)| (id, TreeParentId::Root, idx))
+        .collect();
+    let mut meta_pairs = Vec::new();
+    while let Some((src_id, dst_parent, idx)) = stack.pop() {
+        let dst_id = if use_fi {
+            dst.create_at(dst_parent, idx)?
+        } else {
+            dst.create(dst_parent)?
+        };
+        let src_meta = src.get_meta(src_id)?;
+        if !src_meta.is_empty() {
+            let dst_meta = dst.get_meta(dst_id)?;
+            meta_pairs.push((Container::Map(src_meta), Container::Map(dst_meta)));
+        }
+        if let Some(children) = src.children(src_id) {
+            let parent_for_children = TreeParentId::Node(dst_id);
+            for (c_idx, child_id) in children.into_iter().enumerate().rev() {
+                stack.push((child_id, parent_for_children, c_idx));
+            }
+        }
+    }
+    for pair in meta_pairs.into_iter().rev() {
+        worklist.push(pair);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use serde_json::json;
 
-    fn rep(byte: u8) -> ReplicaId {
-        ReplicaId::from_bytes([byte; 32])
-    }
+    use super::*;
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn permutation_convergence_across_all_delivery_orders() {
-        let mut base = CrdtDoc::new();
-        let r0 = rep(0x01);
-        base.edit_text_insert(r0, 0, "ab").unwrap();
-        base.list_insert(r0, 0, CrdtValue::Int(1)).unwrap();
-        let snap0 = base.export_snapshot();
+    fn permutation_convergence_and_out_of_order_delivery() {
+        let mut base = CrdtDoc::with_peer_id(1).unwrap();
+        base.edit_text_insert(0, "ab").unwrap();
+        base.list_insert(0, json!(1)).unwrap();
+        let snap0 = base.export_snapshot().unwrap();
 
-        // Three replicas apply concurrent edits against the same base.
         let mut d1 = CrdtDoc::from_snapshot(&snap0).unwrap();
+        d1.set_peer_id(11).unwrap();
         let mut d2 = CrdtDoc::from_snapshot(&snap0).unwrap();
+        d2.set_peer_id(22).unwrap();
         let mut d3 = CrdtDoc::from_snapshot(&snap0).unwrap();
+        d3.set_peer_id(33).unwrap();
 
         let delta1 = [
-            d1.edit_text_insert(rep(0x11), 1, "X").unwrap(),
-            d1.set_map(rep(0x11), "k", CrdtValue::Str("from-1".into()))
+            d1.edit_text_insert(1, "X").unwrap(),
+            d1.set_map("k", json!({"nested": "from-1", "count": 1}))
                 .unwrap(),
-            d1.list_insert(rep(0x11), 1, CrdtValue::Str("L1".into()))
-                .unwrap(),
+            d1.list_insert(1, json!("L1")).unwrap(),
         ];
         let delta2 = [
-            d2.edit_text_insert(rep(0x22), 1, "Y").unwrap(),
-            d2.edit_text_delete(rep(0x22), 0, 1).unwrap(), // deletes 'a'
-            d2.set_map(rep(0x22), "k", CrdtValue::Str("from-2".into()))
-                .unwrap(),
+            d2.edit_text_insert(1, "Y").unwrap(),
+            d2.edit_text_delete(0, 1).unwrap(),
+            d2.set_map("k", json!({"nested": "from-2"})).unwrap(),
         ];
         let delta3 = [
-            d3.edit_text_insert(rep(0x33), 2, "Z").unwrap(),
-            d3.list_insert(rep(0x33), 0, CrdtValue::Bool(true)).unwrap(),
+            d3.edit_text_insert(2, "Z").unwrap(),
+            d3.list_insert(0, json!(true)).unwrap(),
         ];
 
         let batches = [delta1.as_slice(), delta2.as_slice(), delta3.as_slice()];
@@ -609,134 +696,270 @@ mod tests {
             let mut peer = CrdtDoc::from_snapshot(&snap0).unwrap();
             for group in perm {
                 for bytes in batches[group] {
-                    peer.apply_update(bytes).unwrap();
+                    let st = peer.apply_update(bytes).unwrap();
+                    assert!(st.pending.is_none());
                 }
             }
-            assert_eq!(peer.pending_count(), 0);
-            final_states.push((peer.text(), peer.map().to_map(), peer.list()));
+            assert!(!peer.has_pending_updates().unwrap());
+            final_states.push((peer.text(), peer.map_json(), peer.list_json()));
         }
         for window in final_states.windows(2) {
             assert_eq!(window[0], window[1]);
         }
-        // Reverse-order chunks within a replica also converge once ancestor arrives.
+
+        // Reverse-order chunks within a peer also converge once ancestor arrives.
         let mut out_of_order = CrdtDoc::from_snapshot(&snap0).unwrap();
         let mut alice = CrdtDoc::from_snapshot(&snap0).unwrap();
-        let first = alice.edit_text_insert(rep(0x44), 2, "M").unwrap();
-        let second = alice.edit_text_insert(rep(0x44), 3, "N").unwrap();
-        out_of_order.apply_update(&second).unwrap();
-        assert_eq!(out_of_order.pending_count(), 1);
-        out_of_order.apply_update(&first).unwrap();
-        assert_eq!(out_of_order.pending_count(), 0);
+        alice.set_peer_id(44).unwrap();
+        let first = alice.edit_text_insert(2, "M").unwrap();
+        let second = alice.edit_text_insert(3, "N").unwrap();
+        let status_pending = out_of_order.apply_update(&second).unwrap();
+        assert!(status_pending.pending.is_some());
+        assert!(out_of_order.has_pending_updates().unwrap());
+        let status_done = out_of_order.apply_update(&first).unwrap();
+        assert!(status_done.pending.is_none());
+        assert!(!out_of_order.has_pending_updates().unwrap());
         assert_eq!(out_of_order.text(), alice.text());
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn shallow_snapshot_strips_all_deleted_content_and_history() {
-        let mut doc = CrdtDoc::new();
-        let author = rep(0xaa);
-        doc.edit_text_insert(author, 0, "public SECRET_TOKEN end")
+    fn clean_snapshot_strips_deleted_content_history_and_peer_ids_even_after_concurrent_merges() {
+        let mut doc_a = CrdtDoc::with_peer_id(0xDEAD_BEEF_CAFE_0001).unwrap();
+        doc_a
+            .edit_text_insert(0, "public SECRET_TOKEN end")
             .unwrap();
-        doc.edit_text_delete(author, 7, 13).unwrap();
-        doc.set_map(author, "leak_key", CrdtValue::Str("TOP_SECRET".into()))
-            .unwrap();
-        doc.delete_map(author, "leak_key").unwrap();
-        doc.list_insert(author, 0, CrdtValue::Str("HIDDEN_ITEM".into()))
-            .unwrap();
-        doc.list_delete(author, 0, 1).unwrap();
-        doc.set_map(author, "visible", CrdtValue::Str("safe".into()))
-            .unwrap();
-        assert_eq!(doc.text(), "public end");
+        doc_a.edit_text_delete(7, 13).unwrap();
+        doc_a.set_map("leak_key", json!("TOP_SECRET")).unwrap();
+        doc_a.delete_map("leak_key").unwrap();
+        doc_a.list_insert(0, json!("HIDDEN_ITEM")).unwrap();
+        doc_a.list_delete(0, 1).unwrap();
 
-        let fresh = rep(0xbb);
-        let shallow_bytes = doc.export_shallow_snapshot(fresh).unwrap();
-        for leaked in [b"SECRET_TOKEN".as_slice(), b"TOP_SECRET", b"HIDDEN_ITEM"] {
+        // Concurrent peer with multi-head frontiers & rich-text/tree content.
+        let mut doc_b = CrdtDoc::with_peer_id(0xDEAD_BEEF_CAFE_0002).unwrap();
+        doc_b.set_map("visible", json!("safe")).unwrap();
+        let secret_tree = doc_b.inner().get_tree("outline");
+        let n_keep = secret_tree.create(None).unwrap();
+        secret_tree
+            .get_meta(n_keep)
+            .unwrap()
+            .insert("label", "keep-node")
+            .unwrap();
+        let n_drop = secret_tree.create(None).unwrap();
+        secret_tree
+            .get_meta(n_drop)
+            .unwrap()
+            .insert("secret_meta", "SECRET_TREE_NODE")
+            .unwrap();
+        secret_tree.delete(n_drop).unwrap();
+        doc_b.inner().commit();
+
+        doc_a.merge(&doc_b).unwrap();
+        assert_eq!(doc_a.text(), "public end");
+
+        let clean_bytes = doc_a.export_clean_snapshot().unwrap();
+        for leaked in [
+            b"SECRET_TOKEN".as_slice(),
+            b"TOP_SECRET",
+            b"leak_key",
+            b"HIDDEN_ITEM",
+            b"SECRET_TREE_NODE",
+            b"secret_meta",
+        ] {
             assert!(
-                !shallow_bytes.windows(leaked.len()).any(|w| w == leaked),
-                "shallow snapshot leaked deleted plaintext"
+                !clean_bytes.windows(leaked.len()).any(|w| w == leaked),
+                "clean snapshot leaked deleted plaintext/key"
             );
         }
-        assert!(
-            !shallow_bytes.windows(32).any(|w| w == author.as_bytes()),
-            "shallow snapshot leaked prior author replica id"
-        );
-        let restored = CrdtDoc::from_snapshot(&shallow_bytes).unwrap();
+
+        let restored = CrdtDoc::from_snapshot(&clean_bytes).unwrap();
         assert_eq!(restored.text(), "public end");
-        assert_eq!(restored.map().get("leak_key"), None);
+        assert_eq!(restored.map_json().get("leak_key"), None);
+        assert_eq!(restored.map_json().get("visible"), Some(&json!("safe")));
+        assert!(restored.list_json().is_empty());
+
+        let restored_vv = restored.version_vector();
+        assert_eq!(restored_vv.get(&0xDEAD_BEEF_CAFE_0001), None);
+        assert_eq!(restored_vv.get(&0xDEAD_BEEF_CAFE_0002), None);
+
+        let restored_tree = restored.inner().get_tree("outline");
+        let roots = restored_tree.roots();
+        assert_eq!(roots.len(), 1);
         assert_eq!(
-            restored.map().get("visible"),
-            Some(&CrdtValue::Str("safe".into()))
+            restored_tree
+                .get_meta(roots[0])
+                .unwrap()
+                .get("label")
+                .unwrap()
+                .into_value()
+                .unwrap()
+                .into_string()
+                .unwrap()
+                .as_str(),
+            "keep-node"
         );
-        assert!(restored.list().is_empty());
-        assert_eq!(restored.op_count(), "public end".chars().count() + 1);
     }
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
-    fn corrupt_and_non_canonical_updates_isolate_faults_without_mutating_doc() {
-        let mut doc = CrdtDoc::new();
-        doc.edit_text_insert(rep(0x01), 0, "ok").unwrap();
-        let before = doc.clone();
+    fn loro_native_shallow_snapshot_compacts_history_and_merges_future_edits() {
+        let mut doc = CrdtDoc::with_peer_id(77).unwrap();
+        doc.edit_text_insert(0, "OLD_SECRET hello").unwrap();
+        doc.edit_text_delete(0, 11).unwrap();
+        assert_eq!(doc.text(), "hello");
 
-        let snap = doc.export_snapshot();
-        // Truncations
-        for end in 0..snap.len() {
-            assert!(doc.apply_update(&snap[..end]).is_err());
-            assert_eq!(doc, before);
-        }
-        // Trailing bytes
-        let mut trailing = snap.clone();
-        trailing.push(0);
-        assert!(doc.apply_update(&trailing).is_err());
-        assert_eq!(doc, before);
-        // Wrong SchemaVersion (2)
-        let mut wrong_schema = snap.clone();
-        wrong_schema[1] = 2;
-        assert!(doc.apply_update(&wrong_schema).is_err());
-        assert_eq!(doc, before);
-        // Declared oversized op array count
+        let cutoff = doc.frontiers();
+        let shallow = doc.export_shallow_snapshot(&cutoff).unwrap();
         assert!(
-            doc.apply_update(&[0x82, 0x01, 0x9a, 0x7f, 0xff, 0xff, 0xff])
-                .is_err()
+            !shallow
+                .windows(b"OLD_SECRET".len())
+                .any(|w| w == b"OLD_SECRET")
         );
-        assert_eq!(doc, before);
-        // Invalid causal lamport ordering (parent lamport >= child lamport)
-        let p = OpId {
-            lamport: 5,
-            replica: rep(0x02),
-            seq: 1,
-        };
-        let bad_causal = OpEnvelope {
-            id: OpId {
-                lamport: 5,
-                replica: rep(0x02),
-                seq: 2,
-            },
-            parents: BTreeSet::from([p]),
-            op: CrdtOp::MapSet {
-                key: "x".into(),
-                value: Some(CrdtValue::Int(1)),
-            },
-        };
-        assert_eq!(
-            doc.apply_update(&encode_op_batch(&[bad_causal])),
-            Err(CrdtError::InvalidCausalOrder)
+
+        let mut peer = CrdtDoc::from_snapshot(&shallow).unwrap();
+        peer.set_peer_id(88).unwrap();
+        assert!(peer.is_shallow());
+        assert_eq!(peer.text(), "hello");
+
+        let next_delta = doc.edit_text_insert(5, " world").unwrap();
+        peer.apply_update(&next_delta).unwrap();
+        assert_eq!(peer.text(), "hello world");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn corrupt_truncated_trailing_and_conflicting_updates_isolate_faults_without_mutating_doc() {
+        let mut doc = CrdtDoc::with_peer_id(5).unwrap();
+        doc.edit_text_insert(0, "ok").unwrap();
+        let snap_before = doc.export_snapshot().unwrap();
+        let text_before = doc.text();
+        let vv_before = doc.version_vector();
+
+        assert!(doc.apply_update(&[]).is_err());
+        for end in 0..snap_before.len() {
+            assert!(doc.apply_update(&snap_before[..end]).is_err());
+            assert_eq!(doc.text(), text_before);
+            assert_eq!(doc.version_vector(), vv_before);
+        }
+
+        let mut bad_magic = snap_before.clone();
+        bad_magic[0] ^= 0xff;
+        assert!(doc.apply_update(&bad_magic).is_err());
+        assert_eq!(doc.version_vector(), vv_before);
+
+        // Trailing garbage after Loro snapshot must also fail cleanly.
+        let mut trailing = snap_before.clone();
+        trailing.push(0x42);
+        let trailing_res = doc.apply_update(&trailing);
+        assert!(trailing_res.is_err());
+        assert_eq!(doc.version_vector(), vv_before);
+
+        // Conflicting op id reused by same peer ID must reject with UsedOpID without mutation.
+        let mut evil = CrdtDoc::with_peer_id(5).unwrap();
+        evil.edit_text_insert(0, "evil").unwrap();
+        let evil_update = evil.export_snapshot().unwrap();
+        let err = doc.apply_update(&evil_update).unwrap_err();
+        assert!(
+            matches!(err, CrdtError::Loro(LoroError::UsedOpID { .. })),
+            "expected UsedOpID, got {err:?}"
         );
-        assert_eq!(doc, before);
-        // Conflicting duplicate op id against existing applied op
-        let first_id = doc.ops.keys().next().copied().unwrap();
-        let conflict = OpEnvelope {
-            id: first_id,
-            parents: BTreeSet::new(),
-            op: CrdtOp::MapSet {
-                key: "evil".into(),
-                value: Some(CrdtValue::Bool(true)),
+        assert_eq!(doc.text(), text_before);
+        assert_eq!(doc.version_vector(), vv_before);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn rich_text_nested_containers_and_movable_list_via_inner_loro() {
+        let doc = CrdtDoc::with_peer_id(101).unwrap();
+        let inner = doc.inner();
+        let mut styles = loro::StyleConfigMap::new();
+        styles.insert(
+            "bold".into(),
+            StyleConfig {
+                expand: ExpandType::After,
             },
-        };
-        assert_eq!(
-            doc.apply_update(&encode_op_batch(&[conflict])),
-            Err(CrdtError::ConflictingOp(first_id))
         );
-        assert_eq!(doc, before);
+        inner.config_text_style(styles);
+
+        let rt = inner.get_text("article");
+        rt.insert(0, "Hello Loro").unwrap();
+        rt.mark(0..5, "bold", true).unwrap();
+
+        let board = inner.get_map("board");
+        let card = board.insert_container("card-1", LoroMap::new()).unwrap();
+        card.insert("title", "Drag me").unwrap();
+        let checklist = card
+            .insert_container("items", LoroMovableList::new())
+            .unwrap();
+        checklist.push("one").unwrap();
+        checklist.push("two").unwrap();
+        checklist.mov(1, 0).unwrap();
+
+        let score = inner.get_counter("score");
+        score.increment(42.0).unwrap();
+        inner.commit();
+
+        let snap = doc.export_snapshot().unwrap();
+        let restored = CrdtDoc::from_snapshot(&snap).unwrap();
+        assert_eq!(restored.deep_value_json(), doc.deep_value_json());
+
+        let clean = doc.export_clean_snapshot().unwrap();
+        let clean_doc = CrdtDoc::from_snapshot(&clean).unwrap();
+        assert_eq!(clean_doc.deep_value_json(), doc.deep_value_json());
+        let clean_delta = clean_doc.inner().get_text("article").to_delta();
+        assert_eq!(clean_delta.len(), 2);
+        match &clean_delta[0] {
+            loro::TextDelta::Insert { insert, attributes } => {
+                assert_eq!(insert, "Hello");
+                assert_eq!(attributes.as_ref().unwrap().get("bold"), Some(&true.into()));
+            }
+            other => panic!("unexpected delta {other:?}"),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn deeply_nested_json_and_containers_roundtrip_without_stack_overflow() {
+        const DEPTH: usize = 500;
+
+        // 1. 500-level nested JSON (alternating objects and arrays) via iterative json_to_loro_value.
+        let mut nested_json = json!("leaf");
+        for level in (0..DEPTH).rev() {
+            if level % 2 == 0 {
+                let mut obj = JsonMap::new();
+                obj.insert(format!("k{level}"), nested_json);
+                nested_json = JsonValue::Object(obj);
+            } else {
+                nested_json = JsonValue::Array(vec![nested_json]);
+            }
+        }
+        let mut json_doc = CrdtDoc::with_peer_id(201).unwrap();
+        json_doc.set_map("deep_json", nested_json.clone()).unwrap();
+        assert_eq!(json_doc.map_json().get("deep_json"), Some(&nested_json));
+
+        // 2. 500-level nested LoroMap containers copied iteratively by export_clean_snapshot.
+        let container_doc = CrdtDoc::with_peer_id(202).unwrap();
+        let mut cursor = container_doc.inner().get_map("deep_map");
+        for level in 0..DEPTH {
+            cursor = cursor
+                .insert_container(&format!("m{level}"), LoroMap::new())
+                .unwrap();
+        }
+        cursor.insert("leaf", "ok").unwrap();
+        container_doc.inner().commit();
+
+        let clean = container_doc.export_clean_snapshot().unwrap();
+        let clean_doc = CrdtDoc::from_snapshot(&clean).unwrap();
+        let mut check = clean_doc.inner().get_map("deep_map");
+        for level in 0..DEPTH {
+            match check.get(&format!("m{level}")) {
+                Some(ValueOrContainer::Container(Container::Map(next))) => check = next,
+                other => panic!("missing nested map at depth {level}: {other:?}"),
+            }
+        }
+        match check.get("leaf") {
+            Some(ValueOrContainer::Value(LoroValue::String(s))) => assert_eq!(&*s, "ok"),
+            other => panic!("unexpected leaf value: {other:?}"),
+        }
     }
 }

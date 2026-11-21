@@ -9,7 +9,9 @@ pub use cursor::{
 
 pub mod actor;
 pub mod entropy;
+mod gossip;
 mod sync;
 
 pub use actor::{RuntimeConfig, RuntimeError, RuntimeHandle, SyncPolicy};
 pub use entropy::OsEntropy;
+pub use sync::{DomainSyncPhase, DomainSyncProgress};

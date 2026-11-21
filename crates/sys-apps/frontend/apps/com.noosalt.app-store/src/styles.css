@@ -1,0 +1,114 @@
+body {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--ns-surface);
+  color: var(--ns-ink);
+}
+#app {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.bar-title {
+  flex: 1;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ns-ink);
+}
+.scroll-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+.section-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.group-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ns-muted);
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  gap: 12px;
+}
+.pkg-card {
+  background: var(--ns-surface-low);
+  border: 1px solid var(--ns-border);
+  border-radius: var(--ns-radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pkg-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.pkg-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  flex: 1;
+}
+.pkg-title-col {
+  min-width: 0;
+  flex: 1;
+}
+.pkg-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ns-ink);
+}
+.pkg-id {
+  font-size: 11.5px;
+  color: var(--ns-muted);
+}
+.pkg-desc {
+  font-size: 13px;
+  color: var(--ns-muted);
+  line-height: 1.45;
+}
+.pkg-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.pkg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 4px;
+}
+.pref-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  background: var(--ns-surface-low);
+  border: 1px solid var(--ns-border);
+  border-radius: var(--ns-radius-md);
+}
+.pref-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.hidden { display: none !important; }

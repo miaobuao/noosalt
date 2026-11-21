@@ -400,6 +400,9 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         DomainChange::RotateSecret {
             distribution: Box::new(distribution()),
         },
+        DomainChange::RevokeGrant {
+            grant_id: InvitationId::from_bytes([29; 32]),
+        },
     ] {
         roundtrip(record(change));
     }

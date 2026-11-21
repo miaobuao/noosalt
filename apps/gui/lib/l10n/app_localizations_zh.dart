@@ -125,13 +125,13 @@ class AppLocalizationsZh extends AppLocalizations {
   String get recoveryCardTitle => '备份身份恢复卡';
 
   @override
-  String get recoveryCardBody => '请立即妥善保存身份恢复卡。该恢复卡仅在创建时显示一次，遗失后将无法再次导出。';
+  String get recoveryCardBody => '请立即妥善保存密码加密后的恢复卡片。恢复身份时需要同时提供此恢复卡片与你设置的恢复密码。';
 
   @override
   String get recoveryCardUserId => '身份标识';
 
   @override
-  String get recoveryCardExportRequired => '创建身份前，请先保存恢复卡文件或复制恢复密钥。';
+  String get recoveryCardExportRequired => '创建身份前，请先保存恢复卡片文件或复制恢复密文。';
 
   @override
   String get recoveryCardSaveInsideDataDir => '请选择工作区数据目录以外的位置保存恢复卡。';
@@ -143,7 +143,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get saveRecoveryFile => '保存恢复卡文件';
 
   @override
-  String get copyRecoveryHex => '复制密钥';
+  String get copyRecoveryText => '复制恢复密文';
 
   @override
   String get recoverySavedConfirm => '我已妥善保存';
@@ -383,6 +383,12 @@ class AppLocalizationsZh extends AppLocalizations {
   String get errConflict => '检测到并发冲突，请刷新后重试。';
 
   @override
+  String get errWrongPassword => '恢复密码不正确。';
+
+  @override
+  String get errUnsupportedCardType => '当前版本不支持该恢复卡片类型。';
+
+  @override
   String get errInternal => '工作区发生内部错误。';
 
   @override
@@ -425,11 +431,10 @@ class AppLocalizationsZh extends AppLocalizations {
   String get updatePackageTitle => '更新应用';
 
   @override
-  String get installPackageSubtitle =>
-      '安装前请核对应用请求的目录、权限与文件关联能力，系统将在本地生成只读固定快照。';
+  String get installPackageSubtitle => '安装前请核对应用可访问的空间目录与功能权限。';
 
   @override
-  String get updatePackageSubtitle => '空间中的应用源码已变更，请在更新本地快照前核对新哈希与权限。';
+  String get updatePackageSubtitle => '空间中的此应用已有新版本，请核对权限变更后更新。';
 
   @override
   String get installPackageAction => '安装';
@@ -533,7 +538,7 @@ class AppLocalizationsZh extends AppLocalizations {
   String get grantMountTitle => '授予目录访问权限';
 
   @override
-  String get grantMountBody => '允许此运行中的应用进程挂载当前空间的指定目录？';
+  String get grantMountBody => '允许正在运行的应用访问当前空间中的指定目录？';
 
   @override
   String get mountPointLabel => '挂载路径';
@@ -588,7 +593,58 @@ class AppLocalizationsZh extends AppLocalizations {
   String get appNameTextEditor => '文本编辑器';
 
   @override
+  String get appNameMembers => '成员';
+
+  @override
   String get appNameAppStore => '应用商店';
+
+  @override
+  String get capMembersRead => '查看空间成员与角色';
+
+  @override
+  String get capMembersManage => '发起空间邀请与成员变更请求';
+
+  @override
+  String get confirmInviteTitle => '确认生成空间邀请';
+
+  @override
+  String get confirmInviteSubtitle => '签发一次性空间邀请码前，请核对以下权限范围。';
+
+  @override
+  String get inviteSpaceLabel => '空间';
+
+  @override
+  String get inviteRoleLabel => '授予角色';
+
+  @override
+  String get inviteRecipientLabel => '领取限制';
+
+  @override
+  String get inviteRecipientAnyone => '持有邀请码的任意用户';
+
+  @override
+  String get inviteHistoryLabel => '历史访问';
+
+  @override
+  String get inviteHistoryIncluded => '包含已有文件与历史版本';
+
+  @override
+  String get inviteSecretNotice => '请直接在此复制一次性邀请码，该密钥不会暴露给沙箱应用。';
+
+  @override
+  String get done => '完成';
+
+  @override
+  String get searchMembersPlaceholder => '搜索成员…';
+
+  @override
+  String get openInSafeMode => '安全模式（内置桌面）';
+
+  @override
+  String get exitSafeMode => '退出安全模式';
+
+  @override
+  String get safeModeBanner => '安全模式 · 正在运行系统内置应用';
 
   @override
   String get openWithAction => '打开方式…';
@@ -628,4 +684,483 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get closeTabTooltip => '关闭窗口';
+
+  @override
+  String get setRecoveryPasswordTitle => '设置恢复密码';
+
+  @override
+  String get setRecoveryPasswordBody =>
+      '为恢复卡片设置加密密码。该密码不会保存在本地设备，请妥善记忆或存入密码管理器。';
+
+  @override
+  String get recoveryPasswordLabel => '恢复密码';
+
+  @override
+  String get recoveryPasswordConfirmLabel => '确认恢复密码';
+
+  @override
+  String get recoveryPasswordMinHint => '至少 8 位字符';
+
+  @override
+  String get recoveryPasswordMismatch => '两次输入的密码不一致';
+
+  @override
+  String get recoveryHintLabel => '密码提示（可选）';
+
+  @override
+  String get recoveryHintHelper => '提示语将以明文保存在卡片头部，切勿写入密码本身。';
+
+  @override
+  String recoveryHintDisplay(String hint) {
+    return '密码提示：$hint';
+  }
+
+  @override
+  String get generateEncryptedCard => '生成加密恢复卡';
+
+  @override
+  String get generatingEncryptedCard => '正在加密生成…';
+
+  @override
+  String get recoverIdentity => '恢复身份';
+
+  @override
+  String get chooseRecoveryCardFile => '选择卡片文件';
+
+  @override
+  String get pasteRecoveryCardText => '或粘贴加密恢复密文（noosalt-recovery-v1:...）';
+
+  @override
+  String recoveryCardLoaded(String name) {
+    return '已载入卡片：$name';
+  }
+
+  @override
+  String get recoveryAssistCodeLabel => '辅助恢复连接码';
+
+  @override
+  String get pasteRecoveryAssistBundle => '粘贴已在线设备生成的辅助恢复连接码';
+
+  @override
+  String get recoveryAssistHint => '请在另一台已登录设备的「设备与配对」中获取辅助恢复连接码。';
+
+  @override
+  String get recoverIdentityAction => '验证并恢复';
+
+  @override
+  String get recoveringIdentity => '正在验证并恢复…';
+
+  @override
+  String get devicesAndPairing => '设备与配对';
+
+  @override
+  String devicesAndPairingWithCount(int count) {
+    return '设备与配对 ($count)';
+  }
+
+  @override
+  String get pairingTab => '配对';
+
+  @override
+  String get devicesTab => '设备';
+
+  @override
+  String get recoveryAssistSectionTitle => '辅助恢复连接码';
+
+  @override
+  String get recoveryAssistSectionBody => '生成连接码，帮助新设备配合加密恢复卡找回此身份与空间。';
+
+  @override
+  String get copyRecoveryAssistCode => '生成并复制辅助恢复码';
+
+  @override
+  String get thisDeviceBadge => '当前设备';
+
+  @override
+  String get managementHostBadge => '管理节点';
+
+  @override
+  String get retiredBadge => '已停用';
+
+  @override
+  String get handoverManagementAction => '设为此设备管理';
+
+  @override
+  String get handoverManagementTitle => '确认接管身份管理权？';
+
+  @override
+  String get handoverManagementBody => '当前设备将成为身份控制链的管理主机，用于审批后续成员与设备变更。';
+
+  @override
+  String get handoverQueuedNotice => '接管请求已加入队列，将在同步当前管理节点后生效。';
+
+  @override
+  String get retireDeviceAction => '移除设备';
+
+  @override
+  String get retireDeviceTitle => '确认移除该设备？';
+
+  @override
+  String get retireDeviceBody => '移除后该设备将永久失去此身份与所有空间的访问权限。';
+
+  @override
+  String get deviceRetirementQueuedNotice => '移除请求已加入队列，将在同步后生效。';
+
+  @override
+  String get noDevices => '暂无设备记录';
+
+  @override
+  String get joiningSpaceTitle => '正在加入空间…';
+
+  @override
+  String get joiningSpaceWaitingHost => '等待管理节点确认…';
+
+  @override
+  String get joiningSpaceSyncing => '正在同步空间数据…';
+
+  @override
+  String get technicalDetails => '技术详情';
+
+  @override
+  String get advancedOptions => '高级选项';
+
+  @override
+  String get allSpaceFiles => '当前空间全部文件';
+
+  @override
+  String spaceFolderPath(String path) {
+    return '文件夹：$path';
+  }
+
+  @override
+  String get expandSidebar => '展开侧边栏';
+
+  @override
+  String get collapseSidebar => '收起侧边栏';
+
+  @override
+  String get myIdentityTitle => '我的身份';
+
+  @override
+  String get joiningSpaceApplying => '申请中…';
+
+  @override
+  String get joiningSpaceCancelTooltip => '取消申请';
+
+  @override
+  String get joiningSpaceProgressMeta => '正在同步目录';
+
+  @override
+  String get joiningSpaceProgressBodies => '正在同步文件';
+
+  @override
+  String get inviteAudienceLabel => '邀请方式';
+
+  @override
+  String get inviteAudienceOpen => '开放邀请';
+
+  @override
+  String get inviteAudienceTargeted => '指定成员';
+
+  @override
+  String get inviteMaxUsesLabel => '使用次数';
+
+  @override
+  String get inviteMaxUsesSingle => '单次';
+
+  @override
+  String get inviteMaxUsesUnlimited => '不限次数';
+
+  @override
+  String get inviteMaxUsesCustom => '自定义';
+
+  @override
+  String get inviteMaxUsesInputHint => '次数';
+
+  @override
+  String inviteMaxUsesCount(int count) {
+    return '最多 $count 次';
+  }
+
+  @override
+  String get inviteExpiryLabel => '有效期';
+
+  @override
+  String get inviteExpiryNever => '永不过期';
+
+  @override
+  String get inviteExpiry1h => '1 小时';
+
+  @override
+  String get inviteExpiry24h => '24 小时';
+
+  @override
+  String get inviteExpiry7d => '7 天';
+
+  @override
+  String get inviteExpiryCustom => '自定义';
+
+  @override
+  String get inviteExpiryDurationHint => '时长';
+
+  @override
+  String get inviteExpiryUnitMinutes => '分钟';
+
+  @override
+  String get inviteExpiryUnitHours => '小时';
+
+  @override
+  String get inviteExpiryUnitDays => '天';
+
+  @override
+  String inviteExpiryAt(String timestamp) {
+    return '至 $timestamp';
+  }
+
+  @override
+  String get activeInvitesTitle => '已签发邀请';
+
+  @override
+  String get noActiveInvites => '暂无已签发邀请。';
+
+  @override
+  String get revokeInviteAction => '撤销';
+
+  @override
+  String get grantStatusActive => '有效';
+
+  @override
+  String get grantStatusRevoked => '已撤销';
+
+  @override
+  String get grantStatusExpired => '已过期';
+
+  @override
+  String get grantStatusExhausted => '已耗尽';
+
+  @override
+  String grantUsesSummary(int uses, int limit) {
+    return '$uses / $limit 次';
+  }
+
+  @override
+  String grantUsesUnlimitedSummary(int uses) {
+    return '已用 $uses 次';
+  }
+
+  @override
+  String get errDuplicateAccount => '该身份已添加到此设备上的其他账号。';
+
+  @override
+  String get accountsTitle => '账号';
+
+  @override
+  String get switchAccount => '切换账号';
+
+  @override
+  String get addAccount => '添加账号';
+
+  @override
+  String get renameAccount => '重命名账号';
+
+  @override
+  String get accountAliasPlaceholder => '账号备注名称（可选）';
+
+  @override
+  String get removeAccount => '移除本地账号';
+
+  @override
+  String get removeAccountTitle => '永久移除此本地账号？';
+
+  @override
+  String get removeAccountBody =>
+      'Noosalt 是去中心化应用，没有云端服务器副本。移除该账号将永久删除其本地存储、身份密钥及该设备上已缓存的同步数据。';
+
+  @override
+  String get removeAccountSoleDeviceWarning =>
+      '警告：这是该身份唯一未停用的设备。移除后，除非使用恢复卡或离线助记词，否则无法再访问此身份及所属空间。';
+
+  @override
+  String get removeAccountManagementHostWarning =>
+      '提示：该设备当前是此身份的管理主机。如有其他关联设备，请先确认是否已转移管理权或持有有效恢复材料。';
+
+  @override
+  String get activeAccountBadge => '当前';
+
+  @override
+  String get newAccountSlot => '待初始化账号';
+
+  @override
+  String get pairingInProgress => '设备配对中';
+
+  @override
+  String get duplicateIdentityNotice => '该身份已在本设备上使用';
+
+  @override
+  String get switchToExistingAccount => '切换到该账号';
+
+  @override
+  String get accountBusyNotice => '该账号已在另一个窗口中打开。';
+
+  @override
+  String get copyIdentityId => '复制身份 ID';
+
+  @override
+  String get backToAccounts => '返回账号列表';
+
+  @override
+  String get appNameTerminal => '终端';
+
+  @override
+  String get capBindingsManage => '管理默认契约与文件打开绑定';
+
+  @override
+  String get capRealtime => '使用实时协作通道';
+
+  @override
+  String get errReadOnly => '该位置为只读，无法写入。';
+
+  @override
+  String get errNotADirectory => '目标路径不是目录。';
+
+  @override
+  String get errIsADirectory => '目标路径是目录。';
+
+  @override
+  String get errSessionInvalidated => '应用会话已关闭或失效。';
+
+  @override
+  String get errCancelled => '操作已取消。';
+
+  @override
+  String get errUnsupported => '当前环境暂不支持此操作。';
+
+  @override
+  String get bindingKindContract => '接口契约';
+
+  @override
+  String get bindingKindExtension => '扩展名';
+
+  @override
+  String get bindingKindMime => '类型';
+
+  @override
+  String get bindingKindMimeFamily => '类型大类';
+
+  @override
+  String get useAsDesktopAction => '设为默认桌面';
+
+  @override
+  String get activeDesktopBadge => '当前桌面';
+
+  @override
+  String get resetDesktopAction => '还原默认桌面';
+
+  @override
+  String get terminalPromptPlaceholder => '输入终端命令…';
+
+  @override
+  String get terminalRunAction => '执行';
+
+  @override
+  String get terminalRestartAction => '重启会话';
+
+  @override
+  String get terminalConnecting => '正在启动终端会话…';
+
+  @override
+  String terminalExited(String code) {
+    return '会话已结束（退出码 $code）';
+  }
+
+  @override
+  String get setSpaceIcon => '设置空间图标';
+
+  @override
+  String get resetSpaceIcon => '恢复默认图标';
+
+  @override
+  String get spaceActions => '空间操作';
+
+  @override
+  String get settingsTitle => '设置';
+
+  @override
+  String get settingsAccountSection => '账号';
+
+  @override
+  String get settingsAppearanceSection => '外观与语言';
+
+  @override
+  String get settingsStorageSection => '存储与关于';
+
+  @override
+  String get themeLabel => '主题';
+
+  @override
+  String get themeSystem => '跟随系统';
+
+  @override
+  String get themeLight => '浅色';
+
+  @override
+  String get themeDark => '深色';
+
+  @override
+  String get languageLabel => '语言';
+
+  @override
+  String get languageSystem => '跟随系统';
+
+  @override
+  String get languageEnglish => 'English';
+
+  @override
+  String get languageChinese => '简体中文';
+
+  @override
+  String get unnamedAccount => '未命名账号';
+
+  @override
+  String get accountProfileLabel => '账号资料';
+
+  @override
+  String get identityIdLabel => '身份 ID';
+
+  @override
+  String localAccountsCount(int count) {
+    return '$count 个本地账号';
+  }
+
+  @override
+  String get workspaceStorageLabel => '数据目录';
+
+  @override
+  String get nodeEndpointLabel => '节点端点';
+
+  @override
+  String get listeningAddressesLabel => '监听地址';
+
+  @override
+  String get dangerZoneLabel => '危险操作';
+
+  @override
+  String get aboutClientSummary => '去中心化端到端加密协作空间';
+
+  @override
+  String devicesCountSummary(int count) {
+    return '$count 台设备';
+  }
+
+  @override
+  String get appNameDesktop => '桌面';
+
+  @override
+  String get defaultUntitledFileName => '未命名.txt';
+
+  @override
+  String get recoveryCardFileTypeLabel => 'Noosalt 恢复卡';
+
+  @override
+  String get serviceTriggerManual => '手动';
 }

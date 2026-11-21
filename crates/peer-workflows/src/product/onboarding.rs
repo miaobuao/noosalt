@@ -1,24 +1,33 @@
-use protocol_crypto::EntropySource;
+use protocol_crypto::{EntropySource, ManagementSigningKey};
 use protocol_types::control::ControlScope;
 use protocol_types::{
     AccessDomainId, CanonicalSet, DeviceId, DomainControlId, EndpointId, IdentityProfileId,
     IntentNonce, InvitationId, OperationId, PairingCeremonyId, ProtocolProfileId, SpaceId,
     UserControlId, UserId,
 };
-use replica_kernel::Subject;
-use replica_kernel::authority::Role;
+use replica_kernel::authority::{DomainProposal, Role};
 use replica_kernel::identity::DeviceChanges;
 use replica_kernel::replication::{
     DomainInvitationV1, InvitationClaimResponse, PairingOfferV1, PairingPollResponse,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
+use replica_kernel::{Appointment, ControlRecord, GrantAudience, RuleError, Subject};
 
 use super::{Host, ProductError};
 use crate::{
-    ApproverPairingStatus, ClaimerInvitationStatus, EnrolleePairingOutcome, EnrolleePairingPhase,
-    EnrolleePairingStatus, InviterInvitationStatus, KeyHostInteraction, OutboxExecution,
-    OutboxStatus, StoreKeyHost,
+    ApproverPairingStatus, ClaimerInvitationRecord, ClaimerInvitationStatus, DomainGrantSummary,
+    EnrolleePairingOutcome, EnrolleePairingPhase, EnrolleePairingStatus, InviterInvitationStatus,
+    KeyHostInteraction, OutboxExecution, OutboxStatus, StoreKeyHost,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceSummary {
+    pub device: DeviceId,
+    pub endpoint: EndpointId,
+    pub is_local: bool,
+    pub is_management_host: bool,
+    pub is_retired: bool,
+}
 
 impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     pub fn create_pairing_offer(
@@ -159,7 +168,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         space: SpaceId,
         role: Role,
         include_history: bool,
-        expected_user: Option<UserId>,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<u64>,
         endpoint: EndpointId,
         entropy: &mut impl EntropySource,
     ) -> Result<DomainInvitationV1, ProductError> {
@@ -171,7 +181,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 Some(space),
                 role,
                 include_history,
-                expected_user,
+                audience,
+                expires_at_unix_secs,
                 endpoint,
                 entropy,
             )?)
@@ -185,7 +196,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         domain: AccessDomainId,
         role: Role,
         include_history: bool,
-        expected_user: Option<UserId>,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<u64>,
         endpoint: EndpointId,
         entropy: &mut impl EntropySource,
     ) -> Result<DomainInvitationV1, ProductError> {
@@ -197,20 +209,33 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 None,
                 role,
                 include_history,
-                expected_user,
+                audience,
+                expires_at_unix_secs,
                 endpoint,
                 entropy,
             )?)
         })
     }
 
-    pub fn revoke_invitation(
+    pub fn revoke_domain_grant(
         &mut self,
-        invitation: InvitationId,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+        nonce: IntentNonce,
         entropy: &mut impl EntropySource,
-    ) -> Result<InviterInvitationStatus, ProductError> {
+    ) -> Result<OutboxExecution<ControlRecord<DomainProposal>>, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
-            Ok(session.revoke_domain_invitation(caller, invitation, entropy)?)
+            Ok(session.revoke_domain_grant(caller, domain, grant_id, nonce, entropy)?)
+        })
+    }
+
+    pub fn list_domain_grants(
+        &mut self,
+        domain: AccessDomainId,
+        now_unix_secs: u64,
+    ) -> Result<Vec<DomainGrantSummary>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.list_domain_grants(caller, domain, now_unix_secs)?)
         })
     }
 
@@ -226,6 +251,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     pub fn import_invitation(
         &mut self,
         invitation: &DomainInvitationV1,
+        entrypoints: Vec<(EndpointId, Vec<String>)>,
+        hint_space_name: Option<String>,
         expected_identity_profile: IdentityProfileId,
         entropy: &mut impl EntropySource,
     ) -> Result<ClaimerInvitationStatus, ProductError> {
@@ -233,9 +260,29 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             Ok(session.import_domain_invitation(
                 caller,
                 invitation,
+                entrypoints,
+                hint_space_name,
                 expected_identity_profile,
                 entropy,
             )?)
+        })
+    }
+
+    pub fn list_claimer_invitations(
+        &mut self,
+    ) -> Result<Vec<ClaimerInvitationRecord>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.list_claimer_invitations(caller)?)
+        })
+    }
+
+    pub fn dismiss_claimer_invitation(
+        &mut self,
+        invitation: InvitationId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.dismiss_claimer_invitation(caller, invitation, entropy)?)
         })
     }
 
@@ -251,11 +298,20 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     pub fn apply_claimer_invitation_response(
         &mut self,
         invitation: InvitationId,
+        expected_identity_profile: IdentityProfileId,
+        responder_endpoint: EndpointId,
         response: &InvitationClaimResponse,
         entropy: &mut impl EntropySource,
     ) -> Result<ClaimerInvitationStatus, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
-            Ok(session.apply_claimer_invitation_response(caller, invitation, response, entropy)?)
+            Ok(session.apply_claimer_invitation_response(
+                caller,
+                invitation,
+                expected_identity_profile,
+                responder_endpoint,
+                response,
+                entropy,
+            )?)
         })
     }
 
@@ -276,6 +332,70 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     enroll: Vec::new(),
                     retire: CanonicalSet::new(vec![device]),
                     next_manager: None,
+                },
+                nonce,
+                entropy,
+            )?;
+            Ok(match outcome {
+                OutboxExecution::Executed(record) => {
+                    OutboxExecution::Executed(UserControlId::from_object_id(record.object_id()))
+                }
+                OutboxExecution::Queued(status) => OutboxExecution::Queued(status),
+            })
+        })
+    }
+
+    pub fn list_user_devices(&mut self) -> Result<Vec<DeviceSummary>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let subject = kernel.caller_subject(caller)?;
+            let identity = kernel.identity(subject.user)?;
+            let manager_host = identity.manager().ok().map(|m| m.host);
+            let devices = identity.all_devices()?;
+            Ok(devices
+                .into_iter()
+                .map(|(reg, is_retired)| DeviceSummary {
+                    device: reg.subject.device,
+                    endpoint: reg.endpoint,
+                    is_local: reg.subject == subject,
+                    is_management_host: !is_retired && manager_host == Some(reg.subject),
+                    is_retired,
+                })
+                .collect())
+        })
+    }
+
+    pub fn request_management_handover(
+        &mut self,
+        operation: OperationId,
+        protocol_profile: ProtocolProfileId,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<OutboxExecution<UserControlId>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let (subject, next_term) = {
+                let kernel = session.kernel()?;
+                let subject = kernel.caller_subject(caller)?;
+                let identity = kernel.identity(subject.user)?;
+                let manager = identity.manager()?;
+                if manager.host == subject {
+                    return Err(ProductError::InvalidInput);
+                }
+                let next_term = manager.term.checked_add(1).ok_or(RuleError::WrongTerm)?;
+                (subject, next_term)
+            };
+            let management =
+                ManagementSigningKey::generate(ControlScope::User(subject.user), entropy)?;
+            session.cache_local_private_key(caller, &management, entropy)?;
+            let appointment = Appointment::new(next_term, subject, &management)?;
+            let outcome = session.execute_or_enqueue_user_changes(
+                caller,
+                operation,
+                protocol_profile,
+                DeviceChanges {
+                    enroll: Vec::new(),
+                    retire: CanonicalSet::new(Vec::new()),
+                    next_manager: Some(appointment),
                 },
                 nonce,
                 entropy,

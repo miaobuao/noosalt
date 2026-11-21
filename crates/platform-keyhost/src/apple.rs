@@ -18,7 +18,7 @@ use security_framework_sys::item::{
     kSecAttrAccount, kSecAttrService, kSecAttrSynchronizable, kSecClass, kSecClassGenericPassword,
     kSecMatchLimit, kSecMatchLimitAll, kSecReturnData, kSecUseAuthenticationUI, kSecValueData,
 };
-use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching};
+use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
 use zeroize::Zeroizing;
 
 use crate::secret;
@@ -60,6 +60,39 @@ impl AppleKeychainKeyHost {
 
     fn account(store: LocalStoreId) -> String {
         format!("store:{}", hex::encode(store.as_bytes()))
+    }
+
+    pub fn delete(&mut self, store: LocalStoreId) -> Result<(), KeyHostError> {
+        self.writer.check().map_err(map_writer_error)?;
+        let account = Self::account(store);
+        #[allow(unsafe_code)]
+        // SAFETY: Static kSec* CFStringRef symbols are read-only Security constants.
+        let pairs: Vec<(CFString, CFType)> = unsafe {
+            vec![
+                (cf_key(kSecClass), cf_val(kSecClassGenericPassword)),
+                (
+                    cf_key(kSecAttrService),
+                    CFString::new(KEYCHAIN_SERVICE).into_CFType(),
+                ),
+                (
+                    cf_key(kSecAttrAccount),
+                    CFString::new(&account).into_CFType(),
+                ),
+                (
+                    cf_key(kSecAttrSynchronizable),
+                    CFBoolean::false_value().into_CFType(),
+                ),
+            ]
+        };
+        let query = CFDictionary::from_CFType_pairs(&pairs);
+        #[allow(unsafe_code)]
+        // SAFETY: `query` is a valid immutable CFDictionary matching only this local store item.
+        let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
+        if status == 0 || status == ERR_SEC_ITEM_NOT_FOUND {
+            Ok(())
+        } else {
+            Err(map_keychain_error(status))
+        }
     }
 }
 

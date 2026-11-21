@@ -12,7 +12,8 @@ pub use handshake::{
 mod user_control;
 pub use user_control::{
     RecoveryControlClient, RecoveryControlIncoming, RecoveryControlOpening, RecoveryControlReply,
-    RecoveryControlRequest, RecoveryControlServer, RecoveryIncoming, RecoveryStream,
+    RecoveryControlRequest, RecoveryControlServer, RecoveryIncoming, RecoveryPublishIncoming,
+    RecoveryPublishRequest, RecoveryStream,
 };
 mod fetch;
 pub use fetch::{RecoveryControlFetch, RecoveryControlFetchProgress};

@@ -6,11 +6,13 @@ use protocol_crypto::{
     ManagementSigningKey,
 };
 use protocol_types::control::ControlScope;
-use protocol_types::{CanonicalSet, EndpointId, IntentNonce, LocalStoreId, UserControlId, UserId};
+use protocol_types::{
+    CanonicalSet, EndpointId, IntentNonce, LocalStoreId, ProtocolProfileId, UserControlId, UserId,
+};
 use replica_kernel::identity::{DeviceChanges, DeviceRegistration, UserRecovery};
 use replica_kernel::objects::ObjectError;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
-use replica_kernel::{Appointment, Caller, RuleError, Subject};
+use replica_kernel::{Appointment, Caller, ControlTransition, RuleError, Subject};
 
 use crate::{
     DirectoryIntentService, FileIntentService, HostError, HostLockState, InstallationKeyAction,
@@ -31,8 +33,10 @@ pub use directories::{
 };
 pub use domains::{DomainSummary, SpaceSummary};
 pub use files::{
-    FileHistoryEntry, FileHistoryListing, FileReadResult, FileSaveReceipt, ShareFileReceipt,
+    BatchFileMetaEntry, FileHistoryEntry, FileHistoryListing, FileReadResult, FileSaveReceipt,
+    ShareFileReceipt,
 };
+pub use onboarding::DeviceSummary;
 
 #[derive(Debug)]
 pub enum ProductError {
@@ -263,6 +267,20 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         endpoint: EndpointId,
         entropy: &mut impl EntropySource,
     ) -> Result<Subject, ProductError> {
+        self.complete_cold_recovery_with_record(phrase, user, selected, endpoint, entropy)
+            .map(|(subject, _)| subject)
+    }
+
+    /// Resolve a healthy or forked identity chain and return both the newly
+    /// enrolled local subject and the signed [`UserRecovery`] transition.
+    pub fn complete_cold_recovery_with_record(
+        &mut self,
+        phrase: &RecoveryPhrase,
+        user: UserId,
+        selected: Option<UserControlId>,
+        endpoint: EndpointId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(Subject, UserRecovery), ProductError> {
         self.caller = None;
         self.files.clear_plans();
         if phrase.user_id() != user {
@@ -315,7 +333,50 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             entropy,
         )?;
         self.caller = Some(self.host.adopt_local_device(subject)?);
-        Ok(subject)
+        Ok((subject, recovery))
+    }
+
+    /// Observe a verified [`UserRecovery`] transition from a root-authenticated
+    /// peer and refresh any locally managed domains where `recovery.user` is
+    /// an active member so newly recovered devices receive phase & history keys.
+    pub fn observe_verified_user_recovery(
+        &mut self,
+        recovery: &UserRecovery,
+        protocol_profile: ProtocolProfileId,
+        entropy: &mut impl EntropySource,
+    ) -> Result<UserControlId, ProductError> {
+        let id = recovery.id();
+        let session = self.host.session_mut()?;
+        if !session.kernel()?.identity(recovery.user)?.has_control(id) {
+            session.apply_control(
+                ControlTransition::RecoverUser(Box::new(recovery.clone())),
+                entropy,
+            )?;
+        }
+        let caller_still_valid = self.caller.as_ref().is_some_and(|caller| {
+            session
+                .kernel()
+                .is_ok_and(|kernel| kernel.caller_subject(caller).is_ok())
+        });
+        if !caller_still_valid {
+            self.caller = None;
+            self.files.clear_plans();
+            return Ok(id);
+        }
+        let enrolled = !recovery.changes.enroll.is_empty();
+        self.with_session_and_objects(|session, _, caller| {
+            crate::session::refresh_user_domains_on_local_host(
+                session,
+                caller,
+                recovery.user,
+                protocol_profile,
+                enrolled,
+                id.object_id(),
+                entropy,
+            )?;
+            Ok(())
+        })?;
+        Ok(id)
     }
 
     pub fn unlock(

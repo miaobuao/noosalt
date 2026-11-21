@@ -1,23 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
-use protocol_crypto::{CeremonySecret, EntropySource};
+use protocol_crypto::EntropySource;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::LocalRecordPurpose;
 use protocol_types::{
-    AccessDomainId, DomainControlId, EndpointId, InvitationId, LocalRecordId, OperationId,
-    ProtocolProfileId, SpaceId, UserId,
+    AccessDomainId, DomainControlId, EndpointId, InvitationId, LocalRecordId, OperationId, SpaceId,
 };
 use replica_kernel::authority::Role;
 use replica_kernel::replication::DomainInvitationV1;
 use replica_kernel::repository::{RecordWrite, Repository};
-use replica_kernel::{ControlStatus, Kernel, Subject};
-use zeroize::{Zeroize, Zeroizing};
+use replica_kernel::{ControlStatus, GrantAudience, Kernel, SignedGrantV1, Subject};
 
 use crate::IntentError;
 use crate::store::EncryptedStore;
 
 const INVITER_PREFIX: &[u8] = b"inviter/";
 const CLAIMER_PREFIX: &[u8] = b"claimer/";
+const MAX_EPHEMERAL_CHALLENGES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InviterInvitationPhase {
@@ -67,7 +66,7 @@ impl WireValue for ClaimerInvitationPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ClaimerInvitationStatus {
     pub invitation: InvitationId,
     pub claimer: Subject,
@@ -78,18 +77,38 @@ pub struct ClaimerInvitationStatus {
     pub include_history: bool,
     pub phase: ClaimerInvitationPhase,
     pub host: Option<Subject>,
+    pub hint_space_name: Option<String>,
+    pub expires_at_unix_secs: Option<u64>,
+    pub responder: Option<Subject>,
+    pub responder_endpoint: Option<EndpointId>,
 }
 
-pub(crate) struct StoredInviterInvitation {
-    pub invitation: InvitationId,
-    pub secret_bytes: Zeroizing<[u8; 32]>,
-    pub protocol_profile: ProtocolProfileId,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClaimerInvitationRecord {
+    pub status: ClaimerInvitationStatus,
+    pub entrypoints: Vec<(EndpointId, Vec<String>)>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainGrantSummary {
+    pub grant_id: InvitationId,
     pub domain: AccessDomainId,
-    pub domain_genesis: DomainControlId,
     pub space: Option<SpaceId>,
+    pub issuer: Subject,
     pub role: Role,
     pub include_history: bool,
-    pub expected_user: Option<UserId>,
+    pub audience: GrantAudience,
+    pub expires_at_unix_secs: Option<u64>,
+    pub uses: u32,
+    pub revoked: bool,
+    pub expired: bool,
+    pub exhausted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct StoredInviterInvitation {
+    pub grant: SignedGrantV1,
+    pub space: Option<SpaceId>,
 }
 
 impl StoredInviterInvitation {
@@ -107,92 +126,41 @@ impl StoredInviterInvitation {
         store.record_key(LocalRecordPurpose::Invitation, &Self::locator(invitation))
     }
 
-    pub fn secret(&self) -> CeremonySecret {
-        CeremonySecret::from_bytes(*self.secret_bytes)
-    }
-
     pub fn save_write(
         &self,
         store: &EncryptedStore<impl Repository>,
         entropy: &mut impl EntropySource,
     ) -> Result<RecordWrite, IntentError> {
-        let key = Self::key(store, self.invitation)?;
+        let key = Self::key(store, self.grant.grant_id)?;
         store.prepare_write(key, LocalRecordPurpose::Invitation, None, self, entropy)
-    }
-
-    pub fn load(
-        store: &EncryptedStore<impl Repository>,
-        invitation: InvitationId,
-    ) -> Result<Option<Self>, IntentError> {
-        let key = Self::key(store, invitation)?;
-        Ok(store
-            .read::<Self>(key, LocalRecordPurpose::Invitation)?
-            .map(|(value, _)| value))
     }
 }
 
 impl WireValue for StoredInviterInvitation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(10);
+        encoder.array(3);
         SchemaVersion.encode(encoder);
-        self.invitation.encode(encoder);
-        encoder.bytes(&*self.secret_bytes);
-        self.protocol_profile.encode(encoder);
-        self.domain.encode(encoder);
-        self.domain_genesis.encode(encoder);
+        self.grant.encode(encoder);
         match self.space {
             Some(space) => space.encode(encoder),
-            None => encoder.null(),
-        }
-        self.role.encode(encoder);
-        encoder.boolean(self.include_history);
-        match self.expected_user {
-            Some(user) => user.encode(encoder),
             None => encoder.null(),
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(10)?;
+        decoder.array(3)?;
         SchemaVersion::decode(decoder)?;
-        let invitation = InvitationId::decode(decoder)?;
-        let mut raw = decoder.fixed_bytes::<32>()?;
-        let secret = CeremonySecret::from_bytes(raw);
-        let ok = secret.invitation_id() == invitation;
-        if !ok {
-            raw.zeroize();
-            return Err(DecodeError::InvalidValue);
-        }
-        let protocol_profile = ProtocolProfileId::decode(decoder)?;
-        let domain = AccessDomainId::decode(decoder)?;
-        let domain_genesis = DomainControlId::decode(decoder)?;
+        let grant = SignedGrantV1::decode(decoder)?;
         let space: Option<SpaceId> = decoder.optional()?;
-        if space.is_some_and(|s| s.default_domain() != domain) {
-            raw.zeroize();
-            return Err(DecodeError::InvalidValue);
-        }
-        let role = Role::decode(decoder)?;
-        if role == Role::Owner {
-            raw.zeroize();
-            return Err(DecodeError::InvalidValue);
-        }
-        Ok(Self {
-            invitation,
-            secret_bytes: Zeroizing::new(raw),
-            protocol_profile,
-            domain,
-            domain_genesis,
-            space,
-            role,
-            include_history: decoder.boolean()?,
-            expected_user: decoder.optional()?,
-        })
+        Ok(Self { grant, space })
     }
 }
 
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct StoredClaimerInvitation {
     pub invitation: DomainInvitationV1,
+    pub entrypoints: Vec<(EndpointId, Vec<String>)>,
+    pub hint_space_name: Option<String>,
 }
 
 impl StoredClaimerInvitation {
@@ -215,7 +183,7 @@ impl StoredClaimerInvitation {
         store: &EncryptedStore<impl Repository>,
         entropy: &mut impl EntropySource,
     ) -> Result<RecordWrite, IntentError> {
-        let key = Self::key(store, self.invitation.invitation)?;
+        let key = Self::key(store, self.invitation.invitation_id())?;
         store.prepare_write(key, LocalRecordPurpose::Invitation, None, self, entropy)
     }
 
@@ -232,16 +200,45 @@ impl StoredClaimerInvitation {
 
 impl WireValue for StoredClaimerInvitation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(2);
+        encoder.array(4);
         SchemaVersion.encode(encoder);
         self.invitation.encode(encoder);
+        encoder.array(self.entrypoints.len() as u64);
+        for (ep, addrs) in &self.entrypoints {
+            encoder.array(2);
+            ep.encode(encoder);
+            encoder.array(addrs.len() as u64);
+            for addr in addrs {
+                encoder.text(addr);
+            }
+        }
+        match &self.hint_space_name {
+            Some(name) => encoder.text(name),
+            None => encoder.null(),
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(2)?;
+        decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
+        let invitation = DomainInvitationV1::decode(decoder)?;
+        let ep_len = decoder.array_len()?;
+        let mut entrypoints = Vec::with_capacity(ep_len as usize);
+        for _ in 0..ep_len {
+            decoder.array(2)?;
+            let ep = EndpointId::decode(decoder)?;
+            let addr_len = decoder.array_len()?;
+            let mut addrs = Vec::with_capacity(addr_len as usize);
+            for _ in 0..addr_len {
+                addrs.push(decoder.text()?.to_owned());
+            }
+            entrypoints.push((ep, addrs));
+        }
+        let hint_space_name = decoder.optional_text()?.map(str::to_owned);
         Ok(Self {
-            invitation: DomainInvitationV1::decode(decoder)?,
+            invitation,
+            entrypoints,
+            hint_space_name,
         })
     }
 }
@@ -249,21 +246,8 @@ impl WireValue for StoredClaimerInvitation {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum InvitationEvent {
     CreateInviter {
-        invitation: InvitationId,
-        inviter: Subject,
-        protocol_profile: ProtocolProfileId,
-        domain: AccessDomainId,
-        domain_genesis: DomainControlId,
+        grant: Box<SignedGrantV1>,
         space: Option<SpaceId>,
-        role: Role,
-        include_history: bool,
-        expected_user: Option<UserId>,
-    },
-    ChallengeInviter {
-        invitation: InvitationId,
-        claimer_endpoint: EndpointId,
-        claimer_challenge: [u8; 32],
-        inviter_challenge: [u8; 32],
     },
     ConsumeInviter {
         invitation: InvitationId,
@@ -282,60 +266,33 @@ pub(crate) enum InvitationEvent {
         space: Option<SpaceId>,
         role: Role,
         include_history: bool,
+        hint_space_name: Option<String>,
+        expires_at_unix_secs: Option<u64>,
     },
     RecordClaimerOutcome {
         invitation: InvitationId,
         phase: ClaimerInvitationPhase,
         host: Option<Subject>,
+        responder: Option<Subject>,
+        responder_endpoint: Option<EndpointId>,
+    },
+    DismissClaimer {
+        invitation: InvitationId,
     },
 }
 
 impl WireValue for InvitationEvent {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::CreateInviter {
-                invitation,
-                inviter,
-                protocol_profile,
-                domain,
-                domain_genesis,
-                space,
-                role,
-                include_history,
-                expected_user,
-            } => {
-                encoder.array(11);
+            Self::CreateInviter { grant, space } => {
+                encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
-                invitation.encode(encoder);
-                inviter.encode(encoder);
-                protocol_profile.encode(encoder);
-                domain.encode(encoder);
-                domain_genesis.encode(encoder);
+                grant.encode(encoder);
                 match space {
                     Some(space) => space.encode(encoder),
                     None => encoder.null(),
                 }
-                role.encode(encoder);
-                encoder.boolean(*include_history);
-                match expected_user {
-                    Some(user) => user.encode(encoder),
-                    None => encoder.null(),
-                }
-            }
-            Self::ChallengeInviter {
-                invitation,
-                claimer_endpoint,
-                claimer_challenge,
-                inviter_challenge,
-            } => {
-                encoder.array(6);
-                SchemaVersion.encode(encoder);
-                encoder.unsigned(1);
-                invitation.encode(encoder);
-                claimer_endpoint.encode(encoder);
-                encoder.bytes(claimer_challenge);
-                encoder.bytes(inviter_challenge);
             }
             Self::ConsumeInviter {
                 invitation,
@@ -364,8 +321,10 @@ impl WireValue for InvitationEvent {
                 space,
                 role,
                 include_history,
+                hint_space_name,
+                expires_at_unix_secs,
             } => {
-                encoder.array(10);
+                encoder.array(12);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(4);
                 invitation.encode(encoder);
@@ -379,13 +338,23 @@ impl WireValue for InvitationEvent {
                 }
                 role.encode(encoder);
                 encoder.boolean(*include_history);
+                match hint_space_name {
+                    Some(name) => encoder.text(name),
+                    None => encoder.null(),
+                }
+                match expires_at_unix_secs {
+                    Some(ts) => encoder.unsigned(*ts),
+                    None => encoder.null(),
+                }
             }
             Self::RecordClaimerOutcome {
                 invitation,
                 phase,
                 host,
+                responder,
+                responder_endpoint,
             } => {
-                encoder.array(5);
+                encoder.array(7);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(5);
                 invitation.encode(encoder);
@@ -394,6 +363,20 @@ impl WireValue for InvitationEvent {
                     Some(host) => host.encode(encoder),
                     None => encoder.null(),
                 }
+                match responder {
+                    Some(r) => r.encode(encoder),
+                    None => encoder.null(),
+                }
+                match responder_endpoint {
+                    Some(ep) => ep.encode(encoder),
+                    None => encoder.null(),
+                }
+            }
+            Self::DismissClaimer { invitation } => {
+                encoder.array(3);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(6);
+                invitation.encode(encoder);
             }
         }
     }
@@ -402,22 +385,9 @@ impl WireValue for InvitationEvent {
         let len = decoder.array_len()?;
         SchemaVersion::decode(decoder)?;
         match (len, decoder.unsigned()?) {
-            (11, 0) => Ok(Self::CreateInviter {
-                invitation: InvitationId::decode(decoder)?,
-                inviter: Subject::decode(decoder)?,
-                protocol_profile: ProtocolProfileId::decode(decoder)?,
-                domain: AccessDomainId::decode(decoder)?,
-                domain_genesis: DomainControlId::decode(decoder)?,
+            (4, 0) => Ok(Self::CreateInviter {
+                grant: Box::new(SignedGrantV1::decode(decoder)?),
                 space: decoder.optional()?,
-                role: Role::decode(decoder)?,
-                include_history: decoder.boolean()?,
-                expected_user: decoder.optional()?,
-            }),
-            (6, 1) => Ok(Self::ChallengeInviter {
-                invitation: InvitationId::decode(decoder)?,
-                claimer_endpoint: EndpointId::decode(decoder)?,
-                claimer_challenge: decoder.fixed_bytes()?,
-                inviter_challenge: decoder.fixed_bytes()?,
             }),
             (5, 2) => Ok(Self::ConsumeInviter {
                 invitation: InvitationId::decode(decoder)?,
@@ -427,7 +397,7 @@ impl WireValue for InvitationEvent {
             (3, 3) => Ok(Self::RevokeInviter {
                 invitation: InvitationId::decode(decoder)?,
             }),
-            (10, 4) => Ok(Self::ImportClaimer {
+            (12, 4) => Ok(Self::ImportClaimer {
                 invitation: InvitationId::decode(decoder)?,
                 claimer: Subject::decode(decoder)?,
                 inviter: Subject::decode(decoder)?,
@@ -436,11 +406,18 @@ impl WireValue for InvitationEvent {
                 space: decoder.optional()?,
                 role: Role::decode(decoder)?,
                 include_history: decoder.boolean()?,
+                hint_space_name: decoder.optional_text()?.map(str::to_owned),
+                expires_at_unix_secs: decoder.optional_unsigned()?,
             }),
-            (5, 5) => Ok(Self::RecordClaimerOutcome {
+            (7, 5) => Ok(Self::RecordClaimerOutcome {
                 invitation: InvitationId::decode(decoder)?,
                 phase: ClaimerInvitationPhase::decode(decoder)?,
                 host: decoder.optional()?,
+                responder: decoder.optional()?,
+                responder_endpoint: decoder.optional()?,
+            }),
+            (3, 6) => Ok(Self::DismissClaimer {
+                invitation: InvitationId::decode(decoder)?,
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -448,37 +425,25 @@ impl WireValue for InvitationEvent {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct InviterChallengeState {
-    pub claimer_endpoint: EndpointId,
-    pub claimer_challenge: [u8; 32],
-    pub inviter_challenge: [u8; 32],
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InviterInvitationState {
-    pub invitation: InvitationId,
-    pub inviter: Subject,
-    pub protocol_profile: ProtocolProfileId,
-    pub domain: AccessDomainId,
-    pub domain_genesis: DomainControlId,
+    pub grant: SignedGrantV1,
     pub space: Option<SpaceId>,
-    pub role: Role,
-    pub include_history: bool,
-    pub expected_user: Option<UserId>,
     pub phase: InviterInvitationPhase,
-    pub challenge: Option<InviterChallengeState>,
     pub claimer: Option<Subject>,
     pub operation: Option<OperationId>,
 }
 
 impl InviterInvitationState {
     pub fn status(&self) -> InviterInvitationStatus {
+        let Some(admit) = self.grant.admit_member() else {
+            panic!("inviter state must hold AdmitMember grant");
+        };
         InviterInvitationStatus {
-            invitation: self.invitation,
-            inviter: self.inviter,
-            domain: self.domain,
+            invitation: self.grant.grant_id,
+            inviter: self.grant.issuer.subject,
+            domain: admit.domain,
             space: self.space,
-            role: self.role,
+            role: admit.role,
             phase: self.phase,
             claimer: self.claimer,
             operation: self.operation,
@@ -498,6 +463,11 @@ pub(crate) struct ClaimerInvitationState {
     pub include_history: bool,
     pub phase: ClaimerInvitationPhase,
     pub host: Option<Subject>,
+    pub hint_space_name: Option<String>,
+    pub expires_at_unix_secs: Option<u64>,
+    pub responder: Option<Subject>,
+    pub responder_endpoint: Option<EndpointId>,
+    pub dismissed: bool,
 }
 
 impl ClaimerInvitationState {
@@ -512,130 +482,90 @@ impl ClaimerInvitationState {
             include_history: self.include_history,
             phase: self.phase,
             host: self.host,
+            hint_space_name: self.hint_space_name.clone(),
+            expires_at_unix_secs: self.expires_at_unix_secs,
+            responder: self.responder,
+            responder_endpoint: self.responder_endpoint,
         }
     }
 }
+
+type ChallengeKey = (InvitationId, EndpointId, [u8; 32]);
 
 #[derive(Default)]
 pub(crate) struct InvitationIndex {
     inviter: BTreeMap<InvitationId, InviterInvitationState>,
     claimer: BTreeMap<InvitationId, ClaimerInvitationState>,
-    ephemeral_challenges: BTreeMap<InvitationId, [u8; 32]>,
+    ephemeral_challenges: BTreeMap<ChallengeKey, (SignedGrantV1, [u8; 32])>,
+    ephemeral_order: VecDeque<ChallengeKey>,
 }
 
 impl InvitationIndex {
     pub fn apply(&mut self, event: &InvitationEvent, kernel: &Kernel) -> Result<(), IntentError> {
         match event {
-            InvitationEvent::CreateInviter {
-                invitation,
-                inviter,
-                protocol_profile,
-                domain,
-                domain_genesis,
-                space,
-                role,
-                include_history,
-                expected_user,
-            } => {
-                if self.inviter.contains_key(invitation) {
+            InvitationEvent::CreateInviter { grant, space } => {
+                if self.inviter.contains_key(&grant.grant_id) {
                     return Err(IntentError::InvitationConflict);
                 }
-                if *role == Role::Owner || space.is_some_and(|s| s.default_domain() != *domain) {
+                let Some(admit) = grant.admit_member() else {
+                    return Err(IntentError::InvalidInvitation);
+                };
+                if admit.role == Role::Owner
+                    || space.is_some_and(|s| s.default_domain() != admit.domain)
+                {
                     return Err(IntentError::InvalidInvitation);
                 }
-                let identity = kernel.identity(inviter.user)?;
+                let identity = kernel.identity(grant.issuer.subject.user)?;
                 if identity.status() == ControlStatus::Fork {
                     return Err(IntentError::InvalidInvitation);
                 }
-                identity.current_device(inviter.device)?;
-                let authority = kernel.authority(*domain)?;
-                if authority.domain_index_binding().genesis != *domain_genesis {
+                identity.current_device(grant.issuer.subject.device)?;
+                let authority = kernel.authority(admit.domain)?;
+                if authority.domain_index_binding().genesis != admit.domain_genesis {
                     return Err(IntentError::InvalidInvitation);
                 }
                 let inviter_role = authority
-                    .member_roles()?
-                    .get(&inviter.user)
-                    .copied()
+                    .member_role(grant.issuer.subject.user)?
                     .ok_or(IntentError::InvalidInvitation)?;
-                if !inviter_role.can_manage(*role) {
+                if !inviter_role.can_manage(admit.role) {
                     return Err(IntentError::InvalidInvitation);
                 }
                 self.inviter.insert(
-                    *invitation,
+                    grant.grant_id,
                     InviterInvitationState {
-                        invitation: *invitation,
-                        inviter: *inviter,
-                        protocol_profile: *protocol_profile,
-                        domain: *domain,
-                        domain_genesis: *domain_genesis,
+                        grant: (**grant).clone(),
                         space: *space,
-                        role: *role,
-                        include_history: *include_history,
-                        expected_user: *expected_user,
                         phase: InviterInvitationPhase::Active,
-                        challenge: None,
                         claimer: None,
                         operation: None,
                     },
                 );
-            }
-            InvitationEvent::ChallengeInviter {
-                invitation,
-                claimer_endpoint,
-                claimer_challenge,
-                inviter_challenge,
-            } => {
-                let state = self
-                    .inviter
-                    .get_mut(invitation)
-                    .ok_or(IntentError::UnknownInvitation)?;
-                if state.phase == InviterInvitationPhase::Revoked {
-                    return Err(IntentError::InvitationRevoked);
-                }
-                state.challenge = Some(InviterChallengeState {
-                    claimer_endpoint: *claimer_endpoint,
-                    claimer_challenge: *claimer_challenge,
-                    inviter_challenge: *inviter_challenge,
-                });
             }
             InvitationEvent::ConsumeInviter {
                 invitation,
                 claimer,
                 operation,
             } => {
-                let state = self
-                    .inviter
-                    .get_mut(invitation)
-                    .ok_or(IntentError::UnknownInvitation)?;
-                if state.phase == InviterInvitationPhase::Revoked {
-                    return Err(IntentError::InvitationRevoked);
-                }
-                if let Some(existing) = state.claimer {
-                    if existing != *claimer || state.operation != Some(*operation) {
-                        return Err(IntentError::InvitationConsumed);
+                if let Some(state) = self.inviter.get_mut(invitation) {
+                    if state.phase == InviterInvitationPhase::Revoked {
+                        return Err(IntentError::InvitationRevoked);
                     }
-                    return Ok(());
+                    kernel.identity(claimer.user)?;
+                    if !state
+                        .grant
+                        .admit_member()
+                        .is_some_and(|a| a.audience.is_open())
+                    {
+                        state.phase = InviterInvitationPhase::Consumed;
+                    }
+                    state.claimer = Some(*claimer);
+                    state.operation = Some(*operation);
                 }
-                if state
-                    .expected_user
-                    .is_some_and(|expected| expected != claimer.user)
-                {
-                    return Err(IntentError::InvalidInvitation);
-                }
-                kernel.identity(claimer.user)?;
-                state.phase = InviterInvitationPhase::Consumed;
-                state.claimer = Some(*claimer);
-                state.operation = Some(*operation);
             }
             InvitationEvent::RevokeInviter { invitation } => {
-                let state = self
-                    .inviter
-                    .get_mut(invitation)
-                    .ok_or(IntentError::UnknownInvitation)?;
-                if state.phase == InviterInvitationPhase::Consumed {
-                    return Err(IntentError::InvitationConsumed);
+                if let Some(state) = self.inviter.get_mut(invitation) {
+                    state.phase = InviterInvitationPhase::Revoked;
                 }
-                state.phase = InviterInvitationPhase::Revoked;
             }
             InvitationEvent::ImportClaimer {
                 invitation,
@@ -646,6 +576,8 @@ impl InvitationIndex {
                 space,
                 role,
                 include_history,
+                hint_space_name,
+                expires_at_unix_secs,
             } => {
                 if self.claimer.contains_key(invitation) {
                     return Err(IntentError::InvitationConflict);
@@ -669,6 +601,11 @@ impl InvitationIndex {
                         include_history: *include_history,
                         phase: ClaimerInvitationPhase::Imported,
                         host: None,
+                        hint_space_name: hint_space_name.clone(),
+                        expires_at_unix_secs: *expires_at_unix_secs,
+                        responder: None,
+                        responder_endpoint: None,
+                        dismissed: false,
                     },
                 );
             }
@@ -676,6 +613,8 @@ impl InvitationIndex {
                 invitation,
                 phase,
                 host,
+                responder,
+                responder_endpoint,
             } => {
                 let state = self
                     .claimer
@@ -683,6 +622,16 @@ impl InvitationIndex {
                     .ok_or(IntentError::UnknownInvitation)?;
                 state.phase = *phase;
                 state.host = *host;
+                state.responder = *responder;
+                state.responder_endpoint = *responder_endpoint;
+                state.dismissed = false;
+            }
+            InvitationEvent::DismissClaimer { invitation } => {
+                let state = self
+                    .claimer
+                    .get_mut(invitation)
+                    .ok_or(IntentError::UnknownInvitation)?;
+                state.dismissed = true;
             }
         }
         Ok(())
@@ -690,6 +639,10 @@ impl InvitationIndex {
 
     pub fn get_inviter(&self, invitation: InvitationId) -> Option<&InviterInvitationState> {
         self.inviter.get(&invitation)
+    }
+
+    pub fn inviter_entries(&self) -> impl Iterator<Item = &InviterInvitationState> {
+        self.inviter.values()
     }
 
     pub fn get_claimer(&self, invitation: InvitationId) -> Option<&ClaimerInvitationState> {
@@ -700,11 +653,30 @@ impl InvitationIndex {
         self.claimer.values()
     }
 
-    pub fn set_ephemeral_challenge(&mut self, invitation: InvitationId, challenge: [u8; 32]) {
-        self.ephemeral_challenges.insert(invitation, challenge);
+    pub fn insert_ephemeral_challenge(
+        &mut self,
+        key: ChallengeKey,
+        grant: SignedGrantV1,
+        responder_challenge: [u8; 32],
+    ) {
+        if let Some(existing) = self.ephemeral_challenges.get(&key) {
+            let _ = existing;
+            return;
+        }
+        while self.ephemeral_order.len() >= MAX_EPHEMERAL_CHALLENGES {
+            if let Some(old) = self.ephemeral_order.pop_front() {
+                self.ephemeral_challenges.remove(&old);
+            }
+        }
+        self.ephemeral_order.push_back(key);
+        self.ephemeral_challenges
+            .insert(key, (grant, responder_challenge));
     }
 
-    pub fn take_ephemeral_challenge(&mut self, invitation: InvitationId) -> Option<[u8; 32]> {
-        self.ephemeral_challenges.remove(&invitation)
+    pub fn take_ephemeral_challenge(
+        &mut self,
+        key: &ChallengeKey,
+    ) -> Option<(SignedGrantV1, [u8; 32])> {
+        self.ephemeral_challenges.remove(key)
     }
 }

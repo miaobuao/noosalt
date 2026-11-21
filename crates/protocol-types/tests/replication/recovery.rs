@@ -1,5 +1,6 @@
 use protocol_types::replication::{
-    RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope, RecoveryUserControlRequest,
+    RecoveryHelloV1, RecoveryPublishResponse, RecoverySessionChallenge, RecoverySessionProof,
+    RecoveryStreamScope, RecoveryUserControlRequest,
 };
 use protocol_types::{ObjectId, UserControlId};
 
@@ -135,7 +136,12 @@ fn recovery_user_control_requests_have_fixed_strict_schema_one_vectors() {
     strict(&RecoveryStreamScope::UserControl, &scope_bytes);
     let custody_scope_bytes = [0x84, 1, 1, 0xf6, 0xf6];
     strict(&RecoveryStreamScope::Custody, &custody_scope_bytes);
-    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 2), (3, 0), (4, 0)] {
+    let publish_scope_bytes = [0x84, 1, 2, 0xf6, 0xf6];
+    strict(
+        &RecoveryStreamScope::PublishUserRecovery,
+        &publish_scope_bytes,
+    );
+    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 3), (3, 0), (4, 0)] {
         let mut bad = scope_bytes;
         bad[offset] = byte;
         assert!(RecoveryStreamScope::from_canonical_bytes(&bad).is_err());
@@ -146,4 +152,37 @@ fn recovery_user_control_requests_have_fixed_strict_schema_one_vectors() {
         RecoveryStreamScope::from_canonical_bytes(&scope_trailing),
         Err(DecodeError::TrailingData)
     );
+
+    let hello = RecoveryHelloV1 {
+        user: UserId::from_bytes([0xcd; 32]),
+    };
+    let mut hello_bytes = vec![0x82, 1, 0x58, 0x20];
+    hello_bytes.extend([0xcd; 32]);
+    assert_eq!(hello_bytes.len(), RecoveryHelloV1::ENCODED_LEN);
+    strict(&hello, &hello_bytes);
+    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 0x58), (3, 0x1f)] {
+        if offset == 2 && byte == 0x58 {
+            continue;
+        }
+        let mut bad = hello_bytes.clone();
+        bad[offset] = byte;
+        assert!(RecoveryHelloV1::from_canonical_bytes(&bad).is_err());
+    }
+    let mut hello_trailing = hello_bytes;
+    hello_trailing.push(0);
+    assert_eq!(
+        RecoveryHelloV1::from_canonical_bytes(&hello_trailing),
+        Err(DecodeError::TrailingData)
+    );
+
+    let accepted = [0x82, 1, 0];
+    let rejected = [0x82, 1, 1];
+    assert_eq!(accepted.len(), RecoveryPublishResponse::MAX_ENCODED_LEN);
+    strict(&RecoveryPublishResponse::Accepted, &accepted);
+    strict(&RecoveryPublishResponse::Rejected, &rejected);
+    for (offset, byte) in [(0, 0x83), (1, 0), (1, 2), (2, 2)] {
+        let mut bad = accepted;
+        bad[offset] = byte;
+        assert!(RecoveryPublishResponse::from_canonical_bytes(&bad).is_err());
+    }
 }

@@ -52,6 +52,7 @@ pub enum WatchEventKind {
     HostChanged,
     OperationUpdated,
     DomainConverged,
+    DomainSyncProgress,
     SpaceChanged,
     ResourceUpdated,
     OutboxUpdated,
@@ -64,9 +65,26 @@ pub enum WatchEventKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainSyncPhaseKind {
+    Idle,
+    WaitingPeer,
+    WaitingHost,
+    Connecting,
+    SyncingMetadata,
+    SyncingBodies,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantAudienceKind {
+    Targeted,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleKind {
     Pairing,
     Invitation,
+    RecoveryAssist,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +92,40 @@ pub struct PreparedRecoveryCard {
     pub user_hex: String,
     pub card_id_hex: String,
     pub card_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedEncryptedRecoveryCard {
+    pub preparation_id: String,
+    pub user_hex: String,
+    pub card_id_hex: String,
+    pub card_type: String,
+    pub hint: Option<String>,
+    pub card_bytes: Vec<u8>,
+    pub card_armor: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryCardPreview {
+    pub card_type: String,
+    pub user_hex: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceInfo {
+    pub device_hex: String,
+    pub endpoint_hex: String,
+    pub is_local: bool,
+    pub is_management_host: bool,
+    pub is_retired: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagementActionResult {
+    pub executed: bool,
+    pub control_hex: Option<String>,
+    pub operation_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -106,6 +158,7 @@ pub struct SpaceInfo {
     pub role: MemberRole,
     pub member_count: u64,
     pub crypto_ready: bool,
+    pub icon_data_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -185,6 +238,50 @@ pub struct InvitationClaimed {
     pub invitation_hex: String,
     pub domain_hex: String,
     pub phase: InvitationPhaseKind,
+    pub hint_space_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInvitationInfo {
+    pub invitation_hex: String,
+    pub domain_hex: String,
+    pub space_hex: Option<String>,
+    pub hint_space_name: Option<String>,
+    pub role: MemberRole,
+    pub include_history: bool,
+    pub phase: InvitationPhaseKind,
+    pub expires_at_unix_secs: Option<u64>,
+    pub inviter_hex: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceGrantInfo {
+    pub grant_id_hex: String,
+    pub domain_hex: String,
+    pub space_hex: Option<String>,
+    pub issuer_hex: String,
+    pub role: MemberRole,
+    pub include_history: bool,
+    pub audience_kind: GrantAudienceKind,
+    pub target_user_hex: Option<String>,
+    pub max_uses: Option<u32>,
+    pub expires_at_unix_secs: Option<u64>,
+    pub uses: u32,
+    pub revoked: bool,
+    pub expired: bool,
+    pub exhausted: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainSyncProgressInfo {
+    pub domain_hex: String,
+    pub phase: DomainSyncPhaseKind,
+    pub meta_done: u64,
+    pub meta_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,6 +306,7 @@ pub struct WatchBatch {
 pub struct BundlePreview {
     pub kind: BundleKind,
     pub id_hex: String,
+    pub user_hex: Option<String>,
     pub addrs: Vec<String>,
 }
 
@@ -255,6 +353,12 @@ pub struct AppMountSpec {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetKindInfo {
+    SpaceGraphical,
+    SpaceRescue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LaunchModeKind {
     SingleInstance,
     MultiInstance,
@@ -264,6 +368,29 @@ pub enum LaunchModeKind {
 pub enum ProcessKindInfo {
     Gui,
     Service,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnitKindInfo {
+    Surface,
+    Service,
+    Oneshot,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnitActivationInfo {
+    Manual,
+    OnDemand,
+    Eager,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitSummaryInfo {
+    pub id: String,
+    pub kind: UnitKindInfo,
+    pub activation: UnitActivationInfo,
+    pub launch_mode: LaunchModeKind,
+    pub provides: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -295,11 +422,12 @@ pub struct PackageSummaryInfo {
     pub name: String,
     pub version: String,
     pub entry: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub description: Option<String>,
     pub ui_kit: bool,
     pub launch_mode: LaunchModeKind,
     pub built_in: bool,
-    pub overrides_built_in: bool,
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
     pub installed_hash_hex: Option<String>,
@@ -310,6 +438,8 @@ pub struct PackageSummaryInfo {
     pub approved_capabilities: Vec<String>,
     pub file_handlers: Vec<FileHandlerInfo>,
     pub services: Vec<ServiceSpecInfo>,
+    pub provides: Vec<String>,
+    pub units: Vec<UnitSummaryInfo>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,41 +466,53 @@ pub struct ProcessSummaryInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppBundleFileInfo {
+    pub path: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchedProcessInfo {
     pub pid: u64,
     pub ppid: Option<u64>,
     pub kind: ProcessKindInfo,
     pub app_id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub ui_kit: bool,
     pub launch_mode: LaunchModeKind,
     pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
     pub entry_html: String,
+    pub app_files: Vec<AppBundleFileInfo>,
     pub mounts: Vec<VfsMountInfo>,
     pub capabilities: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenPrefScopeKind {
+pub enum BindingScopeKind {
     Global,
     Space,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenPrefMatchKindInfo {
+pub enum BindingMatchKindInfo {
+    Contract,
     Extension,
     MimeExact,
     MimeFamily,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OpenPrefEntryInfo {
-    pub scope: OpenPrefScopeKind,
-    pub match_kind: OpenPrefMatchKindInfo,
+pub struct BindingEntryInfo {
+    pub scope: BindingScopeKind,
+    pub match_kind: BindingMatchKindInfo,
     pub key: String,
-    pub app_id: String,
+    pub target_package_id: String,
+    pub target_unit_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -384,6 +526,8 @@ pub enum OpenHandlerMatchTierKind {
 pub struct OpenHandlerCandidateInfo {
     pub app_id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierKind,
@@ -407,7 +551,7 @@ pub struct OpenResolutionInfo {
     pub writable: bool,
     pub decision: OpenDecisionKind,
     pub auto_app_id: Option<String>,
-    pub active_pref_scope: Option<OpenPrefScopeKind>,
+    pub active_pref_scope: Option<BindingScopeKind>,
     pub active_pref_app_id: Option<String>,
     pub candidates: Vec<OpenHandlerCandidateInfo>,
 }
@@ -433,6 +577,19 @@ pub struct PackageUninstallOutcomeInfo {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsReadChunkInfo {
+    pub data: Vec<u8>,
+    pub total_size: u64,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsFileTipInfo {
+    pub version_hex: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CrdtDocStateInfo {
     pub text: String,
     pub map_json: String,
@@ -455,4 +612,75 @@ pub struct ShellExecInfo {
     pub stderr: String,
     pub exit_code: i32,
     pub cwd: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellPtyStatusKind {
+    Idle,
+    Exited,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellPtyOpenInfo {
+    pub pty_id: u64,
+    pub status: ShellPtyStatusKind,
+    pub exit_code: Option<i32>,
+    pub output: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellPtyPollInfo {
+    pub status: ShellPtyStatusKind,
+    pub exit_code: Option<i32>,
+    pub output: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellCommandRecordInfo {
+    pub command: String,
+    pub output: String,
+    pub output_truncated: bool,
+    pub exit_code: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientLocale {
+    #[default]
+    System,
+    EnUs,
+    ZhCn,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClientPreferences {
+    pub theme_mode: ClientThemeMode,
+    pub locale: ClientLocale,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountSessionInfo {
+    pub account_id: String,
+    pub label: Option<String>,
+    pub user_hex: Option<String>,
+    pub device_hex: Option<String>,
+    pub node_id: Option<u64>,
+    pub open_error_code: Option<crate::error::ClientErrorCode>,
+    pub open_error: Option<String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountsWorkspace {
+    pub root_dir: String,
+    pub active_account_id: String,
+    pub accounts: Vec<AccountSessionInfo>,
+    pub preferences: ClientPreferences,
 }

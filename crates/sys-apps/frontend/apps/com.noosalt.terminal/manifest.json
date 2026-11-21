@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "com.noosalt.terminal",
+  "name": "Terminal",
+  "version": "1",
+  "icon": "assets/icon.svg",
+  "accent": "#0F172A",
+  "description": "Sandboxed bashkit shell terminal bound to Space VFS mounts",
+  "units": [
+    {
+      "id": "main",
+      "kind": "surface",
+      "entry": "index.html",
+      "ui_kit": true,
+      "launch_mode": "multi_instance",
+      "capabilities": ["com.noosalt.shell@1"],
+      "requested_mounts": [
+        { "mount_point": "/space", "space_subpath": "/", "writable": true }
+      ]
+    }
+  ]
+}

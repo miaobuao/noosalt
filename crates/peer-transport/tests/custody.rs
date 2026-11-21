@@ -125,7 +125,7 @@ async fn connect_recovery(
     tokio::task::JoinHandle<()>,
 ) {
     let (out, incoming) = tokio::join!(
-        prover_endpoint.connect(custodian_endpoint.addr()),
+        prover_endpoint.connect_recovery(custodian_endpoint.addr()),
         custodian_endpoint.accept()
     );
     let (p_t, pw) = out.unwrap();

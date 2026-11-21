@@ -1,8 +1,14 @@
 //! Recovery material and purpose-limited root signatures, without daily control state.
 
+mod encrypted_card;
 mod recovery;
 mod recovery_card;
 
+pub use encrypted_card::{
+    Argon2idParams, ENCRYPTED_CARD_ARMOR_PREFIX, EncryptedRecoveryCard,
+    EncryptedRecoveryCardPreview, MAX_RECOVERY_HINT_BYTES, MIN_RECOVERY_PASSWORD_CHARS,
+    PASSWORD_CARD_TYPE,
+};
 pub use protocol_crypto::{EntropySource, EntropyUnavailable};
 pub use recovery::{IdentityError, RecoveryPhrase, RecoveryWords};
 pub use recovery_card::{RecoveryCard, RecoveryCardBytes};

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use client_core::host;
 use client_core::{
-    ClientErrorCode, DirectoryEntryInfo, EntryKind, FileContent, LockState, MemberRole,
-    OpenDecisionKind, OpenPrefMatchKindInfo, OpenPrefScopeKind, PackageInstallStatusKind,
-    SpaceInfo,
+    BindingMatchKindInfo, BindingScopeKind, ClientErrorCode, DirectoryEntryInfo, EntryKind,
+    FileContent, LockState, MemberRole, OpenDecisionKind, PackageInstallStatusKind,
+    ShellPtyStatusKind, SpaceInfo, TargetKindInfo,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -259,7 +259,12 @@ fn three_node_client_facade_e2e() {
         .await;
         assert_eq!(a2_content.bytes, b"initial plan");
 
-        let bob_card = host::prepare_recovery_card().expect("prepare bob recovery card");
+        let bob_card = host::prepare_encrypted_recovery_card(
+            "bob-strong-pass-123".to_owned(),
+            Some("bob favorite tea".to_owned()),
+        )
+        .await
+        .expect("prepare bob encrypted recovery card");
         let bob_inside_export = host::export_recovery_card_file(
             b3_dir.join("recovery.card").to_string_lossy().into_owned(),
             b3_dir.to_string_lossy().into_owned(),
@@ -269,14 +274,18 @@ fn three_node_client_facade_e2e() {
         assert_eq!(bob_inside_export.code, ClientErrorCode::InvalidInput);
         assert!(!b3_dir.join("recovery.card").exists());
 
-        let bob_recovery = root.0.join("bob3-recovery.card");
+        let bob_recovery = root.0.join("bob3-recovery.noosalt-card");
         host::export_recovery_card_file(
             bob_recovery.to_string_lossy().into_owned(),
             b3_dir.to_string_lossy().into_owned(),
             bob_card.card_bytes.clone(),
         )
-        .expect("export bob recovery card");
+        .expect("export bob encrypted recovery card");
         assert_eq!(std::fs::read(&bob_recovery).unwrap(), bob_card.card_bytes);
+        let bob_preview =
+            host::inspect_recovery_card(bob_card.card_armor.into_bytes()).expect("inspect armor");
+        assert_eq!(bob_preview.user_hex, bob_card.user_hex);
+        assert_eq!(bob_preview.hint.as_deref(), Some("bob favorite tea"));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -287,15 +296,6 @@ fn three_node_client_facade_e2e() {
             assert_eq!(mode & 0o077, 0);
         }
 
-        let bob_init = host::init_node(
-            b3_dir.to_string_lossy().into_owned(),
-            Some(b3_key.clone()),
-            None,
-            Some(bob_card.card_bytes),
-        )
-        .await
-        .expect("init bob3");
-        assert_eq!(bob_init.user_hex, bob_card.user_hex);
         let bob3 = host::open_node(
             b3_dir.to_string_lossy().into_owned(),
             Some(b3_key),
@@ -304,12 +304,18 @@ fn three_node_client_facade_e2e() {
         )
         .await
         .expect("open bob3");
+        let bob_init = host::initialize_node_identity_from_prepared(bob3, bob_card.preparation_id)
+            .await
+            .expect("init bob3");
+        assert_eq!(bob_init.user_hex, bob_card.user_hex);
 
         let invite = host::create_space_invitation(
             alice1,
             studio.space_hex.clone(),
             MemberRole::Editor,
             Some(bob_init.user_hex.clone()),
+            None,
+            None,
         )
         .await
         .expect("create invite");
@@ -413,9 +419,9 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
         AccessDomainId, DeviceRef, DomainControlId, EndpointId, ObjectId, ProtocolProfileId,
         UserControlId, UserId,
     };
-    use replica_kernel::Subject;
     use replica_kernel::authority::Role;
     use replica_kernel::replication::DomainInvitationV1;
+    use replica_kernel::{GrantAction, GrantAudience, Subject};
 
     struct TestEntropy([u8; 32]);
 
@@ -674,14 +680,30 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
         .unwrap_err();
         assert_eq!(ambiguous_write_err.code, ClientErrorCode::Conflict);
 
-        // Resource-addressed save_file_bytes must update only the targeted resource cleanly.
-        let first_before = host::read_file_bytes(
-            alice1,
-            conflicts[0].domain_hex.clone(),
-            conflicts[0].resource_hex.clone(),
+        // Resource-addressed save_file_bytes must update only the targeted resource cleanly
+        // once both conflict entries finish encrypted body download.
+        let first_before = poll_until(
+            Duration::from_secs(15),
+            || async {
+                let first = host::read_file_bytes(
+                    alice1,
+                    conflicts[0].domain_hex.clone(),
+                    conflicts[0].resource_hex.clone(),
+                )
+                .await
+                .ok()?;
+                let _second = host::read_file_bytes(
+                    alice1,
+                    conflicts[1].domain_hex.clone(),
+                    conflicts[1].resource_hex.clone(),
+                )
+                .await
+                .ok()?;
+                Some(first)
+            },
+            || Box::pin(async {}),
         )
-        .await
-        .expect("read first conflict entry");
+        .await;
         host::save_file_bytes(
             alice1,
             conflicts[1].domain_hex.clone(),
@@ -718,24 +740,32 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
             },
             control: UserControlId::from_object_id(ObjectId::from_bytes([2; 32])),
         };
+        let ep_id = EndpointId::from_bytes([5; 32]);
         let standalone_inv = DomainInvitationV1::sign(
             CeremonySecret::generate(&mut entropy).unwrap(),
             ProtocolProfileId::from_bytes([3; 32]),
             inviter,
-            EndpointId::from_bytes([5; 32]),
+            ep_id,
             Vec::new(),
-            AccessDomainId::from_bytes([6; 32]),
-            DomainControlId::from_object_id(ObjectId::from_bytes([8; 32])),
             None,
-            Role::Viewer,
-            true,
-            None,
+            GrantAction::AdmitMember {
+                domain: AccessDomainId::from_bytes([6; 32]),
+                domain_genesis: DomainControlId::from_object_id(ObjectId::from_bytes([8; 32])),
+                space: None,
+                role: Role::Viewer,
+                include_history: true,
+                audience: GrantAudience::Targeted(UserId::from_bytes([1; 32])),
+            },
             &key,
         )
         .unwrap();
         let standalone_bundle = client_core::InvitationBundleV1 {
             invitation: standalone_inv,
-            addrs: vec!["127.0.0.1:4433".to_owned()],
+            entrypoints: vec![client_core::InvitationEntrypoint {
+                endpoint: ep_id,
+                addrs: vec!["127.0.0.1:4433".to_owned()],
+            }],
+            hint_space_name: None,
         };
         let standalone_err = host::claim_invitation(alice1, standalone_bundle.to_hex())
             .await
@@ -779,19 +809,32 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             .await
             .expect("create space");
 
-        let installed_init = host::pkg_list_installed(node, space.space_hex.clone())
+        let desk = host::proc_spawn_desktop(
+            node,
+            space.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn desktop");
+        assert_eq!(desk.ppid, None);
+        assert_eq!(desk.app_id, "com.noosalt.desktop");
+
+        let installed_init = host::pkg_list_installed(node, desk.pid)
             .await
             .expect("list installed");
-        assert_eq!(installed_init.len(), 4);
+        assert_eq!(installed_init.len(), 6);
 
-        let desk = host::proc_spawn_desktop(node, space.space_hex.clone(), false)
-            .await
-            .expect("spawn desktop");
-        assert_eq!(desk.ppid, None);
-        let files = host::proc_spawn_app(node, desk.pid, "files".to_owned())
+        let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned())
             .await
             .expect("spawn files");
         assert_eq!(files.ppid, Some(desk.pid));
+        let store = host::proc_spawn_app(node, desk.pid, "com.noosalt.app-store".to_owned())
+            .await
+            .expect("spawn app-store");
+        let denied_pkg = host::pkg_list_installed(node, files.pid)
+            .await
+            .unwrap_err();
+        assert_eq!(denied_pkg.code, ClientErrorCode::PermissionDenied);
 
         host::vfs_mkdir(node, files.pid, "/space/docs".to_owned())
             .await
@@ -815,35 +858,35 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         host::vfs_mkdir(node, files.pid, "/space/apps".to_owned())
             .await
             .expect("mkdir apps");
-        host::vfs_mkdir(node, files.pid, "/space/apps/custom-editor".to_owned())
+        host::vfs_mkdir(node, files.pid, "/space/apps/u.test.custom-editor".to_owned())
             .await
             .expect("mkdir custom-editor");
         host::vfs_write(
             node,
             files.pid,
-            "/space/apps/custom-editor/manifest.json".to_owned(),
-            br#"{"schema_version":1,"id":"custom-editor","name":"Custom MD","version":"1","entry":"index.html","ui_kit":true,"launch_mode":"multi_instance","capabilities":[],"requested_mounts":[],"file_handlers":[{"id":"md","actions":["edit"],"mime_types":["text/markdown"],"extensions":[".md"]}]}"#.to_vec(),
+            "/space/apps/u.test.custom-editor/manifest.json".to_owned(),
+            br#"{"schema_version":1,"id":"u.test.custom-editor","name":"Custom MD","version":"1","entry":"index.html","ui_kit":true,"launch_mode":"multi_instance","capabilities":[],"requested_mounts":[],"file_handlers":[{"id":"md","actions":["edit"],"mime_types":["text/markdown"],"extensions":[".md"]}]}"#.to_vec(),
         )
         .await
         .expect("write custom manifest");
         host::vfs_write(
             node,
             files.pid,
-            "/space/apps/custom-editor/index.html".to_owned(),
+            "/space/apps/u.test.custom-editor/index.html".to_owned(),
             b"<h1>Custom V1</h1>".to_vec(),
         )
         .await
         .expect("write custom html");
 
         // Uninstalled Space package is NotInstalled in catalog and cannot hijack sys.open.
-        let cat_before = host::pkg_inspect_catalog(
-            node,
-            space.space_hex.clone(),
-            "custom-editor".to_owned(),
-        )
-        .await
-        .expect("inspect catalog");
-        assert_eq!(cat_before.install_status, PackageInstallStatusKind::NotInstalled);
+        let cat_before =
+            host::pkg_inspect_catalog(node, store.pid, "u.test.custom-editor".to_owned())
+                .await
+                .expect("inspect catalog");
+        assert_eq!(
+            cat_before.install_status,
+            PackageInstallStatusKind::NotInstalled
+        );
 
         let before_open = host::sys_resolve_open(
             node,
@@ -855,13 +898,29 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .await
         .expect("resolve open before install");
         assert_eq!(before_open.decision, OpenDecisionKind::AutoLaunch);
-        assert_eq!(before_open.auto_app_id.as_deref(), Some("text-editor"));
+        assert_eq!(
+            before_open.auto_app_id.as_deref(),
+            Some("com.noosalt.text-editor")
+        );
+
+        // Reserved com.noosalt.* impersonation install is rejected.
+        let impersonation_err = host::pkg_install_or_update(
+            node,
+            store.pid,
+            "com.noosalt.members".to_owned(),
+            vec![],
+            vec![],
+            41_000,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(impersonation_err.code, ClientErrorCode::PermissionDenied);
 
         // Install into /local -> immutable snapshot!
         let inst = host::pkg_install_or_update(
             node,
-            space.space_hex.clone(),
-            "custom-editor".to_owned(),
+            store.pid,
+            "u.test.custom-editor".to_owned(),
             vec![],
             vec![],
             42_000,
@@ -874,21 +933,21 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         host::vfs_write(
             node,
             files.pid,
-            "/space/apps/custom-editor/index.html".to_owned(),
+            "/space/apps/u.test.custom-editor/index.html".to_owned(),
             b"<h1>TAMPERED</h1>".to_vec(),
         )
         .await
         .expect("tamper source");
-        let after_tamper = host::pkg_inspect_catalog(
-            node,
-            space.space_hex.clone(),
-            "custom-editor".to_owned(),
-        )
-        .await
-        .expect("inspect after tamper");
-        assert_eq!(after_tamper.install_status, PackageInstallStatusKind::UpdateAvailable);
+        let after_tamper =
+            host::pkg_inspect_catalog(node, store.pid, "u.test.custom-editor".to_owned())
+                .await
+                .expect("inspect after tamper");
+        assert_eq!(
+            after_tamper.install_status,
+            PackageInstallStatusKind::UpdateAvailable
+        );
 
-        // Two installed handlers -> Choose -> commit & persist Space preference.
+        // Two installed handlers -> Choose -> commit & persist Space binding.
         let resolve_choose = host::sys_resolve_open(
             node,
             files.pid,
@@ -907,9 +966,9 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             desk.pid,
             "/space/docs/readme.md".to_owned(),
             "edit".to_owned(),
-            "custom-editor".to_owned(),
-            Some(OpenPrefScopeKind::Space),
-            Some(OpenPrefMatchKindInfo::Extension),
+            "u.test.custom-editor".to_owned(),
+            Some(BindingScopeKind::Space),
+            Some(BindingMatchKindInfo::Extension),
         )
         .await
         .expect("commit open");
@@ -932,13 +991,13 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             .unwrap_err();
         assert_eq!(unmounted.code, ClientErrorCode::NotFound);
 
-        let prefs = host::prefs_list_open_with(node, space.space_hex.clone())
+        let bindings = host::bindings_list(node, store.pid)
             .await
-            .expect("list prefs");
-        assert_eq!(prefs.len(), 1);
-        assert_eq!(prefs[0].app_id, "custom-editor");
+            .expect("list bindings");
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].target_package_id, "u.test.custom-editor");
 
-        // Subsequent resolve_open uses persisted preference automatically.
+        // Subsequent resolve_open uses persisted binding automatically.
         let auto_custom = host::sys_resolve_open(
             node,
             files.pid,
@@ -949,10 +1008,53 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .await
         .expect("resolve preferred");
         assert_eq!(auto_custom.decision, OpenDecisionKind::AutoLaunch);
-        assert_eq!(auto_custom.auto_app_id.as_deref(), Some("custom-editor"));
+        assert_eq!(auto_custom.auto_app_id.as_deref(), Some("u.test.custom-editor"));
+
+        // Streaming range read + CAS conflict check via VFS handle.
+        let st_readme = host::vfs_stat(node, files.pid, "/space/docs/readme.md".to_owned())
+            .await
+            .expect("stat readme");
+        let ver0 = st_readme.version_hex.expect("readme version_hex");
+        let open_h = host::vfs_open(node, files.pid, "/space/docs/readme.md".to_owned(), false)
+            .await
+            .expect("open readme handle");
+        let chunk0 = host::vfs_read_range(node, files.pid, open_h, 0, 5)
+            .await
+            .expect("read range 0..5");
+        assert_eq!(chunk0.data, b"# Hel");
+        assert!(!chunk0.eof);
+        let chunk1 = host::vfs_read_range(node, files.pid, open_h, 5, 16)
+            .await
+            .expect("read range 5..");
+        assert_eq!(chunk1.data, b"lo OS");
+        assert!(chunk1.eof);
+        host::vfs_close(node, files.pid, open_h)
+            .await
+            .expect("close handle");
+
+        let ver1 = host::vfs_write_cas(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            b"# Hello CAS".to_vec(),
+            Some(ver0.clone()),
+        )
+        .await
+        .expect("cas write with matching version");
+        assert!(ver1.is_some());
+        let cas_conflict = host::vfs_write_cas(
+            node,
+            files.pid,
+            "/space/docs/readme.md".to_owned(),
+            b"# Stale".to_vec(),
+            Some(ver0),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(cas_conflict.code, ClientErrorCode::Conflict);
 
         // Save As from blank text-editor writes file and grants single-file handle.
-        let blank_ed = host::proc_spawn_app(node, desk.pid, "text-editor".to_owned())
+        let blank_ed = host::proc_spawn_app(node, desk.pid, "com.noosalt.text-editor".to_owned())
             .await
             .expect("spawn blank editor");
         let saved_target = host::sys_commit_save_as(
@@ -971,8 +1073,8 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             b"scratch-ok"
         );
 
-        // CRDT cold/shallow snapshot continues working over process namespace.
-        host::crdt_apply_edit(
+        // Causal shallow vs anonymized clean CRDT snapshot export.
+        let doc_live = host::crdt_apply_edit(
             node,
             files.pid,
             "/space/notes.noocrdt".to_owned(),
@@ -980,7 +1082,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         )
         .await
         .expect("insert text into crdt doc");
-        let deleted = host::crdt_apply_edit(
+        let _ = host::crdt_apply_edit(
             node,
             files.pid,
             "/space/notes.noocrdt".to_owned(),
@@ -988,31 +1090,168 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         )
         .await
         .expect("delete secret range");
-        assert_eq!(deleted.text, "public end");
-        let exported = host::crdt_export_shallow_snapshot(
+        let _ = doc_live;
+        let cur_doc = host::crdt_open(node, files.pid, "/space/notes.noocrdt".to_owned())
+            .await
+            .expect("open crdt doc");
+        assert_eq!(cur_doc.text, "public end");
+
+        let shallow_exported = host::crdt_export_shallow_snapshot(
+            node,
+            files.pid,
+            "/space/notes.noocrdt".to_owned(),
+            "/space/shallow.noocrdt".to_owned(),
+        )
+        .await
+        .expect("export causal shallow snapshot");
+        assert_eq!(shallow_exported.state.text, "public end");
+        assert_eq!(shallow_exported.state.frontiers, cur_doc.frontiers);
+
+        let clean_exported = host::crdt_export_clean_snapshot(
             node,
             files.pid,
             "/space/notes.noocrdt".to_owned(),
             "/space/clean.noocrdt".to_owned(),
         )
         .await
-        .expect("export shallow snapshot");
-        assert_eq!(exported.state.text, "public end");
-        let raw_shallow = host::vfs_read(node, files.pid, "/space/clean.noocrdt".to_owned())
+        .expect("export clean snapshot");
+        assert_eq!(clean_exported.state.text, "public end");
+        assert_ne!(clean_exported.state.frontiers, cur_doc.frontiers);
+        let raw_clean = host::vfs_read(node, files.pid, "/space/clean.noocrdt".to_owned())
             .await
-            .expect("read shallow file");
-        assert!(!raw_shallow.windows(b"SECRET_TOKEN".len()).any(|w| w == b"SECRET_TOKEN"));
+            .expect("read clean file");
+        assert!(
+            !raw_clean
+                .windows(b"SECRET_TOKEN".len())
+                .any(|w| w == b"SECRET_TOKEN")
+        );
 
-        // Uninstall kills custom-editor process and clears prefs; lock invalidates all.
-        let uninst = host::pkg_uninstall(node, space.space_hex.clone(), "custom-editor".to_owned())
+        // Real bashkit shell + interactive PTY via com.noosalt.terminal.
+        let term = host::proc_spawn_app(node, desk.pid, "com.noosalt.terminal".to_owned())
             .await
-            .expect("uninstall");
+            .expect("spawn terminal");
+        let sh_out = host::shell_exec(
+            node,
+            term.pid,
+            Some("/space/docs".to_owned()),
+            "cat readme.md | tr 'a-z' 'A-Z'".to_owned(),
+        )
+        .await
+        .expect("shell_exec bashkit pipe");
+        assert_eq!(sh_out.exit_code, 0);
+        assert_eq!(sh_out.stdout.trim(), "# HELLO CAS");
+        assert_eq!(sh_out.cwd, "/space/docs");
+
+        let pty = host::shell_pty_open(node, term.pid, Some("/space".to_owned()), 24, 80)
+            .await
+            .expect("open pty");
+        assert_eq!(pty.status, ShellPtyStatusKind::Idle);
+        let poll = host::shell_pty_write(
+            node,
+            term.pid,
+            pty.pty_id,
+            b"echo PTY_OK > /space/pty_note.txt\n".to_vec(),
+        )
+        .await
+        .expect("write pty command");
+        assert_eq!(poll.status, ShellPtyStatusKind::Idle);
+        assert_eq!(
+            host::vfs_read(node, files.pid, "/space/pty_note.txt".to_owned())
+                .await
+                .expect("read file created via pty"),
+            b"PTY_OK\n"
+        );
+        host::shell_pty_resize(node, term.pid, pty.pty_id, 30, 100)
+            .await
+            .expect("resize pty");
+        let transcript = host::shell_pty_transcript(node, term.pid, pty.pty_id)
+            .await
+            .expect("pty transcript");
+        assert!(!transcript.is_empty());
+        host::shell_pty_close(node, term.pid, pty.pty_id)
+            .await
+            .expect("close pty");
+
+        // Process-bound Members syscalls enforce capabilities & SpaceRescue blocks third-party apps.
+        let denied_list = host::members_list(node, files.pid).await.unwrap_err();
+        assert_eq!(denied_list.code, ClientErrorCode::PermissionDenied);
+        let denied_inv = host::members_create_invitation(
+            node,
+            files.pid,
+            MemberRole::Editor,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied_inv.code, ClientErrorCode::PermissionDenied);
+
+        let members_app = host::proc_spawn_app(node, desk.pid, "com.noosalt.members".to_owned())
+            .await
+            .expect("spawn members app");
+        let members_listed = host::members_list(node, members_app.pid)
+            .await
+            .expect("members list via process");
+        assert_eq!(members_listed.len(), 1);
+        assert!(members_listed[0].is_owner);
+        let inv = host::members_create_invitation(
+            node,
+            members_app.pid,
+            MemberRole::Editor,
+            None,
+            Some(2),
+            None,
+        )
+        .await
+        .expect("members create invitation");
+        assert!(!inv.invitation_hex.is_empty());
+        assert!(!inv.bundle_hex.is_empty());
+        let listed_grants = host::members_list_grants(node, members_app.pid)
+            .await
+            .expect("members list grants");
+        assert!(listed_grants.iter().any(|g| {
+            g.grant_id_hex == inv.invitation_hex && g.max_uses == Some(2) && !g.revoked
+        }));
+        let rev_res =
+            host::members_revoke_grant(node, members_app.pid, inv.invitation_hex.clone())
+                .await
+                .expect("members revoke grant");
+        assert!(rev_res.executed);
+        let rev_grants = host::members_list_grants(node, members_app.pid)
+            .await
+            .expect("members list grants after revoke");
+        assert!(
+            rev_grants
+                .iter()
+                .any(|g| g.grant_id_hex == inv.invitation_hex && g.revoked)
+        );
+
+        let rescue_desk = host::proc_spawn_desktop(
+            node,
+            space.space_hex.clone(),
+            TargetKindInfo::SpaceRescue,
+        )
+        .await
+        .expect("spawn rescue desktop");
+        assert!(rescue_desk.built_in);
+        let rescue_blocked =
+            host::proc_spawn_app(node, rescue_desk.pid, "u.test.custom-editor".to_owned())
+                .await
+                .unwrap_err();
+        assert_eq!(rescue_blocked.code, ClientErrorCode::PermissionDenied);
+
+        // Uninstall kills custom-editor process and clears Space bindings; lock invalidates all.
+        let uninst =
+            host::pkg_uninstall(node, store.pid, "u.test.custom-editor".to_owned())
+                .await
+                .expect("uninstall");
         assert!(uninst.removed);
         assert!(uninst.killed_pids.contains(&launched.pid));
         assert!(
-            host::prefs_list_open_with(node, space.space_hex.clone())
+            host::bindings_list(node, store.pid)
                 .await
-                .expect("prefs cleared")
+                .expect("bindings cleared")
                 .is_empty()
         );
 
@@ -1020,7 +1259,300 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let invalidated = host::vfs_stat(node, files.pid, "/space/docs/readme.md".to_owned())
             .await
             .unwrap_err();
-        assert_eq!(invalidated.code, ClientErrorCode::PermissionDenied);
+        assert_eq!(invalidated.code, ClientErrorCode::SessionInvalidated);
         host::close_node(node).await.expect("close node");
+    });
+}
+
+#[test]
+fn cold_recovery_handover_and_retire_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build test tokio runtime");
+
+    rt.block_on(async {
+        let root = TempDirGuard::new("recovery");
+        let a1_dir = root.0.join("alice1");
+        let a2_dir = root.0.join("alice2");
+        let a1_key = a1_dir.join("store.key").to_string_lossy().into_owned();
+        let a2_key = a2_dir.join("store.key").to_string_lossy().into_owned();
+
+        let card = host::prepare_encrypted_recovery_card(
+            "correct-horse-battery".to_owned(),
+            Some("mint cafe".to_owned()),
+        )
+        .await
+        .expect("prepare encrypted card");
+        let preview_bin =
+            host::inspect_recovery_card(card.card_bytes.clone()).expect("inspect binary");
+        let preview_armor = host::inspect_recovery_card(card.card_armor.clone().into_bytes())
+            .expect("inspect armor");
+        assert_eq!(preview_bin.user_hex, card.user_hex);
+        assert_eq!(preview_armor.user_hex, card.user_hex);
+        assert_eq!(preview_bin.hint.as_deref(), Some("mint cafe"));
+        assert_eq!(preview_armor.hint.as_deref(), Some("mint cafe"));
+
+        let alice1 = host::open_node(
+            a1_dir.to_string_lossy().into_owned(),
+            Some(a1_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open blank alice1");
+        let a1_init =
+            host::initialize_node_identity_from_prepared(alice1, card.preparation_id.clone())
+                .await
+                .expect("init alice1 from prepared");
+        assert_eq!(a1_init.user_hex, card.user_hex);
+        assert_eq!(
+            host::initialize_node_identity_from_prepared(alice1, card.preparation_id)
+                .await
+                .unwrap_err()
+                .code,
+            ClientErrorCode::NotFound
+        );
+
+        let vault = host::create_space(alice1, "Vault".to_owned())
+            .await
+            .expect("create Vault space");
+        let saved_note = host::write_file_in(
+            alice1,
+            vault.domain_hex.clone(),
+            vault.root_resource_hex.clone(),
+            "secret-note.txt".to_owned(),
+            b"recovered-over-quic".to_vec(),
+        )
+        .await
+        .expect("write secret-note.txt");
+
+        let assist_bundle = host::create_recovery_assist_bundle(alice1)
+            .await
+            .expect("create assist bundle");
+        let assist_preview =
+            client_core::inspect_recovery_assist_bundle(&assist_bundle).expect("inspect assist");
+        assert_eq!(assist_preview.id_hex, a1_init.endpoint_hex);
+
+        let alice2 = host::open_node(
+            a2_dir.to_string_lossy().into_owned(),
+            Some(a2_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open blank alice2");
+
+        let wrong_pw = host::recover_node_identity(
+            alice2,
+            card.card_bytes,
+            "wrong-pass-123".to_owned(),
+            assist_bundle.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(wrong_pw.code, ClientErrorCode::WrongPassword);
+
+        let a2_init = host::recover_node_identity(
+            alice2,
+            card.card_armor.into_bytes(),
+            "correct-horse-battery".to_owned(),
+            assist_bundle,
+        )
+        .await
+        .expect("recover alice2");
+        assert_eq!(a2_init.user_hex, a1_init.user_hex);
+
+        let a2_vault: SpaceInfo = poll_until(
+            Duration::from_secs(15),
+            || async {
+                host::list_spaces(alice2)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .find(|s| s.space_hex == vault.space_hex && s.crypto_ready)
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+
+        let a2_note_entry: DirectoryEntryInfo = poll_until(
+            Duration::from_secs(15),
+            || async {
+                host::list_directory_by_ref(
+                    alice2,
+                    a2_vault.domain_hex.clone(),
+                    a2_vault.root_resource_hex.clone(),
+                )
+                .await
+                .ok()?
+                .into_iter()
+                .find(|e| e.name == "secret-note.txt" && e.kind == EntryKind::File)
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+
+        let a2_content: FileContent = poll_until(
+            Duration::from_secs(15),
+            || async {
+                host::read_file_bytes(
+                    alice2,
+                    a2_note_entry.domain_hex.clone(),
+                    a2_note_entry.resource_hex.clone(),
+                )
+                .await
+                .ok()
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+        assert_eq!(a2_content.bytes, b"recovered-over-quic");
+        assert_eq!(a2_content.version_hex, saved_note.version_hex);
+
+        let a1_devices = poll_until(
+            Duration::from_secs(15),
+            || async {
+                let devs = host::list_devices(alice1).await.ok()?;
+                let a2_mgr = devs.iter().any(|d| {
+                    d.device_hex == a2_init.device_hex && d.is_management_host && !d.is_retired
+                });
+                (devs.len() == 2 && a2_mgr).then_some(devs)
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+        assert!(
+            a1_devices
+                .iter()
+                .any(|d| d.is_local && !d.is_management_host)
+        );
+
+        host::request_management_handover(alice1)
+            .await
+            .expect("request handover");
+        poll_until(
+            Duration::from_secs(15),
+            || async {
+                let devs = host::list_devices(alice1).await.ok()?;
+                devs.iter()
+                    .any(|d| d.is_local && d.is_management_host)
+                    .then_some(())
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+
+        let retire_res = host::retire_device(alice1, a2_init.device_hex.clone())
+            .await
+            .expect("retire alice2");
+        assert!(retire_res.executed);
+        poll_until(
+            Duration::from_secs(15),
+            || async {
+                let devs = host::list_devices(alice1).await.ok()?;
+                devs.iter()
+                    .any(|d| d.device_hex == a2_init.device_hex && d.is_retired)
+                    .then_some(())
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+
+        host::write_file_in(
+            alice1,
+            vault.domain_hex.clone(),
+            vault.root_resource_hex.clone(),
+            "post-retire-secret.txt".to_owned(),
+            b"excluded-from-alice2".to_vec(),
+        )
+        .await
+        .expect("alice1 post-retire write");
+
+        match host::write_file_in(
+            alice2,
+            a2_vault.domain_hex.clone(),
+            a2_vault.root_resource_hex.clone(),
+            "rogue-after-retire.txt".to_owned(),
+            b"must-not-sync".to_vec(),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.code,
+                    ClientErrorCode::DeviceRetired
+                        | ClientErrorCode::Conflict
+                        | ClientErrorCode::PermissionDenied
+                ) => {}
+            Err(e) => panic!("unexpected error on retired device write: {e:?}"),
+        }
+
+        for _ in 0..6 {
+            let _ = host::trigger_sync(alice1).await;
+            let _ = host::trigger_sync(alice2).await;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        let a1_entries = host::list_directory_by_ref(
+            alice1,
+            vault.domain_hex.clone(),
+            vault.root_resource_hex.clone(),
+        )
+        .await
+        .expect("list alice1 Vault after retirement");
+        assert!(
+            !a1_entries
+                .iter()
+                .any(|e| e.name == "rogue-after-retire.txt"),
+            "alice1 must reject post-retire edits from retired alice2"
+        );
+        let a2_entries = host::list_directory_by_ref(
+            alice2,
+            a2_vault.domain_hex.clone(),
+            a2_vault.root_resource_hex.clone(),
+        )
+        .await
+        .expect("list alice2 Vault after retirement");
+        assert!(
+            !a2_entries
+                .iter()
+                .any(|e| e.name == "post-retire-secret.txt"),
+            "retired alice2 must not receive post-retire writes from alice1"
+        );
+
+        host::close_node(alice1).await.expect("close alice1");
+        host::close_node(alice2).await.expect("close alice2");
     });
 }

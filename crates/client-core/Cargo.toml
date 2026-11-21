@@ -22,16 +22,18 @@ protocol-types.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 space-apps.workspace = true
-space-shell.workspace = true
 space-vfs.workspace = true
+space-vfs-adapters.workspace = true
 sys-apps.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
+unicode-normalization.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+space-shell.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

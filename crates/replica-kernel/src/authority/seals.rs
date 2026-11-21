@@ -301,6 +301,7 @@ impl Authority {
             let dist = source.binding().distribution;
             let accessible = source.distribution.plan.identities.contains_key(&user)
                 || self.history_readers.contains(&(dist, user))
+                || self.phase_grant_readers.contains(&(dist, user))
                 || self
                     .history_grants
                     .iter()
@@ -314,6 +315,15 @@ impl Authority {
                                 .recipients
                                 .identities
                                 .contains_key(&user)
+                    })
+                || self
+                    .phase_grants
+                    .iter()
+                    .any(|(grant_control, grant_source)| {
+                        self.selected_history
+                            .contains(head.control(), *grant_control)
+                            && grant_source.grant.source_binding.distribution == dist
+                            && grant_source.grant.plan.identities.contains_key(&user)
                     });
             if !accessible {
                 return Ok(false);

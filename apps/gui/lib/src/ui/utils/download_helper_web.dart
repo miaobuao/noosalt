@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
@@ -43,6 +44,10 @@ Future<bool> saveRecoveryCardBytes(Uint8List bytes, String fileName) async {
     try {
       body.callMethod<JSAny?>('removeChild'.toJS, anchor);
     } catch (_) {}
-    urlApi.callMethod<JSAny?>('revokeObjectURL'.toJS, objectUrl);
+    Timer(const Duration(seconds: 60), () {
+      try {
+        urlApi.callMethod<JSAny?>('revokeObjectURL'.toJS, objectUrl);
+      } catch (_) {}
+    });
   }
 }

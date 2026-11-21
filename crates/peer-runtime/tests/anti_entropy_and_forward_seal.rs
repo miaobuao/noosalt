@@ -23,7 +23,7 @@ use protocol_types::{
     ProtocolProfileId, ResourceId, ResourceRef, SpaceId,
 };
 use replica_kernel::authority::Role;
-use replica_kernel::{ControlStatus, RuleError, Subject};
+use replica_kernel::{ControlStatus, GrantAudience, RuleError, Subject};
 
 const ID_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd1; 32]);
 const PROTO_PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc1; 32]);
@@ -345,7 +345,13 @@ async fn forward_only_admission_and_sparse_seal_proof_persistence() {
         )
         .unwrap();
     let err = alice
-        .create_space_invitation(space_id, Role::Editor, false, None)
+        .create_space_invitation(
+            space_id,
+            Role::Editor,
+            false,
+            GrantAudience::Open { max_uses: Some(1) },
+            None,
+        )
         .unwrap_err();
     assert!(matches!(
         err,
@@ -370,7 +376,13 @@ async fn forward_only_admission_and_sparse_seal_proof_persistence() {
         )
         .unwrap();
     let err = alice
-        .create_domain_invitation(d_nonempty, Role::Viewer, false, None)
+        .create_domain_invitation(
+            d_nonempty,
+            Role::Viewer,
+            false,
+            GrantAudience::Open { max_uses: Some(1) },
+            None,
+        )
         .unwrap_err();
     assert!(matches!(
         err,
@@ -385,10 +397,17 @@ async fn forward_only_admission_and_sparse_seal_proof_persistence() {
         .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), d_collab)
         .unwrap();
     let inv = alice
-        .create_domain_invitation(d_collab, Role::Editor, false, Some(bob_subj.user))
+        .create_domain_invitation(
+            d_collab,
+            Role::Editor,
+            false,
+            GrantAudience::Targeted(bob_subj.user),
+            None,
+        )
         .unwrap();
+    let alice_ep = alice.endpoint_id();
     let claim_status = bob
-        .claim_invitation(inv, alice_addrs.clone())
+        .claim_invitation(inv, vec![(alice_ep, alice_addrs.clone())], None)
         .await
         .unwrap();
     assert_eq!(claim_status.domain, d_collab);
@@ -558,11 +577,21 @@ async fn offline_divergence_merge_and_revoked_branch_exclusion() {
         .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), domain)
         .unwrap();
     let inv = alice1
-        .create_domain_invitation(domain, Role::Editor, false, Some(bob_subj.user))
+        .create_domain_invitation(
+            domain,
+            Role::Editor,
+            false,
+            GrantAudience::Targeted(bob_subj.user),
+            None,
+        )
         .unwrap();
-    bob.claim_invitation(inv, alice1_addrs.clone())
-        .await
-        .unwrap();
+    bob.claim_invitation(
+        inv,
+        vec![(alice1.endpoint_id(), alice1_addrs.clone())],
+        None,
+    )
+    .await
+    .unwrap();
     bob.register_peer_addr(alice1.endpoint_id(), alice1_addrs.clone())
         .unwrap();
 
@@ -748,9 +777,15 @@ async fn realtime_crdt_delta_authenticates_peers_and_rejects_non_members() {
         .create_domain(OperationId::from_bytes(rand_32(&mut entropy)), domain)
         .unwrap();
     let inv = alice
-        .create_domain_invitation(domain, Role::Editor, false, Some(bob_subj.user))
+        .create_domain_invitation(
+            domain,
+            Role::Editor,
+            false,
+            GrantAudience::Targeted(bob_subj.user),
+            None,
+        )
         .unwrap();
-    bob.claim_invitation(inv, alice_addrs.clone())
+    bob.claim_invitation(inv, vec![(alice.endpoint_id(), alice_addrs.clone())], None)
         .await
         .unwrap();
     bob.register_peer_addr(alice.endpoint_id(), alice_addrs.clone())
@@ -778,13 +813,7 @@ async fn realtime_crdt_delta_authenticates_peers_and_rejects_non_members() {
         resource: ResourceId::from_bytes(rand_32(&mut entropy)),
     };
     let mut doc_a = crdt_doc::CrdtDoc::new();
-    let delta = doc_a
-        .edit_text_insert(
-            crdt_doc::ReplicaId::from_bytes([0xaa; 32]),
-            0,
-            "hello realtime",
-        )
-        .unwrap();
+    let delta = doc_a.edit_text_insert(0, "hello realtime").unwrap();
 
     let bob_cursor = bob.latest_cursor();
     let sent = alice

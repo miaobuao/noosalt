@@ -64,19 +64,31 @@ object AndroidKeystoreHelper {
 
     @JvmStatic
     fun decrypt(alias: String, aad: ByteArray, iv: ByteArray, ciphertext: ByteArray): ByteArray? {
-        if (iv.size != GCM_IV_LEN_BYTES) {
-            throw InvalidKeyException("Unexpected AndroidKeyStore GCM IV length")
+        synchronized(lock) {
+            if (iv.size != GCM_IV_LEN_BYTES) {
+                throw InvalidKeyException("Unexpected AndroidKeyStore GCM IV length")
+            }
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (!keyStore.containsAlias(alias)) {
+                return null
+            }
+            val key = keyStore.getKey(alias, null) as? SecretKey
+                ?: throw InvalidKeyException("AndroidKeyStore entry is not a SecretKey")
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LEN_BITS, iv))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(ciphertext)
         }
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        if (!keyStore.containsAlias(alias)) {
-            return null
+    }
+
+    @JvmStatic
+    fun delete(alias: String) {
+        synchronized(lock) {
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            if (keyStore.containsAlias(alias)) {
+                keyStore.deleteEntry(alias)
+            }
         }
-        val key = keyStore.getKey(alias, null) as? SecretKey
-            ?: throw InvalidKeyException("AndroidKeyStore entry is not a SecretKey")
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(GCM_TAG_LEN_BITS, iv))
-        cipher.updateAAD(aad)
-        return cipher.doFinal(ciphertext)
     }
 
     private fun getOrCreateKey(alias: String): SecretKey {

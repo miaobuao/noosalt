@@ -1,5 +1,42 @@
+fn map_writer_error(
+    error: replica_kernel::repository::RepositoryError,
+) -> peer_workflows::RecoveryMaterialError {
+    use peer_workflows::RecoveryMaterialError as Error;
+    match error {
+        replica_kernel::repository::RepositoryError::Busy => Error::Busy,
+        replica_kernel::repository::RepositoryError::Corrupt => Error::InvalidMaterial,
+        replica_kernel::repository::RepositoryError::OutcomeUnknown => Error::OutcomeUnknown,
+        _ => Error::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod writer_error_tests {
+    use super::map_writer_error;
+    use peer_workflows::RecoveryMaterialError as Error;
+    use replica_kernel::repository::RepositoryError;
+
+    #[test]
+    fn writer_error_mapping_preserves_outcome_unknown() {
+        assert_eq!(map_writer_error(RepositoryError::Busy), Error::Busy);
+        assert_eq!(
+            map_writer_error(RepositoryError::Corrupt),
+            Error::InvalidMaterial
+        );
+        assert_eq!(
+            map_writer_error(RepositoryError::OutcomeUnknown),
+            Error::OutcomeUnknown
+        );
+        assert_eq!(
+            map_writer_error(RepositoryError::Unavailable),
+            Error::Unavailable
+        );
+    }
+}
+
 #[cfg(unix)]
 mod unix_host {
+    use super::map_writer_error;
     use std::ffi::OsStr;
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
@@ -418,14 +455,6 @@ mod unix_host {
     fn uncertain(_: std::io::Error) -> Error {
         Error::OutcomeUnknown
     }
-
-    fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> Error {
-        match error {
-            replica_kernel::repository::RepositoryError::Busy => Error::Busy,
-            replica_kernel::repository::RepositoryError::Corrupt => Error::InvalidMaterial,
-            _ => Error::Unavailable,
-        }
-    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -452,6 +481,7 @@ use zeroize::Zeroizing;
 
 #[cfg(not(unix))]
 mod windows_host {
+    use super::map_writer_error;
     use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
     use std::path::{Path, PathBuf};
@@ -635,14 +665,6 @@ mod windows_host {
             .map_err(|_| Error::Unavailable)?;
         let card = RecoveryCard::import(&bytes).map_err(|_| Error::InvalidMaterial)?;
         Ok(Some(card))
-    }
-
-    fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> Error {
-        match error {
-            replica_kernel::repository::RepositoryError::Busy => Error::Busy,
-            replica_kernel::repository::RepositoryError::Corrupt => Error::InvalidMaterial,
-            _ => Error::Unavailable,
-        }
     }
 }
 

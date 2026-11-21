@@ -19,6 +19,7 @@ pub enum DeviceSigningPurpose {
     PairingAuthentication,
     DomainInvitation,
     InvitationClaim,
+    SignedGrant,
 }
 
 impl DeviceSigningPurpose {
@@ -35,6 +36,7 @@ impl DeviceSigningPurpose {
             Self::PairingAuthentication => SigningDomain::PairingAuthentication,
             Self::DomainInvitation => SigningDomain::DomainInvitation,
             Self::InvitationClaim => SigningDomain::InvitationClaim,
+            Self::SignedGrant => SigningDomain::SignedGrant,
         }
     }
 }

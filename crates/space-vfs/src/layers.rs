@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use net_transport::ScopedFuture;
-
-use crate::{VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+};
 
 /// Enforces strict read-only semantics on any underlying backend.
 pub struct ReadOnlyBackend {
@@ -62,6 +62,24 @@ impl VfsBackend for ReadOnlyBackend {
         _from: &'a VfsPath,
         _to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        self.inner.read_range(path, offset, len)
+    }
+
+    fn write_cas<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+        _expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
 }
@@ -152,6 +170,32 @@ impl VfsBackend for SubtreeBackend {
             let full_from = self.translate(from)?;
             let full_to = self.translate(to)?;
             self.inner.rename(&full_from, &full_to).await
+        })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.read_range(&full, offset, len).await
+        })
+    }
+
+    fn write_cas<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner
+                .write_cas(&full, data, expected_version_hex)
+                .await
         })
     }
 }
@@ -294,6 +338,45 @@ impl VfsBackend for SingleFileBackend {
         _to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner.read_range(&self.target_path, offset, len).await
+        })
+    }
+
+    fn write_cas<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner
+                .write_cas(&self.target_path, data, expected_version_hex)
+                .await
+        })
     }
 }
 

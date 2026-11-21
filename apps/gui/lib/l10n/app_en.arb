@@ -51,13 +51,13 @@
   "retry": "Retry",
   "startupFailed": "Unable to open workspace storage.",
   "recoveryCardTitle": "Save Recovery Card",
-  "recoveryCardBody": "Save your identity recovery card now. It is only shown once during setup and cannot be recovered later.",
+  "recoveryCardBody": "Save your password-encrypted recovery card now. Keep both this card and your recovery password safe to restore your identity later.",
   "recoveryCardUserId": "Identity ID",
-  "recoveryCardExportRequired": "Save the file or copy the recovery hex before creating your identity.",
+  "recoveryCardExportRequired": "Save the encrypted card file or copy the recovery text before creating your identity.",
   "recoveryCardSaveInsideDataDir": "Choose a location outside the workspace data directory.",
   "recoveryCardSaveFailed": "Unable to save recovery card file.",
   "saveRecoveryFile": "Save Card File",
-  "copyRecoveryHex": "Copy Hex",
+  "copyRecoveryText": "Copy Recovery Text",
   "recoverySavedConfirm": "I Have Saved It",
   "recoveryFileSaved": "Saved",
   "remoteFileUpdated": "A newer synced version is available.",
@@ -194,6 +194,8 @@
   "errNetworkError": "Peer connection or transfer failed.",
   "errDeviceRetired": "This device has been retired.",
   "errConflict": "A conflicting change occurred. Refresh and try again.",
+  "errWrongPassword": "Incorrect recovery password.",
+  "errUnsupportedCardType": "This recovery card format is not supported by this version.",
   "errInternal": "Unexpected workspace error.",
   "systemApps": "System",
   "installedApps": "Installed",
@@ -208,8 +210,8 @@
   "installStatusUpdateAvailable": "Update Available",
   "installPackageTitle": "Install App",
   "updatePackageTitle": "Update App",
-  "installPackageSubtitle": "Review the folders, capabilities, and handlers this app requests before installing an immutable snapshot locally.",
-  "updatePackageSubtitle": "This app's source files in the Space changed. Review the new hash and permissions before updating your local snapshot.",
+  "installPackageSubtitle": "Review the folders and capabilities this app can access before installing it in your Space.",
+  "updatePackageSubtitle": "A newer version of this app is ready. Review its permissions before updating.",
   "installPackageAction": "Install",
   "updatePackageAction": "Update",
   "sourceHashLabel": "Source Hash (BLAKE3)",
@@ -250,7 +252,7 @@
   "saveAsFileNameLabel": "File Name",
   "saveAsAction": "Save",
   "grantMountTitle": "Grant Directory Access",
-  "grantMountBody": "Allow this running app process to mount a directory from the current space?",
+  "grantMountBody": "Allow this running app to access a folder in this Space?",
   "mountPointLabel": "Mount Path",
   "spaceSubpathLabel": "Space Directory",
   "allowWriteLabel": "Allow writing to this directory",
@@ -281,7 +283,24 @@
   "restrictRecipientLabel": "Restrict to specific member",
   "appNameFiles": "Files",
   "appNameTextEditor": "Text Editor",
+  "appNameMembers": "Members",
   "appNameAppStore": "App Store",
+  "capMembersRead": "View space members and roles",
+  "capMembersManage": "Request space invitations and member changes",
+  "confirmInviteTitle": "Confirm Space Invitation",
+  "confirmInviteSubtitle": "Review the exact invitation scope before signing a one-time invitation code.",
+  "inviteSpaceLabel": "Space",
+  "inviteRoleLabel": "Assigned Role",
+  "inviteRecipientLabel": "Recipient",
+  "inviteRecipientAnyone": "Anyone with this code",
+  "inviteHistoryLabel": "History Access",
+  "inviteHistoryIncluded": "Include existing files & history",
+  "inviteSecretNotice": "Copy this one-time code directly here. It is not shared with sandboxed apps.",
+  "done": "Done",
+  "searchMembersPlaceholder": "Filter members…",
+  "openInSafeMode": "Safe Mode (Built-in Desktop)",
+  "exitSafeMode": "Exit Safe Mode",
+  "safeModeBanner": "Safe Mode · Running built-in system apps",
   "openWithAction": "Open with…",
   "packagesTab": "Packages",
   "defaultAppsTab": "Default Apps",
@@ -294,5 +313,236 @@
   "resetAction": "Reset",
   "untitledFile": "Untitled",
   "saveAsEllipsis": "Save As…",
-  "closeTabTooltip": "Close window"
+  "closeTabTooltip": "Close window",
+  "setRecoveryPasswordTitle": "Protect Your Recovery Card",
+  "setRecoveryPasswordBody": "Set a password to encrypt your recovery card. It is never stored on this device.",
+  "recoveryPasswordLabel": "Recovery Password",
+  "recoveryPasswordConfirmLabel": "Confirm Recovery Password",
+  "recoveryPasswordMinHint": "At least 8 characters",
+  "recoveryPasswordMismatch": "Passwords do not match",
+  "recoveryHintLabel": "Password Hint (Optional)",
+  "recoveryHintHelper": "Stored unencrypted on the card — never include your password.",
+  "recoveryHintDisplay": "Hint: {hint}",
+  "@recoveryHintDisplay": {
+    "placeholders": {
+      "hint": {
+        "type": "String"
+      }
+    }
+  },
+  "generateEncryptedCard": "Generate Encrypted Card",
+  "generatingEncryptedCard": "Encrypting…",
+  "recoverIdentity": "Recover",
+  "chooseRecoveryCardFile": "Choose Card File",
+  "pasteRecoveryCardText": "Or paste encrypted recovery text (noosalt-recovery-v1:...)",
+  "recoveryCardLoaded": "Loaded: {name}",
+  "@recoveryCardLoaded": {
+    "placeholders": {
+      "name": {
+        "type": "String"
+      }
+    }
+  },
+  "recoveryAssistCodeLabel": "Recovery Assist Code",
+  "pasteRecoveryAssistBundle": "Paste recovery assist code from an active device",
+  "recoveryAssistHint": "Open Devices on another online device to copy its Recovery Assist Code.",
+  "recoverIdentityAction": "Verify & Recover",
+  "recoveringIdentity": "Recovering…",
+  "devicesAndPairing": "Devices & Pairing",
+  "devicesAndPairingWithCount": "Devices ({count})",
+  "@devicesAndPairingWithCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "pairingTab": "Pairing",
+  "devicesTab": "Devices",
+  "recoveryAssistSectionTitle": "Recovery Assist",
+  "recoveryAssistSectionBody": "Generate a connection code so another device can sync your identity with your recovery card.",
+  "copyRecoveryAssistCode": "Copy Recovery Assist Code",
+  "thisDeviceBadge": "This device",
+  "managementHostBadge": "Management host",
+  "retiredBadge": "Retired",
+  "handoverManagementAction": "Make Host",
+  "handoverManagementTitle": "Take over management?",
+  "handoverManagementBody": "This device will become the primary management host for your identity.",
+  "handoverQueuedNotice": "Handover queued and will apply when the current host syncs.",
+  "retireDeviceAction": "Retire",
+  "retireDeviceTitle": "Retire this device?",
+  "retireDeviceBody": "This device will lose access to your identity and Spaces permanently.",
+  "deviceRetirementQueuedNotice": "Device retirement queued and will apply on sync.",
+  "noDevices": "No devices recorded",
+  "joiningSpaceTitle": "Joining space…",
+  "joiningSpaceWaitingHost": "Waiting for host approval…",
+  "joiningSpaceSyncing": "Syncing space data…",
+  "technicalDetails": "Technical details",
+  "advancedOptions": "Advanced options",
+  "allSpaceFiles": "All files in this Space",
+  "spaceFolderPath": "Folder: {path}",
+  "@spaceFolderPath": {
+    "placeholders": {
+      "path": {
+        "type": "String"
+      }
+    }
+  },
+  "expandSidebar": "Expand sidebar",
+  "collapseSidebar": "Collapse sidebar",
+  "myIdentityTitle": "Your Identity",
+  "joiningSpaceApplying": "Applying…",
+  "joiningSpaceCancelTooltip": "Cancel invitation",
+  "joiningSpaceProgressMeta": "Syncing metadata",
+  "joiningSpaceProgressBodies": "Syncing files",
+  "inviteAudienceLabel": "Invite type",
+  "inviteAudienceOpen": "Open invite",
+  "inviteAudienceTargeted": "Specific member",
+  "inviteMaxUsesLabel": "Use limit",
+  "inviteMaxUsesSingle": "1 use",
+  "inviteMaxUsesUnlimited": "Unlimited",
+  "inviteMaxUsesCustom": "Custom",
+  "inviteMaxUsesInputHint": "Uses",
+  "inviteMaxUsesCount": "{count, plural, =1{1 use} other{{count} uses}}",
+  "@inviteMaxUsesCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "inviteExpiryLabel": "Expires",
+  "inviteExpiryNever": "Never",
+  "inviteExpiry1h": "1 hour",
+  "inviteExpiry24h": "24 hours",
+  "inviteExpiry7d": "7 days",
+  "inviteExpiryCustom": "Custom",
+  "inviteExpiryDurationHint": "Duration",
+  "inviteExpiryUnitMinutes": "min",
+  "inviteExpiryUnitHours": "hr",
+  "inviteExpiryUnitDays": "days",
+  "inviteExpiryAt": "Until {timestamp}",
+  "@inviteExpiryAt": {
+    "placeholders": {
+      "timestamp": {
+        "type": "String"
+      }
+    }
+  },
+  "activeInvitesTitle": "Issued Invitations",
+  "noActiveInvites": "No active invitations yet.",
+  "revokeInviteAction": "Revoke",
+  "grantStatusActive": "Active",
+  "grantStatusRevoked": "Revoked",
+  "grantStatusExpired": "Expired",
+  "grantStatusExhausted": "Used up",
+  "grantUsesSummary": "{uses} / {limit}",
+  "@grantUsesSummary": {
+    "placeholders": {
+      "uses": {
+        "type": "int"
+      },
+      "limit": {
+        "type": "int"
+      }
+    }
+  },
+  "grantUsesUnlimitedSummary": "{uses} uses",
+  "@grantUsesUnlimitedSummary": {
+    "placeholders": {
+      "uses": {
+        "type": "int"
+      }
+    }
+  },
+  "errDuplicateAccount": "This identity is already registered in another account on this device.",
+  "accountsTitle": "Accounts",
+  "switchAccount": "Switch account",
+  "addAccount": "Add account",
+  "renameAccount": "Rename account",
+  "accountAliasPlaceholder": "Account display label (optional)",
+  "removeAccount": "Remove local account",
+  "removeAccountTitle": "Permanently remove local account?",
+  "removeAccountBody": "Noosalt is decentralized with no cloud backup. Removing this account permanently deletes its local database, store key, and cached workspace data from this device.",
+  "removeAccountSoleDeviceWarning": "Warning: This is the only active device for this identity. Without your encrypted recovery card or recovery phrase, access to this identity and its spaces cannot be restored.",
+  "removeAccountManagementHostWarning": "Note: This device is currently the management host for this identity. Ensure another device holds management rights or that you have recovery credentials.",
+  "activeAccountBadge": "Active",
+  "newAccountSlot": "Pending setup",
+  "pairingInProgress": "Pairing in progress",
+  "duplicateIdentityNotice": "This identity is already present on this device",
+  "switchToExistingAccount": "Switch to this account",
+  "accountBusyNotice": "This account is already open in another window.",
+  "copyIdentityId": "Copy identity ID",
+  "backToAccounts": "Back to accounts",
+  "appNameTerminal": "Terminal",
+  "capBindingsManage": "Manage default contract & file bindings",
+  "capRealtime": "Collaborate over realtime channels",
+  "errReadOnly": "This location is read-only.",
+  "errNotADirectory": "Path is not a directory.",
+  "errIsADirectory": "Path is a directory.",
+  "errSessionInvalidated": "App session was closed or invalidated.",
+  "errCancelled": "Operation was cancelled.",
+  "errUnsupported": "This operation is not supported in this environment.",
+  "bindingKindContract": "Contract",
+  "bindingKindExtension": "Extension",
+  "bindingKindMime": "MIME",
+  "bindingKindMimeFamily": "MIME Family",
+  "useAsDesktopAction": "Use as Desktop",
+  "activeDesktopBadge": "Active Desktop",
+  "resetDesktopAction": "Reset Desktop",
+  "terminalPromptPlaceholder": "Enter shell command…",
+  "terminalRunAction": "Run",
+  "terminalRestartAction": "Restart",
+  "terminalConnecting": "Starting shell session…",
+  "terminalExited": "Session exited ({code})",
+  "@terminalExited": {
+    "placeholders": {
+      "code": {
+        "type": "String"
+      }
+    }
+  },
+  "setSpaceIcon": "Set Space icon",
+  "resetSpaceIcon": "Reset to default icon",
+  "spaceActions": "Space actions",
+  "settingsTitle": "Settings",
+  "settingsAccountSection": "Account",
+  "settingsAppearanceSection": "Appearance & Language",
+  "settingsStorageSection": "Storage & About",
+  "themeLabel": "Theme",
+  "themeSystem": "System",
+  "themeLight": "Light",
+  "themeDark": "Dark",
+  "languageLabel": "Language",
+  "languageSystem": "System",
+  "languageEnglish": "English",
+  "languageChinese": "简体中文",
+  "unnamedAccount": "Unnamed account",
+  "accountProfileLabel": "Profile",
+  "identityIdLabel": "Identity ID",
+  "localAccountsCount": "{count, plural, =1{1 local account} other{{count} local accounts}}",
+  "@localAccountsCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "workspaceStorageLabel": "Data directory",
+  "nodeEndpointLabel": "Node endpoint",
+  "listeningAddressesLabel": "Listening addresses",
+  "dangerZoneLabel": "Danger zone",
+  "aboutClientSummary": "Decentralized end-to-end encrypted workspace",
+  "devicesCountSummary": "{count, plural, =1{1 device} other{{count} devices}}",
+  "@devicesCountSummary": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "appNameDesktop": "Desktop",
+  "defaultUntitledFileName": "untitled.txt",
+  "recoveryCardFileTypeLabel": "Noosalt Recovery Card",
+  "serviceTriggerManual": "manual"
 }

@@ -51,6 +51,10 @@ impl SelectedHistory {
         self.entries.insert(id, entry);
     }
 
+    pub(super) fn depth(&self, id: DomainControlId) -> Option<u64> {
+        self.entries.get(&id).map(|entry| entry.depth)
+    }
+
     pub(super) fn contains(&self, mut base: DomainControlId, policy: DomainControlId) -> bool {
         let (Some(current), Some(target)) = (self.entries.get(&base), self.entries.get(&policy))
         else {
@@ -167,7 +171,20 @@ impl Authority {
                         .recipients
                         .identities
                         .contains_key(&user)
-            });
+            })
+            || self
+                .phase_grants
+                .iter()
+                .any(|(grant_control, grant_source)| {
+                    self.journal
+                        .get(grant_control.object_id())
+                        .is_ok_and(|grant_entry| grant_entry.ready)
+                        && self
+                            .selected_history
+                            .contains(settled_policy, *grant_control)
+                        && grant_source.grant.source_binding.distribution == distribution
+                        && grant_source.grant.plan.identities.contains_key(&user)
+                });
         if granted {
             Ok(())
         } else {
@@ -189,10 +206,10 @@ impl Authority {
         self.can_read(user)?;
         let entry = self.journal.get(policy.object_id())?;
         let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
+        let dist = source.binding().distribution;
         if source.distribution.plan.identities.contains_key(&user)
-            || self
-                .history_readers
-                .contains(&(source.binding().distribution, user))
+            || self.history_readers.contains(&(dist, user))
+            || self.phase_grant_readers.contains(&(dist, user))
         {
             Ok(())
         } else {
@@ -224,6 +241,29 @@ impl Authority {
         );
     }
 
+    pub(super) fn index_completed_phase_grant(&mut self, control: DomainControlId) {
+        let Some(source) = self.phase_grants.get(&control) else {
+            return;
+        };
+        if !self.journal.get(control.object_id()).unwrap().ready
+            || self.status() == ControlStatus::Fork
+            || !self.selected_history.contains(
+                DomainControlId::from_object_id(*self.journal.heads().first().unwrap()),
+                control,
+            )
+        {
+            return;
+        }
+        self.phase_grant_readers.extend(
+            source
+                .grant
+                .plan
+                .identities
+                .keys()
+                .map(|user| (source.grant.source_binding.distribution, *user)),
+        );
+    }
+
     /// Recovery may select a different branch. Rebuild only at that boundary;
     /// ordinary completion is incremental and output never walks grant history.
     pub(super) fn rebuild_history_readers(&mut self) {
@@ -236,6 +276,20 @@ impl Authority {
             .collect();
         for control in completed {
             self.index_completed_history_grant(control);
+        }
+        self.rebuild_phase_grant_readers();
+    }
+
+    pub(super) fn rebuild_phase_grant_readers(&mut self) {
+        self.phase_grant_readers.clear();
+        let completed: Vec<_> = self
+            .phase_grants
+            .keys()
+            .filter(|id| self.journal.get(id.object_id()).unwrap().ready)
+            .copied()
+            .collect();
+        for control in completed {
+            self.index_completed_phase_grant(control);
         }
     }
 
@@ -323,7 +377,7 @@ impl Authority {
     }
 
     /// Whether the current settled active phase key distribution already covers
-    /// `user` at `user_control`.
+    /// `user` at `user_control` (directly or via a settled `PhaseAccessGrant`).
     pub fn current_phase_includes_user_control(
         &self,
         user: UserId,
@@ -332,11 +386,30 @@ impl Authority {
         let Ok(head) = self.qualified_head() else {
             return false;
         };
-        self.journal
+        let Some(source) = self
+            .journal
             .get(head.control().object_id())
             .ok()
             .and_then(|entry| entry.state.keys.as_ref())
-            .is_some_and(|keys| keys.distribution.plan.identities.get(&user) == Some(&user_control))
+        else {
+            return false;
+        };
+        if source.distribution.plan.identities.get(&user) == Some(&user_control) {
+            return true;
+        }
+        let distribution = source.binding().distribution;
+        self.phase_grants
+            .iter()
+            .any(|(grant_control, grant_source)| {
+                self.journal
+                    .get(grant_control.object_id())
+                    .is_ok_and(|grant_entry| grant_entry.ready)
+                    && self
+                        .selected_history
+                        .contains(head.control(), *grant_control)
+                    && grant_source.grant.source_binding.distribution == distribution
+                    && grant_source.grant.plan.identities.get(&user) == Some(&user_control)
+            })
     }
 
     /// Whether the current settled active phase key distribution excludes `user`.
@@ -344,15 +417,31 @@ impl Authority {
         let Ok(head) = self.qualified_head() else {
             return false;
         };
-        self.journal
+        let Some(source) = self
+            .journal
             .get(head.control().object_id())
             .ok()
             .and_then(|entry| entry.state.keys.as_ref())
-            .is_some_and(|keys| !keys.distribution.plan.identities.contains_key(&user))
+        else {
+            return false;
+        };
+        if source.distribution.plan.identities.contains_key(&user) {
+            return false;
+        }
+        let distribution = source.binding().distribution;
+        !self
+            .phase_grants
+            .iter()
+            .any(|(grant_control, grant_source)| {
+                self.selected_history
+                    .contains(head.control(), *grant_control)
+                    && grant_source.grant.source_binding.distribution == distribution
+                    && grant_source.grant.plan.identities.contains_key(&user)
+            })
     }
 
     /// Whether `policy` is already disclosed to `(user, user_control)` directly
-    /// in its phase distribution or via a settled selected `GrantHistory`.
+    /// in its phase distribution or via a settled selected `GrantHistory` or `PhaseAccessGrant`.
     pub fn has_settled_history_grant(
         &self,
         policy: DomainControlId,
@@ -385,6 +474,19 @@ impl Authority {
                     && grant_source.grant.plan.recipients.identities.get(&user)
                         == Some(&user_control)
             })
+            || self
+                .phase_grants
+                .iter()
+                .any(|(grant_control, grant_source)| {
+                    self.journal
+                        .get(grant_control.object_id())
+                        .is_ok_and(|grant_entry| grant_entry.ready)
+                        && self
+                            .selected_history
+                            .contains(head.control(), *grant_control)
+                        && grant_source.grant.source_binding.distribution == distribution
+                        && grant_source.grant.plan.identities.get(&user) == Some(&user_control)
+                })
     }
 
     fn selected_history_grant_source(

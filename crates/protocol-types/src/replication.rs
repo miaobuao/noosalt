@@ -22,7 +22,8 @@ mod user_control;
 pub use user_control::ReplicaUserControlRequest;
 mod recovery;
 pub use recovery::{
-    RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope, RecoveryUserControlRequest,
+    RecoveryHelloV1, RecoveryPublishResponse, RecoverySessionChallenge, RecoverySessionProof,
+    RecoveryStreamScope, RecoveryUserControlRequest,
 };
 
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};

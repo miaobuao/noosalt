@@ -136,6 +136,21 @@ impl AndroidKeystoreKeyHost {
         let plain = jni_decrypt(store, parsed.iv, parsed.ciphertext, interaction)?;
         secret::decode(store, &plain)
     }
+
+    pub fn delete(&mut self, store: LocalStoreId) -> Result<(), KeyHostError> {
+        self.check_namespace()?;
+        jni_delete(store)?;
+        for target in [&self.staging, &self.path] {
+            match unlinkat(&self.parent, leaf(target), AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(_) => return Err(KeyHostError::Unavailable),
+            }
+        }
+        self.parent
+            .sync_all()
+            .map_err(|_| KeyHostError::OutcomeUnknown)?;
+        Ok(())
+    }
 }
 
 impl StoreKeyHost for AndroidKeystoreKeyHost {
@@ -279,11 +294,20 @@ fn jni_encrypt(
             JValue::Object(&pt_arr),
         ],
     );
+    let zeros = vec![0_i8; plaintext.len()];
     let value = match res {
-        Ok(v) => v,
-        Err(JniError::JavaException) => return Err(map_jni_exception(&mut env, interaction)),
+        Ok(v) => {
+            let _ = env.set_byte_array_region(&pt_arr, 0, &zeros);
+            v
+        }
+        Err(JniError::JavaException) => {
+            let err = map_jni_exception(&mut env, interaction);
+            let _ = env.set_byte_array_region(&pt_arr, 0, &zeros);
+            return Err(err);
+        }
         Err(_) => {
             let _ = env.exception_clear();
+            let _ = env.set_byte_array_region(&pt_arr, 0, &zeros);
             return Err(KeyHostError::Unavailable);
         }
     };
@@ -359,6 +383,34 @@ fn jni_decrypt(
     let zeros = vec![0_i8; plain.len()];
     let _ = env.set_byte_array_region(&out_arr, 0, &zeros);
     Ok(plain)
+}
+
+fn jni_delete(store: LocalStoreId) -> Result<(), KeyHostError> {
+    let rt = ANDROID_RUNTIME.get().ok_or(KeyHostError::Unavailable)?;
+    let mut env = rt
+        .jvm
+        .attach_current_thread()
+        .map_err(|_| KeyHostError::Unavailable)?;
+    let alias = env
+        .new_string(keystore_alias(store))
+        .map_err(|_| KeyHostError::Unavailable)?;
+    let res = env.call_static_method(
+        &rt.helper_class,
+        "delete",
+        "(Ljava/lang/String;)V",
+        &[JValue::Object(&alias)],
+    );
+    match res {
+        Ok(_) => Ok(()),
+        Err(JniError::JavaException) => Err(map_jni_exception(
+            &mut env,
+            KeyHostInteraction::UserInitiated,
+        )),
+        Err(_) => {
+            let _ = env.exception_clear();
+            Err(KeyHostError::Unavailable)
+        }
+    }
 }
 
 fn map_jni_exception(env: &mut JNIEnv<'_>, interaction: KeyHostInteraction) -> KeyHostError {

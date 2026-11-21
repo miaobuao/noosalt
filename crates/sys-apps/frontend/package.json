@@ -1,0 +1,16 @@
+{
+  "name": "noosalt-sys-apps-workspace",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build-all.mjs",
+    "test": "node --test apps/com.noosalt.desktop/tests/fuzzy.test.mjs packages/sdk/tests/htmlShell.test.mjs packages/sdk/tests/runtime.test.mjs"
+  },
+  "devDependencies": {
+    "solid-js": "1.9.20",
+    "typescript": "7.0.2",
+    "vite": "8.3.8",
+    "vite-plugin-solid": "2.11.17"
+  }
+}

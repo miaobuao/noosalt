@@ -338,6 +338,7 @@ pub struct Identity {
     user: UserId,
     profile: IdentityProfileId,
     recovery_public_key: RecoveryPublicKey,
+    genesis: UserControlId,
     journal: Journal<UserState>,
     retired: BTreeSet<DeviceId>,
 }
@@ -452,6 +453,7 @@ impl Identity {
             user: self.user,
             profile: self.profile,
             recovery_public_key: self.recovery_public_key,
+            genesis: self.genesis,
             journal: self.journal.clone_snapshot(),
             retired: self.retired.clone(),
         }
@@ -473,6 +475,7 @@ impl Identity {
             user: expected_user,
             profile: expected_profile,
             recovery_public_key: genesis.recovery_public_key,
+            genesis: genesis.id(),
             journal: Journal::new(genesis.id().object_id(), state),
             retired: BTreeSet::new(),
         })
@@ -486,6 +489,9 @@ impl Identity {
     }
     pub fn recovery_public_key(&self) -> RecoveryPublicKey {
         self.recovery_public_key
+    }
+    pub fn genesis_control(&self) -> UserControlId {
+        self.genesis
     }
     pub fn generation(&self) -> u64 {
         self.journal.generation()
@@ -576,6 +582,20 @@ impl Identity {
             .filter(|device| !self.retired.contains(device))
             .map(|device| self.current_device(*device))
             .collect()
+    }
+
+    pub fn all_devices(&self) -> Result<Vec<(DeviceRegistration, bool)>, RuleError> {
+        let (_, state) = self.journal.current()?;
+        Ok(state
+            .devices
+            .iter()
+            .map(|(device, registration)| {
+                (
+                    registration.clone(),
+                    self.retired.contains(device) || state.retired.contains(device),
+                )
+            })
+            .collect())
     }
 
     pub(crate) fn devices_at(

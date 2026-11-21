@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "com.noosalt.app-store",
+  "name": "App Store",
+  "version": "1",
+  "icon": "assets/icon.svg",
+  "accent": "#7C3AED",
+  "description": "Manage installed Space applications and default contract/file bindings",
+  "units": [
+    {
+      "id": "main",
+      "kind": "surface",
+      "entry": "index.html",
+      "ui_kit": true,
+      "launch_mode": "single_instance",
+      "capabilities": [
+        "com.noosalt.pkg@1:manage",
+        "com.noosalt.bindings@1"
+      ],
+      "requested_mounts": []
+    }
+  ]
+}

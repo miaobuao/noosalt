@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="store-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A78BFA"/>
+      <stop offset="55%" stop-color="#7C3AED"/>
+      <stop offset="100%" stop-color="#5B21B6"/>
+    </linearGradient>
+    <linearGradient id="store-amber" x1="34" y1="14" x2="50" y2="30" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047"/>
+      <stop offset="100%" stop-color="#F97316"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#store-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="1.5"/>
+  <rect x="14" y="14" width="16" height="16" rx="5" fill="#FFFFFF"/>
+  <rect x="34" y="14" width="16" height="16" rx="5" fill="url(#store-amber)"/>
+  <rect x="14" y="34" width="16" height="16" rx="5" fill="#DDD6FE" fill-opacity="0.9"/>
+  <rect x="34" y="34" width="16" height="16" rx="5" fill="#FFFFFF"/>
+</svg>

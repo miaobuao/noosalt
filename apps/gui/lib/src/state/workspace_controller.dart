@@ -1,11 +1,43 @@
 import 'dart:async';
 import 'dart:typed_data';
 
-import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart';
 
 import '../bridge/gateway.dart';
 import '../rust/api/dto.dart';
 import '../ui/navigation/workspace_route.dart';
+import 'account_session.dart';
+
+List<MemberRoleDto> invitableRolesForRole(MemberRoleDto role) {
+  return switch (role) {
+    MemberRoleDto.owner => const [
+      MemberRoleDto.manager,
+      MemberRoleDto.editor,
+      MemberRoleDto.viewer,
+    ],
+    MemberRoleDto.manager => const [
+      MemberRoleDto.editor,
+      MemberRoleDto.viewer,
+    ],
+    _ => const [],
+  };
+}
+
+String roleLabel(MemberRoleDto role) {
+  return switch (role) {
+    MemberRoleDto.owner => 'Owner',
+    MemberRoleDto.manager => 'Manager',
+    MemberRoleDto.editor => 'Editor',
+    MemberRoleDto.viewer => 'Viewer',
+  };
+}
+
+String shortHex(String hex, {int head = 8, int tail = 6}) {
+  if (hex.length <= head + tail + 3) {
+    return hex;
+  }
+  return '${hex.substring(0, head)}...${hex.substring(hex.length - tail)}';
+}
 
 class WorkspaceController extends ChangeNotifier {
   final ClientGateway gateway;
@@ -14,33 +46,24 @@ class WorkspaceController extends ChangeNotifier {
   final String? bindAddr;
   final bool noRelay;
   final Locale? localeOverride;
+  final Duration watchReconnectBaseDelay;
+  final ValueNotifier<int> rootModalDepth = ValueNotifier<int>(0);
 
-  BigInt? _nodeId;
-  NodeStatusDto? status;
-  List<SpaceSummaryDto> spaces = const [];
-  SpaceSummaryDto? selectedSpace;
-  List<MemberDto> members = const [];
-  List<ApproverPairingDto> pairings = const [];
-  EnrolleePairingDto? enrolleePairing;
+  final List<AccountSession> _sessions = <AccountSession>[];
+  String? _activeAccountId;
+  ClientPreferencesDto _preferences = const ClientPreferencesDto(
+    themeMode: ClientThemeModeDto.system,
+    locale: ClientLocaleDto.system,
+  );
+  int _prefsEpoch = 0;
+  Future<void> _prefsWriteQueue = Future<void>.value();
 
   bool initializing = true;
-  bool syncingPulse = false;
-  bool desktopAutoSelectedOnce = false;
-  int spaceEventSeq = 0;
-  int packagesEventSeq = 0;
-  ClientErrorCodeDto? errorCode;
-  String? errorDetail;
-  WorkspaceRoutePath? _pendingRoute;
+  ClientErrorCodeDto? _globalErrorCode;
+  String? _globalErrorDetail;
 
   int _busyCount = 0;
-  int _spaceLoadSeq = 0;
   bool _disposed = false;
-
-  StreamSubscription<WatchBatchDto>? _watchSub;
-  Timer? _pulseTimer;
-  bool _watchRefreshRunning = false;
-  bool _watchRefreshPending = false;
-  bool _pendingSpaceNotify = false;
 
   WorkspaceController({
     required this.gateway,
@@ -49,46 +72,153 @@ class WorkspaceController extends ChangeNotifier {
     this.bindAddr,
     this.noRelay = false,
     this.localeOverride,
+    this.watchReconnectBaseDelay = const Duration(milliseconds: 500),
   });
 
+  List<AccountSession> get accounts => List<AccountSession>.unmodifiable(_sessions);
+
+  String? get activeAccountId => _activeAccountId;
+
+  ClientPreferencesDto get preferences => _preferences;
+
+  ThemeMode get themeMode => switch (_preferences.themeMode) {
+        ClientThemeModeDto.system => ThemeMode.system,
+        ClientThemeModeDto.light => ThemeMode.light,
+        ClientThemeModeDto.dark => ThemeMode.dark,
+      };
+
+  Locale? get effectiveLocale {
+    final prefLocale = switch (_preferences.locale) {
+      ClientLocaleDto.system => null,
+      ClientLocaleDto.enUs => const Locale('en'),
+      ClientLocaleDto.zhCn => const Locale('zh'),
+    };
+    return prefLocale ?? localeOverride;
+  }
+
+  bool get hasOtherAccounts => _sessions.length > 1;
+
+  AccountSession? get activeAccount {
+    final targetId = _activeAccountId;
+    if (targetId != null) {
+      for (final session in _sessions) {
+        if (session.accountId == targetId) {
+          return session;
+        }
+      }
+    }
+    return _sessions.isNotEmpty ? _sessions.first : null;
+  }
+
+  AccountSession? sessionForNode(BigInt nodeId) {
+    for (final session in _sessions) {
+      if (session.nodeId == nodeId) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  AccountSession? findOtherAccountByUserHex(String userHex) {
+    final needle = userHex.trim().toLowerCase();
+    if (needle.isEmpty) {
+      return null;
+    }
+    for (final session in _sessions) {
+      if (session.accountId == _activeAccountId) {
+        continue;
+      }
+      final u = session.effectiveUserHex?.toLowerCase();
+      if (u == needle) {
+        return session;
+      }
+    }
+    return null;
+  }
+
+  NodeStatusDto? statusForNode(BigInt nodeId) => sessionForNode(nodeId)?.status;
+
+  int spaceEventSeqForNode(BigInt nodeId) =>
+      sessionForNode(nodeId)?.spaceEventSeq ?? 0;
+
+  int packagesEventSeqForNode(BigInt nodeId) =>
+      sessionForNode(nodeId)?.packagesEventSeq ?? 0;
+
+  int get otherAccountsPendingPairingsCount {
+    var total = 0;
+    for (final session in _sessions) {
+      if (session.accountId != _activeAccountId) {
+        total += session.pendingApproverPairingsCount;
+      }
+    }
+    return total;
+  }
+
   bool get busy => _busyCount > 0;
-  bool get hasError => errorCode != null || errorDetail != null;
-  bool get isOnboarded => status?.userHex != null;
-  BigInt? get nodeId => _nodeId;
+
+  bool get hasError =>
+      (activeAccount?.hasOpenError ?? false) ||
+      activeAccount?.errorCode != null ||
+      activeAccount?.errorDetail != null ||
+      _globalErrorCode != null ||
+      _globalErrorDetail != null;
+
+  ClientErrorCodeDto? get errorCode =>
+      activeAccount?.openErrorCode ?? activeAccount?.errorCode ?? _globalErrorCode;
+
+  String? get errorDetail =>
+      activeAccount?.openError ?? activeAccount?.errorDetail ?? _globalErrorDetail;
+
+  bool get isOnboarded => activeAccount?.isInitialized ?? false;
+
+  BigInt? get nodeId => activeAccount?.nodeId;
+
+  NodeStatusDto? get status => activeAccount?.status;
+
+  List<SpaceSummaryDto> get spaces => activeAccount?.spaces ?? const [];
+
+  List<PendingInvitationDto> get pendingInvitations =>
+      activeAccount?.pendingInvitations ?? const [];
+
+  Map<String, DomainSyncProgressDto> get domainSyncProgress =>
+      activeAccount?.domainSyncProgress ?? const {};
+
+  SpaceSummaryDto? get selectedSpace => activeAccount?.selectedSpace;
+
+  List<ApproverPairingDto> get pairings => activeAccount?.pairings ?? const [];
+
+  List<DeviceInfoDto> get devices => activeAccount?.devices ?? const [];
+
+  EnrolleePairingDto? get enrolleePairing => activeAccount?.enrolleePairing;
+
+  bool get syncingPulse => activeAccount?.syncingPulse ?? false;
+
+  bool get desktopAutoSelectedOnce =>
+      activeAccount?.desktopAutoSelectedOnce ?? false;
+
+  set desktopAutoSelectedOnce(bool value) {
+    final session = activeAccount;
+    if (session != null) {
+      session.desktopAutoSelectedOnce = value;
+    }
+  }
+
+  int get spaceEventSeq => activeAccount?.spaceEventSeq ?? 0;
+
+  int get packagesEventSeq => activeAccount?.packagesEventSeq ?? 0;
 
   bool get canEditSelectedSpace {
     final r = selectedSpace?.role;
     return r != null && r != MemberRoleDto.viewer;
   }
 
-  List<MemberRoleDto> get invitableRolesForSelectedSpace {
-    return switch (selectedSpace?.role) {
-      MemberRoleDto.owner => const [
-        MemberRoleDto.manager,
-        MemberRoleDto.editor,
-        MemberRoleDto.viewer,
-      ],
-      MemberRoleDto.manager => const [
-        MemberRoleDto.editor,
-        MemberRoleDto.viewer,
-      ],
-      _ => const [],
-    };
-  }
-
-  bool get canInviteToSelectedSpace => invitableRolesForSelectedSpace.isNotEmpty;
-
-  int get pendingPairingsCount => pairings
-      .where(
-        (p) =>
-            p.phase == ApproverPairingPhaseDto.challenged ||
-            p.phase == ApproverPairingPhaseDto.verified,
-      )
-      .length;
+  int get pendingPairingsCount =>
+      activeAccount?.pendingApproverPairingsCount ?? 0;
 
   WorkspaceRoutePath get currentRoutePath {
-    if ((initializing || !isOnboarded) && _pendingRoute != null) {
-      return _pendingRoute!;
+    final session = activeAccount;
+    if ((initializing || !isOnboarded) && session?.pendingRoute != null) {
+      return session!.pendingRoute!;
     }
     final space = selectedSpace;
     if (space == null) {
@@ -104,52 +234,68 @@ class WorkspaceController extends ChangeNotifier {
   }
 
   void clearError() {
-    if (errorCode != null || errorDetail != null) {
-      errorCode = null;
-      errorDetail = null;
+    final session = activeAccount;
+    final hadSessionErr =
+        session != null && (session.errorCode != null || session.errorDetail != null);
+    final hadGlobalErr = _globalErrorCode != null || _globalErrorDetail != null;
+    if (hadSessionErr || hadGlobalErr) {
+      session?.errorCode = null;
+      session?.errorDetail = null;
+      _globalErrorCode = null;
+      _globalErrorDetail = null;
       _safeNotify();
     }
   }
 
-  void _captureError(Object error) {
+  (ClientErrorCodeDto, String) _extractError(Object error) {
     if (error is ClientErrorDto) {
-      errorCode = error.code;
-      errorDetail = error.message;
+      return (error.code, error.message);
+    }
+    return (ClientErrorCodeDto.internal, error.toString());
+  }
+
+  void _captureError(Object error, {AccountSession? session}) {
+    final (code, message) = _extractError(error);
+    if (session != null) {
+      session.errorCode = code;
+      session.errorDetail = message;
     } else {
-      errorCode = ClientErrorCodeDto.internal;
-      errorDetail = error.toString();
+      _globalErrorCode = code;
+      _globalErrorDetail = message;
     }
   }
 
-  Future<void> bootstrap() async {
+  Future<void> bootstrap() => openAccountsWorkspace();
+
+  Future<void> openAccountsWorkspace() async {
     initializing = true;
-    errorCode = null;
-    errorDetail = null;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
     _safeNotify();
+
     try {
-      final openedId = await gateway.openNode(
-        dataDir: dataDir,
+      final workspace = await gateway.openAccountsWorkspace(
+        rootDir: dataDir,
         keyFile: keyFile,
         bindAddr: bindAddr,
         noRelay: noRelay,
       );
       if (_disposed) {
-        await gateway.closeNode(nodeId: openedId);
+        unawaited(gateway.closeAccountsWorkspace(rootDir: dataDir));
         return;
       }
-      _nodeId = openedId;
-      BigInt startCursor = BigInt.zero;
-      try {
-        startCursor = await gateway.latestCursor(nodeId: openedId);
-      } catch (_) {}
-      if (_disposed || _nodeId != openedId) {
+      _syncSessionsFromWorkspace(workspace);
+      await Future.wait([
+        for (final session in _sessions)
+          if (session.nodeId != null) _refreshSession(session),
+      ]);
+      if (_disposed) {
         return;
       }
-      await refreshAll();
-      if (_disposed || _nodeId != openedId) {
-        return;
-      }
-      await _startWatchFromCursor(openedId, startCursor);
+      await Future.wait([
+        for (final session in _sessions)
+          if (session.nodeId != null) _attachSessionWatch(session),
+      ]);
     } catch (e) {
       _captureError(e);
     } finally {
@@ -158,17 +304,304 @@ class WorkspaceController extends ChangeNotifier {
     }
   }
 
-  Future<PreparedRecoveryCardDto?> prepareRecoveryCard() async {
-    errorCode = null;
-    errorDetail = null;
+  void _syncSessionsFromWorkspace(
+    AccountsWorkspaceDto workspace, {
+    bool preserveExistingOpenErrors = false,
+  }) {
+    final existingById = {for (final s in _sessions) s.accountId: s};
+    final nextList = <AccountSession>[];
+    for (final dto in workspace.accounts) {
+      final existing = existingById.remove(dto.accountId);
+      if (existing != null) {
+        existing.mergeDto(
+          dto,
+          preserveExistingOpenError: preserveExistingOpenErrors,
+        );
+        nextList.add(existing);
+      } else {
+        nextList.add(AccountSession.fromDto(dto));
+      }
+    }
+    for (final stale in existingById.values) {
+      stale.dispose();
+    }
+    _sessions
+      ..clear()
+      ..addAll(nextList);
+    _activeAccountId = workspace.activeAccountId;
+    _preferences = workspace.preferences;
+  }
+
+  Future<void> updateClientPreferences({
+    ClientThemeModeDto? themeMode,
+    ClientLocaleDto? locale,
+  }) async {
+    final next = ClientPreferencesDto(
+      themeMode: themeMode ?? _preferences.themeMode,
+      locale: locale ?? _preferences.locale,
+    );
+    if (_disposed || next == _preferences) {
+      return;
+    }
+    final previous = _preferences;
+    final epoch = ++_prefsEpoch;
+    _preferences = next;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
+    _safeNotify();
+
+    final prevWrite = _prefsWriteQueue;
+    final writeDone = Completer<void>();
+    _prefsWriteQueue = writeDone.future;
+    try {
+      await prevWrite;
+      if (_disposed || epoch != _prefsEpoch) {
+        return;
+      }
+      final saved = await gateway.updateClientPreferences(
+        rootDir: dataDir,
+        preferences: next,
+      );
+      if (!_disposed && epoch == _prefsEpoch && saved != _preferences) {
+        _preferences = saved;
+        _safeNotify();
+      }
+    } catch (e) {
+      if (!_disposed && epoch == _prefsEpoch) {
+        _preferences = previous;
+        _captureError(e);
+        _safeNotify();
+      }
+    } finally {
+      writeDone.complete();
+    }
+  }
+
+  Future<void> _attachSessionWatch(AccountSession session) async {
+    final id = session.nodeId;
+    if (id == null || _disposed || session.disposed) {
+      return;
+    }
+    session.watchReconnectTimer?.cancel();
+    session.watchReconnectTimer = null;
+    final cursor = await gateway.latestCursor(nodeId: id);
+    if (_disposed || session.disposed || session.nodeId != id) {
+      return;
+    }
+    await _startWatchFromCursor(session, id, cursor);
+  }
+
+  Future<void> switchAccount(String targetAccountId) async {
+    if (_disposed || _activeAccountId == targetAccountId) {
+      return;
+    }
+    AccountSession? target;
+    for (final s in _sessions) {
+      if (s.accountId == targetAccountId) {
+        target = s;
+        break;
+      }
+    }
+    if (target == null) {
+      return;
+    }
+    final previous = activeAccount;
+    _activeAccountId = targetAccountId;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
+    target.errorCode = null;
+    target.errorDetail = null;
+    _safeNotify();
+
+    var persisted = true;
+    try {
+      await gateway.setActiveAccount(
+        rootDir: dataDir,
+        accountId: targetAccountId,
+      );
+    } catch (e) {
+      persisted = false;
+      _captureError(e, session: target);
+      _safeNotify();
+    }
+
+    if (persisted &&
+        previous != null &&
+        previous.accountId != targetAccountId &&
+        previous.isBlankUnused &&
+        _sessions.length > 1) {
+      await removeAccount(previous.accountId);
+    } else if (target.nodeId != null && !_disposed && !target.disposed) {
+      unawaited(() async {
+        try {
+          await _refreshSession(target!, background: true);
+          _safeNotify();
+        } catch (_) {}
+      }());
+    }
+  }
+
+  Future<AccountSession?> startAddAccount({String? label}) async {
+    return _runBusyResult<AccountSession>(() async {
+      final dto = await gateway.createAccountSlot(
+        rootDir: dataDir,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+        label: label,
+      );
+      if (_disposed) {
+        return AccountSession.fromDto(dto);
+      }
+      final existingIdx = _sessions.indexWhere((s) => s.accountId == dto.accountId);
+      final AccountSession created;
+      if (existingIdx != -1) {
+        created = _sessions[existingIdx]..mergeDto(dto);
+      } else {
+        created = AccountSession.fromDto(dto);
+        _sessions.add(created);
+      }
+      if (created.nodeId != null) {
+        await _refreshSession(created);
+        await _attachSessionWatch(created);
+      }
+      await switchAccount(created.accountId);
+      return created;
+    });
+  }
+
+  Future<String?> renameAccount(String accountId, String? label) async {
+    return _runBusyResult<String?>(() async {
+      final normalized = await gateway.renameAccount(
+        rootDir: dataDir,
+        accountId: accountId,
+        label: label,
+      );
+      for (final s in _sessions) {
+        if (s.accountId == accountId) {
+          s.label = normalized;
+          break;
+        }
+      }
+      return normalized;
+    });
+  }
+
+  Future<void> retryOpenAccount(String accountId) async {
+    await _runBusy(() async {
+      final dto = await gateway.reopenAccount(
+        rootDir: dataDir,
+        accountId: accountId,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+      );
+      if (_disposed) {
+        return;
+      }
+      AccountSession? target;
+      for (final s in _sessions) {
+        if (s.accountId == accountId) {
+          target = s;
+          break;
+        }
+      }
+      if (target == null) {
+        target = AccountSession.fromDto(dto);
+        _sessions.add(target);
+      } else {
+        target.mergeDto(dto);
+      }
+      if (target.nodeId != null) {
+        await _refreshSession(target);
+        await _attachSessionWatch(target);
+      }
+    });
+  }
+
+  Future<void> removeAccount(String accountId) async {
+    AccountSession? target;
+    for (final s in _sessions) {
+      if (s.accountId == accountId) {
+        target = s;
+        break;
+      }
+    }
+    target?.cancelTimersAndWatch();
+
+    await _runBusy(() async {
+      final workspace = await gateway.removeAccount(
+        rootDir: dataDir,
+        accountId: accountId,
+        keyFile: keyFile,
+        bindAddr: bindAddr,
+        noRelay: noRelay,
+      );
+      if (_disposed) {
+        return;
+      }
+      final prevIds = _sessions.map((s) => s.accountId).toSet();
+      _syncSessionsFromWorkspace(
+        workspace,
+        preserveExistingOpenErrors: true,
+      );
+      final newOpened = [
+        for (final s in _sessions)
+          if (!prevIds.contains(s.accountId) && s.nodeId != null) s,
+      ];
+      if (newOpened.isNotEmpty) {
+        await Future.wait([
+          for (final s in newOpened) _refreshSession(s),
+        ]);
+        if (!_disposed) {
+          await Future.wait([
+            for (final s in newOpened) _attachSessionWatch(s),
+          ]);
+        }
+      }
+    });
+  }
+
+  Future<void> closeAccountsWorkspace() async {
+    for (final session in _sessions) {
+      session.dispose();
+    }
+    _sessions.clear();
+    _activeAccountId = null;
+    try {
+      await gateway.closeAccountsWorkspace(rootDir: dataDir);
+    } catch (_) {}
+  }
+
+  Future<PreparedEncryptedRecoveryCardDto?> prepareEncryptedRecoveryCard({
+    required String password,
+    String? hint,
+  }) async {
+    final session = activeAccount;
+    session?.errorCode = null;
+    session?.errorDetail = null;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
     _safeNotify();
     try {
-      return await gateway.prepareRecoveryCard();
+      return await gateway.prepareEncryptedRecoveryCard(
+        password: password,
+        hint: hint,
+      );
     } catch (e) {
-      _captureError(e);
+      _captureError(e, session: session);
       _safeNotify();
       return null;
     }
+  }
+
+  void discardPreparedRecoveryCard(String preparationId) {
+    if (preparationId.isEmpty) {
+      return;
+    }
+    try {
+      gateway.discardPreparedRecoveryCard(preparationId: preparationId);
+    } catch (_) {}
   }
 
   Future<bool> exportRecoveryCardFile(
@@ -183,347 +616,573 @@ class WorkspaceController extends ChangeNotifier {
     return true;
   }
 
-  Future<bool> createIdentityWithConfirmedCard(
-    Uint8List confirmedCardBytes,
-  ) async {
+  Future<bool> initializeIdentityFromPrepared(String preparationId) async {
+    final session = activeAccount;
+    final activeNodeId = session?.nodeId;
+    if (session == null || activeNodeId == null) {
+      return false;
+    }
     var created = false;
-    await _runBusy(() async {
-      try {
-        final activeNodeId = _nodeId;
-        if (activeNodeId != null) {
-          await gateway.initializeNodeIdentity(
-            nodeId: activeNodeId,
-            confirmedRecoveryCard: confirmedCardBytes,
-          );
-          if (_disposed || _nodeId != activeNodeId) {
-            return;
-          }
-          await refreshAll();
-          if (_disposed || _nodeId != activeNodeId) {
-            return;
-          }
-          created = true;
-          return;
-        }
-        await gateway.initNode(
-          dataDir: dataDir,
-          keyFile: keyFile,
-          confirmedRecoveryCard: confirmedCardBytes,
-        );
-        if (_disposed) {
-          return;
-        }
-        final openedId = await gateway.openNode(
-          dataDir: dataDir,
-          keyFile: keyFile,
-          bindAddr: bindAddr,
-          noRelay: noRelay,
-        );
-        if (_disposed) {
-          await gateway.closeNode(nodeId: openedId);
-          return;
-        }
-        _nodeId = openedId;
-        BigInt startCursor = BigInt.zero;
-        try {
-          startCursor = await gateway.latestCursor(nodeId: openedId);
-        } catch (_) {}
-        if (_disposed || _nodeId != openedId) {
-          return;
-        }
-        await refreshAll();
-        if (_disposed || _nodeId != openedId) {
-          return;
-        }
-        await _startWatchFromCursor(openedId, startCursor);
-        created = true;
-      } finally {
-        confirmedCardBytes.fillRange(0, confirmedCardBytes.length, 0);
+    await _runSessionBusy(session, () async {
+      await gateway.initializeNodeIdentityFromPrepared(
+        nodeId: activeNodeId,
+        preparationId: preparationId,
+      );
+      if (_disposed || session.disposed || session.nodeId != activeNodeId) {
+        return;
       }
+      await _refreshSession(session);
+      if (_disposed || session.disposed || session.nodeId != activeNodeId) {
+        return;
+      }
+      created = true;
     });
     return created;
   }
 
-  Future<void> pairAsEnrollee(String bundleHex) async {
-    final id = _nodeId;
-    if (id == null) {
+  RecoveryCardPreviewDto inspectRecoveryCard(List<int> cardInput) {
+    return gateway.inspectRecoveryCard(cardInput: cardInput);
+  }
+
+  BundlePreviewDto inspectRecoveryAssistBundle(String bundleHex) {
+    return gateway.inspectRecoveryAssistBundle(bundleHex: bundleHex);
+  }
+
+  BundlePreviewDto inspectPairingBundle(String bundleHex) {
+    return gateway.inspectPairingBundle(bundleHex: bundleHex);
+  }
+
+  Future<bool> recoverIdentity({
+    required List<int> cardInput,
+    required String password,
+    required String assistBundleHex,
+  }) async {
+    final session = activeAccount;
+    final activeNodeId = session?.nodeId;
+    if (session == null || activeNodeId == null) {
+      return false;
+    }
+    var recovered = false;
+    await _runSessionBusy(session, () async {
+      await gateway.recoverNodeIdentity(
+        nodeId: activeNodeId,
+        cardInput: cardInput,
+        password: password,
+        assistBundleHex: assistBundleHex,
+      );
+      if (_disposed || session.disposed || session.nodeId != activeNodeId) {
+        return;
+      }
+      await _refreshSession(session);
+      if (_disposed || session.disposed || session.nodeId != activeNodeId) {
+        return;
+      }
+      recovered = true;
+    });
+    return recovered;
+  }
+
+  Future<String?> createRecoveryAssistBundle() async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return null;
+    }
+    return _runBusyResult(
+      () => gateway.createRecoveryAssistBundle(nodeId: id),
+      session: session,
+    );
+  }
+
+  Future<void> refreshDevices() async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
-      enrolleePairing = await gateway.joinPairing(
+    await _runSessionBusy(session, () async {
+      final list = await gateway.listDevices(nodeId: id);
+      if (_disposed || session.disposed || session.nodeId != id) {
+        return;
+      }
+      session.devices = list;
+    });
+  }
+
+  Future<ManagementActionResultDto?> requestManagementHandover() async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return null;
+    }
+    return _runBusyResult(() async {
+      final result = await gateway.requestManagementHandover(nodeId: id);
+      await _refreshSession(session);
+      return result;
+    }, session: session);
+  }
+
+  Future<ManagementActionResultDto?> retireDevice(String deviceHex) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return null;
+    }
+    return _runBusyResult(() async {
+      final result = await gateway.retireDevice(
+        nodeId: id,
+        deviceHex: deviceHex,
+      );
+      await _refreshSession(session);
+      return result;
+    }, session: session);
+  }
+
+  Future<void> pairAsEnrollee(String bundleHex) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return;
+    }
+    await _runSessionBusy(session, () async {
+      session.enrolleePairing = await gateway.joinPairing(
         nodeId: id,
         bundleHex: bundleHex.trim(),
       );
-      await refreshAll();
+      await _refreshSession(session);
     });
   }
 
   Future<void> resetEnrolleePairing() async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
+    await _runSessionBusy(session, () async {
       await gateway.resetEnrolleePairing(nodeId: id);
-      await refreshAll();
+      await _refreshSession(session);
     });
   }
 
   Future<void> refreshAll({bool background = false}) async {
-    final id = _nodeId;
-    if (id == null || _disposed) {
+    final session = activeAccount;
+    if (session == null) {
+      return;
+    }
+    await _refreshSession(session, background: background);
+  }
+
+  Future<void> _refreshSession(
+    AccountSession session, {
+    bool background = false,
+  }) async {
+    final id = session.nodeId;
+    if (id == null || _disposed || session.disposed) {
       return;
     }
     final nextStatus = await gateway.nodeStatus(nodeId: id);
-    if (_disposed || _nodeId != id) {
+    if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    status = nextStatus;
+    session.status = nextStatus;
+    if (nextStatus.userHex != null) {
+      session.userHex = nextStatus.userHex;
+    }
+    if (nextStatus.deviceHex != null) {
+      session.deviceHex = nextStatus.deviceHex;
+    }
     if (nextStatus.userHex == null) {
-      enrolleePairing = await gateway.enrolleePairingStatus(nodeId: id);
-      spaces = const [];
-      selectedSpace = null;
-      members = const [];
-      pairings = const [];
+      session.enrolleePairing = await gateway.enrolleePairingStatus(nodeId: id);
+      session.spaces = const [];
+      session.pendingInvitations = const [];
+      session.domainSyncProgress = const {};
+      session.pendingAutoSelectDomainHex = null;
+      session.selectedSpace = null;
+      session.pairings = const [];
+      session.devices = const [];
       return;
     }
-    enrolleePairing = null;
-    final nextSpaces = await gateway.listSpaces(nodeId: id);
-    final nextPairings = await gateway.listPairings(nodeId: id);
-    if (_disposed || _nodeId != id) {
+    session.enrolleePairing = null;
+    final spacesFuture = gateway.listSpaces(nodeId: id);
+    final pairingsFuture = gateway.listPairings(nodeId: id);
+    final devicesFuture = gateway.listDevices(nodeId: id);
+    final pendingFuture = gateway.listPendingInvitations(nodeId: id);
+    final progressFuture = gateway.listDomainSyncProgress(nodeId: id);
+    await Future.wait<void>([
+      spacesFuture,
+      pairingsFuture,
+      devicesFuture,
+      pendingFuture,
+      progressFuture,
+    ]);
+    final nextSpaces = await spacesFuture;
+    final nextPairings = await pairingsFuture;
+    final nextDevices = await devicesFuture;
+    final nextPending = await pendingFuture;
+    final nextProgress = await progressFuture;
+    if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    spaces = nextSpaces;
-    pairings = nextPairings;
+    session.spaces = nextSpaces;
+    session.pairings = nextPairings;
+    session.devices = nextDevices;
 
-    if (selectedSpace != null) {
-      final matching =
-          spaces.where((s) => s.spaceHex == selectedSpace!.spaceHex);
-      selectedSpace = matching.isNotEmpty ? matching.first : null;
+    final nextDomainHexes = nextSpaces.map((s) => s.domainHex).toSet();
+    session.pendingInvitations = nextPending
+        .where(
+          (p) =>
+              p.phase != InvitationPhaseDto.rejected &&
+              !nextDomainHexes.contains(p.domainHex),
+        )
+        .toList(growable: false);
+    session.domainSyncProgress = {
+      for (final p in nextProgress) p.domainHex: p,
+    };
+
+    if (session.selectedSpace != null) {
+      final matching = nextSpaces.where(
+        (s) => s.spaceHex == session.selectedSpace!.spaceHex,
+      );
+      session.selectedSpace = matching.isNotEmpty ? matching.first : null;
     }
 
-    if (_pendingRoute != null) {
-      final route = _pendingRoute!;
-      _pendingRoute = null;
-      await _applyResolvedRoute(route);
+    if (session.pendingRoute != null) {
+      final route = session.pendingRoute!;
+      session.pendingRoute = null;
+      await _applyResolvedRoute(session, route);
       return;
     }
 
-    if (selectedSpace != null) {
-      await _refreshCurrentSpaceContents();
-    } else {
-      members = const [];
+    if (session.pendingAutoSelectDomainHex != null &&
+        nextDomainHexes.contains(session.pendingAutoSelectDomainHex)) {
+      final targetDomain = session.pendingAutoSelectDomainHex!;
+      session.pendingAutoSelectDomainHex = null;
+      session.selectedSpace =
+          nextSpaces.firstWhere((s) => s.domainHex == targetDomain);
     }
   }
 
   Future<void> applyRoute(WorkspaceRoutePath route) async {
-    if (initializing || _nodeId == null || !isOnboarded) {
-      _pendingRoute = route;
+    final session = activeAccount;
+    if (session == null ||
+        initializing ||
+        session.nodeId == null ||
+        !session.isInitialized) {
+      session?.pendingRoute = route;
       return;
     }
     if (route == currentRoutePath) {
       return;
     }
-    desktopAutoSelectedOnce = true;
-    await _runBusy(() => _applyResolvedRoute(route));
+    session.desktopAutoSelectedOnce = true;
+    await _runSessionBusy(
+      session,
+      () => _applyResolvedRoute(session, route),
+    );
   }
 
-  Future<void> _applyResolvedRoute(WorkspaceRoutePath route) async {
+  Future<void> _applyResolvedRoute(
+    AccountSession session,
+    WorkspaceRoutePath route,
+  ) async {
     final targetSpaceHex = route.spaceHex;
     if (targetSpaceHex == null || targetSpaceHex.isEmpty) {
-      selectedSpace = null;
-      members = const [];
+      session.selectedSpace = null;
       return;
     }
-    final matchingSpace = spaces.where((s) => s.spaceHex == targetSpaceHex);
-    if (matchingSpace.isEmpty) {
-      selectedSpace = null;
-      members = const [];
-      return;
-    }
-
-    final targetSpace = matchingSpace.first;
-    final sameSpace = selectedSpace?.spaceHex == targetSpace.spaceHex;
-    selectedSpace = targetSpace;
-    if (!sameSpace) {
-      await _refreshCurrentSpaceContents();
-    }
+    final matchingSpace =
+        session.spaces.where((s) => s.spaceHex == targetSpaceHex);
+    session.selectedSpace =
+        matchingSpace.isNotEmpty ? matchingSpace.first : null;
   }
 
   void clearSelectedSpace() {
-    if (selectedSpace == null) {
+    final session = activeAccount;
+    if (session == null) {
       return;
     }
-    desktopAutoSelectedOnce = true;
-    selectedSpace = null;
-    members = const [];
+    session.pendingAutoSelectDomainHex = null;
+    if (session.selectedSpace == null) {
+      return;
+    }
+    session.desktopAutoSelectedOnce = true;
+    session.selectedSpace = null;
     _safeNotify();
   }
 
-  Future<void> _refreshCurrentSpaceContents() async {
-    final id = _nodeId;
-    final sp = selectedSpace;
-    if (id == null || sp == null || _disposed) {
-      return;
-    }
-    final seq = ++_spaceLoadSeq;
-    final nextMembers = await gateway.domainMembers(
-      nodeId: id,
-      domainHex: sp.domainHex,
-    );
-    if (_disposed || seq != _spaceLoadSeq || selectedSpace?.spaceHex != sp.spaceHex) {
-      return;
-    }
-    members = nextMembers;
-  }
-
   Future<void> selectSpace(SpaceSummaryDto space) async {
-    selectedSpace = space;
-    await _runBusy(() => _refreshCurrentSpaceContents());
+    final session = activeAccount;
+    if (session == null) {
+      return;
+    }
+    session.pendingAutoSelectDomainHex = null;
+    session.errorCode = null;
+    session.errorDetail = null;
+    session.selectedSpace = space;
+    _safeNotify();
   }
 
   Future<void> createSpace(String name) async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
+    await _runSessionBusy(session, () async {
       final created = await gateway.createSpace(nodeId: id, name: name.trim());
-      selectedSpace = created;
-      await refreshAll();
+      session.selectedSpace = created;
+      await _refreshSession(session);
     });
   }
 
+  void _replaceSpaceSummary(AccountSession session, SpaceSummaryDto updated) {
+    session.spaces = [
+      for (final s in session.spaces)
+        if (s.spaceHex == updated.spaceHex) updated else s,
+    ];
+    if (session.selectedSpace?.spaceHex == updated.spaceHex) {
+      session.selectedSpace = updated;
+    }
+    session.spaceEventSeq++;
+  }
+
+  Future<SpaceSummaryDto?> setSpaceIcon(
+    String spaceHex,
+    String fileName,
+    Uint8List bytes,
+  ) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return null;
+    }
+    return _runBusyResult<SpaceSummaryDto>(() async {
+      final updated = await gateway.setSpaceIcon(
+        nodeId: id,
+        spaceHex: spaceHex,
+        fileName: fileName,
+        bytes: bytes,
+      );
+      if (!_disposed && !session.disposed && session.nodeId == id) {
+        _replaceSpaceSummary(session, updated);
+      }
+      return updated;
+    }, session: session);
+  }
+
+  Future<SpaceSummaryDto?> clearSpaceIcon(String spaceHex) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return null;
+    }
+    return _runBusyResult<SpaceSummaryDto>(() async {
+      final updated = await gateway.clearSpaceIcon(
+        nodeId: id,
+        spaceHex: spaceHex,
+      );
+      if (!_disposed && !session.disposed && session.nodeId == id) {
+        _replaceSpaceSummary(session, updated);
+      }
+      return updated;
+    }, session: session);
+  }
+
   Future<PairingOfferDto?> createPairingOffer() async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return null;
     }
     return _runBusyResult(() async {
       final offer = await gateway.createPairingOffer(nodeId: id);
-      pairings = await gateway.listPairings(nodeId: id);
+      session.pairings = await gateway.listPairings(nodeId: id);
       return offer;
-    });
+    }, session: session);
   }
 
   Future<void> approvePairing(String ceremonyHex) async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
+    await _runSessionBusy(session, () async {
       await gateway.approvePairing(nodeId: id, ceremonyHex: ceremonyHex);
-      await refreshAll();
+      await _refreshSession(session);
     });
   }
 
   Future<void> rejectPairing(String ceremonyHex) async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
+    await _runSessionBusy(session, () async {
       await gateway.rejectPairing(nodeId: id, ceremonyHex: ceremonyHex);
-      await refreshAll();
+      await _refreshSession(session);
     });
   }
 
   Future<void> dismissPairing(String ceremonyHex) async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    await _runBusy(() async {
+    await _runSessionBusy(session, () async {
       await gateway.dismissPairing(nodeId: id, ceremonyHex: ceremonyHex);
-      pairings = await gateway.listPairings(nodeId: id);
+      session.pairings = await gateway.listPairings(nodeId: id);
     });
   }
 
-  Future<InvitationCreatedDto?> createInvitation(
-    MemberRoleDto role,
-    String? expectedUserHex,
-  ) async {
-    final id = _nodeId;
-    final sp = selectedSpace;
-    if (id == null || sp == null) {
-      return null;
-    }
-    return _runBusyResult(
-      () => gateway.createSpaceInvitation(
-        nodeId: id,
-        spaceHex: sp.spaceHex,
-        role: role,
-        expectedUserHex: expectedUserHex,
-      ),
-    );
-  }
-
   Future<SpaceSummaryDto?> claimInvitation(String bundleHex) async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return null;
     }
     return _runBusyResult<SpaceSummaryDto?>(() async {
-      final beforeHexes = spaces.map((s) => s.spaceHex).toSet();
+      final beforeHexes = session.spaces.map((s) => s.spaceHex).toSet();
       final claimed = await gateway.claimInvitation(
         nodeId: id,
         bundleHex: bundleHex.trim(),
       );
       if (claimed.phase == InvitationPhaseDto.rejected) {
-        errorCode = ClientErrorCodeDto.permissionDenied;
-        errorDetail = claimed.phase.name;
+        session.errorCode = ClientErrorCodeDto.permissionDenied;
+        session.errorDetail = claimed.phase.name;
         return null;
       }
-      await refreshAll();
+      await _refreshSession(session);
       SpaceSummaryDto? joined;
-      final byDomain = spaces.where((s) => s.domainHex == claimed.domainHex);
+      final byDomain =
+          session.spaces.where((s) => s.domainHex == claimed.domainHex);
       if (byDomain.isNotEmpty) {
         joined = byDomain.first;
       } else {
-        final added = spaces.where((s) => !beforeHexes.contains(s.spaceHex));
+        final added =
+            session.spaces.where((s) => !beforeHexes.contains(s.spaceHex));
         if (added.isNotEmpty) {
           joined = added.first;
         }
       }
       if (joined != null) {
-        selectedSpace = joined;
-        await _refreshCurrentSpaceContents();
+        session.pendingInvitations = session.pendingInvitations
+            .where((p) => p.domainHex != claimed.domainHex)
+            .toList(growable: false);
+        session.pendingAutoSelectDomainHex = null;
+        session.selectedSpace = joined;
+      } else {
+        if (!session.pendingInvitations.any(
+          (p) => p.invitationHex == claimed.invitationHex,
+        )) {
+          session.pendingInvitations = [
+            ...session.pendingInvitations.where(
+              (p) => p.domainHex != claimed.domainHex,
+            ),
+            PendingInvitationDto(
+              invitationHex: claimed.invitationHex,
+              domainHex: claimed.domainHex,
+              hintSpaceName: claimed.hintSpaceName,
+              role: MemberRoleDto.viewer,
+              includeHistory: true,
+              phase: claimed.phase,
+              inviterHex: '',
+            ),
+          ];
+        }
+        session.pendingAutoSelectDomainHex = claimed.domainHex;
+        _triggerPulse(session);
       }
       return joined;
+    }, session: session);
+  }
+
+  Future<void> cancelPendingInvitation(String invitationHex) async {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
+      return;
+    }
+    await _runSessionBusy(session, () async {
+      await gateway.cancelPendingInvitation(
+        nodeId: id,
+        invitationHex: invitationHex,
+      );
+      await _refreshSession(session);
     });
   }
+
+  Future<List<SpaceGrantDto>> listSpaceGrants(String spaceHex) =>
+      gateway.listSpaceGrants(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+      );
+
+  Future<ManagementActionResultDto> revokeSpaceGrant(
+    String spaceHex,
+    String grantIdHex,
+  ) =>
+      gateway.revokeSpaceGrant(
+        nodeId: _requireActiveNodeId(),
+        spaceHex: spaceHex,
+        grantIdHex: grantIdHex,
+      );
 
   Future<void> triggerSync() async {
-    final id = _nodeId;
-    if (id == null) {
+    final session = activeAccount;
+    final id = session?.nodeId;
+    if (session == null || id == null) {
       return;
     }
-    _triggerPulse();
-    await _runBusy(() async {
+    _triggerPulse(session);
+    await _runSessionBusy(session, () async {
       await gateway.triggerSync(nodeId: id);
-      await refreshAll();
-      spaceEventSeq++;
+      await _refreshSession(session);
+      session.spaceEventSeq++;
     });
   }
 
-  void _triggerPulse() {
-    if (_disposed) {
+  bool _isActiveSession(AccountSession session) =>
+      session.accountId == _activeAccountId;
+
+  void _triggerPulse(AccountSession session) {
+    if (_disposed || session.disposed || !_isActiveSession(session)) {
       return;
     }
-    syncingPulse = true;
-    _safeNotify();
-    _pulseTimer?.cancel();
-    _pulseTimer = Timer(const Duration(milliseconds: 1200), () {
-      syncingPulse = false;
-      _safeNotify();
+    session.syncingPulse = true;
+    session.pulseTimer?.cancel();
+    session.pulseTimer = Timer(const Duration(milliseconds: 1400), () {
+      if (_disposed || session.disposed) {
+        return;
+      }
+      session.syncingPulse = false;
+      if (_isActiveSession(session)) {
+        _safeNotify();
+      }
     });
+    _safeNotify();
   }
 
-  void _detachWatchSub() {
-    final cancelFuture = _watchSub?.cancel();
-    _watchSub = null;
-    if (cancelFuture != null) {
-      unawaited(cancelFuture.catchError((_) {}));
+  Future<void> _refreshSyncProgressOnly(
+    AccountSession session,
+    BigInt id,
+  ) async {
+    try {
+      final nextProgress = await gateway.listDomainSyncProgress(nodeId: id);
+      if (_disposed || session.disposed || session.nodeId != id) {
+        return;
+      }
+      session.domainSyncProgress = {
+        for (final p in nextProgress) p.domainHex: p,
+      };
+      if (_isActiveSession(session)) {
+        _safeNotify();
+      }
+    } catch (_) {
+      // Transient progress poll failures resolve on next sync event.
     }
   }
 
@@ -533,6 +1192,7 @@ class WorkspaceController extends ChangeNotifier {
       if (ev.kind == WatchEventKindDto.spaceChanged ||
           ev.kind == WatchEventKindDto.resourceUpdated ||
           ev.kind == WatchEventKindDto.domainConverged ||
+          ev.kind == WatchEventKindDto.invitationUpdated ||
           ev.kind == WatchEventKindDto.peerSynced ||
           ev.kind == WatchEventKindDto.operationUpdated ||
           ev.kind == WatchEventKindDto.realtimeDelta) {
@@ -542,91 +1202,174 @@ class WorkspaceController extends ChangeNotifier {
     return false;
   }
 
-  Future<void> _startWatchFromCursor(BigInt id, BigInt cursor) async {
-    if (_disposed || _nodeId != id) {
+  void _scheduleWatchReconnect(AccountSession session, BigInt id) {
+    if (_disposed || session.disposed || session.nodeId != id) {
       return;
     }
-    _detachWatchSub();
-    if (_disposed || _nodeId != id) {
+    if (session.watchReconnectTimer?.isActive ?? false) {
       return;
     }
-    _watchSub = gateway
-        .watchEvents(nodeId: id, cursor: cursor)
-        .listen(
+    final attempt = session.watchReconnectAttempts;
+    session.watchReconnectAttempts = attempt + 1;
+    final shift = attempt > 6 ? 6 : attempt;
+    final baseMs = watchReconnectBaseDelay.inMilliseconds;
+    final rawMs = baseMs * (1 << shift);
+    final delayMs = rawMs > 30000 ? 30000 : rawMs;
+    session.watchReconnectTimer = Timer(Duration(milliseconds: delayMs), () {
+      session.watchReconnectTimer = null;
+      if (_disposed || session.disposed || session.nodeId != id) {
+        return;
+      }
+      unawaited(() async {
+        try {
+          await _attachSessionWatch(session);
+          if (!_disposed && !session.disposed && session.nodeId == id) {
+            _scheduleWatchRefresh(session, id);
+          }
+        } catch (_) {
+          if (!_disposed && !session.disposed && session.nodeId == id) {
+            _scheduleWatchReconnect(session, id);
+          }
+        }
+      }());
+    });
+  }
+
+  Future<void> _startWatchFromCursor(
+    AccountSession session,
+    BigInt id,
+    BigInt cursor,
+  ) async {
+    if (_disposed || session.disposed || session.nodeId != id) {
+      return;
+    }
+    session.watchReconnectTimer?.cancel();
+    session.watchReconnectTimer = null;
+    final oldSub = session.watchSub;
+    session.watchSub = null;
+    if (oldSub != null) {
+      await oldSub.cancel();
+    }
+    if (_disposed || session.disposed || session.nodeId != id) {
+      return;
+    }
+    session.watchSub = gateway.watchEvents(nodeId: id, cursor: cursor).listen(
       (batch) {
-        if (_disposed || _nodeId != id) {
+        if (_disposed || session.disposed || session.nodeId != id) {
           return;
         }
         final fault = batch.fault;
         if (fault != null) {
-          errorCode = fault.code;
-          errorDetail = fault.message;
-          _pulseTimer?.cancel();
-          syncingPulse = false;
-          _watchRefreshPending = false;
-          _detachWatchSub();
-          _safeNotify();
+          session.errorCode = fault.code;
+          session.errorDetail = fault.message;
+          session.pulseTimer?.cancel();
+          session.syncingPulse = false;
+          session.watchRefreshPending = false;
+          final s = session.watchSub;
+          session.watchSub = null;
+          if (s != null) {
+            unawaited(s.cancel());
+          }
+          if (_isActiveSession(session)) {
+            _safeNotify();
+          }
           return;
         }
+        session.watchReconnectAttempts = 0;
         if (batch.events.isNotEmpty || batch.lagged) {
-          if (_batchTouchesSpaceData(batch)) {
-            _pendingSpaceNotify = true;
+          final isActive = _isActiveSession(session);
+          final progressOnly = !batch.lagged &&
+              batch.events.every(
+                (ev) => ev.kind == WatchEventKindDto.domainSyncProgress,
+              );
+          if (progressOnly) {
+            if (!isActive) {
+              return;
+            }
+            _triggerPulse(session);
+            unawaited(_refreshSyncProgressOnly(session, id));
+          } else {
+            if (isActive) {
+              _triggerPulse(session);
+            }
+            if (_batchTouchesSpaceData(batch)) {
+              session.pendingSpaceNotify = true;
+            }
+            _scheduleWatchRefresh(session, id);
           }
-          _triggerPulse();
-          _scheduleWatchRefresh();
         }
       },
       onError: (Object error) {
-        if (_disposed || _nodeId != id) {
+        if (_disposed || session.disposed || session.nodeId != id) {
           return;
         }
-        _captureError(error);
-        _pulseTimer?.cancel();
-        syncingPulse = false;
-        _watchRefreshPending = false;
-        _watchSub = null;
-        _safeNotify();
+        _captureError(error, session: session);
+        session.pulseTimer?.cancel();
+        session.syncingPulse = false;
+        session.watchRefreshPending = false;
+        session.watchSub = null;
+        if (_isActiveSession(session)) {
+          _safeNotify();
+        }
+        _scheduleWatchReconnect(session, id);
       },
+      onDone: () {
+        if (_disposed || session.disposed || session.nodeId != id) {
+          return;
+        }
+        session.watchSub = null;
+        _scheduleWatchReconnect(session, id);
+      },
+      cancelOnError: true,
     );
   }
 
-  void _scheduleWatchRefresh() {
-    if (_disposed) {
+  void _scheduleWatchRefresh(AccountSession session, BigInt id) {
+    if (_disposed || session.disposed) {
       return;
     }
-    if (_watchRefreshRunning) {
-      _watchRefreshPending = true;
+    if (session.watchRefreshRunning) {
+      session.watchRefreshPending = true;
       return;
     }
-    _watchRefreshRunning = true;
+    session.watchRefreshRunning = true;
     unawaited(() async {
       try {
         do {
-          _watchRefreshPending = false;
-          if (_nodeId == null || _disposed) {
+          session.watchRefreshPending = false;
+          if (session.nodeId != id || session.disposed || _disposed) {
             break;
           }
+          final beforeBadgeCount = session.pendingApproverPairingsCount;
           try {
-            await refreshAll(background: true);
+            await _refreshSession(session, background: true);
           } catch (_) {
             // Transient mid-transfer sync states converge on subsequent events.
           }
-          if (_pendingSpaceNotify) {
-            _pendingSpaceNotify = false;
-            spaceEventSeq++;
+          if (session.pendingSpaceNotify) {
+            session.pendingSpaceNotify = false;
+            session.spaceEventSeq++;
           }
-          _safeNotify();
-        } while (_watchRefreshPending && _nodeId != null && !_disposed);
+          if (_isActiveSession(session) ||
+              session.pendingApproverPairingsCount != beforeBadgeCount) {
+            _safeNotify();
+          }
+        } while (session.watchRefreshPending &&
+            session.nodeId == id &&
+            !session.disposed &&
+            !_disposed);
       } finally {
-        _watchRefreshRunning = false;
+        session.watchRefreshRunning = false;
       }
     }());
   }
 
   Future<void> _runBusy(Future<void> Function() action) async {
     _busyCount++;
-    errorCode = null;
-    errorDetail = null;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
+    activeAccount?.errorCode = null;
+    activeAccount?.errorDetail = null;
     _safeNotify();
     try {
       await action();
@@ -638,15 +1381,40 @@ class WorkspaceController extends ChangeNotifier {
     }
   }
 
-  Future<T?> _runBusyResult<T>(Future<T> Function() action) async {
+  Future<void> _runSessionBusy(
+    AccountSession session,
+    Future<void> Function() action,
+  ) async {
     _busyCount++;
-    errorCode = null;
-    errorDetail = null;
+    session.errorCode = null;
+    session.errorDetail = null;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
+    _safeNotify();
+    try {
+      await action();
+    } catch (e) {
+      _captureError(e, session: session);
+    } finally {
+      _busyCount--;
+      _safeNotify();
+    }
+  }
+
+  Future<T?> _runBusyResult<T>(
+    Future<T> Function() action, {
+    AccountSession? session,
+  }) async {
+    _busyCount++;
+    session?.errorCode = null;
+    session?.errorDetail = null;
+    _globalErrorCode = null;
+    _globalErrorDetail = null;
     _safeNotify();
     try {
       return await action();
     } catch (e) {
-      _captureError(e);
+      _captureError(e, session: session);
       return null;
     } finally {
       _busyCount--;
@@ -655,7 +1423,7 @@ class WorkspaceController extends ChangeNotifier {
   }
 
   BigInt _requireActiveNodeId() {
-    final id = _nodeId;
+    final id = activeAccount?.nodeId;
     if (id == null) {
       throw StateError('Workspace node is not open.');
     }
@@ -666,33 +1434,42 @@ class WorkspaceController extends ChangeNotifier {
 
   Future<LaunchedProcessDto> procSpawnDesktop(
     String spaceHex, {
+    TargetKindDto? target,
     bool forceBuiltin = false,
+    BigInt? nodeId,
   }) =>
       gateway.procSpawnDesktop(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         spaceHex: spaceHex,
-        forceBuiltin: forceBuiltin,
+        target: target ??
+            (forceBuiltin
+                ? TargetKindDto.spaceRescue
+                : TargetKindDto.spaceGraphical),
       );
 
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt desktopPid,
     required String appId,
+    BigInt? nodeId,
   }) =>
       gateway.procSpawnApp(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         desktopPid: desktopPid,
         appId: appId,
       );
 
-  Future<List<ProcessSummaryDto>> procList(String spaceHex) =>
-      gateway.procList(nodeId: _requireActiveNodeId(), spaceHex: spaceHex);
+  Future<List<ProcessSummaryDto>> procList(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.procList(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+      );
 
-  Future<List<BigInt>> procKill(BigInt pid) async {
-    final id = _nodeId;
-    if (id == null) {
-      return const <BigInt>[];
-    }
-    return gateway.procKill(nodeId: id, pid: pid);
+  Future<List<BigInt>> procKill(BigInt pid, {BigInt? nodeId}) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
+    return gateway.procKill(nodeId: resolvedNodeId, pid: pid);
   }
 
   Future<List<VfsMountDto>> procGrantMount({
@@ -700,64 +1477,79 @@ class WorkspaceController extends ChangeNotifier {
     required String mountPoint,
     required String spaceSubpath,
     required bool writable,
+    BigInt? nodeId,
   }) =>
       gateway.procGrantMount(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         mountPoint: mountPoint,
         spaceSubpath: spaceSubpath,
         writable: writable,
       );
 
-  Future<List<PackageSummaryDto>> pkgListInstalled(String spaceHex) =>
+  Future<List<PackageSummaryDto>> pkgListInstalled(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
       gateway.pkgListInstalled(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
       );
 
-  Future<List<PackageSummaryDto>> pkgListCatalog(String spaceHex) =>
+  Future<List<PackageSummaryDto>> pkgListCatalog(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
       gateway.pkgListCatalog(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
       );
 
-  Future<PackageSummaryDto> pkgInspectCatalog(String spaceHex, String appId) =>
+  Future<PackageSummaryDto> pkgInspectCatalog(
+    BigInt pid,
+    String appId, {
+    BigInt? nodeId,
+  }) =>
       gateway.pkgInspectCatalog(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
         appId: appId,
       );
 
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
-    required String spaceHex,
+    required BigInt pid,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     List<String> approvedCapabilities = const [],
     required int installedAtMs,
+    BigInt? nodeId,
   }) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
     final outcome = await gateway.pkgInstallOrUpdate(
-      nodeId: _requireActiveNodeId(),
-      spaceHex: spaceHex,
+      nodeId: resolvedNodeId,
+      pid: pid,
       appId: appId,
       approvedMounts: approvedMounts,
       approvedCapabilities: approvedCapabilities,
       installedAtMs: BigInt.from(installedAtMs),
     );
-    packagesEventSeq++;
+    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
     _safeNotify();
     return outcome;
   }
 
   Future<PackageUninstallOutcomeDto> pkgUninstall(
-    String spaceHex,
-    String appId,
-  ) async {
+    BigInt pid,
+    String appId, {
+    BigInt? nodeId,
+  }) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
     final outcome = await gateway.pkgUninstall(
-      nodeId: _requireActiveNodeId(),
-      spaceHex: spaceHex,
+      nodeId: resolvedNodeId,
+      pid: pid,
       appId: appId,
     );
-    packagesEventSeq++;
+    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
     _safeNotify();
     return outcome;
   }
@@ -767,9 +1559,10 @@ class WorkspaceController extends ChangeNotifier {
     required String path,
     required String action,
     bool forceChooser = false,
+    BigInt? nodeId,
   }) =>
       gateway.sysResolveOpen(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         callerPid: callerPid,
         path: path,
         action: action,
@@ -782,18 +1575,19 @@ class WorkspaceController extends ChangeNotifier {
     required String path,
     required String action,
     required String targetAppId,
-    OpenPrefScopeDto? savePrefScope,
-    OpenPrefMatchKindDto? savePrefMatchKind,
+    BindingScopeDto? saveBindingScope,
+    BindingMatchKindDto? saveBindingMatchKind,
+    BigInt? nodeId,
   }) =>
       gateway.sysCommitOpen(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         callerPid: callerPid,
         desktopPid: desktopPid,
         path: path,
         action: action,
         targetAppId: targetAppId,
-        savePrefScope: savePrefScope,
-        savePrefMatchKind: savePrefMatchKind,
+        saveBindingScope: saveBindingScope,
+        saveBindingMatchKind: saveBindingMatchKind,
       );
 
   Future<OpenTargetDto> sysCommitSaveAs({
@@ -801,102 +1595,255 @@ class WorkspaceController extends ChangeNotifier {
     required String dirSubpath,
     required String fileName,
     required List<int> data,
+    BigInt? nodeId,
   }) =>
       gateway.sysCommitSaveAs(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         callerPid: callerPid,
         dirSubpath: dirSubpath,
         fileName: fileName,
         data: data,
       );
 
-  Future<List<OpenPrefEntryDto>> prefsListOpenWith(String spaceHex) =>
-      gateway.prefsListOpenWith(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
-      );
-
-  Future<void> prefsClearOpenWith({
-    required String spaceHex,
-    required OpenPrefScopeDto scope,
-    required OpenPrefMatchKindDto matchKind,
-    required String key,
+  Future<List<BindingEntryDto>> bindingsList(
+    BigInt pid, {
+    BigInt? nodeId,
   }) =>
-      gateway.prefsClearOpenWith(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
-        scope: scope,
-        matchKind: matchKind,
-        key: key,
+      gateway.bindingsList(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
       );
 
-  Future<VfsStatDto> vfsStat(BigInt pid, String path) =>
+  Future<void> bindingsSet({
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
+    required String key,
+    required String targetPackageId,
+    String? targetUnitId,
+    BigInt? nodeId,
+  }) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
+    await gateway.bindingsSet(
+      nodeId: resolvedNodeId,
+      pid: pid,
+      scope: scope,
+      matchKind: matchKind,
+      key: key,
+      targetPackageId: targetPackageId,
+      targetUnitId: targetUnitId,
+    );
+    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
+    _safeNotify();
+  }
+
+  Future<void> bindingsClear({
+    required BigInt pid,
+    required BindingScopeDto scope,
+    required BindingMatchKindDto matchKind,
+    required String key,
+    BigInt? nodeId,
+  }) async {
+    final resolvedNodeId = nodeId ?? _requireActiveNodeId();
+    await gateway.bindingsClear(
+      nodeId: resolvedNodeId,
+      pid: pid,
+      scope: scope,
+      matchKind: matchKind,
+      key: key,
+    );
+    sessionForNode(resolvedNodeId)?.packagesEventSeq++;
+    _safeNotify();
+  }
+
+  Future<VfsStatDto> vfsStat(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsStat(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<List<VfsDirEntryDto>> vfsReaddir(BigInt pid, String path) =>
+  Future<List<VfsDirEntryDto>> vfsReaddir(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsReaddir(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<Uint8List> vfsRead(BigInt pid, String path) =>
+  Future<Uint8List> vfsRead(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsRead(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<void> vfsWrite(BigInt pid, String path, List<int> data) =>
+  Future<void> vfsWrite(
+    BigInt pid,
+    String path,
+    List<int> data, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsWrite(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
         data: data,
       );
 
-  Future<void> vfsMkdir(BigInt pid, String path) =>
+  Future<void> vfsMkdir(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsMkdir(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<void> vfsRemove(BigInt pid, String path) =>
+  Future<void> vfsRemove(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsRemove(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<void> vfsRename(BigInt pid, String from, String to) =>
+  Future<void> vfsRename(
+    BigInt pid,
+    String from,
+    String to, {
+    BigInt? nodeId,
+  }) =>
       gateway.vfsRename(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         from: from,
         to: to,
       );
 
-  Future<List<VfsMountDto>> vfsListMounts(BigInt pid) =>
-      gateway.vfsListMounts(
-        nodeId: _requireActiveNodeId(),
+  Future<BigInt> vfsOpen(
+    BigInt pid,
+    String path, {
+    bool writable = false,
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsOpen(
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
+        path: path,
+        writable: writable,
       );
 
-  Future<List<FileVersionDto>> vfsFileHistory(BigInt pid, String path) =>
-      gateway.vfsFileHistory(
-        nodeId: _requireActiveNodeId(),
+  Future<VfsReadChunkDto> vfsReadRange(
+    BigInt pid,
+    BigInt handleId,
+    BigInt offset,
+    BigInt len, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReadRange(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        handleId: handleId,
+        offset: offset,
+        len: len,
+      );
+
+  Future<String?> vfsWriteCas(
+    BigInt pid,
+    String path,
+    List<int> data, {
+    String? expectedVersionHex,
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsWriteCas(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        data: data,
+        expectedVersionHex: expectedVersionHex,
+      );
+
+  Future<void> vfsClose(
+    BigInt pid,
+    BigInt handleId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsClose(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        handleId: handleId,
+      );
+
+  Future<List<VfsFileTipDto>> vfsReadTips(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsReadTips(
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
 
-  Future<CrdtDocStateDto> crdtOpen(BigInt pid, String path) =>
+  Future<String?> vfsMergeWrite(
+    BigInt pid,
+    String path,
+    List<String> parentVersionHexes,
+    List<int> data, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsMergeWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        parentVersionHexes: parentVersionHexes,
+        data: data,
+      );
+
+  Future<List<VfsMountDto>> vfsListMounts(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsListMounts(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+      );
+
+  Future<List<FileVersionDto>> vfsFileHistory(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsFileHistory(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+      );
+
+  Future<CrdtDocStateDto> crdtOpen(
+    BigInt pid,
+    String path, {
+    BigInt? nodeId,
+  }) =>
       gateway.crdtOpen(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
       );
@@ -904,10 +1851,11 @@ class WorkspaceController extends ChangeNotifier {
   Future<CrdtDocStateDto> crdtApplyEdit(
     BigInt pid,
     String path,
-    String editJson,
-  ) =>
+    String editJson, {
+    BigInt? nodeId,
+  }) =>
       gateway.crdtApplyEdit(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
         editJson: editJson,
@@ -916,10 +1864,24 @@ class WorkspaceController extends ChangeNotifier {
   Future<CrdtShallowExportDto> crdtExportShallowSnapshot(
     BigInt pid,
     String path,
-    String destPath,
-  ) =>
+    String destPath, {
+    BigInt? nodeId,
+  }) =>
       gateway.crdtExportShallowSnapshot(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        destPath: destPath,
+      );
+
+  Future<CrdtShallowExportDto> crdtExportCleanSnapshot(
+    BigInt pid,
+    String path,
+    String destPath, {
+    BigInt? nodeId,
+  }) =>
+      gateway.crdtExportCleanSnapshot(
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
         destPath: destPath,
@@ -929,34 +1891,140 @@ class WorkspaceController extends ChangeNotifier {
     BigInt pid,
     String command, {
     String? cwd,
+    BigInt? nodeId,
   }) =>
       gateway.shellExec(
-        nodeId: _requireActiveNodeId(),
+        nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         cwd: cwd,
         command: command,
       );
 
+  Future<ShellPtyOpenDto> shellPtyOpen(
+    BigInt pid, {
+    String? initialCwd,
+    int rows = 24,
+    int cols = 80,
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyOpen(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        initialCwd: initialCwd,
+        rows: rows,
+        cols: cols,
+      );
+
+  Future<ShellPtyPollDto> shellPtyWrite(
+    BigInt pid,
+    BigInt ptyId,
+    List<int> input, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyWrite(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+        input: input,
+      );
+
+  Future<void> shellPtyResize(
+    BigInt pid,
+    BigInt ptyId,
+    int rows,
+    int cols, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyResize(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+        rows: rows,
+        cols: cols,
+      );
+
+  Future<List<ShellCommandRecordDto>> shellPtyTranscript(
+    BigInt pid,
+    BigInt ptyId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyTranscript(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+      );
+
+  Future<void> shellPtyClose(
+    BigInt pid,
+    BigInt ptyId, {
+    BigInt? nodeId,
+  }) =>
+      gateway.shellPtyClose(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        ptyId: ptyId,
+      );
+
+  Future<List<MemberDto>> membersList(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.membersList(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+      );
+
+  Future<InvitationCreatedDto> membersCreateInvitation({
+    required BigInt pid,
+    required MemberRoleDto role,
+    String? expectedUserHex,
+    int? maxUses,
+    BigInt? expiresAtUnixSecs,
+    BigInt? nodeId,
+  }) =>
+      gateway.membersCreateInvitation(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        role: role,
+        expectedUserHex: expectedUserHex,
+        maxUses: maxUses,
+        expiresAtUnixSecs: expiresAtUnixSecs,
+      );
+
+  Future<List<SpaceGrantDto>> membersListGrants(
+    BigInt pid, {
+    BigInt? nodeId,
+  }) =>
+      gateway.membersListGrants(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+      );
+
+  Future<ManagementActionResultDto> membersRevokeGrant(
+    BigInt pid,
+    String grantIdHex, {
+    BigInt? nodeId,
+  }) =>
+      gateway.membersRevokeGrant(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        grantIdHex: grantIdHex,
+      );
+
   Future<void> disposeNode() async {
-    _pulseTimer?.cancel();
-    _watchRefreshPending = false;
-    final id = _nodeId;
-    _nodeId = null;
-    try {
-      if (id != null) {
-        await gateway.closeNode(nodeId: id);
-      }
-    } finally {
-      _detachWatchSub();
-    }
+    await closeAccountsWorkspace();
   }
 
   @override
   void dispose() {
     _disposed = true;
-    _pulseTimer?.cancel();
-    _watchRefreshPending = false;
-    unawaited(disposeNode());
+    for (final session in _sessions) {
+      session.dispose();
+    }
+    _sessions.clear();
+    _activeAccountId = null;
+    rootModalDepth.dispose();
+    unawaited(gateway.closeAccountsWorkspace(rootDir: dataDir));
     super.dispose();
   }
 }

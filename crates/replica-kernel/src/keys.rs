@@ -192,6 +192,7 @@ pub struct PhaseSecretBinding {
 /// secret-store capability. Receipt cannot complete a metadata seal.
 pub struct PhaseMaterialEvidence<'a> {
     pub binding: &'a PhaseSecretBinding,
+    pub context: &'a EnvelopeContextV1,
     pub recipient: EnvelopeRecipientV1,
     pub envelope: &'a KeyEnvelopeV1,
 }
@@ -202,7 +203,7 @@ impl PhaseMaterialEvidence<'_> {
         receiving: &protocol_crypto::HpkeReceivingKey,
     ) -> Result<protocol_crypto::PhaseSecret, crate::RuleError> {
         let secret = protocol_crypto::open_key_envelope(
-            &self.binding.context,
+            self.context,
             &self.recipient,
             receiving,
             self.envelope,
@@ -219,6 +220,7 @@ impl PhaseMaterialEvidence<'_> {
 pub(crate) struct PhaseKeySource {
     pub distribution: KeyDistribution,
     binding: OnceLock<PhaseSecretBinding>,
+    index_context: OnceLock<EnvelopeContextV1>,
 }
 
 impl PhaseKeySource {
@@ -226,12 +228,18 @@ impl PhaseKeySource {
         Self {
             distribution,
             binding: OnceLock::new(),
+            index_context: OnceLock::new(),
         }
     }
 
     pub fn binding(&self) -> &PhaseSecretBinding {
         self.binding
             .get_or_init(|| PhaseSecretBinding::of(&self.distribution))
+    }
+
+    pub fn index_context(&self) -> &EnvelopeContextV1 {
+        self.index_context
+            .get_or_init(|| self.distribution.plan.index_context())
     }
 }
 
@@ -270,5 +278,8 @@ impl WireValue for PhaseSecretBinding {
 }
 
 mod history;
+mod phase_access;
 pub(crate) use history::HistoryGrantSource;
 pub use history::{HistoryGrantPlan, HistoryKeyGrant, HistoryMaterialEvidence};
+pub use phase_access::PhaseAccessGrant;
+pub(crate) use phase_access::PhaseAccessGrantSource;

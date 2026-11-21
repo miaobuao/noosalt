@@ -1,9 +1,6 @@
-use net_transport::ScopedFuture;
-use peer_runtime::OsEntropy;
-use protocol_crypto::EntropySource;
 use serde_json::json;
 
-use crate::{VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
 
 /// Virtual device backend exposing `/dev/null`, `/dev/random`, and `/dev/session`.
 pub struct DevBackend {
@@ -117,11 +114,8 @@ impl VfsBackend for DevBackend {
                 "/" => Err(VfsError::IsADirectory),
                 "/null" => Ok(Vec::new()),
                 "/random" => {
-                    let mut entropy = OsEntropy::open()
-                        .map_err(|e| VfsError::Backend(format!("entropy error: {e}")))?;
                     let mut bytes = [0_u8; 32];
-                    entropy
-                        .fill_256_bits(&mut bytes)
+                    getrandom::fill(&mut bytes)
                         .map_err(|_| VfsError::Backend("entropy unavailable".into()))?;
                     Ok(bytes.to_vec())
                 }

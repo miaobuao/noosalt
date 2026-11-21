@@ -955,6 +955,7 @@ impl Replay {
                                         IDENTITY_PROFILE,
                                         PROFILE,
                                         submit_req,
+                                        1_000_000,
                                         &mut entropy,
                                     ),
                                     Err(

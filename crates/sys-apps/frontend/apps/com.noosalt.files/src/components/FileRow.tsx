@@ -1,0 +1,176 @@
+import { Show } from "solid-js";
+import type { VfsDirEntry } from "@noosalt/sdk";
+import { FileTypeIcon } from "@noosalt/ui";
+import type { FilesDict } from "../locales";
+
+export interface FileRowProps {
+  item: VfsDirEntry;
+  fullPath: string;
+  isAppPkg: boolean;
+  canWrite: boolean;
+  selected: boolean;
+  dict: FilesDict;
+  onSelect: (fullPath: string) => void;
+  onOpenDir: (fullPath: string) => void;
+  onOpenFile: (fullPath: string, forceChooser: boolean) => void;
+  onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
+  onRename: (fullPath: string, name: string) => void;
+  onDelete: (fullPath: string, name: string, isDir: boolean) => void;
+  onContextMenu: (
+    e: MouseEvent,
+    item: VfsDirEntry,
+    fullPath: string,
+  ) => void;
+}
+
+export function FileRow(props: FileRowProps) {
+  const isDir = () => props.item.kind === "Directory";
+
+  return (
+    <div
+      class={`entry-row${props.selected ? " selected" : ""}`}
+      onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
+      onMouseEnter={() => props.onSelect(props.fullPath)}
+    >
+      <button
+        type="button"
+        class="entry-main"
+        onFocus={() => props.onSelect(props.fullPath)}
+        onClick={() => {
+          props.onSelect(props.fullPath);
+          if (isDir()) props.onOpenDir(props.fullPath);
+          else props.onOpenFile(props.fullPath, false);
+        }}
+      >
+        <FileTypeIcon
+          name={props.item.name}
+          isDir={isDir()}
+          isAppPkg={props.isAppPkg}
+          size={32}
+        />
+        <span class="ns-truncate">{props.item.name}</span>
+      </button>
+
+      <Show when={!isDir() && typeof props.item.size === "number"}>
+        <span
+          class="entry-meta"
+          title={props.dict.bytesExact(props.item.size)}
+        >
+          {props.dict.formatSize(props.item.size)}
+        </span>
+      </Show>
+      <Show when={isDir()}>
+        <span class="entry-meta">
+          {props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel}
+        </span>
+      </Show>
+
+      <Show when={!isDir() || props.canWrite}>
+        <div class="entry-actions">
+          <Show when={!isDir()}>
+            <button
+              type="button"
+              class="ns-icon-btn"
+              title={props.dict.quickLook}
+              aria-label={props.dict.quickLook}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onQuickLook(props.item, props.fullPath);
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="ns-icon-btn"
+              data-open-with={props.item.name}
+              title={props.dict.openWith}
+              aria-label={props.dict.openWith}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onOpenFile(props.fullPath, true);
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
+            </button>
+          </Show>
+          <Show when={props.canWrite}>
+            <button
+              type="button"
+              class="ns-icon-btn"
+              title={props.dict.rename}
+              aria-label={props.dict.rename}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onRename(props.fullPath, props.item.name);
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M12 20h9" />
+                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="ns-icon-btn danger"
+              title={props.dict.delete}
+              aria-label={props.dict.delete}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onDelete(props.fullPath, props.item.name, isDir());
+              }}
+            >
+              <svg
+                width="14"
+                height="14"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <polyline points="3 6 5 6 21 6" />
+                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
+              </svg>
+            </button>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}

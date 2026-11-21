@@ -6,17 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 crdt-doc.workspace = true
 hex.workspace = true
-net-transport.workspace = true
 peer-runtime.workspace = true
-protocol-crypto.workspace = true
 protocol-types.workspace = true
 replica-kernel.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 space-vfs.workspace = true
+space-vfs-adapters.workspace = true
 tokio = { workspace = true, features = ["sync", "macros"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
@@ -26,6 +26,7 @@ local-repository.workspace = true
 peer-transport.workspace = true
 peer-workflows.workspace = true
 platform-keyhost.workspace = true
+protocol-crypto.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

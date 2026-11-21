@@ -96,7 +96,8 @@ pub use recovery::{
     RecoveryCustodyFetchProgress, RecoveryCustodyIncoming, RecoveryCustodyOpening,
     RecoveryCustodyQuery, RecoveryCustodyReply, RecoveryCustodyServer, RecoveryIncoming,
     RecoveryPeerProof, RecoveryProverConnection, RecoveryProverHandshake, RecoveryProverProof,
-    RecoveryStream, RecoveryVerifierConnection, RecoveryVerifierHandshake,
+    RecoveryPublishIncoming, RecoveryPublishRequest, RecoveryStream, RecoveryVerifierConnection,
+    RecoveryVerifierHandshake,
 };
 pub use resource_seal::{
     ResourceSealClient, ResourceSealFetch, ResourceSealFetchProgress, ResourceSealIncoming,
@@ -114,3 +115,5 @@ pub const ALPN: &[u8] = b"noosalt/replication/1";
 pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
 pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";
 pub const REALTIME_CRDT_ALPN: &[u8] = b"noosalt/realtime-crdt/1";
+pub const RECOVERY_ALPN: &[u8] = b"noosalt/recovery/1";
+pub const GOSSIP_ALPN: &[u8] = b"/iroh-gossip/1";

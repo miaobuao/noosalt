@@ -13,7 +13,7 @@ mod platform {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags, openat, statat, unlinkat};
     use zeroize::Zeroizing;
 
-    use crate::secret;
+    use crate::secret::{self, map_writer_error};
 
     const MAX_PAYLOAD_LEN: u64 = 256;
 
@@ -121,6 +121,20 @@ mod platform {
                 .sync_all()
                 .map_err(|_| KeyHostError::OutcomeUnknown)?;
             Ok(bytes)
+        }
+
+        pub fn delete(&mut self, _store: LocalStoreId) -> Result<(), KeyHostError> {
+            self.check_namespace()?;
+            for target in [&self.staging, &self.path] {
+                match unlinkat(&self.parent, leaf(target), AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(_) => return Err(KeyHostError::Unavailable),
+                }
+            }
+            self.parent
+                .sync_all()
+                .map_err(|_| KeyHostError::OutcomeUnknown)?;
+            Ok(())
         }
     }
 
@@ -276,14 +290,6 @@ mod platform {
         KeyHostError::Unavailable
     }
 
-    fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
-        match error {
-            replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-            replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-            _ => KeyHostError::Unavailable,
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -411,6 +417,29 @@ mod platform {
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+
+        #[test]
+        fn delete_removes_key_file_and_is_idempotent() {
+            let dir = temp_dir("delete");
+            let path = dir.join("store.key");
+            let store = LocalStoreId::from_bytes([0x44; 32]);
+            let mut entropy = DeterministicEntropy(9);
+
+            let mut host = FileStoreKeyHost::approve_target(&path).unwrap();
+            host.provision(store, KeyHostInteraction::UserInitiated, &mut entropy)
+                .unwrap();
+            assert!(path.exists());
+
+            host.delete(store).unwrap();
+            assert!(!path.exists());
+            host.delete(store).unwrap();
+            assert_eq!(
+                host.unseal(store, KeyHostInteraction::NonInteractive).err(),
+                Some(KeyHostError::UnknownKey)
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -426,7 +455,7 @@ mod platform {
     use protocol_types::LocalStoreId;
     use zeroize::Zeroizing;
 
-    use crate::secret;
+    use crate::secret::{self, map_writer_error};
 
     const MAX_PAYLOAD_LEN: u64 = 256;
 
@@ -458,6 +487,18 @@ mod platform {
                 staging,
                 writer,
             })
+        }
+
+        pub fn delete(&mut self, _store: LocalStoreId) -> Result<(), KeyHostError> {
+            self.writer.check().map_err(map_writer_error)?;
+            for target in [&self.staging, &self.path] {
+                match std::fs::remove_file(target) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return Err(KeyHostError::Unavailable),
+                }
+            }
+            Ok(())
         }
     }
 
@@ -649,14 +690,6 @@ mod platform {
         file.read_exact(&mut bytes)
             .map_err(|_| KeyHostError::Unavailable)?;
         Ok(Some(bytes))
-    }
-
-    fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
-        match error {
-            replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
-            replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
-            _ => KeyHostError::Unavailable,
-        }
     }
 }
 

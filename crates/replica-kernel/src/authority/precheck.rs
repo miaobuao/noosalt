@@ -35,6 +35,8 @@ impl Authority {
                 phase: state.phase,
                 phase_policies: state.phase_policies.clone(),
                 keys: state.keys.clone(),
+                revoked_grants: state.revoked_grants.clone(),
+                grant_uses: state.grant_uses.clone(),
             }
         });
         Self {
@@ -48,6 +50,9 @@ impl Authority {
             selected_history: self.selected_history.clone(),
             history_grants: self.history_grants.clone(),
             history_readers: self.history_readers.clone(),
+            phase_grants: self.phase_grants.clone(),
+            phase_grant_readers: self.phase_grant_readers.clone(),
+            known_grants: self.known_grants.clone(),
             confirmations: self.confirmations.clone(),
             management_suspended: self.management_suspended,
         }
@@ -159,6 +164,52 @@ impl Authority {
                     return Err(RuleError::RecipientsMismatch);
                 }
             }
+            DomainChange::AdmitMemberWithGrant {
+                grant,
+                user,
+                phase_grant,
+            } => {
+                grant.verify_signature()?;
+                let Some(admit) = grant.admit_member() else {
+                    return Err(RuleError::InvalidChange);
+                };
+                if admit.domain != expected_domain || admit.role == Role::Owner {
+                    return Err(RuleError::WrongScope);
+                }
+                if let GrantAudience::Targeted(expected) = admit.audience
+                    && *expected != *user
+                {
+                    return Err(RuleError::WrongSubject);
+                }
+                if let Some(pg) = phase_grant {
+                    if !admit.include_history {
+                        return Err(RuleError::InvalidChange);
+                    }
+                    if pg.plan.domain != expected_domain
+                        || pg.plan.base != request.predecessor
+                        || pg.plan.phase != pg.source_binding.context.phase
+                        || pg.plan.profile != pg.source_binding.context.profile
+                        || pg.plan.identities.len() != 1
+                        || !pg.plan.identities.contains_key(user)
+                    {
+                        return Err(RuleError::WrongScope);
+                    }
+                    if !pg
+                        .plan
+                        .recipients
+                        .iter()
+                        .eq(pg.envelopes.iter().map(|e| &e.recipient))
+                        || !pg
+                            .plan
+                            .recipients
+                            .iter()
+                            .eq(pg.index_envelopes.iter().map(|e| &e.recipient))
+                    {
+                        return Err(RuleError::RecipientsMismatch);
+                    }
+                }
+            }
+            DomainChange::RevokeGrant { .. } => {}
         }
         Ok(())
     }
@@ -228,6 +279,22 @@ impl Authority {
                     .recipients
                     .iter()
                     .eq(grant.envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+            DomainChange::AdmitMemberWithGrant { phase_grant, .. } => {
+                if let Some(pg) = phase_grant
+                    && (!pg
+                        .plan
+                        .recipients
+                        .iter()
+                        .eq(pg.envelopes.iter().map(|e| &e.recipient))
+                        || !pg
+                            .plan
+                            .recipients
+                            .iter()
+                            .eq(pg.index_envelopes.iter().map(|e| &e.recipient)))
                 {
                     return Err(RuleError::RecipientsMismatch);
                 }

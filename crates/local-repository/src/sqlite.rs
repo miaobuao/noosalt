@@ -254,9 +254,11 @@ impl SqliteRepository {
                  PRAGMA fullfsync=ON;
                  PRAGMA checkpoint_fullfsync=ON;
                  PRAGMA temp_store=MEMORY;
-                 PRAGMA trusted_schema=OFF;",
+                 PRAGMA trusted_schema=OFF;
+                 PRAGMA cache_size=-32768;",
             )
             .map_err(map_error)?;
+        let _ = connection.execute_batch("PRAGMA mmap_size = 268435456;");
         let mode: String = connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(map_error)?;
@@ -285,13 +287,14 @@ impl Repository for SqliteRepository {
         if self.recovery_required {
             return Err(RepositoryError::OutcomeUnknown);
         }
-        let row: Option<(Vec<u8>, Vec<u8>)> = self
+        let mut stmt = self
             .connection
-            .query_row(
-                "SELECT revision, value FROM records WHERE key = ?1",
-                [key.as_bytes().as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .prepare("SELECT revision, value FROM records WHERE key = ?1")
+            .map_err(map_error)?;
+        let row: Option<(Vec<u8>, Vec<u8>)> = stmt
+            .query_row([key.as_bytes().as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
             .optional()
             .map_err(map_error)?;
         row.map(|(revision, value)| {
@@ -330,34 +333,45 @@ impl SqliteRepository {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_error)?;
         if transaction.require_empty {
-            let exists: bool = pending
-                .query_row("SELECT EXISTS(SELECT 1 FROM records)", [], |row| row.get(0))
+            let mut stmt = pending
+                .prepare("SELECT EXISTS(SELECT 1 FROM records)")
                 .map_err(map_error)?;
+            let exists: bool = stmt.query_row([], |row| row.get(0)).map_err(map_error)?;
             if exists {
                 return Err(RepositoryError::Conflict);
             }
         }
-        for write in &transaction.writes {
-            let current: Option<Vec<u8>> = pending
-                .query_row(
-                    "SELECT revision FROM records WHERE key = ?1",
-                    [write.key.as_bytes().as_slice()],
-                    |row| row.get(0),
-                )
-                .optional()
+        {
+            let mut select_rev = pending
+                .prepare("SELECT revision FROM records WHERE key = ?1")
                 .map_err(map_error)?;
-            let current = current.as_deref().map(decode_revision).transpose()?;
-            if current != write.expected {
-                return Err(RepositoryError::Conflict);
+            for write in &transaction.writes {
+                let current: Option<Vec<u8>> = select_rev
+                    .query_row([write.key.as_bytes().as_slice()], |row| row.get(0))
+                    .optional()
+                    .map_err(map_error)?;
+                let current = current.as_deref().map(decode_revision).transpose()?;
+                if current != write.expected {
+                    return Err(RepositoryError::Conflict);
+                }
             }
         }
-        for write in &transaction.writes {
-            pending.execute(
-                "INSERT INTO records (key, revision, value) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, value = excluded.value",
-                params![write.key.as_bytes().as_slice(), write.revision()?.get().to_be_bytes().as_slice(),
-                    write.value.to_canonical_bytes()],
-            ).map_err(map_error)?;
+        {
+            let mut upsert = pending
+                .prepare(
+                    "INSERT INTO records (key, revision, value) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, value = excluded.value",
+                )
+                .map_err(map_error)?;
+            for write in &transaction.writes {
+                upsert
+                    .execute(params![
+                        write.key.as_bytes().as_slice(),
+                        write.revision()?.get().to_be_bytes().as_slice(),
+                        write.value.to_canonical_bytes()
+                    ])
+                    .map_err(map_error)?;
+            }
         }
         pending
             .commit()

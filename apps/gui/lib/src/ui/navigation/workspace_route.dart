@@ -50,10 +50,65 @@ class WorkspaceRouteInformationParser
   }
 }
 
+class RootModalDepthObserver extends NavigatorObserver {
+  final ValueNotifier<int> modalDepth;
+  final List<Route<dynamic>> _routes = <Route<dynamic>>[];
+
+  RootModalDepthObserver(this.modalDepth);
+
+  void _sync() {
+    final depth = _routes.length > 1 ? _routes.length - 1 : 0;
+    if (modalDepth.value != depth) {
+      modalDepth.value = depth;
+    }
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routes.add(route);
+    _sync();
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routes.remove(route);
+    _sync();
+  }
+
+  @override
+  void didRemove(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    _routes.remove(route);
+    _sync();
+  }
+
+  @override
+  void didReplace({Route<dynamic>? newRoute, Route<dynamic>? oldRoute}) {
+    if (oldRoute != null) {
+      final idx = _routes.indexOf(oldRoute);
+      if (idx != -1) {
+        if (newRoute != null) {
+          _routes[idx] = newRoute;
+        } else {
+          _routes.removeAt(idx);
+        }
+      } else if (newRoute != null) {
+        _routes.add(newRoute);
+      }
+    } else if (newRoute != null) {
+      _routes.add(newRoute);
+    }
+    _sync();
+  }
+}
+
 class WorkspaceRouterDelegate extends RouterDelegate<WorkspaceRoutePath>
     with ChangeNotifier, PopNavigatorRouterDelegateMixin<WorkspaceRoutePath> {
   final WorkspaceController controller;
   final FileImportHandler? onImportFiles;
+  final SpaceIconPicker? onPickSpaceIcon;
+  late final RootModalDepthObserver _modalObserver = RootModalDepthObserver(
+    controller.rootModalDepth,
+  );
 
   @override
   final GlobalKey<NavigatorState> navigatorKey = GlobalKey<NavigatorState>();
@@ -61,6 +116,7 @@ class WorkspaceRouterDelegate extends RouterDelegate<WorkspaceRoutePath>
   WorkspaceRouterDelegate({
     required this.controller,
     this.onImportFiles,
+    this.onPickSpaceIcon,
   }) {
     controller.addListener(notifyListeners);
   }
@@ -99,6 +155,7 @@ class WorkspaceRouterDelegate extends RouterDelegate<WorkspaceRoutePath>
   Widget build(BuildContext context) {
     return Navigator(
       key: navigatorKey,
+      observers: [_modalObserver],
       onDidRemovePage: (_) {},
       pages: [
         MaterialPage<void>(
@@ -120,12 +177,17 @@ class WorkspaceRouterDelegate extends RouterDelegate<WorkspaceRoutePath>
                 switchOutCurve: Easing.emphasizedAccelerate,
                 child: controller.isOnboarded
                     ? WorkspaceShell(
-                        key: const ValueKey('workspace_shell'),
+                        key: ValueKey(
+                          'workspace_shell_${controller.activeAccountId ?? 'default'}',
+                        ),
                         controller: controller,
                         onImportFiles: onImportFiles,
+                        onPickSpaceIcon: onPickSpaceIcon,
                       )
                     : OnboardingView(
-                        key: const ValueKey('onboarding_view'),
+                        key: ValueKey(
+                          'onboarding_view_${controller.activeAccountId ?? 'default'}',
+                        ),
                         controller: controller,
                       ),
               );

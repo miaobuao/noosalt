@@ -3,6 +3,33 @@ use crate::{Ed25519Signature, EndpointId, ProtocolProfileId, UserControlId, User
 
 use super::SessionRole;
 
+/// Public initial hello sent by a cold prover over `noosalt/recovery/1`
+/// identifying which user's recovery challenge it is requesting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecoveryHelloV1 {
+    pub user: UserId,
+}
+
+impl RecoveryHelloV1 {
+    pub const ENCODED_LEN: usize = 36;
+}
+
+impl WireValue for RecoveryHelloV1 {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        self.user.encode(encoder);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            user: UserId::decode(decoder)?,
+        })
+    }
+}
+
 /// Public challenge from the verifier's encrypted connection. The role is the
 /// verifier's transport role; neither endpoint asserts device registration.
 /// Before signing, the prover must match the profile, user, endpoints and role
@@ -127,6 +154,7 @@ impl WireValue for RecoveryUserControlRequest {
 pub enum RecoveryStreamScope {
     UserControl,
     Custody,
+    PublishUserRecovery,
 }
 
 impl RecoveryStreamScope {
@@ -148,6 +176,11 @@ impl WireValue for RecoveryStreamScope {
                 encoder.null();
                 encoder.null();
             }
+            Self::PublishUserRecovery => {
+                encoder.unsigned(2);
+                encoder.null();
+                encoder.null();
+            }
         }
     }
 
@@ -165,6 +198,42 @@ impl WireValue for RecoveryStreamScope {
                 decoder.null()?;
                 Ok(Self::Custody)
             }
+            2 => {
+                decoder.null()?;
+                decoder.null()?;
+                Ok(Self::PublishUserRecovery)
+            }
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryPublishResponse {
+    Accepted,
+    Rejected,
+}
+
+impl RecoveryPublishResponse {
+    pub const MAX_ENCODED_LEN: usize = 3;
+}
+
+impl WireValue for RecoveryPublishResponse {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        SchemaVersion.encode(encoder);
+        encoder.unsigned(match self {
+            Self::Accepted => 0,
+            Self::Rejected => 1,
+        });
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        SchemaVersion::decode(decoder)?;
+        match decoder.unsigned()? {
+            0 => Ok(Self::Accepted),
+            1 => Ok(Self::Rejected),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

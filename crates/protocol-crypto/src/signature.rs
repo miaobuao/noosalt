@@ -25,6 +25,8 @@ pub enum SigningDomain {
     PairingAuthentication,
     DomainInvitation,
     InvitationClaim,
+    SignedGrant,
+    GrantTicketClaim,
 }
 
 impl SigningDomain {
@@ -49,6 +51,8 @@ impl SigningDomain {
             Self::PairingAuthentication => b"resource-pairing-session-v1",
             Self::DomainInvitation => b"resource-domain-invitation-v1",
             Self::InvitationClaim => b"resource-invitation-claim-v1",
+            Self::SignedGrant => b"noosalt:signed-grant:v1",
+            Self::GrantTicketClaim => b"noosalt:grant-ticket-claim:v1",
         };
         let mut message = Vec::with_capacity(domain.len() + 32);
         message.extend_from_slice(domain);

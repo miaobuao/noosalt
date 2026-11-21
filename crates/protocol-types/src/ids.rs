@@ -208,10 +208,19 @@ impl OperationId {
         Self(*hasher.finalize().as_bytes())
     }
 
-    pub fn for_invitation_admission(invitation: InvitationId) -> Self {
+    pub fn for_grant_admission(grant: InvitationId, claimant: UserId) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"resource-invitation-admission-operation-v1");
-        hasher.update(invitation.as_bytes());
+        hasher.update(b"noosalt-grant-admission-v1");
+        hasher.update(grant.as_bytes());
+        hasher.update(claimant.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_grant_revocation(domain: AccessDomainId, grant: InvitationId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noosalt-grant-revocation-v1");
+        hasher.update(domain.as_bytes());
+        hasher.update(grant.as_bytes());
         Self(*hasher.finalize().as_bytes())
     }
 }

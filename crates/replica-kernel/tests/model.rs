@@ -13,6 +13,8 @@ mod file_writes;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "model/formal.rs"]
 mod formal;
+#[path = "model/grants.rs"]
+mod grants;
 #[path = "model/history.rs"]
 mod history;
 #[path = "model/history_keys.rs"]

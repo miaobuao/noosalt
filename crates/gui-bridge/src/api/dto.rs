@@ -7,6 +7,7 @@ pub enum ClientErrorCodeDto {
     InvalidInput,
     NotFound,
     AlreadyExists,
+    DuplicateAccount,
     PermissionDenied,
     KeyHostUnavailable,
     StorageBusy,
@@ -16,6 +17,14 @@ pub enum ClientErrorCodeDto {
     NetworkError,
     DeviceRetired,
     Conflict,
+    ReadOnly,
+    NotADirectory,
+    IsADirectory,
+    SessionInvalidated,
+    Cancelled,
+    Unsupported,
+    WrongPassword,
+    UnsupportedCardType,
     Internal,
 }
 
@@ -25,6 +34,7 @@ impl From<ClientErrorCode> for ClientErrorCodeDto {
             ClientErrorCode::InvalidInput => Self::InvalidInput,
             ClientErrorCode::NotFound => Self::NotFound,
             ClientErrorCode::AlreadyExists => Self::AlreadyExists,
+            ClientErrorCode::DuplicateAccount => Self::DuplicateAccount,
             ClientErrorCode::PermissionDenied => Self::PermissionDenied,
             ClientErrorCode::KeyHostUnavailable => Self::KeyHostUnavailable,
             ClientErrorCode::StorageBusy => Self::StorageBusy,
@@ -34,6 +44,14 @@ impl From<ClientErrorCode> for ClientErrorCodeDto {
             ClientErrorCode::NetworkError => Self::NetworkError,
             ClientErrorCode::DeviceRetired => Self::DeviceRetired,
             ClientErrorCode::Conflict => Self::Conflict,
+            ClientErrorCode::ReadOnly => Self::ReadOnly,
+            ClientErrorCode::NotADirectory => Self::NotADirectory,
+            ClientErrorCode::IsADirectory => Self::IsADirectory,
+            ClientErrorCode::SessionInvalidated => Self::SessionInvalidated,
+            ClientErrorCode::Cancelled => Self::Cancelled,
+            ClientErrorCode::Unsupported => Self::Unsupported,
+            ClientErrorCode::WrongPassword => Self::WrongPassword,
+            ClientErrorCode::UnsupportedCardType => Self::UnsupportedCardType,
             ClientErrorCode::Internal => Self::Internal,
         }
     }
@@ -190,6 +208,7 @@ pub enum WatchEventKindDto {
     HostChanged,
     OperationUpdated,
     DomainConverged,
+    DomainSyncProgress,
     SpaceChanged,
     ResourceUpdated,
     OutboxUpdated,
@@ -207,6 +226,7 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
             model::WatchEventKind::HostChanged => Self::HostChanged,
             model::WatchEventKind::OperationUpdated => Self::OperationUpdated,
             model::WatchEventKind::DomainConverged => Self::DomainConverged,
+            model::WatchEventKind::DomainSyncProgress => Self::DomainSyncProgress,
             model::WatchEventKind::SpaceChanged => Self::SpaceChanged,
             model::WatchEventKind::ResourceUpdated => Self::ResourceUpdated,
             model::WatchEventKind::OutboxUpdated => Self::OutboxUpdated,
@@ -221,9 +241,48 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainSyncPhaseDto {
+    Idle,
+    WaitingPeer,
+    WaitingHost,
+    Connecting,
+    SyncingMetadata,
+    SyncingBodies,
+}
+
+impl From<model::DomainSyncPhaseKind> for DomainSyncPhaseDto {
+    fn from(v: model::DomainSyncPhaseKind) -> Self {
+        match v {
+            model::DomainSyncPhaseKind::Idle => Self::Idle,
+            model::DomainSyncPhaseKind::WaitingPeer => Self::WaitingPeer,
+            model::DomainSyncPhaseKind::WaitingHost => Self::WaitingHost,
+            model::DomainSyncPhaseKind::Connecting => Self::Connecting,
+            model::DomainSyncPhaseKind::SyncingMetadata => Self::SyncingMetadata,
+            model::DomainSyncPhaseKind::SyncingBodies => Self::SyncingBodies,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GrantAudienceDto {
+    Targeted,
+    Open,
+}
+
+impl From<model::GrantAudienceKind> for GrantAudienceDto {
+    fn from(v: model::GrantAudienceKind) -> Self {
+        match v {
+            model::GrantAudienceKind::Targeted => Self::Targeted,
+            model::GrantAudienceKind::Open => Self::Open,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BundleKindDto {
     Pairing,
     Invitation,
+    RecoveryAssist,
 }
 
 impl From<model::BundleKind> for BundleKindDto {
@@ -231,23 +290,87 @@ impl From<model::BundleKind> for BundleKindDto {
         match v {
             model::BundleKind::Pairing => Self::Pairing,
             model::BundleKind::Invitation => Self::Invitation,
+            model::BundleKind::RecoveryAssist => Self::RecoveryAssist,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PreparedRecoveryCardDto {
+pub struct PreparedEncryptedRecoveryCardDto {
+    pub preparation_id: String,
     pub user_hex: String,
     pub card_id_hex: String,
+    pub card_type: String,
+    pub hint: Option<String>,
     pub card_bytes: Vec<u8>,
+    pub card_armor: String,
 }
 
-impl From<model::PreparedRecoveryCard> for PreparedRecoveryCardDto {
-    fn from(v: model::PreparedRecoveryCard) -> Self {
+impl From<model::PreparedEncryptedRecoveryCard> for PreparedEncryptedRecoveryCardDto {
+    fn from(v: model::PreparedEncryptedRecoveryCard) -> Self {
         Self {
+            preparation_id: v.preparation_id,
             user_hex: v.user_hex,
             card_id_hex: v.card_id_hex,
+            card_type: v.card_type,
+            hint: v.hint,
             card_bytes: v.card_bytes,
+            card_armor: v.card_armor,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RecoveryCardPreviewDto {
+    pub card_type: String,
+    pub user_hex: String,
+    pub hint: Option<String>,
+}
+
+impl From<model::RecoveryCardPreview> for RecoveryCardPreviewDto {
+    fn from(v: model::RecoveryCardPreview) -> Self {
+        Self {
+            card_type: v.card_type,
+            user_hex: v.user_hex,
+            hint: v.hint,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceInfoDto {
+    pub device_hex: String,
+    pub endpoint_hex: String,
+    pub is_local: bool,
+    pub is_management_host: bool,
+    pub is_retired: bool,
+}
+
+impl From<model::DeviceInfo> for DeviceInfoDto {
+    fn from(v: model::DeviceInfo) -> Self {
+        Self {
+            device_hex: v.device_hex,
+            endpoint_hex: v.endpoint_hex,
+            is_local: v.is_local,
+            is_management_host: v.is_management_host,
+            is_retired: v.is_retired,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagementActionResultDto {
+    pub executed: bool,
+    pub control_hex: Option<String>,
+    pub operation_hex: Option<String>,
+}
+
+impl From<model::ManagementActionResult> for ManagementActionResultDto {
+    fn from(v: model::ManagementActionResult) -> Self {
+        Self {
+            executed: v.executed,
+            control_hex: v.control_hex,
+            operation_hex: v.operation_hex,
         }
     }
 }
@@ -308,6 +431,7 @@ pub struct SpaceSummaryDto {
     pub role: MemberRoleDto,
     pub member_count: u64,
     pub crypto_ready: bool,
+    pub icon_data_url: Option<String>,
 }
 
 impl From<model::SpaceInfo> for SpaceSummaryDto {
@@ -321,6 +445,7 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
             role: v.role.into(),
             member_count: v.member_count,
             crypto_ready: v.crypto_ready,
+            icon_data_url: v.icon_data_url,
         }
     }
 }
@@ -501,6 +626,7 @@ pub struct InvitationClaimedDto {
     pub invitation_hex: String,
     pub domain_hex: String,
     pub phase: InvitationPhaseDto,
+    pub hint_space_name: Option<String>,
 }
 
 impl From<model::InvitationClaimed> for InvitationClaimedDto {
@@ -509,6 +635,102 @@ impl From<model::InvitationClaimed> for InvitationClaimedDto {
             invitation_hex: v.invitation_hex,
             domain_hex: v.domain_hex,
             phase: v.phase.into(),
+            hint_space_name: v.hint_space_name,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInvitationDto {
+    pub invitation_hex: String,
+    pub domain_hex: String,
+    pub space_hex: Option<String>,
+    pub hint_space_name: Option<String>,
+    pub role: MemberRoleDto,
+    pub include_history: bool,
+    pub phase: InvitationPhaseDto,
+    pub expires_at_unix_secs: Option<u64>,
+    pub inviter_hex: String,
+}
+
+impl From<model::PendingInvitationInfo> for PendingInvitationDto {
+    fn from(v: model::PendingInvitationInfo) -> Self {
+        Self {
+            invitation_hex: v.invitation_hex,
+            domain_hex: v.domain_hex,
+            space_hex: v.space_hex,
+            hint_space_name: v.hint_space_name,
+            role: v.role.into(),
+            include_history: v.include_history,
+            phase: v.phase.into(),
+            expires_at_unix_secs: v.expires_at_unix_secs,
+            inviter_hex: v.inviter_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SpaceGrantDto {
+    pub grant_id_hex: String,
+    pub domain_hex: String,
+    pub space_hex: Option<String>,
+    pub issuer_hex: String,
+    pub role: MemberRoleDto,
+    pub include_history: bool,
+    pub audience_kind: GrantAudienceDto,
+    pub target_user_hex: Option<String>,
+    pub max_uses: Option<u32>,
+    pub expires_at_unix_secs: Option<u64>,
+    pub uses: u32,
+    pub revoked: bool,
+    pub expired: bool,
+    pub exhausted: bool,
+}
+
+impl From<model::SpaceGrantInfo> for SpaceGrantDto {
+    fn from(v: model::SpaceGrantInfo) -> Self {
+        Self {
+            grant_id_hex: v.grant_id_hex,
+            domain_hex: v.domain_hex,
+            space_hex: v.space_hex,
+            issuer_hex: v.issuer_hex,
+            role: v.role.into(),
+            include_history: v.include_history,
+            audience_kind: v.audience_kind.into(),
+            target_user_hex: v.target_user_hex,
+            max_uses: v.max_uses,
+            expires_at_unix_secs: v.expires_at_unix_secs,
+            uses: v.uses,
+            revoked: v.revoked,
+            expired: v.expired,
+            exhausted: v.exhausted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainSyncProgressDto {
+    pub domain_hex: String,
+    pub phase: DomainSyncPhaseDto,
+    pub meta_done: u64,
+    pub meta_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+impl From<model::DomainSyncProgressInfo> for DomainSyncProgressDto {
+    fn from(v: model::DomainSyncProgressInfo) -> Self {
+        Self {
+            domain_hex: v.domain_hex,
+            phase: v.phase.into(),
+            meta_done: v.meta_done,
+            meta_total: v.meta_total,
+            files_done: v.files_done,
+            files_total: v.files_total,
+            bytes_done: v.bytes_done,
+            bytes_total: v.bytes_total,
         }
     }
 }
@@ -565,6 +787,7 @@ pub struct ParsedSpacePathDto {
 pub struct BundlePreviewDto {
     pub kind: BundleKindDto,
     pub id_hex: String,
+    pub user_hex: Option<String>,
     pub addrs: Vec<String>,
 }
 
@@ -573,7 +796,134 @@ impl From<model::BundlePreview> for BundlePreviewDto {
         Self {
             kind: v.kind.into(),
             id_hex: v.id_hex,
+            user_hex: v.user_hex,
             addrs: v.addrs,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountSessionDto {
+    pub account_id: String,
+    pub label: Option<String>,
+    pub user_hex: Option<String>,
+    pub device_hex: Option<String>,
+    pub node_id: Option<u64>,
+    pub open_error_code: Option<ClientErrorCodeDto>,
+    pub open_error: Option<String>,
+    pub created_at_ms: u64,
+}
+
+impl From<model::AccountSessionInfo> for AccountSessionDto {
+    fn from(v: model::AccountSessionInfo) -> Self {
+        Self {
+            account_id: v.account_id,
+            label: v.label,
+            user_hex: v.user_hex,
+            device_hex: v.device_hex,
+            node_id: v.node_id,
+            open_error_code: v.open_error_code.map(Into::into),
+            open_error: v.open_error,
+            created_at_ms: v.created_at_ms,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientThemeModeDto {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl From<model::ClientThemeMode> for ClientThemeModeDto {
+    fn from(v: model::ClientThemeMode) -> Self {
+        match v {
+            model::ClientThemeMode::System => Self::System,
+            model::ClientThemeMode::Light => Self::Light,
+            model::ClientThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
+impl From<ClientThemeModeDto> for model::ClientThemeMode {
+    fn from(v: ClientThemeModeDto) -> Self {
+        match v {
+            ClientThemeModeDto::System => Self::System,
+            ClientThemeModeDto::Light => Self::Light,
+            ClientThemeModeDto::Dark => Self::Dark,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClientLocaleDto {
+    #[default]
+    System,
+    EnUs,
+    ZhCn,
+}
+
+impl From<model::ClientLocale> for ClientLocaleDto {
+    fn from(v: model::ClientLocale) -> Self {
+        match v {
+            model::ClientLocale::System => Self::System,
+            model::ClientLocale::EnUs => Self::EnUs,
+            model::ClientLocale::ZhCn => Self::ZhCn,
+        }
+    }
+}
+
+impl From<ClientLocaleDto> for model::ClientLocale {
+    fn from(v: ClientLocaleDto) -> Self {
+        match v {
+            ClientLocaleDto::System => Self::System,
+            ClientLocaleDto::EnUs => Self::EnUs,
+            ClientLocaleDto::ZhCn => Self::ZhCn,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ClientPreferencesDto {
+    pub theme_mode: ClientThemeModeDto,
+    pub locale: ClientLocaleDto,
+}
+
+impl From<model::ClientPreferences> for ClientPreferencesDto {
+    fn from(v: model::ClientPreferences) -> Self {
+        Self {
+            theme_mode: v.theme_mode.into(),
+            locale: v.locale.into(),
+        }
+    }
+}
+
+impl From<ClientPreferencesDto> for model::ClientPreferences {
+    fn from(v: ClientPreferencesDto) -> Self {
+        Self {
+            theme_mode: v.theme_mode.into(),
+            locale: v.locale.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AccountsWorkspaceDto {
+    pub root_dir: String,
+    pub active_account_id: String,
+    pub accounts: Vec<AccountSessionDto>,
+    pub preferences: ClientPreferencesDto,
+}
+
+impl From<model::AccountsWorkspace> for AccountsWorkspaceDto {
+    fn from(v: model::AccountsWorkspace) -> Self {
+        Self {
+            root_dir: v.root_dir,
+            active_account_id: v.active_account_id,
+            accounts: v.accounts.into_iter().map(Into::into).collect(),
+            preferences: v.preferences.into(),
         }
     }
 }
@@ -772,17 +1122,88 @@ impl From<model::ServiceSpecInfo> for ServiceSpecDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TargetKindDto {
+    SpaceGraphical,
+    SpaceRescue,
+}
+
+impl From<TargetKindDto> for model::TargetKindInfo {
+    fn from(v: TargetKindDto) -> Self {
+        match v {
+            TargetKindDto::SpaceGraphical => Self::SpaceGraphical,
+            TargetKindDto::SpaceRescue => Self::SpaceRescue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnitKindDto {
+    Surface,
+    Service,
+    Oneshot,
+}
+
+impl From<model::UnitKindInfo> for UnitKindDto {
+    fn from(v: model::UnitKindInfo) -> Self {
+        match v {
+            model::UnitKindInfo::Surface => Self::Surface,
+            model::UnitKindInfo::Service => Self::Service,
+            model::UnitKindInfo::Oneshot => Self::Oneshot,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnitActivationDto {
+    Manual,
+    OnDemand,
+    Eager,
+}
+
+impl From<model::UnitActivationInfo> for UnitActivationDto {
+    fn from(v: model::UnitActivationInfo) -> Self {
+        match v {
+            model::UnitActivationInfo::Manual => Self::Manual,
+            model::UnitActivationInfo::OnDemand => Self::OnDemand,
+            model::UnitActivationInfo::Eager => Self::Eager,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UnitSummaryDto {
+    pub id: String,
+    pub kind: UnitKindDto,
+    pub activation: UnitActivationDto,
+    pub launch_mode: LaunchModeDto,
+    pub provides: Vec<String>,
+}
+
+impl From<model::UnitSummaryInfo> for UnitSummaryDto {
+    fn from(v: model::UnitSummaryInfo) -> Self {
+        Self {
+            id: v.id,
+            kind: v.kind.into(),
+            activation: v.activation.into(),
+            launch_mode: v.launch_mode.into(),
+            provides: v.provides,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageSummaryDto {
     pub app_id: String,
     pub name: String,
     pub version: String,
     pub entry: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub description: Option<String>,
     pub ui_kit: bool,
     pub launch_mode: LaunchModeDto,
     pub built_in: bool,
-    pub overrides_built_in: bool,
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
     pub installed_hash_hex: Option<String>,
@@ -793,6 +1214,8 @@ pub struct PackageSummaryDto {
     pub approved_capabilities: Vec<String>,
     pub file_handlers: Vec<FileHandlerDto>,
     pub services: Vec<ServiceSpecDto>,
+    pub provides: Vec<String>,
+    pub units: Vec<UnitSummaryDto>,
 }
 
 impl From<model::PackageSummaryInfo> for PackageSummaryDto {
@@ -802,11 +1225,12 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             name: v.name,
             version: v.version,
             entry: v.entry,
+            icon_data_url: v.icon_data_url,
+            accent: v.accent,
             description: v.description,
             ui_kit: v.ui_kit,
             launch_mode: v.launch_mode.into(),
             built_in: v.built_in,
-            overrides_built_in: v.overrides_built_in,
             source_path: v.source_path,
             install_status: v.install_status.into(),
             installed_hash_hex: v.installed_hash_hex,
@@ -817,6 +1241,8 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             approved_capabilities: v.approved_capabilities,
             file_handlers: v.file_handlers.into_iter().map(Into::into).collect(),
             services: v.services.into_iter().map(Into::into).collect(),
+            provides: v.provides,
+            units: v.units.into_iter().map(Into::into).collect(),
         }
     }
 }
@@ -874,18 +1300,38 @@ impl From<model::ProcessSummaryInfo> for ProcessSummaryDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppBundleFileDto {
+    pub path: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+impl From<model::AppBundleFileInfo> for AppBundleFileDto {
+    fn from(v: model::AppBundleFileInfo) -> Self {
+        Self {
+            path: v.path,
+            mime: v.mime,
+            bytes: v.bytes,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchedProcessDto {
     pub pid: u64,
     pub ppid: Option<u64>,
     pub kind: ProcessKindDto,
     pub app_id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub ui_kit: bool,
     pub launch_mode: LaunchModeDto,
     pub built_in: bool,
     pub tree_hash_hex: String,
     pub entry_path: String,
     pub entry_html: String,
+    pub app_files: Vec<AppBundleFileDto>,
     pub mounts: Vec<VfsMountDto>,
     pub capabilities: Vec<String>,
 }
@@ -898,12 +1344,15 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             kind: v.kind.into(),
             app_id: v.app_id,
             name: v.name,
+            icon_data_url: v.icon_data_url,
+            accent: v.accent,
             ui_kit: v.ui_kit,
             launch_mode: v.launch_mode.into(),
             built_in: v.built_in,
             tree_hash_hex: v.tree_hash_hex,
             entry_path: v.entry_path,
             entry_html: v.entry_html,
+            app_files: v.app_files.into_iter().map(Into::into).collect(),
             mounts: v.mounts.into_iter().map(Into::into).collect(),
             capabilities: v.capabilities,
         }
@@ -911,71 +1360,76 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenPrefScopeDto {
+pub enum BindingScopeDto {
     Global,
     Space,
 }
 
-impl From<model::OpenPrefScopeKind> for OpenPrefScopeDto {
-    fn from(v: model::OpenPrefScopeKind) -> Self {
+impl From<model::BindingScopeKind> for BindingScopeDto {
+    fn from(v: model::BindingScopeKind) -> Self {
         match v {
-            model::OpenPrefScopeKind::Global => Self::Global,
-            model::OpenPrefScopeKind::Space => Self::Space,
+            model::BindingScopeKind::Global => Self::Global,
+            model::BindingScopeKind::Space => Self::Space,
         }
     }
 }
 
-impl From<OpenPrefScopeDto> for model::OpenPrefScopeKind {
-    fn from(v: OpenPrefScopeDto) -> Self {
+impl From<BindingScopeDto> for model::BindingScopeKind {
+    fn from(v: BindingScopeDto) -> Self {
         match v {
-            OpenPrefScopeDto::Global => Self::Global,
-            OpenPrefScopeDto::Space => Self::Space,
+            BindingScopeDto::Global => Self::Global,
+            BindingScopeDto::Space => Self::Space,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OpenPrefMatchKindDto {
+pub enum BindingMatchKindDto {
+    Contract,
     Extension,
     MimeExact,
     MimeFamily,
 }
 
-impl From<model::OpenPrefMatchKindInfo> for OpenPrefMatchKindDto {
-    fn from(v: model::OpenPrefMatchKindInfo) -> Self {
+impl From<model::BindingMatchKindInfo> for BindingMatchKindDto {
+    fn from(v: model::BindingMatchKindInfo) -> Self {
         match v {
-            model::OpenPrefMatchKindInfo::Extension => Self::Extension,
-            model::OpenPrefMatchKindInfo::MimeExact => Self::MimeExact,
-            model::OpenPrefMatchKindInfo::MimeFamily => Self::MimeFamily,
+            model::BindingMatchKindInfo::Contract => Self::Contract,
+            model::BindingMatchKindInfo::Extension => Self::Extension,
+            model::BindingMatchKindInfo::MimeExact => Self::MimeExact,
+            model::BindingMatchKindInfo::MimeFamily => Self::MimeFamily,
         }
     }
 }
 
-impl From<OpenPrefMatchKindDto> for model::OpenPrefMatchKindInfo {
-    fn from(v: OpenPrefMatchKindDto) -> Self {
+impl From<BindingMatchKindDto> for model::BindingMatchKindInfo {
+    fn from(v: BindingMatchKindDto) -> Self {
         match v {
-            OpenPrefMatchKindDto::Extension => Self::Extension,
-            OpenPrefMatchKindDto::MimeExact => Self::MimeExact,
-            OpenPrefMatchKindDto::MimeFamily => Self::MimeFamily,
+            BindingMatchKindDto::Contract => Self::Contract,
+            BindingMatchKindDto::Extension => Self::Extension,
+            BindingMatchKindDto::MimeExact => Self::MimeExact,
+            BindingMatchKindDto::MimeFamily => Self::MimeFamily,
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OpenPrefEntryDto {
-    pub scope: OpenPrefScopeDto,
-    pub match_kind: OpenPrefMatchKindDto,
+pub struct BindingEntryDto {
+    pub scope: BindingScopeDto,
+    pub match_kind: BindingMatchKindDto,
     pub key: String,
-    pub app_id: String,
+    pub target_package_id: String,
+    pub target_unit_id: Option<String>,
 }
 
-impl From<model::OpenPrefEntryInfo> for OpenPrefEntryDto {
-    fn from(v: model::OpenPrefEntryInfo) -> Self {
+impl From<model::BindingEntryInfo> for BindingEntryDto {
+    fn from(v: model::BindingEntryInfo) -> Self {
         Self {
             scope: v.scope.into(),
             match_kind: v.match_kind.into(),
             key: v.key,
-            app_id: v.app_id,
+            target_package_id: v.target_package_id,
+            target_unit_id: v.target_unit_id,
         }
     }
 }
@@ -1001,6 +1455,8 @@ impl From<model::OpenHandlerMatchTierKind> for OpenHandlerMatchTierDto {
 pub struct OpenHandlerCandidateDto {
     pub app_id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
     pub tier: OpenHandlerMatchTierDto,
@@ -1012,6 +1468,8 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
         Self {
             app_id: v.app_id,
             name: v.name,
+            icon_data_url: v.icon_data_url,
+            accent: v.accent,
             built_in: v.built_in,
             handler_id: v.handler_id,
             tier: v.tier.into(),
@@ -1047,7 +1505,7 @@ pub struct OpenResolutionDto {
     pub writable: bool,
     pub decision: OpenDecisionDto,
     pub auto_app_id: Option<String>,
-    pub active_pref_scope: Option<OpenPrefScopeDto>,
+    pub active_pref_scope: Option<BindingScopeDto>,
     pub active_pref_app_id: Option<String>,
     pub candidates: Vec<OpenHandlerCandidateDto>,
 }
@@ -1160,6 +1618,38 @@ impl From<model::CrdtShallowExportInfo> for CrdtShallowExportDto {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsReadChunkDto {
+    pub data: Vec<u8>,
+    pub total_size: u64,
+    pub eof: bool,
+}
+
+impl From<model::VfsReadChunkInfo> for VfsReadChunkDto {
+    fn from(v: model::VfsReadChunkInfo) -> Self {
+        Self {
+            data: v.data,
+            total_size: v.total_size,
+            eof: v.eof,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsFileTipDto {
+    pub version_hex: String,
+    pub size: u64,
+}
+
+impl From<model::VfsFileTipInfo> for VfsFileTipDto {
+    fn from(v: model::VfsFileTipInfo) -> Self {
+        Self {
+            version_hex: v.version_hex,
+            size: v.size,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellExecDto {
     pub stdout: String,
     pub stderr: String,
@@ -1174,6 +1664,76 @@ impl From<model::ShellExecInfo> for ShellExecDto {
             stderr: v.stderr,
             exit_code: v.exit_code,
             cwd: v.cwd,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellPtyStatusDto {
+    Idle,
+    Exited,
+}
+
+impl From<model::ShellPtyStatusKind> for ShellPtyStatusDto {
+    fn from(v: model::ShellPtyStatusKind) -> Self {
+        match v {
+            model::ShellPtyStatusKind::Idle => Self::Idle,
+            model::ShellPtyStatusKind::Exited => Self::Exited,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellPtyOpenDto {
+    pub pty_id: u64,
+    pub status: ShellPtyStatusDto,
+    pub exit_code: Option<i32>,
+    pub output: Vec<u8>,
+}
+
+impl From<model::ShellPtyOpenInfo> for ShellPtyOpenDto {
+    fn from(v: model::ShellPtyOpenInfo) -> Self {
+        Self {
+            pty_id: v.pty_id,
+            status: v.status.into(),
+            exit_code: v.exit_code,
+            output: v.output,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellPtyPollDto {
+    pub status: ShellPtyStatusDto,
+    pub exit_code: Option<i32>,
+    pub output: Vec<u8>,
+}
+
+impl From<model::ShellPtyPollInfo> for ShellPtyPollDto {
+    fn from(v: model::ShellPtyPollInfo) -> Self {
+        Self {
+            status: v.status.into(),
+            exit_code: v.exit_code,
+            output: v.output,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ShellCommandRecordDto {
+    pub command: String,
+    pub output: String,
+    pub output_truncated: bool,
+    pub exit_code: i32,
+}
+
+impl From<model::ShellCommandRecordInfo> for ShellCommandRecordDto {
+    fn from(v: model::ShellCommandRecordInfo) -> Self {
+        Self {
+            command: v.command,
+            output: v.output,
+            output_truncated: v.output_truncated,
+            exit_code: v.exit_code,
         }
     }
 }

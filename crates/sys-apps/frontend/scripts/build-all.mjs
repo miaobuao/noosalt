@@ -1,0 +1,161 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "vite";
+import solidPlugin from "vite-plugin-solid";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const frontendRoot = path.resolve(__dirname, "..");
+const distRoot = path.resolve(frontendRoot, "..", "dist");
+
+const SYSTEM_APPS = [
+  "com.noosalt.desktop",
+  "com.noosalt.files",
+  "com.noosalt.text-editor",
+  "com.noosalt.members",
+  "com.noosalt.app-store",
+  "com.noosalt.terminal",
+];
+
+function collectFilesRecursively(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectFilesRecursively(full, out);
+    } else {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+async function buildSdk() {
+  const sdkOutDir = path.join(distRoot, "sdk");
+  fs.mkdirSync(sdkOutDir, { recursive: true });
+
+  await build({
+    configFile: false,
+    logLevel: "warn",
+    build: {
+      outDir: sdkOutDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      minify: false,
+      lib: {
+        entry: path.join(frontendRoot, "packages/sdk/src/runtime.ts"),
+        name: "NoosaltSdk",
+        formats: ["iife"],
+        fileName: () => "noosalt.js",
+      },
+    },
+  });
+
+  await build({
+    configFile: false,
+    logLevel: "warn",
+    build: {
+      outDir: sdkOutDir,
+      emptyOutDir: false,
+      sourcemap: false,
+      minify: false,
+      lib: {
+        entry: path.join(frontendRoot, "packages/sdk/src/loader.ts"),
+        name: "NoosaltBundleLoader",
+        formats: ["iife"],
+        fileName: () => "loader.js",
+      },
+    },
+  });
+
+  fs.copyFileSync(
+    path.join(frontendRoot, "packages/sdk/src/ui.css"),
+    path.join(sdkOutDir, "ui.css"),
+  );
+}
+
+async function buildApp(appId) {
+  const appRoot = path.join(frontendRoot, "apps", appId);
+  const appOutDir = path.join(distRoot, "apps", appId);
+  fs.mkdirSync(appOutDir, { recursive: true });
+
+  await build({
+    configFile: false,
+    root: appRoot,
+    base: "./",
+    logLevel: "warn",
+    plugins: [solidPlugin()],
+    resolve: {
+      alias: {
+        "@noosalt/sdk": path.join(frontendRoot, "packages/sdk/src/index.ts"),
+        "@noosalt/sdk-solid": path.join(
+          frontendRoot,
+          "packages/sdk-solid/src/index.ts",
+        ),
+        "@noosalt/ui": path.join(frontendRoot, "packages/ui/src/index.ts"),
+      },
+    },
+    build: {
+      outDir: appOutDir,
+      emptyOutDir: true,
+      target: "es2022",
+      modulePreload: false,
+      cssCodeSplit: false,
+      assetsInlineLimit: 0,
+      sourcemap: false,
+      rollupOptions: {
+        output: {
+          entryFileNames: "assets/main.js",
+          chunkFileNames: "assets/[name]-[hash].js",
+          assetFileNames: "assets/[name][extname]",
+        },
+      },
+    },
+  });
+
+  fs.copyFileSync(
+    path.join(appRoot, "manifest.json"),
+    path.join(appOutDir, "manifest.json"),
+  );
+  const assetsOutDir = path.join(appOutDir, "assets");
+  fs.mkdirSync(assetsOutDir, { recursive: true });
+  fs.copyFileSync(
+    path.join(appRoot, "assets/icon.svg"),
+    path.join(assetsOutDir, "icon.svg"),
+  );
+
+  const builtFiles = collectFilesRecursively(appOutDir).map((p) =>
+    path.relative(appOutDir, p).split(path.sep).join("/"),
+  );
+  if (!builtFiles.includes("manifest.json")) {
+    throw new Error(`${appId}: missing manifest.json in dist`);
+  }
+  if (!builtFiles.includes("index.html")) {
+    throw new Error(`${appId}: missing index.html in dist`);
+  }
+  if (!builtFiles.includes("assets/icon.svg")) {
+    throw new Error(`${appId}: missing assets/icon.svg in dist`);
+  }
+  if (!builtFiles.some((f) => f.endsWith(".js"))) {
+    throw new Error(`${appId}: missing compiled .js output in dist`);
+  }
+  if (!builtFiles.some((f) => f.endsWith(".css"))) {
+    throw new Error(`${appId}: missing compiled .css output in dist`);
+  }
+}
+
+async function main() {
+  fs.rmSync(distRoot, { recursive: true, force: true });
+  fs.mkdirSync(distRoot, { recursive: true });
+  await buildSdk();
+  for (const appId of SYSTEM_APPS) {
+    await buildApp(appId);
+  }
+  console.log(
+    `Built sys-apps SDK and ${SYSTEM_APPS.length} system applications into ${distRoot}`,
+  );
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

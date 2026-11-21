@@ -37,6 +37,16 @@ pub(crate) fn same(first: &LocalStoreKey, second: &LocalStoreKey) -> bool {
         == blake3::Hash::from_bytes(*second.expose_secret())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn map_writer_error(error: replica_kernel::repository::RepositoryError) -> KeyHostError {
+    match error {
+        replica_kernel::repository::RepositoryError::Busy => KeyHostError::Busy,
+        replica_kernel::repository::RepositoryError::Corrupt => KeyHostError::InvalidKey,
+        replica_kernel::repository::RepositoryError::OutcomeUnknown => KeyHostError::OutcomeUnknown,
+        _ => KeyHostError::Unavailable,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +73,24 @@ mod tests {
             }
             assert!(decode(store, &changed).is_err());
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn writer_error_mapping_preserves_outcome_unknown() {
+        use replica_kernel::repository::RepositoryError;
+        assert_eq!(map_writer_error(RepositoryError::Busy), KeyHostError::Busy);
+        assert_eq!(
+            map_writer_error(RepositoryError::Corrupt),
+            KeyHostError::InvalidKey
+        );
+        assert_eq!(
+            map_writer_error(RepositoryError::OutcomeUnknown),
+            KeyHostError::OutcomeUnknown
+        );
+        assert_eq!(
+            map_writer_error(RepositoryError::Unavailable),
+            KeyHostError::Unavailable
+        );
     }
 }

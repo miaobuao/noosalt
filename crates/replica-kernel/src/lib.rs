@@ -10,6 +10,7 @@ mod control;
 mod control_evidence;
 mod error;
 pub mod files;
+pub mod grants;
 pub mod identity;
 mod journal;
 mod kernel;
@@ -23,6 +24,7 @@ pub mod retention;
 pub use control::{Appointment, ControlAction, ControlRecord, Request, SignedRequest};
 pub use control_evidence::{ControlEvidence, ControlEvidenceKey, replay_user_identity};
 pub use error::RuleError;
+pub use grants::{AdmitMemberAction, GrantAction, GrantAudience, SignedGrantV1};
 pub use journal::ControlStatus;
 pub use kernel::{
     Caller, ControlCheckpoint, ControlTransition, DeviceSession, DeviceSessionInvalidated,
@@ -41,4 +43,5 @@ pub use kernel::{
     VerifiedHistoricalFileRecovery, VerifiedRecoveryBundleBody, WorkDisposition,
     open_file_recovery_bundle, seal_file_recovery_bundle, verify_historical_file_recovery,
 };
+pub use keys::PhaseAccessGrant;
 pub use protocol_types::{DeviceRef, Subject};

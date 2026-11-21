@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "id": "com.noosalt.members",
+  "name": "Members",
+  "version": "1",
+  "icon": "assets/icon.svg",
+  "accent": "#10B981",
+  "description": "View Space members and request one-time invitations via host confirmation",
+  "units": [
+    {
+      "id": "main",
+      "kind": "surface",
+      "entry": "index.html",
+      "ui_kit": true,
+      "launch_mode": "single_instance",
+      "capabilities": [
+        "com.noosalt.members@1:read",
+        "com.noosalt.members@1:manage"
+      ],
+      "requested_mounts": []
+    }
+  ]
+}

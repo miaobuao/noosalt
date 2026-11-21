@@ -1,10 +1,11 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
-use iroh::{EndpointAddr, PublicKey};
+use iroh::{EndpointAddr, PublicKey, TransportAddr};
 use n0_future::task::{AbortOnDropHandle, JoinHandle, spawn};
 use n0_future::time::{Instant, sleep};
 use peer_transport::{
@@ -14,8 +15,8 @@ use peer_transport::{
     UserControlFetchProgress,
 };
 use peer_workflows::{
-    CustodyTaskKind, EnrolleePairingOutcome, EnrolleePairingPhase, IntentError, OutboxPhase,
-    PendingCustodyTask, ProductError,
+    ClaimerInvitationPhase, ClaimerInvitationStatus, CustodyTaskKind, EnrolleePairingOutcome,
+    EnrolleePairingPhase, IntentError, OutboxPhase, PendingCustodyTask, ProductError,
 };
 use protocol_types::control::ControlScope;
 use protocol_types::recovery::CustodyActor;
@@ -23,25 +24,80 @@ use protocol_types::replication::{
     ReplicaBodyScope, ReplicaBodySelection, ReplicaCustodyScope, ReplicaMetadataScope,
 };
 use protocol_types::{
-    AccessDomainId, DomainControlId, EndpointId, FileVersionId, ResourceKind, ResourceRef,
+    AccessDomainId, DomainControlId, EndpointId, FileVersionId, InvitationId, ResourceId,
+    ResourceKind, ResourceRef, SpaceId,
 };
 use replica_kernel::replication::{
-    ManagementSubmitRequest, ManagementSubmitResponse, ReplicaDomainCatalogResponse,
-    ReplicaUserCatalogResponse,
+    InvitationClaimResponse, ManagementSubmitRequest, ManagementSubmitResponse,
+    ReplicaDomainCatalogResponse, ReplicaUserCatalogResponse,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 use replica_kernel::{FileReadRequest, RuleError};
 
 use crate::actor::{
     IDLE_BACKOFF_MAX, PooledPeerConnection, RuntimeError, RuntimeInner, RuntimeState, SyncPolicy,
-    flush_web_namespace, product_to_transport, wait_for_shutdown, with_web_object_prefetch,
+    flush_web_namespace, product_to_transport, wait_for_shutdown,
+    with_web_object_prefetch_unflushed,
 };
 use crate::cursor::{ProductEvent, SyncCompletion};
+use crate::gossip::{DomainSyncHint, SyncHintKind};
 
 const MAX_CONCURRENT_PEER_SYNCS: usize = 8;
+const MAX_CONCURRENT_META_STREAMS: usize = 8;
+const MAX_CONCURRENT_BODY_STREAMS: usize = 4;
+const PENDING_INVITATION_IDLE_CAP: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const INVITATION_MULTI_ENTRYPOINT_TIMEOUT: Duration = Duration::from_secs(5);
+const INVITATION_RETRY_BASE: Duration = Duration::from_secs(2);
+const INVITATION_RETRY_MAX: Duration = Duration::from_secs(15);
 const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainSyncPhase {
+    Idle,
+    WaitingPeer,
+    WaitingHost,
+    Connecting,
+    SyncingMetadata,
+    SyncingBodies,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainSyncProgress {
+    pub domain: AccessDomainId,
+    pub phase: DomainSyncPhase,
+    pub meta_done: u64,
+    pub meta_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+fn next_invitation_retry_delay(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(4);
+    1_u32
+        .checked_shl(shift)
+        .and_then(|mult| INVITATION_RETRY_BASE.checked_mul(mult))
+        .unwrap_or(INVITATION_RETRY_MAX)
+        .min(INVITATION_RETRY_MAX)
+}
+
+pub(crate) fn parse_transport_addr(raw: &str) -> Option<TransportAddr> {
+    if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
+        Some(TransportAddr::Ip(sock))
+    } else if let Ok(relay) = raw.parse::<iroh::RelayUrl>() {
+        Some(TransportAddr::Relay(relay))
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type BoxedLocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type BoxedLocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 fn next_backoff_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);
@@ -67,6 +123,7 @@ fn compute_next_sleep<R: InstallationRepository, O: ObjectRepository>(
     poll_interval: Duration,
     has_pending_enrollee: bool,
     enrollee_backoff: Option<(u32, Instant)>,
+    earliest_inv_due: Option<Instant>,
     in_flight_empty: bool,
 ) -> Duration {
     let min_sleep = Duration::from_millis(50);
@@ -98,6 +155,7 @@ fn compute_next_sleep<R: InstallationRepository, O: ObjectRepository>(
         .min();
 
     let mut sleep_dur = poll_interval;
+    let pending_inv = !guard.pending_invitation_domains.is_empty();
     if !known_peers.is_empty()
         && in_flight_empty
         && guard.sync_state.pending().is_empty()
@@ -127,9 +185,16 @@ fn compute_next_sleep<R: InstallationRepository, O: ObjectRepository>(
             }
         }
         if all_delayed && let Some(due) = earliest_peer_due {
-            let cap = IDLE_BACKOFF_MAX.max(poll_interval);
+            let cap = if pending_inv {
+                PENDING_INVITATION_IDLE_CAP
+            } else {
+                IDLE_BACKOFF_MAX.max(poll_interval)
+            };
             sleep_dur = due.saturating_duration_since(now).max(min_sleep).min(cap);
         }
+    }
+    if pending_inv {
+        sleep_dur = sleep_dur.min(PENDING_INVITATION_IDLE_CAP);
     }
     if let Some(fail_due) = earliest_failure {
         let fail_wait = if fail_due > now {
@@ -138,6 +203,14 @@ fn compute_next_sleep<R: InstallationRepository, O: ObjectRepository>(
             min_sleep
         };
         sleep_dur = sleep_dur.min(fail_wait);
+    }
+    if let Some(inv_due) = earliest_inv_due {
+        let inv_wait = if inv_due > now {
+            inv_due.saturating_duration_since(now).max(min_sleep)
+        } else {
+            min_sleep
+        };
+        sleep_dur = sleep_dur.min(inv_wait);
     }
     sleep_dur
 }
@@ -156,6 +229,8 @@ pub(crate) async fn run_sync_loop<
     type SyncFuture = Pin<Box<dyn Future<Output = (u64, EndpointId, Result<bool, RuntimeError>)>>>;
     let mut in_flight: FuturesUnordered<SyncFuture> = FuturesUnordered::new();
     let mut enrollee_backoff: Option<(u32, Instant)> = None;
+    let mut inv_backoff: BTreeMap<InvitationId, (u32, Instant)> = BTreeMap::new();
+    let mut last_wake_seq: u64 = 0;
 
     loop {
         if *shutdown_rx.borrow() || inner.is_shutdown() {
@@ -166,11 +241,15 @@ pub(crate) async fn run_sync_loop<
         if inner.with_committed_state(|_| Ok(())).await.is_err() {
             break;
         }
-        let (poll_interval, current_epoch) = inner
+        let (poll_interval, current_epoch, wake_seq) = inner
             .state
             .lock()
-            .map(|s| (s.poll_interval, s.sync_state.epoch()))
-            .unwrap_or((Duration::from_secs(10), 0));
+            .map(|s| (s.poll_interval, s.sync_state.epoch(), s.sync_wake_seq))
+            .unwrap_or((Duration::from_secs(10), 0, last_wake_seq));
+        if wake_seq != last_wake_seq {
+            inv_backoff.clear();
+            last_wake_seq = wake_seq;
+        }
 
         // Evict stale-epoch or already-closed pooled connections without nesting locks.
         {
@@ -212,6 +291,79 @@ pub(crate) async fn run_sync_loop<
             enrollee_backoff = None;
         }
 
+        // 1b. Retry persisted offline-imported invitations across their candidate entrypoints.
+        let pending_imports = inner
+            .with_committed_state(|state| {
+                let Some(host) = state.host.as_mut() else {
+                    return Ok(Vec::new());
+                };
+                if host.caller().is_err() {
+                    return Ok(Vec::new());
+                }
+                let list = host.list_claimer_invitations()?;
+                Ok(list
+                    .into_iter()
+                    .filter(|rec| rec.status.phase == ClaimerInvitationPhase::Imported)
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap_or_default();
+        inv_backoff.retain(|id, _| pending_imports.iter().any(|r| r.status.invitation == *id));
+        for rec in pending_imports {
+            if *shutdown_rx.borrow() || inner.is_shutdown() {
+                break;
+            }
+            let inv_id = rec.status.invitation;
+            let now = Instant::now();
+            if inv_backoff
+                .get(&inv_id)
+                .is_some_and(|(_, retry_at)| *retry_at > now)
+            {
+                continue;
+            }
+            let parsed_eps: Vec<(EndpointId, Vec<TransportAddr>)> = rec
+                .entrypoints
+                .into_iter()
+                .map(|(ep, raw)| {
+                    let addrs = raw.iter().filter_map(|s| parse_transport_addr(s)).collect();
+                    (ep, addrs)
+                })
+                .collect();
+            match try_claim_invitation_entrypoints(
+                &inner,
+                inv_id,
+                rec.status.domain,
+                rec.status.space,
+                &parsed_eps,
+            )
+            .await
+            {
+                Ok(status) if status.phase == ClaimerInvitationPhase::Imported => {
+                    let failures = inv_backoff
+                        .get(&inv_id)
+                        .map(|(n, _)| *n)
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let delay = next_invitation_retry_delay(failures);
+                    inv_backoff.insert(inv_id, (failures, Instant::now() + delay));
+                }
+                Ok(_) => {
+                    inv_backoff.remove(&inv_id);
+                }
+                Err(RuntimeError::Repository(_)) | Err(RuntimeError::Shutdown) => break,
+                Err(_) => {
+                    let failures = inv_backoff
+                        .get(&inv_id)
+                        .map(|(n, _)| *n)
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let delay = next_invitation_retry_delay(failures);
+                    inv_backoff.insert(inv_id, (failures, Instant::now() + delay));
+                }
+            }
+        }
+        let earliest_inv_due = inv_backoff.values().map(|(_, at)| *at).min();
+
         // 2. Gather ready peers when unlocked and launch up to MAX_CONCURRENT_PEER_SYNCS.
         let local_ep = inner.endpoint.id();
         let _ = inner.with_state(|state| {
@@ -242,6 +394,7 @@ pub(crate) async fn run_sync_loop<
             poll_interval,
             has_pending_enrollee,
             enrollee_backoff,
+            earliest_inv_due,
             in_flight.is_empty(),
         );
 
@@ -265,7 +418,15 @@ pub(crate) async fn run_sync_loop<
                                         .map(|(n, _)| *n)
                                         .unwrap_or(0)
                                         .saturating_add(1);
-                                    let delay = next_idle_delay(poll_interval, streak);
+                                    let delay = if state.pending_invitation_domains.is_empty() {
+                                        next_idle_delay(poll_interval, streak)
+                                    } else {
+                                        next_idle_delay(
+                                            poll_interval.min(PENDING_INVITATION_IDLE_CAP),
+                                            streak,
+                                        )
+                                        .min(PENDING_INVITATION_IDLE_CAP)
+                                    };
                                     state
                                         .peer_idle
                                         .insert(peer_ep, (streak, Instant::now() + delay));
@@ -332,6 +493,205 @@ pub(crate) fn peer_addr_for<R: InstallationRepository, O: ObjectRepository>(
     let pk = PublicKey::from_bytes(peer_ep.as_bytes()).map_err(|_| RuntimeError::NoHost)?;
     let addrs = inner.peer_addrs_for(peer_ep);
     Ok(EndpointAddr::from_parts(pk, addrs))
+}
+
+enum SingleClaimAttempt {
+    Finished(Box<ClaimerInvitationStatus>),
+    Transient,
+}
+
+async fn claim_single_invitation_endpoint<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    inv_id: InvitationId,
+    domain: AccessDomainId,
+    space: Option<SpaceId>,
+    candidate_count: usize,
+    peer_ep: EndpointId,
+) -> Result<SingleClaimAttempt, RuntimeError> {
+    let local_ep = inner.endpoint.id();
+    let timeout = if candidate_count > 1 {
+        INVITATION_MULTI_ENTRYPOINT_TIMEOUT
+    } else {
+        CONNECT_TIMEOUT
+    };
+    let addr = peer_addr_for(inner, peer_ep)?;
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let (transport, watcher) = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+        () = sleep(timeout) => {
+            return Ok(SingleClaimAttempt::Transient);
+        }
+        res = inner.endpoint.connect_invitation(addr) => match res {
+            Ok(pair) => pair,
+            Err(_) => return Ok(SingleClaimAttempt::Transient),
+        },
+    };
+    let watch_task = AbortOnDropHandle::new(spawn(watcher));
+
+    let claim_res: Result<ClaimerInvitationStatus, RuntimeError> = async {
+        let init = inner
+            .with_committed_state(|state| {
+                let RuntimeState { host, entropy, .. } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let mut res = None;
+                host.with_session_and_objects(|session, _, caller| {
+                    res = Some(
+                        transport
+                            .begin_invitation_claim(session, caller, inv_id, entropy)
+                            .map_err(|err| match err {
+                                TransportError::Rule(r) => ProductError::Rule(r),
+                                TransportError::Service(i) => ProductError::Intent(i),
+                                _ => ProductError::InvalidInput,
+                            }),
+                    );
+                    Ok(())
+                })?;
+                match res {
+                    Some(Ok(init)) => Ok(init),
+                    Some(Err(err)) => Err(RuntimeError::Product(err)),
+                    None => Err(RuntimeError::Shutdown),
+                }
+            })
+            .await?;
+
+        let challenged = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+            () = sleep(timeout) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+            res = init.exchange_hello() => res?,
+        };
+        let proving = inner
+            .with_committed_state(|state| {
+                let host = state.host_mut()?;
+                let mut out = None;
+                host.with_session_and_objects(|session, _, caller| {
+                    out = Some(challenged.prove(session, caller));
+                    Ok(())
+                })?;
+                out.transpose().map_err(Into::into)
+            })
+            .await?
+            .ok_or(RuntimeError::Shutdown)?;
+
+        let claimed = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+            () = sleep(timeout) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+            res = proving.exchange_claim() => res?,
+        };
+
+        let status = inner
+            .with_committed_state(|state| {
+                let profile = state.identity_profile;
+                let (not_rejected, mut conn) = {
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let mut out = None;
+                    host.with_session_and_objects(|session, _, caller| {
+                        out = Some(claimed.finish(session, caller, profile, entropy));
+                        Ok(())
+                    })?;
+                    let (response, conn) = out.ok_or(RuntimeError::Shutdown)??;
+                    let not_rejected = !matches!(response, InvitationClaimResponse::Rejected);
+                    (not_rejected, conn)
+                };
+                conn.close();
+                drop(conn);
+                if not_rejected {
+                    state.pending_invitation_domains.insert(domain);
+                    state.peer_backoff.remove(&peer_ep);
+                    state.peer_idle.remove(&peer_ep);
+                    state.peer_hints.entry(peer_ep).or_default().full_sync = true;
+                    state.collect_sync_peers(local_ep);
+                } else {
+                    state.pending_space_roots.remove(&domain);
+                    state.pending_invitation_domains.remove(&domain);
+                }
+                state.emit(ProductEvent::InvitationUpdated {
+                    invitation: inv_id,
+                    domain,
+                    space,
+                });
+                Ok::<_, RuntimeError>(state.host_mut()?.claimer_invitation_status(inv_id)?)
+            })
+            .await?;
+        Ok(status)
+    }
+    .await;
+
+    match claim_res {
+        Ok(status) => {
+            let _ = watch_task.await;
+            if status.phase != ClaimerInvitationPhase::Rejected {
+                inner.reconcile_gossip_topics();
+            }
+            inner.work_notify.notify_one();
+            Ok(SingleClaimAttempt::Finished(Box::new(status)))
+        }
+        Err(err @ RuntimeError::Repository(_)) | Err(err @ RuntimeError::Shutdown) => {
+            drop(watch_task);
+            Err(err)
+        }
+        Err(_err) => {
+            drop(watch_task);
+            Ok(SingleClaimAttempt::Transient)
+        }
+    }
+}
+
+pub(crate) async fn try_claim_invitation_entrypoints<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    inv_id: InvitationId,
+    domain: AccessDomainId,
+    space: Option<SpaceId>,
+    entrypoints: &[(EndpointId, Vec<TransportAddr>)],
+) -> Result<ClaimerInvitationStatus, RuntimeError> {
+    let local_ep = inner.endpoint.id();
+    let mut candidates = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut addrs_to_register = Vec::new();
+    for (ep, addrs) in entrypoints {
+        if *ep == local_ep {
+            continue;
+        }
+        if !addrs.is_empty() {
+            addrs_to_register.push((*ep, addrs.clone()));
+        }
+        if seen.insert(*ep) {
+            candidates.push(*ep);
+        }
+    }
+    if !addrs_to_register.is_empty() {
+        inner.with_state(|state| {
+            for (ep, addrs) in addrs_to_register {
+                for addr in addrs {
+                    state.record_peer_addr_if_new(ep, addr);
+                }
+            }
+            Ok(())
+        })?;
+    }
+
+    let candidate_count = candidates.len();
+    for ep in candidates {
+        match claim_single_invitation_endpoint(inner, inv_id, domain, space, candidate_count, ep)
+            .await?
+        {
+            SingleClaimAttempt::Finished(status) => return Ok(*status),
+            SingleClaimAttempt::Transient => {}
+        }
+    }
+
+    inner
+        .with_committed_state(|state| Ok(state.host_mut()?.claimer_invitation_status(inv_id)?))
+        .await
 }
 
 async fn close_enrollee_slot(
@@ -468,6 +828,9 @@ pub(crate) async fn poll_enrollee_once<
         })
         .await?;
 
+    if matches!(outcome, EnrolleePairingOutcome::Enrolled(_)) {
+        inner.reconcile_gossip_topics();
+    }
     if matches!(
         outcome,
         EnrolleePairingOutcome::Enrolled(_) | EnrolleePairingOutcome::Rejected
@@ -491,6 +854,7 @@ async fn sync_one_peer<
     let Some(mut peer_subject) = resolve_peer_subject(inner, peer_ep) else {
         return Ok(false);
     };
+    let hints = inner.take_peer_hints(peer_ep);
 
     let pooled = {
         let mut conns = inner.peer_conns.lock().await;
@@ -517,10 +881,26 @@ async fn sync_one_peer<
                 (pooled.conn, pooled.watch_task)
             } else {
                 pooled.close();
-                connect_device_session(inner, epoch, peer_ep, peer_subject).await?
+                match connect_device_session(inner, epoch, peer_ep, peer_subject).await {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        if !matches!(err, RuntimeError::Rule(RuleError::StaleGeneration)) {
+                            inner.restore_peer_hints(peer_ep, hints);
+                        }
+                        return Err(err);
+                    }
+                }
             }
         }
-        None => connect_device_session(inner, epoch, peer_ep, peer_subject).await?,
+        None => match connect_device_session(inner, epoch, peer_ep, peer_subject).await {
+            Ok(pair) => pair,
+            Err(err) => {
+                if !matches!(err, RuntimeError::Rule(RuleError::StaleGeneration)) {
+                    inner.restore_peer_hints(peer_ep, hints);
+                }
+                return Err(err);
+            }
+        },
     };
 
     let result = async {
@@ -541,7 +921,7 @@ async fn sync_one_peer<
             Err(err) => return Err(err),
         };
 
-        if peer_subject.user == local_subject.user {
+        if peer_subject.user == local_subject.user && (hints.full_sync || hints.user_sync) {
             if sync_user_control_once(inner, epoch, &conn).await? {
                 changed = true;
             }
@@ -579,15 +959,91 @@ async fn sync_one_peer<
             .await?;
         }
 
-        let anchors = collect_known_anchors(inner)?;
-        for (domain, genesis) in anchors {
-            if !inner.is_current_epoch(epoch) || conn.is_closed() {
-                break;
+        let pending_inv = inner
+            .state
+            .lock()
+            .map(|s| s.pending_invitation_domains.clone())
+            .unwrap_or_default();
+        let mut anchors = collect_known_anchors(inner)?;
+        anchors.sort_by_key(|(domain, _)| (!pending_inv.contains(domain), *domain));
+
+        if hints.full_sync {
+            for (domain, genesis) in anchors {
+                if !inner.is_current_epoch(epoch) || conn.is_closed() {
+                    break;
+                }
+                match sync_domain_with_peer(
+                    inner,
+                    epoch,
+                    &conn,
+                    domain,
+                    genesis,
+                    hints.domains.get(&domain),
+                )
+                .await
+                {
+                    Ok(dom_changed) => changed |= dom_changed,
+                    Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                    Err(_) => {} // A remote/domain failure does not block other domains.
+                }
             }
-            match sync_domain_with_peer(inner, epoch, &conn, domain, genesis).await {
-                Ok(dom_changed) => changed |= dom_changed,
-                Err(err @ RuntimeError::Repository(_)) => return Err(err),
-                Err(_) => {} // A remote/domain failure does not block other domains.
+        } else {
+            let anchor_map: BTreeMap<AccessDomainId, DomainControlId> =
+                anchors.into_iter().collect();
+            let mut dirty_domains: Vec<(AccessDomainId, DomainSyncHint)> =
+                hints.domains.iter().map(|(d, h)| (*d, h.clone())).collect();
+            dirty_domains.sort_by_key(|(domain, _)| (!pending_inv.contains(domain), *domain));
+            for (domain, dom_hint) in dirty_domains {
+                if !inner.is_current_epoch(epoch) || conn.is_closed() {
+                    break;
+                }
+                let Some(genesis) = anchor_map.get(&domain).copied() else {
+                    continue;
+                };
+                if dom_hint.control_dirty || dom_hint.catalog_dirty {
+                    match sync_domain_with_peer(
+                        inner,
+                        epoch,
+                        &conn,
+                        domain,
+                        genesis,
+                        Some(&dom_hint),
+                    )
+                    .await
+                    {
+                        Ok(dom_changed) => changed |= dom_changed,
+                        Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                        Err(_) => {}
+                    }
+                } else if !dom_hint.resources.is_empty() {
+                    match sync_domain_resources_only(
+                        inner,
+                        epoch,
+                        &conn,
+                        domain,
+                        &dom_hint.resources,
+                    )
+                    .await
+                    {
+                        Ok(ResourceSyncOutcome::Done(dom_changed)) => changed |= dom_changed,
+                        Ok(ResourceSyncOutcome::NeedFullDomain) => match sync_domain_with_peer(
+                            inner,
+                            epoch,
+                            &conn,
+                            domain,
+                            genesis,
+                            Some(&dom_hint),
+                        )
+                        .await
+                        {
+                            Ok(dom_changed) => changed |= dom_changed,
+                            Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                            Err(_) => {}
+                        },
+                        Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                        Err(_) => {}
+                    }
+                }
             }
         }
 
@@ -625,6 +1081,9 @@ async fn sync_one_peer<
         Err(RuntimeError::Rule(RuleError::StaleGeneration)) => Ok(false),
         other => other,
     };
+    if result.is_err() {
+        inner.restore_peer_hints(peer_ep, hints);
+    }
 
     if result.is_ok() && !conn.is_closed() && inner.is_current_epoch(epoch) {
         let displaced = {
@@ -878,9 +1337,7 @@ async fn sync_user_control_once<
     else {
         return Ok(false);
     };
-    let client = inner
-        .committed_transport(Some(epoch), opening.open())
-        .await?;
+    let client = inner.epoch_transport(epoch, opening.open()).await?;
     let Some(mut fetch) = inner
         .with_committed_state(|state| {
             if !state.sync_state.is_current_epoch(epoch) {
@@ -916,9 +1373,7 @@ async fn sync_user_control_once<
         };
         match progress {
             UserControlFetchProgress::NeedsNetwork(_) => {
-                fetch = inner
-                    .committed_transport(Some(epoch), fetch.exchange())
-                    .await?;
+                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
             }
             UserControlFetchProgress::Unavailable(_) => {
                 return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
@@ -934,7 +1389,7 @@ async fn sync_user_control_once<
     if !inner.is_current_epoch(epoch) {
         return Ok(false);
     }
-    inner.with_state(|state| {
+    let finished = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(false);
         }
@@ -957,7 +1412,12 @@ async fn sync_user_control_once<
             return Err(RuntimeError::Rule(RuleError::DeviceRetired));
         }
         Ok(changed)
-    })
+    })?;
+    if finished {
+        flush_web_namespace(inner).await?;
+        inner.reconcile_gossip_topics();
+    }
+    Ok(finished)
 }
 
 async fn sync_user_catalog_once<
@@ -987,9 +1447,7 @@ async fn sync_user_catalog_once<
     else {
         return Ok(false);
     };
-    let mut client = inner
-        .committed_transport(Some(epoch), opening.open())
-        .await?;
+    let mut client = inner.epoch_transport(epoch, opening.open()).await?;
     let mut after = None;
     let mut domains = Vec::new();
     loop {
@@ -1005,7 +1463,7 @@ async fn sync_user_catalog_once<
         else {
             return Ok(false);
         };
-        let (next_client, page) = inner.committed_transport(Some(epoch), fut).await?;
+        let (next_client, page) = inner.epoch_transport(epoch, fut).await?;
         client = next_client;
         let has_more = page.has_more;
         if has_more && page.domains.is_empty() {
@@ -1057,6 +1515,8 @@ async fn drain_outbox_over_link<
         .with_committed_state(|state| Ok(state.host_mut()?.pending_outbox_operations(None)?))
         .await?;
     let mut changed_control = false;
+    let mut accepted_domains = Vec::new();
+    let mut accepted_user = false;
     let max_frame = inner
         .state
         .lock()
@@ -1183,9 +1643,17 @@ async fn drain_outbox_over_link<
         };
         let resp = inner.committed_transport(Some(epoch), future).await?;
         let is_control_update = matches!(
-            resp,
+            &resp,
             ManagementSubmitResponse::AcceptedUser(_) | ManagementSubmitResponse::AcceptedDomain(_)
         );
+        if let ManagementSubmitResponse::AcceptedDomain(rec) = &resp
+            && let ControlScope::Domain(domain) = rec.request.body.scope
+        {
+            accepted_domains.push(domain);
+        }
+        if matches!(&resp, ManagementSubmitResponse::AcceptedUser(_)) {
+            accepted_user = true;
+        }
 
         let applied = inner
             .with_durable_transition(|state| {
@@ -1240,6 +1708,15 @@ async fn drain_outbox_over_link<
             changed_control = true;
         }
     }
+    if !accepted_domains.is_empty() || accepted_user {
+        inner.reconcile_gossip_topics();
+        for domain in accepted_domains {
+            inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
+        }
+        if accepted_user {
+            inner.notify_user_gossip();
+        }
+    }
     Ok(changed_control)
 }
 
@@ -1262,6 +1739,11 @@ fn collect_known_anchors<R: InstallationRepository, O: ObjectRepository>(
     })
 }
 
+enum ResourceSyncOutcome {
+    Done(bool),
+    NeedFullDomain,
+}
+
 async fn sync_domain_with_peer<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -1271,11 +1753,28 @@ async fn sync_domain_with_peer<
     conn: &DeviceConnection,
     domain: AccessDomainId,
     genesis: DomainControlId,
+    hint: Option<&DomainSyncHint>,
+) -> Result<bool, RuntimeError> {
+    let res = sync_domain_with_peer_inner(inner, epoch, conn, domain, genesis, hint).await;
+    inner.clear_domain_sync_progress(domain);
+    res
+}
+
+async fn sync_domain_with_peer_inner<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    domain: AccessDomainId,
+    genesis: DomainControlId,
+    hint: Option<&DomainSyncHint>,
 ) -> Result<bool, RuntimeError> {
     if !inner.is_current_epoch(epoch) {
         return Ok(false);
     }
-    let Some(before_state) = inner.with_state(|state| {
+    let Some((before_state, is_pending_join)) = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
@@ -1285,11 +1784,27 @@ async fn sync_domain_with_peer<
             .and_then(|s| s.kernel().ok())
             .and_then(|k| k.authority(domain).ok())
             .map(|auth| (auth.qualified_control().ok(), auth.generation()));
-        Ok(Some(snap))
+        let pending_join = state.pending_invitation_domains.contains(&domain);
+        Ok(Some((snap, pending_join)))
     })?
     else {
         return Ok(false);
     };
+    if is_pending_join {
+        inner.update_domain_sync_progress(
+            DomainSyncProgress {
+                domain,
+                phase: DomainSyncPhase::Connecting,
+                meta_done: 0,
+                meta_total: 0,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+            },
+            true,
+        );
+    }
     let max_frame = inner
         .state
         .lock()
@@ -1380,9 +1895,7 @@ async fn sync_domain_with_peer<
                 ..
             }
             | DomainConvergenceProgress::Seal(DomainSealFetchProgress::NeedsNetwork(_)) => {
-                work = inner
-                    .committed_transport(Some(epoch), work.exchange())
-                    .await?;
+                work = inner.epoch_transport(epoch, work.exchange()).await?;
             }
             DomainConvergenceProgress::SealDeferred(ctrl) => {
                 deferred_seals.push(ctrl);
@@ -1407,7 +1920,7 @@ async fn sync_domain_with_peer<
     }
 
     flush_web_namespace(inner).await?;
-    let Some((can_read_local, after_state)) = inner.with_state(|state| {
+    let Some((can_read_local, after_state, known_space_root)) = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
@@ -1417,7 +1930,13 @@ async fn sync_domain_with_peer<
         let auth = kernel.authority(domain)?;
         let can_read = auth.can_read(caller.subject().user).is_ok();
         let snap = Some((auth.qualified_control().ok(), auth.generation()));
-        Ok(Some((can_read, snap)))
+        let from_kernel = kernel
+            .space_root(caller, domain)
+            .ok()
+            .flatten()
+            .map(|r| r.resource);
+        let root_res = from_kernel.or_else(|| state.pending_space_roots.get(&domain).copied());
+        Ok(Some((can_read, snap, root_res)))
     })?
     else {
         return Ok(false);
@@ -1425,6 +1944,14 @@ async fn sync_domain_with_peer<
     if !can_read_local {
         return Ok(false);
     }
+    inner.with_state(|state| {
+        if state.sync_state.is_current_epoch(epoch)
+            && !state.pending_space_roots.contains_key(&domain)
+        {
+            state.pending_invitation_domains.remove(&domain);
+        }
+        Ok(())
+    })?;
 
     let mut domain_changed = before_state != after_state;
     if domain_changed && inner.is_current_epoch(epoch) {
@@ -1437,6 +1964,7 @@ async fn sync_domain_with_peer<
             }
             Ok(())
         })?;
+        inner.reconcile_gossip_topics();
     }
 
     // Check if this peer can also serve DomainCatalog for `domain`.
@@ -1457,7 +1985,7 @@ async fn sync_domain_with_peer<
     else {
         return Ok(domain_changed && inner.is_current_epoch(epoch));
     };
-    let Ok(client) = inner.committed_transport(Some(epoch), opening.open()).await else {
+    let Ok(client) = inner.epoch_transport(epoch, opening.open()).await else {
         return Ok(domain_changed && inner.is_current_epoch(epoch));
     };
     let mut client = Some(client);
@@ -1482,7 +2010,7 @@ async fn sync_domain_with_peer<
         else {
             return Ok(false);
         };
-        let (next_client, page) = match inner.committed_transport(Some(epoch), fut).await {
+        let (next_client, page) = match inner.epoch_transport(epoch, fut).await {
             Ok(pair) => pair,
             Err(err) => {
                 if !inner.is_current_epoch(epoch) {
@@ -1515,122 +2043,570 @@ async fn sync_domain_with_peer<
         let _ = client.finish();
     }
 
-    for entry in entries {
+    let items: Vec<(ResourceId, ResourceKind)> =
+        entries.into_iter().map(|e| (e.resource, e.kind)).collect();
+    let report_meta = is_pending_join || domain_changed || hint.is_some();
+    let (res_changed, _) = sync_domain_entries_tiered(
+        inner,
+        epoch,
+        conn,
+        domain,
+        &items,
+        known_space_root,
+        max_frame,
+        false,
+        report_meta,
+    )
+    .await?;
+    domain_changed |= res_changed;
+    Ok(domain_changed && inner.is_current_epoch(epoch))
+}
+
+async fn sync_domain_resources_only<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    domain: AccessDomainId,
+    resources: &BTreeMap<ResourceId, ResourceKind>,
+) -> Result<ResourceSyncOutcome, RuntimeError> {
+    if !inner.is_current_epoch(epoch) {
+        return Ok(ResourceSyncOutcome::Done(false));
+    }
+    let Some((can_read_local, max_frame, known_space_root)) = inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(None);
+        }
+        let max_frame = state.max_frame_bytes;
+        let host = state.host()?;
+        let caller = host.caller()?;
+        let kernel = host.host().session()?.kernel()?;
+        let can_read = kernel
+            .authority(domain)
+            .and_then(|auth| auth.can_read(caller.subject().user))
+            .is_ok();
+        let from_kernel = kernel
+            .space_root(caller, domain)
+            .ok()
+            .flatten()
+            .map(|r| r.resource);
+        let root_res = from_kernel.or_else(|| state.pending_space_roots.get(&domain).copied());
+        Ok(Some((can_read, max_frame, root_res)))
+    })?
+    else {
+        return Ok(ResourceSyncOutcome::Done(false));
+    };
+    if !can_read_local {
+        return Ok(ResourceSyncOutcome::NeedFullDomain);
+    }
+
+    let items: Vec<(ResourceId, ResourceKind)> = resources.iter().map(|(r, k)| (*r, *k)).collect();
+    let res = sync_domain_entries_tiered(
+        inner,
+        epoch,
+        conn,
+        domain,
+        &items,
+        known_space_root,
+        max_frame,
+        true,
+        true,
+    )
+    .await;
+    match res {
+        Ok((_, true)) => Ok(ResourceSyncOutcome::NeedFullDomain),
+        Ok((changed, false)) => {
+            inner.clear_domain_sync_progress(domain);
+            Ok(ResourceSyncOutcome::Done(
+                changed && inner.is_current_epoch(epoch),
+            ))
+        }
+        Err(err) => {
+            inner.clear_domain_sync_progress(domain);
+            Err(err)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_domain_entries_tiered<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    domain: AccessDomainId,
+    items: &[(ResourceId, ResourceKind)],
+    known_space_root: Option<ResourceId>,
+    max_frame: usize,
+    detect_stale_control: bool,
+    report_meta: bool,
+) -> Result<(bool, bool), RuntimeError> {
+    let mut tier1_roots = Vec::new();
+    let mut tier2_dirs = Vec::new();
+    let mut tier2_files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for &(resource, kind) in items {
+        if !seen.insert(resource) {
+            continue;
+        }
+        match kind {
+            ResourceKind::Directory if known_space_root == Some(resource) => {
+                tier1_roots.push((resource, kind));
+            }
+            ResourceKind::Directory => {
+                tier2_dirs.push((resource, kind));
+            }
+            ResourceKind::File => {
+                tier2_files.push((resource, kind));
+            }
+        }
+    }
+
+    let meta_total = (tier1_roots.len() + tier2_dirs.len() + tier2_files.len()) as u64;
+    let mut meta_done = 0_u64;
+    if report_meta && meta_total > 0 {
+        inner.update_domain_sync_progress(
+            DomainSyncProgress {
+                domain,
+                phase: DomainSyncPhase::SyncingMetadata,
+                meta_done,
+                meta_total,
+                files_done: 0,
+                files_total: 0,
+                bytes_done: 0,
+                bytes_total: 0,
+            },
+            true,
+        );
+    }
+
+    let mut changed = false;
+    let mut emitted_space_roots = BTreeSet::new();
+
+    // Tier 1: Space root directory FIRST so Space appears immediately in list_spaces().
+    for (resource, kind) in tier1_roots {
+        if !inner.is_current_epoch(epoch) || conn.is_closed() {
+            return Ok((false, false));
+        }
+        let target = ResourceRef { domain, resource };
+        match sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await {
+            Ok(retained_meta) => {
+                if retained_meta {
+                    changed = true;
+                }
+                if maybe_handle_directory_meta_event(inner, epoch, domain, target, retained_meta)
+                    .await?
+                {
+                    emitted_space_roots.insert(resource);
+                }
+            }
+            Err(err @ RuntimeError::Repository(_)) => return Err(err),
+            Err(err) if detect_stale_control && is_control_stale_err(&err) => {
+                return Ok((changed, true));
+            }
+            Err(_) => {}
+        }
+        meta_done = meta_done.saturating_add(1);
+        if report_meta && meta_total > 0 {
+            inner.update_domain_sync_progress(
+                DomainSyncProgress {
+                    domain,
+                    phase: DomainSyncPhase::SyncingMetadata,
+                    meta_done,
+                    meta_total,
+                    files_done: 0,
+                    files_total: 0,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                },
+                false,
+            );
+        }
+    }
+
+    // Tier 2a: Remaining directory metadata concurrently before files.
+    let (dir_results, need_full_dirs) = run_metadata_batch(
+        inner,
+        epoch,
+        conn,
+        domain,
+        &tier2_dirs,
+        max_frame,
+        detect_stale_control,
+        report_meta.then_some((meta_total, &mut meta_done)),
+    )
+    .await?;
+    if need_full_dirs {
+        return Ok((changed, true));
+    }
+
+    let mut deferred_dir_events = Vec::new();
+    for (target, retained_meta) in dir_results {
+        if retained_meta {
+            changed = true;
+        }
+        let is_space_root = inner
+            .with_state(|state| {
+                if !state.sync_state.is_current_epoch(epoch) {
+                    return Ok(false);
+                }
+                let host = state.host()?;
+                let caller = host.caller()?;
+                let kernel = host.host().session()?.kernel()?;
+                Ok(kernel.space_root(caller, domain).ok().flatten() == Some(target))
+            })
+            .unwrap_or(false);
+        if is_space_root {
+            if !emitted_space_roots.contains(&target.resource)
+                && maybe_handle_directory_meta_event(inner, epoch, domain, target, retained_meta)
+                    .await?
+            {
+                emitted_space_roots.insert(target.resource);
+            }
+        } else if retained_meta {
+            deferred_dir_events.push(target);
+        }
+    }
+
+    // Tier 2b: File metadata concurrently so file listings and sizes populate before bodies finish.
+    let (file_results, need_full_files) = run_metadata_batch(
+        inner,
+        epoch,
+        conn,
+        domain,
+        &tier2_files,
+        max_frame,
+        detect_stale_control,
+        report_meta.then_some((meta_total, &mut meta_done)),
+    )
+    .await?;
+    if need_full_files {
+        return Ok((changed, true));
+    }
+
+    let mut retained_files = BTreeSet::new();
+    for (target, retained_meta) in file_results {
+        if retained_meta {
+            changed = true;
+            retained_files.insert(target.resource);
+        }
+    }
+
+    if !deferred_dir_events.is_empty() || !retained_files.is_empty() {
+        flush_web_namespace(inner).await?;
+        inner.with_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(());
+            }
+            for target in deferred_dir_events {
+                state.emit(ProductEvent::ResourceUpdated {
+                    target,
+                    version: None,
+                });
+            }
+            for &resource in &retained_files {
+                state.emit(ProductEvent::ResourceUpdated {
+                    target: ResourceRef { domain, resource },
+                    version: None,
+                });
+            }
+            Ok(())
+        })?;
+    }
+
+    // Tier 3: Concurrent encrypted file body downloads for missing versions.
+    let mut pending_bodies = Vec::new();
+    for (resource, _) in &tier2_files {
         if !inner.is_current_epoch(epoch) || conn.is_closed() {
             break;
         }
         let target = ResourceRef {
             domain,
-            resource: entry.resource,
+            resource: *resource,
         };
-        if needs_resource_seal_proofs(inner, epoch, target)? {
-            let _ = ensure_resource_seal_proofs(inner, epoch, conn, target, max_frame).await;
-        }
-        let retained_meta = match sync_inventory_metadata(
-            inner,
-            epoch,
-            conn,
-            ReplicaMetadataScope::Inventory {
-                target,
-                kind: entry.kind,
-            },
-            max_frame,
-        )
-        .await
-        {
-            Ok(retained) => retained,
-            Err(err @ RuntimeError::Repository(_)) => return Err(err),
-            Err(_) => false,
-        };
-        if retained_meta && inner.is_current_epoch(epoch) {
-            domain_changed = true;
-        }
-        if !inner.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-
-        match entry.kind {
-            ResourceKind::Directory => {
-                if retained_meta {
-                    let _ = inner.with_state(|state| {
-                        if !state.sync_state.is_current_epoch(epoch) {
-                            return Ok(());
-                        }
-                        state.emit(ProductEvent::ResourceUpdated {
-                            target,
-                            version: None,
-                        });
-                        let host = state.host_mut()?;
-                        let mut found = None;
-                        host.with_session_and_objects(|session, _, caller| {
-                            let proofs = session.cached_resource_seal_proofs(target)?;
-                            let kernel = session.kernel()?;
-                            if kernel.space_root(caller, domain).ok().flatten() == Some(target) {
-                                let handle = kernel.open_read(
-                                    caller,
-                                    target.domain,
-                                    target.resource,
-                                    &proofs,
-                                )?;
-                                if let Some(hdr) = kernel.directory_view(&handle)?.space() {
-                                    found = Some(hdr.space());
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        if let Some(space) = found {
-                            state.emit(ProductEvent::SpaceChanged { space, domain });
-                        }
-                        Ok(())
-                    });
-                }
+        let file_info = inner.with_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
             }
-            ResourceKind::File => {
-                let current_version = inner.with_state(|state| {
-                    if !state.sync_state.is_current_epoch(epoch) {
-                        return Ok(None);
-                    }
-                    let host = state.host_mut()?;
-                    Ok(host.list_file_history(target).ok().and_then(|h| h.current))
-                })?;
-                if let Some(version) = current_version {
-                    let complete = is_local_body_complete(inner, epoch, target, version).await?;
-                    if !inner.is_current_epoch(epoch) {
-                        return Ok(false);
-                    }
-                    if !complete {
-                        match sync_file_body(inner, epoch, conn, target, version, max_frame).await {
-                            Ok(true) => domain_changed = true,
-                            Ok(false) => {}
-                            Err(err @ RuntimeError::Repository(_)) => return Err(err),
-                            Err(_) => {}
-                        }
-                    } else if retained_meta {
-                        inner.with_state(|state| {
-                            if state.sync_state.is_current_epoch(epoch) {
-                                state.emit(ProductEvent::ResourceUpdated {
-                                    target,
-                                    version: None,
-                                });
-                            }
-                            Ok(())
-                        })?;
-                    }
-                } else if retained_meta {
-                    inner.with_state(|state| {
-                        if state.sync_state.is_current_epoch(epoch) {
-                            state.emit(ProductEvent::ResourceUpdated {
-                                target,
-                                version: None,
-                            });
-                        }
-                        Ok(())
-                    })?;
-                }
+            let host = state.host_mut()?;
+            let Ok(history) = host.list_file_history(target) else {
+                return Ok(None);
+            };
+            let Some(version) = history.current else {
+                return Ok(None);
+            };
+            let total_length = history
+                .versions
+                .iter()
+                .find(|v| v.version == version)
+                .map(|v| v.total_length)
+                .unwrap_or(0);
+            Ok(Some((version, total_length)))
+        })?;
+        if let Some((version, total_length)) = file_info {
+            let complete = is_local_body_complete(inner, epoch, target, version).await?;
+            if !inner.is_current_epoch(epoch) {
+                return Ok((false, false));
+            }
+            if !complete {
+                pending_bodies.push((target, version, total_length));
             }
         }
     }
-    Ok(domain_changed && inner.is_current_epoch(epoch))
+
+    if !pending_bodies.is_empty() {
+        let files_total = pending_bodies.len() as u64;
+        let bytes_total: u64 = pending_bodies
+            .iter()
+            .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len));
+        let mut files_done = 0_u64;
+        let mut bytes_done = 0_u64;
+        inner.update_domain_sync_progress(
+            DomainSyncProgress {
+                domain,
+                phase: DomainSyncPhase::SyncingBodies,
+                meta_done: meta_total,
+                meta_total,
+                files_done,
+                files_total,
+                bytes_done,
+                bytes_total,
+            },
+            true,
+        );
+        let mut iter = pending_bodies.into_iter();
+        let mut body_tasks: FuturesUnordered<
+            BoxedLocalFuture<'_, (u64, Result<bool, RuntimeError>)>,
+        > = FuturesUnordered::new();
+        while body_tasks.len() < MAX_CONCURRENT_BODY_STREAMS {
+            let Some((target, version, len)) = iter.next() else {
+                break;
+            };
+            body_tasks.push(Box::pin(async move {
+                let res = sync_file_body(inner, epoch, conn, target, version, max_frame).await;
+                (len, res)
+            }));
+        }
+        while let Some((len, res)) = body_tasks.next().await {
+            match res {
+                Ok(true) => changed = true,
+                Ok(false) => {}
+                Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                Err(_) => {}
+            }
+            files_done = files_done.saturating_add(1);
+            bytes_done = bytes_done.saturating_add(len);
+            inner.update_domain_sync_progress(
+                DomainSyncProgress {
+                    domain,
+                    phase: DomainSyncPhase::SyncingBodies,
+                    meta_done: meta_total,
+                    meta_total,
+                    files_done,
+                    files_total,
+                    bytes_done,
+                    bytes_total,
+                },
+                files_done == files_total,
+            );
+            if inner.is_current_epoch(epoch)
+                && !conn.is_closed()
+                && let Some((target, version, len)) = iter.next()
+            {
+                body_tasks.push(Box::pin(async move {
+                    let res = sync_file_body(inner, epoch, conn, target, version, max_frame).await;
+                    (len, res)
+                }));
+            }
+        }
+    }
+
+    Ok((changed && inner.is_current_epoch(epoch), false))
+}
+
+fn is_control_stale_err(err: &RuntimeError) -> bool {
+    matches!(
+        err,
+        RuntimeError::Rule(
+            RuleError::NotAuthorized
+                | RuleError::MissingControl(_)
+                | RuleError::WaitingSeal
+                | RuleError::WaitingKeys
+        ) | RuntimeError::Transport(TransportError::Rule(
+            RuleError::NotAuthorized
+                | RuleError::MissingControl(_)
+                | RuleError::WaitingSeal
+                | RuleError::WaitingKeys
+        ))
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_metadata_batch<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    domain: AccessDomainId,
+    entries: &[(ResourceId, ResourceKind)],
+    max_frame: usize,
+    detect_stale_control: bool,
+    mut meta_progress: Option<(u64, &mut u64)>,
+) -> Result<(Vec<(ResourceRef, bool)>, bool), RuntimeError> {
+    if entries.is_empty() {
+        return Ok((Vec::new(), false));
+    }
+    let mut results = Vec::with_capacity(entries.len());
+    let mut iter = entries.iter().copied();
+    let mut tasks: FuturesUnordered<
+        BoxedLocalFuture<'_, (ResourceRef, Result<bool, RuntimeError>)>,
+    > = FuturesUnordered::new();
+
+    while tasks.len() < MAX_CONCURRENT_META_STREAMS {
+        let Some((resource, kind)) = iter.next() else {
+            break;
+        };
+        let target = ResourceRef { domain, resource };
+        tasks.push(Box::pin(async move {
+            let res = sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await;
+            (target, res)
+        }));
+    }
+
+    while let Some((target, res)) = tasks.next().await {
+        match res {
+            Ok(retained) => results.push((target, retained)),
+            Err(err @ RuntimeError::Repository(_)) => return Err(err),
+            Err(err) if detect_stale_control && is_control_stale_err(&err) => {
+                return Ok((results, true));
+            }
+            Err(_) => results.push((target, false)),
+        }
+        if let Some((meta_total, meta_done)) = meta_progress.as_mut() {
+            **meta_done = meta_done.saturating_add(1);
+            if *meta_total > 0 {
+                inner.update_domain_sync_progress(
+                    DomainSyncProgress {
+                        domain,
+                        phase: DomainSyncPhase::SyncingMetadata,
+                        meta_done: **meta_done,
+                        meta_total: *meta_total,
+                        files_done: 0,
+                        files_total: 0,
+                        bytes_done: 0,
+                        bytes_total: 0,
+                    },
+                    **meta_done == *meta_total,
+                );
+            }
+        }
+        if inner.is_current_epoch(epoch)
+            && !conn.is_closed()
+            && let Some((resource, kind)) = iter.next()
+        {
+            let target = ResourceRef { domain, resource };
+            tasks.push(Box::pin(async move {
+                let res =
+                    sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await;
+                (target, res)
+            }));
+        }
+    }
+    Ok((results, false))
+}
+
+async fn sync_single_entry_metadata<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    target: ResourceRef,
+    kind: ResourceKind,
+    max_frame: usize,
+) -> Result<bool, RuntimeError> {
+    if !inner.is_current_epoch(epoch) || conn.is_closed() {
+        return Ok(false);
+    }
+    if needs_resource_seal_proofs(inner, epoch, target)? {
+        ensure_resource_seal_proofs(inner, epoch, conn, target, max_frame).await?;
+    }
+    sync_inventory_metadata(
+        inner,
+        epoch,
+        conn,
+        ReplicaMetadataScope::Inventory { target, kind },
+        max_frame,
+    )
+    .await
+}
+
+async fn maybe_handle_directory_meta_event<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    domain: AccessDomainId,
+    target: ResourceRef,
+    retained_meta: bool,
+) -> Result<bool, RuntimeError> {
+    let space_found = inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(None);
+        }
+        let host = state.host_mut()?;
+        let mut found = None;
+        host.with_session_and_objects(|session, _, caller| {
+            let proofs = session.cached_resource_seal_proofs(target)?;
+            let kernel = session.kernel()?;
+            if kernel.space_root(caller, domain).ok().flatten() == Some(target) {
+                let handle = kernel.open_read(caller, target.domain, target.resource, &proofs)?;
+                if let Some(hdr) = kernel.directory_view(&handle)?.space() {
+                    found = Some(hdr.space());
+                }
+            }
+            Ok(())
+        })?;
+        Ok(found)
+    })?;
+
+    if space_found.is_some() || retained_meta {
+        flush_web_namespace(inner).await?;
+    }
+
+    let mut emitted_space = false;
+    inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(());
+        }
+        if retained_meta {
+            state.emit(ProductEvent::ResourceUpdated {
+                target,
+                version: None,
+            });
+        }
+        if let Some(space) = space_found {
+            state.pending_space_roots.remove(&domain);
+            state.pending_invitation_domains.remove(&domain);
+            if retained_meta {
+                state.emit(ProductEvent::SpaceChanged { space, domain });
+                emitted_space = true;
+            }
+        }
+        Ok(())
+    })?;
+    if emitted_space {
+        inner.reconcile_gossip_topics();
+    }
+    Ok(space_found.is_some())
 }
 
 fn needs_resource_seal_proofs<R: InstallationRepository, O: ObjectRepository>(
@@ -1690,9 +2666,7 @@ async fn ensure_resource_seal_proofs<
         };
         match progress {
             ResourceSealFetchProgress::NeedsNetwork(_) => {
-                fetch = inner
-                    .committed_transport(Some(epoch), fetch.exchange())
-                    .await?;
+                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
             }
             ResourceSealFetchProgress::Authenticated(_) => {}
             ResourceSealFetchProgress::Complete => break,
@@ -1737,9 +2711,7 @@ async fn ensure_resource_seal_proofs<
         else {
             return Ok(());
         };
-        let client = inner
-            .committed_transport(Some(epoch), opening.open())
-            .await?;
+        let client = inner.epoch_transport(epoch, opening.open()).await?;
         let Some(mut facts_fetch) = inner.with_state(|state| {
             if !state.sync_state.is_current_epoch(epoch) {
                 return Ok(None);
@@ -1768,9 +2740,7 @@ async fn ensure_resource_seal_proofs<
             };
             match progress {
                 MetadataFetchProgress::NeedsNetwork(_) => {
-                    facts_fetch = inner
-                        .committed_transport(Some(epoch), facts_fetch.exchange())
-                        .await?;
+                    facts_fetch = inner.epoch_transport(epoch, facts_fetch.exchange()).await?;
                 }
                 MetadataFetchProgress::Unavailable(_) => {
                     return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
@@ -1824,9 +2794,7 @@ async fn sync_inventory_metadata<
     else {
         return Ok(false);
     };
-    let client = inner
-        .committed_transport(Some(epoch), opening.open())
-        .await?;
+    let client = inner.epoch_transport(epoch, opening.open()).await?;
     let Some(mut fetch) = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
@@ -1859,9 +2827,7 @@ async fn sync_inventory_metadata<
         };
         match progress {
             MetadataFetchProgress::NeedsNetwork(_) => {
-                fetch = inner
-                    .committed_transport(Some(epoch), fetch.exchange())
-                    .await?;
+                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
             }
             MetadataFetchProgress::Retained(_) => {
                 retained_any = true;
@@ -1892,7 +2858,6 @@ async fn sync_inventory_metadata<
     if !applied {
         return Ok(false);
     }
-    flush_web_namespace(inner).await?;
     Ok(retained_any && inner.is_current_epoch(epoch))
 }
 
@@ -1928,7 +2893,7 @@ async fn is_local_body_complete<
     }) else {
         return Ok(false);
     };
-    let Ok(Some(mut check)) = with_web_object_prefetch(inner, |state| {
+    let Ok(Some(mut check)) = with_web_object_prefetch_unflushed(inner, |state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
@@ -1952,7 +2917,7 @@ async fn is_local_body_complete<
             });
             return Ok(false);
         }
-        match with_web_object_prefetch(inner, |state| {
+        match with_web_object_prefetch_unflushed(inner, |state| {
             if !state.sync_state.is_current_epoch(epoch) {
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
@@ -2029,9 +2994,7 @@ async fn sync_file_body<
     else {
         return Ok(false);
     };
-    let client = inner
-        .committed_transport(Some(epoch), opening.open())
-        .await?;
+    let client = inner.epoch_transport(epoch, opening.open()).await?;
     let Some(mut fetch) = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
@@ -2050,7 +3013,7 @@ async fn sync_file_body<
     };
 
     loop {
-        let progress = match with_web_object_prefetch(inner, |state| {
+        let progress = match with_web_object_prefetch_unflushed(inner, |state| {
             if !state.sync_state.is_current_epoch(epoch) {
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
@@ -2071,9 +3034,7 @@ async fn sync_file_body<
         };
         match progress {
             BodyFetchProgress::NeedsNetwork => {
-                fetch = inner
-                    .committed_transport(Some(epoch), fetch.exchange())
-                    .await?;
+                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
             }
             BodyFetchProgress::Complete => break,
             BodyFetchProgress::Retained(_)

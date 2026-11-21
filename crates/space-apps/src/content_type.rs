@@ -54,7 +54,7 @@ fn mime_from_extension(ext: &str) -> Option<&'static str> {
         ".webp" => Some("image/webp"),
         ".pdf" => Some("application/pdf"),
         ".zip" => Some("application/zip"),
-        ".noocrdt" => Some("application/vnd.noosalt.crdt+cbor"),
+        ".noocrdt" => Some("application/vnd.noosalt.crdt+loro"),
         _ => None,
     }
 }
@@ -67,6 +67,11 @@ fn is_valid_utf8_prefix(bytes: &[u8]) -> bool {
         Ok(_) => true,
         Err(err) => err.error_len().is_none() && bytes.len().saturating_sub(err.valid_up_to()) <= 3,
     }
+}
+
+/// Return whether `file_name` maps to an authoritative MIME type solely from its extension.
+pub fn has_known_extension(file_name: &str) -> bool {
+    mime_from_extension(&normalize_extension(file_name)).is_some()
 }
 
 /// Kernel-side authoritative content-type detection combining canonical extension
@@ -88,6 +93,8 @@ pub fn sniff_content_type(file_name: &str, prefix_bytes: &[u8]) -> ContentTypeIn
         "application/pdf"
     } else if sample.starts_with(b"PK\x03\x04") {
         "application/zip"
+    } else if sample.starts_with(b"loro") {
+        "application/vnd.noosalt.crdt+loro"
     } else if is_valid_utf8_prefix(sample) {
         "text/plain"
     } else {

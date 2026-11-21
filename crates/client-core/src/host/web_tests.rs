@@ -1096,3 +1096,213 @@ async fn live_blank_node_reopens_and_initializes_user_identity() {
     );
     close_node(node).await.unwrap();
 }
+
+#[wasm_bindgen_test]
+async fn encrypted_recovery_card_prep_inspect_and_init_on_web() {
+    let namespace = "client-encrypted-recovery-prep-v1";
+    let Some(lease) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&lease.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    lease.release().await.unwrap();
+
+    let discarded = prepare_encrypted_recovery_card(
+        "web-discard-pass-9".to_owned(),
+        Some("discard hint".to_owned()),
+    )
+    .await
+    .unwrap();
+    discard_prepared_recovery_card(discarded.preparation_id.clone());
+
+    let prepared = prepare_encrypted_recovery_card(
+        "web-strong-pass-9".to_owned(),
+        Some("blue notebook".to_owned()),
+    )
+    .await
+    .unwrap();
+    assert!(prepared.card_armor.starts_with("noosalt-recovery-v1:"));
+    let bin_preview = inspect_recovery_card(prepared.card_bytes.clone()).unwrap();
+    let armor_preview = inspect_recovery_card(prepared.card_armor.clone().into_bytes()).unwrap();
+    assert_eq!(bin_preview.user_hex, prepared.user_hex);
+    assert_eq!(armor_preview.user_hex, prepared.user_hex);
+    assert_eq!(bin_preview.hint.as_deref(), Some("blue notebook"));
+    assert_eq!(armor_preview.hint.as_deref(), Some("blue notebook"));
+
+    let encrypted =
+        EncryptedRecoveryCard::from_bytes_or_armor(prepared.card_armor.as_bytes()).unwrap();
+    match encrypted.open("wrong-pass") {
+        Err(err) => assert_eq!(err, identity_root::IdentityError::WrongRecoveryPassword),
+        Ok(_) => panic!("wrong password must fail"),
+    }
+    let opened = encrypted.open("web-strong-pass-9").unwrap();
+    assert_eq!(
+        hex::encode(opened.binding().user.as_bytes()),
+        prepared.user_hex
+    );
+
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        initialize_node_identity_from_prepared(node, discarded.preparation_id)
+            .await
+            .unwrap_err()
+            .code,
+        ClientErrorCode::NotFound
+    );
+    let initialized = initialize_node_identity_from_prepared(node, prepared.preparation_id)
+        .await
+        .unwrap();
+    assert_eq!(initialized.user_hex, prepared.user_hex);
+    close_node(node).await.unwrap();
+
+    let reopened = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        node_status(reopened).await.unwrap().user_hex.as_deref(),
+        Some(prepared.user_hex.as_str())
+    );
+    close_node(reopened).await.unwrap();
+}
+
+#[wasm_bindgen_test]
+async fn multi_account_workspace_isolation_duplicate_guard_and_purge_on_web() {
+    let Some(probe) = require_browser_lease("web-multi-acct-probe-v1").await else {
+        return;
+    };
+    probe.release().await.unwrap();
+    let root = "web-multi-acct-test-v1";
+    let ws = crate::accounts::open_accounts_workspace(root.to_owned(), None, None, false)
+        .await
+        .expect("open web multi-account workspace");
+    assert_eq!(ws.accounts.len(), 1);
+    assert_eq!(ws.preferences, crate::model::ClientPreferences::default());
+    crate::accounts::update_client_preferences(
+        root.to_owned(),
+        crate::model::ClientPreferences {
+            theme_mode: crate::model::ClientThemeMode::Dark,
+            locale: crate::model::ClientLocale::ZhCn,
+        },
+    )
+    .await
+    .expect("update client preferences on web");
+    let acct_a = ws.active_account_id.clone();
+    let node_a = ws.accounts[0].node_id.expect("web node_a");
+
+    let prep_a = prepare_encrypted_recovery_card("web-pass-alpha-123".to_owned(), None)
+        .await
+        .expect("prepare card A");
+    let card_a_bytes = prep_a.card_bytes.clone();
+    let init_a = initialize_node_identity_from_prepared(node_a, prep_a.preparation_id)
+        .await
+        .expect("init A on web");
+    let space_a = create_space(node_a, "Web Alpha".to_owned())
+        .await
+        .expect("create Web Alpha space");
+
+    let slot_b = crate::accounts::create_account_slot(
+        root.to_owned(),
+        None,
+        None,
+        false,
+        Some("Work Web".to_owned()),
+    )
+    .await
+    .expect("create web slot B");
+    let acct_b = slot_b.account_id.clone();
+    let node_b = slot_b.node_id.expect("web node_b");
+    assert_ne!(acct_b, acct_a);
+    let status_b = node_status(node_b).await.unwrap();
+    assert_eq!(status_b.lock_state, LockState::Unlocked);
+    assert_eq!(status_b.user_hex, None);
+    assert_eq!(
+        list_spaces(node_b).await.unwrap_err().code,
+        ClientErrorCode::PermissionDenied
+    );
+
+    let offer_a = create_pairing_offer(node_a)
+        .await
+        .expect("create pairing offer A");
+    let dup_pair = join_pairing(node_b, offer_a.bundle_hex).await.unwrap_err();
+    assert_eq!(dup_pair.code, ClientErrorCode::DuplicateAccount);
+
+    let assist_a = create_recovery_assist_bundle(node_a)
+        .await
+        .expect("create assist bundle A");
+    let dup_rec = recover_node_identity(
+        node_b,
+        card_a_bytes,
+        "web-pass-alpha-123".to_owned(),
+        assist_a,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(dup_rec.code, ClientErrorCode::DuplicateAccount);
+
+    let prep_b = prepare_encrypted_recovery_card("web-pass-beta-456".to_owned(), None)
+        .await
+        .expect("prepare card B");
+    let init_b = initialize_node_identity_from_prepared(node_b, prep_b.preparation_id)
+        .await
+        .expect("init B on web");
+    assert_ne!(init_b.user_hex, init_a.user_hex);
+
+    crate::accounts::set_active_account(root.to_owned(), acct_b.clone())
+        .await
+        .expect("set active B");
+    crate::accounts::close_accounts_workspace(root.to_owned())
+        .await
+        .expect("close web workspace");
+
+    let reopened = crate::accounts::open_accounts_workspace(root.to_owned(), None, None, false)
+        .await
+        .expect("reopen web workspace");
+    assert_eq!(reopened.active_account_id, acct_b);
+    assert_eq!(reopened.accounts.len(), 2);
+    let a_re = reopened
+        .accounts
+        .iter()
+        .find(|s| s.account_id == acct_a)
+        .unwrap();
+    let b_re = reopened
+        .accounts
+        .iter()
+        .find(|s| s.account_id == acct_b)
+        .unwrap();
+    assert_eq!(a_re.user_hex.as_deref(), Some(init_a.user_hex.as_str()));
+    assert_eq!(b_re.label.as_deref(), Some("Work Web"));
+    assert_eq!(list_spaces(a_re.node_id.unwrap()).await.unwrap().len(), 1);
+    assert_eq!(
+        list_spaces(a_re.node_id.unwrap()).await.unwrap()[0].name,
+        space_a.name
+    );
+    assert!(list_spaces(b_re.node_id.unwrap()).await.unwrap().is_empty());
+
+    let ws_after_b = crate::accounts::remove_account(root.to_owned(), acct_b, None, None, false)
+        .await
+        .expect("remove web B");
+    assert_eq!(ws_after_b.accounts.len(), 1);
+    assert_eq!(ws_after_b.active_account_id, acct_a);
+
+    let ws_after_a =
+        crate::accounts::remove_account(root.to_owned(), acct_a.clone(), None, None, false)
+            .await
+            .expect("remove last web account A");
+    assert_eq!(ws_after_a.accounts.len(), 1);
+    assert_ne!(ws_after_a.accounts[0].account_id, acct_a);
+    assert_eq!(ws_after_a.accounts[0].user_hex, None);
+    assert!(ws_after_a.accounts[0].node_id.is_some());
+    assert_eq!(
+        ws_after_a.preferences,
+        crate::model::ClientPreferences {
+            theme_mode: crate::model::ClientThemeMode::Dark,
+            locale: crate::model::ClientLocale::ZhCn,
+        }
+    );
+
+    crate::accounts::close_accounts_workspace(root.to_owned())
+        .await
+        .expect("close web workspace final");
+}

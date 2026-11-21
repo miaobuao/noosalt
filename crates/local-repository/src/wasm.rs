@@ -32,6 +32,10 @@ const STORE_OBJECTS: &str = "objects";
 const ALL_STORES: [&str; 3] = [STORE_META, STORE_RECORDS, STORE_OBJECTS];
 const MAX_OBJECT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const WRITER_LOCK_PREFIX: &str = "noosalt-writer-v1:";
+const REGISTRY_DB_PREFIX: &str = "noosalt-accounts-v1:";
+const REGISTRY_LOCK_PREFIX: &str = "noosalt-accounts-lock-v1:";
+const REGISTRY_STORE: &str = "registry";
+const REGISTRY_KEY: &str = "accounts-v1";
 
 const META_INSTALLATION: &str = "installation";
 const META_BOOTSTRAP_INTENT: &str = "bootstrap.intent";
@@ -61,7 +65,9 @@ struct SharedNamespaceState {
     records: BTreeMap<String, (RecordRevision, EncryptedLocalRecordV1)>,
     object_ids: BTreeSet<String>,
     object_cache: BTreeMap<String, Vec<u8>>,
-    object_lru: VecDeque<String>,
+    lru_seq: BTreeMap<u64, String>,
+    key_seq: BTreeMap<String, u64>,
+    next_seq: u64,
     object_cache_bytes: usize,
     pinned_objects: BTreeSet<String>,
     unflushed_objects: BTreeSet<String>,
@@ -120,20 +126,31 @@ impl SharedNamespaceState {
     }
 
     fn cache_touch(&mut self, key: &str) {
-        if let Some(pos) = self.object_lru.iter().position(|existing| existing == key) {
-            let item = self.object_lru.remove(pos).unwrap();
-            self.object_lru.push_back(item);
+        if let Some(old_seq) = self.key_seq.get_mut(key) {
+            let prev = *old_seq;
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            *old_seq = seq;
+            if let Some(existing_key) = self.lru_seq.remove(&prev) {
+                self.lru_seq.insert(seq, existing_key);
+            } else {
+                self.lru_seq.insert(seq, key.to_owned());
+            }
         }
     }
 
     fn cache_insert_with_budget(&mut self, key: String, bytes: Vec<u8>, budget: usize) {
-        if let Some(old) = self.object_cache.insert(key.clone(), bytes.clone()) {
+        let new_len = bytes.len();
+        if let Some(old) = self.object_cache.insert(key.clone(), bytes) {
             self.object_cache_bytes = self.object_cache_bytes.saturating_sub(old.len());
             self.cache_touch(&key);
         } else {
-            self.object_lru.push_back(key);
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.key_seq.insert(key.clone(), seq);
+            self.lru_seq.insert(seq, key);
         }
-        self.object_cache_bytes = self.object_cache_bytes.saturating_add(bytes.len());
+        self.object_cache_bytes = self.object_cache_bytes.saturating_add(new_len);
         self.evict_to_budget(budget);
     }
 
@@ -142,19 +159,23 @@ impl SharedNamespaceState {
     }
 
     fn evict_to_budget(&mut self, budget: usize) {
-        let len = self.object_lru.len();
+        let len = self.lru_seq.len();
         let mut scanned = 0;
         while self.object_cache_bytes > budget && scanned < len {
-            let Some(candidate) = self.object_lru.pop_front() else {
+            let Some((_, candidate)) = self.lru_seq.pop_first() else {
                 break;
             };
             scanned += 1;
             if self.pinned_objects.contains(&candidate)
                 || self.unflushed_objects.contains(&candidate)
             {
-                self.object_lru.push_back(candidate);
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.key_seq.insert(candidate.clone(), seq);
+                self.lru_seq.insert(seq, candidate);
                 continue;
             }
+            self.key_seq.remove(&candidate);
             if let Some(removed) = self.object_cache.remove(&candidate) {
                 self.object_cache_bytes = self.object_cache_bytes.saturating_sub(removed.len());
             }
@@ -165,8 +186,8 @@ impl SharedNamespaceState {
         if let Some(removed) = self.object_cache.remove(key) {
             self.object_cache_bytes = self.object_cache_bytes.saturating_sub(removed.len());
         }
-        if let Some(pos) = self.object_lru.iter().position(|existing| existing == key) {
-            self.object_lru.remove(pos);
+        if let Some(seq) = self.key_seq.remove(key) {
+            self.lru_seq.remove(&seq);
         }
         self.pinned_objects.remove(key);
         self.unflushed_objects.remove(key);
@@ -174,7 +195,8 @@ impl SharedNamespaceState {
 
     fn cache_clear(&mut self) {
         self.object_cache.clear();
-        self.object_lru.clear();
+        self.lru_seq.clear();
+        self.key_seq.clear();
         self.object_cache_bytes = 0;
         self.pinned_objects.clear();
         self.unflushed_objects.clear();
@@ -269,8 +291,9 @@ impl Drop for NamespaceLock {
     }
 }
 
-async fn request_exclusive_lock_if_available(
+async fn request_exclusive_lock(
     lock_name: &str,
+    if_available: bool,
 ) -> Result<NamespaceLock, RepositoryError> {
     let locks = navigator_locks()?;
     let request_fn = Reflect::get(&locks, &JsValue::from_str("request"))
@@ -284,12 +307,14 @@ async fn request_exclusive_lock_if_available(
         &JsValue::from_str("exclusive"),
     )
     .map_err(|_| RepositoryError::Unavailable)?;
-    Reflect::set(
-        &options,
-        &JsValue::from_str("ifAvailable"),
-        &JsValue::from_bool(true),
-    )
-    .map_err(|_| RepositoryError::Unavailable)?;
+    if if_available {
+        Reflect::set(
+            &options,
+            &JsValue::from_str("ifAvailable"),
+            &JsValue::from_bool(true),
+        )
+        .map_err(|_| RepositoryError::Unavailable)?;
+    }
 
     let (slot, fut) = oneshot_pair::<Function>();
     let cb_slot = Arc::clone(&slot);
@@ -337,6 +362,12 @@ async fn request_exclusive_lock_if_available(
         request: lock_promise,
         _on_reject: Some(on_reject),
     })
+}
+
+async fn request_exclusive_lock_if_available(
+    lock_name: &str,
+) -> Result<NamespaceLock, RepositoryError> {
+    request_exclusive_lock(lock_name, true).await
 }
 
 fn ensure_namespace_lock(namespace: &str) -> Result<(), RepositoryError> {
@@ -873,22 +904,23 @@ fn resolve_oneshot<T>(slot: &Arc<Mutex<OneshotState<T>>>, value: Result<T, Repos
     }
 }
 
-async fn open_idb(namespace: &str) -> Result<IdbDatabase, RepositoryError> {
-    if let Some(existing) = IDB_HANDLES.with(|map| map.borrow().get(namespace).cloned()) {
-        return Ok(existing);
-    }
+async fn open_idb_with_stores(
+    name: &str,
+    stores: &[&'static str],
+) -> Result<IdbDatabase, RepositoryError> {
     let factory = indexed_db_factory()?;
     let request: IdbOpenDbRequest = factory
-        .open_with_u32(&db_name(namespace), 1)
+        .open_with_u32(name, 1)
         .map_err(|_| RepositoryError::Unavailable)?;
 
     let req_upgrade = request.clone();
+    let stores_owned: Vec<&'static str> = stores.to_vec();
     let on_upgrade = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
         if let Ok(res) = req_upgrade.result()
             && let Ok(db) = res.dyn_into::<IdbDatabase>()
         {
             let existing = db.object_store_names();
-            for store_name in ALL_STORES {
+            for store_name in &stores_owned {
                 if !existing.contains(store_name) {
                     let _ = db.create_object_store(store_name);
                 }
@@ -924,11 +956,42 @@ async fn open_idb(namespace: &str) -> Result<IdbDatabase, RepositoryError> {
     drop(on_upgrade);
     drop(on_success);
     drop(on_error);
+    Ok(db)
+}
 
+async fn open_idb(namespace: &str) -> Result<IdbDatabase, RepositoryError> {
+    if let Some(existing) = IDB_HANDLES.with(|map| map.borrow().get(namespace).cloned()) {
+        return Ok(existing);
+    }
+    let db = open_idb_with_stores(&db_name(namespace), &ALL_STORES).await?;
     IDB_HANDLES.with(|map| {
         map.borrow_mut().insert(namespace.to_owned(), db.clone());
     });
     Ok(db)
+}
+
+async fn delete_idb_by_name(name: &str) -> Result<(), RepositoryError> {
+    let factory = indexed_db_factory()?;
+    let request: IdbOpenDbRequest = factory
+        .delete_database(name)
+        .map_err(|_| RepositoryError::Unavailable)?;
+    let (slot, fut) = oneshot_pair::<()>();
+    let slot_ok = Arc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        resolve_oneshot(&slot_ok, Ok(()));
+    });
+    let slot_err = Arc::clone(&slot);
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        resolve_oneshot(&slot_err, Err(RepositoryError::OutcomeUnknown));
+    });
+    request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    let res = fut.await;
+    request.set_onsuccess(None);
+    request.set_onerror(None);
+    drop(on_success);
+    drop(on_error);
+    res
 }
 
 async fn await_request(request: IdbRequest) -> Result<JsValue, RepositoryError> {
@@ -995,7 +1058,10 @@ fn observe_transaction(tx: IdbTransaction) -> (ObservedTransaction, OneshotRecei
     )
 }
 
-fn strict_write_transaction(db: &IdbDatabase) -> Result<(IdbTransaction, bool), JsValue> {
+fn strict_write_transaction_for(
+    db: &IdbDatabase,
+    stores: &Array,
+) -> Result<(IdbTransaction, bool), JsValue> {
     // web-sys gates the options overload behind an unstable build flag.
     let transaction =
         Reflect::get(db, &JsValue::from_str("transaction"))?.dyn_into::<Function>()?;
@@ -1006,12 +1072,7 @@ fn strict_write_transaction(db: &IdbDatabase) -> Result<(IdbTransaction, bool), 
         &JsValue::from_str("strict"),
     )?;
     let tx = transaction
-        .call3(
-            db,
-            &store_names_array(),
-            &JsValue::from_str("readwrite"),
-            &options,
-        )?
+        .call3(db, stores, &JsValue::from_str("readwrite"), &options)?
         .dyn_into::<IdbTransaction>()?;
     let strict = Reflect::get(&tx, &JsValue::from_str("durability"))
         .ok()
@@ -1027,12 +1088,14 @@ struct TransactionCancellation {
     transaction: Option<IdbTransaction>,
 }
 
-async fn write_transaction(
+async fn write_transaction_for(
     db: &IdbDatabase,
+    stores: &Array,
     submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
     cancellation: Rc<RefCell<TransactionCancellation>>,
 ) -> Result<(), RepositoryError> {
-    let (tx, strict) = strict_write_transaction(db).map_err(|_| RepositoryError::OutcomeUnknown)?;
+    let (tx, strict) =
+        strict_write_transaction_for(db, stores).map_err(|_| RepositoryError::OutcomeUnknown)?;
     let (mut transaction, terminal) = observe_transaction(tx);
     let cancelled = {
         let mut control = cancellation.borrow_mut();
@@ -1054,6 +1117,14 @@ async fn write_transaction(
     } else {
         result
     }
+}
+
+async fn write_transaction(
+    db: &IdbDatabase,
+    submit: impl FnOnce(&IdbTransaction) -> Result<(), JsValue>,
+    cancellation: Rc<RefCell<TransactionCancellation>>,
+) -> Result<(), RepositoryError> {
+    write_transaction_for(db, &store_names_array(), submit, cancellation).await
 }
 
 fn read_uint8_vec(val: &JsValue) -> Result<Vec<u8>, RepositoryError> {
@@ -2051,6 +2122,170 @@ async fn reset_owned_blank_namespace(
     Ok(())
 }
 
+/// Permanently deletes all IndexedDB data for a namespace owned by `lease`,
+/// closes its database handle, releases the exclusive Web Lock, and removes the
+/// cached namespace state.
+pub async fn destroy_namespace(lease: NamespaceLease) -> Result<(), RepositoryError> {
+    let namespace = lease.namespace().to_owned();
+    let _closing = lease.begin_close()?;
+    lease.wait_for_operations().await?;
+    let destroy_res = async {
+        let db = open_idb(&namespace).await?;
+        let cancellation = Rc::new(RefCell::new(TransactionCancellation::default()));
+        write_transaction(
+            &db,
+            |tx| {
+                for store_name in ALL_STORES {
+                    tx.object_store(store_name)?.clear()?;
+                }
+                Ok(())
+            },
+            cancellation,
+        )
+        .await?;
+        db.close();
+        IDB_HANDLES.with(|map| {
+            map.borrow_mut().remove(&namespace);
+        });
+        delete_idb_by_name(&db_name(&namespace)).await
+    }
+    .await;
+    let release_res = lease.release().await;
+    if destroy_res.is_ok()
+        && release_res.is_ok()
+        && let Ok(mut guard) = namespaces_map().lock()
+    {
+        guard.remove(&namespace);
+    }
+    destroy_res?;
+    release_res
+}
+
+fn registry_db_name(root: &str) -> String {
+    format!("{REGISTRY_DB_PREFIX}{root}")
+}
+
+fn registry_lock_name(root: &str) -> String {
+    format!("{REGISTRY_LOCK_PREFIX}{root}")
+}
+
+fn registry_stores_array() -> Array {
+    let names = Array::new();
+    names.push(&JsValue::from_str(REGISTRY_STORE));
+    names
+}
+
+async fn read_registry_bytes(db: &IdbDatabase) -> Result<Option<Vec<u8>>, RepositoryError> {
+    let tx = db
+        .transaction_with_str_sequence_and_mode(
+            &registry_stores_array(),
+            IdbTransactionMode::Readonly,
+        )
+        .map_err(|_| RepositoryError::Unavailable)?;
+    let (mut transaction, terminal) = observe_transaction(tx);
+    let read_res = async {
+        let store = transaction
+            .tx
+            .object_store(REGISTRY_STORE)
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let req = store
+            .get(&JsValue::from_str(REGISTRY_KEY))
+            .map_err(|_| RepositoryError::Unavailable)?;
+        let val = await_request(req).await?;
+        if val.is_undefined() || val.is_null() {
+            Ok(None)
+        } else {
+            read_uint8_vec(&val).map(Some)
+        }
+    }
+    .await;
+    if read_res.is_err() {
+        let _ = transaction.tx.abort();
+    }
+    let end = terminal.await;
+    transaction.finished = true;
+    let out = read_res?;
+    end?;
+    Ok(out)
+}
+
+#[derive(Debug)]
+pub enum WebRegistryUpdateError<E> {
+    Storage(RepositoryError),
+    Inner(E),
+}
+
+pub async fn read_web_registry(root: &str) -> Result<Option<Vec<u8>>, RepositoryError> {
+    let lock = request_exclusive_lock(&registry_lock_name(root), false).await?;
+    let db_res = open_idb_with_stores(&registry_db_name(root), &[REGISTRY_STORE]).await;
+    let read_res = match db_res {
+        Ok(db) => {
+            let out = read_registry_bytes(&db).await;
+            db.close();
+            out
+        }
+        Err(err) => Err(err),
+    };
+    let release_res = lock.release().await;
+    let out = read_res?;
+    release_res?;
+    Ok(out)
+}
+
+pub async fn update_web_registry<T, E, F>(
+    root: &str,
+    update: F,
+) -> Result<T, WebRegistryUpdateError<E>>
+where
+    F: FnOnce(Option<Vec<u8>>) -> Result<(Option<Vec<u8>>, T), E>,
+{
+    let lock = request_exclusive_lock(&registry_lock_name(root), false)
+        .await
+        .map_err(WebRegistryUpdateError::Storage)?;
+    let db_res = open_idb_with_stores(&registry_db_name(root), &[REGISTRY_STORE])
+        .await
+        .map_err(WebRegistryUpdateError::Storage);
+    let op_res = match db_res {
+        Ok(db) => {
+            let outcome = async {
+                let current = read_registry_bytes(&db)
+                    .await
+                    .map_err(WebRegistryUpdateError::Storage)?;
+                let (next_bytes, value) = update(current).map_err(WebRegistryUpdateError::Inner)?;
+                if let Some(bytes) = next_bytes {
+                    let cancellation = Rc::new(RefCell::new(TransactionCancellation::default()));
+                    write_transaction_for(
+                        &db,
+                        &registry_stores_array(),
+                        |tx| {
+                            let arr = Uint8Array::from(bytes.as_slice());
+                            tx.object_store(REGISTRY_STORE)?
+                                .put_with_key(arr.as_ref(), &JsValue::from_str(REGISTRY_KEY))?;
+                            Ok(())
+                        },
+                        cancellation,
+                    )
+                    .await
+                    .map_err(WebRegistryUpdateError::Storage)?;
+                }
+                Ok(value)
+            }
+            .await;
+            db.close();
+            outcome
+        }
+        Err(err) => Err(err),
+    };
+    let release_res = lock.release().await;
+    let value = op_res?;
+    release_res.map_err(WebRegistryUpdateError::Storage)?;
+    Ok(value)
+}
+
+pub fn now_epoch_ms() -> u64 {
+    js_sys::Date::now().max(0.0) as u64
+}
+
 pub fn get_meta(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, RepositoryError> {
     let state = shared_state(namespace)?;
     let guard = state.lock().map_err(|_| RepositoryError::Unavailable)?;
@@ -2717,15 +2952,12 @@ impl ObjectRepository for WebObjectRepository {
     }
 
     fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
-        let _ = self.read(id)?;
         let id_hex = hex::encode(id.as_bytes());
         let mut guard = self
             .state
             .lock()
             .map_err(|_| RepositoryError::Unavailable)?;
-        if guard.recovery_required {
-            return Err(RepositoryError::OutcomeUnknown);
-        }
+        guard.ensure_usable()?;
         if guard.object_ids.remove(&id_hex) {
             guard.cache_remove(&id_hex);
             guard.cache_misses.remove(&id);
@@ -3914,5 +4146,135 @@ mod tests {
         assert_eq!(reopened2.read(oid).unwrap(), Some(obj));
         drop(reopened2);
         lease.release().await.unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn destroy_namespace_and_web_registry_roundtrip() {
+        if !has_storage() {
+            return;
+        }
+        let root = "wasm-account-registry-root-v1";
+        let _ = delete_idb_by_name(&registry_db_name(root)).await;
+        assert_eq!(read_web_registry(root).await.unwrap(), None);
+
+        let val = update_web_registry::<_, (), _>(root, |existing| {
+            assert!(existing.is_none());
+            Ok((Some(b"registry-bytes-1".to_vec()), 42_u32))
+        })
+        .await
+        .unwrap();
+        assert_eq!(val, 42);
+        assert_eq!(
+            read_web_registry(root).await.unwrap(),
+            Some(b"registry-bytes-1".to_vec())
+        );
+
+        let err = update_web_registry::<(), &str, _>(root, |existing| {
+            assert_eq!(existing.as_deref(), Some(b"registry-bytes-1".as_slice()));
+            Err("aborted")
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, WebRegistryUpdateError::Inner("aborted")));
+        assert_eq!(
+            read_web_registry(root).await.unwrap(),
+            Some(b"registry-bytes-1".to_vec())
+        );
+
+        let ns = "wasm-destroy-namespace-v1";
+        clear_cached_state_for_test(ns).await;
+        let lease = open_namespace(ns).await.unwrap();
+        put_meta(ns, "endpoint.key", &[7; 32]).unwrap();
+        flush_namespace(ns).await.unwrap();
+        destroy_namespace(lease).await.unwrap();
+
+        let reopened = open_namespace(ns).await.unwrap();
+        assert!(is_empty_for_initialization(&reopened.access()).unwrap());
+        destroy_namespace(reopened).await.unwrap();
+        delete_idb_by_name(&registry_db_name(root)).await.unwrap();
+    }
+
+    #[wasm_bindgen_test]
+    async fn web_object_remove_handles_evicted_and_missing_objects_without_prefetch() {
+        let ns = "wasm-repo-remove-evicted-v1";
+        clear_cached_state_for_test(ns).await;
+
+        let state = shared_state(ns).unwrap();
+        let store = LocalStoreId::from_bytes([0x44; 32]);
+        let evicted_id = ObjectId::from_bytes([0xaa; 32]);
+        let evicted_hex = hex::encode(evicted_id.as_bytes());
+        let missing_id = ObjectId::from_bytes([0xbb; 32]);
+
+        {
+            let mut guard = state.lock().unwrap();
+            guard.recovery_required = false;
+            guard.open_object_writer = true;
+            guard.object_ids.insert(evicted_hex.clone());
+            guard.cache_misses.insert(evicted_id);
+        }
+
+        let mut repo = WebObjectRepository {
+            namespace: ns.to_owned(),
+            store,
+            state: state.clone(),
+        };
+
+        // Evicted object present in object_ids but absent from object_cache must be removable
+        // without prefetching into RAM.
+        repo.remove(evicted_id).unwrap();
+        {
+            let guard = state.lock().unwrap();
+            assert!(!guard.object_ids.contains(&evicted_hex));
+            assert!(!guard.cache_misses.contains(&evicted_id));
+            assert!(guard.pending.iter().any(|m| matches!(
+                m,
+                WebMutation::Delete {
+                    store: STORE_OBJECTS,
+                    key,
+                } if key == &evicted_hex
+            )));
+        }
+
+        // Removing an already-absent object is an idempotent no-op.
+        let pending_before = state.lock().unwrap().pending.len();
+        repo.remove(missing_id).unwrap();
+        assert_eq!(state.lock().unwrap().pending.len(), pending_before);
+
+        // Removing while recovery_required is set fails closed with OutcomeUnknown.
+        state.lock().unwrap().recovery_required = true;
+        assert_eq!(
+            repo.remove(missing_id),
+            Err(RepositoryError::OutcomeUnknown)
+        );
+    }
+
+    #[wasm_bindgen_test]
+    fn generation_stamped_lru_eviction_order_and_removal() {
+        let mut st = SharedNamespaceState::default();
+        st.cache_insert_with_budget("a".to_owned(), vec![1; 30], 90);
+        st.cache_insert_with_budget("b".to_owned(), vec![2; 30], 90);
+        st.cache_insert_with_budget("c".to_owned(), vec![3; 30], 90);
+        assert_eq!(st.object_cache.len(), 3);
+        assert_eq!(st.lru_seq.len(), 3);
+        assert_eq!(st.key_seq.len(), 3);
+
+        // Touching "a" makes "b" the oldest unpinned entry.
+        st.cache_touch("a");
+        st.cache_insert_with_budget("d".to_owned(), vec![4; 30], 90);
+        assert!(st.object_cache.contains_key("a"));
+        assert!(!st.object_cache.contains_key("b"));
+        assert!(st.object_cache.contains_key("c"));
+        assert!(st.object_cache.contains_key("d"));
+        assert_eq!(st.lru_seq.len(), 3);
+        assert_eq!(st.key_seq.len(), 3);
+        assert_eq!(st.object_cache_bytes, 90);
+
+        // Removing "c" drops it from cache and both LRU maps cleanly.
+        st.cache_remove("c");
+        assert!(!st.object_cache.contains_key("c"));
+        assert!(!st.key_seq.contains_key("c"));
+        assert_eq!(st.lru_seq.len(), 2);
+        assert_eq!(st.key_seq.len(), 2);
+        assert_eq!(st.object_cache_bytes, 60);
     }
 }

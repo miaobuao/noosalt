@@ -1,0 +1,48 @@
+import {
+  PKG_APP_STORE,
+  PKG_FILES,
+  PKG_MEMBERS,
+  PKG_TERMINAL,
+  PKG_TEXT_EDITOR,
+} from "@noosalt/sdk";
+
+export const desktopEn = {
+  systemGroup: "System",
+  installedGroup: "Installed",
+  openWindowsGroup: "Open Windows",
+  allApps: "Apps",
+  none: "No custom apps installed",
+  refresh: "Refresh apps",
+  emptyStage: "Choose an app to get started.",
+  welcomeTitle: "Space Desktop",
+  welcomeHint: "Launch an app from the taskbar or App Drawer below to start.",
+  openDrawer: "All Apps",
+  searchAppsPlaceholder: "Search apps & windows...",
+  noMatchingApps: "No matching apps",
+  pinApp: "Pin to taskbar",
+  unpinApp: "Unpin from taskbar",
+  grantDir: "Grant Folder",
+  folderAccess: "Folder Access",
+  installedBadge: "Space App",
+  newWindow: "New Window",
+  windowsCount: (n: number) => (n === 1 ? "1 window" : `${n} windows`),
+  closeWin: "Close",
+  minimizeWin: "Minimize",
+  maximizeWin: "Focus Full Stage",
+  restoreWin: "Restore Window",
+  layoutSingle: "Focus View",
+  layoutSplit: "Split View",
+  layoutFloat: "Floating Windows",
+  splitNeedTwo: "Open another app to fill both sides",
+  appNames: {
+    [PKG_FILES]: "Files",
+    [PKG_TEXT_EDITOR]: "Text Editor",
+    [PKG_TERMINAL]: "Terminal",
+    [PKG_MEMBERS]: "Members",
+    [PKG_APP_STORE]: "App Store",
+  } as Record<string, string>,
+  permOne: "1 folder",
+  permMany: (n: number) => `${n} folders`,
+};
+
+export type DesktopDict = typeof desktopEn;

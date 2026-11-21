@@ -6,10 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes.workspace = true
+chacha20poly1305.workspace = true
 futures-util.workspace = true
 crdt-doc.workspace = true
 device-session.workspace = true
+hkdf.workspace = true
 iroh.workspace = true
+iroh-gossip.workspace = true
 local-repository.workspace = true
 n0-future.workspace = true
 replica-kernel.workspace = true
@@ -18,7 +22,9 @@ identity-root.workspace = true
 peer-transport.workspace = true
 peer-workflows.workspace = true
 protocol-types.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["sync", "macros"] }
+zeroize.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 getrandom.workspace = true
@@ -26,13 +32,13 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time",
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
+js-sys.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 platform-keyhost.workspace = true
 local-repository.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-js-sys.workspace = true
 wasm-bindgen.workspace = true
 wasm-bindgen-test.workspace = true
 web-sys.workspace = true

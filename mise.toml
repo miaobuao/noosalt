@@ -1,9 +1,11 @@
 [tools]
 rust = "1.99.1"
 node = "24.21.0"
+pnpm = "12.15.0"
 "npm:wrangler" = "4.160.0"
 flutter = "3.47.9"
 java = "temurin-21.0.13+9.0.LTS"
+"aqua:WebAssembly/binaryen" = "133"
 "http:tlaplus" = { version = "1.7.4", url = "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar", checksum = "sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88", format = "raw", bin = "tla2tools.jar" }
 "cargo:wasm-bindgen-cli" = "0.2.130"
 "cargo:cargo-nextest" = "0.9.151"
@@ -16,24 +18,48 @@ java = "temurin-21.0.13+9.0.LTS"
 description = "Generate all platform icons from apps/gui/assets/brand/logo.svg"
 run = "node apps/gui/tool/generate_icons.mjs"
 
+[tasks.build-sys-apps]
+description = "Typecheck and build embedded system applications with SolidJS and Vite 8 (Rolldown)"
+run = [
+  "pnpm --dir crates/sys-apps/frontend install --frozen-lockfile --trust-lockfile",
+  "pnpm --dir crates/sys-apps/frontend run typecheck",
+  "pnpm --dir crates/sys-apps/frontend run build",
+]
+
 [tasks.test]
 description = "Run native workspace tests and doctests"
+depends = ["build-sys-apps"]
 run = [
   "cargo nextest run --workspace --locked",
   "cargo test --workspace --doc --locked",
 ]
 
+[tasks.check-frontend]
+description = "Typecheck and test embedded sys-apps micro frontends and SDK"
+run = [
+  "pnpm --dir crates/sys-apps/frontend run typecheck",
+  "pnpm --dir crates/sys-apps/frontend run test",
+]
+
+[tasks.check-ui]
+description = "Analyze and test Flutter client GUI"
+run = "bash -lc 'cd apps/gui && flutter analyze --no-pub && flutter test'"
+
 [tasks.check]
 description = "Check protocol contracts, identity rules and bounded kernel models"
+depends = ["build-sys-apps"]
 run = [
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "mise run test",
   "mise run check-formal",
+  "mise run check-frontend",
+  "mise run check-ui",
 ]
 
 [tasks.check-wasm]
 description = "Check and execute shared rule vectors on WebAssembly"
+depends = ["build-sys-apps"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
   "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
@@ -69,10 +95,12 @@ run = "flutter_rust_bridge_codegen generate --no-deps-check --config-file crates
 
 [tasks.build-web]
 description = "Build WASM FRB bridge and Flutter Web bundle"
+depends = ["build-sys-apps"]
 run = [
   "mise run gen-icons",
-  "cargo build -p gui-bridge --target wasm32-unknown-unknown --release --locked",
-  "bash -lc 'WASM_OUT=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")/wasm32-unknown-unknown/release/gui_bridge.wasm\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$WASM_OUT\"'",
+  "cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --locked",
+  "cargo build -p space-shell-wasm --target wasm32-unknown-unknown --profile wasm-release --locked",
+  "bash -lc 'TARGET_DIR=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/gui_bridge.wasm\" && wasm-bindgen --target web --no-typescript --out-dir apps/gui/web/pkg --out-name space_shell_wasm \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/space_shell_wasm.wasm\" && if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && mv apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm && mv apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm; fi'",
   "bash -lc 'cd apps/gui && flutter build web --no-web-resources-cdn'",
 ]
 

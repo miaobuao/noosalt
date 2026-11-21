@@ -68,8 +68,8 @@ pub use import::{
 };
 pub use intent::FileWriteIntent;
 pub use invitation::{
-    ClaimerInvitationPhase, ClaimerInvitationStatus, InviterInvitationPhase,
-    InviterInvitationStatus,
+    ClaimerInvitationPhase, ClaimerInvitationRecord, ClaimerInvitationStatus, DomainGrantSummary,
+    InviterInvitationPhase, InviterInvitationStatus,
 };
 pub use keyhost::{
     KeyHostError, KeyHostInteraction, ProtectedStoreKey, StoreKeyHost, StoreKeyProtection,
@@ -83,7 +83,7 @@ pub use pairing::{
     EnrolleePairingStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
-pub use product::{Host, HostStatus, ProductError};
+pub use product::{DeviceSummary, Host, HostStatus, ProductError};
 pub use protection::{
     CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,
     CustodyTaskKey, CustodyTaskKind, FileProtectionPhase, FileProtectionStatus, PendingCustodyTask,

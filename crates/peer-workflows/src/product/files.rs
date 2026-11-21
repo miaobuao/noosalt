@@ -52,6 +52,8 @@ pub struct FileHistoryEntry {
     pub adopted_from: Option<FactId>,
 }
 
+pub type BatchFileMetaEntry = (ResourceRef, Option<(u64, FileVersionId)>);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FileHistoryListing {
     pub target: ResourceRef,
@@ -503,6 +505,79 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    pub fn batch_file_current_meta(
+        &mut self,
+        targets: &[ResourceRef],
+    ) -> Result<Vec<BatchFileMetaEntry>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let mut out = Vec::with_capacity(targets.len());
+            for &target in targets {
+                let proofs = match session.cached_resource_seal_proofs(target) {
+                    Ok(p) => p,
+                    Err(
+                        IntentError::Retention(
+                            replica_kernel::retention::RetentionError::MissingObject(_),
+                        )
+                        | IntentError::MissingWorkObject
+                        | IntentError::MissingFileObject(_),
+                    ) => {
+                        out.push((target, None));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let kernel = session.kernel()?;
+                let handle = match kernel.open_read(caller, target.domain, target.resource, &proofs)
+                {
+                    Ok(h) => h,
+                    Err(
+                        RuleError::MissingResource(_)
+                        | RuleError::MissingFact(_)
+                        | RuleError::MissingControl(_)
+                        | RuleError::WaitingKeys
+                        | RuleError::WaitingSeal,
+                    ) => {
+                        out.push((target, None));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let history = match kernel.file_history(&handle) {
+                    Ok(h) => h,
+                    Err(
+                        RuleError::MissingResource(_)
+                        | RuleError::MissingFact(_)
+                        | RuleError::WrongResourceKind,
+                    ) => {
+                        out.push((target, None));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let Some(current) = history.current() else {
+                    out.push((target, None));
+                    continue;
+                };
+                let fact = match kernel.read_fact(&handle, current) {
+                    Ok(f) => f,
+                    Err(RuleError::MissingFact(_)) => {
+                        out.push((target, None));
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                let meta = match &fact.body().metadata {
+                    ResourceMetadata::File(file) => {
+                        Some((file.content.length(), FileVersionId::from_fact_id(current)))
+                    }
+                    _ => None,
+                };
+                out.push((target, meta));
+            }
+            Ok(out)
+        })
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub fn share_file_isolated(
         &mut self,
@@ -693,8 +768,8 @@ fn share_file_isolated_inner<R: Repository>(
                 .ok_or(IntentError::InvalidOperation)?;
             if let Ok(authority) = session.kernel()?.authority(new_domain)
                 && authority
-                    .member_roles()
-                    .is_ok_and(|members| members.get(&user).copied() == Some(role))
+                    .member_role(user)
+                    .is_ok_and(|existing| existing == Some(role))
             {
                 continue;
             }

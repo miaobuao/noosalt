@@ -1,0 +1,12 @@
+{
+  "name": "@noosalt/app-members",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noosalt/sdk": "workspace:*",
+    "@noosalt/sdk-solid": "workspace:*",
+    "@noosalt/ui": "workspace:*",
+    "solid-js": "1.9.20"
+  }
+}

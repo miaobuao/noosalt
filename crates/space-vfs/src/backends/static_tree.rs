@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use net_transport::ScopedFuture;
+use crate::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
 
-use crate::{VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+static NEXT_STATIC_TREE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Immutable read-only VFS backend serving an externally injected tree of
 /// static byte slices (such as embedded system assets mounted at `/sys`).
 pub struct StaticTreeBackend {
+    instance_id: u64,
     files: BTreeMap<VfsPath, &'static [u8]>,
     dirs: BTreeSet<VfsPath>,
 }
@@ -26,7 +28,16 @@ impl StaticTreeBackend {
             }
             files.insert(path, *content);
         }
-        Ok(Self { files, dirs })
+        Ok(Self {
+            instance_id: NEXT_STATIC_TREE_ID.fetch_add(1, Ordering::Relaxed),
+            files,
+            dirs,
+        })
+    }
+
+    /// Unique monotonic identifier for this immutable static tree instance.
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Look up a static asset by `/sys/...` or tree-relative `/...` path.

@@ -1,7 +1,14 @@
+import 'dart:async' show unawaited;
+import 'dart:convert' show utf8;
+import 'dart:typed_data';
+
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show TextInput;
 
 import '../../../l10n/app_localizations.dart';
 import '../../rust/api/dto.dart';
+import '../../state/account_session.dart';
 import '../../state/workspace_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/workspace_primitives.dart';
@@ -22,40 +29,202 @@ class OnboardingView extends StatefulWidget {
 class _OnboardingViewState extends State<OnboardingView>
     with SingleTickerProviderStateMixin {
   late final TabController _tabController =
-      TabController(length: 2, vsync: this);
+      TabController(length: 3, vsync: this);
   final TextEditingController _bundleController = TextEditingController();
+  final TextEditingController _recoveryArmorController =
+      TextEditingController();
+  final TextEditingController _recoveryPasswordController =
+      TextEditingController();
+  final TextEditingController _recoveryAssistController =
+      TextEditingController();
+
   bool _hasBundleInput = false;
+  String? _pairingPreviewUserHex;
+  Uint8List? _pickedCardBytes;
+  String? _pickedCardName;
+  bool _ignoreArmorChange = false;
+  bool _obscureRecoveryPassword = true;
+  RecoveryCardPreviewDto? _cardPreview;
+  ClientErrorCodeDto? _cardInspectErrorCode;
+  String? _cardInspectErrorDetail;
+  bool _assistBundleValid = false;
+  ClientErrorCodeDto? _assistInspectErrorCode;
+  String? _assistInspectErrorDetail;
 
   @override
   void initState() {
     super.initState();
     _bundleController.addListener(_onBundleChanged);
+    _recoveryArmorController.addListener(_onRecoveryArmorChanged);
+    _recoveryPasswordController.addListener(_onRecoverFormChanged);
+    _recoveryAssistController.addListener(_onRecoveryAssistChanged);
   }
 
   void _onBundleChanged() {
-    final next = _bundleController.text.trim().isNotEmpty;
-    if (next != _hasBundleInput) {
-      setState(() => _hasBundleInput = next);
+    final trimmed = _bundleController.text.trim();
+    final nextHas = trimmed.isNotEmpty;
+    String? nextUserHex;
+    if (nextHas) {
+      try {
+        nextUserHex = widget.controller.inspectPairingBundle(trimmed).userHex;
+      } catch (_) {
+        nextUserHex = null;
+      }
     }
+    if (nextHas != _hasBundleInput || nextUserHex != _pairingPreviewUserHex) {
+      setState(() {
+        _hasBundleInput = nextHas;
+        _pairingPreviewUserHex = nextUserHex;
+      });
+    }
+  }
+
+  void _onRecoverFormChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
+  void _onRecoveryArmorChanged() {
+    if (_ignoreArmorChange) {
+      return;
+    }
+    _pickedCardBytes = null;
+    _pickedCardName = null;
+    final trimmed = _recoveryArmorController.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _cardPreview = null;
+        _cardInspectErrorCode = null;
+        _cardInspectErrorDetail = null;
+      });
+      return;
+    }
+    _runInspectCard(utf8.encode(trimmed));
+  }
+
+  void _runInspectCard(List<int> bytes) {
+    try {
+      final preview = widget.controller.inspectRecoveryCard(bytes);
+      setState(() {
+        _cardPreview = preview;
+        _cardInspectErrorCode = null;
+        _cardInspectErrorDetail = null;
+      });
+    } on ClientErrorDto catch (e) {
+      setState(() {
+        _cardPreview = null;
+        _cardInspectErrorCode = e.code;
+        _cardInspectErrorDetail = e.message;
+      });
+    } catch (e) {
+      setState(() {
+        _cardPreview = null;
+        _cardInspectErrorCode = ClientErrorCodeDto.invalidInput;
+        _cardInspectErrorDetail = e.toString();
+      });
+    }
+  }
+
+  void _onRecoveryAssistChanged() {
+    final trimmed = _recoveryAssistController.text.trim();
+    if (trimmed.isEmpty) {
+      setState(() {
+        _assistBundleValid = false;
+        _assistInspectErrorCode = null;
+        _assistInspectErrorDetail = null;
+      });
+      return;
+    }
+    try {
+      widget.controller.inspectRecoveryAssistBundle(trimmed);
+      setState(() {
+        _assistBundleValid = true;
+        _assistInspectErrorCode = null;
+        _assistInspectErrorDetail = null;
+      });
+    } on ClientErrorDto catch (e) {
+      setState(() {
+        _assistBundleValid = false;
+        _assistInspectErrorCode = e.code;
+        _assistInspectErrorDetail = e.message;
+      });
+    } catch (e) {
+      setState(() {
+        _assistBundleValid = false;
+        _assistInspectErrorCode = ClientErrorCodeDto.invalidInput;
+        _assistInspectErrorDetail = e.toString();
+      });
+    }
+  }
+
+  List<int>? get _activeCardInput {
+    final picked = _pickedCardBytes;
+    if (picked != null && picked.isNotEmpty) {
+      return picked;
+    }
+    final trimmed = _recoveryArmorController.text.trim();
+    if (trimmed.isNotEmpty) {
+      return utf8.encode(trimmed);
+    }
+    return null;
+  }
+
+  Future<void> _pickRecoveryCardFile() async {
+    final l10n = AppLocalizations.of(context)!;
+    final file = await openFile(
+      acceptedTypeGroups: [
+        XTypeGroup(
+          label: l10n.recoveryCardFileTypeLabel,
+          extensions: const ['noosalt-card', 'card'],
+        ),
+      ],
+    );
+    if (!mounted || file == null) {
+      return;
+    }
+    final bytes = await file.readAsBytes();
+    if (!mounted) {
+      return;
+    }
+    _ignoreArmorChange = true;
+    _recoveryArmorController.clear();
+    _ignoreArmorChange = false;
+    setState(() {
+      _pickedCardBytes = bytes;
+      _pickedCardName = file.name;
+    });
+    _runInspectCard(bytes);
+  }
+
+  void _clearPickedCardFile() {
+    setState(() {
+      _pickedCardBytes = null;
+      _pickedCardName = null;
+      _cardPreview = null;
+      _cardInspectErrorCode = null;
+      _cardInspectErrorDetail = null;
+    });
   }
 
   @override
   void dispose() {
     _tabController.dispose();
     _bundleController.removeListener(_onBundleChanged);
+    _recoveryArmorController.removeListener(_onRecoveryArmorChanged);
+    _recoveryPasswordController.removeListener(_onRecoverFormChanged);
+    _recoveryAssistController.removeListener(_onRecoveryAssistChanged);
     _bundleController.dispose();
+    _recoveryArmorController.dispose();
+    _recoveryPasswordController.dispose();
+    _recoveryAssistController.dispose();
     super.dispose();
   }
 
   Future<void> _beginCreateIdentity() async {
-    final prepared = await widget.controller.prepareRecoveryCard();
-    if (!mounted || prepared == null) {
-      return;
-    }
     await showRecoveryCardHandoverDialog(
       context,
       widget.controller,
-      prepared,
     );
   }
 
@@ -65,6 +234,29 @@ class _OnboardingViewState extends State<OnboardingView>
       return;
     }
     await widget.controller.pairAsEnrollee(raw);
+  }
+
+  Future<void> _submitRecover() async {
+    final cardInput = _activeCardInput;
+    final password = _recoveryPasswordController.text;
+    final assist = _recoveryAssistController.text.trim();
+    if (cardInput == null ||
+        _cardPreview == null ||
+        password.isEmpty ||
+        !_assistBundleValid) {
+      return;
+    }
+    final ok = await widget.controller.recoverIdentity(
+      cardInput: cardInput,
+      password: password,
+      assistBundleHex: assist,
+    );
+    if (!mounted) {
+      return;
+    }
+    if (ok) {
+      TextInput.finishAutofillContext();
+    }
   }
 
   @override
@@ -127,11 +319,32 @@ class _OnboardingViewState extends State<OnboardingView>
                     horizontal: 24,
                     vertical: 16,
                   ),
-                  child: SizedBox(
-                    height: 26,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 36),
                     child: Row(
-                      mainAxisAlignment: MainAxisAlignment.end,
                       children: [
+                        if (ctrl.hasOtherAccounts)
+                          FilledButton.tonalIcon(
+                            key: const ValueKey(
+                              'onboarding_switch_account_button',
+                            ),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size(0, 36),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                              ),
+                              shape: const StadiumBorder(),
+                            ),
+                            onPressed: () => unawaited(
+                              showAccountSwitcherModal(context, ctrl),
+                            ),
+                            icon: const Icon(
+                              Icons.switch_account_rounded,
+                              size: 18,
+                            ),
+                            label: Text(l10n.switchAccount),
+                          ),
+                        const Spacer(),
                         if (pairing != null) ...[
                           SyncBreathDot(
                             active: ctrl.busy || ctrl.syncingPulse,
@@ -161,7 +374,7 @@ class _OnboardingViewState extends State<OnboardingView>
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.fromLTRB(20, 0, 20, 32),
                       child: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 420),
+                        constraints: const BoxConstraints(maxWidth: 460),
                         child: Column(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -382,18 +595,40 @@ class _OnboardingViewState extends State<OnboardingView>
                                             fontSize: 14,
                                             fontWeight: FontWeight.w500,
                                           ),
+                                          labelPadding:
+                                              const EdgeInsets.symmetric(
+                                            horizontal: 6,
+                                          ),
                                           tabs: [
                                             Tab(
                                               key: const ValueKey(
                                                 'tab_create_identity',
                                               ),
-                                              text: l10n.createIdentity,
+                                              child: Text(
+                                                l10n.createIdentity,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
                                             ),
                                             Tab(
                                               key: const ValueKey(
                                                 'tab_pair_device',
                                               ),
-                                              text: l10n.pairDevice,
+                                              child: Text(
+                                                l10n.pairDevice,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
+                                            ),
+                                            Tab(
+                                              key: const ValueKey(
+                                                'tab_recover_identity',
+                                              ),
+                                              child: Text(
+                                                l10n.recoverIdentity,
+                                                maxLines: 1,
+                                                overflow: TextOverflow.ellipsis,
+                                              ),
                                             ),
                                           ],
                                         ),
@@ -441,65 +676,423 @@ class _OnboardingViewState extends State<OnboardingView>
                                                   ),
                                                 );
                                               }
+                                              if (_tabController.index == 1) {
+                                                final pairDup =
+                                                    _pairingPreviewUserHex !=
+                                                            null
+                                                        ? ctrl
+                                                            .findOtherAccountByUserHex(
+                                                            _pairingPreviewUserHex!,
+                                                          )
+                                                        : null;
+                                                return Padding(
+                                                  padding:
+                                                      const EdgeInsets.only(
+                                                    top: 2,
+                                                  ),
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .stretch,
+                                                    children: [
+                                                      TextField(
+                                                        key: const ValueKey(
+                                                          'enrollee_bundle_field',
+                                                        ),
+                                                        controller:
+                                                            _bundleController,
+                                                        minLines: 2,
+                                                        maxLines: 3,
+                                                        decoration:
+                                                            InputDecoration(
+                                                          hintText: l10n
+                                                              .pastePairingBundle,
+                                                        ),
+                                                        style: TextStyle(
+                                                          color: cs.onSurface,
+                                                          fontSize: 13,
+                                                          fontFamily:
+                                                              kMonoFontFallback
+                                                                  .first,
+                                                          fontFamilyFallback:
+                                                              kMonoFontFallback,
+                                                        ),
+                                                      ),
+                                                      if (pairDup != null) ...[
+                                                        const SizedBox(
+                                                          height: 10,
+                                                        ),
+                                                        _buildDuplicateNotice(
+                                                          context,
+                                                          ctrl,
+                                                          pairDup,
+                                                          const ValueKey(
+                                                            'duplicate_pairing_notice',
+                                                          ),
+                                                        ),
+                                                      ],
+                                                      const SizedBox(
+                                                        height: 12,
+                                                      ),
+                                                      FilledButton.icon(
+                                                        key: const ValueKey(
+                                                          'submit_pair_button',
+                                                        ),
+                                                        style: FilledButton
+                                                            .styleFrom(
+                                                          minimumSize:
+                                                              const Size
+                                                                  .fromHeight(
+                                                            48,
+                                                          ),
+                                                          shape:
+                                                              const StadiumBorder(),
+                                                        ),
+                                                        onPressed: (ctrl.busy ||
+                                                                !_hasBundleInput ||
+                                                                pairDup != null)
+                                                            ? null
+                                                            : _submitPair,
+                                                        icon: const Icon(
+                                                          Icons.link_rounded,
+                                                          size: 20,
+                                                        ),
+                                                        label: Text(
+                                                          l10n.joinOffer,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
+                                                );
+                                              }
+                                              final recoverDup = _cardPreview !=
+                                                      null
+                                                  ? ctrl
+                                                      .findOtherAccountByUserHex(
+                                                      _cardPreview!.userHex,
+                                                    )
+                                                  : null;
+                                              final canRecover = !ctrl.busy &&
+                                                  _cardPreview != null &&
+                                                  recoverDup == null &&
+                                                  _activeCardInput != null &&
+                                                  _recoveryPasswordController
+                                                      .text.isNotEmpty &&
+                                                  _assistBundleValid;
+                                              final cardErrorText =
+                                                  _cardInspectErrorCode != null
+                                                      ? localizeClientError(
+                                                          l10n,
+                                                          _cardInspectErrorCode,
+                                                          _cardInspectErrorDetail,
+                                                        )
+                                                      : null;
+                                              final assistErrorText =
+                                                  _assistInspectErrorCode !=
+                                                          null
+                                                      ? localizeClientError(
+                                                          l10n,
+                                                          _assistInspectErrorCode,
+                                                          _assistInspectErrorDetail,
+                                                        )
+                                                      : null;
                                               return Padding(
                                                 padding: const EdgeInsets.only(
                                                   top: 2,
                                                 ),
-                                                child: Column(
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
-                                                  crossAxisAlignment:
-                                                      CrossAxisAlignment
-                                                          .stretch,
-                                                  children: [
-                                                    TextField(
-                                                      key: const ValueKey(
-                                                        'enrollee_bundle_field',
+                                                child: AutofillGroup(
+                                                  child: Column(
+                                                    mainAxisSize:
+                                                        MainAxisSize.min,
+                                                    crossAxisAlignment:
+                                                        CrossAxisAlignment
+                                                            .stretch,
+                                                    children: [
+                                                      Wrap(
+                                                        spacing: 8,
+                                                        runSpacing: 8,
+                                                        crossAxisAlignment:
+                                                            WrapCrossAlignment
+                                                                .center,
+                                                        children: [
+                                                          OutlinedButton.icon(
+                                                            key: const ValueKey(
+                                                              'pick_recovery_card_file_button',
+                                                            ),
+                                                            onPressed: ctrl.busy
+                                                                ? null
+                                                                : _pickRecoveryCardFile,
+                                                            icon: const Icon(
+                                                              Icons
+                                                                  .upload_file_rounded,
+                                                              size: 18,
+                                                            ),
+                                                            label: Text(
+                                                              l10n.chooseRecoveryCardFile,
+                                                            ),
+                                                          ),
+                                                          if (_pickedCardName !=
+                                                              null)
+                                                            InputChip(
+                                                              label: Text(
+                                                                l10n.recoveryCardLoaded(
+                                                                  _pickedCardName!,
+                                                                ),
+                                                              ),
+                                                              onDeleted:
+                                                                  ctrl.busy
+                                                                      ? null
+                                                                      : _clearPickedCardFile,
+                                                            ),
+                                                        ],
                                                       ),
-                                                      controller:
-                                                          _bundleController,
-                                                      minLines: 2,
-                                                      maxLines: 3,
-                                                      decoration:
-                                                          InputDecoration(
-                                                        hintText: l10n
-                                                            .pastePairingBundle,
+                                                      const SizedBox(
+                                                        height: 10,
                                                       ),
-                                                      style: TextStyle(
-                                                        color: cs.onSurface,
-                                                        fontSize: 13,
-                                                        fontFamily:
-                                                            kMonoFontFallback
-                                                                .first,
-                                                        fontFamilyFallback:
-                                                            kMonoFontFallback,
+                                                      TextField(
+                                                        key: const ValueKey(
+                                                          'recovery_card_armor_field',
+                                                        ),
+                                                        controller:
+                                                            _recoveryArmorController,
+                                                        enabled: !ctrl.busy,
+                                                        minLines: 2,
+                                                        maxLines: 3,
+                                                        decoration:
+                                                            InputDecoration(
+                                                          labelText: l10n
+                                                              .pasteRecoveryCardText,
+                                                          errorText:
+                                                              cardErrorText,
+                                                        ),
+                                                        style: TextStyle(
+                                                          color: cs.onSurface,
+                                                          fontSize: 12.5,
+                                                          fontFamily:
+                                                              kMonoFontFallback
+                                                                  .first,
+                                                          fontFamilyFallback:
+                                                              kMonoFontFallback,
+                                                        ),
                                                       ),
-                                                    ),
-                                                    const SizedBox(height: 12),
-                                                    FilledButton.icon(
-                                                      key: const ValueKey(
-                                                        'submit_pair_button',
+                                                      if (_cardPreview !=
+                                                          null) ...[
+                                                        const SizedBox(
+                                                          height: 10,
+                                                        ),
+                                                        Container(
+                                                          padding:
+                                                              const EdgeInsets
+                                                                  .symmetric(
+                                                            horizontal: 12,
+                                                            vertical: 10,
+                                                          ),
+                                                          decoration:
+                                                              BoxDecoration(
+                                                            color: cs
+                                                                .surfaceContainer,
+                                                            borderRadius:
+                                                                BorderRadius
+                                                                    .circular(
+                                                              12,
+                                                            ),
+                                                          ),
+                                                          child: Column(
+                                                            crossAxisAlignment:
+                                                                CrossAxisAlignment
+                                                                    .start,
+                                                            mainAxisSize:
+                                                                MainAxisSize
+                                                                    .min,
+                                                            children: [
+                                                              Text(
+                                                                l10n.recoveryCardUserId,
+                                                                style:
+                                                                    TextStyle(
+                                                                  color: cs
+                                                                      .onSurfaceVariant,
+                                                                  fontSize: 11,
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .w600,
+                                                                ),
+                                                              ),
+                                                              const SizedBox(
+                                                                height: 2,
+                                                              ),
+                                                              SelectableText(
+                                                                formatShortHex(
+                                                                  _cardPreview!
+                                                                      .userHex,
+                                                                  head: 8,
+                                                                  tail: 8,
+                                                                ),
+                                                                style:
+                                                                    TextStyle(
+                                                                  color: cs
+                                                                      .onSurface,
+                                                                  fontSize: 12,
+                                                                  fontWeight:
+                                                                      FontWeight
+                                                                          .w600,
+                                                                  fontFamily:
+                                                                      kMonoFontFallback
+                                                                          .first,
+                                                                  fontFamilyFallback:
+                                                                      kMonoFontFallback,
+                                                                ),
+                                                              ),
+                                                              if (_cardPreview!
+                                                                          .hint !=
+                                                                      null &&
+                                                                  _cardPreview!
+                                                                      .hint!
+                                                                      .isNotEmpty) ...[
+                                                                const SizedBox(
+                                                                  height: 4,
+                                                                ),
+                                                                Text(
+                                                                  l10n.recoveryHintDisplay(
+                                                                    _cardPreview!
+                                                                        .hint!,
+                                                                  ),
+                                                                  style:
+                                                                      TextStyle(
+                                                                    color: cs
+                                                                        .onSurfaceVariant,
+                                                                    fontSize:
+                                                                        12.5,
+                                                                  ),
+                                                                ),
+                                                              ],
+                                                            ],
+                                                          ),
+                                                        ),
+                                                      ],
+                                                      const SizedBox(
+                                                        height: 12,
                                                       ),
-                                                      style: FilledButton
-                                                          .styleFrom(
-                                                        minimumSize:
-                                                            const Size
-                                                                .fromHeight(48),
-                                                        shape:
-                                                            const StadiumBorder(),
+                                                      TextField(
+                                                        key: const ValueKey(
+                                                          'recovery_password_field',
+                                                        ),
+                                                        controller:
+                                                            _recoveryPasswordController,
+                                                        enabled: !ctrl.busy,
+                                                        obscureText:
+                                                            _obscureRecoveryPassword,
+                                                        autofillHints: const [
+                                                          AutofillHints
+                                                              .password,
+                                                        ],
+                                                        decoration:
+                                                            InputDecoration(
+                                                          labelText: l10n
+                                                              .recoveryPasswordLabel,
+                                                          suffixIcon:
+                                                              IconButton(
+                                                            onPressed: () =>
+                                                                setState(
+                                                              () => _obscureRecoveryPassword =
+                                                                  !_obscureRecoveryPassword,
+                                                            ),
+                                                            icon: Icon(
+                                                              _obscureRecoveryPassword
+                                                                  ? Icons
+                                                                      .visibility_outlined
+                                                                  : Icons
+                                                                      .visibility_off_outlined,
+                                                            ),
+                                                          ),
+                                                        ),
                                                       ),
-                                                      onPressed: (ctrl.busy || !_hasBundleInput)
-                                                          ? null
-                                                          : _submitPair,
-                                                      icon: const Icon(
-                                                        Icons.link_rounded,
-                                                        size: 20,
+                                                      const SizedBox(
+                                                        height: 12,
                                                       ),
-                                                      label: Text(
-                                                        l10n.joinOffer,
+                                                      TextField(
+                                                        key: const ValueKey(
+                                                          'recovery_assist_bundle_field',
+                                                        ),
+                                                        controller:
+                                                            _recoveryAssistController,
+                                                        enabled: !ctrl.busy,
+                                                        minLines: 2,
+                                                        maxLines: 3,
+                                                        decoration:
+                                                            InputDecoration(
+                                                          labelText: l10n
+                                                              .recoveryAssistCodeLabel,
+                                                          hintText: l10n
+                                                              .pasteRecoveryAssistBundle,
+                                                          helperText:
+                                                              assistErrorText ==
+                                                                      null
+                                                                  ? l10n
+                                                                      .recoveryAssistHint
+                                                                  : null,
+                                                          errorText:
+                                                              assistErrorText,
+                                                        ),
+                                                        style: TextStyle(
+                                                          color: cs.onSurface,
+                                                          fontSize: 12.5,
+                                                          fontFamily:
+                                                              kMonoFontFallback
+                                                                  .first,
+                                                          fontFamilyFallback:
+                                                              kMonoFontFallback,
+                                                        ),
                                                       ),
-                                                    ),
-                                                  ],
+                                                      const SizedBox(
+                                                        height: 14,
+                                                      ),
+                                                      if (recoverDup != null) ...[
+                                                        _buildDuplicateNotice(
+                                                          context,
+                                                          ctrl,
+                                                          recoverDup,
+                                                          const ValueKey(
+                                                            'duplicate_recovery_notice',
+                                                          ),
+                                                        ),
+                                                        const SizedBox(
+                                                          height: 12,
+                                                        ),
+                                                      ],
+                                                      FilledButton.icon(
+                                                        key: const ValueKey(
+                                                          'submit_recovery_button',
+                                                        ),
+                                                        style: FilledButton
+                                                            .styleFrom(
+                                                          minimumSize:
+                                                              const Size
+                                                                  .fromHeight(
+                                                            48,
+                                                          ),
+                                                          shape:
+                                                              const StadiumBorder(),
+                                                        ),
+                                                        onPressed: canRecover
+                                                            ? _submitRecover
+                                                            : null,
+                                                        icon: const Icon(
+                                                          Icons
+                                                              .restore_rounded,
+                                                          size: 20,
+                                                        ),
+                                                        label: Text(
+                                                          ctrl.busy
+                                                              ? l10n
+                                                                  .recoveringIdentity
+                                                              : l10n
+                                                                  .recoverIdentityAction,
+                                                        ),
+                                                      ),
+                                                    ],
+                                                  ),
                                                 ),
                                               );
                                             },
@@ -521,6 +1114,65 @@ class _OnboardingViewState extends State<OnboardingView>
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildDuplicateNotice(
+    BuildContext context,
+    WorkspaceController ctrl,
+    AccountSession dup,
+    Key key,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final accountLabel = dup.label ??
+        (dup.effectiveUserHex != null
+            ? shortHex(dup.effectiveUserHex!)
+            : dup.accountId);
+    return Material(
+      key: key,
+      color: cs.errorContainer,
+      borderRadius: BorderRadius.circular(14),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  Icons.info_outline_rounded,
+                  size: 18,
+                  color: cs.onErrorContainer,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    '${l10n.duplicateIdentityNotice} ($accountLabel)',
+                    style: TextStyle(
+                      color: cs.onErrorContainer,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Align(
+              alignment: Alignment.centerRight,
+              child: FilledButton.tonal(
+                key: const ValueKey('switch_duplicate_account_button'),
+                onPressed: ctrl.busy
+                    ? null
+                    : () => unawaited(ctrl.switchAccount(dup.accountId)),
+                child: Text(l10n.switchToExistingAccount),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }

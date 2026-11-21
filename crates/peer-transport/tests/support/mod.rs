@@ -256,12 +256,16 @@ pub struct RawPair {
 
 impl RawPair {
     pub async fn new() -> Self {
+        Self::with_peer_alpn(peer_transport::ALPN).await
+    }
+
+    pub async fn new_recovery() -> Self {
+        Self::with_peer_alpn(peer_transport::RECOVERY_ALPN).await
+    }
+
+    async fn with_peer_alpn(alpn: &[u8]) -> Self {
         let endpoint = TransportEndpoint::bind(builder()).await.unwrap();
-        let peer = builder()
-            .alpns(vec![peer_transport::ALPN.to_vec()])
-            .bind()
-            .await
-            .unwrap();
+        let peer = builder().alpns(vec![alpn.to_vec()]).bind().await.unwrap();
         let actors = [
             Actor::new(10, endpoint.id()),
             Actor::new(30, EndpointId::from_bytes(*peer.id().as_bytes())),
@@ -285,6 +289,21 @@ impl RawPair {
         let (out, incoming) = tokio::join!(self.endpoint.connect(self.peer.addr()), async {
             self.peer.accept().await.unwrap().await.unwrap()
         });
+        let (transport, watcher) = out.unwrap();
+        (transport, watcher, incoming)
+    }
+
+    pub async fn connect_recovery(
+        &self,
+    ) -> (
+        TransportConnection,
+        ConnectionWatcher,
+        iroh::endpoint::Connection,
+    ) {
+        let (out, incoming) =
+            tokio::join!(self.endpoint.connect_recovery(self.peer.addr()), async {
+                self.peer.accept().await.unwrap().await.unwrap()
+            });
         let (transport, watcher) = out.unwrap();
         (transport, watcher, incoming)
     }

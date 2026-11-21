@@ -96,6 +96,41 @@ impl StoreKeyHost for SecretServiceKeyHost {
     }
 }
 
+impl SecretServiceKeyHost {
+    pub fn delete(&mut self, store: LocalStoreId) -> Result<(), KeyHostError> {
+        with_service(store, |service| {
+            let collection = persistent_default(service)?;
+            let Some(item) = find_accessible(
+                service,
+                &collection,
+                store,
+                KeyHostInteraction::UserInitiated,
+            )?
+            else {
+                return Ok(());
+            };
+            unlock_collection(&collection, KeyHostInteraction::UserInitiated)?;
+            let id = hex::encode(store.as_bytes());
+            if !collection
+                .search_items(search_attributes(&id))
+                .map_err(read_error)?
+                .iter()
+                .any(|candidate| candidate.item_path == item.item_path)
+            {
+                return Err(KeyHostError::UnsupportedProtection);
+            }
+            let actual = item.get_attributes().map_err(read_error)?;
+            if attributes(&id)
+                .iter()
+                .any(|(key, value)| actual.get(*key).map(String::as_str) != Some(*value))
+            {
+                return Err(KeyHostError::InvalidKey);
+            }
+            item.delete().map_err(read_error)
+        })
+    }
+}
+
 fn attributes(id: &str) -> HashMap<&str, &str> {
     let mut attributes = search_attributes(id);
     attributes.insert("schema", "1");

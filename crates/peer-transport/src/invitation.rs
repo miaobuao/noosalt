@@ -78,7 +78,6 @@ pub struct InvitationIncomingHello {
 pub struct InvitationChallenging {
     transport: TransportConnection,
     streams: StreamPair,
-    invitation: InvitationId,
     challenge: InvitationChallenge,
 }
 
@@ -87,7 +86,6 @@ pub struct InvitationChallenging {
 pub struct InvitationVerifying {
     transport: TransportConnection,
     streams: StreamPair,
-    invitation: InvitationId,
     claim: InvitationClaimRequest,
 }
 
@@ -206,11 +204,15 @@ impl InvitationClaimed {
         self,
         session: &mut ResourceSession<R>,
         caller: &Caller,
+        expected_identity_profile: IdentityProfileId,
         entropy: &mut impl EntropySource,
     ) -> Result<(InvitationClaimResponse, TransportConnection), TransportError> {
+        let responder_endpoint = self.transport.peer_endpoint();
         session.apply_claimer_invitation_response(
             caller,
             self.invitation,
+            expected_identity_profile,
+            responder_endpoint,
             &self.response,
             entropy,
         )?;
@@ -219,13 +221,16 @@ impl InvitationClaimed {
 }
 
 impl InvitationResponder {
-    pub async fn receive_hello(self) -> Result<InvitationIncomingHello, TransportError> {
+    pub async fn receive_hello(
+        self,
+        maximum_hello_bytes: usize,
+    ) -> Result<InvitationIncomingHello, TransportError> {
         let (streams, hello) = self
             .transport
             .while_current(std::future::pending(), async {
                 let (send, recv) = self.transport.accept_bi().await?;
                 let mut streams = StreamPair::new(send, recv);
-                let bytes = read_frame(&mut streams.recv, InvitationHello::ENCODED_LEN)
+                let bytes = read_frame(&mut streams.recv, maximum_hello_bytes)
                     .await?
                     .ok_or(TransportError::UnexpectedEnd)?;
                 let hello = InvitationHello::from_canonical_bytes(&bytes)?;
@@ -242,26 +247,30 @@ impl InvitationResponder {
 
 impl InvitationIncomingHello {
     pub fn invitation(&self) -> InvitationId {
-        self.hello.invitation
+        self.hello.grant.grant_id
     }
 
     pub fn challenge<R: Repository>(
         self,
         session: &mut ResourceSession<R>,
         caller: &Caller,
+        expected_identity_profile: IdentityProfileId,
         expected_invitation: Option<InvitationId>,
         entropy: &mut impl EntropySource,
     ) -> Result<InvitationChallenging, TransportError> {
-        if expected_invitation.is_some_and(|exp| exp != self.hello.invitation) {
+        let invitation = self.hello.grant.grant_id;
+        if expected_invitation.is_some_and(|exp| exp != invitation) {
             return Err(TransportError::Rule(RuleError::WrongScope));
         }
-        let invitation = self.hello.invitation;
-        let challenge =
-            session.begin_invitation_challenge(caller, invitation, &self.hello, entropy)?;
+        let challenge = session.begin_invitation_challenge(
+            caller,
+            &self.hello,
+            expected_identity_profile,
+            entropy,
+        )?;
         Ok(InvitationChallenging {
             transport: self.transport,
             streams: self.streams,
-            invitation,
             challenge,
         })
     }
@@ -286,7 +295,6 @@ impl InvitationChallenging {
         Ok(InvitationVerifying {
             transport: self.transport,
             streams: self.streams,
-            invitation: self.invitation,
             claim,
         })
     }
@@ -299,21 +307,22 @@ impl InvitationVerifying {
         caller: &Caller,
         expected_identity_profile: IdentityProfileId,
         nonce: IntentNonce,
+        now_unix_secs: u64,
         entropy: &mut impl EntropySource,
     ) -> Result<InvitationResponding, TransportError> {
-        let response = session.claim_domain_invitation(
+        let (grant_id, response) = session.claim_domain_invitation(
             caller,
             self.transport.observation(),
-            self.invitation,
             expected_identity_profile,
             &self.claim,
             nonce,
+            now_unix_secs,
             entropy,
         )?;
         Ok(InvitationResponding {
             transport: self.transport,
             streams: self.streams,
-            invitation: self.invitation,
+            invitation: grant_id,
             response,
         })
     }

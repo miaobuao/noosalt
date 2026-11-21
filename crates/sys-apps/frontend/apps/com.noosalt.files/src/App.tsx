@@ -1,0 +1,703 @@
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { noosalt, type VfsDirEntry } from "@noosalt/sdk";
+import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
+import { EmptyState, PromptModal } from "@noosalt/ui";
+import { Breadcrumbs } from "./components/Breadcrumbs";
+import { ContextMenu, type ContextMenuTarget } from "./components/ContextMenu";
+import { FileRow } from "./components/FileRow";
+import { FileTile } from "./components/FileTile";
+import { QuickLookModal, type QuickLookTarget } from "./components/QuickLookModal";
+import { getFilesDict } from "./locales";
+import {
+  createFilesPrefsSaver,
+  loadFilesPrefs,
+  type FilesViewMode,
+} from "./storage/localPrefs";
+
+interface ModalState {
+  title: string;
+  body?: string;
+  hasInput?: boolean;
+  initialValue?: string;
+  placeholder?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  destructive?: boolean;
+  singleAction?: boolean;
+  selectStem?: boolean;
+  resolve: (v: string | boolean | null) => void;
+}
+
+function joinPath(base: string, name: string): string {
+  return (base === "/" ? "" : base) + "/" + name;
+}
+
+function parentPath(p: string, spaceRoot: string): string {
+  if (!p || p === spaceRoot) return spaceRoot;
+  const idx = p.lastIndexOf("/");
+  return idx <= 0 ? "/" : p.slice(0, idx);
+}
+
+export function App() {
+  const locale = useLocale();
+  const meta = useNoosaltMeta();
+  const dict = createMemo(() => getFilesDict(locale()));
+
+  const [spaceRoot, setSpaceRoot] = createSignal("/space");
+  const [cwd, setCwd] = createSignal("/space");
+  const [entries, setEntries] = createSignal<VfsDirEntry[]>([]);
+  const [dragOver, setDragOver] = createSignal(false);
+  const [modal, setModal] = createSignal<ModalState | null>(null);
+  const [viewMode, setViewMode] = createSignal<FilesViewMode>("grid");
+  const prefsSaver = createFilesPrefsSaver();
+
+  function selectViewMode(mode: FilesViewMode) {
+    setViewMode(mode);
+    if (!window.matchMedia("(max-width: 540px)").matches) {
+      prefsSaver.schedule({ schemaVersion: 1, desktopViewMode: mode });
+    }
+  }
+  const [filterText, setFilterText] = createSignal("");
+  const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
+  const [quickLook, setQuickLook] = createSignal<QuickLookTarget | null>(null);
+  const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
+
+  const canWrite = createMemo(() => {
+    const m = meta();
+    if (m.env?.canWriteSpace === false) return false;
+    const mounts = m.mounts || [];
+    const cur = cwd();
+    const matching = mounts.filter(
+      (mt) => cur === mt.mountPoint || cur.startsWith(mt.mountPoint + "/"),
+    );
+    if (matching.length === 0) return false;
+    matching.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
+    return !!matching[0].writable;
+  });
+
+  const sortedEntries = createMemo(() => {
+    const q = filterText().trim().toLowerCase();
+    return entries()
+      .filter((e) => !q || e.name.toLowerCase().includes(q))
+      .slice()
+      .sort((a, b) => {
+        const ad = a.kind === "Directory" ? 0 : 1;
+        const bd = b.kind === "Directory" ? 0 : 1;
+        if (ad !== bd) return ad - bd;
+        return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+      });
+  });
+
+  function showModal(opts: Omit<ModalState, "resolve">): Promise<string | boolean | null> {
+    return new Promise((resolve) => {
+      setModal({
+        ...opts,
+        confirmLabel: opts.confirmLabel || dict().ok,
+        cancelLabel: opts.cancelLabel || dict().cancel,
+        resolve: (v) => {
+          setModal(null);
+          resolve(v);
+        },
+      });
+    });
+  }
+
+  async function showError(err: unknown) {
+    await showModal({
+      title: dict().opFailed,
+      body: err instanceof Error ? err.message : String(err),
+      confirmLabel: dict().ok,
+      singleAction: true,
+    });
+  }
+
+  async function confirmOverwriteIfNeeded(name: string): Promise<boolean> {
+    const trimmed = name.trim();
+    const exists = entries().some(
+      (e) => e.name === trimmed && e.kind !== "Directory",
+    );
+    if (!exists) return true;
+    const ok = await showModal({
+      title: dict().overwriteTitle(trimmed),
+      body: dict().overwriteBody,
+      confirmLabel: dict().replace,
+      destructive: true,
+    });
+    return !!ok;
+  }
+
+  async function refreshDir() {
+    try {
+      const list = await noosalt.vfs.readdir(cwd());
+      setEntries(list);
+    } catch {
+      const root = spaceRoot();
+      setCwd(root);
+      const list = await noosalt.vfs.readdir(root);
+      setEntries(list);
+    }
+  }
+
+  async function navigateToDir(targetPath: string) {
+    setCwd(targetPath);
+    setFilterText("");
+    setSelectedPath(null);
+    setContextMenu(null);
+    await refreshDir();
+  }
+
+  async function openWithSystem(fullPath: string, forceChooser = false) {
+    try {
+      const res = await noosalt.sys.open(fullPath, {
+        action: canWrite() ? "edit" : "view",
+        forceChooser: !!forceChooser,
+      });
+      if (res && res.status === "no_handler") {
+        await showModal({
+          title: dict().noHandlerTitle,
+          body: dict().noHandlerBody(res.mime),
+          confirmLabel: dict().ok,
+          singleAction: true,
+        });
+      }
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  async function promptNewFile() {
+    const res = await showModal({
+      title: dict().newFile,
+      hasInput: true,
+      placeholder: dict().fileNamePlaceholder,
+      confirmLabel: dict().create,
+    });
+    const name = typeof res === "string" ? res : "";
+    if (!name) return;
+    if (!(await confirmOverwriteIfNeeded(name))) return;
+    const fullPath = joinPath(cwd(), name);
+    try {
+      await noosalt.vfs.writeText(fullPath, "");
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+      return;
+    }
+    await openWithSystem(fullPath, false);
+  }
+
+  async function promptNewFolder() {
+    const res = await showModal({
+      title: dict().newFolder,
+      hasInput: true,
+      placeholder: dict().folderNamePlaceholder,
+      confirmLabel: dict().create,
+    });
+    const name = typeof res === "string" ? res : "";
+    if (!name) return;
+    try {
+      await noosalt.vfs.mkdir(joinPath(cwd(), name));
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  async function promptRename(fullPath: string, currentName: string) {
+    const res = await showModal({
+      title: dict().rename,
+      hasInput: true,
+      initialValue: currentName,
+      placeholder: dict().fileNamePlaceholder,
+      confirmLabel: dict().save,
+      selectStem: true,
+    });
+    const newName = typeof res === "string" ? res : "";
+    if (!newName || newName === currentName) return;
+    try {
+      await noosalt.vfs.rename(
+        fullPath,
+        joinPath(parentPath(fullPath, spaceRoot()), newName),
+      );
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  async function confirmDelete(fullPath: string, name: string, isDir: boolean) {
+    const ok = await showModal({
+      title: isDir ? dict().deleteFolderTitle(name) : dict().deleteFileTitle(name),
+      body: isDir ? dict().deleteFolderBody : dict().deleteFileBody,
+      confirmLabel: dict().delete,
+      destructive: true,
+    });
+    if (!ok) return;
+    try {
+      await noosalt.vfs.remove(fullPath);
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  async function importViaHost() {
+    if (!canWrite()) return;
+    try {
+      const picked = await noosalt.sys.pickFiles();
+      if (!Array.isArray(picked) || picked.length === 0) return;
+      for (const item of picked) {
+        if (!item || !item.name) continue;
+        if (!(await confirmOverwriteIfNeeded(item.name))) continue;
+        await noosalt.vfs.writeBytes(joinPath(cwd(), item.name), item.bytes);
+      }
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  async function handleDroppedFiles(fileList: File[]) {
+    if (!canWrite() || fileList.length === 0) return;
+    try {
+      for (const file of fileList) {
+        if (!(await confirmOverwriteIfNeeded(file.name))) continue;
+        const buf = await file.arrayBuffer();
+        await noosalt.vfs.writeBytes(
+          joinPath(cwd(), file.name),
+          new Uint8Array(buf),
+        );
+      }
+      await refreshDir();
+    } catch (err) {
+      await showError(err);
+    }
+  }
+
+  function openItemContextMenu(
+    e: MouseEvent,
+    item: VfsDirEntry,
+    fullPath: string,
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    setSelectedPath(fullPath);
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: "item",
+      item,
+      fullPath,
+    });
+  }
+
+  function openBgContextMenu(e: MouseEvent) {
+    if (!canWrite()) return;
+    e.preventDefault();
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: "background",
+    });
+  }
+
+  onMount(() => {
+    const mq = window.matchMedia("(max-width: 540px)");
+    if (mq.matches) setViewMode("list");
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== " ") return;
+      if (modal() || quickLook() || contextMenu()) return;
+      const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
+      if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
+      const sel = selectedPath();
+      if (!sel) return;
+      const targetItem = entries().find(
+        (it) => joinPath(cwd(), it.name) === sel && it.kind !== "Directory",
+      );
+      if (targetItem) {
+        e.preventDefault();
+        setQuickLook({ item: targetItem, fullPath: sel });
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+
+    const offSpace = noosalt.onSpaceChange(() => {
+      refreshDir().catch(() => {});
+    });
+    onCleanup(() => {
+      document.removeEventListener("keydown", onKeyDown);
+      offSpace();
+      prefsSaver.dispose();
+    });
+
+    noosalt.ready().then(async (readyMeta) => {
+      const mounts = (readyMeta && readyMeta.mounts) || [];
+      const spaceMounts = mounts.filter((m) =>
+        String(m.mountPoint || "").startsWith("/space"),
+      );
+      if (spaceMounts.length > 0) {
+        spaceMounts.sort((a, b) => a.mountPoint.length - b.mountPoint.length);
+        const root = spaceMounts[0].mountPoint;
+        setSpaceRoot(root);
+        setCwd(root);
+      }
+      if (!mq.matches) {
+        const prefs = await loadFilesPrefs();
+        if (!mq.matches) setViewMode(prefs.desktopViewMode);
+      }
+      await refreshDir();
+    });
+  });
+
+  const isInAppsDir = () => cwd() === `${spaceRoot()}/apps`;
+  const hasRawEntries = () => entries().length > 0;
+
+  return (
+    <>
+      <section
+        class={`dir-pane${dragOver() ? " drag-over" : ""}`}
+        id="dirPane"
+        onDragOver={(e) => {
+          if (!canWrite()) return;
+          e.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => {
+          setDragOver(false);
+          if (!canWrite() || !e.dataTransfer || !e.dataTransfer.files) return;
+          e.preventDefault();
+          void handleDroppedFiles(Array.from(e.dataTransfer.files));
+        }}
+      >
+        <div class="ns-bar">
+          <Breadcrumbs
+            spaceRoot={spaceRoot()}
+            cwd={cwd()}
+            rootLabel={dict().root}
+            ariaLabel={dict().breadcrumbLabel}
+            onNavigate={(p) => {
+              navigateToDir(p).catch((err) => {
+                void showError(err);
+              });
+            }}
+          />
+
+          <div class="bar-controls">
+            <input
+              type="search"
+              id="fileSearchInput"
+              class="files-search"
+              value={filterText()}
+              placeholder={dict().searchPlaceholder}
+              onInput={(e) => setFilterText(e.currentTarget.value)}
+            />
+
+            <div class="view-switch" role="group" aria-label={dict().viewGrid}>
+              <button
+                type="button"
+                id="viewGridBtn"
+                class={`view-btn${viewMode() === "grid" ? " active" : ""}`}
+                title={dict().viewGrid}
+                aria-label={dict().viewGrid}
+                aria-pressed={viewMode() === "grid"}
+                onClick={() => selectViewMode("grid")}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                id="viewListBtn"
+                class={`view-btn${viewMode() === "list" ? " active" : ""}`}
+                title={dict().viewList}
+                aria-label={dict().viewList}
+                aria-pressed={viewMode() === "list"}
+                onClick={() => selectViewMode("list")}
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <line x1="8" y1="6" x2="21" y2="6" />
+                  <line x1="8" y1="12" x2="21" y2="12" />
+                  <line x1="8" y1="18" x2="21" y2="18" />
+                  <line x1="3" y1="6" x2="3.01" y2="6" />
+                  <line x1="3" y1="12" x2="3.01" y2="12" />
+                  <line x1="3" y1="18" x2="3.01" y2="18" />
+                </svg>
+              </button>
+            </div>
+
+            <div class={`bar-actions${canWrite() ? "" : " hidden"}`} id="dirActions">
+              <button
+                type="button"
+                class="ns-icon-btn tonal"
+                id="newFileBtn"
+                title={dict().newFile}
+                aria-label={dict().newFile}
+                onClick={() => {
+                  void promptNewFile();
+                }}
+              >
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                  <line x1="12" y1="18" x2="12" y2="12" />
+                  <line x1="9" y1="15" x2="15" y2="15" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="ns-icon-btn"
+                id="newFolderBtn"
+                title={dict().newFolder}
+                aria-label={dict().newFolder}
+                onClick={() => {
+                  void promptNewFolder();
+                }}
+              >
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  <line x1="12" y1="11" x2="12" y2="17" />
+                  <line x1="9" y1="14" x2="15" y2="14" />
+                </svg>
+              </button>
+              <button
+                type="button"
+                class="ns-icon-btn"
+                id="importBtn"
+                title={dict().importFile}
+                aria-label={dict().importFile}
+                onClick={() => {
+                  void importViaHost();
+                }}
+              >
+                <svg
+                  width="17"
+                  height="17"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div
+          class={`entries-scroll${viewMode() === "grid" ? " view-grid" : " view-list"}`}
+          id="entries"
+          onContextMenu={(e) => {
+            if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+              return;
+            }
+            openBgContextMenu(e);
+          }}
+        >
+          <Show
+            when={sortedEntries().length > 0}
+            fallback={
+              <EmptyState
+                icon={
+                  <svg
+                    width="24"
+                    height="24"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  >
+                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                  </svg>
+                }
+                title={hasRawEntries() ? dict().noMatches : dict().emptyFolder}
+                actions={
+                  <Show when={canWrite() && !hasRawEntries()}>
+                    <>
+                      <button
+                        type="button"
+                        class="ns-btn ns-btn-tonal"
+                        onClick={() => {
+                          void promptNewFile();
+                        }}
+                      >
+                        {dict().newFile}
+                      </button>
+                      <button
+                        type="button"
+                        class="ns-btn ns-btn-outlined"
+                        onClick={() => {
+                          void promptNewFolder();
+                        }}
+                      >
+                        {dict().newFolder}
+                      </button>
+                    </>
+                  </Show>
+                }
+              />
+            }
+          >
+            <div class={viewMode() === "grid" ? "entries-grid" : "entries-list"}>
+              <For each={sortedEntries()}>
+                {(item) => {
+                  const fullPath = () => joinPath(cwd(), item.name);
+                  const isApp = () => isInAppsDir() && item.kind === "Directory";
+                  return (
+                    <Show
+                      when={viewMode() === "grid"}
+                      fallback={
+                        <FileRow
+                          item={item}
+                          fullPath={fullPath()}
+                          isAppPkg={isApp()}
+                          canWrite={canWrite()}
+                          selected={selectedPath() === fullPath()}
+                          dict={dict()}
+                          onSelect={setSelectedPath}
+                          onOpenDir={(p) => {
+                            navigateToDir(p).catch((err) => {
+                              void showError(err);
+                            });
+                          }}
+                          onOpenFile={(p, force) => {
+                            void openWithSystem(p, force);
+                          }}
+                          onQuickLook={(it, p) => {
+                            setQuickLook({ item: it, fullPath: p });
+                          }}
+                          onRename={(p, name) => {
+                            void promptRename(p, name);
+                          }}
+                          onDelete={(p, name, isDir) => {
+                            void confirmDelete(p, name, isDir);
+                          }}
+                          onContextMenu={openItemContextMenu}
+                        />
+                      }
+                    >
+                      <FileTile
+                        item={item}
+                        fullPath={fullPath()}
+                        isAppPkg={isApp()}
+                        canWrite={canWrite()}
+                        selected={selectedPath() === fullPath()}
+                        dict={dict()}
+                        onSelect={setSelectedPath}
+                        onOpenDir={(p) => {
+                          navigateToDir(p).catch((err) => {
+                            void showError(err);
+                          });
+                        }}
+                        onOpenFile={(p, force) => {
+                          void openWithSystem(p, force);
+                        }}
+                        onQuickLook={(it, p) => {
+                          setQuickLook({ item: it, fullPath: p });
+                        }}
+                        onContextMenu={openItemContextMenu}
+                      />
+                    </Show>
+                  );
+                }}
+              </For>
+            </div>
+          </Show>
+        </div>
+
+        <footer class="files-status-bar">
+          <span>{dict().itemsCount(sortedEntries().length)}</span>
+        </footer>
+      </section>
+
+      <ContextMenu
+        target={contextMenu()}
+        canWrite={canWrite()}
+        dict={dict()}
+        onDismiss={() => setContextMenu(null)}
+        onOpenDir={(p) => {
+          navigateToDir(p).catch((err) => {
+            void showError(err);
+          });
+        }}
+        onOpenFile={(p, force) => {
+          void openWithSystem(p, force);
+        }}
+        onQuickLook={(it, p) => {
+          setQuickLook({ item: it, fullPath: p });
+        }}
+        onRename={(p, name) => {
+          void promptRename(p, name);
+        }}
+        onDelete={(p, name, isDir) => {
+          void confirmDelete(p, name, isDir);
+        }}
+        onNewFile={() => {
+          void promptNewFile();
+        }}
+        onNewFolder={() => {
+          void promptNewFolder();
+        }}
+        onImport={() => {
+          void importViaHost();
+        }}
+      />
+
+      <QuickLookModal
+        target={quickLook()}
+        dict={dict()}
+        onClose={() => setQuickLook(null)}
+        onOpenFile={(p, force) => {
+          void openWithSystem(p, force);
+        }}
+      />
+
+      <div id="modalRoot">
+        <PromptModal
+          open={modal() !== null}
+          title={modal()?.title || ""}
+          body={modal()?.body}
+          hasInput={modal()?.hasInput}
+          initialValue={modal()?.initialValue}
+          placeholder={modal()?.placeholder}
+          confirmLabel={modal()?.confirmLabel || dict().ok}
+          cancelLabel={modal()?.cancelLabel || dict().cancel}
+          destructive={modal()?.destructive}
+          singleAction={modal()?.singleAction}
+          selectStem={modal()?.selectStem}
+          onResult={(v) => modal()?.resolve(v)}
+        />
+      </div>
+    </>
+  );
+}

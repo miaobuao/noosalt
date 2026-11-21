@@ -1012,6 +1012,33 @@ fn historical_domain_devices(
     if let DomainChange::GrantHistory { grant } = &request.action.change {
         validate_history_key_grant_in(identities, authority.domain(), grant)?;
     }
+    if let DomainChange::AdmitMemberWithGrant {
+        grant,
+        user,
+        phase_grant,
+    } = &request.action.change
+    {
+        historical_device_in(identities, grant.issuer)?;
+        grant.verify_signature()?;
+        if let Some(pg) = phase_grant {
+            let plan = &pg.plan;
+            if plan.domain != authority.domain()
+                || plan.identities.len() != 1
+                || !plan.identities.contains_key(user)
+                || recipients_at_in(identities, &plan.identities)? != plan.recipients
+                || !plan
+                    .recipients
+                    .iter()
+                    .eq(pg.envelopes.iter().map(|e| &e.recipient))
+                || !plan
+                    .recipients
+                    .iter()
+                    .eq(pg.index_envelopes.iter().map(|e| &e.recipient))
+            {
+                return Err(RuleError::RecipientsMismatch);
+            }
+        }
+    }
     Ok((requester, verified_host, next_host))
 }
 
@@ -1319,9 +1346,8 @@ fn stage_opened_facts_for_seal(
     while let Some(id) = ready.pop_front() {
         let (opened, writer) = with_writers.remove(&id).unwrap();
         let validated = staged_files.validate(&opened, &writer)?;
-        let validated_copy = staged_files.validate(&opened, &writer)?;
+        newly_validated.push(validated.clone());
         staged_files.retain(validated);
-        newly_validated.push(validated_copy);
         if let Some(dependents) = children.remove(&id) {
             for child in dependents {
                 let count = unmet.get_mut(&child).unwrap();

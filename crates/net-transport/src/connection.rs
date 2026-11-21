@@ -85,7 +85,7 @@ impl NetIncoming {
 
 /// Non-cloneable owner of a single QUIC connection.
 pub struct NetConnection {
-    connection: Connection,
+    connection: Option<Connection>,
     local: EndpointId,
     alpn: Vec<u8>,
 }
@@ -94,10 +94,14 @@ impl NetConnection {
     fn from_raw(local: EndpointId, connection: Connection) -> Self {
         let alpn = connection.alpn().to_vec();
         Self {
-            connection,
+            connection: Some(connection),
             local,
             alpn,
         }
+    }
+
+    fn conn(&self) -> &Connection {
+        self.connection.as_ref().expect("live NetConnection")
     }
 
     pub fn alpn(&self) -> &[u8] {
@@ -109,18 +113,18 @@ impl NetConnection {
     }
 
     pub fn peer_endpoint(&self) -> EndpointId {
-        EndpointId::from_bytes(*self.connection.remote_id().as_bytes())
+        EndpointId::from_bytes(*self.conn().remote_id().as_bytes())
     }
 
     pub fn role(&self) -> SessionRole {
-        match self.connection.side() {
+        match self.conn().side() {
             Side::Client => SessionRole::Initiator,
             Side::Server => SessionRole::Responder,
         }
     }
 
     pub fn remote_addrs(&self) -> Vec<SocketAddr> {
-        self.connection
+        self.conn()
             .paths()
             .into_iter()
             .filter_map(|path| match path.remote_addr() {
@@ -131,7 +135,7 @@ impl NetConnection {
     }
 
     pub fn remote_transport_addrs(&self) -> Vec<iroh::TransportAddr> {
-        self.connection
+        self.conn()
             .paths()
             .into_iter()
             .map(|path| path.remote_addr().clone())
@@ -139,47 +143,53 @@ impl NetConnection {
     }
 
     pub async fn open_bi(&self) -> Result<(SendStream, RecvStream), NetError> {
-        self.connection
-            .open_bi()
-            .await
-            .map_err(NetError::Connection)
+        self.conn().open_bi().await.map_err(NetError::Connection)
     }
 
     pub async fn accept_bi(&self) -> Result<(SendStream, RecvStream), NetError> {
-        self.connection
-            .accept_bi()
-            .await
-            .map_err(NetError::Connection)
+        self.conn().accept_bi().await.map_err(NetError::Connection)
     }
 
     pub fn weak_closed(&self) -> impl Future<Output = Option<ConnectionError>> + 'static {
-        let weak = self.connection.weak_handle();
+        let weak = self.conn().weak_handle();
         async move { weak.closed().await.map(|closed| closed.reason) }
     }
 
     pub fn close_reason(&self) -> Option<ConnectionError> {
-        self.connection.close_reason()
+        self.conn().close_reason()
     }
 
     pub fn is_closed(&self) -> bool {
-        self.connection.close_reason().is_some()
+        self.conn().close_reason().is_some()
     }
 
     pub fn close(&mut self) {
-        self.connection.close(VarInt::from_u32(0), b"");
+        if let Some(conn) = &self.connection {
+            conn.close(VarInt::from_u32(0), b"");
+        }
     }
 
     pub fn close_with_code(&mut self, code: u32, reason: &[u8]) {
-        self.connection.close(VarInt::from_u32(code), reason);
+        if let Some(conn) = &self.connection {
+            conn.close(VarInt::from_u32(code), reason);
+        }
     }
 
     pub fn raw(&self) -> &Connection {
-        &self.connection
+        self.conn()
+    }
+
+    /// Transfers ownership of the underlying `iroh::endpoint::Connection`
+    /// without closing it on [`NetConnection`] drop (e.g. handoff to `iroh-gossip`).
+    pub fn into_raw(mut self) -> Connection {
+        self.connection.take().expect("live NetConnection")
     }
 }
 
 impl Drop for NetConnection {
     fn drop(&mut self) {
-        self.close();
+        if let Some(conn) = self.connection.take() {
+            conn.close(VarInt::from_u32(0), b"");
+        }
     }
 }

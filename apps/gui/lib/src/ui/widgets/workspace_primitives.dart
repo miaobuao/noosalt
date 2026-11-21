@@ -1,4 +1,8 @@
 import 'dart:async';
+import 'dart:collection';
+import 'dart:convert';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
@@ -72,12 +76,18 @@ class SyncBreathDot extends StatefulWidget {
   final bool active;
   final bool online;
   final String? tooltip;
+  final double dotSize;
+  final Color? cutoutColor;
+  final double cutoutWidth;
 
   const SyncBreathDot({
     super.key,
     required this.active,
     required this.online,
     this.tooltip,
+    this.dotSize = 8,
+    this.cutoutColor,
+    this.cutoutWidth = 0,
   });
 
   @override
@@ -136,32 +146,48 @@ class _SyncBreathDotState extends State<SyncBreathDot>
               widget.active ? 1.0 + 0.55 * _controller.value : 1.0;
           final ringOpacity =
               widget.active ? 0.35 * (1.0 - _controller.value) : 0.0;
+          final boxSize =
+              math.max(16.0, widget.dotSize + widget.cutoutWidth * 2 + 4);
+          final coreDot = AnimatedContainer(
+            duration: const Duration(milliseconds: 220),
+            width: widget.dotSize,
+            height: widget.dotSize,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: baseColor,
+            ),
+          );
+          final framedDot = (widget.cutoutColor != null && widget.cutoutWidth > 0)
+              ? Container(
+                  width: widget.dotSize + widget.cutoutWidth * 2,
+                  height: widget.dotSize + widget.cutoutWidth * 2,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: widget.cutoutColor,
+                  ),
+                  alignment: Alignment.center,
+                  child: coreDot,
+                )
+              : coreDot;
           return SizedBox(
-            width: 16,
-            height: 16,
+            width: boxSize,
+            height: boxSize,
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Transform.scale(
-                  scale: ringScale,
-                  child: Container(
-                    width: 10,
-                    height: 10,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: baseColor.withValues(alpha: ringOpacity),
+                if (widget.active)
+                  Transform.scale(
+                    scale: ringScale,
+                    child: Container(
+                      width: widget.dotSize + 2,
+                      height: widget.dotSize + 2,
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        color: baseColor.withValues(alpha: ringOpacity),
+                      ),
                     ),
                   ),
-                ),
-                AnimatedContainer(
-                  duration: const Duration(milliseconds: 220),
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: baseColor,
-                  ),
-                ),
+                framedDot,
               ],
             ),
           );
@@ -192,31 +218,34 @@ class StatusPill extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ConstrainedBox(
-      constraints: const BoxConstraints(minHeight: 26),
-      child: DecoratedBox(
-        decoration: ShapeDecoration(
-          color: color.withValues(alpha: 0.12),
-          shape: const StadiumBorder(),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: 10,
-            vertical: 4,
+    return Semantics(
+      container: true,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 26),
+        child: DecoratedBox(
+          decoration: ShapeDecoration(
+            color: color.withValues(alpha: 0.12),
+            shape: const StadiumBorder(),
           ),
-          child: Center(
-            widthFactor: 1,
-            heightFactor: 1,
-            child: Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: color,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                fontFamily: monospace ? kMonoFontFallback.first : null,
-                fontFamilyFallback: monospace ? kMonoFontFallback : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: 4,
+            ),
+            child: Center(
+              widthFactor: 1,
+              heightFactor: 1,
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: color,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  fontFamily: monospace ? kMonoFontFallback.first : null,
+                  fontFamilyFallback: monospace ? kMonoFontFallback : null,
+                ),
               ),
             ),
           ),
@@ -228,16 +257,37 @@ class StatusPill extends StatelessWidget {
 
 class IdentityAvatar extends StatelessWidget {
   final double size;
+  final String? seedHex;
+  final String? label;
+  final bool showPresence;
+  final bool online;
+  final bool syncing;
+  final Color? presenceCutoutColor;
 
   const IdentityAvatar({
     super.key,
     this.size = 32,
+    this.seedHex,
+    this.label,
+    this.showPresence = false,
+    this.online = false,
+    this.syncing = false,
+    this.presenceCutoutColor,
   });
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    return Container(
+    final palette = _palette(cs);
+    final trimmedLabel = label?.trim() ?? '';
+    final hexClean = seedHex?.trim() ?? '';
+    final String? initial = trimmedLabel.isNotEmpty
+        ? String.fromCharCode(trimmedLabel.runes.first).toUpperCase()
+        : (RegExp(r'^[0-9a-fA-F]{2,}').hasMatch(hexClean)
+            ? hexClean.substring(0, 2).toUpperCase()
+            : null);
+    final bool isTwoHex = trimmedLabel.isEmpty && initial != null;
+    final circle = Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
@@ -245,18 +295,164 @@ class IdentityAvatar extends StatelessWidget {
         gradient: LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [
-            cs.primaryContainer,
-            cs.tertiaryContainer,
-          ],
+          colors: [palette.$1, palette.$2],
         ),
       ),
       alignment: Alignment.center,
-      child: Icon(
-        Icons.person_rounded,
-        size: size * 0.54,
-        color: cs.onPrimaryContainer,
+      child: initial != null
+          ? Text(
+              initial,
+              style: TextStyle(
+                color: palette.$3,
+                fontSize: size * (isTwoHex ? 0.36 : 0.44),
+                fontWeight: FontWeight.w700,
+                letterSpacing: isTwoHex ? -0.3 : null,
+                fontFamily: isTwoHex ? kMonoFontFallback.first : null,
+                fontFamilyFallback: isTwoHex ? kMonoFontFallback : null,
+                height: 1,
+              ),
+            )
+          : Icon(
+              Icons.person_rounded,
+              size: size * 0.54,
+              color: palette.$3,
+            ),
+    );
+    if (!showPresence) {
+      return ExcludeSemantics(child: circle);
+    }
+    final dotSize = (size * 0.28).clamp(8.5, 13.0);
+    return ExcludeSemantics(
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          circle,
+          Positioned(
+            right: -3,
+            bottom: -3,
+            child: SyncBreathDot(
+              key: const ValueKey('avatar_presence_badge'),
+              active: syncing,
+              online: online,
+              dotSize: dotSize,
+              cutoutWidth: 2,
+              cutoutColor: presenceCutoutColor ?? cs.surfaceContainer,
+            ),
+          ),
+        ],
       ),
+    );
+  }
+
+  (Color, Color, Color) _palette(ColorScheme cs) {
+    final raw = seedHex?.trim() ?? '';
+    if (raw.isEmpty) {
+      return (cs.primaryContainer, cs.tertiaryContainer, cs.onPrimaryContainer);
+    }
+    var hash = 0x811c9dc5;
+    for (final unit in raw.codeUnits) {
+      hash ^= unit;
+      hash = (hash * 0x01000193) & 0x7fffffff;
+    }
+    final isDark = cs.brightness == Brightness.dark;
+    return switch (hash % 5) {
+      0 => (cs.primaryContainer, cs.tertiaryContainer, cs.onPrimaryContainer),
+      1 => (cs.secondaryContainer, cs.primaryContainer, cs.onSecondaryContainer),
+      2 => (cs.tertiaryContainer, cs.secondaryContainer, cs.onTertiaryContainer),
+      3 => (
+          emeraldAccent(cs).withValues(alpha: isDark ? 0.34 : 0.22),
+          cs.secondaryContainer,
+          cs.onSurface,
+        ),
+      _ => (
+          cs.errorContainer.withValues(alpha: isDark ? 0.72 : 0.86),
+          cs.tertiaryContainer,
+          cs.onSurface,
+        ),
+    };
+  }
+}
+
+class CopyIdentityIconButton extends StatefulWidget {
+  final String userHex;
+  final bool tonal;
+  final double iconSize;
+  final String? tooltip;
+
+  const CopyIdentityIconButton({
+    super.key,
+    required this.userHex,
+    this.tonal = false,
+    this.iconSize = 18,
+    this.tooltip,
+  });
+
+  @override
+  State<CopyIdentityIconButton> createState() => _CopyIdentityIconButtonState();
+}
+
+class _CopyIdentityIconButtonState extends State<CopyIdentityIconButton> {
+  bool _copied = false;
+  Timer? _resetTimer;
+
+  @override
+  void dispose() {
+    _resetTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _handleCopy() async {
+    await copyTextToClipboard(widget.userHex);
+    if (!mounted) {
+      return;
+    }
+    _resetTimer?.cancel();
+    setState(() => _copied = true);
+    _resetTimer = Timer(const Duration(milliseconds: 1200), () {
+      if (mounted) {
+        setState(() => _copied = false);
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
+    final emerald = emeraldAccent(cs);
+    final tooltipMsg =
+        _copied ? l10n.copied : (widget.tooltip ?? l10n.copyIdentityTooltip);
+    final icon = AnimatedSwitcher(
+      duration: const Duration(milliseconds: 160),
+      transitionBuilder: (child, anim) => FadeTransition(
+        opacity: anim,
+        child: ScaleTransition(scale: anim, child: child),
+      ),
+      child: Icon(
+        _copied ? Icons.check_rounded : Icons.copy_rounded,
+        key: ValueKey(_copied ? 'copied' : 'copy'),
+        size: widget.iconSize,
+        color: _copied ? emerald : null,
+      ),
+    );
+    if (widget.tonal) {
+      return IconButton.filledTonal(
+        onPressed: _handleCopy,
+        tooltip: tooltipMsg,
+        style: _copied
+            ? IconButton.styleFrom(
+                backgroundColor: emerald.withValues(alpha: 0.16),
+                foregroundColor: emerald,
+              )
+            : null,
+        icon: icon,
+      );
+    }
+    return IconButton(
+      onPressed: _handleCopy,
+      tooltip: tooltipMsg,
+      visualDensity: VisualDensity.compact,
+      icon: icon,
     );
   }
 }
@@ -265,12 +461,14 @@ class IdentityKeyChip extends StatefulWidget {
   final String userHex;
   final bool compact;
   final bool filled;
+  final bool showAvatar;
 
   const IdentityKeyChip({
     super.key,
     required this.userHex,
     this.compact = false,
     this.filled = true,
+    this.showAvatar = true,
   });
 
   @override
@@ -333,7 +531,26 @@ class _IdentityKeyChipState extends State<IdentityKeyChip> {
                     : const EdgeInsets.only(right: 4, top: 2, bottom: 2),
                 child: Row(
                   children: [
-                    IdentityAvatar(size: widget.compact ? 24 : 28),
+                    if (widget.showAvatar)
+                      IdentityAvatar(
+                        size: widget.compact ? 24 : 28,
+                        seedHex: widget.userHex,
+                      )
+                    else
+                      Container(
+                        width: widget.compact ? 24 : 28,
+                        height: widget.compact ? 24 : 28,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          color: cs.surfaceContainerHigh,
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          Icons.key_rounded,
+                          size: widget.compact ? 14 : 15,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
@@ -386,6 +603,7 @@ String localizeClientError(
     ClientErrorCodeDto.invalidInput => l10n.errInvalidInput,
     ClientErrorCodeDto.notFound => l10n.errNotFound,
     ClientErrorCodeDto.alreadyExists => l10n.errAlreadyExists,
+    ClientErrorCodeDto.duplicateAccount => l10n.errDuplicateAccount,
     ClientErrorCodeDto.permissionDenied => l10n.errPermissionDenied,
     ClientErrorCodeDto.keyHostUnavailable => l10n.errKeyHostUnavailable,
     ClientErrorCodeDto.storageBusy => l10n.errStorageBusy,
@@ -395,6 +613,14 @@ String localizeClientError(
     ClientErrorCodeDto.networkError => l10n.errNetworkError,
     ClientErrorCodeDto.deviceRetired => l10n.errDeviceRetired,
     ClientErrorCodeDto.conflict => l10n.errConflict,
+    ClientErrorCodeDto.readOnly => l10n.errReadOnly,
+    ClientErrorCodeDto.notADirectory => l10n.errNotADirectory,
+    ClientErrorCodeDto.isADirectory => l10n.errIsADirectory,
+    ClientErrorCodeDto.sessionInvalidated => l10n.errSessionInvalidated,
+    ClientErrorCodeDto.cancelled => l10n.errCancelled,
+    ClientErrorCodeDto.unsupported => l10n.errUnsupported,
+    ClientErrorCodeDto.wrongPassword => l10n.errWrongPassword,
+    ClientErrorCodeDto.unsupportedCardType => l10n.errUnsupportedCardType,
     ClientErrorCodeDto.internal => l10n.errInternal,
     null => (detail != null && detail.isNotEmpty) ? l10n.errInternal : '',
   };
@@ -488,6 +714,521 @@ class VerificationIdBlock extends StatelessWidget {
           style: monoStyle,
         ),
       ],
+    );
+  }
+}
+
+class CopyableCodeBox extends StatelessWidget {
+  final String label;
+  final String code;
+  final Key? copyButtonKey;
+  final String copyLabel;
+  final VoidCallback onCopy;
+
+  const CopyableCodeBox({
+    super.key,
+    required this.label,
+    required this.code,
+    this.copyButtonKey,
+    required this.copyLabel,
+    required this.onCopy,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainer,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: cs.onSurfaceVariant,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                SelectableText(
+                  code,
+                  maxLines: 2,
+                  style: TextStyle(
+                    color: cs.onSurface,
+                    fontSize: 12,
+                    fontFamily: kMonoFontFallback.first,
+                    fontFamilyFallback: kMonoFontFallback,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 10),
+          FilledButton.tonal(
+            key: copyButtonKey,
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(64, 36),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            ),
+            onPressed: onCopy,
+            child: Text(copyLabel),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+const int _kDecodedIconCacheMaxEntries = 128;
+
+final LinkedHashMap<String, ({Uint8List bytes, bool isSvg})>
+    _decodedIconCache =
+    LinkedHashMap<String, ({Uint8List bytes, bool isSvg})>();
+
+({Uint8List bytes, bool isSvg})? _getOrDecodeIconBytes(String url) {
+  final cached = _decodedIconCache.remove(url);
+  if (cached != null) {
+    _decodedIconCache[url] = cached;
+    return cached;
+  }
+  ({Uint8List bytes, bool isSvg})? decoded;
+  try {
+    if (url.startsWith('data:image/svg+xml;base64,')) {
+      decoded = (
+        bytes: Uint8List.fromList(
+          base64Decode(url.substring('data:image/svg+xml;base64,'.length)),
+        ),
+        isSvg: true,
+      );
+    } else {
+      const rasterPrefixes = [
+        'data:image/png;base64,',
+        'data:image/jpeg;base64,',
+        'data:image/webp;base64,',
+      ];
+      for (final prefix in rasterPrefixes) {
+        if (url.startsWith(prefix)) {
+          decoded = (
+            bytes: Uint8List.fromList(
+              base64Decode(url.substring(prefix.length)),
+            ),
+            isSvg: false,
+          );
+          break;
+        }
+      }
+    }
+  } catch (_) {
+    return null;
+  }
+  if (decoded == null) {
+    return null;
+  }
+  if (_decodedIconCache.length >= _kDecodedIconCacheMaxEntries) {
+    _decodedIconCache.remove(_decodedIconCache.keys.first);
+  }
+  _decodedIconCache[url] = decoded;
+  return decoded;
+}
+
+Widget? decodeSafeIconDataUrl(
+  String? iconDataUrl, {
+  required double size,
+  BoxFit fit = BoxFit.cover,
+}) {
+  final url = iconDataUrl?.trim();
+  if (url == null || url.isEmpty) {
+    return null;
+  }
+  final decoded = _getOrDecodeIconBytes(url);
+  if (decoded == null) {
+    return null;
+  }
+  if (decoded.isSvg) {
+    return SvgPicture.memory(
+      decoded.bytes,
+      width: size,
+      height: size,
+      fit: fit,
+      excludeFromSemantics: true,
+    );
+  }
+  return Image.memory(
+    decoded.bytes,
+    width: size,
+    height: size,
+    fit: fit,
+    gaplessPlayback: true,
+    excludeFromSemantics: true,
+  );
+}
+
+const List<List<Color>> _spaceJewelPalettes = [
+  [Color(0xFF38BDF8), Color(0xFF3B82F6), Color(0xFF4F46E5)], // Cobalt / Indigo
+  [Color(0xFFC084FC), Color(0xFF8B5CF6), Color(0xFFD946EF)], // Violet / Fuchsia
+  [Color(0xFF34D399), Color(0xFF10B981), Color(0xFF0D9488)], // Mint / Teal
+  [Color(0xFFFB923C), Color(0xFFF43F5E), Color(0xFFE11D48)], // Coral / Crimson
+  [Color(0xFFFDE047), Color(0xFFF59E0B), Color(0xFFEA580C)], // Amber / Sunset
+  [Color(0xFF67E8F9), Color(0xFF06B6D4), Color(0xFF0284C7)], // Sky / Ocean
+  [Color(0xFFA3E635), Color(0xFF22C55E), Color(0xFF059669)], // Lime / Jade
+  [Color(0xFFFDA4AF), Color(0xFFEC4899), Color(0xFF9333EA)], // Peach / Plum
+];
+
+int _fnv1aHash(String input) {
+  var hash = 0x811c9dc5;
+  for (final unit in input.codeUnits) {
+    hash ^= unit;
+    hash = (hash * 0x01000193) & 0x7fffffff;
+  }
+  return hash;
+}
+
+String spaceMonogram(String name) {
+  final trimmed = name.trim();
+  if (trimmed.isEmpty) {
+    return 'S';
+  }
+  return String.fromCharCode(trimmed.runes.first).toUpperCase();
+}
+
+Color spaceAccentColor(String spaceHex) {
+  final hash = _fnv1aHash(spaceHex);
+  return _spaceJewelPalettes[hash % _spaceJewelPalettes.length][1];
+}
+
+class _SpaceEmblemMotifPainter extends CustomPainter {
+  final int variant;
+
+  const _SpaceEmblemMotifPainter({required this.variant});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final fillPaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.14)
+      ..style = PaintingStyle.fill;
+    final strokePaint = Paint()
+      ..color = Colors.white.withValues(alpha: 0.18)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = math.max(1.2, size.width * 0.045);
+
+    switch (variant % 4) {
+      case 0:
+        // Orbital rings
+        canvas.drawCircle(
+          Offset(size.width * 0.84, size.height * 0.84),
+          size.width * 0.42,
+          strokePaint,
+        );
+        canvas.drawCircle(
+          Offset(size.width * 0.18, size.height * 0.18),
+          size.width * 0.20,
+          fillPaint,
+        );
+      case 1:
+        // Tilted geometric facet
+        canvas.save();
+        canvas.translate(size.width * 0.78, size.height * 0.78);
+        canvas.rotate(0.48);
+        final rect = Rect.fromCenter(
+          center: Offset.zero,
+          width: size.width * 0.56,
+          height: size.height * 0.56,
+        );
+        canvas.drawRRect(
+          RRect.fromRectAndRadius(rect, Radius.circular(size.width * 0.12)),
+          fillPaint,
+        );
+        canvas.restore();
+        canvas.drawCircle(
+          Offset(size.width * 0.24, size.height * 0.22),
+          size.width * 0.12,
+          strokePaint,
+        );
+      case 2:
+        // Constellation bubbles
+        canvas.drawCircle(
+          Offset(size.width * 0.82, size.height * 0.24),
+          size.width * 0.24,
+          fillPaint,
+        );
+        canvas.drawCircle(
+          Offset(size.width * 0.20, size.height * 0.82),
+          size.width * 0.28,
+          fillPaint,
+        );
+        canvas.drawCircle(
+          Offset(size.width * 0.78, size.height * 0.82),
+          size.width * 0.10,
+          strokePaint,
+        );
+      default:
+        // Diagonal prism ribbons
+        canvas.save();
+        canvas.translate(size.width * 0.5, size.height * 0.5);
+        canvas.rotate(-0.55);
+        final bandA = Rect.fromCenter(
+          center: Offset(0, size.height * 0.24),
+          width: size.width * 1.5,
+          height: size.height * 0.22,
+        );
+        final bandB = Rect.fromCenter(
+          center: Offset(0, -size.height * 0.30),
+          width: size.width * 1.5,
+          height: size.height * 0.14,
+        );
+        canvas.drawRect(bandA, fillPaint);
+        canvas.drawRect(bandB, fillPaint);
+        canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _SpaceEmblemMotifPainter oldDelegate) =>
+      oldDelegate.variant != variant;
+}
+
+class SpaceAvatar extends StatelessWidget {
+  final String spaceHex;
+  final String name;
+  final String? iconDataUrl;
+  final double size;
+  final double? radius;
+
+  const SpaceAvatar({
+    super.key,
+    required this.spaceHex,
+    required this.name,
+    this.iconDataUrl,
+    this.size = 40,
+    this.radius,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = cs.brightness == Brightness.dark;
+    final effectiveRadius = radius ?? (size * 0.30);
+    final trimmedUrl = iconDataUrl?.trim();
+    final isSvg =
+        trimmedUrl != null && trimmedUrl.startsWith('data:image/svg+xml;base64,');
+    final decoded = decodeSafeIconDataUrl(
+      trimmedUrl,
+      size: isSvg ? size * 0.80 : size,
+      fit: isSvg ? BoxFit.contain : BoxFit.cover,
+    );
+
+    if (decoded != null) {
+      return ExcludeSemantics(
+        child: Container(
+          width: size,
+          height: size,
+          decoration: BoxDecoration(
+            color:
+                isDark ? cs.surfaceContainerHigh : cs.surfaceContainerLowest,
+            borderRadius: BorderRadius.circular(effectiveRadius),
+            border: Border.all(
+              color: cs.outlineVariant.withValues(alpha: 0.55),
+            ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.24 : 0.08),
+                blurRadius: 8,
+                offset: const Offset(0, 2),
+              ),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(
+              math.max(0.0, effectiveRadius - 1),
+            ),
+            child: isSvg
+                ? Padding(
+                    padding: EdgeInsets.all(size * 0.10),
+                    child: Center(child: decoded),
+                  )
+                : decoded,
+          ),
+        ),
+      );
+    }
+
+    final hash = _fnv1aHash(spaceHex);
+    final palette = _spaceJewelPalettes[hash % _spaceJewelPalettes.length];
+    final motifVariant = (hash >> 4) % 4;
+
+    return ExcludeSemantics(
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(effectiveRadius),
+          boxShadow: [
+            BoxShadow(
+              color: palette[1].withValues(alpha: 0.28),
+              blurRadius: 8,
+              offset: const Offset(0, 3),
+            ),
+          ],
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(effectiveRadius),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topLeft,
+                    end: Alignment.bottomRight,
+                    stops: const [0.0, 0.52, 1.0],
+                    colors: palette,
+                  ),
+                ),
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: RadialGradient(
+                    center: const Alignment(-0.55, -0.55),
+                    radius: 0.95,
+                    colors: [
+                      Colors.white.withValues(alpha: 0.34),
+                      Colors.white.withValues(alpha: 0.0),
+                    ],
+                  ),
+                ),
+              ),
+              CustomPaint(
+                painter: _SpaceEmblemMotifPainter(variant: motifVariant),
+              ),
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(effectiveRadius),
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.24),
+                    width: 1,
+                  ),
+                ),
+              ),
+              Center(
+                child: Text(
+                  spaceMonogram(name),
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: size * 0.44,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: -0.3,
+                    height: 1,
+                    shadows: [
+                      Shadow(
+                        color: Colors.black.withValues(alpha: 0.18),
+                        blurRadius: 4,
+                        offset: const Offset(0, 1),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class AppIconBadge extends StatelessWidget {
+  final String appId;
+  final String? iconDataUrl;
+  final String? accent;
+  final double size;
+  final double? radius;
+
+  const AppIconBadge({
+    super.key,
+    required this.appId,
+    this.iconDataUrl,
+    this.accent,
+    this.size = 36,
+    this.radius,
+  });
+
+  static const List<List<Color>> _fallbackPalettes = [
+    [Color(0xFF60A5FA), Color(0xFF2563EB)],
+    [Color(0xFFFBBF24), Color(0xFFEA580C)],
+    [Color(0xFF34D399), Color(0xFF059669)],
+    [Color(0xFFA78BFA), Color(0xFF6D28D9)],
+    [Color(0xFFFB7185), Color(0xFFE11D48)],
+    [Color(0xFF38BDF8), Color(0xFF0284C7)],
+  ];
+
+  List<Color> _fallbackColors() {
+    final raw = accent?.trim();
+    if (raw != null && RegExp(r'^#[0-9a-fA-F]{6}$').hasMatch(raw)) {
+      final rgb = int.parse(raw.substring(1), radix: 16);
+      final base = Color(0xFF000000 | rgb);
+      final lighter = Color.lerp(base, const Color(0xFFFFFFFF), 0.24) ?? base;
+      return [lighter, base];
+    }
+    var hash = 0;
+    for (var i = 0; i < appId.length; i++) {
+      hash = (hash * 31 + appId.codeUnitAt(i)) & 0x7fffffff;
+    }
+    return _fallbackPalettes[hash % _fallbackPalettes.length];
+  }
+
+  Widget? _decodeIconWidget() => decodeSafeIconDataUrl(
+        iconDataUrl,
+        size: size,
+        fit: BoxFit.cover,
+      );
+
+  @override
+  Widget build(BuildContext context) {
+    final effectiveRadius = radius ?? (size * 0.28);
+    final decoded = _decodeIconWidget();
+    final colors = _fallbackColors();
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(effectiveRadius),
+        gradient: decoded == null
+            ? LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: colors,
+              )
+            : null,
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.14),
+            blurRadius: 6,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(effectiveRadius),
+        child: decoded ??
+            Center(
+              child: Icon(
+                Icons.apps_rounded,
+                size: size * 0.56,
+                color: Colors.white,
+              ),
+            ),
+      ),
     );
   }
 }

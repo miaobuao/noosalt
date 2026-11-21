@@ -24,6 +24,9 @@ async fn runtime_publication_and_fault_follow_the_real_namespace() {
     let endpoint = TransportEndpoint::bind(iroh::Endpoint::builder(iroh::endpoint::presets::N0))
         .await
         .unwrap();
+    let memory_lookup = iroh::address_lookup::memory::MemoryLookup::new();
+    let gossip = iroh_gossip::Gossip::builder().spawn(endpoint.net().inner().clone());
+    let (gossip_tx, _gossip_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let inner: Arc<RuntimeInner<WebInstallationRepository, WebObjectRepository>> =
         Arc::new(RuntimeInner {
@@ -36,6 +39,13 @@ async fn runtime_publication_and_fault_follow_the_real_namespace() {
                 peer_addrs: BTreeMap::new(),
                 peer_backoff: BTreeMap::new(),
                 peer_idle: BTreeMap::new(),
+                peer_hints: BTreeMap::new(),
+                pending_space_roots: BTreeMap::new(),
+                pending_invitation_domains: BTreeSet::new(),
+                domain_sync_progress: BTreeMap::new(),
+                last_progress_emit: BTreeMap::new(),
+                sync_wake_seq: 0,
+                memory_lookup: memory_lookup.clone(),
                 verified_complete_bodies: BTreeSet::new(),
                 domain_anchors: BTreeMap::new(),
                 identity_profile: IdentityProfileId::from_bytes([1; 32]),
@@ -48,11 +58,14 @@ async fn runtime_publication_and_fault_follow_the_real_namespace() {
                 shutdown: false,
             }),
             endpoint,
+            gossip,
+            gossip_tx,
             event_notify: Notify::new(),
             work_notify: Notify::new(),
             shutdown_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             peer_conns: tokio::sync::Mutex::new(BTreeMap::new()),
+            realtime_conns: tokio::sync::Mutex::new(BTreeMap::new()),
             enrollee_conn: tokio::sync::Mutex::new(None),
         });
     let mut cx = Context::from_waker(Waker::noop());

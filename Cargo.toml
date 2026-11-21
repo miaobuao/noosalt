@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/space-apps", "crates/sys-apps", "crates/space-shell", "crates/client-core", "crates/gui-bridge"]
+members = ["crates/protocol-types", "crates/protocol-crypto", "crates/identity-root", "crates/replica-kernel", "crates/net-transport", "crates/device-session", "crates/crdt-doc", "crates/peer-workflows", "crates/local-repository", "crates/platform-keyhost", "crates/peer-transport", "crates/peer-runtime", "crates/space-vfs", "crates/space-vfs-adapters", "crates/space-apps", "crates/sys-apps", "crates/space-shell", "crates/space-shell-wasm", "crates/client-core", "crates/gui-bridge"]
 
 [workspace.package]
 edition = "2024"
@@ -11,9 +11,15 @@ license = "AGPL-3.0-only"
 client-core = { path = "crates/client-core" }
 crdt-doc = { path = "crates/crdt-doc" }
 space-vfs = { path = "crates/space-vfs" }
+space-vfs-adapters = { path = "crates/space-vfs-adapters" }
 space-apps = { path = "crates/space-apps" }
 sys-apps = { path = "crates/sys-apps" }
 space-shell = { path = "crates/space-shell" }
+space-shell-wasm = { path = "crates/space-shell-wasm" }
+async-trait = "=0.1.92"
+bashkit = { version = "=0.21.0", default-features = false, features = ["jq", "terminal"] }
+send_wrapper = { version = "=0.6.0", features = ["futures"] }
+web-time = "=1.1.0"
 protocol-types = { path = "crates/protocol-types" }
 protocol-crypto = { path = "crates/protocol-crypto" }
 identity-root = { path = "crates/identity-root" }
@@ -26,7 +32,9 @@ platform-keyhost = { path = "crates/platform-keyhost" }
 peer-transport = { path = "crates/peer-transport" }
 peer-runtime = { path = "crates/peer-runtime" }
 flutter_rust_bridge = "=2.13.0"
+bytes = "=1.12.1"
 iroh = { version = "=1.4.1", default-features = false, features = ["tls-ring"] }
+iroh-gossip = { version = "=0.103.0", default-features = false, features = ["net"] }
 tokio = { version = "=1.54.1", features = ["macros"] }
 futures-util = { version = "=0.3.34", default-features = false, features = ["std"] }
 secret-service = { version = "=5.2.0", default-features = false, features = ["rt-async-io-crypto-rust"] }
@@ -35,8 +43,11 @@ rusqlite = { version = "=0.41.1", default-features = false, features = ["bundled
 rustix = { version = "=1.1.6", features = ["fs"] }
 hpke = { version = "=0.15.1", default-features = false, features = ["alloc", "x25519", "chacha"] }
 chacha20 = { version = "=0.10.2", default-features = false, features = ["rng", "zeroize"] }
+argon2 = { version = "=0.5.3", default-features = false, features = ["zeroize"] }
+base64 = { version = "=0.22.1", default-features = false, features = ["alloc"] }
 bip39 = { version = "=3.0.0", default-features = false, features = ["alloc", "zeroize"] }
 blake3 = "=1.8.7"
+loro = "=1.18.0"
 fastcdc = { version = "=5.0.0", default-features = false }
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
@@ -91,3 +102,11 @@ all = "warn"
 # Keep workspace debug checks while avoiding debug-mode crypto in body tests.
 [profile.test.package."*"]
 opt-level = 2
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

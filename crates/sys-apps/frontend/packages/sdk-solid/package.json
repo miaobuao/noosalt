@@ -1,0 +1,12 @@
+{
+  "name": "@noosalt/sdk-solid",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "dependencies": {
+    "@noosalt/sdk": "workspace:*",
+    "solid-js": "1.9.20"
+  }
+}

@@ -738,7 +738,10 @@ async fn aes_gcm_unwrap(
     let pt_buf = pt_js
         .dyn_into::<ArrayBuffer>()
         .map_err(|_| KeyHostError::InvalidKey)?;
-    Ok(Zeroizing::new(Uint8Array::new(&pt_buf).to_vec()))
+    let pt_view = Uint8Array::new(&pt_buf);
+    let plain = Zeroizing::new(pt_view.to_vec());
+    pt_view.fill(0, 0, pt_view.length());
+    Ok(plain)
 }
 
 /// Initializes the isolated IndexedDB store `noosalt-keyhost-v1:{namespace}`,
@@ -863,7 +866,8 @@ pub async fn flush_store_key_host(namespace: &str) -> Result<(), KeyHostError> {
     Ok(())
 }
 
-/// Clears all in-memory and IndexedDB wrapping/sealed keys for `namespace`.
+/// Clears and deletes the IndexedDB database `noosalt-keyhost-v1:{namespace}`
+/// along with all in-memory wrapping/sealed keys for `namespace`.
 /// The ownership and cancellation contract of [`open_store_key_host`] applies.
 pub async fn delete_store_key_host(namespace: &str) -> Result<(), KeyHostError> {
     let activity = KeyHostActivity::begin(namespace)?;
@@ -880,8 +884,35 @@ pub async fn delete_store_key_host(namespace: &str) -> Result<(), KeyHostError> 
     KEYHOST_IDB_HANDLES.with(|map| {
         map.borrow_mut().remove(namespace);
     });
+    delete_keyhost_idb(namespace).await?;
+    if let Ok(mut guard) = states_map().lock() {
+        guard.remove(namespace);
+    }
     activity.complete();
     Ok(())
+}
+
+async fn delete_keyhost_idb(namespace: &str) -> Result<(), KeyHostError> {
+    let factory = indexed_db_factory()?;
+    let request: IdbOpenDbRequest = factory
+        .delete_database(&keyhost_db_name(namespace))
+        .map_err(|_| KeyHostError::Unavailable)?;
+    let (slot, fut) = oneshot_pair::<()>();
+    let slot_ok = Rc::clone(&slot);
+    let on_success = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        resolve_oneshot(&slot_ok, Ok(()));
+    });
+    let on_error = Closure::<dyn FnMut(Event)>::new(move |_ev: Event| {
+        resolve_oneshot(&slot, Err(KeyHostError::OutcomeUnknown));
+    });
+    request.set_onsuccess(Some(on_success.as_ref().unchecked_ref()));
+    request.set_onerror(Some(on_error.as_ref().unchecked_ref()));
+    let result = fut.await;
+    request.set_onsuccess(None);
+    request.set_onerror(None);
+    drop(on_success);
+    drop(on_error);
+    result
 }
 
 /// WebCrypto + isolated IndexedDB store-key adapter for `wasm32` runtimes.

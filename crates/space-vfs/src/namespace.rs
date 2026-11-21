@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{
+    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct HandleId(pub u64);
@@ -277,6 +279,20 @@ impl Namespace {
         }
     }
 
+    pub async fn read_range(
+        &self,
+        path: &VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> Result<VfsReadChunk, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => backend.read_range(&rel_path, offset, len).await,
+        }
+    }
+
     pub async fn write(&self, path: &VfsPath, data: &[u8]) -> Result<(), VfsError> {
         match self.resolve(path)? {
             ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
@@ -290,6 +306,30 @@ impl Namespace {
                     return Err(VfsError::ReadOnly);
                 }
                 backend.write(&rel_path, data).await
+            }
+        }
+    }
+
+    pub async fn write_cas(
+        &self,
+        path: &VfsPath,
+        data: &[u8],
+        expected_version_hex: Option<&str>,
+    ) -> Result<Option<String>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend
+                    .write_cas(&rel_path, data, expected_version_hex)
+                    .await
             }
         }
     }
@@ -396,6 +436,23 @@ impl Namespace {
         self.read(&path).await
     }
 
+    pub async fn read_handle_range(
+        &self,
+        handle: HandleId,
+        offset: u64,
+        len: u64,
+    ) -> Result<VfsReadChunk, VfsError> {
+        self.ensure_valid()?;
+        let path = {
+            let handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            handles.get(&handle).ok_or(VfsError::NotFound)?.path.clone()
+        };
+        self.read_range(&path, offset, len).await
+    }
+
     pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
         self.ensure_valid()?;
         let (path, writable) = {
@@ -410,6 +467,27 @@ impl Namespace {
             return Err(VfsError::ReadOnly);
         }
         self.write(&path, data).await
+    }
+
+    pub async fn write_handle_cas(
+        &self,
+        handle: HandleId,
+        data: &[u8],
+        expected_version_hex: Option<&str>,
+    ) -> Result<Option<String>, VfsError> {
+        self.ensure_valid()?;
+        let (path, writable) = {
+            let handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+            (entry.path.clone(), entry.writable)
+        };
+        if !writable {
+            return Err(VfsError::ReadOnly);
+        }
+        self.write_cas(&path, data, expected_version_hex).await
     }
 
     pub fn close_handle(&self, handle: HandleId) -> Result<(), VfsError> {

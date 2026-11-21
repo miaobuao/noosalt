@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::control::ControlScope;
 use protocol_types::{
-    AccessDomainId, DeviceRef, IdentityProfileId, IntentNonce, OperationId, ProtocolProfileId,
-    UserId,
+    AccessDomainId, DeviceRef, IdentityProfileId, IntentNonce, InvitationId, OperationId,
+    ProtocolProfileId, UserId,
 };
+use replica_kernel::SignedGrantV1;
 use replica_kernel::authority::{DomainChange, DomainProposal, Role};
 use replica_kernel::identity::DeviceChanges;
 use replica_kernel::{ControlStatus, Kernel, RuleError, SignedRequest, Subject};
@@ -28,24 +29,36 @@ pub enum OutboxIntent {
     DomainSeal {
         domain: AccessDomainId,
     },
+    DomainGrantAdmission {
+        domain: AccessDomainId,
+        profile: ProtocolProfileId,
+        grant: Box<SignedGrantV1>,
+        user: UserId,
+    },
+    DomainRevokeGrant {
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    },
 }
 
 impl OutboxIntent {
     pub fn scope(&self) -> ControlScope {
         match self {
             Self::UserChanges { .. } => panic!("use scope_for(requester) for UserChanges"),
-            Self::DomainMember { domain, .. } | Self::DomainSeal { domain } => {
-                ControlScope::Domain(*domain)
-            }
+            Self::DomainMember { domain, .. }
+            | Self::DomainSeal { domain }
+            | Self::DomainGrantAdmission { domain, .. }
+            | Self::DomainRevokeGrant { domain, .. } => ControlScope::Domain(*domain),
         }
     }
 
     pub fn scope_for(&self, requester: Subject) -> ControlScope {
         match self {
             Self::UserChanges { .. } => ControlScope::User(requester.user),
-            Self::DomainMember { domain, .. } | Self::DomainSeal { domain } => {
-                ControlScope::Domain(*domain)
-            }
+            Self::DomainMember { domain, .. }
+            | Self::DomainSeal { domain }
+            | Self::DomainGrantAdmission { domain, .. }
+            | Self::DomainRevokeGrant { domain, .. } => ControlScope::Domain(*domain),
         }
     }
 
@@ -85,14 +98,34 @@ impl OutboxIntent {
                     return false;
                 }
                 authority
-                    .member_roles()
-                    .is_ok_and(|roles| roles.get(user).copied() == *role)
+                    .member_role(*user)
+                    .is_ok_and(|existing| existing == *role)
             }
             Self::DomainSeal { domain } => {
                 let Ok(authority) = kernel.authority(*domain) else {
                     return false;
                 };
                 authority.status() == ControlStatus::Ready
+            }
+            Self::DomainGrantAdmission { domain, user, .. } => {
+                let Ok(authority) = kernel.authority(*domain) else {
+                    return false;
+                };
+                if authority.status() != ControlStatus::Ready {
+                    return false;
+                }
+                authority
+                    .member_role(*user)
+                    .is_ok_and(|existing| existing.is_some())
+            }
+            Self::DomainRevokeGrant { domain, grant_id } => {
+                let Ok(authority) = kernel.authority(*domain) else {
+                    return false;
+                };
+                if authority.status() != ControlStatus::Ready {
+                    return false;
+                }
+                authority.is_grant_revoked(*grant_id).unwrap_or(false)
             }
         }
     }
@@ -133,6 +166,27 @@ impl WireValue for OutboxIntent {
                 encoder.unsigned(2);
                 domain.encode(encoder);
             }
+            Self::DomainGrantAdmission {
+                domain,
+                profile,
+                grant,
+                user,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(3);
+                domain.encode(encoder);
+                profile.encode(encoder);
+                grant.encode(encoder);
+                user.encode(encoder);
+            }
+            Self::DomainRevokeGrant { domain, grant_id } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(4);
+                domain.encode(encoder);
+                grant_id.encode(encoder);
+            }
         }
     }
 
@@ -163,6 +217,16 @@ impl WireValue for OutboxIntent {
             }
             (3, 2) => Ok(Self::DomainSeal {
                 domain: AccessDomainId::decode(decoder)?,
+            }),
+            (6, 3) => Ok(Self::DomainGrantAdmission {
+                domain: AccessDomainId::decode(decoder)?,
+                profile: ProtocolProfileId::decode(decoder)?,
+                grant: Box::new(SignedGrantV1::decode(decoder)?),
+                user: UserId::decode(decoder)?,
+            }),
+            (4, 4) => Ok(Self::DomainRevokeGrant {
+                domain: AccessDomainId::decode(decoder)?,
+                grant_id: InvitationId::decode(decoder)?,
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -527,6 +591,28 @@ impl ManagementOutboxIndex {
             }
             (OutboxIntent::DomainSeal { .. }, OutboxRequest::Domain(req))
                 if req.body.action.change == DomainChange::Seal =>
+            {
+                Ok(())
+            }
+            (
+                OutboxIntent::DomainGrantAdmission { grant, user, .. },
+                OutboxRequest::Domain(req),
+            ) if matches!(
+                &req.body.action.change,
+                DomainChange::AdmitMemberWithGrant {
+                    grant: req_grant,
+                    user: req_user,
+                    ..
+                } if req_grant.as_ref() == grant.as_ref() && req_user == user
+            ) =>
+            {
+                Ok(())
+            }
+            (OutboxIntent::DomainRevokeGrant { grant_id, .. }, OutboxRequest::Domain(req))
+                if req.body.action.change
+                    == DomainChange::RevokeGrant {
+                        grant_id: *grant_id,
+                    } =>
             {
                 Ok(())
             }

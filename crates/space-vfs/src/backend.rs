@@ -1,9 +1,15 @@
 use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
 
-use net_transport::ScopedFuture;
 use serde::{Deserialize, Serialize};
 
 use crate::VfsPath;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+pub type ScopedFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum VfsNodeKind {
@@ -51,12 +57,28 @@ pub struct VfsFileVersion {
     pub parent_count: u64,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsReadChunk {
+    pub data: Vec<u8>,
+    pub total_size: u64,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct VfsFileTip {
+    pub version_hex: String,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VfsError {
     NotFound,
     PermissionDenied,
     ReadOnly,
     AlreadyExists,
+    Conflict,
+    Cancelled,
+    Unsupported,
     NotADirectory,
     IsADirectory,
     InvalidPath,
@@ -73,6 +95,9 @@ impl fmt::Display for VfsError {
             Self::PermissionDenied => f.write_str("permission denied"),
             Self::ReadOnly => f.write_str("read-only filesystem"),
             Self::AlreadyExists => f.write_str("entry already exists"),
+            Self::Conflict => f.write_str("version conflict"),
+            Self::Cancelled => f.write_str("operation cancelled"),
+            Self::Unsupported => f.write_str("operation not supported"),
             Self::NotADirectory => f.write_str("not a directory"),
             Self::IsADirectory => f.write_str("is a directory"),
             Self::InvalidPath => f.write_str("invalid virtual path"),
@@ -105,4 +130,46 @@ pub trait VfsBackend: Send + Sync {
         from: &'a VfsPath,
         to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>>;
+
+    fn read_range<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        offset: u64,
+        len: u64,
+    ) -> ScopedFuture<'a, Result<VfsReadChunk, VfsError>> {
+        Box::pin(async move {
+            let bytes = self.read(path).await?;
+            let total_size = bytes.len() as u64;
+            let start = usize::try_from(offset)
+                .unwrap_or(bytes.len())
+                .min(bytes.len());
+            let end = if len == 0 {
+                bytes.len()
+            } else {
+                start
+                    .saturating_add(usize::try_from(len).unwrap_or(usize::MAX))
+                    .min(bytes.len())
+            };
+            Ok(VfsReadChunk {
+                data: bytes[start..end].to_vec(),
+                total_size,
+                eof: end >= bytes.len(),
+            })
+        })
+    }
+
+    fn write_cas<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            if expected_version_hex.is_some() {
+                return Err(VfsError::Unsupported);
+            }
+            self.write(path, data).await?;
+            Ok(None)
+        })
+    }
 }

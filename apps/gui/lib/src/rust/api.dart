@@ -21,8 +21,26 @@ BundlePreviewDto inspectInvitationBundle({required String bundleHex}) =>
       bundleHex: bundleHex,
     );
 
-PreparedRecoveryCardDto prepareRecoveryCard() =>
-    GuiBridgeLib.instance.api.crateApiPrepareRecoveryCard();
+BundlePreviewDto inspectRecoveryAssistBundle({required String bundleHex}) =>
+    GuiBridgeLib.instance.api.crateApiInspectRecoveryAssistBundle(
+      bundleHex: bundleHex,
+    );
+
+RecoveryCardPreviewDto inspectRecoveryCard({required List<int> cardInput}) =>
+    GuiBridgeLib.instance.api.crateApiInspectRecoveryCard(cardInput: cardInput);
+
+void discardPreparedRecoveryCard({required String preparationId}) =>
+    GuiBridgeLib.instance.api.crateApiDiscardPreparedRecoveryCard(
+      preparationId: preparationId,
+    );
+
+Future<PreparedEncryptedRecoveryCardDto> prepareEncryptedRecoveryCard({
+  required String password,
+  String? hint,
+}) => GuiBridgeLib.instance.api.crateApiPrepareEncryptedRecoveryCard(
+  password: password,
+  hint: hint,
+);
 
 Future<void> exportRecoveryCardFile({
   required String targetPath,
@@ -34,24 +52,45 @@ Future<void> exportRecoveryCardFile({
   cardBytes: cardBytes,
 );
 
-Future<NodeInitDto> initNode({
-  required String dataDir,
-  String? keyFile,
-  String? recoveryOut,
-  Uint8List? confirmedRecoveryCard,
-}) => GuiBridgeLib.instance.api.crateApiInitNode(
-  dataDir: dataDir,
-  keyFile: keyFile,
-  recoveryOut: recoveryOut,
-  confirmedRecoveryCard: confirmedRecoveryCard,
+Future<NodeInitDto> initializeNodeIdentityFromPrepared({
+  required BigInt nodeId,
+  required String preparationId,
+}) => GuiBridgeLib.instance.api.crateApiInitializeNodeIdentityFromPrepared(
+  nodeId: nodeId,
+  preparationId: preparationId,
 );
 
-Future<NodeInitDto> initializeNodeIdentity({
+Future<NodeInitDto> recoverNodeIdentity({
   required BigInt nodeId,
-  required List<int> confirmedRecoveryCard,
-}) => GuiBridgeLib.instance.api.crateApiInitializeNodeIdentity(
+  required List<int> cardInput,
+  required String password,
+  required String assistBundleHex,
+}) => GuiBridgeLib.instance.api.crateApiRecoverNodeIdentity(
   nodeId: nodeId,
-  confirmedRecoveryCard: confirmedRecoveryCard,
+  cardInput: cardInput,
+  password: password,
+  assistBundleHex: assistBundleHex,
+);
+
+Future<String> createRecoveryAssistBundle({required BigInt nodeId}) =>
+    GuiBridgeLib.instance.api.crateApiCreateRecoveryAssistBundle(
+      nodeId: nodeId,
+    );
+
+Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) =>
+    GuiBridgeLib.instance.api.crateApiListDevices(nodeId: nodeId);
+
+Future<ManagementActionResultDto> requestManagementHandover({
+  required BigInt nodeId,
+}) =>
+    GuiBridgeLib.instance.api.crateApiRequestManagementHandover(nodeId: nodeId);
+
+Future<ManagementActionResultDto> retireDevice({
+  required BigInt nodeId,
+  required String deviceHex,
+}) => GuiBridgeLib.instance.api.crateApiRetireDevice(
+  nodeId: nodeId,
+  deviceHex: deviceHex,
 );
 
 Future<BigInt> openNode({
@@ -79,6 +118,26 @@ Future<SpaceSummaryDto> createSpace({
   required BigInt nodeId,
   required String name,
 }) => GuiBridgeLib.instance.api.crateApiCreateSpace(nodeId: nodeId, name: name);
+
+Future<SpaceSummaryDto> setSpaceIcon({
+  required BigInt nodeId,
+  required String spaceHex,
+  required String fileName,
+  required List<int> bytes,
+}) => GuiBridgeLib.instance.api.crateApiSetSpaceIcon(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  fileName: fileName,
+  bytes: bytes,
+);
+
+Future<SpaceSummaryDto> clearSpaceIcon({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiClearSpaceIcon(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
 
 Future<List<MemberDto>> domainMembers({
   required BigInt nodeId,
@@ -231,11 +290,15 @@ Future<InvitationCreatedDto> createSpaceInvitation({
   required String spaceHex,
   required MemberRoleDto role,
   String? expectedUserHex,
+  int? maxUses,
+  BigInt? expiresAtUnixSecs,
 }) => GuiBridgeLib.instance.api.crateApiCreateSpaceInvitation(
   nodeId: nodeId,
   spaceHex: spaceHex,
   role: role,
   expectedUserHex: expectedUserHex,
+  maxUses: maxUses,
+  expiresAtUnixSecs: expiresAtUnixSecs,
 );
 
 Future<InvitationClaimedDto> claimInvitation({
@@ -244,6 +307,40 @@ Future<InvitationClaimedDto> claimInvitation({
 }) => GuiBridgeLib.instance.api.crateApiClaimInvitation(
   nodeId: nodeId,
   bundleHex: bundleHex,
+);
+
+Future<List<PendingInvitationDto>> listPendingInvitations({
+  required BigInt nodeId,
+}) => GuiBridgeLib.instance.api.crateApiListPendingInvitations(nodeId: nodeId);
+
+Future<void> cancelPendingInvitation({
+  required BigInt nodeId,
+  required String invitationHex,
+}) => GuiBridgeLib.instance.api.crateApiCancelPendingInvitation(
+  nodeId: nodeId,
+  invitationHex: invitationHex,
+);
+
+Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
+  required BigInt nodeId,
+}) => GuiBridgeLib.instance.api.crateApiListDomainSyncProgress(nodeId: nodeId);
+
+Future<List<SpaceGrantDto>> listSpaceGrants({
+  required BigInt nodeId,
+  required String spaceHex,
+}) => GuiBridgeLib.instance.api.crateApiListSpaceGrants(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+);
+
+Future<ManagementActionResultDto> revokeSpaceGrant({
+  required BigInt nodeId,
+  required String spaceHex,
+  required String grantIdHex,
+}) => GuiBridgeLib.instance.api.crateApiRevokeSpaceGrant(
+  nodeId: nodeId,
+  spaceHex: spaceHex,
+  grantIdHex: grantIdHex,
 );
 
 Future<void> triggerSync({required BigInt nodeId}) =>
@@ -269,11 +366,11 @@ Future<Uint8List> readSysAsset({required String path}) =>
 Future<LaunchedProcessDto> procSpawnDesktop({
   required BigInt nodeId,
   required String spaceHex,
-  required bool forceBuiltin,
+  required TargetKindDto target,
 }) => GuiBridgeLib.instance.api.crateApiProcSpawnDesktop(
   nodeId: nodeId,
   spaceHex: spaceHex,
-  forceBuiltin: forceBuiltin,
+  target: target,
 );
 
 Future<LaunchedProcessDto> procSpawnApp({
@@ -288,11 +385,8 @@ Future<LaunchedProcessDto> procSpawnApp({
 
 Future<List<ProcessSummaryDto>> procList({
   required BigInt nodeId,
-  required String spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiProcList(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-);
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiProcList(nodeId: nodeId, pid: pid);
 
 Future<Uint64List> procKill({required BigInt nodeId, required BigInt pid}) =>
     GuiBridgeLib.instance.api.crateApiProcKill(nodeId: nodeId, pid: pid);
@@ -313,40 +407,38 @@ Future<List<VfsMountDto>> procGrantMount({
 
 Future<List<PackageSummaryDto>> pkgListInstalled({
   required BigInt nodeId,
-  required String spaceHex,
+  required BigInt pid,
 }) => GuiBridgeLib.instance.api.crateApiPkgListInstalled(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
 );
 
 Future<List<PackageSummaryDto>> pkgListCatalog({
   required BigInt nodeId,
-  required String spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiPkgListCatalog(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-);
+  required BigInt pid,
+}) =>
+    GuiBridgeLib.instance.api.crateApiPkgListCatalog(nodeId: nodeId, pid: pid);
 
 Future<PackageSummaryDto> pkgInspectCatalog({
   required BigInt nodeId,
-  required String spaceHex,
+  required BigInt pid,
   required String appId,
 }) => GuiBridgeLib.instance.api.crateApiPkgInspectCatalog(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
   appId: appId,
 );
 
 Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
   required BigInt nodeId,
-  required String spaceHex,
+  required BigInt pid,
   required String appId,
   required List<AppMountSpecDto> approvedMounts,
   required List<String> approvedCapabilities,
   required BigInt installedAtMs,
 }) => GuiBridgeLib.instance.api.crateApiPkgInstallOrUpdate(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
   appId: appId,
   approvedMounts: approvedMounts,
   approvedCapabilities: approvedCapabilities,
@@ -355,11 +447,11 @@ Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
 
 Future<PackageUninstallOutcomeDto> pkgUninstall({
   required BigInt nodeId,
-  required String spaceHex,
+  required BigInt pid,
   required String appId,
 }) => GuiBridgeLib.instance.api.crateApiPkgUninstall(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
   appId: appId,
 );
 
@@ -384,8 +476,8 @@ Future<CommittedOpenDto> sysCommitOpen({
   required String path,
   required String action,
   required String targetAppId,
-  OpenPrefScopeDto? savePrefScope,
-  OpenPrefMatchKindDto? savePrefMatchKind,
+  BindingScopeDto? saveBindingScope,
+  BindingMatchKindDto? saveBindingMatchKind,
 }) => GuiBridgeLib.instance.api.crateApiSysCommitOpen(
   nodeId: nodeId,
   callerPid: callerPid,
@@ -393,8 +485,8 @@ Future<CommittedOpenDto> sysCommitOpen({
   path: path,
   action: action,
   targetAppId: targetAppId,
-  savePrefScope: savePrefScope,
-  savePrefMatchKind: savePrefMatchKind,
+  saveBindingScope: saveBindingScope,
+  saveBindingMatchKind: saveBindingMatchKind,
 );
 
 Future<OpenTargetDto> sysCommitSaveAs({
@@ -411,23 +503,38 @@ Future<OpenTargetDto> sysCommitSaveAs({
   data: data,
 );
 
-Future<List<OpenPrefEntryDto>> prefsListOpenWith({
+Future<List<BindingEntryDto>> bindingsList({
   required BigInt nodeId,
-  required String spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiPrefsListOpenWith(
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiBindingsList(nodeId: nodeId, pid: pid);
+
+Future<void> bindingsSet({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BindingScopeDto scope,
+  required BindingMatchKindDto matchKind,
+  required String key,
+  required String targetPackageId,
+  String? targetUnitId,
+}) => GuiBridgeLib.instance.api.crateApiBindingsSet(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
+  scope: scope,
+  matchKind: matchKind,
+  key: key,
+  targetPackageId: targetPackageId,
+  targetUnitId: targetUnitId,
 );
 
-Future<void> prefsClearOpenWith({
+Future<void> bindingsClear({
   required BigInt nodeId,
-  required String spaceHex,
-  required OpenPrefScopeDto scope,
-  required OpenPrefMatchKindDto matchKind,
+  required BigInt pid,
+  required BindingScopeDto scope,
+  required BindingMatchKindDto matchKind,
   required String key,
-}) => GuiBridgeLib.instance.api.crateApiPrefsClearOpenWith(
+}) => GuiBridgeLib.instance.api.crateApiBindingsClear(
   nodeId: nodeId,
-  spaceHex: spaceHex,
+  pid: pid,
   scope: scope,
   matchKind: matchKind,
   key: key,
@@ -507,6 +614,80 @@ Future<void> vfsRename({
   to: to,
 );
 
+Future<BigInt> vfsOpen({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required bool writable,
+}) => GuiBridgeLib.instance.api.crateApiVfsOpen(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  writable: writable,
+);
+
+Future<VfsReadChunkDto> vfsReadRange({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt handleId,
+  required BigInt offset,
+  required BigInt len,
+}) => GuiBridgeLib.instance.api.crateApiVfsReadRange(
+  nodeId: nodeId,
+  pid: pid,
+  handleId: handleId,
+  offset: offset,
+  len: len,
+);
+
+Future<String?> vfsWriteCas({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required List<int> data,
+  String? expectedVersionHex,
+}) => GuiBridgeLib.instance.api.crateApiVfsWriteCas(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  data: data,
+  expectedVersionHex: expectedVersionHex,
+);
+
+Future<void> vfsClose({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt handleId,
+}) => GuiBridgeLib.instance.api.crateApiVfsClose(
+  nodeId: nodeId,
+  pid: pid,
+  handleId: handleId,
+);
+
+Future<List<VfsFileTipDto>> vfsReadTips({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+}) => GuiBridgeLib.instance.api.crateApiVfsReadTips(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+);
+
+Future<String?> vfsMergeWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required List<String> parentVersionHexes,
+  required List<int> data,
+}) => GuiBridgeLib.instance.api.crateApiVfsMergeWrite(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  parentVersionHexes: parentVersionHexes,
+  data: data,
+);
+
 Future<List<VfsMountDto>> vfsListMounts({
   required BigInt nodeId,
   required BigInt pid,
@@ -556,6 +737,18 @@ Future<CrdtShallowExportDto> crdtExportShallowSnapshot({
   destPath: destPath,
 );
 
+Future<CrdtShallowExportDto> crdtExportCleanSnapshot({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required String destPath,
+}) => GuiBridgeLib.instance.api.crateApiCrdtExportCleanSnapshot(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  destPath: destPath,
+);
+
 Future<ShellExecDto> shellExec({
   required BigInt nodeId,
   required BigInt pid,
@@ -566,4 +759,186 @@ Future<ShellExecDto> shellExec({
   pid: pid,
   cwd: cwd,
   command: command,
+);
+
+Future<ShellPtyOpenDto> shellPtyOpen({
+  required BigInt nodeId,
+  required BigInt pid,
+  String? initialCwd,
+  required int rows,
+  required int cols,
+}) => GuiBridgeLib.instance.api.crateApiShellPtyOpen(
+  nodeId: nodeId,
+  pid: pid,
+  initialCwd: initialCwd,
+  rows: rows,
+  cols: cols,
+);
+
+Future<ShellPtyPollDto> shellPtyWrite({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt ptyId,
+  required List<int> input,
+}) => GuiBridgeLib.instance.api.crateApiShellPtyWrite(
+  nodeId: nodeId,
+  pid: pid,
+  ptyId: ptyId,
+  input: input,
+);
+
+Future<void> shellPtyResize({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt ptyId,
+  required int rows,
+  required int cols,
+}) => GuiBridgeLib.instance.api.crateApiShellPtyResize(
+  nodeId: nodeId,
+  pid: pid,
+  ptyId: ptyId,
+  rows: rows,
+  cols: cols,
+);
+
+Future<List<ShellCommandRecordDto>> shellPtyTranscript({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt ptyId,
+}) => GuiBridgeLib.instance.api.crateApiShellPtyTranscript(
+  nodeId: nodeId,
+  pid: pid,
+  ptyId: ptyId,
+);
+
+Future<void> shellPtyClose({
+  required BigInt nodeId,
+  required BigInt pid,
+  required BigInt ptyId,
+}) => GuiBridgeLib.instance.api.crateApiShellPtyClose(
+  nodeId: nodeId,
+  pid: pid,
+  ptyId: ptyId,
+);
+
+Future<List<MemberDto>> membersList({
+  required BigInt nodeId,
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiMembersList(nodeId: nodeId, pid: pid);
+
+Future<InvitationCreatedDto> membersCreateInvitation({
+  required BigInt nodeId,
+  required BigInt pid,
+  required MemberRoleDto role,
+  String? expectedUserHex,
+  int? maxUses,
+  BigInt? expiresAtUnixSecs,
+}) => GuiBridgeLib.instance.api.crateApiMembersCreateInvitation(
+  nodeId: nodeId,
+  pid: pid,
+  role: role,
+  expectedUserHex: expectedUserHex,
+  maxUses: maxUses,
+  expiresAtUnixSecs: expiresAtUnixSecs,
+);
+
+Future<List<SpaceGrantDto>> membersListGrants({
+  required BigInt nodeId,
+  required BigInt pid,
+}) => GuiBridgeLib.instance.api.crateApiMembersListGrants(
+  nodeId: nodeId,
+  pid: pid,
+);
+
+Future<ManagementActionResultDto> membersRevokeGrant({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String grantIdHex,
+}) => GuiBridgeLib.instance.api.crateApiMembersRevokeGrant(
+  nodeId: nodeId,
+  pid: pid,
+  grantIdHex: grantIdHex,
+);
+
+Future<AccountsWorkspaceDto> openAccountsWorkspace({
+  required String rootDir,
+  String? keyFile,
+  String? bindAddr,
+  required bool noRelay,
+}) => GuiBridgeLib.instance.api.crateApiOpenAccountsWorkspace(
+  rootDir: rootDir,
+  keyFile: keyFile,
+  bindAddr: bindAddr,
+  noRelay: noRelay,
+);
+
+Future<AccountSessionDto> createAccountSlot({
+  required String rootDir,
+  String? keyFile,
+  String? bindAddr,
+  required bool noRelay,
+  String? label,
+}) => GuiBridgeLib.instance.api.crateApiCreateAccountSlot(
+  rootDir: rootDir,
+  keyFile: keyFile,
+  bindAddr: bindAddr,
+  noRelay: noRelay,
+  label: label,
+);
+
+Future<AccountSessionDto> reopenAccount({
+  required String rootDir,
+  required String accountId,
+  String? keyFile,
+  String? bindAddr,
+  required bool noRelay,
+}) => GuiBridgeLib.instance.api.crateApiReopenAccount(
+  rootDir: rootDir,
+  accountId: accountId,
+  keyFile: keyFile,
+  bindAddr: bindAddr,
+  noRelay: noRelay,
+);
+
+Future<String> setActiveAccount({
+  required String rootDir,
+  required String accountId,
+}) => GuiBridgeLib.instance.api.crateApiSetActiveAccount(
+  rootDir: rootDir,
+  accountId: accountId,
+);
+
+Future<String?> renameAccount({
+  required String rootDir,
+  required String accountId,
+  String? label,
+}) => GuiBridgeLib.instance.api.crateApiRenameAccount(
+  rootDir: rootDir,
+  accountId: accountId,
+  label: label,
+);
+
+Future<AccountsWorkspaceDto> removeAccount({
+  required String rootDir,
+  required String accountId,
+  String? keyFile,
+  String? bindAddr,
+  required bool noRelay,
+}) => GuiBridgeLib.instance.api.crateApiRemoveAccount(
+  rootDir: rootDir,
+  accountId: accountId,
+  keyFile: keyFile,
+  bindAddr: bindAddr,
+  noRelay: noRelay,
+);
+
+Future<void> closeAccountsWorkspace({required String rootDir}) =>
+    GuiBridgeLib.instance.api.crateApiCloseAccountsWorkspace(rootDir: rootDir);
+
+Future<ClientPreferencesDto> updateClientPreferences({
+  required String rootDir,
+  required ClientPreferencesDto preferences,
+}) => GuiBridgeLib.instance.api.crateApiUpdateClientPreferences(
+  rootDir: rootDir,
+  preferences: preferences,
 );

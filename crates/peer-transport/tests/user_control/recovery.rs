@@ -14,14 +14,14 @@ use protocol_crypto::{
 use protocol_types::codec::WireValue;
 use protocol_types::control::ControlScope;
 use protocol_types::replication::{
-    RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope,
+    RecoveryPublishResponse, RecoverySessionChallenge, RecoverySessionProof, RecoveryStreamScope,
     RecoveryUserControlRequest, SessionRole,
 };
 use protocol_types::{
     CanonicalSet, DeviceRef, Ed25519Signature, EndpointId, IntentNonce, ObjectId,
     ProtocolProfileId, UserControlId, UserId,
 };
-use replica_kernel::identity::{DeviceChanges, DeviceRegistration};
+use replica_kernel::identity::{DeviceChanges, DeviceRegistration, UserRecovery};
 use replica_kernel::replication::RecoveryUserControlResponse;
 use replica_kernel::{
     Appointment, ControlRecord, ControlTransition, Request, RuleError, SignedRequest, Subject,
@@ -41,7 +41,7 @@ async fn recovery_pair(
     tokio::task::JoinHandle<()>,
 ) {
     let (out, incoming) = tokio::join!(
-        endpoints[0].connect(endpoints[1].addr()),
+        endpoints[0].connect_recovery(endpoints[1].addr()),
         endpoints[1].accept()
     );
     let (out_t, out_w) = out.unwrap();
@@ -51,6 +51,13 @@ async fn recovery_pair(
     } else {
         (out_t, in_t, tokio::spawn(out_w), tokio::spawn(in_w))
     };
+    let (v_hello, p_hello) = tokio::join!(
+        v_t.receive_recovery_hello(),
+        p_t.send_recovery_hello(prover_actor.subject.user)
+    );
+    let (v_t, hello_user) = v_hello.unwrap();
+    assert_eq!(hello_user, prover_actor.subject.user);
+    let ph = p_hello.unwrap();
     let vh = v_t
         .begin_recovery_session(
             verifier,
@@ -59,7 +66,6 @@ async fn recovery_pair(
             &mut Entropy(0x50),
         )
         .unwrap();
-    let ph = p_t.accept_recovery_session();
     let (v_peer, p_res) = tokio::join!(vh.exchange(), async {
         let challenge = ph.receive_challenge().await?;
         challenge
@@ -247,8 +253,8 @@ async fn malformed_and_substituted_recovery_handshakes_fail_closed() {
     deadline(async {
         // Prover rejects invalid challenges before invoking RecoverySigner.
         for fault in 0..7 {
-            let pair = RawPair::new().await;
-            let (transport, watcher, raw) = pair.connect().await;
+            let pair = RawPair::new_recovery().await;
+            let (transport, watcher, raw) = pair.connect_recovery().await;
             let watcher = tokio::spawn(watcher);
             let mut valid = RecoverySessionChallenge {
                 profile: PROFILE,
@@ -303,8 +309,8 @@ async fn malformed_and_substituted_recovery_handshakes_fail_closed() {
 
         // Verifier rejects invalid proofs and closes the connection.
         for fault in 0..5 {
-            let pair = RawPair::new().await;
-            let (transport, watcher, raw) = pair.connect().await;
+            let pair = RawPair::new_recovery().await;
+            let (transport, watcher, raw) = pair.connect_recovery().await;
             let watcher = tokio::spawn(watcher);
             let start = transport
                 .begin_recovery_session(
@@ -366,8 +372,8 @@ async fn watcher_abort_and_service_invalidation_stop_recovery_handshakes_and_blo
     deadline(async {
         // Watcher abort wakes both verifier exchange and prover receive_challenge.
         for prover in [false, true] {
-            let pair = RawPair::new().await;
-            let (transport, watcher, raw) = pair.connect().await;
+            let pair = RawPair::new_recovery().await;
+            let (transport, watcher, raw) = pair.connect_recovery().await;
             let watcher = tokio::spawn(watcher);
             let wakes = Arc::<Wakes>::default();
             let waker = Waker::from(wakes.clone());
@@ -507,7 +513,6 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
     deadline(async {
         let pair = Pair::new().await;
         let verifier = session(&pair.actors);
-        let prover = session(&pair.actors);
         let (v_conn, p_conn, vw, pw) = recovery_pair(
             verifier.kernel().unwrap(),
             &pair.actors[1],
@@ -562,8 +567,8 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
         assert!(server.receive().await.unwrap().is_none());
 
         // Also test malformed scope frame directly over raw peer connection.
-        let raw_pair = RawPair::new().await;
-        let (transport, watcher, raw) = raw_pair.connect().await;
+        let raw_pair = RawPair::new_recovery().await;
+        let (transport, watcher, raw) = raw_pair.connect_recovery().await;
         let watcher = tokio::spawn(watcher);
         let vh = transport
             .begin_recovery_session(
@@ -613,23 +618,94 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
         watcher.await.unwrap();
         raw.closed().await;
 
-        // Upgrade existing recovery transports back to DeviceConnection via into_transport().
+        // PublishUserRecovery roundtrip over the recovery connection.
+        let rec_device = DeviceSigningKey::generate(&mut Entropy(0xc0)).unwrap();
+        let rec_mgr = ManagementSigningKey::generate(
+            ControlScope::User(pair.actors[1].subject.user),
+            &mut Entropy(0xc1),
+        )
+        .unwrap();
+        let rec_reg = DeviceRegistration::sign(
+            pair.actors[1].subject.user,
+            pair.endpoints[1].id(),
+            [0xc2; 32],
+            &rec_device,
+        )
+        .unwrap();
+        let rec_subject = rec_reg.subject;
+        let user_recovery = UserRecovery::sign(
+            CanonicalSet::new(vec![pair.actors[1].genesis.id()]),
+            pair.actors[1].genesis.id(),
+            DeviceChanges {
+                enroll: vec![rec_reg],
+                retire: CanonicalSet::new(vec![]),
+                next_manager: Some(Appointment::new(1, rec_subject, &rec_mgr).unwrap()),
+            },
+            IntentNonce::from_bytes([0xc3; 32]),
+            &pair.actors[1].root,
+        )
+        .unwrap();
+        let (pub_res, srv_pub_res) =
+            tokio::join!(p_conn.publish_user_recovery(&user_recovery), async {
+                let RecoveryIncoming::PublishUserRecovery(inc) =
+                    v_conn.accept_recovery().await.unwrap()
+                else {
+                    panic!("expected PublishUserRecovery stream");
+                };
+                let req = inc.receive(BUDGET).await.unwrap();
+                assert_eq!(req.recovery(), &user_recovery);
+                req.respond(RecoveryPublishResponse::Accepted).await
+            });
+        assert_eq!(pub_res.unwrap(), RecoveryPublishResponse::Accepted);
+        srv_pub_res.unwrap();
+
+        // RECOVERY_ALPN rejects DeviceSession, and ALPN (Replication) rejects begin_recovery_session.
         let v_t = v_conn.into_transport();
         let p_t = p_conn.into_transport();
-        let [v_dev, p_dev] = authenticate_peers(
-            [p_t, v_t],
-            [&pair.actors[0], &pair.actors[1]],
-            [prover.kernel().unwrap(), verifier.kernel().unwrap()],
-        )
-        .await;
+        assert!(matches!(
+            v_t.begin_device_session(
+                verifier.kernel().unwrap(),
+                &pair.actors[0].caller(verifier.kernel().unwrap()),
+                PROFILE,
+                pair.actors[1].subject,
+                &mut Entropy(0xc4),
+            ),
+            Err(TransportError::WrongProtocol)
+        ));
+        drop(p_t);
+        vw.await.unwrap();
+        pw.await.unwrap();
+
+        let [(rep_a, rep_wa), (rep_b, rep_wb)] = pair.connect().await;
+        let rep_wa = tokio::spawn(rep_wa);
+        let rep_wb = tokio::spawn(rep_wb);
+        assert!(matches!(
+            rep_a.begin_recovery_session(
+                verifier.kernel().unwrap(),
+                PROFILE,
+                pair.actors[1].subject.user,
+                &mut Entropy(0xc5),
+            ),
+            Err(TransportError::WrongProtocol)
+        ));
+        assert!(matches!(
+            rep_b.send_recovery_hello(pair.actors[1].subject.user).await,
+            Err(TransportError::WrongProtocol)
+        ));
+        rep_wa.await.unwrap();
+        rep_wb.await.unwrap();
+
         // Verify RecoveryStreamScope bytes on the wire stayed clean.
         assert_eq!(
             RecoveryStreamScope::UserControl.to_canonical_bytes().len(),
             5
         );
-        drop((v_dev, p_dev));
-        vw.await.unwrap();
-        pw.await.unwrap();
+        assert_eq!(
+            RecoveryStreamScope::PublishUserRecovery
+                .to_canonical_bytes()
+                .len(),
+            5
+        );
     })
     .await;
 }

@@ -1,0 +1,51 @@
+export const filesEn = {
+  root: "Root",
+  newFile: "New File",
+  newFolder: "New Folder",
+  importFile: "Import",
+  open: "Open",
+  openFolder: "Open Folder",
+  quickLook: "Quick Look",
+  openWith: "Open with…",
+  moreActions: "More actions",
+  rename: "Rename",
+  delete: "Delete",
+  create: "Create",
+  save: "Save",
+  ok: "OK",
+  cancel: "Cancel",
+  close: "Close",
+  replace: "Replace",
+  breadcrumbLabel: "Breadcrumb",
+  viewGrid: "Grid view",
+  viewList: "List view",
+  searchPlaceholder: "Filter files…",
+  emptyFolder: "This folder is empty",
+  noMatches: "No matching items",
+  folderLabel: "Folder",
+  appPackageLabel: "Space App",
+  loadingPreview: "Loading preview…",
+  previewTooLarge: "File is too large for inline Quick Look preview.",
+  previewUnavailable: "No inline preview available for this file type.",
+  itemsCount: (n: number) => (n === 1 ? "1 item" : `${n} items`),
+  bytesExact: (sz: number) => `${sz} B`,
+  formatSize: (sz: number) => {
+    if (sz < 1024) return `${sz} B`;
+    if (sz < 1024 * 1024) return `${(sz / 1024).toFixed(1)} KB`;
+    return `${(sz / (1024 * 1024)).toFixed(1)} MB`;
+  },
+  fileNamePlaceholder: "File name",
+  folderNamePlaceholder: "Folder name",
+  deleteFileTitle: (n: string) => `Delete "${n}"?`,
+  deleteFileBody: "This file will be removed from the Space.",
+  deleteFolderTitle: (n: string) => `Delete folder "${n}"?`,
+  deleteFolderBody: "This folder must be empty before removing.",
+  overwriteTitle: (n: string) => `Replace "${n}"?`,
+  overwriteBody: "A file with this name already exists in this folder.",
+  noHandlerTitle: "Cannot open file",
+  noHandlerBody: (mime?: string | null) =>
+    `No installed app handles "${mime || "unknown"}" files. Install a compatible app from the App Store.`,
+  opFailed: "Operation failed",
+};
+
+export type FilesDict = typeof filesEn;

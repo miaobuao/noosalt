@@ -323,7 +323,7 @@ abstract class AppLocalizations {
   /// No description provided for @recoveryCardBody.
   ///
   /// In en, this message translates to:
-  /// **'Save your identity recovery card now. It is only shown once during setup and cannot be recovered later.'**
+  /// **'Save your password-encrypted recovery card now. Keep both this card and your recovery password safe to restore your identity later.'**
   String get recoveryCardBody;
 
   /// No description provided for @recoveryCardUserId.
@@ -335,7 +335,7 @@ abstract class AppLocalizations {
   /// No description provided for @recoveryCardExportRequired.
   ///
   /// In en, this message translates to:
-  /// **'Save the file or copy the recovery hex before creating your identity.'**
+  /// **'Save the encrypted card file or copy the recovery text before creating your identity.'**
   String get recoveryCardExportRequired;
 
   /// No description provided for @recoveryCardSaveInsideDataDir.
@@ -356,11 +356,11 @@ abstract class AppLocalizations {
   /// **'Save Card File'**
   String get saveRecoveryFile;
 
-  /// No description provided for @copyRecoveryHex.
+  /// No description provided for @copyRecoveryText.
   ///
   /// In en, this message translates to:
-  /// **'Copy Hex'**
-  String get copyRecoveryHex;
+  /// **'Copy Recovery Text'**
+  String get copyRecoveryText;
 
   /// No description provided for @recoverySavedConfirm.
   ///
@@ -800,6 +800,18 @@ abstract class AppLocalizations {
   /// **'A conflicting change occurred. Refresh and try again.'**
   String get errConflict;
 
+  /// No description provided for @errWrongPassword.
+  ///
+  /// In en, this message translates to:
+  /// **'Incorrect recovery password.'**
+  String get errWrongPassword;
+
+  /// No description provided for @errUnsupportedCardType.
+  ///
+  /// In en, this message translates to:
+  /// **'This recovery card format is not supported by this version.'**
+  String get errUnsupportedCardType;
+
   /// No description provided for @errInternal.
   ///
   /// In en, this message translates to:
@@ -887,13 +899,13 @@ abstract class AppLocalizations {
   /// No description provided for @installPackageSubtitle.
   ///
   /// In en, this message translates to:
-  /// **'Review the folders, capabilities, and handlers this app requests before installing an immutable snapshot locally.'**
+  /// **'Review the folders and capabilities this app can access before installing it in your Space.'**
   String get installPackageSubtitle;
 
   /// No description provided for @updatePackageSubtitle.
   ///
   /// In en, this message translates to:
-  /// **'This app\'s source files in the Space changed. Review the new hash and permissions before updating your local snapshot.'**
+  /// **'A newer version of this app is ready. Review its permissions before updating.'**
   String get updatePackageSubtitle;
 
   /// No description provided for @installPackageAction.
@@ -1097,7 +1109,7 @@ abstract class AppLocalizations {
   /// No description provided for @grantMountBody.
   ///
   /// In en, this message translates to:
-  /// **'Allow this running app process to mount a directory from the current space?'**
+  /// **'Allow this running app to access a folder in this Space?'**
   String get grantMountBody;
 
   /// No description provided for @mountPointLabel.
@@ -1196,11 +1208,113 @@ abstract class AppLocalizations {
   /// **'Text Editor'**
   String get appNameTextEditor;
 
+  /// No description provided for @appNameMembers.
+  ///
+  /// In en, this message translates to:
+  /// **'Members'**
+  String get appNameMembers;
+
   /// No description provided for @appNameAppStore.
   ///
   /// In en, this message translates to:
   /// **'App Store'**
   String get appNameAppStore;
+
+  /// No description provided for @capMembersRead.
+  ///
+  /// In en, this message translates to:
+  /// **'View space members and roles'**
+  String get capMembersRead;
+
+  /// No description provided for @capMembersManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Request space invitations and member changes'**
+  String get capMembersManage;
+
+  /// No description provided for @confirmInviteTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm Space Invitation'**
+  String get confirmInviteTitle;
+
+  /// No description provided for @confirmInviteSubtitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Review the exact invitation scope before signing a one-time invitation code.'**
+  String get confirmInviteSubtitle;
+
+  /// No description provided for @inviteSpaceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Space'**
+  String get inviteSpaceLabel;
+
+  /// No description provided for @inviteRoleLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Assigned Role'**
+  String get inviteRoleLabel;
+
+  /// No description provided for @inviteRecipientLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Recipient'**
+  String get inviteRecipientLabel;
+
+  /// No description provided for @inviteRecipientAnyone.
+  ///
+  /// In en, this message translates to:
+  /// **'Anyone with this code'**
+  String get inviteRecipientAnyone;
+
+  /// No description provided for @inviteHistoryLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'History Access'**
+  String get inviteHistoryLabel;
+
+  /// No description provided for @inviteHistoryIncluded.
+  ///
+  /// In en, this message translates to:
+  /// **'Include existing files & history'**
+  String get inviteHistoryIncluded;
+
+  /// No description provided for @inviteSecretNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy this one-time code directly here. It is not shared with sandboxed apps.'**
+  String get inviteSecretNotice;
+
+  /// No description provided for @done.
+  ///
+  /// In en, this message translates to:
+  /// **'Done'**
+  String get done;
+
+  /// No description provided for @searchMembersPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'Filter members…'**
+  String get searchMembersPlaceholder;
+
+  /// No description provided for @openInSafeMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe Mode (Built-in Desktop)'**
+  String get openInSafeMode;
+
+  /// No description provided for @exitSafeMode.
+  ///
+  /// In en, this message translates to:
+  /// **'Exit Safe Mode'**
+  String get exitSafeMode;
+
+  /// No description provided for @safeModeBanner.
+  ///
+  /// In en, this message translates to:
+  /// **'Safe Mode · Running built-in system apps'**
+  String get safeModeBanner;
 
   /// No description provided for @openWithAction.
   ///
@@ -1279,6 +1393,912 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Close window'**
   String get closeTabTooltip;
+
+  /// No description provided for @setRecoveryPasswordTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Protect Your Recovery Card'**
+  String get setRecoveryPasswordTitle;
+
+  /// No description provided for @setRecoveryPasswordBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Set a password to encrypt your recovery card. It is never stored on this device.'**
+  String get setRecoveryPasswordBody;
+
+  /// No description provided for @recoveryPasswordLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery Password'**
+  String get recoveryPasswordLabel;
+
+  /// No description provided for @recoveryPasswordConfirmLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Confirm Recovery Password'**
+  String get recoveryPasswordConfirmLabel;
+
+  /// No description provided for @recoveryPasswordMinHint.
+  ///
+  /// In en, this message translates to:
+  /// **'At least 8 characters'**
+  String get recoveryPasswordMinHint;
+
+  /// No description provided for @recoveryPasswordMismatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Passwords do not match'**
+  String get recoveryPasswordMismatch;
+
+  /// No description provided for @recoveryHintLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Password Hint (Optional)'**
+  String get recoveryHintLabel;
+
+  /// No description provided for @recoveryHintHelper.
+  ///
+  /// In en, this message translates to:
+  /// **'Stored unencrypted on the card — never include your password.'**
+  String get recoveryHintHelper;
+
+  /// No description provided for @recoveryHintDisplay.
+  ///
+  /// In en, this message translates to:
+  /// **'Hint: {hint}'**
+  String recoveryHintDisplay(String hint);
+
+  /// No description provided for @generateEncryptedCard.
+  ///
+  /// In en, this message translates to:
+  /// **'Generate Encrypted Card'**
+  String get generateEncryptedCard;
+
+  /// No description provided for @generatingEncryptedCard.
+  ///
+  /// In en, this message translates to:
+  /// **'Encrypting…'**
+  String get generatingEncryptedCard;
+
+  /// No description provided for @recoverIdentity.
+  ///
+  /// In en, this message translates to:
+  /// **'Recover'**
+  String get recoverIdentity;
+
+  /// No description provided for @chooseRecoveryCardFile.
+  ///
+  /// In en, this message translates to:
+  /// **'Choose Card File'**
+  String get chooseRecoveryCardFile;
+
+  /// No description provided for @pasteRecoveryCardText.
+  ///
+  /// In en, this message translates to:
+  /// **'Or paste encrypted recovery text (noosalt-recovery-v1:...)'**
+  String get pasteRecoveryCardText;
+
+  /// No description provided for @recoveryCardLoaded.
+  ///
+  /// In en, this message translates to:
+  /// **'Loaded: {name}'**
+  String recoveryCardLoaded(String name);
+
+  /// No description provided for @recoveryAssistCodeLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery Assist Code'**
+  String get recoveryAssistCodeLabel;
+
+  /// No description provided for @pasteRecoveryAssistBundle.
+  ///
+  /// In en, this message translates to:
+  /// **'Paste recovery assist code from an active device'**
+  String get pasteRecoveryAssistBundle;
+
+  /// No description provided for @recoveryAssistHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Open Devices on another online device to copy its Recovery Assist Code.'**
+  String get recoveryAssistHint;
+
+  /// No description provided for @recoverIdentityAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Verify & Recover'**
+  String get recoverIdentityAction;
+
+  /// No description provided for @recoveringIdentity.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovering…'**
+  String get recoveringIdentity;
+
+  /// No description provided for @devicesAndPairing.
+  ///
+  /// In en, this message translates to:
+  /// **'Devices & Pairing'**
+  String get devicesAndPairing;
+
+  /// No description provided for @devicesAndPairingWithCount.
+  ///
+  /// In en, this message translates to:
+  /// **'Devices ({count})'**
+  String devicesAndPairingWithCount(int count);
+
+  /// No description provided for @pairingTab.
+  ///
+  /// In en, this message translates to:
+  /// **'Pairing'**
+  String get pairingTab;
+
+  /// No description provided for @devicesTab.
+  ///
+  /// In en, this message translates to:
+  /// **'Devices'**
+  String get devicesTab;
+
+  /// No description provided for @recoveryAssistSectionTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Recovery Assist'**
+  String get recoveryAssistSectionTitle;
+
+  /// No description provided for @recoveryAssistSectionBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Generate a connection code so another device can sync your identity with your recovery card.'**
+  String get recoveryAssistSectionBody;
+
+  /// No description provided for @copyRecoveryAssistCode.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy Recovery Assist Code'**
+  String get copyRecoveryAssistCode;
+
+  /// No description provided for @thisDeviceBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'This device'**
+  String get thisDeviceBadge;
+
+  /// No description provided for @managementHostBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Management host'**
+  String get managementHostBadge;
+
+  /// No description provided for @retiredBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Retired'**
+  String get retiredBadge;
+
+  /// No description provided for @handoverManagementAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Make Host'**
+  String get handoverManagementAction;
+
+  /// No description provided for @handoverManagementTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Take over management?'**
+  String get handoverManagementTitle;
+
+  /// No description provided for @handoverManagementBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This device will become the primary management host for your identity.'**
+  String get handoverManagementBody;
+
+  /// No description provided for @handoverQueuedNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Handover queued and will apply when the current host syncs.'**
+  String get handoverQueuedNotice;
+
+  /// No description provided for @retireDeviceAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Retire'**
+  String get retireDeviceAction;
+
+  /// No description provided for @retireDeviceTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Retire this device?'**
+  String get retireDeviceTitle;
+
+  /// No description provided for @retireDeviceBody.
+  ///
+  /// In en, this message translates to:
+  /// **'This device will lose access to your identity and Spaces permanently.'**
+  String get retireDeviceBody;
+
+  /// No description provided for @deviceRetirementQueuedNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'Device retirement queued and will apply on sync.'**
+  String get deviceRetirementQueuedNotice;
+
+  /// No description provided for @noDevices.
+  ///
+  /// In en, this message translates to:
+  /// **'No devices recorded'**
+  String get noDevices;
+
+  /// No description provided for @joiningSpaceTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Joining space…'**
+  String get joiningSpaceTitle;
+
+  /// No description provided for @joiningSpaceWaitingHost.
+  ///
+  /// In en, this message translates to:
+  /// **'Waiting for host approval…'**
+  String get joiningSpaceWaitingHost;
+
+  /// No description provided for @joiningSpaceSyncing.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing space data…'**
+  String get joiningSpaceSyncing;
+
+  /// No description provided for @technicalDetails.
+  ///
+  /// In en, this message translates to:
+  /// **'Technical details'**
+  String get technicalDetails;
+
+  /// No description provided for @advancedOptions.
+  ///
+  /// In en, this message translates to:
+  /// **'Advanced options'**
+  String get advancedOptions;
+
+  /// No description provided for @allSpaceFiles.
+  ///
+  /// In en, this message translates to:
+  /// **'All files in this Space'**
+  String get allSpaceFiles;
+
+  /// No description provided for @spaceFolderPath.
+  ///
+  /// In en, this message translates to:
+  /// **'Folder: {path}'**
+  String spaceFolderPath(String path);
+
+  /// No description provided for @expandSidebar.
+  ///
+  /// In en, this message translates to:
+  /// **'Expand sidebar'**
+  String get expandSidebar;
+
+  /// No description provided for @collapseSidebar.
+  ///
+  /// In en, this message translates to:
+  /// **'Collapse sidebar'**
+  String get collapseSidebar;
+
+  /// No description provided for @myIdentityTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Your Identity'**
+  String get myIdentityTitle;
+
+  /// No description provided for @joiningSpaceApplying.
+  ///
+  /// In en, this message translates to:
+  /// **'Applying…'**
+  String get joiningSpaceApplying;
+
+  /// No description provided for @joiningSpaceCancelTooltip.
+  ///
+  /// In en, this message translates to:
+  /// **'Cancel invitation'**
+  String get joiningSpaceCancelTooltip;
+
+  /// No description provided for @joiningSpaceProgressMeta.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing metadata'**
+  String get joiningSpaceProgressMeta;
+
+  /// No description provided for @joiningSpaceProgressBodies.
+  ///
+  /// In en, this message translates to:
+  /// **'Syncing files'**
+  String get joiningSpaceProgressBodies;
+
+  /// No description provided for @inviteAudienceLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Invite type'**
+  String get inviteAudienceLabel;
+
+  /// No description provided for @inviteAudienceOpen.
+  ///
+  /// In en, this message translates to:
+  /// **'Open invite'**
+  String get inviteAudienceOpen;
+
+  /// No description provided for @inviteAudienceTargeted.
+  ///
+  /// In en, this message translates to:
+  /// **'Specific member'**
+  String get inviteAudienceTargeted;
+
+  /// No description provided for @inviteMaxUsesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Use limit'**
+  String get inviteMaxUsesLabel;
+
+  /// No description provided for @inviteMaxUsesSingle.
+  ///
+  /// In en, this message translates to:
+  /// **'1 use'**
+  String get inviteMaxUsesSingle;
+
+  /// No description provided for @inviteMaxUsesUnlimited.
+  ///
+  /// In en, this message translates to:
+  /// **'Unlimited'**
+  String get inviteMaxUsesUnlimited;
+
+  /// No description provided for @inviteMaxUsesCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get inviteMaxUsesCustom;
+
+  /// No description provided for @inviteMaxUsesInputHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Uses'**
+  String get inviteMaxUsesInputHint;
+
+  /// No description provided for @inviteMaxUsesCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 use} other{{count} uses}}'**
+  String inviteMaxUsesCount(int count);
+
+  /// No description provided for @inviteExpiryLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Expires'**
+  String get inviteExpiryLabel;
+
+  /// No description provided for @inviteExpiryNever.
+  ///
+  /// In en, this message translates to:
+  /// **'Never'**
+  String get inviteExpiryNever;
+
+  /// No description provided for @inviteExpiry1h.
+  ///
+  /// In en, this message translates to:
+  /// **'1 hour'**
+  String get inviteExpiry1h;
+
+  /// No description provided for @inviteExpiry24h.
+  ///
+  /// In en, this message translates to:
+  /// **'24 hours'**
+  String get inviteExpiry24h;
+
+  /// No description provided for @inviteExpiry7d.
+  ///
+  /// In en, this message translates to:
+  /// **'7 days'**
+  String get inviteExpiry7d;
+
+  /// No description provided for @inviteExpiryCustom.
+  ///
+  /// In en, this message translates to:
+  /// **'Custom'**
+  String get inviteExpiryCustom;
+
+  /// No description provided for @inviteExpiryDurationHint.
+  ///
+  /// In en, this message translates to:
+  /// **'Duration'**
+  String get inviteExpiryDurationHint;
+
+  /// No description provided for @inviteExpiryUnitMinutes.
+  ///
+  /// In en, this message translates to:
+  /// **'min'**
+  String get inviteExpiryUnitMinutes;
+
+  /// No description provided for @inviteExpiryUnitHours.
+  ///
+  /// In en, this message translates to:
+  /// **'hr'**
+  String get inviteExpiryUnitHours;
+
+  /// No description provided for @inviteExpiryUnitDays.
+  ///
+  /// In en, this message translates to:
+  /// **'days'**
+  String get inviteExpiryUnitDays;
+
+  /// No description provided for @inviteExpiryAt.
+  ///
+  /// In en, this message translates to:
+  /// **'Until {timestamp}'**
+  String inviteExpiryAt(String timestamp);
+
+  /// No description provided for @activeInvitesTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Issued Invitations'**
+  String get activeInvitesTitle;
+
+  /// No description provided for @noActiveInvites.
+  ///
+  /// In en, this message translates to:
+  /// **'No active invitations yet.'**
+  String get noActiveInvites;
+
+  /// No description provided for @revokeInviteAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Revoke'**
+  String get revokeInviteAction;
+
+  /// No description provided for @grantStatusActive.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get grantStatusActive;
+
+  /// No description provided for @grantStatusRevoked.
+  ///
+  /// In en, this message translates to:
+  /// **'Revoked'**
+  String get grantStatusRevoked;
+
+  /// No description provided for @grantStatusExpired.
+  ///
+  /// In en, this message translates to:
+  /// **'Expired'**
+  String get grantStatusExpired;
+
+  /// No description provided for @grantStatusExhausted.
+  ///
+  /// In en, this message translates to:
+  /// **'Used up'**
+  String get grantStatusExhausted;
+
+  /// No description provided for @grantUsesSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{uses} / {limit}'**
+  String grantUsesSummary(int uses, int limit);
+
+  /// No description provided for @grantUsesUnlimitedSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{uses} uses'**
+  String grantUsesUnlimitedSummary(int uses);
+
+  /// No description provided for @errDuplicateAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'This identity is already registered in another account on this device.'**
+  String get errDuplicateAccount;
+
+  /// No description provided for @accountsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Accounts'**
+  String get accountsTitle;
+
+  /// No description provided for @switchAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch account'**
+  String get switchAccount;
+
+  /// No description provided for @addAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Add account'**
+  String get addAccount;
+
+  /// No description provided for @renameAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Rename account'**
+  String get renameAccount;
+
+  /// No description provided for @accountAliasPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'Account display label (optional)'**
+  String get accountAliasPlaceholder;
+
+  /// No description provided for @removeAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Remove local account'**
+  String get removeAccount;
+
+  /// No description provided for @removeAccountTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Permanently remove local account?'**
+  String get removeAccountTitle;
+
+  /// No description provided for @removeAccountBody.
+  ///
+  /// In en, this message translates to:
+  /// **'Noosalt is decentralized with no cloud backup. Removing this account permanently deletes its local database, store key, and cached workspace data from this device.'**
+  String get removeAccountBody;
+
+  /// No description provided for @removeAccountSoleDeviceWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Warning: This is the only active device for this identity. Without your encrypted recovery card or recovery phrase, access to this identity and its spaces cannot be restored.'**
+  String get removeAccountSoleDeviceWarning;
+
+  /// No description provided for @removeAccountManagementHostWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'Note: This device is currently the management host for this identity. Ensure another device holds management rights or that you have recovery credentials.'**
+  String get removeAccountManagementHostWarning;
+
+  /// No description provided for @activeAccountBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Active'**
+  String get activeAccountBadge;
+
+  /// No description provided for @newAccountSlot.
+  ///
+  /// In en, this message translates to:
+  /// **'Pending setup'**
+  String get newAccountSlot;
+
+  /// No description provided for @pairingInProgress.
+  ///
+  /// In en, this message translates to:
+  /// **'Pairing in progress'**
+  String get pairingInProgress;
+
+  /// No description provided for @duplicateIdentityNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'This identity is already present on this device'**
+  String get duplicateIdentityNotice;
+
+  /// No description provided for @switchToExistingAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Switch to this account'**
+  String get switchToExistingAccount;
+
+  /// No description provided for @accountBusyNotice.
+  ///
+  /// In en, this message translates to:
+  /// **'This account is already open in another window.'**
+  String get accountBusyNotice;
+
+  /// No description provided for @copyIdentityId.
+  ///
+  /// In en, this message translates to:
+  /// **'Copy identity ID'**
+  String get copyIdentityId;
+
+  /// No description provided for @backToAccounts.
+  ///
+  /// In en, this message translates to:
+  /// **'Back to accounts'**
+  String get backToAccounts;
+
+  /// No description provided for @appNameTerminal.
+  ///
+  /// In en, this message translates to:
+  /// **'Terminal'**
+  String get appNameTerminal;
+
+  /// No description provided for @capBindingsManage.
+  ///
+  /// In en, this message translates to:
+  /// **'Manage default contract & file bindings'**
+  String get capBindingsManage;
+
+  /// No description provided for @capRealtime.
+  ///
+  /// In en, this message translates to:
+  /// **'Collaborate over realtime channels'**
+  String get capRealtime;
+
+  /// No description provided for @errReadOnly.
+  ///
+  /// In en, this message translates to:
+  /// **'This location is read-only.'**
+  String get errReadOnly;
+
+  /// No description provided for @errNotADirectory.
+  ///
+  /// In en, this message translates to:
+  /// **'Path is not a directory.'**
+  String get errNotADirectory;
+
+  /// No description provided for @errIsADirectory.
+  ///
+  /// In en, this message translates to:
+  /// **'Path is a directory.'**
+  String get errIsADirectory;
+
+  /// No description provided for @errSessionInvalidated.
+  ///
+  /// In en, this message translates to:
+  /// **'App session was closed or invalidated.'**
+  String get errSessionInvalidated;
+
+  /// No description provided for @errCancelled.
+  ///
+  /// In en, this message translates to:
+  /// **'Operation was cancelled.'**
+  String get errCancelled;
+
+  /// No description provided for @errUnsupported.
+  ///
+  /// In en, this message translates to:
+  /// **'This operation is not supported in this environment.'**
+  String get errUnsupported;
+
+  /// No description provided for @bindingKindContract.
+  ///
+  /// In en, this message translates to:
+  /// **'Contract'**
+  String get bindingKindContract;
+
+  /// No description provided for @bindingKindExtension.
+  ///
+  /// In en, this message translates to:
+  /// **'Extension'**
+  String get bindingKindExtension;
+
+  /// No description provided for @bindingKindMime.
+  ///
+  /// In en, this message translates to:
+  /// **'MIME'**
+  String get bindingKindMime;
+
+  /// No description provided for @bindingKindMimeFamily.
+  ///
+  /// In en, this message translates to:
+  /// **'MIME Family'**
+  String get bindingKindMimeFamily;
+
+  /// No description provided for @useAsDesktopAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Use as Desktop'**
+  String get useAsDesktopAction;
+
+  /// No description provided for @activeDesktopBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Active Desktop'**
+  String get activeDesktopBadge;
+
+  /// No description provided for @resetDesktopAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset Desktop'**
+  String get resetDesktopAction;
+
+  /// No description provided for @terminalPromptPlaceholder.
+  ///
+  /// In en, this message translates to:
+  /// **'Enter shell command…'**
+  String get terminalPromptPlaceholder;
+
+  /// No description provided for @terminalRunAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Run'**
+  String get terminalRunAction;
+
+  /// No description provided for @terminalRestartAction.
+  ///
+  /// In en, this message translates to:
+  /// **'Restart'**
+  String get terminalRestartAction;
+
+  /// No description provided for @terminalConnecting.
+  ///
+  /// In en, this message translates to:
+  /// **'Starting shell session…'**
+  String get terminalConnecting;
+
+  /// No description provided for @terminalExited.
+  ///
+  /// In en, this message translates to:
+  /// **'Session exited ({code})'**
+  String terminalExited(String code);
+
+  /// No description provided for @setSpaceIcon.
+  ///
+  /// In en, this message translates to:
+  /// **'Set Space icon'**
+  String get setSpaceIcon;
+
+  /// No description provided for @resetSpaceIcon.
+  ///
+  /// In en, this message translates to:
+  /// **'Reset to default icon'**
+  String get resetSpaceIcon;
+
+  /// No description provided for @spaceActions.
+  ///
+  /// In en, this message translates to:
+  /// **'Space actions'**
+  String get spaceActions;
+
+  /// No description provided for @settingsTitle.
+  ///
+  /// In en, this message translates to:
+  /// **'Settings'**
+  String get settingsTitle;
+
+  /// No description provided for @settingsAccountSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Account'**
+  String get settingsAccountSection;
+
+  /// No description provided for @settingsAppearanceSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Appearance & Language'**
+  String get settingsAppearanceSection;
+
+  /// No description provided for @settingsStorageSection.
+  ///
+  /// In en, this message translates to:
+  /// **'Storage & About'**
+  String get settingsStorageSection;
+
+  /// No description provided for @themeLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Theme'**
+  String get themeLabel;
+
+  /// No description provided for @themeSystem.
+  ///
+  /// In en, this message translates to:
+  /// **'System'**
+  String get themeSystem;
+
+  /// No description provided for @themeLight.
+  ///
+  /// In en, this message translates to:
+  /// **'Light'**
+  String get themeLight;
+
+  /// No description provided for @themeDark.
+  ///
+  /// In en, this message translates to:
+  /// **'Dark'**
+  String get themeDark;
+
+  /// No description provided for @languageLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Language'**
+  String get languageLabel;
+
+  /// No description provided for @languageSystem.
+  ///
+  /// In en, this message translates to:
+  /// **'System'**
+  String get languageSystem;
+
+  /// No description provided for @languageEnglish.
+  ///
+  /// In en, this message translates to:
+  /// **'English'**
+  String get languageEnglish;
+
+  /// No description provided for @languageChinese.
+  ///
+  /// In en, this message translates to:
+  /// **'简体中文'**
+  String get languageChinese;
+
+  /// No description provided for @unnamedAccount.
+  ///
+  /// In en, this message translates to:
+  /// **'Unnamed account'**
+  String get unnamedAccount;
+
+  /// No description provided for @accountProfileLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Profile'**
+  String get accountProfileLabel;
+
+  /// No description provided for @identityIdLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Identity ID'**
+  String get identityIdLabel;
+
+  /// No description provided for @localAccountsCount.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 local account} other{{count} local accounts}}'**
+  String localAccountsCount(int count);
+
+  /// No description provided for @workspaceStorageLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Data directory'**
+  String get workspaceStorageLabel;
+
+  /// No description provided for @nodeEndpointLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Node endpoint'**
+  String get nodeEndpointLabel;
+
+  /// No description provided for @listeningAddressesLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Listening addresses'**
+  String get listeningAddressesLabel;
+
+  /// No description provided for @dangerZoneLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Danger zone'**
+  String get dangerZoneLabel;
+
+  /// No description provided for @aboutClientSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'Decentralized end-to-end encrypted workspace'**
+  String get aboutClientSummary;
+
+  /// No description provided for @devicesCountSummary.
+  ///
+  /// In en, this message translates to:
+  /// **'{count, plural, =1{1 device} other{{count} devices}}'**
+  String devicesCountSummary(int count);
+
+  /// No description provided for @appNameDesktop.
+  ///
+  /// In en, this message translates to:
+  /// **'Desktop'**
+  String get appNameDesktop;
+
+  /// No description provided for @defaultUntitledFileName.
+  ///
+  /// In en, this message translates to:
+  /// **'untitled.txt'**
+  String get defaultUntitledFileName;
+
+  /// No description provided for @recoveryCardFileTypeLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'Noosalt Recovery Card'**
+  String get recoveryCardFileTypeLabel;
+
+  /// No description provided for @serviceTriggerManual.
+  ///
+  /// In en, this message translates to:
+  /// **'manual'**
+  String get serviceTriggerManual;
 }
 
 class _AppLocalizationsDelegate

@@ -9,7 +9,10 @@ use protocol_types::EndpointId;
 use protocol_types::replication::SessionRole;
 use replica_kernel::replication::AuthenticatedConnection;
 
-use crate::{ALPN, INVITATION_ALPN, PAIRING_ALPN, REALTIME_CRDT_ALPN, TransportError};
+use crate::{
+    ALPN, GOSSIP_ALPN, INVITATION_ALPN, PAIRING_ALPN, REALTIME_CRDT_ALPN, RECOVERY_ALPN,
+    TransportError,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TransportProtocol {
@@ -17,6 +20,7 @@ pub enum TransportProtocol {
     Pairing,
     Invitation,
     RealtimeCrdt,
+    Recovery,
     Custom(Vec<u8>),
 }
 
@@ -30,6 +34,8 @@ impl TransportProtocol {
             Self::Invitation
         } else if alpn == REALTIME_CRDT_ALPN {
             Self::RealtimeCrdt
+        } else if alpn == RECOVERY_ALPN {
+            Self::Recovery
         } else {
             Self::Custom(alpn.to_vec())
         }
@@ -57,6 +63,8 @@ impl TransportEndpoint {
             PAIRING_ALPN.to_vec(),
             INVITATION_ALPN.to_vec(),
             REALTIME_CRDT_ALPN.to_vec(),
+            RECOVERY_ALPN.to_vec(),
+            GOSSIP_ALPN.to_vec(),
         ];
         for extra in extra_alpns {
             alpns.push((*extra).to_vec());
@@ -110,6 +118,13 @@ impl TransportEndpoint {
         self.connect_with_alpn(peer, REALTIME_CRDT_ALPN).await
     }
 
+    pub async fn connect_recovery(
+        &self,
+        peer: impl Into<EndpointAddr>,
+    ) -> Result<(TransportConnection, ConnectionWatcher), TransportError> {
+        self.connect_with_alpn(peer, RECOVERY_ALPN).await
+    }
+
     pub async fn connect_with_alpn(
         &self,
         peer: impl Into<EndpointAddr>,
@@ -150,6 +165,10 @@ impl TransportIncoming {
         let net = self.incoming.finish().await?;
         TransportConnection::observe(net)
     }
+
+    pub async fn finish_net(self) -> Result<NetConnection, TransportError> {
+        Ok(self.incoming.finish().await?)
+    }
 }
 
 /// One actual QUIC connection paired with its non-cloneable kernel observation.
@@ -166,6 +185,10 @@ impl TransportConnection {
     fn observe(net: NetConnection) -> Result<(Self, ConnectionWatcher), TransportError> {
         let (observed, watcher) = ObservedConnection::observe(net);
         Ok((Self { observed }, watcher))
+    }
+
+    pub fn from_net(net: NetConnection) -> Result<(Self, ConnectionWatcher), TransportError> {
+        Self::observe(net)
     }
 
     pub fn from_observed(observed: ObservedConnection) -> Self {

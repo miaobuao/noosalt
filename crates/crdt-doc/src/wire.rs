@@ -276,7 +276,6 @@ mod tests {
 
     use super::*;
     use crate::doc::CrdtDoc;
-    use crate::id::ReplicaId;
 
     struct TestEntropy(u8);
     impl EntropySource for TestEntropy {
@@ -395,13 +394,7 @@ mod tests {
 
             let mut doc_a = CrdtDoc::new();
             let mut doc_b = CrdtDoc::new();
-            let delta = doc_a
-                .edit_text_insert(
-                    ReplicaId::from_device(peer_a.subject.device),
-                    0,
-                    "live quic!",
-                )
-                .unwrap();
+            let delta = doc_a.edit_text_insert(0, "live quic!").unwrap();
             let target = ResourceRef {
                 domain: AccessDomainId::from_bytes([0x51; 32]),
                 resource: ResourceId::from_bytes([0x52; 32]),

@@ -10,56 +10,78 @@ use std::time::Duration;
 use futures_util::future::Future;
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iroh::TransportAddr;
+use iroh::address_lookup::memory::MemoryLookup;
+use iroh_gossip::Gossip;
 use n0_future::task::{AbortOnDropHandle, JoinHandle, spawn};
 use n0_future::time::{Instant, sleep};
 use peer_transport::{
     BodyPreparation, DeviceConnection, PairingEnrolleeConnection, PairingPollResponder,
-    ReplicaIncoming, TransportConnection, TransportEndpoint, TransportError, TransportIncoming,
-    TransportProtocol,
+    RecoveryControlFetchProgress, RecoveryIncoming, ReplicaIncoming, TransportConnection,
+    TransportEndpoint, TransportError, TransportIncoming, TransportProtocol,
 };
 use peer_workflows::product::{
-    DirectoryListing, DomainSummary, FileHistoryListing, FileReadResult, FileSaveReceipt,
-    SpaceSummary,
+    BatchFileMetaEntry, DirectoryListing, DomainSummary, FileHistoryListing, FileReadResult,
+    FileSaveReceipt, SpaceSummary,
 };
 use peer_workflows::{
-    ApproverPairingStatus, ClaimerInvitationStatus, CustodyReceiptSigner, EnrolleePairingPhase,
-    EnrolleePairingStatus, FileProtectionStatus, Host, HostError, HostLockState, HostStatus,
-    IntentError, KeyHostError, KeyHostInteraction, LocalCustodySpec, LocalCustodyStatus,
-    OutboxStatus, PendingCustodyTask, ProductError, RecoveryMaterialHost, RecoverySetupRequest,
-    RecoveryTargetSpec, RecoveryTargetStatus, ResourceSession, StoreKeyHost,
+    ApproverPairingStatus, ClaimerInvitationPhase, ClaimerInvitationRecord,
+    ClaimerInvitationStatus, CustodyReceiptSigner, DeviceSummary, DomainGrantSummary,
+    EnrolleePairingPhase, EnrolleePairingStatus, FileProtectionStatus, Host, HostError,
+    HostLockState, HostStatus, IntentError, KeyHostError, KeyHostInteraction, LocalCustodySpec,
+    LocalCustodyStatus, OutboxExecution, OutboxStatus, PendingCustodyTask, ProductError,
+    RecoveryMaterialHost, RecoverySetupRequest, RecoveryTargetSpec, RecoveryTargetStatus,
+    ResourceSession, StoreKeyHost,
 };
 use protocol_crypto::{CustodianSigningKey, DeviceSigningKey, EntropySource};
 #[cfg(target_arch = "wasm32")]
 use protocol_types::ObjectId;
 use protocol_types::recovery::CustodyActor;
+use protocol_types::replication::RecoveryPublishResponse;
 use protocol_types::{
-    AccessDomainId, BackupId, DomainControlId, EndpointId, EntryId, EntryName, FactId,
-    FileImportId, FileVersionId, IdentityProfileId, IntentNonce, LocalStoreId, OperationId,
-    PairingCeremonyId, ProtocolProfileId, RecoveryTargetId, ResourceId, ResourceRef, SpaceId,
-    UserId,
+    AccessDomainId, BackupId, DeviceId, DomainControlId, EndpointId, EntryId, EntryName, FactId,
+    FileImportId, FileVersionId, IdentityProfileId, IntentNonce, InvitationId, LocalStoreId,
+    OperationId, PairingCeremonyId, ProtocolProfileId, RecoveryTargetId, ResourceId, ResourceKind,
+    ResourceRef, SpaceId, UserControlId, UserId,
 };
-use replica_kernel::authority::Role;
+use replica_kernel::authority::{DomainProposal, Role};
 use replica_kernel::replication::{
     DomainInvitationV1, InvitationClaimResponse, PairingOfferV1, PairingPollResponse,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
-use replica_kernel::{Caller, RuleError, Subject};
-use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
+use replica_kernel::{Caller, ControlRecord, GrantAudience, RuleError, Subject};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use crate::cursor::{
     EventLog, ObservationBatch, ObserveScope, ProductEvent, RuntimeCursor, SyncCoordinatorState,
 };
 use crate::entropy::OsEntropy;
-use crate::sync;
+use crate::gossip::{self, OutboundGossipEvent, PeerSyncHints, SyncHintKind};
+use crate::sync::{self, DomainSyncProgress};
 
 const DEFAULT_EVENT_LOG_CAPACITY: usize = 4096;
 const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REALTIME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REALTIME_FANOUT_CONCURRENCY: usize = 16;
 const MAX_ADDRS_PER_PEER: usize = 16;
 const MAX_UNLISTED_PEER_HINTS: usize = 256;
 pub(crate) const IDLE_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+pub(crate) fn current_unix_secs() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (js_sys::Date::now() / 1000.0).max(0.0) as u64
+    }
+}
 
 pub(crate) struct PooledPeerConnection {
     pub(crate) epoch: u64,
@@ -69,6 +91,21 @@ pub(crate) struct PooledPeerConnection {
 }
 
 impl PooledPeerConnection {
+    pub(crate) fn close(mut self) {
+        self.conn.close();
+        drop(self.conn);
+        drop(self.watch_task);
+    }
+}
+
+pub(crate) struct PooledRealtimeConnection {
+    pub(crate) epoch: u64,
+    pub(crate) peer_subject: Subject,
+    pub(crate) conn: device_session::DeviceConnection,
+    pub(crate) watch_task: AbortOnDropHandle<()>,
+}
+
+impl PooledRealtimeConnection {
     pub(crate) fn close(mut self) {
         self.conn.close();
         drop(self.conn);
@@ -202,6 +239,13 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub peer_addrs: BTreeMap<EndpointId, VecDeque<TransportAddr>>,
     pub peer_backoff: BTreeMap<EndpointId, (u32, Instant)>,
     pub peer_idle: BTreeMap<EndpointId, (u32, Instant)>,
+    pub peer_hints: BTreeMap<EndpointId, PeerSyncHints>,
+    pub pending_space_roots: BTreeMap<AccessDomainId, ResourceId>,
+    pub pending_invitation_domains: BTreeSet<AccessDomainId>,
+    pub domain_sync_progress: BTreeMap<AccessDomainId, DomainSyncProgress>,
+    pub last_progress_emit: BTreeMap<AccessDomainId, Instant>,
+    pub sync_wake_seq: u64,
+    pub memory_lookup: MemoryLookup,
     pub verified_complete_bodies: BTreeSet<(AccessDomainId, ResourceId, FactId)>,
     pub domain_anchors: BTreeMap<AccessDomainId, DomainControlId>,
     pub identity_profile: IdentityProfileId,
@@ -325,6 +369,10 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
                     self.peer_addrs.remove(&victim);
                     self.peer_backoff.remove(&victim);
                     self.peer_idle.remove(&victim);
+                    self.peer_hints.remove(&victim);
+                    if let Ok(pk) = iroh::PublicKey::from_bytes(victim.as_bytes()) {
+                        self.memory_lookup.remove_endpoint_info(pk);
+                    }
                     excess -= 1;
                 }
             }
@@ -336,6 +384,11 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
             deque.pop_front();
         }
         deque.push_back(addr);
+        if let Ok(pk) = iroh::PublicKey::from_bytes(endpoint.as_bytes()) {
+            let addrs: Vec<TransportAddr> = deque.iter().cloned().collect();
+            self.memory_lookup
+                .set_endpoint_info(iroh::EndpointAddr::from_parts(pk, addrs));
+        }
     }
 
     pub fn record_peer_hint(&mut self, endpoint: EndpointId, addr: TransportAddr) {
@@ -376,8 +429,14 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
                 self.peer_backoff.remove(&ep);
                 self.peer_idle.remove(&ep);
             }
+            let force_full = !respect_backoff || !self.peer_hints.contains_key(&ep);
             if self.sync_state.request_sync(ep) {
+                if force_full {
+                    self.peer_hints.entry(ep).or_default().full_sync = true;
+                }
                 requested = true;
+            } else if !respect_backoff {
+                self.peer_hints.entry(ep).or_default().full_sync = true;
             }
         }
         requested
@@ -387,11 +446,14 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
 pub(crate) struct RuntimeInner<R: InstallationRepository, O: ObjectRepository> {
     pub state: Mutex<RuntimeState<R, O>>,
     pub endpoint: TransportEndpoint,
+    pub gossip: Gossip,
+    pub gossip_tx: mpsc::UnboundedSender<OutboundGossipEvent>,
     pub event_notify: Notify,
     pub work_notify: Notify,
     pub shutdown_tx: watch::Sender<bool>,
     pub handshake_permits: Arc<Semaphore>,
     pub peer_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledPeerConnection>>,
+    pub realtime_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledRealtimeConnection>>,
     pub enrollee_conn:
         tokio::sync::Mutex<Option<(EndpointId, PairingEnrolleeConnection, JoinHandle<()>)>>,
 }
@@ -597,6 +659,43 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         .map_err(runtime_to_transport)
     }
 
+    /// Epoch- and shutdown-checked transport wrapper for idempotent pull loops
+    /// that batch IndexedDB flushes rather than fsyncing per network chunk.
+    pub(crate) async fn epoch_transport<T>(
+        &self,
+        epoch: u64,
+        future: impl Future<Output = Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
+        futures_util::pin_mut!(future);
+        let mut shutdown_rx = self.subscribe_shutdown();
+        tokio::select! {
+            biased;
+            result = poll_fn(|cx| {
+                let guard = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Poll::Ready(Err(RuntimeError::LockPoisoned)),
+                };
+                if let Err(error) = guard.ensure_available() {
+                    return Poll::Ready(Err(error));
+                }
+                if !guard.sync_state.is_current_epoch(epoch) {
+                    return Poll::Ready(Err(RuntimeError::Rule(RuleError::StaleGeneration)));
+                }
+                drop(guard);
+                future.as_mut().poll(cx).map_err(RuntimeError::Transport)
+            }) => result.map_err(runtime_to_transport),
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| RuntimeError::LockPoisoned)
+                    .map_err(runtime_to_transport)?;
+                guard.ensure_available().map_err(runtime_to_transport)?;
+                Err(runtime_to_transport(RuntimeError::Shutdown))
+            }
+        }
+    }
+
     pub(crate) fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
     }
@@ -637,6 +736,79 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         self.work_notify.notify_one();
     }
 
+    pub(crate) fn update_domain_sync_progress(
+        &self,
+        progress: DomainSyncProgress,
+        force_emit: bool,
+    ) {
+        let _ = self.with_state(|state| {
+            let domain = progress.domain;
+            let now = Instant::now();
+            let phase_changed =
+                state.domain_sync_progress.get(&domain).map(|p| p.phase) != Some(progress.phase);
+            let elapsed = state
+                .last_progress_emit
+                .get(&domain)
+                .is_none_or(|t| now.saturating_duration_since(*t) >= Duration::from_millis(150));
+            state.domain_sync_progress.insert(domain, progress);
+            if force_emit || phase_changed || elapsed {
+                state.last_progress_emit.insert(domain, now);
+                state.emit(ProductEvent::DomainSyncProgress { domain });
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn clear_domain_sync_progress(&self, domain: AccessDomainId) {
+        let _ = self.with_state(|state| {
+            let had = state.domain_sync_progress.remove(&domain).is_some();
+            state.last_progress_emit.remove(&domain);
+            if had {
+                state.emit(ProductEvent::DomainSyncProgress { domain });
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn notify_domain_gossip(&self, domain: AccessDomainId, hint: SyncHintKind) {
+        let _ = self
+            .gossip_tx
+            .send(OutboundGossipEvent::DomainHint { domain, hint });
+    }
+
+    pub(crate) fn notify_user_gossip(&self) {
+        let _ = self.gossip_tx.send(OutboundGossipEvent::UserHint);
+    }
+
+    pub(crate) fn reconcile_gossip_topics(&self) {
+        let _ = self.gossip_tx.send(OutboundGossipEvent::ReconcileTopics);
+    }
+
+    pub(crate) fn reset_gossip_topics(&self) {
+        let _ = self.gossip_tx.send(OutboundGossipEvent::ResetAllTopics);
+    }
+
+    pub(crate) fn take_peer_hints(&self, peer_ep: EndpointId) -> PeerSyncHints {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.peer_hints.remove(&peer_ep))
+            .unwrap_or_else(PeerSyncHints::full)
+    }
+
+    pub(crate) fn restore_peer_hints(&self, peer_ep: EndpointId, hints: PeerSyncHints) {
+        if hints.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.state.lock() {
+            state
+                .peer_hints
+                .entry(peer_ep)
+                .or_default()
+                .merge_from(hints);
+        }
+    }
+
     pub(crate) fn peer_addrs_for(&self, endpoint: EndpointId) -> Vec<TransportAddr> {
         self.state
             .lock()
@@ -658,10 +830,24 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         for (_, conn) in drained {
             conn.close();
         }
+        let drained_rt = {
+            let mut guard = self.realtime_conns.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for (_, conn) in drained_rt {
+            conn.close();
+        }
     }
 
     pub(crate) fn try_clear_peer_conns(&self) {
         if let Ok(mut guard) = self.peer_conns.try_lock() {
+            let drained = std::mem::take(&mut *guard);
+            drop(guard);
+            for (_, conn) in drained {
+                conn.close();
+            }
+        }
+        if let Ok(mut guard) = self.realtime_conns.try_lock() {
             let drained = std::mem::take(&mut *guard);
             drop(guard);
             for (_, conn) in drained {
@@ -687,6 +873,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         // Stop already-open streams as well as new work. Bytes queued before
         // the fault cannot be recalled; the host remains owned until close.
         self.close_all_peer_connections().await;
+        let _ = self.gossip.shutdown().await;
         self.endpoint.close().await;
     }
 }
@@ -734,6 +921,16 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         config: RuntimeConfig,
     ) -> Result<Self, RuntimeError> {
         let entropy = OsEntropy::open()?;
+        debug_assert_eq!(peer_transport::GOSSIP_ALPN, iroh_gossip::ALPN);
+        let memory_lookup = MemoryLookup::new();
+        if let Ok(lookup) = endpoint.net().inner().address_lookup().as_ref() {
+            lookup.add(memory_lookup.clone());
+        }
+        let gossip = Gossip::builder()
+            .max_message_size(gossip::GOSSIP_MAX_MESSAGE_SIZE)
+            .max_peer_streams(gossip::GOSSIP_MAX_PEER_STREAMS)
+            .spawn(endpoint.net().inner().clone());
+        let (gossip_tx, gossip_rx) = mpsc::unbounded_channel();
         #[cfg(target_arch = "wasm32")]
         let storage_generation = config
             .storage_namespace
@@ -751,6 +948,13 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 peer_addrs: BTreeMap::new(),
                 peer_backoff: BTreeMap::new(),
                 peer_idle: BTreeMap::new(),
+                peer_hints: BTreeMap::new(),
+                pending_space_roots: BTreeMap::new(),
+                pending_invitation_domains: BTreeSet::new(),
+                domain_sync_progress: BTreeMap::new(),
+                last_progress_emit: BTreeMap::new(),
+                sync_wake_seq: 0,
+                memory_lookup: memory_lookup.clone(),
                 verified_complete_bodies: BTreeSet::new(),
                 domain_anchors: BTreeMap::new(),
                 identity_profile: config.identity_profile,
@@ -764,18 +968,30 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 shutdown: false,
             }),
             endpoint,
+            gossip,
+            gossip_tx,
             event_notify: Notify::new(),
             work_notify: Notify::new(),
             shutdown_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
             peer_conns: tokio::sync::Mutex::new(BTreeMap::new()),
+            realtime_conns: tokio::sync::Mutex::new(BTreeMap::new()),
             enrollee_conn: tokio::sync::Mutex::new(None),
         });
 
+        let local_ep = inner.endpoint.id();
+        let _ = inner.with_state(|state| {
+            state.hydrate_pending_invitations();
+            if state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
+                state.collect_sync_peers(local_ep);
+            }
+            Ok(())
+        });
         let accept_task = spawn(run_accept_loop(Arc::clone(&inner)));
         let sync_task = spawn(sync::run_sync_loop(Arc::clone(&inner)));
-        #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))]
-        let mut tasks = vec![accept_task, sync_task];
+        let gossip_task = spawn(gossip::run_gossip_loop(Arc::clone(&inner), gossip_rx));
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut tasks = vec![accept_task, sync_task, gossip_task];
         #[cfg(target_arch = "wasm32")]
         if let Some((namespace, generation)) = inner.storage_namespace().zip(storage_generation) {
             tasks.push(spawn(watch_storage_failure(
@@ -784,6 +1000,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 generation,
             )));
         }
+        inner.reconcile_gossip_topics();
         inner.work_notify.notify_one();
 
         Ok(Self {
@@ -851,11 +1068,13 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             }
             state.peer_backoff.remove(&endpoint);
             state.peer_idle.remove(&endpoint);
+            state.sync_wake_seq = state.sync_wake_seq.saturating_add(1);
             if state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
                 state.collect_sync_peers(local);
             }
             Ok(())
         })?;
+        self.inner.reconcile_gossip_topics();
         self.inner.work_notify.notify_one();
         Ok(())
     }
@@ -865,6 +1084,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         self.inner.with_state(|state| {
             state.peer_backoff.clear();
             state.peer_idle.clear();
+            state.sync_wake_seq = state.sync_wake_seq.saturating_add(1);
             state.collect_sync_peers(local);
             Ok(())
         })?;
@@ -929,11 +1149,35 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
         f: impl FnOnce(&mut Host<R, O>, &mut OsEntropy) -> Result<T, RuntimeError>,
     ) -> Result<T, RuntimeError> {
-        self.inner.with_committed_state_now(|state| {
+        let mut domain_hints = Vec::new();
+        let mut user_changed = false;
+        let out = self.inner.with_committed_state_now(|state| {
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            f(host, entropy)
-        })
+            let before_domains = snapshot_domain_generations(host);
+            let before_user = snapshot_user_generation(host);
+            let res = f(host, entropy)?;
+            let after_domains = snapshot_domain_generations(host);
+            let after_user = snapshot_user_generation(host);
+            for (dom, gen_after) in after_domains {
+                if before_domains.get(&dom) != Some(&gen_after) {
+                    domain_hints.push(dom);
+                }
+            }
+            user_changed = before_user != after_user;
+            Ok(res)
+        })?;
+        if !domain_hints.is_empty() || user_changed {
+            self.inner.reconcile_gossip_topics();
+            for domain in domain_hints {
+                self.inner
+                    .notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
+            }
+            if user_changed {
+                self.inner.notify_user_gossip();
+            }
+        }
+        Ok(out)
     }
 
     pub async fn unlock<K: StoreKeyHost + Send + 'static>(
@@ -986,9 +1230,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 lock_state: host.lock_state(),
                 subject: Some(authed),
             });
+            state.hydrate_pending_invitations();
             state.collect_sync_peers(local_ep);
             Ok(authed)
         });
+        self.inner.reconcile_gossip_topics();
         self.inner.work_notify.notify_one();
         match finish {
             Ok(subj) => Ok((key_host, subj)),
@@ -1025,9 +1271,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 lock_state: host.lock_state(),
                 subject: Some(subject),
             });
+            state.hydrate_pending_invitations();
             state.collect_sync_peers(local_ep);
             Ok((store, subject))
         })?;
+        self.inner.reconcile_gossip_topics();
         self.inner.work_notify.notify_one();
         Ok(out)
     }
@@ -1053,6 +1301,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(lock_state)
         })?;
+        self.inner.reset_gossip_topics();
         self.inner.try_clear_peer_conns();
         self.inner.work_notify.notify_waiters();
         Ok(out)
@@ -1086,7 +1335,12 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(summary)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.reconcile_gossip_topics();
+        self.inner.notify_user_gossip();
+        self.inner.notify_domain_gossip(
+            out.default_domain,
+            SyncHintKind::SpaceInitialized(out.space),
+        );
         Ok(out)
     }
 
@@ -1128,7 +1382,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(summary)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.reconcile_gossip_topics();
+        self.inner.notify_user_gossip();
+        self.inner
+            .notify_domain_gossip(out.domain, SyncHintKind::DomainControlUpdated);
         Ok(out)
     }
 
@@ -1143,6 +1400,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<DomainSummary, RuntimeError> {
         self.inner
             .with_committed_state(|state| Ok(state.host_mut()?.domain_summary(domain)?))
+            .await
+    }
+
+    pub async fn domain_members_committed(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<(UserId, BTreeMap<UserId, Role>), RuntimeError> {
+        self.inner
+            .with_committed_state(|state| Ok(state.host_mut()?.domain_members(domain)?))
             .await
     }
 
@@ -1173,7 +1439,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(fact)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            directory.domain,
+            SyncHintKind::ResourcesUpdated(vec![(directory.resource, ResourceKind::Directory)]),
+        );
         Ok(out)
     }
 
@@ -1225,7 +1494,24 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok((entry, child_fact, mount_fact))
         })?;
-        self.inner.notify_sync_work();
+        if child.domain == parent.domain {
+            self.inner.notify_domain_gossip(
+                parent.domain,
+                SyncHintKind::ResourcesUpdated(vec![
+                    (child.resource, ResourceKind::Directory),
+                    (parent.resource, ResourceKind::Directory),
+                ]),
+            );
+        } else {
+            self.inner.notify_domain_gossip(
+                child.domain,
+                SyncHintKind::ResourcesUpdated(vec![(child.resource, ResourceKind::Directory)]),
+            );
+            self.inner.notify_domain_gossip(
+                parent.domain,
+                SyncHintKind::ResourcesUpdated(vec![(parent.resource, ResourceKind::Directory)]),
+            );
+        }
         Ok(out)
     }
 
@@ -1272,7 +1558,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok((entry, fact))
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            directory.domain,
+            SyncHintKind::ResourcesUpdated(vec![(directory.resource, ResourceKind::Directory)]),
+        );
         Ok(out)
     }
 
@@ -1298,7 +1587,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(fact)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            directory.domain,
+            SyncHintKind::ResourcesUpdated(vec![(directory.resource, ResourceKind::Directory)]),
+        );
         Ok(out)
     }
 
@@ -1323,7 +1615,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(fact)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            directory.domain,
+            SyncHintKind::ResourcesUpdated(vec![(directory.resource, ResourceKind::Directory)]),
+        );
         Ok(out)
     }
 
@@ -1361,7 +1656,30 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(res)
         })?;
-        self.inner.notify_sync_work();
+        if source_directory.domain == destination_directory.domain {
+            self.inner.notify_domain_gossip(
+                source_directory.domain,
+                SyncHintKind::ResourcesUpdated(vec![
+                    (source_directory.resource, ResourceKind::Directory),
+                    (destination_directory.resource, ResourceKind::Directory),
+                ]),
+            );
+        } else {
+            self.inner.notify_domain_gossip(
+                source_directory.domain,
+                SyncHintKind::ResourcesUpdated(vec![(
+                    source_directory.resource,
+                    ResourceKind::Directory,
+                )]),
+            );
+            self.inner.notify_domain_gossip(
+                destination_directory.domain,
+                SyncHintKind::ResourcesUpdated(vec![(
+                    destination_directory.resource,
+                    ResourceKind::Directory,
+                )]),
+            );
+        }
         Ok(out)
     }
 
@@ -1393,7 +1711,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(receipt)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
         Ok(out)
     }
 
@@ -1447,7 +1768,13 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok((receipt, entry, mount_fact))
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            parent.domain,
+            SyncHintKind::ResourcesUpdated(vec![
+                (target.resource, ResourceKind::File),
+                (parent.resource, ResourceKind::Directory),
+            ]),
+        );
         Ok(out)
     }
 
@@ -1479,7 +1806,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(receipt)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
         Ok(out)
     }
 
@@ -1511,7 +1841,151 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             });
             Ok(receipt)
         })?;
-        self.inner.notify_sync_work();
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
+        Ok(out)
+    }
+
+    pub async fn save_file_committed(
+        &self,
+        import: FileImportId,
+        target: ResourceRef,
+        base: FileVersionId,
+        bytes: &[u8],
+    ) -> Result<FileSaveReceipt, RuntimeError> {
+        let out = with_web_object_prefetch(&self.inner, |state| {
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let receipt = host.save_file(import, target, base, bytes, entropy)?;
+            events.append(ProductEvent::OperationUpdated {
+                operation: receipt.operation,
+                domain: Some(target.domain),
+                space: None,
+                resource: Some(target),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(receipt.version.fact_id()),
+            });
+            Ok(receipt)
+        })
+        .await?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
+        Ok(out)
+    }
+
+    /// Atomically check the current file tips against `expected_tip` (when set)
+    /// and save/merge/create inside a single runtime state critical section.
+    pub async fn write_file_cas_committed(
+        &self,
+        import: FileImportId,
+        target: ResourceRef,
+        expected_tip: Option<FileVersionId>,
+        bytes: &[u8],
+    ) -> Result<FileSaveReceipt, RuntimeError> {
+        let out = with_web_object_prefetch(&self.inner, |state| {
+            let profile = state.protocol_profile;
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let tips = host.list_file_tips(target)?;
+            if let Some(expected) = expected_tip
+                && (tips.len() != 1 || tips[0] != expected)
+            {
+                return Err(RuntimeError::Intent(IntentError::FileImportConflict));
+            }
+            let receipt = if tips.len() > 1 {
+                host.merge_file(import, target, tips, bytes, entropy)?
+            } else if let Some(base) = tips.first().copied() {
+                host.save_file(import, target, base, bytes, entropy)?
+            } else {
+                host.create_file(import, target, profile, bytes, entropy)?
+            };
+            events.append(ProductEvent::OperationUpdated {
+                operation: receipt.operation,
+                domain: Some(target.domain),
+                space: None,
+                resource: Some(target),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(receipt.version.fact_id()),
+            });
+            Ok(receipt)
+        })
+        .await?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
+        Ok(out)
+    }
+
+    /// Atomically verify that `expected_parents` equals the exact current file tip
+    /// set and save/merge inside a single runtime state critical section.
+    pub async fn merge_file_cas_committed(
+        &self,
+        import: FileImportId,
+        target: ResourceRef,
+        expected_parents: &[FileVersionId],
+        bytes: &[u8],
+    ) -> Result<FileSaveReceipt, RuntimeError> {
+        if expected_parents.is_empty() {
+            return Err(RuntimeError::Product(ProductError::InvalidInput));
+        }
+        let expected_set: BTreeSet<FileVersionId> = expected_parents.iter().copied().collect();
+        if expected_set.len() != expected_parents.len() {
+            return Err(RuntimeError::Product(ProductError::InvalidInput));
+        }
+        let out = with_web_object_prefetch(&self.inner, |state| {
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let tips = host.list_file_tips(target)?;
+            let tip_set: BTreeSet<FileVersionId> = tips.iter().copied().collect();
+            if tip_set != expected_set {
+                return Err(RuntimeError::Intent(IntentError::FileImportConflict));
+            }
+            let receipt = if expected_parents.len() > 1 {
+                host.merge_file(import, target, expected_parents.to_vec(), bytes, entropy)?
+            } else {
+                host.save_file(import, target, expected_parents[0], bytes, entropy)?
+            };
+            events.append(ProductEvent::OperationUpdated {
+                operation: receipt.operation,
+                domain: Some(target.domain),
+                space: None,
+                resource: Some(target),
+            });
+            events.append(ProductEvent::ResourceUpdated {
+                target,
+                version: Some(receipt.version.fact_id()),
+            });
+            Ok(receipt)
+        })
+        .await?;
+        self.inner.notify_domain_gossip(
+            target.domain,
+            SyncHintKind::ResourcesUpdated(vec![(target.resource, ResourceKind::File)]),
+        );
         Ok(out)
     }
 
@@ -1560,13 +2034,49 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             })
             .await?;
 
+        if peers.is_empty() {
+            return Ok(0);
+        }
+
+        let mut pending = peers.into_iter();
+        let mut in_flight = FuturesUnordered::new();
+        for _ in 0..MAX_REALTIME_FANOUT_CONCURRENCY {
+            let Some((peer_subject, peer_ep)) = pending.next() else {
+                break;
+            };
+            in_flight.push(send_realtime_to_peer(
+                &self.inner,
+                peer_subject,
+                peer_ep,
+                &envelope,
+            ));
+        }
+
+        let mut shutdown_rx = self.inner.subscribe_shutdown();
+        let fanout_deadline = sleep(REALTIME_SEND_TIMEOUT);
+        futures_util::pin_mut!(fanout_deadline);
         let mut sent = 0_usize;
-        for (peer_subject, peer_ep) in peers {
-            if send_realtime_to_peer(&self.inner, peer_subject, peer_ep, &envelope)
-                .await
-                .is_ok()
-            {
-                sent += 1;
+        while !in_flight.is_empty() {
+            let next_res = tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown_rx) => break,
+                () = &mut fanout_deadline => break,
+                res = in_flight.next() => res,
+            };
+            match next_res {
+                Some(Ok(())) => {
+                    sent += 1;
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
+            if let Some((peer_subject, peer_ep)) = pending.next() {
+                in_flight.push(send_realtime_to_peer(
+                    &self.inner,
+                    peer_subject,
+                    peer_ep,
+                    &envelope,
+                ));
             }
         }
         Ok(sent)
@@ -1581,11 +2091,36 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
         target: ResourceRef,
     ) -> Result<FileReadResult, RuntimeError> {
-        self.inner.with_committed_state(|_| Ok(())).await?;
-        with_web_object_prefetch(&self.inner, |state| {
-            Ok(state.host_mut()?.read_file(target)?)
-        })
-        .await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state(|state| Ok(state.host_mut()?.read_file(target)?))
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let version = self
+                .inner
+                .with_committed_state(|state| {
+                    let host = state.host_mut()?;
+                    let mut out = None;
+                    host.with_session_and_objects(|session, _, caller| {
+                        let proofs = session.cached_resource_seal_proofs(target)?;
+                        let kernel = session.kernel()?;
+                        let handle =
+                            kernel.open_read(caller, target.domain, target.resource, &proofs)?;
+                        let current = kernel
+                            .file_history(&handle)?
+                            .current()
+                            .ok_or(ProductError::MissingEntry)?;
+                        out = Some(FileVersionId::from_fact_id(current));
+                        Ok(())
+                    })?;
+                    out.ok_or(RuntimeError::Product(ProductError::MissingEntry))
+                })
+                .await?;
+            self.read_file_version_committed(target, version).await
+        }
     }
 
     pub fn read_file_version(
@@ -1603,11 +2138,80 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
         version: FileVersionId,
     ) -> Result<FileReadResult, RuntimeError> {
-        self.inner.with_committed_state(|_| Ok(())).await?;
-        with_web_object_prefetch(&self.inner, |state| {
-            Ok(state.host_mut()?.read_file_version(target, version)?)
-        })
-        .await
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state(|state| {
+                    Ok(state.host_mut()?.read_file_version(target, version)?)
+                })
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let total_length = self
+                .inner
+                .with_committed_state(|state| {
+                    let host = state.host_mut()?;
+                    let mut out = None;
+                    host.with_session_and_objects(|session, _, caller| {
+                        let proofs = session.cached_resource_seal_proofs(target)?;
+                        let kernel = session.kernel()?;
+                        let handle = kernel.open_file_read(
+                            caller,
+                            replica_kernel::FileReadRequest {
+                                target,
+                                version: version.fact_id(),
+                                proofs: &proofs,
+                            },
+                        )?;
+                        out = Some(kernel.read_file_version(&handle)?.content.length());
+                        Ok(())
+                    })?;
+                    out.ok_or(RuntimeError::Product(ProductError::MissingEntry))
+                })
+                .await?;
+            let bytes =
+                read_file_range_streaming(&self.inner, target, version, 0..total_length).await?;
+            Ok(FileReadResult {
+                target,
+                version,
+                total_length,
+                bytes,
+            })
+        }
+    }
+
+    pub async fn read_file_range_committed(
+        &self,
+        target: ResourceRef,
+        version: FileVersionId,
+        range: std::ops::Range<u64>,
+    ) -> Result<Vec<u8>, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state(|state| {
+                    Ok(state
+                        .host_mut()?
+                        .read_file_range(target, version, range.clone())?)
+                })
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            read_file_range_streaming(&self.inner, target, version, range).await
+        }
+    }
+
+    pub async fn batch_file_current_meta_committed(
+        &self,
+        targets: Vec<ResourceRef>,
+    ) -> Result<Vec<BatchFileMetaEntry>, RuntimeError> {
+        self.inner
+            .with_committed_state(|state| {
+                Ok(state.host_mut()?.batch_file_current_meta(&targets)?)
+            })
+            .await
     }
 
     pub fn get_local_app_record(
@@ -1735,10 +2339,18 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                     lock_state: host.lock_state(),
                     subject: Some(authed),
                 });
+                state.hydrate_pending_invitations();
                 state.collect_sync_peers(local_ep);
             }
             Ok(status)
         });
+        self.inner.reconcile_gossip_topics();
+        if res
+            .as_ref()
+            .is_ok_and(|st| st.phase == EnrolleePairingPhase::Enrolled)
+        {
+            self.inner.notify_user_gossip();
+        }
         self.inner.work_notify.notify_one();
         match res {
             Ok(status) => Ok((key_host, status)),
@@ -1797,6 +2409,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             state.collect_sync_peers(local_ep);
             Ok(st)
         })?;
+        self.inner.reconcile_gossip_topics();
+        self.inner.notify_user_gossip();
         self.inner.work_notify.notify_one();
         Ok(status)
     }
@@ -1932,7 +2546,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         space: SpaceId,
         role: Role,
         include_history: bool,
-        expected_user: Option<UserId>,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<u64>,
     ) -> Result<DomainInvitationV1, RuntimeError> {
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
@@ -1949,14 +2564,21 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 space,
                 role,
                 include_history,
-                expected_user,
+                audience,
+                expires_at_unix_secs,
                 local_ep,
                 entropy,
             )?;
+            let admit =
+                inv.grant
+                    .admit_member()
+                    .ok_or(RuntimeError::Product(ProductError::Rule(
+                        RuleError::InvalidChange,
+                    )))?;
             events.append(ProductEvent::InvitationUpdated {
-                invitation: inv.invitation,
-                domain: inv.domain,
-                space: inv.space,
+                invitation: inv.grant.grant_id,
+                domain: admit.domain,
+                space: admit.space,
             });
             Ok(inv)
         })?;
@@ -1969,7 +2591,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         domain: AccessDomainId,
         role: Role,
         include_history: bool,
-        expected_user: Option<UserId>,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<u64>,
     ) -> Result<DomainInvitationV1, RuntimeError> {
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
@@ -1986,19 +2609,231 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 domain,
                 role,
                 include_history,
-                expected_user,
+                audience,
+                expires_at_unix_secs,
                 local_ep,
                 entropy,
             )?;
+            let admit =
+                inv.grant
+                    .admit_member()
+                    .ok_or(RuntimeError::Product(ProductError::Rule(
+                        RuleError::InvalidChange,
+                    )))?;
             events.append(ProductEvent::InvitationUpdated {
-                invitation: inv.invitation,
-                domain: inv.domain,
-                space: inv.space,
+                invitation: inv.grant.grant_id,
+                domain: admit.domain,
+                space: admit.space,
             });
             Ok(inv)
         })?;
         self.inner.notify_sync_work();
         Ok(out)
+    }
+
+    pub fn domain_host_and_manager_entrypoints(
+        &self,
+        domain: AccessDomainId,
+        limit: usize,
+    ) -> Result<Vec<(EndpointId, Vec<TransportAddr>)>, RuntimeError> {
+        let local_ep = self.endpoint_id();
+        self.inner.with_state(|state| {
+            let kernel = state.session()?.kernel()?;
+            let authority = kernel.authority(domain)?;
+            let roles = authority.member_roles()?;
+            let mut candidates = Vec::new();
+            let mut seen = BTreeSet::new();
+
+            if let Some((&owner_user, _)) = roles.iter().find(|(_, r)| matches!(r, Role::Owner))
+                && let Ok(owner_id) = kernel.identity(owner_user)
+            {
+                if let Ok(manager) = owner_id.manager()
+                    && let Ok(dev) = owner_id.current_device(manager.host.device)
+                {
+                    let ep = dev.registration().endpoint;
+                    if ep != local_ep && seen.insert(ep) {
+                        candidates.push(ep);
+                    }
+                }
+                if let Ok(devs) = owner_id.all_devices() {
+                    for (reg, is_retired) in devs {
+                        if !is_retired && reg.endpoint != local_ep && seen.insert(reg.endpoint) {
+                            candidates.push(reg.endpoint);
+                        }
+                    }
+                }
+            }
+
+            for (user, role) in roles {
+                if !matches!(role, Role::Manager { .. }) {
+                    continue;
+                }
+                if let Ok(id) = kernel.identity(user) {
+                    if let Ok(manager) = id.manager()
+                        && let Ok(dev) = id.current_device(manager.host.device)
+                    {
+                        let ep = dev.registration().endpoint;
+                        if ep != local_ep && seen.insert(ep) {
+                            candidates.push(ep);
+                        }
+                    }
+                    if let Ok(devs) = id.all_devices() {
+                        for (reg, is_retired) in devs {
+                            if !is_retired && reg.endpoint != local_ep && seen.insert(reg.endpoint)
+                            {
+                                candidates.push(reg.endpoint);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            for ep in candidates {
+                if out.len() >= limit {
+                    break;
+                }
+                if let Some(addrs) = state.peer_addrs.get(&ep)
+                    && !addrs.is_empty()
+                {
+                    out.push((ep, addrs.iter().cloned().collect()));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<DomainGrantSummary>, RuntimeError> {
+        let now = current_unix_secs();
+        self.inner.with_committed_state_now(|state| {
+            Ok(state.host_mut()?.list_domain_grants(domain, now)?)
+        })
+    }
+
+    pub async fn list_domain_grants_committed(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<DomainGrantSummary>, RuntimeError> {
+        let now = current_unix_secs();
+        self.inner
+            .with_committed_state(|state| Ok(state.host_mut()?.list_domain_grants(domain, now)?))
+            .await
+    }
+
+    pub fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    ) -> Result<OutboxExecution<ControlRecord<DomainProposal>>, RuntimeError> {
+        let local_ep = self.endpoint_id();
+        let out = self.inner.with_state(|state| {
+            let nonce = state.next_nonce()?;
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let outcome = host.revoke_domain_grant(domain, grant_id, nonce, entropy)?;
+            match &outcome {
+                OutboxExecution::Executed(_) => {
+                    events.append(ProductEvent::DomainConverged {
+                        domain,
+                        deferred_seals: Vec::new(),
+                    });
+                    events.append(ProductEvent::OperationUpdated {
+                        operation: OperationId::for_grant_revocation(domain, grant_id),
+                        domain: Some(domain),
+                        space: None,
+                        resource: None,
+                    });
+                }
+                OutboxExecution::Queued(status) => {
+                    events.append(ProductEvent::OutboxUpdated {
+                        operation: status.id,
+                        phase: status.phase,
+                    });
+                }
+            }
+            events.append(ProductEvent::InvitationUpdated {
+                invitation: grant_id,
+                domain,
+                space: None,
+            });
+            state.collect_sync_peers(local_ep);
+            Ok(outcome)
+        })?;
+        self.inner.reconcile_gossip_topics();
+        if matches!(out, OutboxExecution::Executed(_)) {
+            self.inner
+                .notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
+        }
+        self.inner.work_notify.notify_one();
+        Ok(out)
+    }
+
+    pub fn list_pending_invitations(&self) -> Result<Vec<ClaimerInvitationRecord>, RuntimeError> {
+        self.inner
+            .with_committed_state_now(|state| Ok(state.host_mut()?.list_claimer_invitations()?))
+    }
+
+    pub async fn list_pending_invitations_committed(
+        &self,
+    ) -> Result<Vec<ClaimerInvitationRecord>, RuntimeError> {
+        self.inner
+            .with_committed_state(|state| Ok(state.host_mut()?.list_claimer_invitations()?))
+            .await
+    }
+
+    pub fn cancel_pending_invitation(&self, invitation: InvitationId) -> Result<(), RuntimeError> {
+        self.inner.with_state(|state| {
+            let (domain, space) = {
+                let host = state.host_mut()?;
+                let status = host.claimer_invitation_status(invitation)?;
+                (status.domain, status.space)
+            };
+            {
+                let RuntimeState { host, entropy, .. } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                host.dismiss_claimer_invitation(invitation, entropy)?;
+            }
+            let host = state.host_mut()?;
+            let already_readable = host
+                .list_spaces()
+                .is_ok_and(|spaces| spaces.iter().any(|s| s.default_domain == domain));
+            let still_pending = !already_readable
+                && host.list_claimer_invitations()?.into_iter().any(|rec| {
+                    rec.status.domain == domain
+                        && matches!(
+                            rec.status.phase,
+                            ClaimerInvitationPhase::Imported
+                                | ClaimerInvitationPhase::PendingManagementHost
+                        )
+                });
+            if !still_pending {
+                state.pending_space_roots.remove(&domain);
+                state.pending_invitation_domains.remove(&domain);
+                state.domain_sync_progress.remove(&domain);
+                state.last_progress_emit.remove(&domain);
+            }
+            state.emit(ProductEvent::InvitationUpdated {
+                invitation,
+                domain,
+                space,
+            });
+            Ok(())
+        })?;
+        self.inner.work_notify.notify_one();
+        Ok(())
+    }
+
+    pub fn domain_sync_progress(&self) -> Result<Vec<DomainSyncProgress>, RuntimeError> {
+        self.inner
+            .with_state(|state| Ok(state.domain_sync_progress.values().cloned().collect()))
     }
 
     pub fn approve_recovery_target(
@@ -2065,30 +2900,60 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     pub async fn claim_invitation(
         &self,
         invitation: DomainInvitationV1,
-        inviter_addrs: Vec<SocketAddr>,
+        entrypoints: Vec<(EndpointId, Vec<SocketAddr>)>,
+        hint_space_name: Option<String>,
     ) -> Result<ClaimerInvitationStatus, RuntimeError> {
-        self.claim_invitation_transport(
-            invitation,
-            inviter_addrs.into_iter().map(TransportAddr::Ip).collect(),
-        )
-        .await
+        let converted = entrypoints
+            .into_iter()
+            .map(|(ep, addrs)| (ep, addrs.into_iter().map(TransportAddr::Ip).collect()))
+            .collect();
+        self.claim_invitation_transport(invitation, converted, hint_space_name)
+            .await
     }
 
     pub async fn claim_invitation_transport(
         &self,
         invitation: DomainInvitationV1,
-        inviter_addrs: Vec<TransportAddr>,
+        entrypoints: Vec<(EndpointId, Vec<TransportAddr>)>,
+        hint_space_name: Option<String>,
     ) -> Result<ClaimerInvitationStatus, RuntimeError> {
-        let inviter_ep = invitation.inviter_endpoint;
-        let inv_id = invitation.invitation;
-        let domain = invitation.domain;
-        let domain_genesis = invitation.domain_genesis;
-        let space = invitation.space;
-        let local_ep = self.endpoint_id();
+        let inviter_ep = invitation.issuer_endpoint;
+        let admit = invitation
+            .grant
+            .admit_member()
+            .ok_or(RuntimeError::Product(ProductError::Rule(
+                RuleError::InvalidChange,
+            )))?;
+        let inv_id = invitation.grant.grant_id;
+        let domain = admit.domain;
+        let domain_genesis = admit.domain_genesis;
+        let space = admit.space;
+        let normalized_entrypoints = if entrypoints.is_empty() {
+            vec![(inviter_ep, Vec::new())]
+        } else {
+            entrypoints
+        };
+        let raw_entrypoints: Vec<(EndpointId, Vec<String>)> = normalized_entrypoints
+            .iter()
+            .map(|(ep, addrs)| {
+                let raw = addrs
+                    .iter()
+                    .filter_map(|addr| match addr {
+                        TransportAddr::Ip(sock) => Some(sock.to_string()),
+                        TransportAddr::Relay(relay) => Some(relay.to_string()),
+                        #[allow(unreachable_patterns)]
+                        _ => None,
+                    })
+                    .collect();
+                (*ep, raw)
+            })
+            .collect();
 
-        self.inner.with_state(|state| {
-            for addr in inviter_addrs {
-                state.record_peer_addr_if_new(inviter_ep, addr);
+        let status = self.inner.with_state(|state| {
+            for (ep, addrs) in &normalized_entrypoints {
+                for addr in addrs {
+                    state.record_peer_addr_if_new(*ep, addr.clone());
+                }
             }
             let identity_profile = state.identity_profile;
             let RuntimeState {
@@ -2096,11 +2961,25 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 entropy,
                 events,
                 domain_anchors,
+                pending_space_roots,
+                pending_invitation_domains,
                 ..
             } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let status = host.import_invitation(&invitation, identity_profile, entropy)?;
-            domain_anchors.insert(domain, domain_genesis);
+            let status = host.import_invitation(
+                &invitation,
+                raw_entrypoints,
+                hint_space_name,
+                identity_profile,
+                entropy,
+            )?;
+            if status.phase != ClaimerInvitationPhase::Rejected {
+                domain_anchors.insert(domain, domain_genesis);
+                if let Some(space_id) = space {
+                    pending_space_roots.insert(domain, space_id.root_directory());
+                }
+                pending_invitation_domains.insert(domain);
+            }
             events.append(ProductEvent::InvitationUpdated {
                 invitation: inv_id,
                 domain,
@@ -2109,86 +2988,268 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             Ok::<_, RuntimeError>(status)
         })?;
 
-        let addr = sync::peer_addr_for(&self.inner, inviter_ep)?;
-        let (transport, watcher) = self.inner.endpoint.connect_invitation(addr).await?;
+        if status.phase != ClaimerInvitationPhase::Imported {
+            if status.phase != ClaimerInvitationPhase::Rejected {
+                self.inner.reconcile_gossip_topics();
+                self.inner.work_notify.notify_one();
+            }
+            return Ok(status);
+        }
+
+        sync::try_claim_invitation_entrypoints(
+            &self.inner,
+            inv_id,
+            domain,
+            space,
+            &normalized_entrypoints,
+        )
+        .await
+    }
+
+    pub async fn recover_identity_from_peer(
+        &self,
+        card: &identity_root::RecoveryCard,
+        helper_endpoint: EndpointId,
+        helper_addrs: Vec<TransportAddr>,
+    ) -> Result<(LocalStoreId, Subject), RuntimeError> {
+        let local_ep = self.endpoint_id();
+        let user = card.binding().user;
+        let max_frame = self.inner.with_state(|state| {
+            if card.binding().profile != state.identity_profile {
+                return Err(RuntimeError::Product(ProductError::InvalidInput));
+            }
+            let max_frame = state.max_frame_bytes;
+            let host = state.host()?;
+            if host.status().subject.is_some() || host.enrollee_pairing_status()?.is_some() {
+                return Err(RuntimeError::Product(ProductError::AlreadyInitialized));
+            }
+            if host.host().session()?.user_setup_status()?.is_some() {
+                return Err(RuntimeError::Product(ProductError::AlreadyInitialized));
+            }
+            Ok(max_frame)
+        })?;
+
+        let material = self.inner.with_state(|state| {
+            let check =
+                protocol_crypto::RecoveryMaterialCheck::new(card.binding(), &mut state.entropy)
+                    .map_err(|_| RuntimeError::Product(ProductError::InvalidInput))?;
+            card.phrase()
+                .verify_recovery_material(&check)
+                .map_err(|_| RuntimeError::Product(ProductError::InvalidInput))
+        })?;
+
+        let helper_key = iroh::PublicKey::from_bytes(helper_endpoint.as_bytes())
+            .map_err(|_| RuntimeError::Product(ProductError::InvalidInput))?;
+        let endpoint_addr = iroh::EndpointAddr {
+            id: helper_key,
+            addrs: helper_addrs.iter().cloned().collect(),
+        };
+        let mut shutdown_rx = self.inner.subscribe_shutdown();
+        let (transport, watcher) = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+            () = sleep(HANDSHAKE_TIMEOUT) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+            res = self.inner.endpoint.connect_recovery(endpoint_addr) => res?,
+        };
         let watch_task = AbortOnDropHandle::new(spawn(watcher));
 
-        let claim_res = async {
-            let init = self.inner.with_state(|state| {
-                let RuntimeState { host, entropy, .. } = state;
-                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut res = None;
-                host.with_session_and_objects(|session, _, caller| {
-                    res = Some(
-                        transport
-                            .begin_invitation_claim(session, caller, inv_id, entropy)
-                            .map_err(|err| match err {
-                                TransportError::Rule(r) => ProductError::Rule(r),
-                                TransportError::Service(i) => ProductError::Intent(i),
-                                _ => ProductError::InvalidInput,
-                            }),
-                    );
-                    Ok(())
-                })?;
-                match res {
-                    Some(Ok(init)) => Ok(init),
-                    Some(Err(err)) => Err(RuntimeError::Product(err)),
-                    None => Err(RuntimeError::Shutdown),
-                }
-            })?;
-            let challenged = init.exchange_hello().await?;
-            let proving = self
-                .inner
-                .with_state(|state| {
-                    let host = state.host_mut()?;
-                    let mut out = None;
-                    host.with_session_and_objects(|session, _, caller| {
-                        out = Some(challenged.prove(session, caller));
-                        Ok(())
-                    })?;
-                    out.transpose().map_err(Into::into)
-                })?
-                .ok_or(RuntimeError::Shutdown)?;
-            let max_frame = self
+        let recovery_res = async {
+            let protocol_profile = self
                 .inner
                 .state
                 .lock()
                 .map_err(|_| RuntimeError::LockPoisoned)?
-                .max_frame_bytes;
-            let _ = max_frame;
-            let claimed = proving.exchange_claim().await?;
-            self.inner.with_state(|state| {
-                let (response, admitted) = {
-                    let RuntimeState { host, entropy, .. } = state;
-                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                    let mut out = None;
-                    host.with_session_and_objects(|session, _, caller| {
-                        out = Some(claimed.finish(session, caller, entropy));
-                        Ok(())
-                    })?;
-                    let (response, conn) = out.ok_or(RuntimeError::Shutdown)??;
-                    drop(conn);
-                    let admitted = matches!(response, InvitationClaimResponse::Admitted { .. });
-                    (response, admitted)
-                };
-                if admitted {
-                    state.collect_sync_peers(local_ep);
+                .protocol_profile;
+            let prover_hs = self
+                .inner
+                .committed_transport(None, transport.send_recovery_hello(user))
+                .await?;
+            let challenge = self
+                .inner
+                .committed_transport(None, prover_hs.receive_challenge())
+                .await?;
+            let prover_proof = challenge.prove(protocol_profile, card.phrase())?;
+            let mut prover_conn = self
+                .inner
+                .committed_transport(None, prover_proof.send_proof())
+                .await?;
+
+            let opening = prover_conn.begin_user_control(max_frame)?;
+            let client = self.inner.committed_transport(None, opening.open()).await?;
+            let mut fetch = self
+                .inner
+                .with_committed_session(|s| client.begin_reconcile(s, &material))
+                .await?;
+
+            loop {
+                let progress = self
+                    .inner
+                    .with_durable_transition(|state| {
+                        let RuntimeState { host, entropy, .. } = state;
+                        let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                        let session = host.host_mut().session_mut()?;
+                        Ok(fetch.advance(session, entropy)?)
+                    })
+                    .await??;
+                match progress {
+                    RecoveryControlFetchProgress::NeedsNetwork(_) => {
+                        fetch = self
+                            .inner
+                            .committed_transport(None, fetch.exchange())
+                            .await?;
+                    }
+                    RecoveryControlFetchProgress::Unavailable(_) => {
+                        return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
+                    }
+                    RecoveryControlFetchProgress::Complete => break,
+                    RecoveryControlFetchProgress::DiscoveredHeads(_)
+                    | RecoveryControlFetchProgress::Staged(_)
+                    | RecoveryControlFetchProgress::Retained(_) => {}
                 }
-                state.emit(ProductEvent::InvitationUpdated {
-                    invitation: inv_id,
-                    domain,
-                    space,
-                });
-                Ok::<_, RuntimeError>(response)
-            })
+            }
+            self.inner
+                .with_committed_session(|s| fetch.finish(s))
+                .await?;
+
+            let (store, subject, user_recovery) = self
+                .inner
+                .with_durable_transition(|state| {
+                    let RuntimeState {
+                        host,
+                        entropy,
+                        events,
+                        sync_state,
+                        ..
+                    } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let (subject, user_recovery) = host.complete_cold_recovery_with_record(
+                        card.phrase(),
+                        user,
+                        None,
+                        local_ep,
+                        entropy,
+                    )?;
+                    let store = host.store_id();
+                    let lock_state = host.lock_state();
+                    sync_state.bump_epoch();
+                    events.append(ProductEvent::HostChanged {
+                        lock_state,
+                        subject: Some(subject),
+                    });
+                    for addr in &helper_addrs {
+                        state.record_peer_hint(helper_endpoint, addr.clone());
+                    }
+                    state.hydrate_pending_invitations();
+                    state.collect_sync_peers(local_ep);
+                    Ok((store, subject, user_recovery))
+                })
+                .await??;
+
+            let _ = self
+                .inner
+                .committed_transport(None, prover_conn.publish_user_recovery(&user_recovery))
+                .await;
+            prover_conn.close();
+            drop(prover_conn);
+            Ok::<_, RuntimeError>((store, subject))
         }
         .await;
 
         let _ = watch_task.await;
-        claim_res?;
-        self.inner.work_notify.notify_one();
+        if recovery_res.is_ok() {
+            self.inner.reconcile_gossip_topics();
+            self.inner.notify_user_gossip();
+            self.inner.work_notify.notify_one();
+        }
+        recovery_res
+    }
+
+    pub async fn list_user_devices_committed(&self) -> Result<Vec<DeviceSummary>, RuntimeError> {
         self.inner
-            .with_state(|state| Ok(state.host_mut()?.claimer_invitation_status(inv_id)?))
+            .with_committed_state(|state| Ok(state.host_mut()?.list_user_devices()?))
+            .await
+    }
+
+    pub fn request_management_handover(
+        &self,
+        operation: OperationId,
+    ) -> Result<OutboxExecution<UserControlId>, RuntimeError> {
+        let local_ep = self.endpoint_id();
+        let outcome = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            let nonce = state.next_nonce()?;
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let outcome = host.request_management_handover(operation, profile, nonce, entropy)?;
+            match &outcome {
+                OutboxExecution::Executed(_) => {
+                    let host = state.host()?;
+                    let lock_state = host.lock_state();
+                    let subject = host.status().subject;
+                    state.sync_state.bump_epoch();
+                    state.events.append(ProductEvent::HostChanged {
+                        lock_state,
+                        subject,
+                    });
+                }
+                OutboxExecution::Queued(status) => {
+                    state.events.append(ProductEvent::OutboxUpdated {
+                        operation: status.id,
+                        phase: status.phase,
+                    });
+                }
+            }
+            state.collect_sync_peers(local_ep);
+            Ok(outcome)
+        })?;
+        self.inner.reconcile_gossip_topics();
+        if matches!(outcome, OutboxExecution::Executed(_)) {
+            self.inner.notify_user_gossip();
+        }
+        self.inner.work_notify.notify_one();
+        Ok(outcome)
+    }
+
+    pub fn retire_device(
+        &self,
+        operation: OperationId,
+        device: DeviceId,
+    ) -> Result<OutboxExecution<UserControlId>, RuntimeError> {
+        let local_ep = self.endpoint_id();
+        let outcome = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            let nonce = state.next_nonce()?;
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let outcome = host.retire_device(operation, profile, device, nonce, entropy)?;
+            let _ = host.reauthenticate_caller();
+            match &outcome {
+                OutboxExecution::Executed(_) => {
+                    let host = state.host()?;
+                    let lock_state = host.lock_state();
+                    let subject = host.status().subject;
+                    state.sync_state.bump_epoch();
+                    state.events.append(ProductEvent::HostChanged {
+                        lock_state,
+                        subject,
+                    });
+                }
+                OutboxExecution::Queued(status) => {
+                    state.events.append(ProductEvent::OutboxUpdated {
+                        operation: status.id,
+                        phase: status.phase,
+                    });
+                }
+            }
+            state.collect_sync_peers(local_ep);
+            Ok(outcome)
+        })?;
+        self.inner.reconcile_gossip_topics();
+        if matches!(outcome, OutboxExecution::Executed(_)) {
+            self.inner.notify_user_gossip();
+        }
+        self.inner.work_notify.notify_one();
+        Ok(outcome)
     }
 
     pub fn known_domain_anchors(
@@ -2225,6 +3286,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         // is cancelled and another clone has to complete shutdown.
         let mut tasks = self.tasks.lock().await;
         self.inner.close_all_peer_connections().await;
+        let _ = self.inner.gossip.shutdown().await;
         self.inner.endpoint.close().await;
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
@@ -2244,6 +3306,57 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
 impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
     pub(crate) fn record_peer_addr_if_new(&mut self, endpoint: EndpointId, addr: TransportAddr) {
         self.insert_peer_addr(endpoint, addr);
+    }
+
+    pub(crate) fn hydrate_pending_invitations(&mut self) {
+        let Some(host) = self.host.as_mut() else {
+            return;
+        };
+        if host.caller().is_err() {
+            return;
+        }
+        if let Ok(anchors) = host.known_domain_anchors() {
+            for (domain, genesis) in anchors {
+                self.domain_anchors.entry(domain).or_insert(genesis);
+            }
+        }
+        let readable_domains: BTreeSet<AccessDomainId> = host
+            .list_spaces()
+            .map(|spaces| spaces.into_iter().map(|s| s.default_domain).collect())
+            .unwrap_or_default();
+        if let Ok(records) = host.list_claimer_invitations() {
+            let mut addrs_to_register = Vec::new();
+            for rec in records {
+                if rec.status.phase == ClaimerInvitationPhase::Rejected {
+                    continue;
+                }
+                let domain = rec.status.domain;
+                let is_settled = if rec.status.space.is_some() {
+                    readable_domains.contains(&domain)
+                } else {
+                    rec.status.phase == ClaimerInvitationPhase::Admitted
+                        && host.domain_summary(domain).is_ok_and(|s| s.crypto_ready)
+                };
+                if is_settled {
+                    continue;
+                }
+                self.pending_invitation_domains.insert(domain);
+                if let Some(space_id) = rec.status.space {
+                    self.pending_space_roots
+                        .insert(domain, space_id.root_directory());
+                }
+                for (ep, raw_addrs) in rec.entrypoints {
+                    for raw in raw_addrs {
+                        if let Some(addr) = sync::parse_transport_addr(&raw) {
+                            addrs_to_register.push((ep, addr));
+                        }
+                    }
+                }
+            }
+            for (ep, addr) in addrs_to_register {
+                self.record_peer_addr_if_new(ep, addr);
+            }
+        }
     }
 }
 
@@ -2294,6 +3407,210 @@ async fn watch_storage_failure<R, O>(
 
 pub(crate) async fn with_web_object_prefetch<R, O, T, F>(
     inner: &RuntimeInner<R, O>,
+    op: F,
+) -> Result<T, RuntimeError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+    F: FnMut(&mut RuntimeState<R, O>) -> Result<T, RuntimeError>,
+{
+    with_web_object_prefetch_mode(inner, true, op).await
+}
+
+pub(crate) async fn with_web_object_prefetch_unflushed<R, O, T, F>(
+    inner: &RuntimeInner<R, O>,
+    op: F,
+) -> Result<T, RuntimeError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+    F: FnMut(&mut RuntimeState<R, O>) -> Result<T, RuntimeError>,
+{
+    with_web_object_prefetch_mode(inner, false, op).await
+}
+
+#[cfg(target_arch = "wasm32")]
+struct PinnedObjectsGuard {
+    namespace: String,
+    pinned: Vec<ObjectId>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl PinnedObjectsGuard {
+    fn new(namespace: String) -> Self {
+        Self {
+            namespace,
+            pinned: Vec::new(),
+        }
+    }
+
+    fn extend(&mut self, ids: &[ObjectId]) {
+        self.pinned.extend(ids.iter().copied());
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for PinnedObjectsGuard {
+    fn drop(&mut self) {
+        if !self.pinned.is_empty() {
+            let _ = local_repository::wasm::unpin_objects(&self.namespace, &self.pinned);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[derive(Default)]
+struct PrefetchProgressGuard {
+    last_misses: Vec<[u8; 32]>,
+}
+
+#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+impl PrefetchProgressGuard {
+    fn check_and_record(&mut self, mut misses: Vec<[u8; 32]>, made_progress: bool) -> bool {
+        misses.sort_unstable();
+        misses.dedup();
+        if made_progress {
+            self.last_misses = misses;
+            return true;
+        }
+        if !self.last_misses.is_empty() && misses == self.last_misses {
+            return false;
+        }
+        self.last_misses = misses;
+        true
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+enum StreamReadStep {
+    Done,
+    NeedPrefetch {
+        checkpoint: peer_workflows::FileReadCheckpoint,
+        misses: Vec<ObjectId>,
+        made_progress: bool,
+        original_err: IntentError,
+    },
+}
+
+/// Stream a file range chunk-by-chunk on `wasm32` using `FileReadCheckpoint`,
+/// prefetching only the current needed manifest/chunk object without restarting
+/// from chunk 0 (`O(C)`) and without pinning the whole file in RAM.
+#[cfg(target_arch = "wasm32")]
+async fn read_file_range_streaming<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    target: ResourceRef,
+    version: FileVersionId,
+    range: std::ops::Range<u64>,
+) -> Result<Vec<u8>, RuntimeError> {
+    let expected_len = usize::try_from(range.end.saturating_sub(range.start))
+        .map_err(|_| RuntimeError::Product(ProductError::InvalidInput))?;
+    let index = inner
+        .with_committed_state(|state| Ok(state.host_mut()?.load_domain_index_key(target.domain)?))
+        .await?;
+    let ns = inner.storage_namespace();
+    let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
+    let mut checkpoint: Option<peer_workflows::FileReadCheckpoint> = None;
+    let mut progress_guard = PrefetchProgressGuard::default();
+
+    loop {
+        inner.with_committed_state(|_| Ok(())).await?;
+        if let Some(ns) = ns.as_deref() {
+            local_repository::wasm::clear_cache_misses(ns);
+        }
+        let step = inner.with_state(|state| {
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let mut step_out: Option<Result<StreamReadStep, RuntimeError>> = None;
+            host.with_session_and_objects(|session, objects, caller| {
+                let proofs = session.cached_resource_seal_proofs(target)?;
+                let mut stream = match checkpoint.take() {
+                    Some(cp) => session.resume_file_range(objects, caller, cp, &proofs, &index)?,
+                    None => session.open_file_range(
+                        objects,
+                        caller,
+                        replica_kernel::FileReadRequest {
+                            target,
+                            version: version.fact_id(),
+                            proofs: &proofs,
+                        },
+                        &index,
+                        range.clone(),
+                    )?,
+                };
+                let mut made_progress = false;
+                loop {
+                    match session.read_file_range(objects, caller, &mut stream) {
+                        Ok(peer_workflows::FileReadStep::Progress(_)) => {
+                            made_progress = true;
+                        }
+                        Ok(peer_workflows::FileReadStep::Fragment(fragment)) => {
+                            out.extend_from_slice(fragment.as_bytes());
+                            made_progress = true;
+                        }
+                        Ok(peer_workflows::FileReadStep::Complete) => {
+                            session.finish_file_range(objects, caller, stream)?;
+                            step_out = Some(Ok(StreamReadStep::Done));
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            let misses = ns
+                                .as_deref()
+                                .map(local_repository::wasm::take_cache_misses)
+                                .unwrap_or_default();
+                            if !misses.is_empty() {
+                                let cp =
+                                    session.suspend_file_range(objects, caller, stream, entropy)?;
+                                step_out = Some(Ok(StreamReadStep::NeedPrefetch {
+                                    checkpoint: cp,
+                                    misses,
+                                    made_progress,
+                                    original_err: err,
+                                }));
+                                return Ok(());
+                            }
+                            let _ = session.cancel_file_range(stream);
+                            step_out = Some(Err(RuntimeError::Intent(err)));
+                            return Ok(());
+                        }
+                    }
+                }
+            })?;
+            step_out.unwrap_or(Ok(StreamReadStep::Done))
+        })?;
+
+        match step {
+            StreamReadStep::Done => return Ok(out),
+            StreamReadStep::NeedPrefetch {
+                checkpoint: next_cp,
+                mut misses,
+                made_progress,
+                original_err,
+            } => {
+                let Some(ns) = ns.as_deref() else {
+                    return Err(RuntimeError::Intent(original_err));
+                };
+                misses.sort_unstable();
+                misses.dedup();
+                let miss_keys: Vec<[u8; 32]> = misses.iter().map(|id| *id.as_bytes()).collect();
+                if !progress_guard.check_and_record(miss_keys, made_progress) {
+                    return Err(RuntimeError::Repository(RepositoryError::Unavailable));
+                }
+                let fetched = local_repository::wasm::prefetch_objects(ns, &misses).await?;
+                if fetched == 0 {
+                    return Err(RuntimeError::Intent(original_err));
+                }
+                checkpoint = Some(next_cp);
+            }
+        }
+    }
+}
+
+async fn with_web_object_prefetch_mode<R, O, T, F>(
+    inner: &RuntimeInner<R, O>,
+    require_committed: bool,
     mut op: F,
 ) -> Result<T, RuntimeError>
 where
@@ -2303,13 +3620,18 @@ where
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let _ = require_committed;
         inner.with_state(|state| op(state))
     }
     #[cfg(target_arch = "wasm32")]
     {
         let ns = inner.storage_namespace();
+        let mut pin_guard = ns.clone().map(PinnedObjectsGuard::new);
+        let mut progress_guard = PrefetchProgressGuard::default();
         loop {
-            inner.with_committed_state(|_| Ok(())).await?;
+            if require_committed {
+                inner.with_committed_state(|_| Ok(())).await?;
+            }
             if let Some(ns) = ns.as_deref() {
                 local_repository::wasm::clear_cache_misses(ns);
             }
@@ -2317,9 +3639,24 @@ where
                 Ok(v) => return Ok(v),
                 Err(err) => {
                     if let Some(ns) = ns.as_deref() {
-                        let misses = local_repository::wasm::take_cache_misses(ns);
+                        let mut misses = local_repository::wasm::take_cache_misses(ns);
+                        misses.sort_unstable();
+                        misses.dedup();
                         if !misses.is_empty() {
-                            local_repository::wasm::prefetch_objects(ns, &misses).await?;
+                            let miss_keys: Vec<[u8; 32]> =
+                                misses.iter().map(|id| *id.as_bytes()).collect();
+                            if !progress_guard.check_and_record(miss_keys, false) {
+                                return Err(RuntimeError::Repository(RepositoryError::Unavailable));
+                            }
+                            let fetched =
+                                local_repository::wasm::prefetch_objects(ns, &misses).await?;
+                            if fetched == 0 {
+                                return Err(err);
+                            }
+                            local_repository::wasm::pin_objects(ns, &misses)?;
+                            if let Some(guard) = pin_guard.as_mut() {
+                                guard.extend(&misses);
+                            }
                             continue;
                         }
                     }
@@ -2391,9 +3728,25 @@ async fn handle_incoming_transport<
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => return,
         () = sleep(HANDSHAKE_TIMEOUT) => return,
-        res = incoming.finish() => res,
+        res = incoming.finish_net() => res,
     };
-    let Ok((transport, watcher)) = finish_res else {
+    let Ok(net) = finish_res else {
+        return;
+    };
+    if net.alpn() == iroh_gossip::ALPN {
+        let peer_ep = net.peer_endpoint();
+        let remotes = net.remote_transport_addrs();
+        drop(permit);
+        let _ = inner.with_state(|state| {
+            for addr in &remotes {
+                state.record_peer_addr_if_new(peer_ep, addr.clone());
+            }
+            Ok(())
+        });
+        let _ = inner.gossip.handle_connection(net.into_raw()).await;
+        return;
+    }
+    let Ok((transport, watcher)) = TransportConnection::from_net(net) else {
         return;
     };
     let mut watch_task = AbortOnDropHandle::new(spawn(watcher));
@@ -2417,6 +3770,10 @@ async fn handle_incoming_transport<
         }
         TransportProtocol::RealtimeCrdt => {
             let _ = handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await;
+            None
+        }
+        TransportProtocol::Recovery => {
+            let _ = handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::Custom(_) => {
@@ -2510,6 +3867,136 @@ async fn handle_incoming_pairing<
     Ok(())
 }
 
+async fn handle_incoming_recovery<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    peer_ep: EndpointId,
+    remotes: &[TransportAddr],
+    transport: TransportConnection,
+    permit: OwnedSemaphorePermit,
+) -> Result<(), TransportError> {
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let max_frame = inner
+        .state
+        .lock()
+        .map_err(|_| TransportError::WrongProtocol)?
+        .max_frame_bytes;
+    let verifier_conn = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(()),
+        () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
+        res = async {
+            let (transport, user) = transport.receive_recovery_hello().await?;
+            let handshake = inner
+                .with_committed_state(|state| {
+                    let profile = state.protocol_profile;
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let _ = host.caller()?;
+                    let session = host.host().session()?;
+                    let kernel = session.kernel()?;
+                    if kernel.identity(user).is_err() {
+                        return Err(RuntimeError::Rule(RuleError::WrongSubject));
+                    }
+                    Ok(transport.begin_recovery_session(kernel, profile, user, entropy)?)
+                })
+                .await
+                .map_err(runtime_to_transport)?;
+            let peer_proof = inner
+                .committed_transport(None, handshake.exchange())
+                .await?;
+            inner
+                .with_committed_session(|s| peer_proof.finish(s.kernel()?))
+                .await
+        } => res?,
+    };
+    drop(permit);
+
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = verifier_conn.accept_recovery() => match res {
+                Ok(inc) => inc,
+                Err(_) => break,
+            },
+        };
+        match incoming {
+            RecoveryIncoming::UserControl(inc) => {
+                let mut server = inner.with_committed_session(|s| inc.qualify(s)).await?;
+                while let Some(req) = tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown_rx) => None,
+                    res = server.receive() => res?,
+                } {
+                    let mut reply = inner
+                        .with_committed_session(|s| req.prepare_reply(s))
+                        .await?;
+                    server = inner
+                        .send_committed_session(|s, cx| reply.poll_send(s, cx))
+                        .await?;
+                }
+            }
+            RecoveryIncoming::PublishUserRecovery(inc) => {
+                let req = inc.receive(max_frame).await?;
+                let recovery = req.recovery().clone();
+                let verified_user = verifier_conn.user();
+                let resp = if recovery.user != verified_user {
+                    RecoveryPublishResponse::Rejected
+                } else {
+                    let apply_res = inner
+                        .with_durable_transition(|state| {
+                            let protocol_profile = state.protocol_profile;
+                            let RuntimeState { host, entropy, .. } = state;
+                            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                            let session = host.host().session()?;
+                            session.kernel()?.check_recovery_session(
+                                verifier_conn.session(),
+                                verifier_conn.observation(),
+                            )?;
+                            host.observe_verified_user_recovery(
+                                &recovery,
+                                protocol_profile,
+                                entropy,
+                            )?;
+                            Ok(())
+                        })
+                        .await
+                        .map_err(runtime_to_transport)?;
+                    match apply_res {
+                        Ok(()) => {
+                            let local_ep = inner.endpoint.id();
+                            let _ = inner.with_state(|state| {
+                                for addr in remotes {
+                                    state.record_peer_hint(peer_ep, addr.clone());
+                                }
+                                let host = state.host()?;
+                                let lock_state = host.lock_state();
+                                let subject = host.status().subject;
+                                state.sync_state.bump_epoch();
+                                state.events.append(ProductEvent::HostChanged {
+                                    lock_state,
+                                    subject,
+                                });
+                                state.collect_sync_peers(local_ep);
+                                Ok(())
+                            });
+                            inner.work_notify.notify_one();
+                            RecoveryPublishResponse::Accepted
+                        }
+                        Err(_) => RecoveryPublishResponse::Rejected,
+                    }
+                };
+                inner.committed_transport(None, req.respond(resp)).await?;
+            }
+            RecoveryIncoming::Custody(_) => {}
+        }
+    }
+    Ok(())
+}
+
 async fn handle_incoming_invitation<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -2521,20 +4008,21 @@ async fn handle_incoming_invitation<
     permit: OwnedSemaphorePermit,
 ) -> Result<Option<TransportConnection>, TransportError> {
     let mut shutdown_rx = inner.subscribe_shutdown();
-    let max_frame = inner
+    let (max_frame, identity_profile) = inner
         .state
         .lock()
-        .map_err(|_| TransportError::WrongProtocol)?
-        .max_frame_bytes;
+        .map(|s| (s.max_frame_bytes, s.identity_profile))
+        .map_err(|_| TransportError::WrongProtocol)?;
+    let now_unix_secs = current_unix_secs();
     let res = tokio::select! {
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => return Ok(None),
         () = sleep(HANDSHAKE_TIMEOUT) => return Err(TransportError::UnexpectedEnd),
         res = async {
             let responder = transport.accept_invitation_claim()?;
-            let hello = responder.receive_hello().await?;
+            let hello = responder.receive_hello(max_frame).await?;
             let challenging = with_session_caller_entropy(inner, |session, caller, entropy| {
-                hello.challenge(session, caller, None, entropy)
+                hello.challenge(session, caller, identity_profile, None, entropy)
             })
             .await?;
             let verifying = inner
@@ -2548,7 +4036,14 @@ async fn handle_incoming_invitation<
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let mut out = None;
                     host.with_session_and_objects(|session, _, caller| {
-                        out = Some(verifying.verify_and_admit(session, caller, profile, nonce, entropy));
+                        out = Some(verifying.verify_and_admit(
+                            session,
+                            caller,
+                            profile,
+                            nonce,
+                            now_unix_secs,
+                            entropy,
+                        ));
                         Ok(())
                     })?;
                     Ok(out.unwrap()?)
@@ -2562,6 +4057,7 @@ async fn handle_incoming_invitation<
     drop(permit);
     let (inv_id, response, keep_conn) = res?;
     let local_ep = inner.endpoint.id();
+    let mut accepted_domain = None;
     let _ = inner.with_state(|state| {
         match response {
             InvitationClaimResponse::Admitted { domain, .. }
@@ -2575,6 +4071,7 @@ async fn handle_incoming_invitation<
                     space: None,
                 });
                 state.collect_sync_peers(local_ep);
+                accepted_domain = Some(domain);
             }
             InvitationClaimResponse::Rejected => {
                 state.emit(ProductEvent::HostChanged {
@@ -2585,6 +4082,10 @@ async fn handle_incoming_invitation<
         }
         Ok(())
     });
+    if let Some(domain) = accepted_domain {
+        inner.reconcile_gossip_topics();
+        inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
+    }
     inner.work_notify.notify_one();
     // Keep the QUIC transport alive until the claimer drains the response frame.
     Ok(Some(keep_conn))
@@ -2694,24 +4195,18 @@ async fn handle_incoming_replication<
     Ok(())
 }
 
-async fn send_realtime_to_peer<
+async fn dial_realtime_connection<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
     inner: &RuntimeInner<R, O>,
+    epoch: u64,
     peer_subject: Subject,
     peer_ep: EndpointId,
-    envelope: &crdt_doc::RealtimeEnvelope,
-) -> Result<(), RuntimeError> {
+) -> Result<PooledRealtimeConnection, RuntimeError> {
     let addr = sync::peer_addr_for(inner, peer_ep)?;
-    let mut shutdown_rx = inner.subscribe_shutdown();
-    let (transport, watcher) = tokio::select! {
-        biased;
-        _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
-        () = sleep(HANDSHAKE_TIMEOUT) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
-        res = inner.endpoint.connect_realtime_crdt(addr) => res?,
-    };
-    let _watch_task = AbortOnDropHandle::new(spawn(watcher));
+    let (transport, watcher) = inner.endpoint.connect_realtime_crdt(addr).await?;
+    let watch_task = AbortOnDropHandle::new(spawn(watcher));
     let handshake = inner
         .with_committed_state(|state| {
             let profile = state.protocol_profile;
@@ -2756,15 +4251,124 @@ async fn send_realtime_to_peer<
             proving.exchange_proof().await.map_err(TransportError::from)
         })
         .await?;
-    let device_conn = inner
+    let conn = inner
         .with_committed_session(|session| {
             proof
                 .finish(session.kernel()?)
                 .map_err(TransportError::from)
         })
         .await?;
-    crdt_doc::send_realtime_envelope(&device_conn, envelope).await?;
-    Ok(())
+    Ok(PooledRealtimeConnection {
+        epoch,
+        peer_subject,
+        conn,
+        watch_task,
+    })
+}
+
+async fn send_realtime_to_peer<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    peer_subject: Subject,
+    peer_ep: EndpointId,
+    envelope: &crdt_doc::RealtimeEnvelope,
+) -> Result<(), RuntimeError> {
+    let current_epoch = inner
+        .state
+        .lock()
+        .map_err(|_| RuntimeError::LockPoisoned)?
+        .sync_state
+        .epoch();
+
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    let deadline = sleep(REALTIME_SEND_TIMEOUT);
+    futures_util::pin_mut!(deadline);
+
+    // Try reusing a pooled realtime connection first when still open and current-epoch.
+    let cached = {
+        let mut guard = inner.realtime_conns.lock().await;
+        match guard.remove(&peer_ep) {
+            Some(pooled)
+                if pooled.epoch == current_epoch
+                    && pooled.peer_subject == peer_subject
+                    && !pooled.conn.is_closed() =>
+            {
+                Some(pooled)
+            }
+            Some(stale) => {
+                stale.close();
+                None
+            }
+            None => None,
+        }
+    };
+
+    if let Some(pooled) = cached {
+        let send_res = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                pooled.close();
+                return Err(RuntimeError::Shutdown);
+            }
+            () = &mut deadline => {
+                pooled.close();
+                return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut));
+            }
+            res = crdt_doc::send_realtime_envelope(&pooled.conn, envelope) => res,
+        };
+        if send_res.is_ok() {
+            if !pooled.conn.is_closed() {
+                let mut guard = inner.realtime_conns.lock().await;
+                if let Some(prev) = guard.insert(peer_ep, pooled) {
+                    prev.close();
+                }
+            } else {
+                pooled.close();
+            }
+            return Ok(());
+        }
+        pooled.close();
+    }
+
+    let pooled = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
+        () = &mut deadline => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+        res = dial_realtime_connection(inner, current_epoch, peer_subject, peer_ep) => res?,
+    };
+
+    let send_res = tokio::select! {
+        biased;
+        _ = wait_for_shutdown(&mut shutdown_rx) => {
+            pooled.close();
+            return Err(RuntimeError::Shutdown);
+        }
+        () = &mut deadline => {
+            pooled.close();
+            return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut));
+        }
+        res = crdt_doc::send_realtime_envelope(&pooled.conn, envelope) => res,
+    };
+
+    match send_res {
+        Ok(()) => {
+            if !pooled.conn.is_closed() {
+                let mut guard = inner.realtime_conns.lock().await;
+                if let Some(prev) = guard.insert(peer_ep, pooled) {
+                    prev.close();
+                }
+            } else {
+                pooled.close();
+            }
+            Ok(())
+        }
+        Err(err) => {
+            pooled.close();
+            Err(err.into())
+        }
+    }
 }
 
 async fn handle_incoming_realtime_crdt<
@@ -3052,43 +4656,30 @@ async fn serve_replica_stream<
                 .await
                 .map_err(runtime_to_transport)?;
             #[cfg(target_arch = "wasm32")]
-            let pinned_ids = prefetch_and_pin_version_objects(inner, scope.target, scope.version)
+            let _pin_guard = prefetch_and_pin_version_objects(inner, scope.target, scope.version)
                 .await
                 .map_err(runtime_to_transport)?;
-            let res = async {
-                let mut server = inner
+            let mut server = inner
+                .with_committed_session_and_objects(|s, obj, _| {
+                    let proofs = s.cached_resource_seal_proofs(scope.target)?;
+                    inc.qualify(s, obj, &index, &proofs)
+                })
+                .await?;
+            while let Some(mut req) = server.receive().await? {
+                let mut reply = inner
                     .with_committed_session_and_objects(|s, obj, _| {
-                        let proofs = s.cached_resource_seal_proofs(scope.target)?;
-                        inc.qualify(s, obj, &index, &proofs)
+                        loop {
+                            match req.prepare_reply(s, obj)? {
+                                BodyPreparation::Pending(next) => req = next,
+                                BodyPreparation::Ready(reply) => return Ok(reply),
+                            }
+                        }
                     })
                     .await?;
-                while let Some(mut req) = server.receive().await? {
-                    let mut reply = inner
-                        .with_committed_session_and_objects(|s, obj, _| {
-                            loop {
-                                match req.prepare_reply(s, obj)? {
-                                    BodyPreparation::Pending(next) => req = next,
-                                    BodyPreparation::Ready(reply) => return Ok(reply),
-                                }
-                            }
-                        })
-                        .await?;
-                    server = inner
-                        .send_committed_session_and_objects(|s, obj, cx| {
-                            reply.poll_send(s, obj, cx)
-                        })
-                        .await?;
-                }
-                Ok::<(), TransportError>(())
+                server = inner
+                    .send_committed_session_and_objects(|s, obj, cx| reply.poll_send(s, obj, cx))
+                    .await?;
             }
-            .await;
-            #[cfg(target_arch = "wasm32")]
-            if let Some(ns) = inner.storage_namespace()
-                && !pinned_ids.is_empty()
-            {
-                let _ = local_repository::wasm::unpin_objects(&ns, &pinned_ids);
-            }
-            res?;
         }
         ReplicaIncoming::ManagementRequest(inc) => {
             let max_frame = inner
@@ -3123,6 +4714,7 @@ async fn serve_replica_stream<
                             identity_profile,
                             protocol_profile,
                             submit_req,
+                            current_unix_secs(),
                             entropy,
                         ) {
                             Ok(resp) => {
@@ -3138,6 +4730,8 @@ async fn serve_replica_stream<
                 .await
                 .map_err(runtime_to_transport)?
                 .map_err(runtime_to_transport)?;
+            let mut accepted_domain = None;
+            let mut accepted_user = false;
             inner
                 .with_state(|state| {
                     match response {
@@ -3151,6 +4745,7 @@ async fn serve_replica_stream<
                                     domain,
                                     deferred_seals: Vec::new(),
                                 });
+                                accepted_domain = Some(domain);
                             }
                         }
                         replica_kernel::replication::ManagementSubmitResponse::AcceptedUser(_) => {
@@ -3159,6 +4754,7 @@ async fn serve_replica_stream<
                                 lock_state: host.lock_state(),
                                 subject: host.status().subject,
                             });
+                            accepted_user = true;
                         }
                         _ => {}
                     }
@@ -3167,6 +4763,14 @@ async fn serve_replica_stream<
                 })
                 .map_err(runtime_to_transport)?;
             inner.committed_transport(None, fut).await?;
+            if let Some(domain) = accepted_domain {
+                inner.reconcile_gossip_topics();
+                inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
+            }
+            if accepted_user {
+                inner.reconcile_gossip_topics();
+                inner.notify_user_gossip();
+            }
             inner.work_notify.notify_one();
         }
         ReplicaIncoming::Custody(inc) => {
@@ -3222,9 +4826,9 @@ async fn prefetch_and_pin_version_objects<
     inner: &RuntimeInner<R, O>,
     target: ResourceRef,
     version: FactId,
-) -> Result<Vec<ObjectId>, RuntimeError> {
+) -> Result<Option<PinnedObjectsGuard>, RuntimeError> {
     let Some(ns) = inner.storage_namespace() else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     let root_id = inner
         .with_committed_state(|state| {
@@ -3250,9 +4854,9 @@ async fn prefetch_and_pin_version_objects<
         })
         .await?;
     let Some(root_id) = root_id else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
-    let mut all_pinned = Vec::new();
+    let mut guard = PinnedObjectsGuard::new(ns.clone());
     let mut frontier = vec![root_id];
     let mut visited = BTreeSet::new();
     while !frontier.is_empty() {
@@ -3265,7 +4869,7 @@ async fn prefetch_and_pin_version_objects<
         }
         local_repository::wasm::prefetch_objects(&ns, &batch).await?;
         local_repository::wasm::pin_objects(&ns, &batch)?;
-        all_pinned.extend(batch.iter().copied());
+        guard.extend(&batch);
         let next_children = inner
             .with_committed_state(|state| {
                 let host = state.host_mut()?;
@@ -3283,7 +4887,7 @@ async fn prefetch_and_pin_version_objects<
             .await?;
         frontier = next_children;
     }
-    Ok(all_pinned)
+    Ok(Some(guard))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -3360,8 +4964,61 @@ fn runtime_to_transport(error: RuntimeError) -> TransportError {
     }
 }
 
+fn snapshot_domain_generations<R: InstallationRepository, O: ObjectRepository>(
+    host: &Host<R, O>,
+) -> BTreeMap<AccessDomainId, (u64, Vec<DomainControlId>)> {
+    let mut out = BTreeMap::new();
+    let Ok(session) = host.host().session() else {
+        return out;
+    };
+    let Ok(kernel) = session.kernel() else {
+        return out;
+    };
+    for domain in kernel.domain_ids() {
+        if let Ok(auth) = kernel.authority(domain) {
+            out.insert(
+                domain,
+                (auth.generation(), auth.heads().as_slice().to_vec()),
+            );
+        }
+    }
+    out
+}
+
+fn snapshot_user_generation<R: InstallationRepository, O: ObjectRepository>(
+    host: &Host<R, O>,
+) -> Option<(u64, Vec<UserControlId>)> {
+    let user = host.status().subject?.user;
+    let kernel = host.host().session().ok()?.kernel().ok()?;
+    let id = kernel.identity(user).ok()?;
+    Some((id.generation(), id.heads().as_slice().to_vec()))
+}
+
 #[allow(dead_code)]
 fn _assert_host_error_variant(_: HostError) {}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    #[test]
+    fn prefetch_progress_guard_stops_identical_zero_progress_livelock() {
+        let mut guard = PrefetchProgressGuard::default();
+        let a = [1_u8; 32];
+        let b = [2_u8; 32];
+
+        // First miss set always allowed.
+        assert!(guard.check_and_record(vec![b, a], false));
+        // Identical miss set (even in different order / with duplicates) with zero progress aborts.
+        assert!(!guard.check_and_record(vec![a, b, a], false));
+        // Making forward progress resets the stall detector cleanly.
+        assert!(guard.check_and_record(vec![a, b], true));
+        // New distinct miss set is allowed.
+        assert!(guard.check_and_record(vec![b], false));
+        // Repeating the new miss set without progress aborts.
+        assert!(!guard.check_and_record(vec![b], false));
+    }
+}
 
 #[cfg(all(test, target_arch = "wasm32"))]
 #[path = "actor/web_tests.rs"]

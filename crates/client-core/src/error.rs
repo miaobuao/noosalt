@@ -1,5 +1,6 @@
 use std::fmt;
 
+use identity_root::IdentityError;
 use peer_runtime::RuntimeError;
 use peer_workflows::{HostError, IntentError, KeyHostError, ProductError, RecoveryMaterialError};
 use replica_kernel::RuleError;
@@ -11,6 +12,7 @@ pub enum ClientErrorCode {
     InvalidInput,
     NotFound,
     AlreadyExists,
+    DuplicateAccount,
     PermissionDenied,
     KeyHostUnavailable,
     StorageBusy,
@@ -20,6 +22,14 @@ pub enum ClientErrorCode {
     NetworkError,
     DeviceRetired,
     Conflict,
+    ReadOnly,
+    NotADirectory,
+    IsADirectory,
+    SessionInvalidated,
+    Cancelled,
+    Unsupported,
+    WrongPassword,
+    UnsupportedCardType,
     Internal,
 }
 
@@ -49,6 +59,10 @@ impl ClientError {
         Self::new(ClientErrorCode::AlreadyExists, message)
     }
 
+    pub fn duplicate_account(message: impl Into<String>) -> Self {
+        Self::new(ClientErrorCode::DuplicateAccount, message)
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ClientErrorCode::Internal, message)
     }
@@ -76,6 +90,24 @@ impl ClientError {
     pub fn from_runtime(context: &str, err: &RuntimeError) -> Self {
         Self::new(map_runtime_error(err), format!("{context}: {err}"))
     }
+
+    pub fn identity(context: &str, err: &IdentityError) -> Self {
+        let code = match err {
+            IdentityError::WrongRecoveryPassword => ClientErrorCode::WrongPassword,
+            IdentityError::UnsupportedRecoveryCardType => ClientErrorCode::UnsupportedCardType,
+            IdentityError::WeakRecoveryPassword
+            | IdentityError::HintTooLong
+            | IdentityError::InvalidRecoveryCard
+            | IdentityError::InvalidWordCount
+            | IdentityError::InvalidMnemonic
+            | IdentityError::UnsupportedPassphrase
+            | IdentityError::UserMismatch => ClientErrorCode::InvalidInput,
+            IdentityError::EntropyUnavailable | IdentityError::Crypto(_) => {
+                ClientErrorCode::Internal
+            }
+        };
+        Self::new(code, format!("{context}: {err}"))
+    }
 }
 
 impl fmt::Display for ClientError {
@@ -92,9 +124,11 @@ pub fn is_missing_object(err: &RuntimeError) -> bool {
         RuntimeError::Product(ProductError::Intent(
             IntentError::Retention(RetentionError::MissingObject(_))
                 | IntentError::MissingWorkObject
+                | IntentError::MissingFileObject(_)
         )) | RuntimeError::Intent(
             IntentError::Retention(RetentionError::MissingObject(_))
                 | IntentError::MissingWorkObject
+                | IntentError::MissingFileObject(_)
         )
     )
 }
@@ -140,7 +174,8 @@ fn map_rule_error(err: &RuleError) -> ClientErrorCode {
 fn map_intent_error(err: &IntentError) -> ClientErrorCode {
     match err {
         IntentError::Retention(RetentionError::MissingObject(_))
-        | IntentError::MissingWorkObject => ClientErrorCode::MissingObject,
+        | IntentError::MissingWorkObject
+        | IntentError::MissingFileObject(_) => ClientErrorCode::MissingObject,
         IntentError::Rule(r) => map_rule_error(r),
         IntentError::Repository(r) => map_repo_error(*r),
         IntentError::OperationConflict
@@ -207,9 +242,41 @@ fn map_runtime_error(err: &RuntimeError) -> ClientErrorCode {
             _ => ClientErrorCode::Internal,
         },
         RuntimeError::Host(h) => map_host_error(h),
+        RuntimeError::Io(
+            std::io::ErrorKind::TimedOut
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected,
+        ) => ClientErrorCode::NetworkError,
         RuntimeError::Io(_)
         | RuntimeError::Shutdown
         | RuntimeError::LockPoisoned
         | RuntimeError::NoHost => ClientErrorCode::Internal,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_types::ObjectId;
+
+    #[test]
+    fn missing_file_object_maps_to_missing_object() {
+        let obj = ObjectId::from_bytes([0x42; 32]);
+        let direct = RuntimeError::Intent(IntentError::MissingFileObject(obj));
+        let wrapped =
+            RuntimeError::Product(ProductError::Intent(IntentError::MissingFileObject(obj)));
+
+        assert!(is_missing_object(&direct));
+        assert!(is_missing_object(&wrapped));
+        assert_eq!(
+            ClientError::from_runtime("read", &direct).code,
+            ClientErrorCode::MissingObject
+        );
+        assert_eq!(
+            ClientError::from_runtime("read", &wrapped).code,
+            ClientErrorCode::MissingObject
+        );
     }
 }

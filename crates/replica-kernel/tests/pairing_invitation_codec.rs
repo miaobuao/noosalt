@@ -221,22 +221,29 @@ fn pairing_invitation_and_management_wire_codecs_are_strict() {
     let domain = space.default_domain();
     let gen_id = DomainControlId::from_object_id(ObjectId::from_bytes([0x88; 32]));
     let bob = Actor::new(0x30);
+    let targeted_action = GrantAction::AdmitMember {
+        domain,
+        domain_genesis: gen_id,
+        space: Some(space),
+        role: Role::Editor,
+        include_history: true,
+        audience: GrantAudience::Targeted(bob.user),
+    };
     let invitation = DomainInvitationV1::sign(
         inv_secret,
         PROFILE,
         approver_ref,
         approver_endpoint,
         user_control_evidence(&alice),
-        domain,
-        gen_id,
-        Some(space),
-        Role::Editor,
-        true,
-        Some(bob.user),
+        Some(1_900_000_000),
+        targeted_action.clone(),
         &alice.device,
     )
     .unwrap();
     roundtrip(&invitation);
+    roundtrip(&invitation.grant);
+    roundtrip(&GrantAudience::Open { max_uses: None });
+    roundtrip(&GrantAudience::Open { max_uses: Some(5) });
 
     // Role::Owner disallowed in sign and decode
     assert_eq!(
@@ -246,12 +253,15 @@ fn pairing_invitation_and_management_wire_codecs_are_strict() {
             approver_ref,
             approver_endpoint,
             user_control_evidence(&alice),
-            domain,
-            gen_id,
-            Some(space),
-            Role::Owner,
-            false,
             None,
+            GrantAction::AdmitMember {
+                domain,
+                domain_genesis: gen_id,
+                space: Some(space),
+                role: Role::Owner,
+                include_history: false,
+                audience: GrantAudience::Open { max_uses: None },
+            },
             &alice.device,
         ),
         Err(RuleError::InvalidChange)
@@ -264,35 +274,60 @@ fn pairing_invitation_and_management_wire_codecs_are_strict() {
             approver_ref,
             approver_endpoint,
             user_control_evidence(&alice),
-            AccessDomainId::from_bytes([0x01; 32]),
-            gen_id,
-            Some(space),
-            Role::Viewer,
-            false,
             None,
+            GrantAction::AdmitMember {
+                domain: AccessDomainId::from_bytes([0x01; 32]),
+                domain_genesis: gen_id,
+                space: Some(space),
+                role: Role::Viewer,
+                include_history: false,
+                audience: GrantAudience::Open { max_uses: Some(1) },
+            },
             &alice.device,
         ),
         Err(RuleError::WrongScope)
     );
+    // Open with max_uses: Some(0) disallowed
+    assert_eq!(
+        DomainInvitationV1::sign(
+            CeremonySecret::from_bytes([0x58; 32]),
+            PROFILE,
+            approver_ref,
+            approver_endpoint,
+            user_control_evidence(&alice),
+            None,
+            GrantAction::AdmitMember {
+                domain,
+                domain_genesis: gen_id,
+                space: Some(space),
+                role: Role::Viewer,
+                include_history: false,
+                audience: GrantAudience::Open { max_uses: Some(0) },
+            },
+            &alice.device,
+        ),
+        Err(RuleError::InvalidChange)
+    );
 
     let inv_hello = InvitationHello {
-        invitation: invitation.invitation,
+        grant: invitation.grant.clone(),
+        issuer_controls: user_control_evidence(&alice),
         claimer_endpoint: bob.genesis.device.endpoint,
         claimer_challenge: [0x44; 32],
     };
-    assert!(roundtrip(&inv_hello).len() <= InvitationHello::ENCODED_LEN);
+    assert!(roundtrip(&inv_hello).len() <= InvitationHello::MAX_ENCODED_LEN);
 
     let inv_challenge = InvitationChallenge {
-        invitation: invitation.invitation,
-        inviter_endpoint: approver_endpoint,
-        inviter_challenge: [0x45; 32],
+        invitation: invitation.invitation_id(),
+        responder_endpoint: approver_endpoint,
+        responder_challenge: [0x45; 32],
     };
     assert!(roundtrip(&inv_challenge).len() <= InvitationChallenge::ENCODED_LEN);
 
     let inv_transcript = InvitationTranscript {
-        invitation: invitation.invitation,
-        inviter_endpoint: approver_endpoint,
-        inviter_challenge: [0x45; 32],
+        invitation: invitation.invitation_id(),
+        responder_endpoint: approver_endpoint,
+        responder_challenge: [0x45; 32],
         claimer_endpoint: bob.genesis.device.endpoint,
         claimer_challenge: [0x44; 32],
         claimer: DeviceRef {
@@ -306,22 +341,26 @@ fn pairing_invitation_and_management_wire_codecs_are_strict() {
         transcript: inv_transcript,
         claimer_controls: user_control_evidence(&bob),
         device_signature: Ed25519Signature::from_bytes([0x04; 64]),
-        invitation_mac: [0x05; 32],
+        ticket_signature: Ed25519Signature::from_bytes([0x05; 64]),
     });
     for resp in [
         InvitationClaimResponse::Admitted {
             domain,
             domain_genesis: gen_id,
             head: gen_id,
+            responder: approver_ref,
+            responder_controls: user_control_evidence(&alice),
         },
         InvitationClaimResponse::PendingManagementHost {
             domain,
             domain_genesis: gen_id,
             host: alice.subject(),
+            responder: approver_ref,
+            responder_controls: user_control_evidence(&alice),
         },
         InvitationClaimResponse::Rejected,
     ] {
-        roundtrip(&resp);
+        assert!(roundtrip(&resp).len() <= InvitationClaimResponse::MAX_ENCODED_LEN);
     }
 
     // Management codecs + scope mismatch guards
@@ -699,60 +738,67 @@ fn invitation_claim_and_management_scope_checks_enforce_authorization() {
         alice_ref,
         alice.genesis.device.endpoint,
         user_control_evidence(&alice),
-        domain,
-        gen_id,
-        Some(space),
-        Role::Editor,
-        true,
-        Some(bob.user),
+        None,
+        GrantAction::AdmitMember {
+            domain,
+            domain_genesis: gen_id,
+            space: Some(space),
+            role: Role::Editor,
+            include_history: true,
+            audience: GrantAudience::Targeted(bob.user),
+        },
         &alice.device,
     )
     .unwrap();
     invitation.verify(IDENTITY_PROFILE).unwrap();
 
-    // Tampered inviter control list fails replay verification
+    // Tampered issuer control list fails replay verification
     let mut bad_inv = DomainInvitationV1::sign(
         CeremonySecret::from_bytes(*invitation.secret.expose_secret()),
         PROFILE,
         alice_ref,
         alice.genesis.device.endpoint,
         user_control_evidence(&carol),
-        domain,
-        gen_id,
-        Some(space),
-        Role::Editor,
-        true,
-        Some(bob.user),
+        None,
+        GrantAction::AdmitMember {
+            domain,
+            domain_genesis: gen_id,
+            space: Some(space),
+            role: Role::Editor,
+            include_history: true,
+            audience: GrantAudience::Targeted(bob.user),
+        },
         &alice.device,
     )
     .unwrap();
     assert!(bad_inv.verify(IDENTITY_PROFILE).is_err());
-    bad_inv.signature = Ed25519Signature::from_bytes([0; 64]);
+    bad_inv.grant.signature = Ed25519Signature::from_bytes([0; 64]);
     assert!(bad_inv.verify(IDENTITY_PROFILE).is_err());
 
     let hello = InvitationHello {
-        invitation: invitation.invitation,
+        grant: invitation.grant.clone(),
+        issuer_controls: invitation.issuer_controls.clone(),
         claimer_endpoint: bob.genesis.device.endpoint,
         claimer_challenge: [0x11; 32],
     };
     let challenge = InvitationChallenge {
-        invitation: invitation.invitation,
-        inviter_endpoint: alice.genesis.device.endpoint,
-        inviter_challenge: [0x22; 32],
+        invitation: invitation.invitation_id(),
+        responder_endpoint: carol.genesis.device.endpoint,
+        responder_challenge: [0x22; 32],
     };
 
     let claimer_conn = AuthenticatedConnection::new(
         bob.genesis.device.endpoint,
-        alice.genesis.device.endpoint,
+        carol.genesis.device.endpoint,
         SessionRole::Initiator,
     );
-    let inviter_conn = AuthenticatedConnection::new(
-        alice.genesis.device.endpoint,
+    let delegated_responder_conn = AuthenticatedConnection::new(
+        carol.genesis.device.endpoint,
         bob.genesis.device.endpoint,
         SessionRole::Responder,
     );
 
-    // Carol cannot prove when expected_user = Some(bob.user)
+    // Carol cannot prove when audience = Targeted(bob.user)
     let carol_ref = DeviceRef {
         subject: carol.subject(),
         control: carol.genesis.id(),
@@ -781,11 +827,11 @@ fn invitation_claim_and_management_scope_checks_enforce_authorization() {
     )
     .unwrap();
 
+    // Delegated responder (Carol, who does NOT hold invitation.secret!) verifies via SignedGrantV1.
     let (replayed_bob, verified_ref) = verify_invitation_claim(
-        &inviter_conn,
-        &invitation.secret,
-        challenge.inviter_challenge,
-        Some(bob.user),
+        &delegated_responder_conn,
+        &invitation.grant,
+        challenge.responder_challenge,
         IDENTITY_PROFILE,
         &claim_req,
     )
@@ -793,13 +839,30 @@ fn invitation_claim_and_management_scope_checks_enforce_authorization() {
     assert_eq!(replayed_bob.user(), bob.user);
     assert_eq!(verified_ref, bob_ref);
 
-    // Expected user mismatch rejected on verifier side too
+    // Mismatched targeted user grant rejected on verifier side too
+    let carol_grant = DomainInvitationV1::sign(
+        CeremonySecret::from_bytes(*invitation.secret.expose_secret()),
+        PROFILE,
+        alice_ref,
+        alice.genesis.device.endpoint,
+        user_control_evidence(&alice),
+        None,
+        GrantAction::AdmitMember {
+            domain,
+            domain_genesis: gen_id,
+            space: Some(space),
+            role: Role::Editor,
+            include_history: true,
+            audience: GrantAudience::Targeted(carol.user),
+        },
+        &alice.device,
+    )
+    .unwrap();
     assert_eq!(
         verify_invitation_claim(
-            &inviter_conn,
-            &invitation.secret,
-            challenge.inviter_challenge,
-            Some(carol.user),
+            &delegated_responder_conn,
+            &carol_grant.grant,
+            challenge.responder_challenge,
             IDENTITY_PROFILE,
             &claim_req,
         )
@@ -809,16 +872,15 @@ fn invitation_claim_and_management_scope_checks_enforce_authorization() {
 
     // Wrong endpoint connection fails WrongScope
     let wrong_inv_conn = AuthenticatedConnection::new(
-        alice.genesis.device.endpoint,
         carol.genesis.device.endpoint,
+        alice.genesis.device.endpoint,
         SessionRole::Responder,
     );
     assert_eq!(
         verify_invitation_claim(
             &wrong_inv_conn,
-            &invitation.secret,
-            challenge.inviter_challenge,
-            Some(bob.user),
+            &invitation.grant,
+            challenge.responder_challenge,
             IDENTITY_PROFILE,
             &claim_req,
         )

@@ -1,29 +1,42 @@
-//! L4.5 Noosalt OS process tree, package installation manager (`/local/apps`),
-//! local preferences (`/local/etc`), kernel content-type sniffer, and
-//! capability-delegated `sys.open` / `sys.saveAs`.
+//! L4.5 Noosalt OS Unit microkernel, process tree, package installation manager
+//! (`/local/apps`), unified `/local/etc` bindings, kernel content-type sniffer,
+//! and capability-delegated `sys.open` / `sys.saveAs`.
 
+pub mod bindings;
 pub mod content_type;
 pub mod manifest;
 pub mod open;
 pub mod package;
-pub mod prefs;
 pub mod process;
+pub mod space_meta;
 
-pub use content_type::{ContentTypeInfo, normalize_extension, sniff_content_type};
+pub use bindings::{BindingEntry, BindingMatchKind, BindingScope, normalize_binding_key};
+pub use content_type::{
+    ContentTypeInfo, has_known_extension, normalize_extension, sniff_content_type,
+};
 pub use manifest::{
-    AppBuildSpec, AppManifest, ApprovedMount, CAP_HOST_PICK_FILES, CAP_PKG_MANAGE, CAP_PKG_READ,
-    CAP_PREFS_MANAGE, CAP_PROC_MANAGE, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_SYS_OPEN,
-    CAP_SYS_SAVE_AS, FileHandlerSpec, LaunchMode, RequestedMount, ServiceSpec, build_app_sandboxed,
-    compute_app_tree_hash, validate_app_mount_point,
+    AppBuildSpec, AppManifest, ApprovedMount, CAP_BINDINGS_MANAGE, CAP_INTENT_OPEN,
+    CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
+    CAP_PKG_MANAGE, CAP_PKG_READ, CAP_REALTIME, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_WM,
+    CONTRACT_BUILDER_STATIC, CONTRACT_BUILDER_TSX, CONTRACT_SURFACE_DESKTOP, FileHandlerSpec,
+    LaunchMode, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MEMBERS, PKG_TERMINAL, PKG_TEXT_EDITOR,
+    RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
+    build_app_sandboxed, compute_app_tree_hash, is_reserved_system_package,
+    validate_app_mount_point, validate_package_id,
 };
 pub use open::{
     MatchTier, OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
 };
 pub use package::{
-    InstalledPackageRecord, PackageInstallStatus, PackageSourceKind, PackageSummary,
+    InstalledPackageRecord, PackageInstallStatus, PackageSourceKind, PackageSummary, UnitSummary,
 };
-pub use prefs::{OpenPrefMatchKind, OpenPrefScope, OpenWithPrefEntry};
 pub use process::{
-    AppProcess, CommittedOpen, LaunchedProcess, OpenTargetInfo, PackageInstallOutcome,
-    PackageUninstallOutcome, ProcessKind, ProcessManager, ProcessSummary,
+    AppBundleFile, AppProcess, CommittedOpen, LaunchedProcess, OpenTargetInfo,
+    PackageInstallOutcome, PackageUninstallOutcome, ProcessKind, ProcessManager, ProcessSummary,
+    TargetKind,
+};
+pub use space_meta::{
+    SPACE_ICONS_DIR, SPACE_MANIFEST_PATH, SpaceIconCache, SpaceManifest, clear_space_icon,
+    resolve_space_icon_data_url, resolve_space_icon_path, set_space_icon, validate_and_encode_icon,
+    validate_and_encode_space_icon, validate_safe_svg,
 };

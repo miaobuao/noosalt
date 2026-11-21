@@ -105,6 +105,14 @@ impl Kernel {
             DomainChange::GrantHistory { grant } => {
                 self.require_current_recipients(&grant.plan.recipients)?
             }
+            DomainChange::AdmitMemberWithGrant {
+                grant, phase_grant, ..
+            } => {
+                self.current_bound(grant.issuer)?;
+                if let Some(pg) = phase_grant {
+                    self.require_current_recipients(&pg.plan)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -140,6 +148,19 @@ impl Kernel {
         }
         if let DomainChange::GrantHistory { grant } = &request.action.change {
             self.validate_history_key_grant(authority.domain(), grant)?;
+        }
+        if let DomainChange::AdmitMemberWithGrant {
+            grant,
+            user,
+            phase_grant,
+        } = &request.action.change
+        {
+            self.identity(grant.issuer.subject.user)?
+                .historical_device(grant.issuer)?;
+            grant.verify_signature()?;
+            if let Some(pg) = phase_grant {
+                self.validate_phase_access_grant_at(authority, *user, pg)?;
+            }
         }
         Ok(ControlDevices {
             requester,

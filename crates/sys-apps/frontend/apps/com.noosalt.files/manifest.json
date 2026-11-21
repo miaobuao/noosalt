@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "com.noosalt.files",
+  "name": "Files",
+  "version": "1",
+  "icon": "assets/icon.svg",
+  "accent": "#2563EB",
+  "description": "Space file manager with capability-delegated file opening",
+  "units": [
+    {
+      "id": "main",
+      "kind": "surface",
+      "entry": "index.html",
+      "ui_kit": true,
+      "launch_mode": "single_instance",
+      "capabilities": [
+        "com.noosalt.intent@1:pick_files",
+        "com.noosalt.intent@1:open"
+      ],
+      "requested_mounts": [
+        { "mount_point": "/space", "space_subpath": "/", "writable": true }
+      ]
+    }
+  ]
+}

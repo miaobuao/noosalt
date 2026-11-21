@@ -7,7 +7,109 @@ import '../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+
+class AccountSessionDto {
+  final String accountId;
+  final String? label;
+  final String? userHex;
+  final String? deviceHex;
+  final BigInt? nodeId;
+  final ClientErrorCodeDto? openErrorCode;
+  final String? openError;
+  final BigInt createdAtMs;
+
+  const AccountSessionDto({
+    required this.accountId,
+    this.label,
+    this.userHex,
+    this.deviceHex,
+    this.nodeId,
+    this.openErrorCode,
+    this.openError,
+    required this.createdAtMs,
+  });
+
+  @override
+  int get hashCode =>
+      accountId.hashCode ^
+      label.hashCode ^
+      userHex.hashCode ^
+      deviceHex.hashCode ^
+      nodeId.hashCode ^
+      openErrorCode.hashCode ^
+      openError.hashCode ^
+      createdAtMs.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountSessionDto &&
+          runtimeType == other.runtimeType &&
+          accountId == other.accountId &&
+          label == other.label &&
+          userHex == other.userHex &&
+          deviceHex == other.deviceHex &&
+          nodeId == other.nodeId &&
+          openErrorCode == other.openErrorCode &&
+          openError == other.openError &&
+          createdAtMs == other.createdAtMs;
+}
+
+class AccountsWorkspaceDto {
+  final String rootDir;
+  final String activeAccountId;
+  final List<AccountSessionDto> accounts;
+  final ClientPreferencesDto preferences;
+
+  const AccountsWorkspaceDto({
+    required this.rootDir,
+    required this.activeAccountId,
+    required this.accounts,
+    required this.preferences,
+  });
+
+  @override
+  int get hashCode =>
+      rootDir.hashCode ^
+      activeAccountId.hashCode ^
+      accounts.hashCode ^
+      preferences.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AccountsWorkspaceDto &&
+          runtimeType == other.runtimeType &&
+          rootDir == other.rootDir &&
+          activeAccountId == other.activeAccountId &&
+          accounts == other.accounts &&
+          preferences == other.preferences;
+}
+
+class AppBundleFileDto {
+  final String path;
+  final String mime;
+  final Uint8List bytes;
+
+  const AppBundleFileDto({
+    required this.path,
+    required this.mime,
+    required this.bytes,
+  });
+
+  @override
+  int get hashCode => path.hashCode ^ mime.hashCode ^ bytes.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is AppBundleFileDto &&
+          runtimeType == other.runtimeType &&
+          path == other.path &&
+          mime == other.mime &&
+          bytes == other.bytes;
+}
 
 class AppMountSpecDto {
   final String mountPoint;
@@ -77,21 +179,63 @@ enum ApproverPairingPhaseDto {
   rejected,
 }
 
-enum BundleKindDto { pairing, invitation }
+class BindingEntryDto {
+  final BindingScopeDto scope;
+  final BindingMatchKindDto matchKind;
+  final String key;
+  final String targetPackageId;
+  final String? targetUnitId;
+
+  const BindingEntryDto({
+    required this.scope,
+    required this.matchKind,
+    required this.key,
+    required this.targetPackageId,
+    this.targetUnitId,
+  });
+
+  @override
+  int get hashCode =>
+      scope.hashCode ^
+      matchKind.hashCode ^
+      key.hashCode ^
+      targetPackageId.hashCode ^
+      targetUnitId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is BindingEntryDto &&
+          runtimeType == other.runtimeType &&
+          scope == other.scope &&
+          matchKind == other.matchKind &&
+          key == other.key &&
+          targetPackageId == other.targetPackageId &&
+          targetUnitId == other.targetUnitId;
+}
+
+enum BindingMatchKindDto { contract, extension_, mimeExact, mimeFamily }
+
+enum BindingScopeDto { global, space }
+
+enum BundleKindDto { pairing, invitation, recoveryAssist }
 
 class BundlePreviewDto {
   final BundleKindDto kind;
   final String idHex;
+  final String? userHex;
   final List<String> addrs;
 
   const BundlePreviewDto({
     required this.kind,
     required this.idHex,
+    this.userHex,
     required this.addrs,
   });
 
   @override
-  int get hashCode => kind.hashCode ^ idHex.hashCode ^ addrs.hashCode;
+  int get hashCode =>
+      kind.hashCode ^ idHex.hashCode ^ userHex.hashCode ^ addrs.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -100,6 +244,7 @@ class BundlePreviewDto {
           runtimeType == other.runtimeType &&
           kind == other.kind &&
           idHex == other.idHex &&
+          userHex == other.userHex &&
           addrs == other.addrs;
 }
 
@@ -107,6 +252,7 @@ enum ClientErrorCodeDto {
   invalidInput,
   notFound,
   alreadyExists,
+  duplicateAccount,
   permissionDenied,
   keyHostUnavailable,
   storageBusy,
@@ -116,6 +262,14 @@ enum ClientErrorCodeDto {
   networkError,
   deviceRetired,
   conflict,
+  readOnly,
+  notADirectory,
+  isADirectory,
+  sessionInvalidated,
+  cancelled,
+  unsupported,
+  wrongPassword,
+  unsupportedCardType,
   internal,
 }
 
@@ -135,6 +289,45 @@ class ClientErrorDto implements FrbException {
           runtimeType == other.runtimeType &&
           code == other.code &&
           message == other.message;
+}
+
+enum ClientLocaleDto {
+  system,
+  enUs,
+  zhCn;
+
+  static Future<ClientLocaleDto> default_() =>
+      GuiBridgeLib.instance.api.crateApiDtoClientLocaleDtoDefault();
+}
+
+class ClientPreferencesDto {
+  final ClientThemeModeDto themeMode;
+  final ClientLocaleDto locale;
+
+  const ClientPreferencesDto({required this.themeMode, required this.locale});
+
+  static Future<ClientPreferencesDto> default_() =>
+      GuiBridgeLib.instance.api.crateApiDtoClientPreferencesDtoDefault();
+
+  @override
+  int get hashCode => themeMode.hashCode ^ locale.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ClientPreferencesDto &&
+          runtimeType == other.runtimeType &&
+          themeMode == other.themeMode &&
+          locale == other.locale;
+}
+
+enum ClientThemeModeDto {
+  system,
+  light,
+  dark;
+
+  static Future<ClientThemeModeDto> default_() =>
+      GuiBridgeLib.instance.api.crateApiDtoClientThemeModeDtoDefault();
 }
 
 class CommittedOpenDto {
@@ -231,6 +424,41 @@ class CrdtShallowExportDto {
           state == other.state;
 }
 
+class DeviceInfoDto {
+  final String deviceHex;
+  final String endpointHex;
+  final bool isLocal;
+  final bool isManagementHost;
+  final bool isRetired;
+
+  const DeviceInfoDto({
+    required this.deviceHex,
+    required this.endpointHex,
+    required this.isLocal,
+    required this.isManagementHost,
+    required this.isRetired,
+  });
+
+  @override
+  int get hashCode =>
+      deviceHex.hashCode ^
+      endpointHex.hashCode ^
+      isLocal.hashCode ^
+      isManagementHost.hashCode ^
+      isRetired.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DeviceInfoDto &&
+          runtimeType == other.runtimeType &&
+          deviceHex == other.deviceHex &&
+          endpointHex == other.endpointHex &&
+          isLocal == other.isLocal &&
+          isManagementHost == other.isManagementHost &&
+          isRetired == other.isRetired;
+}
+
 class DirectoryEntryDto {
   final String entryHex;
   final String name;
@@ -264,6 +492,62 @@ class DirectoryEntryDto {
           kind == other.kind &&
           domainHex == other.domainHex &&
           resourceHex == other.resourceHex;
+}
+
+enum DomainSyncPhaseDto {
+  idle,
+  waitingPeer,
+  waitingHost,
+  connecting,
+  syncingMetadata,
+  syncingBodies,
+}
+
+class DomainSyncProgressDto {
+  final String domainHex;
+  final DomainSyncPhaseDto phase;
+  final BigInt metaDone;
+  final BigInt metaTotal;
+  final BigInt filesDone;
+  final BigInt filesTotal;
+  final BigInt bytesDone;
+  final BigInt bytesTotal;
+
+  const DomainSyncProgressDto({
+    required this.domainHex,
+    required this.phase,
+    required this.metaDone,
+    required this.metaTotal,
+    required this.filesDone,
+    required this.filesTotal,
+    required this.bytesDone,
+    required this.bytesTotal,
+  });
+
+  @override
+  int get hashCode =>
+      domainHex.hashCode ^
+      phase.hashCode ^
+      metaDone.hashCode ^
+      metaTotal.hashCode ^
+      filesDone.hashCode ^
+      filesTotal.hashCode ^
+      bytesDone.hashCode ^
+      bytesTotal.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is DomainSyncProgressDto &&
+          runtimeType == other.runtimeType &&
+          domainHex == other.domainHex &&
+          phase == other.phase &&
+          metaDone == other.metaDone &&
+          metaTotal == other.metaTotal &&
+          filesDone == other.filesDone &&
+          filesTotal == other.filesTotal &&
+          bytesDone == other.bytesDone &&
+          bytesTotal == other.bytesTotal;
 }
 
 class EnrolleePairingDto {
@@ -435,20 +719,27 @@ class FileVersionDto {
           parentCount == other.parentCount;
 }
 
+enum GrantAudienceDto { targeted, open }
+
 class InvitationClaimedDto {
   final String invitationHex;
   final String domainHex;
   final InvitationPhaseDto phase;
+  final String? hintSpaceName;
 
   const InvitationClaimedDto({
     required this.invitationHex,
     required this.domainHex,
     required this.phase,
+    this.hintSpaceName,
   });
 
   @override
   int get hashCode =>
-      invitationHex.hashCode ^ domainHex.hashCode ^ phase.hashCode;
+      invitationHex.hashCode ^
+      domainHex.hashCode ^
+      phase.hashCode ^
+      hintSpaceName.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -457,7 +748,8 @@ class InvitationClaimedDto {
           runtimeType == other.runtimeType &&
           invitationHex == other.invitationHex &&
           domainHex == other.domainHex &&
-          phase == other.phase;
+          phase == other.phase &&
+          hintSpaceName == other.hintSpaceName;
 }
 
 class InvitationCreatedDto {
@@ -495,12 +787,15 @@ class LaunchedProcessDto {
   final ProcessKindDto kind;
   final String appId;
   final String name;
+  final String? iconDataUrl;
+  final String? accent;
   final bool uiKit;
   final LaunchModeDto launchMode;
   final bool builtIn;
   final String treeHashHex;
   final String entryPath;
   final String entryHtml;
+  final List<AppBundleFileDto> appFiles;
   final List<VfsMountDto> mounts;
   final List<String> capabilities;
 
@@ -510,12 +805,15 @@ class LaunchedProcessDto {
     required this.kind,
     required this.appId,
     required this.name,
+    this.iconDataUrl,
+    this.accent,
     required this.uiKit,
     required this.launchMode,
     required this.builtIn,
     required this.treeHashHex,
     required this.entryPath,
     required this.entryHtml,
+    required this.appFiles,
     required this.mounts,
     required this.capabilities,
   });
@@ -527,12 +825,15 @@ class LaunchedProcessDto {
       kind.hashCode ^
       appId.hashCode ^
       name.hashCode ^
+      iconDataUrl.hashCode ^
+      accent.hashCode ^
       uiKit.hashCode ^
       launchMode.hashCode ^
       builtIn.hashCode ^
       treeHashHex.hashCode ^
       entryPath.hashCode ^
       entryHtml.hashCode ^
+      appFiles.hashCode ^
       mounts.hashCode ^
       capabilities.hashCode;
 
@@ -546,17 +847,45 @@ class LaunchedProcessDto {
           kind == other.kind &&
           appId == other.appId &&
           name == other.name &&
+          iconDataUrl == other.iconDataUrl &&
+          accent == other.accent &&
           uiKit == other.uiKit &&
           launchMode == other.launchMode &&
           builtIn == other.builtIn &&
           treeHashHex == other.treeHashHex &&
           entryPath == other.entryPath &&
           entryHtml == other.entryHtml &&
+          appFiles == other.appFiles &&
           mounts == other.mounts &&
           capabilities == other.capabilities;
 }
 
 enum LockStateDto { locked, locking, unlocked }
+
+class ManagementActionResultDto {
+  final bool executed;
+  final String? controlHex;
+  final String? operationHex;
+
+  const ManagementActionResultDto({
+    required this.executed,
+    this.controlHex,
+    this.operationHex,
+  });
+
+  @override
+  int get hashCode =>
+      executed.hashCode ^ controlHex.hashCode ^ operationHex.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ManagementActionResultDto &&
+          runtimeType == other.runtimeType &&
+          executed == other.executed &&
+          controlHex == other.controlHex &&
+          operationHex == other.operationHex;
+}
 
 class MemberDto {
   final String userHex;
@@ -667,6 +996,8 @@ enum OpenDecisionDto { autoLaunch, choose, noHandler }
 class OpenHandlerCandidateDto {
   final String appId;
   final String name;
+  final String? iconDataUrl;
+  final String? accent;
   final bool builtIn;
   final String handlerId;
   final OpenHandlerMatchTierDto tier;
@@ -675,6 +1006,8 @@ class OpenHandlerCandidateDto {
   const OpenHandlerCandidateDto({
     required this.appId,
     required this.name,
+    this.iconDataUrl,
+    this.accent,
     required this.builtIn,
     required this.handlerId,
     required this.tier,
@@ -685,6 +1018,8 @@ class OpenHandlerCandidateDto {
   int get hashCode =>
       appId.hashCode ^
       name.hashCode ^
+      iconDataUrl.hashCode ^
+      accent.hashCode ^
       builtIn.hashCode ^
       handlerId.hashCode ^
       tier.hashCode ^
@@ -697,6 +1032,8 @@ class OpenHandlerCandidateDto {
           runtimeType == other.runtimeType &&
           appId == other.appId &&
           name == other.name &&
+          iconDataUrl == other.iconDataUrl &&
+          accent == other.accent &&
           builtIn == other.builtIn &&
           handlerId == other.handlerId &&
           tier == other.tier &&
@@ -704,38 +1041,6 @@ class OpenHandlerCandidateDto {
 }
 
 enum OpenHandlerMatchTierDto { exact, family, fallback }
-
-class OpenPrefEntryDto {
-  final OpenPrefScopeDto scope;
-  final OpenPrefMatchKindDto matchKind;
-  final String key;
-  final String appId;
-
-  const OpenPrefEntryDto({
-    required this.scope,
-    required this.matchKind,
-    required this.key,
-    required this.appId,
-  });
-
-  @override
-  int get hashCode =>
-      scope.hashCode ^ matchKind.hashCode ^ key.hashCode ^ appId.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is OpenPrefEntryDto &&
-          runtimeType == other.runtimeType &&
-          scope == other.scope &&
-          matchKind == other.matchKind &&
-          key == other.key &&
-          appId == other.appId;
-}
-
-enum OpenPrefMatchKindDto { extension_, mimeExact, mimeFamily }
-
-enum OpenPrefScopeDto { global, space }
 
 class OpenResolutionDto {
   final String path;
@@ -746,7 +1051,7 @@ class OpenResolutionDto {
   final bool writable;
   final OpenDecisionDto decision;
   final String? autoAppId;
-  final OpenPrefScopeDto? activePrefScope;
+  final BindingScopeDto? activePrefScope;
   final String? activePrefAppId;
   final List<OpenHandlerCandidateDto> candidates;
 
@@ -872,11 +1177,12 @@ class PackageSummaryDto {
   final String name;
   final String version;
   final String entry;
+  final String? iconDataUrl;
+  final String? accent;
   final String? description;
   final bool uiKit;
   final LaunchModeDto launchMode;
   final bool builtIn;
-  final bool overridesBuiltIn;
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
   final String? installedHashHex;
@@ -887,17 +1193,20 @@ class PackageSummaryDto {
   final List<String> approvedCapabilities;
   final List<FileHandlerDto> fileHandlers;
   final List<ServiceSpecDto> services;
+  final List<String> provides;
+  final List<UnitSummaryDto> units;
 
   const PackageSummaryDto({
     required this.appId,
     required this.name,
     required this.version,
     required this.entry,
+    this.iconDataUrl,
+    this.accent,
     this.description,
     required this.uiKit,
     required this.launchMode,
     required this.builtIn,
-    required this.overridesBuiltIn,
     required this.sourcePath,
     required this.installStatus,
     this.installedHashHex,
@@ -908,6 +1217,8 @@ class PackageSummaryDto {
     required this.approvedCapabilities,
     required this.fileHandlers,
     required this.services,
+    required this.provides,
+    required this.units,
   });
 
   @override
@@ -916,11 +1227,12 @@ class PackageSummaryDto {
       name.hashCode ^
       version.hashCode ^
       entry.hashCode ^
+      iconDataUrl.hashCode ^
+      accent.hashCode ^
       description.hashCode ^
       uiKit.hashCode ^
       launchMode.hashCode ^
       builtIn.hashCode ^
-      overridesBuiltIn.hashCode ^
       sourcePath.hashCode ^
       installStatus.hashCode ^
       installedHashHex.hashCode ^
@@ -930,7 +1242,9 @@ class PackageSummaryDto {
       requestedCapabilities.hashCode ^
       approvedCapabilities.hashCode ^
       fileHandlers.hashCode ^
-      services.hashCode;
+      services.hashCode ^
+      provides.hashCode ^
+      units.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -941,11 +1255,12 @@ class PackageSummaryDto {
           name == other.name &&
           version == other.version &&
           entry == other.entry &&
+          iconDataUrl == other.iconDataUrl &&
+          accent == other.accent &&
           description == other.description &&
           uiKit == other.uiKit &&
           launchMode == other.launchMode &&
           builtIn == other.builtIn &&
-          overridesBuiltIn == other.overridesBuiltIn &&
           sourcePath == other.sourcePath &&
           installStatus == other.installStatus &&
           installedHashHex == other.installedHashHex &&
@@ -955,7 +1270,9 @@ class PackageSummaryDto {
           requestedCapabilities == other.requestedCapabilities &&
           approvedCapabilities == other.approvedCapabilities &&
           fileHandlers == other.fileHandlers &&
-          services == other.services;
+          services == other.services &&
+          provides == other.provides &&
+          units == other.units;
 }
 
 class PackageUninstallOutcomeDto {
@@ -1015,29 +1332,98 @@ class ParsedSpacePathDto {
           segments == other.segments;
 }
 
-class PreparedRecoveryCardDto {
-  final String userHex;
-  final String cardIdHex;
-  final Uint8List cardBytes;
+class PendingInvitationDto {
+  final String invitationHex;
+  final String domainHex;
+  final String? spaceHex;
+  final String? hintSpaceName;
+  final MemberRoleDto role;
+  final bool includeHistory;
+  final InvitationPhaseDto phase;
+  final BigInt? expiresAtUnixSecs;
+  final String inviterHex;
 
-  const PreparedRecoveryCardDto({
-    required this.userHex,
-    required this.cardIdHex,
-    required this.cardBytes,
+  const PendingInvitationDto({
+    required this.invitationHex,
+    required this.domainHex,
+    this.spaceHex,
+    this.hintSpaceName,
+    required this.role,
+    required this.includeHistory,
+    required this.phase,
+    this.expiresAtUnixSecs,
+    required this.inviterHex,
   });
 
   @override
   int get hashCode =>
-      userHex.hashCode ^ cardIdHex.hashCode ^ cardBytes.hashCode;
+      invitationHex.hashCode ^
+      domainHex.hashCode ^
+      spaceHex.hashCode ^
+      hintSpaceName.hashCode ^
+      role.hashCode ^
+      includeHistory.hashCode ^
+      phase.hashCode ^
+      expiresAtUnixSecs.hashCode ^
+      inviterHex.hashCode;
 
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
-      other is PreparedRecoveryCardDto &&
+      other is PendingInvitationDto &&
           runtimeType == other.runtimeType &&
+          invitationHex == other.invitationHex &&
+          domainHex == other.domainHex &&
+          spaceHex == other.spaceHex &&
+          hintSpaceName == other.hintSpaceName &&
+          role == other.role &&
+          includeHistory == other.includeHistory &&
+          phase == other.phase &&
+          expiresAtUnixSecs == other.expiresAtUnixSecs &&
+          inviterHex == other.inviterHex;
+}
+
+class PreparedEncryptedRecoveryCardDto {
+  final String preparationId;
+  final String userHex;
+  final String cardIdHex;
+  final String cardType;
+  final String? hint;
+  final Uint8List cardBytes;
+  final String cardArmor;
+
+  const PreparedEncryptedRecoveryCardDto({
+    required this.preparationId,
+    required this.userHex,
+    required this.cardIdHex,
+    required this.cardType,
+    this.hint,
+    required this.cardBytes,
+    required this.cardArmor,
+  });
+
+  @override
+  int get hashCode =>
+      preparationId.hashCode ^
+      userHex.hashCode ^
+      cardIdHex.hashCode ^
+      cardType.hashCode ^
+      hint.hashCode ^
+      cardBytes.hashCode ^
+      cardArmor.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PreparedEncryptedRecoveryCardDto &&
+          runtimeType == other.runtimeType &&
+          preparationId == other.preparationId &&
           userHex == other.userHex &&
           cardIdHex == other.cardIdHex &&
-          cardBytes == other.cardBytes;
+          cardType == other.cardType &&
+          hint == other.hint &&
+          cardBytes == other.cardBytes &&
+          cardArmor == other.cardArmor;
 }
 
 enum ProcessKindDto { gui, service }
@@ -1089,6 +1475,30 @@ class ProcessSummaryDto {
           activeTarget == other.activeTarget;
 }
 
+class RecoveryCardPreviewDto {
+  final String cardType;
+  final String userHex;
+  final String? hint;
+
+  const RecoveryCardPreviewDto({
+    required this.cardType,
+    required this.userHex,
+    this.hint,
+  });
+
+  @override
+  int get hashCode => cardType.hashCode ^ userHex.hashCode ^ hint.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is RecoveryCardPreviewDto &&
+          runtimeType == other.runtimeType &&
+          cardType == other.cardType &&
+          userHex == other.userHex &&
+          hint == other.hint;
+}
+
 class ServiceSpecDto {
   final String id;
   final String entry;
@@ -1111,6 +1521,37 @@ class ServiceSpecDto {
           id == other.id &&
           entry == other.entry &&
           triggers == other.triggers;
+}
+
+class ShellCommandRecordDto {
+  final String command;
+  final String output;
+  final bool outputTruncated;
+  final int exitCode;
+
+  const ShellCommandRecordDto({
+    required this.command,
+    required this.output,
+    required this.outputTruncated,
+    required this.exitCode,
+  });
+
+  @override
+  int get hashCode =>
+      command.hashCode ^
+      output.hashCode ^
+      outputTruncated.hashCode ^
+      exitCode.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShellCommandRecordDto &&
+          runtimeType == other.runtimeType &&
+          command == other.command &&
+          output == other.output &&
+          outputTruncated == other.outputTruncated &&
+          exitCode == other.exitCode;
 }
 
 class ShellExecDto {
@@ -1141,6 +1582,131 @@ class ShellExecDto {
           cwd == other.cwd;
 }
 
+class ShellPtyOpenDto {
+  final BigInt ptyId;
+  final ShellPtyStatusDto status;
+  final int? exitCode;
+  final Uint8List output;
+
+  const ShellPtyOpenDto({
+    required this.ptyId,
+    required this.status,
+    this.exitCode,
+    required this.output,
+  });
+
+  @override
+  int get hashCode =>
+      ptyId.hashCode ^ status.hashCode ^ exitCode.hashCode ^ output.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShellPtyOpenDto &&
+          runtimeType == other.runtimeType &&
+          ptyId == other.ptyId &&
+          status == other.status &&
+          exitCode == other.exitCode &&
+          output == other.output;
+}
+
+class ShellPtyPollDto {
+  final ShellPtyStatusDto status;
+  final int? exitCode;
+  final Uint8List output;
+
+  const ShellPtyPollDto({
+    required this.status,
+    this.exitCode,
+    required this.output,
+  });
+
+  @override
+  int get hashCode => status.hashCode ^ exitCode.hashCode ^ output.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is ShellPtyPollDto &&
+          runtimeType == other.runtimeType &&
+          status == other.status &&
+          exitCode == other.exitCode &&
+          output == other.output;
+}
+
+enum ShellPtyStatusDto { idle, exited }
+
+class SpaceGrantDto {
+  final String grantIdHex;
+  final String domainHex;
+  final String? spaceHex;
+  final String issuerHex;
+  final MemberRoleDto role;
+  final bool includeHistory;
+  final GrantAudienceDto audienceKind;
+  final String? targetUserHex;
+  final int? maxUses;
+  final BigInt? expiresAtUnixSecs;
+  final int uses;
+  final bool revoked;
+  final bool expired;
+  final bool exhausted;
+
+  const SpaceGrantDto({
+    required this.grantIdHex,
+    required this.domainHex,
+    this.spaceHex,
+    required this.issuerHex,
+    required this.role,
+    required this.includeHistory,
+    required this.audienceKind,
+    this.targetUserHex,
+    this.maxUses,
+    this.expiresAtUnixSecs,
+    required this.uses,
+    required this.revoked,
+    required this.expired,
+    required this.exhausted,
+  });
+
+  @override
+  int get hashCode =>
+      grantIdHex.hashCode ^
+      domainHex.hashCode ^
+      spaceHex.hashCode ^
+      issuerHex.hashCode ^
+      role.hashCode ^
+      includeHistory.hashCode ^
+      audienceKind.hashCode ^
+      targetUserHex.hashCode ^
+      maxUses.hashCode ^
+      expiresAtUnixSecs.hashCode ^
+      uses.hashCode ^
+      revoked.hashCode ^
+      expired.hashCode ^
+      exhausted.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is SpaceGrantDto &&
+          runtimeType == other.runtimeType &&
+          grantIdHex == other.grantIdHex &&
+          domainHex == other.domainHex &&
+          spaceHex == other.spaceHex &&
+          issuerHex == other.issuerHex &&
+          role == other.role &&
+          includeHistory == other.includeHistory &&
+          audienceKind == other.audienceKind &&
+          targetUserHex == other.targetUserHex &&
+          maxUses == other.maxUses &&
+          expiresAtUnixSecs == other.expiresAtUnixSecs &&
+          uses == other.uses &&
+          revoked == other.revoked &&
+          expired == other.expired &&
+          exhausted == other.exhausted;
+}
+
 class SpaceSummaryDto {
   final String spaceHex;
   final String domainHex;
@@ -1150,6 +1716,7 @@ class SpaceSummaryDto {
   final MemberRoleDto role;
   final BigInt memberCount;
   final bool cryptoReady;
+  final String? iconDataUrl;
 
   const SpaceSummaryDto({
     required this.spaceHex,
@@ -1160,6 +1727,7 @@ class SpaceSummaryDto {
     required this.role,
     required this.memberCount,
     required this.cryptoReady,
+    this.iconDataUrl,
   });
 
   @override
@@ -1171,7 +1739,8 @@ class SpaceSummaryDto {
       ownerHex.hashCode ^
       role.hashCode ^
       memberCount.hashCode ^
-      cryptoReady.hashCode;
+      cryptoReady.hashCode ^
+      iconDataUrl.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -1185,7 +1754,49 @@ class SpaceSummaryDto {
           ownerHex == other.ownerHex &&
           role == other.role &&
           memberCount == other.memberCount &&
-          cryptoReady == other.cryptoReady;
+          cryptoReady == other.cryptoReady &&
+          iconDataUrl == other.iconDataUrl;
+}
+
+enum TargetKindDto { spaceGraphical, spaceRescue }
+
+enum UnitActivationDto { manual, onDemand, eager }
+
+enum UnitKindDto { surface, service, oneshot }
+
+class UnitSummaryDto {
+  final String id;
+  final UnitKindDto kind;
+  final UnitActivationDto activation;
+  final LaunchModeDto launchMode;
+  final List<String> provides;
+
+  const UnitSummaryDto({
+    required this.id,
+    required this.kind,
+    required this.activation,
+    required this.launchMode,
+    required this.provides,
+  });
+
+  @override
+  int get hashCode =>
+      id.hashCode ^
+      kind.hashCode ^
+      activation.hashCode ^
+      launchMode.hashCode ^
+      provides.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is UnitSummaryDto &&
+          runtimeType == other.runtimeType &&
+          id == other.id &&
+          kind == other.kind &&
+          activation == other.activation &&
+          launchMode == other.launchMode &&
+          provides == other.provides;
 }
 
 class VfsDirEntryDto {
@@ -1227,6 +1838,24 @@ class VfsDirEntryDto {
           entryHex == other.entryHex;
 }
 
+class VfsFileTipDto {
+  final String versionHex;
+  final BigInt size;
+
+  const VfsFileTipDto({required this.versionHex, required this.size});
+
+  @override
+  int get hashCode => versionHex.hashCode ^ size.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsFileTipDto &&
+          runtimeType == other.runtimeType &&
+          versionHex == other.versionHex &&
+          size == other.size;
+}
+
 class VfsMountDto {
   final String mountPoint;
   final bool readonly;
@@ -1252,6 +1881,30 @@ class VfsMountDto {
 }
 
 enum VfsNodeKindDto { file, directory, crdtDoc }
+
+class VfsReadChunkDto {
+  final Uint8List data;
+  final BigInt totalSize;
+  final bool eof;
+
+  const VfsReadChunkDto({
+    required this.data,
+    required this.totalSize,
+    required this.eof,
+  });
+
+  @override
+  int get hashCode => data.hashCode ^ totalSize.hashCode ^ eof.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsReadChunkDto &&
+          runtimeType == other.runtimeType &&
+          data == other.data &&
+          totalSize == other.totalSize &&
+          eof == other.eof;
+}
 
 class VfsStatDto {
   final String path;
@@ -1367,6 +2020,7 @@ enum WatchEventKindDto {
   hostChanged,
   operationUpdated,
   domainConverged,
+  domainSyncProgress,
   spaceChanged,
   resourceUpdated,
   outboxUpdated,

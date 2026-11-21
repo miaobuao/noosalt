@@ -27,6 +27,10 @@ pub enum IdentityError {
     InvalidMnemonic,
     UserMismatch,
     InvalidRecoveryCard,
+    UnsupportedRecoveryCardType,
+    WeakRecoveryPassword,
+    HintTooLong,
+    WrongRecoveryPassword,
     Crypto(CryptoError),
 }
 
@@ -39,6 +43,10 @@ impl fmt::Display for IdentityError {
             Self::InvalidMnemonic => "invalid English mnemonic or checksum",
             Self::UserMismatch => "identity does not match the expected user",
             Self::InvalidRecoveryCard => "invalid or mismatched recovery card",
+            Self::UnsupportedRecoveryCardType => "unsupported recovery card type",
+            Self::WeakRecoveryPassword => "recovery password is too short",
+            Self::HintTooLong => "recovery hint exceeds maximum length",
+            Self::WrongRecoveryPassword => "incorrect recovery password",
             Self::Crypto(error) => return fmt::Display::fmt(error, f),
         })
     }

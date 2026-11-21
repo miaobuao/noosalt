@@ -68,6 +68,9 @@ pub enum ProductEvent {
         endpoint: EndpointId,
         changed: bool,
     },
+    DomainSyncProgress {
+        domain: AccessDomainId,
+    },
     RealtimeDeltaReceived {
         target: ResourceRef,
         author: Subject,
@@ -104,6 +107,7 @@ impl ProductEvent {
             ),
             ObserveScope::Domain(dom) => match self {
                 Self::DomainConverged { domain, .. }
+                | Self::DomainSyncProgress { domain }
                 | Self::SpaceChanged { domain, .. }
                 | Self::InvitationUpdated { domain, .. } => *domain == dom,
                 Self::ResourceUpdated { target, .. }
@@ -123,7 +127,9 @@ impl ProductEvent {
                 Self::InvitationUpdated { space, domain, .. } => {
                     *space == Some(sp) || *domain == sp.default_domain()
                 }
-                Self::DomainConverged { domain, .. } => *domain == sp.default_domain(),
+                Self::DomainConverged { domain, .. } | Self::DomainSyncProgress { domain } => {
+                    *domain == sp.default_domain()
+                }
                 Self::ResourceUpdated { target, .. }
                 | Self::RealtimeDeltaReceived { target, .. }
                 | Self::RealtimePresenceReceived { target, .. } => {
@@ -152,6 +158,7 @@ impl ProductEvent {
                 Self::OperationUpdated { resource, .. } => *resource == Some(target_ref),
                 Self::HostChanged { .. }
                 | Self::DomainConverged { .. }
+                | Self::DomainSyncProgress { .. }
                 | Self::SpaceChanged { .. }
                 | Self::OutboxUpdated { .. }
                 | Self::PairingUpdated { .. }
@@ -190,7 +197,7 @@ pub struct EventLog {
 
 impl EventLog {
     pub fn with_capacity(capacity: usize) -> Self {
-        assert!(capacity > 0, "event log capacity must be positive");
+        let capacity = capacity.max(1);
         Self {
             capacity,
             next_seq: 1,
@@ -456,5 +463,26 @@ mod tests {
         assert!(!sync.request_sync(peer(3)));
         assert_eq!(sync.begin_next_sync(), None);
         assert_eq!(sync.complete_sync(2, peer(2)), SyncCompletion::Ignored);
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn event_log_clamps_zero_capacity_to_one() {
+        let mut log = EventLog::with_capacity(0);
+        assert_eq!(log.capacity(), 1);
+        let d1 = AccessDomainId::from_bytes([1; 32]);
+        let d2 = AccessDomainId::from_bytes([2; 32]);
+        log.append(ProductEvent::DomainSyncProgress { domain: d1 });
+        log.append(ProductEvent::DomainSyncProgress { domain: d2 });
+        let ObservationBatch::Events {
+            events,
+            next_cursor,
+        } = log.read_since(ObserveScope::All, RuntimeCursor(1))
+        else {
+            panic!("expected single retained event");
+        };
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].cursor, RuntimeCursor(2));
+        assert_eq!(next_cursor, RuntimeCursor(2));
     }
 }

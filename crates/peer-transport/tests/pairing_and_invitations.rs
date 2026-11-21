@@ -1058,14 +1058,15 @@ async fn pair_device_and_approve(
     subject
 }
 
-async fn run_invitation_claim(
+async fn run_invitation_claim_at(
     claimer: &mut Node,
-    inviter: &mut Node,
+    responder: &mut Node,
     invitation: InvitationId,
+    now_unix_secs: u64,
     entropy_c: &mut CounterEntropy,
     entropy_i: &mut CounterEntropy,
 ) -> Result<InvitationClaimResponse, TransportError> {
-    let (t_c, t_i, w_c, w_i) = connect_invitation(claimer, inviter).await;
+    let (t_c, t_i, w_c, w_i) = connect_invitation(claimer, responder).await;
     let init = claimer.try_with_session(|session, caller| {
         t_c.begin_invitation_claim(session, caller, invitation, entropy_c)
     })?;
@@ -1077,17 +1078,32 @@ async fn run_invitation_claim(
             let proving =
                 claimer.try_with_session(|session, caller| challenged.prove(session, caller))?;
             let claimed = proving.exchange_claim().await?;
-            claimer.try_with_session(|session, caller| claimed.finish(session, caller, entropy_c))
+            claimer.try_with_session(|session, caller| {
+                claimed.finish(session, caller, IDENTITY_PROFILE, entropy_c)
+            })
         },
         async {
-            let hello = resp.receive_hello().await?;
-            let challenging = inviter.try_with_session(|session, caller| {
-                hello.challenge(session, caller, Some(invitation), entropy_i)
+            let hello = resp.receive_hello(BUDGET).await?;
+            let challenging = responder.try_with_session(|session, caller| {
+                hello.challenge(
+                    session,
+                    caller,
+                    IDENTITY_PROFILE,
+                    Some(invitation),
+                    entropy_i,
+                )
             })?;
             let verifying = challenging.exchange_challenge(BUDGET).await?;
             let nonce = entropy_i.next_nonce();
-            let responding = inviter.try_with_session(|session, caller| {
-                verifying.verify_and_admit(session, caller, IDENTITY_PROFILE, nonce, entropy_i)
+            let responding = responder.try_with_session(|session, caller| {
+                verifying.verify_and_admit(
+                    session,
+                    caller,
+                    IDENTITY_PROFILE,
+                    nonce,
+                    now_unix_secs,
+                    entropy_i,
+                )
             })?;
             responding.finish().await
         }
@@ -1112,6 +1128,19 @@ async fn run_invitation_claim(
     w_c.await.unwrap();
     w_i.await.unwrap();
     result
+}
+
+async fn run_invitation_claim(
+    claimer: &mut Node,
+    responder: &mut Node,
+    invitation: InvitationId,
+    entropy_c: &mut CounterEntropy,
+    entropy_i: &mut CounterEntropy,
+) -> Result<InvitationClaimResponse, TransportError> {
+    run_invitation_claim_at(
+        claimer, responder, invitation, 1_000_000, entropy_c, entropy_i,
+    )
+    .await
 }
 
 async fn submit_management_over_quic(
@@ -1162,6 +1191,7 @@ async fn submit_management_over_quic(
                             IDENTITY_PROFILE,
                             PROFILE,
                             req,
+                            1_000_000,
                             &mut entropy_server,
                         )
                         .map_err(TransportError::Service)
@@ -1696,28 +1726,56 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
                 space,
                 Role::Editor,
                 true,
+                replica_kernel::GrantAudience::Open { max_uses: Some(1) },
                 None,
                 ep_alice,
                 &mut entropy,
             )
             .unwrap();
         bob.host()
-            .import_invitation(&inv_bob, IDENTITY_PROFILE, &mut entropy)
+            .import_invitation(
+                &inv_bob,
+                vec![(ep_alice, Vec::new())],
+                Some("SharedSpace".into()),
+                IDENTITY_PROFILE,
+                &mut entropy,
+            )
             .unwrap();
 
         let mut e_c = CounterEntropy::new(501);
         let mut e_i = CounterEntropy::new(502);
-        let bob_claim =
-            run_invitation_claim(&mut bob, &mut alice, inv_bob.invitation, &mut e_c, &mut e_i)
-                .await
-                .unwrap();
+        let phase_before_bob = alice
+            .kernel()
+            .authority(space.default_domain())
+            .unwrap()
+            .qualified_phase()
+            .unwrap();
+        let bob_claim = run_invitation_claim(
+            &mut bob,
+            &mut alice,
+            inv_bob.invitation_id(),
+            &mut e_c,
+            &mut e_i,
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             bob_claim,
             InvitationClaimResponse::Admitted { .. }
         ));
+        // O(1) PhaseAccessGrant: phase did NOT rotate on member admission!
+        assert_eq!(
+            alice
+                .kernel()
+                .authority(space.default_domain())
+                .unwrap()
+                .qualified_phase()
+                .unwrap(),
+            phase_before_bob
+        );
         assert_eq!(
             bob.host()
-                .claimer_invitation_status(inv_bob.invitation)
+                .claimer_invitation_status(inv_bob.invitation_id())
                 .unwrap()
                 .phase,
             ClaimerInvitationPhase::Admitted
@@ -1726,12 +1784,12 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
         // Single-use enforcement: Mallory cannot replay Bob's consumed invitation.
         mallory
             .host()
-            .import_invitation(&inv_bob, IDENTITY_PROFILE, &mut entropy)
+            .import_invitation(&inv_bob, Vec::new(), None, IDENTITY_PROFILE, &mut entropy)
             .unwrap();
         let mallory_replay = run_invitation_claim(
             &mut mallory,
             &mut alice,
-            inv_bob.invitation,
+            inv_bob.invitation_id(),
             &mut e_c,
             &mut e_i,
         )
@@ -1747,6 +1805,7 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
                 space,
                 Role::Viewer,
                 true,
+                replica_kernel::GrantAudience::Open { max_uses: Some(1) },
                 None,
                 ep_alice,
                 &mut entropy,
@@ -1754,16 +1813,27 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
             .unwrap();
         alice
             .host()
-            .revoke_invitation(inv_revoked.invitation, &mut entropy)
+            .revoke_domain_grant(
+                space.default_domain(),
+                inv_revoked.invitation_id(),
+                entropy.next_nonce(),
+                &mut entropy,
+            )
             .unwrap();
         mallory
             .host()
-            .import_invitation(&inv_revoked, IDENTITY_PROFILE, &mut entropy)
+            .import_invitation(
+                &inv_revoked,
+                Vec::new(),
+                None,
+                IDENTITY_PROFILE,
+                &mut entropy,
+            )
             .unwrap();
         let revoked_resp = run_invitation_claim(
             &mut mallory,
             &mut alice,
-            inv_revoked.invitation,
+            inv_revoked.invitation_id(),
             &mut e_c,
             &mut e_i,
         )
@@ -1781,7 +1851,7 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
             &mut bob,
             &mut alice,
             space.default_domain(),
-            Some(inv_bob.domain_genesis),
+            inv_bob.grant.admit_member().map(|a| a.domain_genesis),
             Some(space.root_ref()),
             &[],
             &mut entropy,
@@ -1887,20 +1957,21 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
                 d_collab,
                 Role::Viewer,
                 false,
-                Some(carol_user),
+                replica_kernel::GrantAudience::Targeted(carol_user),
+                None,
                 ep_bob,
                 &mut entropy,
             )
             .unwrap();
         carol
             .host()
-            .import_invitation(&inv_carol, IDENTITY_PROFILE, &mut entropy)
+            .import_invitation(&inv_carol, Vec::new(), None, IDENTITY_PROFILE, &mut entropy)
             .unwrap();
 
         let carol_claim = run_invitation_claim(
             &mut carol,
             &mut bob,
-            inv_carol.invitation,
+            inv_carol.invitation_id(),
             &mut e_c,
             &mut e_i,
         )
@@ -1913,14 +1984,14 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
         assert_eq!(
             carol
                 .host()
-                .claimer_invitation_status(inv_carol.invitation)
+                .claimer_invitation_status(inv_carol.invitation_id())
                 .unwrap()
                 .phase,
             ClaimerInvitationPhase::PendingManagementHost
         );
 
         // Non-host Manager Bob submits admission request to Owner/Host Alice over ManagementRequest.
-        let op_carol = OperationId::for_invitation_admission(inv_carol.invitation);
+        let op_carol = OperationId::for_grant_admission(inv_carol.invitation_id(), carol_user);
         let (mgmt_resp, outbox_phase) = submit_management_over_quic(
             &link_b,
             &link_a,
@@ -1961,7 +2032,7 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
             &mut carol,
             &bob,
             d_collab,
-            Some(inv_carol.domain_genesis),
+            inv_carol.grant.admit_member().map(|a| a.domain_genesis),
             &mut entropy,
         )
         .await
@@ -2008,13 +2079,201 @@ async fn space_invitations_enforce_single_use_revocation_history_boundary_and_ma
             &mut carol,
             &alice,
             space.default_domain(),
-            Some(inv_bob.domain_genesis),
+            inv_bob.grant.admit_member().map(|a| a.domain_genesis),
             &mut entropy,
         )
         .await;
         assert!(space_sync.is_err());
         assert!(carol.kernel().authority(space.default_domain()).is_err());
         close_devices(link_c_a, link_a_c, w_ca, w_ac).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn delegated_signed_grant_expiry_open_cap_and_owner_redemption_without_inviter_state() {
+    deadline(async {
+        let mut entropy = CounterEntropy::new(177);
+        let mut alice = Node::create_initialized("alice_del", 30, &mut entropy).await;
+        let mut bob = Node::create_initialized("bob_del", 31, &mut entropy).await;
+        let mut carol = Node::create_initialized("carol_del", 32, &mut entropy).await;
+        let mut dave = Node::create_initialized("dave_del", 33, &mut entropy).await;
+
+        let space = SpaceId::from_bytes([0x88; 32]);
+        let domain = space.default_domain();
+        alice
+            .host()
+            .create_space(
+                op(1),
+                space,
+                PROFILE,
+                EntryName::new("Team").unwrap(),
+                &mut entropy,
+            )
+            .unwrap();
+        let space_genesis = alice
+            .kernel()
+            .authority(domain)
+            .unwrap()
+            .domain_index_binding()
+            .genesis;
+
+        // Alice admits Bob as Manager.
+        let ep_alice = alice.endpoint.id();
+        let inv_bob = alice
+            .host()
+            .create_space_invitation(
+                PROFILE,
+                space,
+                Role::Manager {
+                    editors: true,
+                    viewers: true,
+                },
+                true,
+                replica_kernel::GrantAudience::Targeted(bob.subject().user),
+                None,
+                ep_alice,
+                &mut entropy,
+            )
+            .unwrap();
+        bob.host()
+            .import_invitation(&inv_bob, Vec::new(), None, IDENTITY_PROFILE, &mut entropy)
+            .unwrap();
+        let mut e_setup_c = CounterEntropy::new(601);
+        let mut e_setup_a = CounterEntropy::new(602);
+        let bob_resp = run_invitation_claim(
+            &mut bob,
+            &mut alice,
+            inv_bob.invitation_id(),
+            &mut e_setup_c,
+            &mut e_setup_a,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(bob_resp, InvitationClaimResponse::Admitted { .. }));
+        let (link_b, link_a, w_b, w_a) = connect_devices(&mut bob, &mut alice, &mut entropy)
+            .await
+            .unwrap();
+        try_sync_domain(
+            &link_b,
+            &link_a,
+            &mut bob,
+            &alice,
+            domain,
+            Some(space_genesis),
+            &mut entropy,
+        )
+        .await
+        .unwrap();
+        close_devices(link_b, link_a, w_b, w_a).await;
+
+        // Bob issues an Open grant (max_uses=1, expires at 2000).
+        let bob_ep = bob.endpoint.id();
+        let open_inv = bob
+            .host()
+            .create_space_invitation(
+                PROFILE,
+                space,
+                Role::Editor,
+                true,
+                replica_kernel::GrantAudience::Open { max_uses: Some(1) },
+                Some(2_000),
+                bob_ep,
+                &mut entropy,
+            )
+            .unwrap();
+
+        // Expired attempt (now = 2_001) at Alice fails closed!
+        carol
+            .host()
+            .import_invitation(&open_inv, Vec::new(), None, IDENTITY_PROFILE, &mut entropy)
+            .unwrap();
+        let mut e_c = CounterEntropy::new(701);
+        let mut e_a = CounterEntropy::new(702);
+        let expired_resp = run_invitation_claim_at(
+            &mut carol,
+            &mut alice,
+            open_inv.invitation_id(),
+            2_001,
+            &mut e_c,
+            &mut e_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(expired_resp, InvitationClaimResponse::Rejected);
+
+        // Before expiry (now = 1_500): Owner Alice redeems Bob's grant WITHOUT holding Bob's secret
+        // or StoredInviterInvitation, via O(1) PhaseAccessGrant (phase unchanged!).
+        let phase_before = alice
+            .kernel()
+            .authority(domain)
+            .unwrap()
+            .qualified_phase()
+            .unwrap();
+        let carol_resp = run_invitation_claim_at(
+            &mut carol,
+            &mut alice,
+            open_inv.invitation_id(),
+            1_500,
+            &mut e_c,
+            &mut e_a,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            carol_resp,
+            InvitationClaimResponse::Admitted { .. }
+        ));
+        assert_eq!(
+            alice
+                .kernel()
+                .authority(domain)
+                .unwrap()
+                .qualified_phase()
+                .unwrap(),
+            phase_before
+        );
+
+        // Carol idempotent retry still returns Admitted; Dave (2nd user) is Rejected (max_uses=1).
+        let carol_retry = run_invitation_claim_at(
+            &mut carol,
+            &mut alice,
+            open_inv.invitation_id(),
+            1_500,
+            &mut e_c,
+            &mut e_a,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            carol_retry,
+            InvitationClaimResponse::Admitted { .. }
+        ));
+
+        dave.host()
+            .import_invitation(&open_inv, Vec::new(), None, IDENTITY_PROFILE, &mut entropy)
+            .unwrap();
+        let dave_resp = run_invitation_claim_at(
+            &mut dave,
+            &mut alice,
+            open_inv.invitation_id(),
+            1_500,
+            &mut e_c,
+            &mut e_a,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dave_resp, InvitationClaimResponse::Rejected);
+
+        let grants = alice.host().list_domain_grants(domain, 1_500).unwrap();
+        assert_eq!(grants.len(), 2);
+        let open_grant = grants
+            .iter()
+            .find(|g| g.grant_id == open_inv.invitation_id())
+            .expect("open grant recorded on domain authority");
+        assert_eq!(open_grant.uses, 1);
+        assert!(open_grant.exhausted);
+        assert!(!open_grant.revoked);
     })
     .await;
 }

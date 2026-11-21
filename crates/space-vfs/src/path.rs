@@ -7,8 +7,18 @@ use crate::VfsError;
 /// Canonical normalized virtual filesystem path.
 /// Always begins with `/`, never ends with `/` (except `"/"`), and rejects `.` /
 /// `..` / `\` / `\0` / control characters / empty segments cleanly.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize)]
 pub struct VfsPath(String);
+
+impl<'de> Deserialize<'de> for VfsPath {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
 
 impl VfsPath {
     pub fn root() -> Self {
@@ -153,4 +163,41 @@ fn validate_segment(segment: &str) -> Result<(), VfsError> {
         return Err(VfsError::InvalidPath);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serde_deserialize_enforces_vfs_path_validation() {
+        let root: VfsPath = serde_json::from_str(r#""/""#).unwrap();
+        assert_eq!(root, VfsPath::root());
+
+        let ok: VfsPath = serde_json::from_str(r#""/space/docs/readme.md""#).unwrap();
+        assert_eq!(ok.as_str(), "/space/docs/readme.md");
+        assert_eq!(
+            serde_json::to_string(&ok).unwrap(),
+            r#""/space/docs/readme.md""#
+        );
+
+        for invalid in [
+            r#""""#,
+            r#""relative/path""#,
+            r#""/trailing/""#,
+            r#""/a/../b""#,
+            r#""/..""#,
+            r#""/." "#,
+            r#""/./a""#,
+            r#""/a//b""#,
+            r#""/a\\b""#,
+            r#""/a\u0000b""#,
+            r#""/a\nb""#,
+        ] {
+            assert!(
+                serde_json::from_str::<VfsPath>(invalid).is_err(),
+                "expected invalid JSON path {invalid} to be rejected"
+            );
+        }
+    }
 }

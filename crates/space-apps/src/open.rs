@@ -2,10 +2,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bindings::{BindingEntry, BindingMatchKind, BindingScope};
 use crate::content_type::ContentTypeInfo;
-use crate::manifest::FileHandlerSpec;
+use crate::manifest::{CONTRACT_SURFACE_DESKTOP, FileHandlerSpec};
 use crate::package::PackageSummary;
-use crate::prefs::{OpenPrefMatchKind, OpenPrefScope, OpenWithPrefEntry};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum MatchTier {
@@ -18,6 +18,8 @@ pub enum MatchTier {
 pub struct OpenHandlerCandidate {
     pub app_id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
     pub built_in: bool,
     pub handler_id: String,
     pub tier: MatchTier,
@@ -41,7 +43,7 @@ pub struct OpenResolution {
     pub writable: bool,
     pub decision: OpenDecisionKind,
     pub auto_app_id: Option<String>,
-    pub active_pref_scope: Option<OpenPrefScope>,
+    pub active_pref_scope: Option<BindingScope>,
     pub active_pref_app_id: Option<String>,
     pub candidates: Vec<OpenHandlerCandidate>,
 }
@@ -93,14 +95,16 @@ pub struct OpenResolveRequest<'a> {
 /// package priority hints, and ensures Fallback handlers never auto-launch silently.
 pub fn resolve_open_candidates(
     installed: &[PackageSummary],
-    prefs: &[OpenWithPrefEntry],
+    bindings: &[BindingEntry],
     req: &OpenResolveRequest<'_>,
 ) -> OpenResolution {
     let content = req.content;
     let action = req.action;
     let mut candidates = Vec::new();
     for pkg in installed {
-        if pkg.app_id == "desktop" {
+        if pkg.provides.iter().any(|p| p == CONTRACT_SURFACE_DESKTOP)
+            && pkg.file_handlers.is_empty()
+        {
             continue;
         }
         let mut best: Option<(MatchTier, String, String)> = None;
@@ -118,6 +122,8 @@ pub fn resolve_open_candidates(
             candidates.push(OpenHandlerCandidate {
                 app_id: pkg.app_id.clone(),
                 name: pkg.name.clone(),
+                icon_data_url: pkg.icon_data_url.clone(),
+                accent: pkg.accent.clone(),
                 built_in: pkg.built_in,
                 handler_id,
                 tier,
@@ -140,27 +146,27 @@ pub fn resolve_open_candidates(
         .map(|(f, _)| format!("{f}/*"))
         .unwrap_or_default();
 
-    let mut matched_pref: Option<(OpenPrefScope, String)> = None;
-    for scope in [OpenPrefScope::Space, OpenPrefScope::Global] {
-        let keys: Vec<(OpenPrefMatchKind, &str)> = [
+    let mut matched_pref: Option<(BindingScope, String)> = None;
+    for scope in [BindingScope::Space, BindingScope::Global] {
+        let keys: Vec<(BindingMatchKind, &str)> = [
             (!content.extension.is_empty())
-                .then_some((OpenPrefMatchKind::Extension, content.extension.as_str())),
-            Some((OpenPrefMatchKind::MimeExact, content.mime.as_str())),
+                .then_some((BindingMatchKind::Extension, content.extension.as_str())),
+            Some((BindingMatchKind::MimeExact, content.mime.as_str())),
             (!mime_family.is_empty())
-                .then_some((OpenPrefMatchKind::MimeFamily, mime_family.as_str())),
+                .then_some((BindingMatchKind::MimeFamily, mime_family.as_str())),
         ]
         .into_iter()
         .flatten()
         .collect();
 
         for (kind, key) in keys {
-            if let Some(pref) = prefs.iter().find(|p| {
+            if let Some(binding) = bindings.iter().find(|p| {
                 p.scope == scope
                     && p.match_kind == kind
                     && p.key == key
-                    && candidate_ids.contains(p.app_id.as_str())
+                    && candidate_ids.contains(p.target_package_id.as_str())
             }) {
-                matched_pref = Some((scope, pref.app_id.clone()));
+                matched_pref = Some((scope, binding.target_package_id.clone()));
                 break;
             }
         }
@@ -227,11 +233,12 @@ mod tests {
             name: id.to_owned(),
             version: "1".to_owned(),
             entry: "index.html".to_owned(),
+            icon_data_url: None,
+            accent: None,
             description: None,
             ui_kit: true,
             launch_mode: LaunchMode::MultiInstance,
             built_in,
-            overrides_built_in: false,
             source_path: format!("/apps/{id}"),
             install_status: if built_in {
                 PackageInstallStatus::BuiltIn
@@ -246,13 +253,15 @@ mod tests {
             approved_capabilities: Vec::new(),
             file_handlers: handlers,
             services: Vec::new(),
+            provides: Vec::new(),
+            units: Vec::new(),
         }
     }
 
     #[test]
-    fn fallback_never_auto_launches_and_space_pref_overrides_global() {
+    fn fallback_never_auto_launches_and_space_binding_overrides_global() {
         let fallback_only = vec![pkg_with_handlers(
-            "hex",
+            "u.test.hex-viewer",
             false,
             vec![FileHandlerSpec {
                 id: "any".into(),
@@ -282,7 +291,7 @@ mod tests {
 
         let two_editors = vec![
             pkg_with_handlers(
-                "text-editor",
+                "com.noosalt.text-editor",
                 true,
                 vec![FileHandlerSpec {
                     id: "te".into(),
@@ -292,7 +301,7 @@ mod tests {
                 }],
             ),
             pkg_with_handlers(
-                "md-pro",
+                "u.test.md-pro",
                 false,
                 vec![FileHandlerSpec {
                     id: "mp".into(),
@@ -302,18 +311,20 @@ mod tests {
                 }],
             ),
         ];
-        let prefs = vec![
-            OpenWithPrefEntry {
-                scope: OpenPrefScope::Global,
-                match_kind: OpenPrefMatchKind::Extension,
+        let bindings = vec![
+            BindingEntry {
+                scope: BindingScope::Global,
+                match_kind: BindingMatchKind::Extension,
                 key: ".md".into(),
-                app_id: "text-editor".into(),
+                target_package_id: "com.noosalt.text-editor".into(),
+                target_unit_id: None,
             },
-            OpenWithPrefEntry {
-                scope: OpenPrefScope::Space,
-                match_kind: OpenPrefMatchKind::Extension,
+            BindingEntry {
+                scope: BindingScope::Space,
+                match_kind: BindingMatchKind::Extension,
                 key: ".md".into(),
-                app_id: "md-pro".into(),
+                target_package_id: "u.test.md-pro".into(),
+                target_unit_id: None,
             },
         ];
         let md_content = ContentTypeInfo {
@@ -322,7 +333,7 @@ mod tests {
         };
         let chosen = resolve_open_candidates(
             &two_editors,
-            &prefs,
+            &bindings,
             &OpenResolveRequest {
                 path: "/space/notes.md",
                 file_name: "notes.md",
@@ -333,7 +344,7 @@ mod tests {
             },
         );
         assert_eq!(chosen.decision, OpenDecisionKind::AutoLaunch);
-        assert_eq!(chosen.auto_app_id.as_deref(), Some("md-pro"));
-        assert_eq!(chosen.active_pref_scope, Some(OpenPrefScope::Space));
+        assert_eq!(chosen.auto_app_id.as_deref(), Some("u.test.md-pro"));
+        assert_eq!(chosen.active_pref_scope, Some(BindingScope::Space));
     }
 }

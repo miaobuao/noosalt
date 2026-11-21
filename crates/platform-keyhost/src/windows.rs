@@ -68,6 +68,18 @@ impl WindowsDpapiKeyHost {
             writer,
         })
     }
+
+    pub fn delete(&mut self, _store: LocalStoreId) -> Result<(), KeyHostError> {
+        self.writer.check().map_err(map_writer_error)?;
+        for target in [&self.staging, &self.path] {
+            match std::fs::remove_file(target) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(KeyHostError::Unavailable),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StoreKeyHost for WindowsDpapiKeyHost {

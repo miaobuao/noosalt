@@ -1,46 +1,8 @@
-//! Embedded self-contained bootstrap system application bundle (`assets/`).
-//! Kept strictly separate from `space-vfs` and `space-apps` so kernel and tests
-//! remain decoupled from UI frontend assets.
+//! Embedded self-contained bootstrap system application bundle (`dist/`).
+//! Built from `frontend/` (SolidJS + TypeScript + Vite 8 / Rolldown) and kept
+//! strictly separate from `space-vfs` and `space-apps`.
 
-const SYSTEM_ASSETS: &[(&str, &[u8])] = &[
-    (
-        "/sdk/noosalt.js",
-        include_bytes!("../assets/sdk/noosalt.js"),
-    ),
-    ("/sdk/ui.css", include_bytes!("../assets/sdk/ui.css")),
-    (
-        "/apps/desktop/manifest.json",
-        include_bytes!("../assets/desktop/manifest.json"),
-    ),
-    (
-        "/apps/desktop/index.html",
-        include_bytes!("../assets/desktop/index.html"),
-    ),
-    (
-        "/apps/files/manifest.json",
-        include_bytes!("../assets/files/manifest.json"),
-    ),
-    (
-        "/apps/files/index.html",
-        include_bytes!("../assets/files/index.html"),
-    ),
-    (
-        "/apps/text-editor/manifest.json",
-        include_bytes!("../assets/text-editor/manifest.json"),
-    ),
-    (
-        "/apps/text-editor/index.html",
-        include_bytes!("../assets/text-editor/index.html"),
-    ),
-    (
-        "/apps/app-store/manifest.json",
-        include_bytes!("../assets/app-store/manifest.json"),
-    ),
-    (
-        "/apps/app-store/index.html",
-        include_bytes!("../assets/app-store/index.html"),
-    ),
-];
+include!(concat!(env!("OUT_DIR"), "/generated_assets.rs"));
 
 /// Return all embedded `/sys` bootstrap assets as `(canonical_sys_path, bytes)`.
 pub fn system_assets() -> &'static [(&'static str, &'static [u8])] {
@@ -61,13 +23,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundles_exactly_four_system_apps_and_sdk() {
-        assert_eq!(system_assets().len(), 10);
-        for app in ["desktop", "files", "text-editor", "app-store"] {
-            assert!(read_system_asset(&format!("/sys/apps/{app}/manifest.json")).is_some());
-            assert!(read_system_asset(&format!("/sys/apps/{app}/index.html")).is_some());
-        }
+    fn bundles_sdk_and_six_multifile_system_apps() {
         assert!(read_system_asset("/sys/sdk/noosalt.js").is_some());
+        assert!(read_system_asset("/sys/sdk/loader.js").is_some());
         assert!(read_system_asset("/sys/sdk/ui.css").is_some());
+
+        for app in [
+            "com.noosalt.desktop",
+            "com.noosalt.files",
+            "com.noosalt.text-editor",
+            "com.noosalt.members",
+            "com.noosalt.app-store",
+            "com.noosalt.terminal",
+        ] {
+            assert!(
+                read_system_asset(&format!("/sys/apps/{app}/manifest.json")).is_some(),
+                "missing manifest for {app}"
+            );
+            assert!(
+                read_system_asset(&format!("/sys/apps/{app}/index.html")).is_some(),
+                "missing index.html for {app}"
+            );
+            assert!(
+                read_system_asset(&format!("/sys/apps/{app}/assets/icon.svg")).is_some(),
+                "missing assets/icon.svg for {app}"
+            );
+            let prefix = format!("/apps/{app}/");
+            assert!(
+                system_assets()
+                    .iter()
+                    .any(|(p, _)| p.starts_with(&prefix) && p.ends_with(".js")),
+                "missing compiled JS bundle for {app}"
+            );
+            assert!(
+                system_assets()
+                    .iter()
+                    .any(|(p, _)| p.starts_with(&prefix) && p.ends_with(".css")),
+                "missing compiled CSS bundle for {app}"
+            );
+        }
     }
 }
