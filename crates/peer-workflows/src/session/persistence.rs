@@ -1,0 +1,505 @@
+use protocol_crypto::EntropySource;
+use protocol_types::local::{LocalRecordPurpose, RecordRevision};
+use protocol_types::seal::HistorySealIndex;
+use protocol_types::{AccessDomainId, DomainControlId, FactId, ResourceKind};
+use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
+use replica_kernel::repository::{RecordWrite, Repository, RepositoryError};
+use replica_kernel::{ControlTransition, Kernel, PreparedAdmission};
+
+use super::{ControlGuardStage, DeferredWrite, PendingTransition, ResourceSession};
+use crate::IntentError;
+use crate::journal::{
+    FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
+};
+use crate::operation::FileOperation;
+use crate::snapshot::{
+    KernelReplayEntry, SESSION_SNAPSHOT_INTERVAL, SNAPSHOT_LOCATOR, SessionSnapshotRef,
+};
+use crate::store::GuardedCommitError;
+
+impl<R: Repository> ResourceSession<R> {
+    /// Acknowledges only after evidence, its exact frontier and recomputable
+    /// invalidation counters commit together. This is not a file-save receipt.
+    pub fn apply_control(
+        &mut self,
+        transition: ControlTransition,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.apply_control_with_result(transition, false, entropy)
+    }
+
+    pub(crate) fn apply_issued_control(
+        &mut self,
+        transition: ControlTransition,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.apply_control_with_result(transition, true, entropy)
+    }
+
+    fn apply_control_with_result(
+        &mut self,
+        transition: ControlTransition,
+        management_result: bool,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.apply_control_with_guard(transition, management_result, entropy, &mut |_, _| Ok(()))
+    }
+
+    pub(crate) fn apply_control_with_guard(
+        &mut self,
+        transition: ControlTransition,
+        management_result: bool,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel, ControlGuardStage) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        guard(&self.kernel, ControlGuardStage::Before)?;
+        let protection_user = match &transition {
+            ControlTransition::InitializeUser { expected_user, .. } => Some(*expected_user),
+            ControlTransition::ObserveUser(record) => Some(record.host.subject.user),
+            ControlTransition::RecoverUser(recovery) => Some(recovery.user),
+            _ => None,
+        };
+        if let Err(error) = crate::facts::apply_control_with_guard(
+            &mut self.kernel,
+            &self.store,
+            &transition,
+            &mut |kernel| guard(kernel, ControlGuardStage::Before),
+        ) {
+            self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
+                != self.frontier.checkpoint;
+            if self.blocked
+                && let Some(user) = protection_user
+            {
+                self.protection_changes.changed(user);
+            }
+            return Err(error);
+        }
+        if let Err(error) = guard(&self.kernel, ControlGuardStage::Applied) {
+            self.blocked = SessionCheckpoint::of(&self.kernel, self.frontier.checkpoint.retention)
+                != self.frontier.checkpoint;
+            return Err(error);
+        }
+        let result = self.persist_event_with_guard(
+            SessionEvent::Control(transition),
+            Vec::new(),
+            management_result.then_some(DeferredWrite::ManagementResult),
+            entropy,
+            &mut |kernel| guard(kernel, ControlGuardStage::Persist),
+        );
+        if let Some(user) = protection_user {
+            self.protection_changes.changed(user);
+        }
+        result
+    }
+
+    pub(super) fn persist_event(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.persist_event_with_deferred(event, writes, None, entropy)?;
+        if !self.locked
+            && !self.blocked
+            && self.pending.is_none()
+            && self
+                .frontier
+                .count
+                .saturating_sub(self.last_snapshot_sequence)
+                >= SESSION_SNAPSHOT_INTERVAL
+        {
+            self.compact_snapshot(entropy)?;
+        }
+        Ok(())
+    }
+
+    /// Encrypt and persist a compacted snapshot of the current session state at
+    /// `self.frontier.count`, enabling fast recovery without replaying earlier
+    /// ephemeral journal entries. Returns `Ok(true)` if a new snapshot was written.
+    pub fn compact_snapshot(
+        &mut self,
+        entropy: &mut impl EntropySource,
+    ) -> Result<bool, IntentError> {
+        self.check_ready()?;
+        if self.locked {
+            return Err(replica_kernel::RuleError::Locked.into());
+        }
+        if self.blocked
+            || self.pending.is_some()
+            || self.frontier.count == 0
+            || self.frontier.count <= self.last_snapshot_sequence
+        {
+            return Ok(false);
+        }
+        let Some(tail) = self.frontier.tail else {
+            return Err(IntentError::InvalidSessionState);
+        };
+        let (retention_objects, retention_roots, retention_deleting) =
+            self.retention.snapshot_state();
+        let snapshot = SessionSnapshotRef {
+            sequence: self.frontier.count,
+            tail,
+            checkpoint: &self.frontier.checkpoint,
+            retention_events: self.retention_events,
+            effects: &self.effects,
+            kernel_replay: &self.kernel_replay,
+            retention_objects,
+            retention_roots,
+            retention_deleting,
+            work: &self.work,
+            user_setup: &self.user_setup,
+            control_work: &self.control_work,
+            protection: &self.protection,
+            custody: &self.custody,
+            outbox: &self.outbox,
+            pairing: &self.pairing,
+            invitations: &self.invitations,
+            seal_cache: &self.seal_cache,
+            key_shards: &self.key_shards,
+        };
+        let key = self
+            .store
+            .record_key(LocalRecordPurpose::SessionSnapshot, SNAPSHOT_LOCATOR)?;
+        let write = self.store.prepare_write(
+            key,
+            LocalRecordPurpose::SessionSnapshot,
+            self.snapshot_revision,
+            &snapshot,
+            entropy,
+        )?;
+        let next_revision = write.revision()?;
+        if let Err(error) = self.store.commit(vec![write]) {
+            self.blocked = true;
+            return Err(error);
+        }
+        self.last_snapshot_sequence = self.frontier.count;
+        self.snapshot_revision = Some(next_revision);
+        Ok(true)
+    }
+
+    pub(crate) fn persist_file_candidate(
+        &mut self,
+        key: protocol_types::LocalRecordId,
+        revision: RecordRevision,
+        operation: FileOperation,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.check_ready()?;
+        let fact = operation
+            .candidate
+            .as_ref()
+            .ok_or(IntentError::UnpreparedOperation)?
+            .clone();
+        self.persist_event_with_deferred(
+            SessionEvent::PrepareFileCandidate(fact),
+            Vec::new(),
+            Some(DeferredWrite::FileCandidate {
+                key,
+                revision,
+                operation: Box::new(operation),
+            }),
+            entropy,
+        )
+    }
+
+    pub(super) fn persist_event_with_deferred(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        deferred: Option<DeferredWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.persist_event_with_guard(event, writes, deferred, entropy, &mut |_| Ok(()))
+    }
+
+    pub(super) fn persist_event_with_guard(
+        &mut self,
+        event: SessionEvent,
+        writes: Vec<RecordWrite>,
+        deferred: Option<DeferredWrite>,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
+        // Resource-only commits reuse the already verified control digest;
+        // they neither scan nor serialize unrelated users and domains.
+        let retention = self
+            .frontier
+            .checkpoint
+            .retention
+            .checked_add(u64::from(event.has_retention_effect()))
+            .ok_or(RepositoryError::CounterExhausted)?;
+        let checkpoint = match &event {
+            SessionEvent::Control(_) => SessionCheckpoint::of(&self.kernel, retention),
+            _ => SessionCheckpoint {
+                control: self.frontier.checkpoint.control,
+                facts: self.kernel.retained_fact_count(),
+                retention,
+            },
+        };
+        if checkpoint == self.frontier.checkpoint
+            && writes.is_empty()
+            && deferred.is_none()
+            && !matches!(
+                event,
+                SessionEvent::UserSetup(_)
+                    | SessionEvent::PrepareDomainControl(_)
+                    | SessionEvent::FileFetch(_)
+                    | SessionEvent::RecoveryTarget(_)
+                    | SessionEvent::FileProtection(_)
+                    | SessionEvent::Custody(_)
+                    | SessionEvent::ManagementOutbox(_)
+                    | SessionEvent::Pairing(_)
+                    | SessionEvent::Invitation(_)
+                    | SessionEvent::CacheResourceSealProof(_)
+                    | SessionEvent::InstallKeyShard { .. }
+            )
+        {
+            return Ok(());
+        }
+        if matches!(event, SessionEvent::Control(_)) {
+            self.recovery_request = None;
+        }
+        self.pending = Some(PendingTransition {
+            event,
+            checkpoint,
+            writes,
+            deferred,
+            replay_if_absent: true,
+        });
+        self.blocked = true;
+        self.persist_pending_with_guard(entropy, guard)
+    }
+
+    pub fn finish_domain(
+        &mut self,
+        domain: AccessDomainId,
+        control: DomainControlId,
+        additions: &HistorySealIndex,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        let transition = self
+            .kernel()?
+            .plan_domain_completion(domain, control, additions)?;
+        self.apply_control(transition, entropy)
+    }
+
+    pub(super) fn persist_pending(
+        &mut self,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(), IntentError> {
+        self.persist_pending_with_guard(entropy, &mut |_| Ok(()))
+    }
+
+    fn persist_pending_with_guard(
+        &mut self,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<(), IntentError> {
+        macro_rules! check_before_commit {
+            () => {
+                if let Err(error) = guard(&self.kernel) {
+                    self.pending = None;
+                    return Err(error);
+                }
+            };
+        }
+        check_before_commit!();
+        let pending = self
+            .pending
+            .as_mut()
+            .ok_or(IntentError::InvalidSessionState)?;
+        if let Some(deferred) = &pending.deferred {
+            // Retain issued originals even if their first encryption fails.
+            // Once sealed, reconcile the exact write without regenerating it.
+            let write = match deferred {
+                DeferredWrite::ManagementResult => {
+                    let SessionEvent::Control(transition) = &pending.event else {
+                        return Err(IntentError::InvalidManagementResult);
+                    };
+                    crate::management::prepare_result_write(&self.store, transition, entropy)?
+                }
+                DeferredWrite::FileCandidate {
+                    key,
+                    revision,
+                    operation,
+                } => self.store.prepare_write(
+                    *key,
+                    LocalRecordPurpose::FileOperation,
+                    Some(*revision),
+                    operation.as_ref(),
+                    entropy,
+                )?,
+            };
+            pending.writes.push(write);
+            pending.deferred = None;
+        }
+        let pending = self
+            .pending
+            .as_ref()
+            .ok_or(IntentError::InvalidSessionState)?;
+        let entry = SessionEntry::new(self.frontier.tail, pending.event.clone(), &pending.writes)?;
+        let count = self
+            .frontier
+            .count
+            .checked_add(1)
+            .ok_or(RepositoryError::CounterExhausted)?;
+        let entry_id = entry.id();
+        let frontier = SessionFrontier {
+            count,
+            tail: Some(entry_id),
+            checkpoint: pending.checkpoint.clone(),
+        };
+        let revision = RecordRevision::from_u64(count).ok_or(IntentError::InvalidSessionState)?;
+        let entry_key = self
+            .store
+            .record_key(LocalRecordPurpose::SessionEntry, &count.to_be_bytes())?;
+        let frontier_key = self
+            .store
+            .record_key(LocalRecordPurpose::SessionFrontier, FRONTIER_LOCATOR)?;
+        check_before_commit!();
+        let entry_write = self.store.prepare_write(
+            entry_key,
+            LocalRecordPurpose::SessionEntry,
+            None,
+            &entry,
+            entropy,
+        );
+        check_before_commit!();
+        let entry_write = entry_write?;
+        let frontier_write = self.store.prepare_write(
+            frontier_key,
+            LocalRecordPurpose::SessionFrontier,
+            Some(revision),
+            &frontier,
+            entropy,
+        );
+        check_before_commit!();
+        let mut writes = vec![entry_write, frontier_write?];
+        writes.extend(pending.writes.clone());
+        check_before_commit!();
+        match self
+            .store
+            .commit_with_guard(writes, &mut || guard(&self.kernel))
+        {
+            Ok(()) => {}
+            Err(GuardedCommitError::Before(error)) => {
+                self.pending = None;
+                return Err(error);
+            }
+            Err(GuardedCommitError::Attempted { error, invalidated }) => {
+                if invalidated {
+                    self.pending
+                        .as_mut()
+                        .ok_or(IntentError::InvalidSessionState)?
+                        .replay_if_absent = false;
+                }
+                return Err(error);
+            }
+        }
+        self.user_setup
+            .observe_local_initialization(&entry, &self.store)?;
+        self.control_evidence.observe(count, entry_id, &entry.event);
+        if let Some(replay_entry) =
+            KernelReplayEntry::from_session_event(count, entry_id, &entry.event)
+        {
+            self.kernel_replay.push(replay_entry);
+        }
+        self.effects.extend(entry.effects);
+        self.retention_events = frontier.checkpoint.retention;
+        self.frontier = frontier;
+        self.pending = None;
+        self.blocked = false;
+        Ok(())
+    }
+
+    /// Durably retain validated metadata, including closed-phase candidates.
+    /// Neither retention nor its receipt grants current service qualification.
+    pub fn retain_history_candidate(
+        &mut self,
+        fact: &SignedResourceFact,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        self.check_ready()?;
+        let opened = crate::facts::open_original(&self.kernel, &self.store, fact)?;
+        self.retain_opened_history_candidate(&opened, entropy)
+    }
+
+    pub(super) fn retain_opened_history_candidate(
+        &mut self,
+        fact: &OpenedResourceFact,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        self.retain_opened_history_candidate_with_guard(fact, entropy, &mut |_| Ok(()))
+    }
+
+    pub(super) fn retain_opened_history_candidate_with_guard(
+        &mut self,
+        fact: &OpenedResourceFact,
+        entropy: &mut impl EntropySource,
+        guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+    ) -> Result<FactId, IntentError> {
+        guard(&self.kernel)?;
+        let id = self.kernel.retain_history_candidate(fact)?;
+        self.persist_event_with_guard(
+            SessionEvent::RetainHistory(fact.original().clone()),
+            Vec::new(),
+            None,
+            entropy,
+            guard,
+        )?;
+        Ok(id)
+    }
+
+    /// Publishes metadata only after its durable transaction. Body and recovery
+    /// closure availability are separate; this is never a file-save receipt.
+    pub fn commit_admission(
+        &mut self,
+        prepared: PreparedAdmission,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        self.commit_admission_with_writes(prepared, Vec::new(), entropy)
+    }
+
+    pub(crate) fn commit_admission_with_writes(
+        &mut self,
+        prepared: PreparedAdmission,
+        writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, IntentError> {
+        self.check_ready()?;
+        self.kernel.check_prepared_admission(&prepared)?;
+        let fact = prepared.fact().clone();
+        // A runtime view may have been prepared outside this installation.
+        // Persisting its original must remain replayable without that caller's
+        // external secret, so require the original confirmed local material.
+        drop(crate::facts::load_fact_secret(
+            &self.kernel,
+            &self.store,
+            &fact.original().encrypted.header.context,
+        )?);
+        let facts = self.kernel.retained_fact_count();
+        let generation = self.retention.generation();
+        let id = self.kernel.commit_admission(prepared)?;
+        self.blocked = true;
+        SessionEvent::protect_original(&fact, &mut self.retention)?;
+        if facts == self.kernel.retained_fact_count()
+            && generation == self.retention.generation()
+            && writes.is_empty()
+        {
+            self.blocked = false;
+            return Ok(id);
+        }
+        let is_file = fact.original().encrypted.header.context.kind == ResourceKind::File;
+        let result = self.persist_event(
+            SessionEvent::Admit(fact.original().clone()),
+            writes,
+            entropy,
+        );
+        if is_file {
+            self.protection_changes.changed_all();
+        }
+        result?;
+        Ok(id)
+    }
+}
