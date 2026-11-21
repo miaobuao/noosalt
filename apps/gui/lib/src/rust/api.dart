@@ -3,21 +3,18 @@
 
 // ignore_for_file: invalid_use_of_internal_member, unused_import, unnecessary_import
 
-import 'api/dto.dart';
+import 'api/dto/accounts.dart';
+import 'api/dto/common.dart';
+import 'api/dto/runtime.dart';
+import 'api/dto/shell.dart';
+import 'api/dto/space.dart';
+import 'api/dto/vfs.dart';
 import 'frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-Future<ParsedSpacePathDto> validateSpacePath({required String raw}) =>
-    GuiBridgeLib.instance.api.crateApiValidateSpacePath(raw: raw);
-
 Future<BundlePreviewDto> inspectPairingBundle({required String bundleHex}) =>
     GuiBridgeLib.instance.api.crateApiInspectPairingBundle(
-      bundleHex: bundleHex,
-    );
-
-Future<BundlePreviewDto> inspectInvitationBundle({required String bundleHex}) =>
-    GuiBridgeLib.instance.api.crateApiInspectInvitationBundle(
       bundleHex: bundleHex,
     );
 
@@ -96,21 +93,6 @@ Future<ManagementActionResultDto> retireDevice({
   deviceHex: deviceHex,
 );
 
-Future<BigInt> openNode({
-  required String dataDir,
-  String? keyFile,
-  String? bindAddr,
-  required bool noRelay,
-}) => GuiBridgeLib.instance.api.crateApiOpenNode(
-  dataDir: dataDir,
-  keyFile: keyFile,
-  bindAddr: bindAddr,
-  noRelay: noRelay,
-);
-
-Future<void> closeNode({required BigInt nodeId}) =>
-    GuiBridgeLib.instance.api.crateApiCloseNode(nodeId: nodeId);
-
 Future<NodeStatusDto> nodeStatus({required BigInt nodeId}) =>
     GuiBridgeLib.instance.api.crateApiNodeStatus(nodeId: nodeId);
 
@@ -140,108 +122,6 @@ Future<SpaceSummaryDto> clearSpaceIcon({
 }) => GuiBridgeLib.instance.api.crateApiClearSpaceIcon(
   nodeId: nodeId,
   spaceHex: spaceHex,
-);
-
-Future<List<MemberDto>> domainMembers({
-  required BigInt nodeId,
-  required String domainHex,
-}) => GuiBridgeLib.instance.api.crateApiDomainMembers(
-  nodeId: nodeId,
-  domainHex: domainHex,
-);
-
-Future<List<DirectoryEntryDto>> listDirectoryByRef({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-}) => GuiBridgeLib.instance.api.crateApiListDirectoryByRef(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-);
-
-Future<DirectoryEntryDto> createDirectoryIn({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-  required String name,
-}) => GuiBridgeLib.instance.api.crateApiCreateDirectoryIn(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-  name: name,
-);
-
-Future<void> renameEntryIn({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-  required String entryHex,
-  required String newName,
-}) => GuiBridgeLib.instance.api.crateApiRenameEntryIn(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-  entryHex: entryHex,
-  newName: newName,
-);
-
-Future<void> removeEntryIn({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-  required String entryHex,
-}) => GuiBridgeLib.instance.api.crateApiRemoveEntryIn(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-  entryHex: entryHex,
-);
-
-Future<FileSavedDto> writeFileIn({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-  required String name,
-  required List<int> data,
-}) => GuiBridgeLib.instance.api.crateApiWriteFileIn(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-  name: name,
-  data: data,
-);
-
-Future<FileSavedDto> saveFileBytes({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-  required List<int> data,
-}) => GuiBridgeLib.instance.api.crateApiSaveFileBytes(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-  data: data,
-);
-
-Future<FileContentDto> readFileBytes({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-}) => GuiBridgeLib.instance.api.crateApiReadFileBytes(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
-);
-
-Future<List<FileVersionDto>> fileHistory({
-  required BigInt nodeId,
-  required String domainHex,
-  required String resourceHex,
-}) => GuiBridgeLib.instance.api.crateApiFileHistory(
-  nodeId: nodeId,
-  domainHex: domainHex,
-  resourceHex: resourceHex,
 );
 
 Future<PairingOfferDto> createPairingOffer({required BigInt nodeId}) =>
@@ -288,22 +168,6 @@ Future<void> dismissPairing({
   ceremonyHex: ceremonyHex,
 );
 
-Future<InvitationCreatedDto> createSpaceInvitation({
-  required BigInt nodeId,
-  required String spaceHex,
-  required MemberRoleDto role,
-  String? expectedUserHex,
-  int? maxUses,
-  BigInt? expiresAtUnixSecs,
-}) => GuiBridgeLib.instance.api.crateApiCreateSpaceInvitation(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-  role: role,
-  expectedUserHex: expectedUserHex,
-  maxUses: maxUses,
-  expiresAtUnixSecs: expiresAtUnixSecs,
-);
-
 Future<InvitationClaimedDto> claimInvitation({
   required BigInt nodeId,
   required String bundleHex,
@@ -328,24 +192,6 @@ Future<List<DomainSyncProgressDto>> listDomainSyncProgress({
   required BigInt nodeId,
 }) => GuiBridgeLib.instance.api.crateApiListDomainSyncProgress(nodeId: nodeId);
 
-Future<List<SpaceGrantDto>> listSpaceGrants({
-  required BigInt nodeId,
-  required String spaceHex,
-}) => GuiBridgeLib.instance.api.crateApiListSpaceGrants(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-);
-
-Future<ManagementActionResultDto> revokeSpaceGrant({
-  required BigInt nodeId,
-  required String spaceHex,
-  required String grantIdHex,
-}) => GuiBridgeLib.instance.api.crateApiRevokeSpaceGrant(
-  nodeId: nodeId,
-  spaceHex: spaceHex,
-  grantIdHex: grantIdHex,
-);
-
 Future<void> triggerSync({required BigInt nodeId}) =>
     GuiBridgeLib.instance.api.crateApiTriggerSync(nodeId: nodeId);
 
@@ -359,9 +205,6 @@ Stream<WatchBatchDto> watchEvents({
   nodeId: nodeId,
   cursor: cursor,
 );
-
-Future<LockStateDto> lockNode({required BigInt nodeId}) =>
-    GuiBridgeLib.instance.api.crateApiLockNode(nodeId: nodeId);
 
 Future<Uint8List> readSysAsset({required String path}) =>
     GuiBridgeLib.instance.api.crateApiReadSysAsset(path: path);

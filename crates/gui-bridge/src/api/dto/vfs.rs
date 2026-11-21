@@ -1,0 +1,176 @@
+use client_core::model;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileVersionDto {
+    pub version_hex: String,
+    pub author_user_hex: String,
+    pub author_device_hex: String,
+    pub total_length: u64,
+    pub parent_count: u64,
+}
+
+impl From<model::FileVersionInfo> for FileVersionDto {
+    fn from(v: model::FileVersionInfo) -> Self {
+        Self {
+            version_hex: v.version_hex,
+            author_user_hex: v.author_user_hex,
+            author_device_hex: v.author_device_hex,
+            total_length: v.total_length,
+            parent_count: v.parent_count,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsNodeKindDto {
+    File,
+    Directory,
+    CrdtDoc,
+}
+
+impl From<model::VfsNodeKind> for VfsNodeKindDto {
+    fn from(v: model::VfsNodeKind) -> Self {
+        match v {
+            model::VfsNodeKind::File => Self::File,
+            model::VfsNodeKind::Directory => Self::Directory,
+            model::VfsNodeKind::CrdtDoc => Self::CrdtDoc,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsStatDto {
+    pub path: String,
+    pub kind: VfsNodeKindDto,
+    pub size: u64,
+    pub readonly: bool,
+    pub version_hex: Option<String>,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+impl From<model::VfsStatInfo> for VfsStatDto {
+    fn from(v: model::VfsStatInfo) -> Self {
+        Self {
+            path: v.path,
+            kind: v.kind.into(),
+            size: v.size,
+            readonly: v.readonly,
+            version_hex: v.version_hex,
+            resource_hex: v.resource_hex,
+            entry_hex: v.entry_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsDirEntryDto {
+    pub name: String,
+    pub kind: VfsNodeKindDto,
+    pub size: u64,
+    pub readonly: bool,
+    pub resource_hex: Option<String>,
+    pub entry_hex: Option<String>,
+}
+
+impl From<model::VfsDirEntryInfo> for VfsDirEntryDto {
+    fn from(v: model::VfsDirEntryInfo) -> Self {
+        Self {
+            name: v.name,
+            kind: v.kind.into(),
+            size: v.size,
+            readonly: v.readonly,
+            resource_hex: v.resource_hex,
+            entry_hex: v.entry_hex,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsMountDto {
+    pub mount_point: String,
+    pub readonly: bool,
+    pub source: String,
+}
+
+impl From<model::VfsMountInfo> for VfsMountDto {
+    fn from(v: model::VfsMountInfo) -> Self {
+        Self {
+            mount_point: v.mount_point,
+            readonly: v.readonly,
+            source: v.source,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsReadChunkDto {
+    pub data: Vec<u8>,
+    pub total_size: u64,
+    pub eof: bool,
+}
+
+impl From<model::VfsReadChunkInfo> for VfsReadChunkDto {
+    fn from(v: model::VfsReadChunkInfo) -> Self {
+        Self {
+            data: v.data,
+            total_size: v.total_size,
+            eof: v.eof,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsFileTipDto {
+    pub version_hex: String,
+    pub size: u64,
+}
+
+impl From<model::VfsFileTipInfo> for VfsFileTipDto {
+    fn from(v: model::VfsFileTipInfo) -> Self {
+        Self {
+            version_hex: v.version_hex,
+            size: v.size,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtDocStateDto {
+    pub text: String,
+    pub map_json: String,
+    pub list_json: String,
+    pub frontiers: Vec<String>,
+    pub tips: Vec<String>,
+    pub op_count: u64,
+}
+
+impl From<model::CrdtDocStateInfo> for CrdtDocStateDto {
+    fn from(v: model::CrdtDocStateInfo) -> Self {
+        Self {
+            text: v.text,
+            map_json: v.map_json,
+            list_json: v.list_json,
+            frontiers: v.frontiers,
+            tips: v.tips,
+            op_count: v.op_count,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CrdtShallowExportDto {
+    pub dest_path: String,
+    pub byte_len: u64,
+    pub state: CrdtDocStateDto,
+}
+
+impl From<model::CrdtShallowExportInfo> for CrdtShallowExportDto {
+    fn from(v: model::CrdtShallowExportInfo) -> Self {
+        Self {
+            dest_path: v.dest_path,
+            byte_len: v.byte_len,
+            state: v.state.into(),
+        }
+    }
+}

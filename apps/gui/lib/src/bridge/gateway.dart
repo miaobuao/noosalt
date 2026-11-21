@@ -52,15 +52,6 @@ abstract interface class ClientGateway {
     required String deviceHex,
   });
 
-  Future<BigInt> openNode({
-    required String dataDir,
-    String? keyFile,
-    String? bindAddr,
-    required bool noRelay,
-  });
-
-  Future<void> closeNode({required BigInt nodeId});
-
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId});
 
   Future<List<SpaceSummaryDto>> listSpaces({required BigInt nodeId});
@@ -80,66 +71,6 @@ abstract interface class ClientGateway {
   Future<SpaceSummaryDto> clearSpaceIcon({
     required BigInt nodeId,
     required String spaceHex,
-  });
-
-  Future<List<MemberDto>> domainMembers({
-    required BigInt nodeId,
-    required String domainHex,
-  });
-
-  Future<List<DirectoryEntryDto>> listDirectoryByRef({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-  });
-
-  Future<DirectoryEntryDto> createDirectoryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String name,
-  });
-
-  Future<void> renameEntryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String entryHex,
-    required String newName,
-  });
-
-  Future<void> removeEntryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String entryHex,
-  });
-
-  Future<FileSavedDto> writeFileIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String name,
-    required List<int> data,
-  });
-
-  Future<FileSavedDto> saveFileBytes({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required List<int> data,
-  });
-
-  Future<FileContentDto> readFileBytes({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-  });
-
-  Future<List<FileVersionDto>> fileHistory({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
   });
 
   Future<PairingOfferDto> createPairingOffer({required BigInt nodeId});
@@ -170,15 +101,6 @@ abstract interface class ClientGateway {
     required String ceremonyHex,
   });
 
-  Future<InvitationCreatedDto> createSpaceInvitation({
-    required BigInt nodeId,
-    required String spaceHex,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
-    BigInt? expiresAtUnixSecs,
-  });
-
   Future<InvitationClaimedDto> claimInvitation({
     required BigInt nodeId,
     required String bundleHex,
@@ -197,17 +119,6 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
   });
 
-  Future<List<SpaceGrantDto>> listSpaceGrants({
-    required BigInt nodeId,
-    required String spaceHex,
-  });
-
-  Future<ManagementActionResultDto> revokeSpaceGrant({
-    required BigInt nodeId,
-    required String spaceHex,
-    required String grantIdHex,
-  });
-
   Future<void> triggerSync({required BigInt nodeId});
 
   Future<BigInt> latestCursor({required BigInt nodeId});
@@ -216,8 +127,6 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt cursor,
   });
-
-  Future<LockStateDto> lockNode({required BigInt nodeId});
 
   Future<Uint8List> readSysAsset({required String path});
 
@@ -654,24 +563,6 @@ class FrbClientGateway implements ClientGateway {
   }) => frb.retireDevice(nodeId: nodeId, deviceHex: deviceHex);
 
   @override
-  Future<BigInt> openNode({
-    required String dataDir,
-    String? keyFile,
-    String? bindAddr,
-    required bool noRelay,
-  }) =>
-      frb.openNode(
-        dataDir: dataDir,
-        keyFile: keyFile,
-        bindAddr: bindAddr,
-        noRelay: noRelay,
-      );
-
-  @override
-  Future<void> closeNode({required BigInt nodeId}) =>
-      frb.closeNode(nodeId: nodeId);
-
-  @override
   Future<NodeStatusDto> nodeStatus({required BigInt nodeId}) =>
       frb.nodeStatus(nodeId: nodeId);
 
@@ -704,123 +595,6 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required String spaceHex,
   }) => frb.clearSpaceIcon(nodeId: nodeId, spaceHex: spaceHex);
-
-  @override
-  Future<List<MemberDto>> domainMembers({
-    required BigInt nodeId,
-    required String domainHex,
-  }) =>
-      frb.domainMembers(nodeId: nodeId, domainHex: domainHex);
-
-  @override
-  Future<List<DirectoryEntryDto>> listDirectoryByRef({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-  }) =>
-      frb.listDirectoryByRef(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-      );
-
-  @override
-  Future<DirectoryEntryDto> createDirectoryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String name,
-  }) =>
-      frb.createDirectoryIn(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        name: name,
-      );
-
-  @override
-  Future<void> renameEntryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String entryHex,
-    required String newName,
-  }) =>
-      frb.renameEntryIn(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        entryHex: entryHex,
-        newName: newName,
-      );
-
-  @override
-  Future<void> removeEntryIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String entryHex,
-  }) =>
-      frb.removeEntryIn(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        entryHex: entryHex,
-      );
-
-  @override
-  Future<FileSavedDto> writeFileIn({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required String name,
-    required List<int> data,
-  }) =>
-      frb.writeFileIn(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        name: name,
-        data: data,
-      );
-
-  @override
-  Future<FileSavedDto> saveFileBytes({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-    required List<int> data,
-  }) =>
-      frb.saveFileBytes(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-        data: data,
-      );
-
-  @override
-  Future<FileContentDto> readFileBytes({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-  }) =>
-      frb.readFileBytes(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-      );
-
-  @override
-  Future<List<FileVersionDto>> fileHistory({
-    required BigInt nodeId,
-    required String domainHex,
-    required String resourceHex,
-  }) =>
-      frb.fileHistory(
-        nodeId: nodeId,
-        domainHex: domainHex,
-        resourceHex: resourceHex,
-      );
 
   @override
   Future<PairingOfferDto> createPairingOffer({required BigInt nodeId}) =>
@@ -867,24 +641,6 @@ class FrbClientGateway implements ClientGateway {
       frb.dismissPairing(nodeId: nodeId, ceremonyHex: ceremonyHex);
 
   @override
-  Future<InvitationCreatedDto> createSpaceInvitation({
-    required BigInt nodeId,
-    required String spaceHex,
-    required MemberRoleDto role,
-    String? expectedUserHex,
-    int? maxUses,
-    BigInt? expiresAtUnixSecs,
-  }) =>
-      frb.createSpaceInvitation(
-        nodeId: nodeId,
-        spaceHex: spaceHex,
-        role: role,
-        expectedUserHex: expectedUserHex,
-        maxUses: maxUses,
-        expiresAtUnixSecs: expiresAtUnixSecs,
-      );
-
-  @override
   Future<InvitationClaimedDto> claimInvitation({
     required BigInt nodeId,
     required String bundleHex,
@@ -914,25 +670,6 @@ class FrbClientGateway implements ClientGateway {
       frb.listDomainSyncProgress(nodeId: nodeId);
 
   @override
-  Future<List<SpaceGrantDto>> listSpaceGrants({
-    required BigInt nodeId,
-    required String spaceHex,
-  }) =>
-      frb.listSpaceGrants(nodeId: nodeId, spaceHex: spaceHex);
-
-  @override
-  Future<ManagementActionResultDto> revokeSpaceGrant({
-    required BigInt nodeId,
-    required String spaceHex,
-    required String grantIdHex,
-  }) =>
-      frb.revokeSpaceGrant(
-        nodeId: nodeId,
-        spaceHex: spaceHex,
-        grantIdHex: grantIdHex,
-      );
-
-  @override
   Future<void> triggerSync({required BigInt nodeId}) =>
       frb.triggerSync(nodeId: nodeId);
 
@@ -946,10 +683,6 @@ class FrbClientGateway implements ClientGateway {
     required BigInt cursor,
   }) =>
       frb.watchEvents(nodeId: nodeId, cursor: cursor);
-
-  @override
-  Future<LockStateDto> lockNode({required BigInt nodeId}) =>
-      frb.lockNode(nodeId: nodeId);
 
   @override
   Future<Uint8List> readSysAsset({required String path}) =>

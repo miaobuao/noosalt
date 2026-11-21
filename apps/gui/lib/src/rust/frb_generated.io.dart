@@ -4,7 +4,12 @@
 // ignore_for_file: unused_import, unused_element, unnecessary_import, duplicate_ignore, invalid_use_of_internal_member, annotate_overrides, non_constant_identifier_names, curly_braces_in_flow_control_structures, prefer_const_literals_to_create_immutables, unused_field
 
 import 'api.dart';
-import 'api/dto.dart';
+import 'api/dto/accounts.dart';
+import 'api/dto/common.dart';
+import 'api/dto/runtime.dart';
+import 'api/dto/shell.dart';
+import 'api/dto/space.dart';
+import 'api/dto/vfs.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -135,9 +140,6 @@ abstract class GuiBridgeLibApiImplPlatform
   DeviceInfoDto dco_decode_device_info_dto(dynamic raw);
 
   @protected
-  DirectoryEntryDto dco_decode_directory_entry_dto(dynamic raw);
-
-  @protected
   DomainSyncPhaseDto dco_decode_domain_sync_phase_dto(dynamic raw);
 
   @protected
@@ -150,16 +152,7 @@ abstract class GuiBridgeLibApiImplPlatform
   EnrolleePairingPhaseDto dco_decode_enrollee_pairing_phase_dto(dynamic raw);
 
   @protected
-  EntryKindDto dco_decode_entry_kind_dto(dynamic raw);
-
-  @protected
-  FileContentDto dco_decode_file_content_dto(dynamic raw);
-
-  @protected
   FileHandlerDto dco_decode_file_handler_dto(dynamic raw);
-
-  @protected
-  FileSavedDto dco_decode_file_saved_dto(dynamic raw);
 
   @protected
   FileVersionDto dco_decode_file_version_dto(dynamic raw);
@@ -205,9 +198,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<DeviceInfoDto> dco_decode_list_device_info_dto(dynamic raw);
-
-  @protected
-  List<DirectoryEntryDto> dco_decode_list_directory_entry_dto(dynamic raw);
 
   @protected
   List<DomainSyncProgressDto> dco_decode_list_domain_sync_progress_dto(
@@ -369,9 +359,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PairingOfferDto dco_decode_pairing_offer_dto(dynamic raw);
-
-  @protected
-  ParsedSpacePathDto dco_decode_parsed_space_path_dto(dynamic raw);
 
   @protected
   PendingInvitationDto dco_decode_pending_invitation_dto(dynamic raw);
@@ -609,11 +596,6 @@ abstract class GuiBridgeLibApiImplPlatform
   DeviceInfoDto sse_decode_device_info_dto(SseDeserializer deserializer);
 
   @protected
-  DirectoryEntryDto sse_decode_directory_entry_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
   DomainSyncPhaseDto sse_decode_domain_sync_phase_dto(
     SseDeserializer deserializer,
   );
@@ -634,16 +616,7 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  EntryKindDto sse_decode_entry_kind_dto(SseDeserializer deserializer);
-
-  @protected
-  FileContentDto sse_decode_file_content_dto(SseDeserializer deserializer);
-
-  @protected
   FileHandlerDto sse_decode_file_handler_dto(SseDeserializer deserializer);
-
-  @protected
-  FileSavedDto sse_decode_file_saved_dto(SseDeserializer deserializer);
 
   @protected
   FileVersionDto sse_decode_file_version_dto(SseDeserializer deserializer);
@@ -707,11 +680,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   List<DeviceInfoDto> sse_decode_list_device_info_dto(
-    SseDeserializer deserializer,
-  );
-
-  @protected
-  List<DirectoryEntryDto> sse_decode_list_directory_entry_dto(
     SseDeserializer deserializer,
   );
 
@@ -915,11 +883,6 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   PairingOfferDto sse_decode_pairing_offer_dto(SseDeserializer deserializer);
-
-  @protected
-  ParsedSpacePathDto sse_decode_parsed_space_path_dto(
-    SseDeserializer deserializer,
-  );
 
   @protected
   PendingInvitationDto sse_decode_pending_invitation_dto(
@@ -1219,12 +1182,6 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_device_info_dto(DeviceInfoDto self, SseSerializer serializer);
 
   @protected
-  void sse_encode_directory_entry_dto(
-    DirectoryEntryDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_domain_sync_phase_dto(
     DomainSyncPhaseDto self,
     SseSerializer serializer,
@@ -1249,22 +1206,10 @@ abstract class GuiBridgeLibApiImplPlatform
   );
 
   @protected
-  void sse_encode_entry_kind_dto(EntryKindDto self, SseSerializer serializer);
-
-  @protected
-  void sse_encode_file_content_dto(
-    FileContentDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
   void sse_encode_file_handler_dto(
     FileHandlerDto self,
     SseSerializer serializer,
   );
-
-  @protected
-  void sse_encode_file_saved_dto(FileSavedDto self, SseSerializer serializer);
 
   @protected
   void sse_encode_file_version_dto(
@@ -1344,12 +1289,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_list_device_info_dto(
     List<DeviceInfoDto> self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_list_directory_entry_dto(
-    List<DirectoryEntryDto> self,
     SseSerializer serializer,
   );
 
@@ -1599,12 +1538,6 @@ abstract class GuiBridgeLibApiImplPlatform
   @protected
   void sse_encode_pairing_offer_dto(
     PairingOfferDto self,
-    SseSerializer serializer,
-  );
-
-  @protected
-  void sse_encode_parsed_space_path_dto(
-    ParsedSpacePathDto self,
     SseSerializer serializer,
   );
 

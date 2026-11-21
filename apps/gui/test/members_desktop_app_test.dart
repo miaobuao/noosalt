@@ -127,17 +127,6 @@ class _RecordingClientGateway implements ClientGateway {
   );
 
   @override
-  Future<BigInt> openNode({
-    required String dataDir,
-    String? keyFile,
-    String? bindAddr,
-    required bool noRelay,
-  }) async => BigInt.one;
-
-  @override
-  Future<void> closeNode({required BigInt nodeId}) async {}
-
-  @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
     String? keyFile,
@@ -254,15 +243,15 @@ class _RecordingClientGateway implements ClientGateway {
   }) async => const [];
 
   @override
-  Future<List<SpaceGrantDto>> listSpaceGrants({
+  Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
   }) async => List<SpaceGrantDto>.of(grants);
 
   @override
-  Future<ManagementActionResultDto> revokeSpaceGrant({
+  Future<ManagementActionResultDto> membersRevokeGrant({
     required BigInt nodeId,
-    required String spaceHex,
+    required BigInt pid,
     required String grantIdHex,
   }) async {
     revokedGrantIds.add(grantIdHex);
@@ -290,23 +279,6 @@ class _RecordingClientGateway implements ClientGateway {
         .toList(growable: false);
     return const ManagementActionResultDto(executed: true);
   }
-
-  @override
-  Future<List<SpaceGrantDto>> membersListGrants({
-    required BigInt nodeId,
-    required BigInt pid,
-  }) async => List<SpaceGrantDto>.of(grants);
-
-  @override
-  Future<ManagementActionResultDto> membersRevokeGrant({
-    required BigInt nodeId,
-    required BigInt pid,
-    required String grantIdHex,
-  }) => revokeSpaceGrant(
-    nodeId: nodeId,
-    spaceHex: _space.spaceHex,
-    grantIdHex: grantIdHex,
-  );
 
   @override
   Future<List<ApproverPairingDto>> listPairings({

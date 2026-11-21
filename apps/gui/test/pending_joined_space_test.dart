@@ -23,17 +23,6 @@ class _FakeClientGateway implements ClientGateway {
   int listSpacesCount = 0;
 
   @override
-  Future<BigInt> openNode({
-    required String dataDir,
-    String? keyFile,
-    String? bindAddr,
-    required bool noRelay,
-  }) async => BigInt.one;
-
-  @override
-  Future<void> closeNode({required BigInt nodeId}) async {}
-
-  @override
   Future<AccountsWorkspaceDto> openAccountsWorkspace({
     required String rootDir,
     String? keyFile,
@@ -164,20 +153,6 @@ class _FakeClientGateway implements ClientGateway {
   }) async => List<DomainSyncProgressDto>.of(currentProgress);
 
   @override
-  Future<List<SpaceGrantDto>> listSpaceGrants({
-    required BigInt nodeId,
-    required String spaceHex,
-  }) async => const [];
-
-  @override
-  Future<ManagementActionResultDto> revokeSpaceGrant({
-    required BigInt nodeId,
-    required String spaceHex,
-    required String grantIdHex,
-  }) async =>
-      const ManagementActionResultDto(executed: true);
-
-  @override
   Future<List<SpaceGrantDto>> membersListGrants({
     required BigInt nodeId,
     required BigInt pid,
@@ -199,18 +174,6 @@ class _FakeClientGateway implements ClientGateway {
   @override
   Future<List<DeviceInfoDto>> listDevices({required BigInt nodeId}) async =>
       const [];
-
-  @override
-  Future<List<MemberDto>> domainMembers({
-    required BigInt nodeId,
-    required String domainHex,
-  }) async => const [
-    MemberDto(
-      userHex: 'user_1',
-      role: MemberRoleDto.editor,
-      isOwner: false,
-    ),
-  ];
 
   @override
   Future<InvitationClaimedDto> claimInvitation({

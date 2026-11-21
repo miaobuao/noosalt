@@ -78,22 +78,6 @@ mixin _WorkspaceControllerMembers on _WorkspaceControllerBase {
     });
   }
 
-  Future<List<SpaceGrantDto>> listSpaceGrants(String spaceHex) =>
-      gateway.listSpaceGrants(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
-      );
-
-  Future<ManagementActionResultDto> revokeSpaceGrant(
-    String spaceHex,
-    String grantIdHex,
-  ) =>
-      gateway.revokeSpaceGrant(
-        nodeId: _requireActiveNodeId(),
-        spaceHex: spaceHex,
-        grantIdHex: grantIdHex,
-      );
-
   Future<List<MemberDto>> membersList(
     BigInt pid, {
     BigInt? nodeId,

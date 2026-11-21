@@ -6,22 +6,8 @@ pub use dto::*;
 
 use crate::frb_generated::StreamSink;
 
-pub fn validate_space_path(raw: String) -> Result<ParsedSpacePathDto, ClientErrorDto> {
-    let parsed = client_core::parse_space_path(&raw)?;
-    Ok(ParsedSpacePathDto {
-        space_selector: parsed.space_selector,
-        segments: parsed.segments,
-    })
-}
-
 pub fn inspect_pairing_bundle(bundle_hex: String) -> Result<BundlePreviewDto, ClientErrorDto> {
     client_core::inspect_pairing_bundle(&bundle_hex)
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub fn inspect_invitation_bundle(bundle_hex: String) -> Result<BundlePreviewDto, ClientErrorDto> {
-    client_core::inspect_invitation_bundle(&bundle_hex)
         .map(Into::into)
         .map_err(Into::into)
 }
@@ -119,21 +105,6 @@ pub async fn retire_device(
         .map_err(Into::into)
 }
 
-pub async fn open_node(
-    data_dir: String,
-    key_file: Option<String>,
-    bind_addr: Option<String>,
-    no_relay: bool,
-) -> Result<u64, ClientErrorDto> {
-    host::open_node(data_dir, key_file, bind_addr, no_relay)
-        .await
-        .map_err(Into::into)
-}
-
-pub async fn close_node(node_id: u64) -> Result<(), ClientErrorDto> {
-    host::close_node(node_id).await.map_err(Into::into)
-}
-
 pub async fn node_status(node_id: u64) -> Result<NodeStatusDto, ClientErrorDto> {
     host::node_status(node_id)
         .await
@@ -174,109 +145,6 @@ pub async fn clear_space_icon(
     host::clear_space_icon(node_id, space_hex)
         .await
         .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn domain_members(
-    node_id: u64,
-    domain_hex: String,
-) -> Result<Vec<MemberDto>, ClientErrorDto> {
-    host::domain_members(node_id, domain_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn list_directory_by_ref(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-) -> Result<Vec<DirectoryEntryDto>, ClientErrorDto> {
-    host::list_directory_by_ref(node_id, domain_hex, resource_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn create_directory_in(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-    name: String,
-) -> Result<DirectoryEntryDto, ClientErrorDto> {
-    host::create_directory_in(node_id, domain_hex, resource_hex, name)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn rename_entry_in(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-    entry_hex: String,
-    new_name: String,
-) -> Result<(), ClientErrorDto> {
-    host::rename_entry_in(node_id, domain_hex, resource_hex, entry_hex, new_name)
-        .await
-        .map_err(Into::into)
-}
-
-pub async fn remove_entry_in(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-    entry_hex: String,
-) -> Result<(), ClientErrorDto> {
-    host::remove_entry_in(node_id, domain_hex, resource_hex, entry_hex)
-        .await
-        .map_err(Into::into)
-}
-
-pub async fn write_file_in(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-    name: String,
-    data: Vec<u8>,
-) -> Result<FileSavedDto, ClientErrorDto> {
-    host::write_file_in(node_id, domain_hex, resource_hex, name, data)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn save_file_bytes(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-    data: Vec<u8>,
-) -> Result<FileSavedDto, ClientErrorDto> {
-    host::save_file_bytes(node_id, domain_hex, resource_hex, data)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn read_file_bytes(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-) -> Result<FileContentDto, ClientErrorDto> {
-    host::read_file_bytes(node_id, domain_hex, resource_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
-pub async fn file_history(
-    node_id: u64,
-    domain_hex: String,
-    resource_hex: String,
-) -> Result<Vec<FileVersionDto>, ClientErrorDto> {
-    host::file_history(node_id, domain_hex, resource_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
         .map_err(Into::into)
 }
 
@@ -345,27 +213,6 @@ pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), C
         .map_err(Into::into)
 }
 
-pub async fn create_space_invitation(
-    node_id: u64,
-    space_hex: String,
-    role: MemberRoleDto,
-    expected_user_hex: Option<String>,
-    max_uses: Option<u32>,
-    expires_at_unix_secs: Option<u64>,
-) -> Result<InvitationCreatedDto, ClientErrorDto> {
-    host::create_space_invitation(
-        node_id,
-        space_hex,
-        role.into(),
-        expected_user_hex,
-        max_uses,
-        expires_at_unix_secs,
-    )
-    .await
-    .map(Into::into)
-    .map_err(Into::into)
-}
-
 pub async fn claim_invitation(
     node_id: u64,
     bundle_hex: String,
@@ -403,27 +250,6 @@ pub async fn list_domain_sync_progress(
         .map_err(Into::into)
 }
 
-pub async fn list_space_grants(
-    node_id: u64,
-    space_hex: String,
-) -> Result<Vec<SpaceGrantDto>, ClientErrorDto> {
-    host::list_space_grants(node_id, space_hex)
-        .await
-        .map(|items| items.into_iter().map(Into::into).collect())
-        .map_err(Into::into)
-}
-
-pub async fn revoke_space_grant(
-    node_id: u64,
-    space_hex: String,
-    grant_id_hex: String,
-) -> Result<ManagementActionResultDto, ClientErrorDto> {
-    host::revoke_space_grant(node_id, space_hex, grant_id_hex)
-        .await
-        .map(Into::into)
-        .map_err(Into::into)
-}
-
 pub async fn trigger_sync(node_id: u64) -> Result<(), ClientErrorDto> {
     host::trigger_sync(node_id).await.map_err(Into::into)
 }
@@ -438,13 +264,6 @@ pub async fn watch_events(
     sink: StreamSink<WatchBatchDto>,
 ) -> Result<(), ClientErrorDto> {
     host::subscribe_events(node_id, cursor, move |batch| sink.add(batch.into()).is_ok())
-        .map_err(Into::into)
-}
-
-pub async fn lock_node(node_id: u64) -> Result<LockStateDto, ClientErrorDto> {
-    host::lock_node(node_id)
-        .await
-        .map(Into::into)
         .map_err(Into::into)
 }
 
@@ -1051,11 +870,8 @@ mod tests {
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), test)]
     fn bridge_delegates_sync_helpers_on_native_and_wasm() {
-        let parsed = validate_space_path("Studio:/notes/plan.md".to_owned()).unwrap();
-        assert_eq!(parsed.space_selector.as_deref(), Some("Studio"));
-        assert_eq!(parsed.segments, vec!["notes", "plan.md"]);
-        assert!(validate_space_path("/../secret".to_owned()).is_err());
         assert!(inspect_pairing_bundle("zz".to_owned()).is_err());
-        assert!(inspect_invitation_bundle("".to_owned()).is_err());
+        assert!(inspect_recovery_assist_bundle("".to_owned()).is_err());
+        assert!(inspect_recovery_card(Vec::new()).is_err());
     }
 }
