@@ -1,15 +1,24 @@
 use std::collections::BTreeMap;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::envelope::{
-    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1,
-    PhaseSecretCommitment, SecretPurpose,
+    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeShardV1,
+    KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
 };
 use protocol_types::{
     AccessDomainId, DomainControlId, IntentNonce, KeyContextId, ObjectId, ProtocolProfileId,
     UserControlId, UserId,
 };
+
+mod history;
+mod phase_access;
+mod sharded;
+pub(crate) use history::HistoryGrantSource;
+pub use history::{HistoryGrantPlan, HistoryKeyGrant, HistoryMaterialEvidence};
+pub use phase_access::PhaseAccessGrant;
+pub(crate) use phase_access::PhaseAccessGrantSource;
+pub use sharded::{KeyDistribution, KeyDistributionPayload, KeyShardTree};
 
 /// Candidate evidence, not a verified capability. Every selected user's identity
 /// cut is present even if that cut has no eligible receiving device. Each
@@ -106,51 +115,6 @@ impl WireValue for RecipientPlan {
     }
 }
 
-/// The scoped control signs the plan, secret commitment and every envelope byte.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct KeyDistribution {
-    pub plan: RecipientPlan,
-    pub commitment: PhaseSecretCommitment,
-    pub envelopes: Vec<KeyEnvelopeV1>,
-    pub index_envelopes: Vec<KeyEnvelopeV1>,
-}
-
-impl WireValue for KeyDistribution {
-    fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(4);
-        self.plan.encode(encoder);
-        self.commitment.encode(encoder);
-        encoder.array(self.envelopes.len() as u64);
-        for envelope in &self.envelopes {
-            envelope.encode(encoder);
-        }
-        encoder.array(self.index_envelopes.len() as u64);
-        for envelope in &self.index_envelopes {
-            envelope.encode(encoder);
-        }
-    }
-
-    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(4)?;
-        let plan = RecipientPlan::decode(decoder)?;
-        let commitment = PhaseSecretCommitment::decode(decoder)?;
-        let mut envelopes = Vec::new();
-        for _ in 0..decoder.array_len()? {
-            envelopes.push(KeyEnvelopeV1::decode(decoder)?);
-        }
-        let mut index_envelopes = Vec::new();
-        for _ in 0..decoder.array_len()? {
-            index_envelopes.push(KeyEnvelopeV1::decode(decoder)?);
-        }
-        Ok(Self {
-            plan,
-            commitment,
-            envelopes,
-            index_envelopes,
-        })
-    }
-}
-
 /// Stable, signed origin of K_index. A decoded binding is never authority.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DomainIndexBinding {
@@ -194,7 +158,7 @@ pub struct PhaseMaterialEvidence<'a> {
     pub binding: &'a PhaseSecretBinding,
     pub context: &'a EnvelopeContextV1,
     pub recipient: EnvelopeRecipientV1,
-    pub envelope: &'a KeyEnvelopeV1,
+    pub envelope: KeyEnvelopeV1,
 }
 
 impl PhaseMaterialEvidence<'_> {
@@ -206,7 +170,7 @@ impl PhaseMaterialEvidence<'_> {
             self.context,
             &self.recipient,
             receiving,
-            self.envelope,
+            &self.envelope,
         )?;
         if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
             return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
@@ -215,21 +179,28 @@ impl PhaseMaterialEvidence<'_> {
     }
 }
 
-/// Shared by policies in one accepted phase. Only immutable public data is
-/// cached here; current qualification remains the kernel's responsibility.
+/// Shared by policies in one accepted phase. Only immutable public data and
+/// proof-verified leaf shards are cached here; current qualification remains
+/// the kernel's responsibility.
 pub(crate) struct PhaseKeySource {
     pub distribution: KeyDistribution,
     binding: OnceLock<PhaseSecretBinding>,
     index_context: OnceLock<EnvelopeContextV1>,
+    installed_shards: Mutex<BTreeMap<u32, Arc<KeyEnvelopeShardV1>>>,
     verified_revision: Mutex<Option<crate::lifetime::Revision>>,
 }
 
 impl PhaseKeySource {
     pub fn new(distribution: KeyDistribution) -> Self {
+        let mut installed = BTreeMap::new();
+        if let Some(shard) = distribution.inline_shard() {
+            installed.insert(shard.shard_index, Arc::new(shard.clone()));
+        }
         Self {
             distribution,
             binding: OnceLock::new(),
             index_context: OnceLock::new(),
+            installed_shards: Mutex::new(installed),
             verified_revision: Mutex::new(None),
         }
     }
@@ -241,7 +212,55 @@ impl PhaseKeySource {
 
     pub fn index_context(&self) -> &EnvelopeContextV1 {
         self.index_context
-            .get_or_init(|| self.distribution.plan.index_context())
+            .get_or_init(|| self.distribution.index_context())
+    }
+
+    pub fn install_verified_shard(&self, shard: KeyEnvelopeShardV1) -> bool {
+        let mut shards = self
+            .installed_shards
+            .lock()
+            .expect("phase key installed shards poisoned");
+        if shards
+            .get(&shard.shard_index)
+            .is_some_and(|existing| **existing == shard)
+        {
+            return false;
+        }
+        shards.insert(shard.shard_index, Arc::new(shard));
+        drop(shards);
+        *self
+            .verified_revision
+            .lock()
+            .expect("phase key verified revision poisoned") = None;
+        true
+    }
+
+    pub fn shard_for_user(&self, user: UserId) -> Option<Arc<KeyEnvelopeShardV1>> {
+        let shards = self
+            .installed_shards
+            .lock()
+            .expect("phase key installed shards poisoned");
+        shards
+            .values()
+            .find(|shard| shard.covers_user(user) && shard.identities.contains_key(&user))
+            .map(Arc::clone)
+    }
+
+    pub fn has_shard_for_user(&self, user: UserId) -> bool {
+        self.shard_for_user(user).is_some()
+    }
+
+    pub fn user_control_for(&self, user: UserId) -> Option<UserControlId> {
+        self.shard_for_user(user)?.identities.get(&user).copied()
+    }
+
+    pub fn installed_shards_snapshot(&self) -> Vec<Arc<KeyEnvelopeShardV1>> {
+        self.installed_shards
+            .lock()
+            .expect("phase key installed shards poisoned")
+            .values()
+            .map(Arc::clone)
+            .collect()
     }
 
     pub fn is_verified_at(&self, revision: &crate::lifetime::Revision) -> bool {
@@ -263,9 +282,9 @@ impl PhaseKeySource {
 impl PhaseSecretBinding {
     fn of(distribution: &KeyDistribution) -> Self {
         Self {
-            context: distribution.plan.context(),
+            context: distribution.context(),
             commitment: distribution.commitment,
-            distribution: ObjectId::for_stored_object(&distribution.to_canonical_bytes()),
+            distribution: distribution.id(),
         }
     }
 }
@@ -293,10 +312,3 @@ impl WireValue for PhaseSecretBinding {
         Ok(binding)
     }
 }
-
-mod history;
-mod phase_access;
-pub(crate) use history::HistoryGrantSource;
-pub use history::{HistoryGrantPlan, HistoryKeyGrant, HistoryMaterialEvidence};
-pub use phase_access::PhaseAccessGrant;
-pub(crate) use phase_access::PhaseAccessGrantSource;

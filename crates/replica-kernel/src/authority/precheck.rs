@@ -15,6 +15,7 @@ impl Authority {
             history_readers: self.history_readers.clone(),
             phase_grants: self.phase_grants.clone(),
             phase_grant_readers: self.phase_grant_readers.clone(),
+            key_sources: self.key_sources.clone(),
             known_grants: self.known_grants.clone(),
             confirmations: self.confirmations.clone(),
             management_suspended: self.management_suspended,
@@ -92,23 +93,43 @@ impl Authority {
                 }
             }
             DomainChange::RotateSecret { distribution } => {
-                let plan = &distribution.plan;
-                if plan.domain != expected_domain
-                    || plan.base != request.predecessor
-                    || plan.phase == 0
+                if distribution.domain != expected_domain
+                    || distribution.base != request.predecessor
+                    || distribution.phase == 0
+                    || distribution.member_count == 0
+                    || distribution.shard_count == 0
+                    || distribution.member_count < distribution.shard_count
                 {
                     return Err(RuleError::WrongScope);
                 }
-                if !plan
-                    .recipients
-                    .iter()
-                    .eq(distribution.envelopes.iter().map(|e| &e.recipient))
-                    || !plan
-                        .recipients
-                        .iter()
-                        .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
-                {
-                    return Err(RuleError::RecipientsMismatch);
+                match &distribution.payload {
+                    KeyDistributionPayload::Inline(shard) => {
+                        if distribution.shard_count != 1
+                            || shard.shard_index != 0
+                            || shard.identities.len() != distribution.member_count as usize
+                            || shard.recipients.len() != distribution.recipient_count as usize
+                            || shard.plan_leaf_id() != distribution.plan_root
+                            || shard.shard_leaf_id() != distribution.shards_root
+                        {
+                            return Err(RuleError::WrongScope);
+                        }
+                        if !shard
+                            .recipients
+                            .iter()
+                            .eq(shard.envelopes.iter().map(|e| &e.recipient))
+                            || !shard
+                                .recipients
+                                .iter()
+                                .eq(shard.index_envelopes.iter().map(|e| &e.recipient))
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                    }
+                    KeyDistributionPayload::External => {
+                        if distribution.shard_count < 2 {
+                            return Err(RuleError::WrongScope);
+                        }
+                    }
                 }
             }
             DomainChange::GrantHistory { grant } => {
@@ -244,20 +265,37 @@ impl Authority {
         record.verify(&previous.state.manager)?;
         match &request.action.change {
             DomainChange::RotateSecret { distribution } => {
-                let plan = &distribution.plan;
-                let entry = self.control_entry(plan.base.object_id())?;
-                if entry.state.members.len() != plan.identities.len()
-                    || !entry.state.members.keys().eq(plan.identities.keys())
-                    || !plan
-                        .recipients
-                        .iter()
-                        .eq(distribution.envelopes.iter().map(|e| &e.recipient))
-                    || !plan
-                        .recipients
-                        .iter()
-                        .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
-                {
-                    return Err(RuleError::RecipientsMismatch);
+                let entry = self.control_entry(distribution.base.object_id())?;
+                match &distribution.payload {
+                    KeyDistributionPayload::Inline(shard) => {
+                        if distribution.shard_count != 1
+                            || shard.shard_index != 0
+                            || entry.state.members.len() != shard.identities.len()
+                            || !entry.state.members.keys().eq(shard.identities.keys())
+                            || shard.identities.len() != distribution.member_count as usize
+                            || shard.recipients.len() != distribution.recipient_count as usize
+                            || shard.plan_leaf_id() != distribution.plan_root
+                            || shard.shard_leaf_id() != distribution.shards_root
+                            || !shard
+                                .recipients
+                                .iter()
+                                .eq(shard.envelopes.iter().map(|e| &e.recipient))
+                            || !shard
+                                .recipients
+                                .iter()
+                                .eq(shard.index_envelopes.iter().map(|e| &e.recipient))
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                    }
+                    KeyDistributionPayload::External => {
+                        if distribution.shard_count < 2
+                            || distribution.member_count < distribution.shard_count
+                            || entry.state.members.len() != distribution.member_count as usize
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                    }
                 }
             }
             DomainChange::GrantHistory { grant } => {

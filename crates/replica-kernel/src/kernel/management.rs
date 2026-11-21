@@ -100,7 +100,7 @@ impl Kernel {
         // must use every selected recipient frontier known now.
         match &request.body.action.change {
             DomainChange::RotateSecret { distribution } => {
-                self.require_exact_current_recipients(&distribution.plan)?
+                self.require_exact_current_key_distribution_recipients(domain, distribution)?
             }
             DomainChange::GrantHistory { grant } => {
                 self.require_exact_current_recipients(&grant.plan.recipients)?

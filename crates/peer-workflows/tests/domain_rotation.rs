@@ -820,7 +820,11 @@ fn replay_preparation_checks_original_evidence_but_cannot_create_a_control_or_ca
                 else {
                     unreachable!()
                 };
-                distribution.index_envelopes.clear();
+                if let replica_kernel::keys::KeyDistributionPayload::Inline(shard) =
+                    &mut distribution.payload
+                {
+                    shard.index_envelopes.clear();
+                }
             }
             _ => changed.body.scope = ControlScope::User(alice.subject.user),
         }

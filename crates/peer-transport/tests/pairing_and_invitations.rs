@@ -551,6 +551,13 @@ fn spawn_readonly_handler<'a>(
                     server = poll_fn(|cx| reply.poll_send(sender, cx)).await?;
                 }
             }
+            ReplicaIncoming::KeyShard(inc) => {
+                let mut server = inc.qualify(sender)?;
+                while let Some(req) = server.receive().await? {
+                    let mut reply = req.prepare_reply(sender)?;
+                    server = poll_fn(|cx| reply.poll_send(sender, cx)).await?;
+                }
+            }
             ReplicaIncoming::ResourceSeal(inc) => {
                 let req = inc.receive().await?;
                 let mut reply = req.prepare_reply(sender, &[])?;
@@ -691,6 +698,7 @@ async fn try_sync_domain(
             match step {
                 DomainConvergenceProgress::OpeningDomainControl
                 | DomainConvergenceProgress::OpeningUserControl { .. }
+                | DomainConvergenceProgress::OpeningKeyShards
                 | DomainConvergenceProgress::OpeningSeal(_)
                 | DomainConvergenceProgress::DomainControl(
                     peer_transport::DomainControlFetchProgress::NeedUserControl { .. }
@@ -700,6 +708,9 @@ async fn try_sync_domain(
                     progress: peer_transport::DomainUserControlFetchProgress::NeedsNetwork(_),
                     ..
                 }
+                | DomainConvergenceProgress::KeyShard(
+                    peer_transport::KeyShardFetchProgress::NeedsNetwork(_),
+                )
                 | DomainConvergenceProgress::Seal(
                     peer_transport::DomainSealFetchProgress::NeedsNetwork(_),
                 ) => {
@@ -713,6 +724,9 @@ async fn try_sync_domain(
                     progress: peer_transport::DomainUserControlFetchProgress::Unavailable(_),
                     ..
                 }
+                | DomainConvergenceProgress::KeyShard(
+                    peer_transport::KeyShardFetchProgress::Unavailable(_),
+                )
                 | DomainConvergenceProgress::Seal(
                     peer_transport::DomainSealFetchProgress::Unavailable(_),
                 ) => {

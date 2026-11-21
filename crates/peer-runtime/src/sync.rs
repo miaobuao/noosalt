@@ -11,8 +11,8 @@ use n0_future::time::{Instant, sleep};
 use peer_transport::{
     BodyFetchProgress, CustodyCheckProgress, CustodyUploadProgress, DeviceConnection,
     DomainConvergenceProgress, DomainSealFetchProgress, DomainUserControlFetchProgress,
-    MetadataFetchProgress, PairingEnrolleeConnection, ResourceSealFetchProgress, TransportError,
-    UserControlFetchProgress,
+    KeyShardFetchProgress, MetadataFetchProgress, PairingEnrolleeConnection,
+    ResourceSealFetchProgress, TransportError, UserControlFetchProgress,
 };
 use peer_workflows::{
     ClaimerInvitationPhase, ClaimerInvitationStatus, CustodyTaskKind, EnrolleePairingOutcome,
@@ -1915,6 +1915,7 @@ async fn sync_domain_with_peer_inner<
         match step_res {
             DomainConvergenceProgress::OpeningDomainControl
             | DomainConvergenceProgress::OpeningUserControl { .. }
+            | DomainConvergenceProgress::OpeningKeyShards
             | DomainConvergenceProgress::OpeningSeal(_)
             | DomainConvergenceProgress::DomainControl(
                 peer_transport::DomainControlFetchProgress::NeedUserControl { .. }
@@ -1924,6 +1925,7 @@ async fn sync_domain_with_peer_inner<
                 progress: DomainUserControlFetchProgress::NeedsNetwork(_),
                 ..
             }
+            | DomainConvergenceProgress::KeyShard(KeyShardFetchProgress::NeedsNetwork(_))
             | DomainConvergenceProgress::Seal(DomainSealFetchProgress::NeedsNetwork(_)) => {
                 work = inner.epoch_transport(epoch, work.exchange()).await?;
             }
@@ -1938,11 +1940,13 @@ async fn sync_domain_with_peer_inner<
                 progress: DomainUserControlFetchProgress::Unavailable(_),
                 ..
             }
+            | DomainConvergenceProgress::KeyShard(KeyShardFetchProgress::Unavailable(_))
             | DomainConvergenceProgress::Seal(DomainSealFetchProgress::Unavailable(_)) => {
                 return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
             }
             DomainConvergenceProgress::DomainControl(_)
             | DomainConvergenceProgress::UserControl { .. }
+            | DomainConvergenceProgress::KeyShard(_)
             | DomainConvergenceProgress::FirstMaterialPass(_)
             | DomainConvergenceProgress::Seal(_)
             | DomainConvergenceProgress::SecondMaterialPass(_) => {}

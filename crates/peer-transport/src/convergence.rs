@@ -1,17 +1,25 @@
+use std::collections::VecDeque;
+
 use peer_workflows::{
     DomainControlDiscovery, DomainMaterialReconciliation, ReplicaDomainSealRound,
     ReplicaDomainSealStep, ResourceSession,
 };
 use protocol_crypto::EntropySource;
-use protocol_types::{AccessDomainId, CanonicalSet, DomainControlId, UserControlId, UserId};
+use protocol_types::replication::ReplicaKeyShardRequest;
+use protocol_types::{
+    AccessDomainId, CanonicalSet, DomainControlId, ObjectId, UserControlId, UserId,
+};
+use replica_kernel::replication::ReplicaKeyShardResponse;
 use replica_kernel::repository::Repository;
 use replica_kernel::{Caller, RuleError};
 
+use crate::control_fetch::FetchPhase;
 use crate::{
     DeviceConnection, DomainControlClient, DomainControlFetch, DomainControlFetchProgress,
     DomainControlOpening, DomainSealClient, DomainSealFetch, DomainSealFetchProgress,
     DomainSealOpening, DomainUserControlClient, DomainUserControlFetch,
-    DomainUserControlFetchProgress, DomainUserControlOpening, TransportError,
+    DomainUserControlFetchProgress, DomainUserControlOpening, KeyShardClient,
+    KeyShardFetchProgress, KeyShardOpening, TransportError,
 };
 
 /// Observable local work or a network step for one domain convergence.
@@ -31,6 +39,8 @@ pub enum DomainConvergenceProgress {
         control: UserControlId,
         progress: DomainUserControlFetchProgress,
     },
+    OpeningKeyShards,
+    KeyShard(KeyShardFetchProgress),
     FirstMaterialPass(DomainMaterialReconciliation),
     OpeningSeal(DomainControlId),
     Seal(DomainSealFetchProgress),
@@ -66,6 +76,23 @@ enum State<'c> {
         fetch: Box<DomainUserControlFetch<'c>>,
         user: UserId,
         control: UserControlId,
+    },
+    SelectKeyShards,
+    KeyShardOpening {
+        opening: KeyShardOpening<'c>,
+        pending: VecDeque<ObjectId>,
+        user: UserId,
+    },
+    KeyShardStart {
+        client: KeyShardClient<'c>,
+        pending: VecDeque<ObjectId>,
+        user: UserId,
+    },
+    KeyShardExchange {
+        client: KeyShardClient<'c>,
+        pending: VecDeque<ObjectId>,
+        user: UserId,
+        phase: FetchPhase<ReplicaKeyShardRequest, ReplicaKeyShardResponse>,
     },
     FirstMaterialPass,
     SelectSeal,
@@ -180,7 +207,7 @@ impl<'c> DomainConvergence<'c> {
                         }
                         DomainControlFetchProgress::Complete => {
                             fetch.finish_in_place(session)?;
-                            self.state = Some(State::FirstMaterialPass);
+                            self.state = Some(State::SelectKeyShards);
                         }
                         _ => {}
                     }
@@ -247,6 +274,106 @@ impl<'c> DomainConvergence<'c> {
                         control,
                         progress,
                     });
+                }
+                State::SelectKeyShards => {
+                    let missing = session
+                        .kernel()?
+                        .missing_key_shard_distributions(caller, self.domain)?;
+                    if missing.is_empty() {
+                        self.state = Some(State::FirstMaterialPass);
+                    } else {
+                        let pending: VecDeque<ObjectId> =
+                            missing.into_iter().map(|(_, dist)| dist).collect();
+                        let opening = self.connection.begin_key_shard(
+                            session.kernel()?,
+                            self.domain,
+                            self.maximum_response,
+                        )?;
+                        self.state = Some(State::KeyShardOpening {
+                            opening,
+                            pending,
+                            user: caller.subject().user,
+                        });
+                        return Ok(DomainConvergenceProgress::OpeningKeyShards);
+                    }
+                }
+                State::KeyShardOpening { .. } => {
+                    return Ok(DomainConvergenceProgress::OpeningKeyShards);
+                }
+                State::KeyShardStart { .. } => {
+                    let Some(State::KeyShardStart {
+                        client,
+                        pending,
+                        user,
+                    }) = self.state.take()
+                    else {
+                        unreachable!()
+                    };
+                    self.state = Some(State::KeyShardExchange {
+                        client,
+                        pending,
+                        user,
+                        phase: FetchPhase::Local,
+                    });
+                }
+                State::KeyShardExchange {
+                    pending,
+                    user,
+                    phase,
+                    ..
+                } => {
+                    if let FetchPhase::Response { request, response } = phase {
+                        let request = *request;
+                        match response {
+                            ReplicaKeyShardResponse::Proof(proof) => {
+                                let shard_index = proof.shard.shard_index;
+                                session.install_key_shard_proof(
+                                    caller,
+                                    self.domain,
+                                    request.distribution,
+                                    proof,
+                                    entropy,
+                                )?;
+                                pending.pop_front();
+                                *phase = FetchPhase::Local;
+                                return Ok(DomainConvergenceProgress::KeyShard(
+                                    KeyShardFetchProgress::Installed {
+                                        distribution: request.distribution,
+                                        shard_index,
+                                    },
+                                ));
+                            }
+                            ReplicaKeyShardResponse::Unavailable => {
+                                *phase = FetchPhase::Unavailable;
+                                return Ok(DomainConvergenceProgress::KeyShard(
+                                    KeyShardFetchProgress::Unavailable(request),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(&distribution) = pending.front() {
+                        let req = ReplicaKeyShardRequest {
+                            distribution,
+                            user: *user,
+                        };
+                        if matches!(phase, FetchPhase::Unavailable) {
+                            return Ok(DomainConvergenceProgress::KeyShard(
+                                KeyShardFetchProgress::Unavailable(req),
+                            ));
+                        }
+                        *phase = FetchPhase::Network(req);
+                        return Ok(DomainConvergenceProgress::KeyShard(
+                            KeyShardFetchProgress::NeedsNetwork(req),
+                        ));
+                    }
+                    let Some(State::KeyShardExchange { client, .. }) = self.state.take() else {
+                        unreachable!()
+                    };
+                    client.finish()?;
+                    self.state = Some(State::FirstMaterialPass);
+                    return Ok(DomainConvergenceProgress::KeyShard(
+                        KeyShardFetchProgress::Complete,
+                    ));
                 }
                 State::FirstMaterialPass => {
                     let result = session.reconcile_replica_domain_materials(
@@ -352,6 +479,7 @@ impl<'c> DomainConvergence<'c> {
         match self.state.as_mut().ok_or(TransportError::Finished)? {
             State::Control(fetch) => fetch.retry_unavailable(),
             State::User { fetch, .. } => fetch.retry_unavailable(),
+            State::KeyShardExchange { phase, .. } => phase.retry_unavailable(),
             State::Seal(fetch) => fetch.retry_unavailable(),
             _ => Err(TransportError::WrongProtocol),
         }
@@ -415,6 +543,36 @@ impl<'c> DomainConvergence<'c> {
                     fetch: Box::new(fetch),
                     user,
                     control,
+                }
+            }
+            State::KeyShardOpening {
+                opening,
+                pending,
+                user,
+            } => {
+                let client = self
+                    .connection
+                    .while_current(self.connection.session().invalidated(), opening.open())
+                    .await?;
+                State::KeyShardStart {
+                    client,
+                    pending,
+                    user,
+                }
+            }
+            State::KeyShardExchange {
+                client,
+                pending,
+                user,
+                mut phase,
+            } => {
+                let request = phase.take_network()?;
+                let (client, response) = client.exchange(request).await?;
+                State::KeyShardExchange {
+                    client,
+                    pending,
+                    user,
+                    phase: FetchPhase::Response { request, response },
                 }
             }
             State::SealOpening { opening, round } => {

@@ -955,21 +955,44 @@ fn validate_key_distribution_in(
     distribution: &KeyDistribution,
 ) -> Result<(), RuleError> {
     let domain = authority.domain();
-    let plan = &distribution.plan;
-    let members = authority.control_members_at(plan.base)?;
-    if plan.domain != domain
-        || members != plan.identities.keys().copied().collect::<Vec<_>>()
-        || recipients_at_in(identities, &plan.identities)? != plan.recipients
-        || !plan
-            .recipients
-            .iter()
-            .eq(distribution.envelopes.iter().map(|e| &e.recipient))
-        || !plan
-            .recipients
-            .iter()
-            .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
+    if distribution.domain != domain
+        || distribution.member_count == 0
+        || distribution.shard_count == 0
+        || distribution.member_count < distribution.shard_count
     {
         return Err(RuleError::RecipientsMismatch);
+    }
+    match &distribution.payload {
+        crate::keys::KeyDistributionPayload::Inline(shard) => {
+            let members = authority.control_members_at(distribution.base)?;
+            if distribution.shard_count != 1
+                || shard.shard_index != 0
+                || members.len() != distribution.member_count as usize
+                || members != shard.identities.keys().copied().collect::<Vec<_>>()
+                || recipients_at_in(identities, &shard.identities)? != shard.recipients
+                || shard.recipients.len() != distribution.recipient_count as usize
+                || shard.plan_leaf_id() != distribution.plan_root
+                || shard.shard_leaf_id() != distribution.shards_root
+                || !shard
+                    .recipients
+                    .iter()
+                    .eq(shard.envelopes.iter().map(|e| &e.recipient))
+                || !shard
+                    .recipients
+                    .iter()
+                    .eq(shard.index_envelopes.iter().map(|e| &e.recipient))
+            {
+                return Err(RuleError::RecipientsMismatch);
+            }
+        }
+        crate::keys::KeyDistributionPayload::External => {
+            if distribution.shard_count < 2
+                || distribution.member_count as usize
+                    != authority.control_member_count_at(distribution.base)?
+            {
+                return Err(RuleError::RecipientsMismatch);
+            }
+        }
     }
     Ok(())
 }

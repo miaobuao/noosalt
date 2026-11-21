@@ -3,10 +3,22 @@ use protocol_crypto::{
     open_index_envelope, open_key_envelope, seal_index_envelope,
 };
 use protocol_types::control::ControlScope;
+use protocol_types::envelope::KeyEnvelopeShardV1;
 use protocol_types::*;
 use replica_kernel::authority::{DomainChange, Role};
 use replica_kernel::identity::{DeviceChanges, DeviceRegistration, UserRecovery};
-use replica_kernel::keys::KeyDistribution;
+use replica_kernel::keys::{KeyDistribution, KeyDistributionPayload};
+
+fn inline_shard(dist: &KeyDistribution) -> &KeyEnvelopeShardV1 {
+    dist.inline_shard().expect("expected inline shard")
+}
+
+fn inline_shard_mut(dist: &mut KeyDistribution) -> &mut KeyEnvelopeShardV1 {
+    match &mut dist.payload {
+        KeyDistributionPayload::Inline(shard) => shard,
+        KeyDistributionPayload::External => panic!("expected inline shard"),
+    }
+}
 use replica_kernel::*;
 
 use super::support::*;
@@ -104,7 +116,7 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
     );
     apply_domain(&mut kernel, &add);
     let prepared = prepare(&kernel, &owner, 30);
-    assert_eq!(prepared.distribution().plan.recipients.len(), 3);
+    assert_eq!(prepared.distribution().recipient_count, 3);
     assert!(matches!(
         kernel.open_key_publication(&owner.caller(&kernel), DOMAIN),
         Err(RuleError::WaitingKeys)
@@ -159,7 +171,7 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
             envelope
         );
         let opened = open_key_envelope(
-            &prepared.distribution().plan.context(),
+            &prepared.distribution().context(),
             &envelope.recipient,
             key,
             envelope,
@@ -174,7 +186,7 @@ fn signed_complete_distribution_opens_for_every_device_without_online_receivers(
             envelope
         );
         let opened = open_index_envelope(
-            &prepared.distribution().plan.index_context(),
+            &prepared.distribution().index_context(),
             &envelope.recipient,
             key,
             envelope,
@@ -365,36 +377,32 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
     let heads = kernel.authority(DOMAIN).unwrap().heads();
     for mutation in 0..11 {
         let mut distribution = original.clone();
+        let shard = inline_shard_mut(&mut distribution);
         match mutation {
             0 => {
-                distribution.envelopes.pop();
+                shard.envelopes.pop();
             }
-            1 => distribution
-                .envelopes
-                .push(distribution.envelopes[0].clone()),
-            2 => distribution.envelopes.reverse(),
+            1 => shard.envelopes.push(shard.envelopes[0].clone()),
+            2 => shard.envelopes.reverse(),
             3 => {
-                distribution.plan.recipients.pop();
-                distribution.envelopes.pop();
+                shard.recipients.pop();
+                shard.envelopes.pop();
             }
             4 => {
-                distribution.plan.identities.clear();
+                shard.identities.clear();
             }
-            5 => distribution.plan.recipients[0].public_key[0] ^= 1,
+            5 => shard.recipients[0].public_key[0] ^= 1,
             6 => {
-                distribution
-                    .plan
+                shard
                     .identities
                     .insert(UserId::from_bytes([9; 32]), owner.genesis.id());
             }
             7 => {
-                distribution.index_envelopes.pop();
+                shard.index_envelopes.pop();
             }
-            8 => distribution
-                .index_envelopes
-                .push(distribution.index_envelopes[0].clone()),
-            9 => distribution.index_envelopes.reverse(),
-            _ => distribution.index_envelopes[0].recipient.public_key[0] ^= 1,
+            8 => shard.index_envelopes.push(shard.index_envelopes[0].clone()),
+            9 => shard.index_envelopes.reverse(),
+            _ => shard.index_envelopes[0].recipient.public_key[0] ^= 1,
         }
         let record = rotate(&kernel, &owner, &manager, distribution);
         assert_eq!(
@@ -407,7 +415,7 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
     let DomainChange::RotateSecret { distribution } = &mut record.request.body.action.change else {
         unreachable!()
     };
-    distribution.envelopes[0].ciphertext[0] ^= 1;
+    inline_shard_mut(distribution).envelopes[0].ciphertext[0] ^= 1;
     assert!(matches!(
         kernel.observe_domain(DOMAIN, &record),
         Err(RuleError::Crypto(
@@ -416,7 +424,7 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
     ));
     assert_eq!(kernel.authority(DOMAIN).unwrap().heads(), heads);
     let mut wrong_phase = original.clone();
-    wrong_phase.plan.phase += 1;
+    wrong_phase.phase += 1;
     let record = rotate(&kernel, &owner, &manager, wrong_phase);
     assert_eq!(
         kernel.observe_domain(DOMAIN, &record),
@@ -426,12 +434,13 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
 
     // A correct signature and exact list are not proof of decryptable bytes.
     let mut corrupt = original.clone();
-    let position = corrupt
+    let position = inline_shard(&corrupt)
         .envelopes
         .iter()
         .position(|envelope| envelope.recipient.device == owner.device.device_id())
         .unwrap();
-    corrupt.envelopes[position].ciphertext[0] ^= 1;
+    inline_shard_mut(&mut corrupt).envelopes[position].ciphertext[0] ^= 1;
+    corrupt.shards_root = inline_shard(&corrupt).shard_leaf_id();
     let record = rotate(&kernel, &owner, &manager, corrupt.clone());
     apply_domain(&mut kernel, &record);
     assert!(matches!(
@@ -444,8 +453,8 @@ fn omission_extra_duplicate_order_and_identity_cut_are_not_complete_recipient_pl
         .open_key_publication(&owner.caller(&kernel), DOMAIN)
         .unwrap();
     let published = kernel.key_envelope(&publication, owner.subject()).unwrap();
-    assert_eq!(published, &corrupt.envelopes[position]);
-    assert_ne!(published, &original.envelopes[position]);
+    assert_eq!(published, &inline_shard(&corrupt).envelopes[position]);
+    assert_ne!(published, &inline_shard(original).envelopes[position]);
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
@@ -512,7 +521,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
             Err(RuleError::StaleGeneration)
         ));
         let fresh = prepare(&kernel, &owner, 50);
-        assert_eq!(fresh.distribution().plan.recipients.len(), 1);
+        assert_eq!(fresh.distribution().recipient_count, 1);
         assert_ne!(
             prepared.secret().expose_secret(),
             fresh.secret().expose_secret()
@@ -533,7 +542,7 @@ fn retirement_at_each_control_boundary_stops_old_outputs_and_preserves_local_wor
         let envelope = kernel.key_envelope(&publication, owner.subject()).unwrap();
         assert!(
             open_key_envelope(
-                &fresh.distribution().plan.context(),
+                &fresh.distribution().context(),
                 &envelope.recipient,
                 &old_key,
                 envelope
@@ -578,7 +587,7 @@ fn enrollment_replans_but_unrelated_identities_do_not_invalidate_publication() {
         Err(RuleError::NotAuthorized)
     ));
     let fresh = prepare(&kernel, &owner, 50);
-    assert_eq!(fresh.distribution().plan.recipients.len(), 2);
+    assert_eq!(fresh.distribution().recipient_count, 2);
     let record = rotate(&kernel, &owner, &manager, fresh.distribution().clone());
     apply_domain(&mut kernel, &record);
     kernel
@@ -685,11 +694,7 @@ fn incomplete_removal_seal_stops_key_output_before_material_arrives() {
             .is_err()
     );
     assert_eq!(
-        prepare(&kernel, &owner, 50)
-            .distribution()
-            .plan
-            .recipients
-            .len(),
+        prepare(&kernel, &owner, 50).distribution().recipient_count,
         1
     );
     assert_eq!(kernel.work(&owner_work, work.id()).unwrap(), &work);
@@ -778,7 +783,7 @@ fn key_control_forks_recovery_and_lock_do_not_reactivate_old_publication() {
     let reopened = kernel.open_key_publication(&fresh_caller, DOMAIN).unwrap();
     assert_eq!(
         kernel.key_envelope(&reopened, owner.subject()).unwrap(),
-        &fresh.distribution().envelopes[0]
+        &inline_shard(fresh.distribution()).envelopes[0]
     );
 }
 
@@ -800,7 +805,7 @@ fn publication_selects_only_current_signed_bytes_and_never_reactivates_old_phase
         kernel
             .key_envelope(&still_current, owner.subject())
             .unwrap(),
-        &initial.distribution().envelopes[0]
+        &inline_shard(initial.distribution()).envelopes[0]
     );
     let record = rotate(&kernel, &owner, &manager, next.distribution().clone());
     let id = kernel.observe_domain(DOMAIN, &record).unwrap();
@@ -832,13 +837,13 @@ fn publication_selects_only_current_signed_bytes_and_never_reactivates_old_phase
     let current = kernel.open_key_publication(&caller, DOMAIN).unwrap();
     assert_eq!(
         kernel.key_envelope(&current, owner.subject()).unwrap(),
-        &expected.envelopes[0]
+        &inline_shard(&expected).envelopes[0]
     );
     assert_eq!(
         kernel
             .index_key_envelope(&current, owner.subject())
             .unwrap(),
-        &expected.index_envelopes[0]
+        &inline_shard(&expected).index_envelopes[0]
     );
     assert!(matches!(
         kernel.open_key_publication(&caller, AccessDomainId::from_bytes([0xff; 32])),
@@ -871,27 +876,33 @@ fn genesis_commitment_blocks_replacement_even_on_first_receipt_and_valid_hpke() 
         apply_domain(&mut kernel, &initial_record);
         let prepared = prepare(&kernel, &owner, 40);
         let mut distribution = prepared.distribution().clone();
-        let position = distribution
+        let position = inline_shard(&distribution)
             .index_envelopes
             .iter()
             .position(|e| e.recipient.user == reader.user)
             .unwrap();
+        let idx_ctx = distribution.index_context();
         match mode {
             0 => {
-                distribution.index_envelopes[position] = seal_index_envelope(
-                    &distribution.plan.index_context(),
-                    &distribution.plan.recipients[position],
+                let recipient = inline_shard(&distribution).recipients[position].clone();
+                inline_shard_mut(&mut distribution).index_envelopes[position] = seal_index_envelope(
+                    &idx_ctx,
+                    &recipient,
                     &DomainIndexKey::from_bytes(DOMAIN, [0x32; 32]),
                     &mut Entropy(60),
                 )
                 .unwrap()
             }
-            1 => distribution.index_envelopes[position] = distribution.envelopes[position].clone(),
+            1 => {
+                let env = inline_shard(&distribution).envelopes[position].clone();
+                inline_shard_mut(&mut distribution).index_envelopes[position] = env;
+            }
             _ => {
-                distribution.index_envelopes[position] =
-                    initial.distribution().index_envelopes[position].clone()
+                inline_shard_mut(&mut distribution).index_envelopes[position] =
+                    inline_shard(initial.distribution()).index_envelopes[position].clone()
             }
         }
+        distribution.shards_root = inline_shard(&distribution).shard_leaf_id();
         // Exact recipients and signatures cannot publicly prove another
         // device's decryptability. Each recipient checks its own material.
         let record = rotate(&kernel, &owner, &manager, distribution);
@@ -1009,11 +1020,9 @@ fn recovered_identity_cuts_keep_losing_branch_retirements_out_of_recipient_plans
         );
         kernel.recover_domain(&restore).unwrap();
         let prepared = prepare(&kernel, &owner, 50);
-        assert_eq!(prepared.distribution().plan.recipients.len(), 2);
+        assert_eq!(prepared.distribution().recipient_count, 2);
         assert!(
-            !prepared
-                .distribution()
-                .plan
+            !inline_shard(prepared.distribution())
                 .recipients
                 .iter()
                 .any(|recipient| recipient.device == extra.device_id())
@@ -1219,7 +1228,7 @@ fn additive_enrollment_does_not_stall_existing_devices_and_grant_phase_access_on
 
     // Rotating the secret clears StaleGeneration and excludes the retired device.
     let rotated = prepare(&kernel, &owner, 90);
-    assert_eq!(rotated.distribution().plan.recipients.len(), 2);
+    assert_eq!(rotated.distribution().recipient_count, 2);
     let rotate_rec2 = rotate(&kernel, &owner, &manager, rotated.distribution().clone());
     apply_domain(&mut kernel, &rotate_rec2);
     assert_eq!(

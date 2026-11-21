@@ -25,6 +25,7 @@ use crate::journal::{
     FRONTIER_LOCATOR, SessionCheckpoint, SessionEntry, SessionEvent, SessionFrontier,
     check_frontier,
 };
+use crate::key_shards::InstalledKeyShardIndex;
 use crate::onboarding::UserSetupState;
 use crate::operation::FileOperation;
 use crate::outbox::ManagementOutboxIndex;
@@ -50,6 +51,7 @@ mod fetch;
 mod history;
 mod import;
 mod invitation;
+mod key_shards;
 mod objects;
 mod onboarding;
 mod outbox;
@@ -84,6 +86,7 @@ pub struct ResourceSession<R: Repository> {
     pairing: PairingIndex,
     invitations: InvitationIndex,
     seal_cache: ResourceSealProofIndex,
+    key_shards: InstalledKeyShardIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
     protection_changes: ProtectionChanges,
@@ -238,6 +241,7 @@ impl<R: Repository> ResourceSession<R> {
             pairing: PairingIndex::default(),
             invitations: InvitationIndex::default(),
             seal_cache: ResourceSealProofIndex::default(),
+            key_shards: InstalledKeyShardIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
             protection_changes: ProtectionChanges::default(),
@@ -418,6 +422,7 @@ impl<R: Repository> ResourceSession<R> {
             pairing: &self.pairing,
             invitations: &self.invitations,
             seal_cache: &self.seal_cache,
+            key_shards: &self.key_shards,
         };
         let key = self
             .store
@@ -513,6 +518,7 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::Pairing(_)
                     | SessionEvent::Invitation(_)
                     | SessionEvent::CacheResourceSealProof(_)
+                    | SessionEvent::InstallKeyShard { .. }
             )
         {
             return Ok(());
@@ -710,6 +716,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut pairing;
         let mut invitations;
         let mut seal_cache;
+        let mut key_shards;
         let mut retention_events;
         let mut previous;
         let mut effects;
@@ -802,6 +809,17 @@ impl<R: Repository> ResourceSession<R> {
             pairing = snapshot.pairing;
             invitations = snapshot.invitations;
             seal_cache = snapshot.seal_cache;
+            key_shards = snapshot.key_shards;
+            for (domain, distribution, shard_index) in key_shards.iter() {
+                let proof = crate::key_shards::load_proof_for_shard(
+                    &self.store,
+                    distribution,
+                    shard_index,
+                    &mut || Ok(()),
+                )?
+                .ok_or(IntentError::InvalidSessionState)?;
+                kernel.install_key_shard_proof(domain, distribution, &proof)?;
+            }
             retention_events = snapshot.retention_events;
             if SessionCheckpoint::of(&kernel, retention_events) != snapshot.checkpoint {
                 return Err(IntentError::InvalidSessionState);
@@ -825,6 +843,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut pairing,
                     &mut invitations,
                     &mut seal_cache,
+                    &mut key_shards,
                     &self.store,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -860,6 +879,7 @@ impl<R: Repository> ResourceSession<R> {
             pairing = PairingIndex::default();
             invitations = InvitationIndex::default();
             seal_cache = ResourceSealProofIndex::default();
+            key_shards = InstalledKeyShardIndex::default();
             retention_events = 0_u64;
             previous = None;
             effects = BTreeMap::new();
@@ -889,6 +909,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut pairing,
                     &mut invitations,
                     &mut seal_cache,
+                    &mut key_shards,
                     &self.store,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -949,6 +970,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut pairing,
                     &mut invitations,
                     &mut seal_cache,
+                    &mut key_shards,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -976,6 +998,7 @@ impl<R: Repository> ResourceSession<R> {
         self.pairing = pairing;
         self.invitations = invitations;
         self.seal_cache = seal_cache;
+        self.key_shards = key_shards;
         self.frontier = frontier;
         self.kernel_replay = kernel_replay;
         self.effects = effects;

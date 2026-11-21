@@ -524,8 +524,12 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
         .unwrap();
     let mut distribution = prepared.distribution().clone();
     let different = PhaseSecret::generate(&mut Entropy(0x99)).unwrap();
-    let context = distribution.plan.context();
-    let envelope = distribution
+    let context = distribution.context();
+    let replica_kernel::keys::KeyDistributionPayload::Inline(shard) = &mut distribution.payload
+    else {
+        unreachable!()
+    };
+    let envelope = shard
         .envelopes
         .iter_mut()
         .find(|envelope| envelope.recipient.user == bob.subject.user)
@@ -537,6 +541,7 @@ fn complete_envelope_bytes_are_bound_and_conflicting_received_secrets_never_over
         &mut Entropy(0x9a),
     )
     .unwrap();
+    distribution.shards_root = shard.shard_leaf_id();
     // Valid AEAD under a complete signed plan still must match its single
     // signed secret commitment. This fails even on a device's first receipt.
     admit_distribution(&mut session, &alice, &manager, distribution);

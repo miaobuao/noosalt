@@ -31,6 +31,10 @@ impl ReplicaDomainControlView {
         self.qualification.domain
     }
 
+    pub fn peer(&self) -> crate::Subject {
+        self.qualification.caller
+    }
+
     pub fn invalidated(&self) -> ReplicaInvalidated {
         ReplicaInvalidated::new(self.qualification.invalidations(), &self.session)
     }

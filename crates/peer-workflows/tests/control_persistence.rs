@@ -303,20 +303,21 @@ fn retired_management_hosts_remain_suspended_until_signed_recovery_and_old_envel
         kernel
             .open_current_phase_secret(&caller, DOMAIN, &alice.receiving)
             .unwrap()
-            .verify_commitment(&expected.plan.context(), expected.commitment)
+            .verify_commitment(&expected.context(), expected.commitment)
     );
     assert!(matches!(
         kernel.key_envelope(&publication, alice.subject),
         Err(RuleError::StaleGeneration)
     ));
     let reopened = kernel.open_key_publication(&caller, DOMAIN).unwrap();
+    let expected_shard = expected.inline_shard().unwrap();
     assert_eq!(
         kernel.key_envelope(&reopened, alice.subject).unwrap(),
-        &expected.envelopes[0]
+        &expected_shard.envelopes[0]
     );
     assert_eq!(
         kernel.index_key_envelope(&reopened, alice.subject).unwrap(),
-        &expected.index_envelopes[0]
+        &expected_shard.index_envelopes[0]
     );
 
     let device = DeviceSigningKey::generate(&mut entropy).unwrap();

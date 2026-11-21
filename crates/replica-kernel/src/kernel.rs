@@ -366,6 +366,7 @@ impl Kernel {
             return Ok(id);
         }
         let was_forked = authority.status() == ControlStatus::Fork;
+        record.request.verify()?;
         let devices = self.domain_control_devices(domain, &record.request.body, record.host)?;
         let authority = self
             .domains

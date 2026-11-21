@@ -72,11 +72,16 @@ fn finish_fixture<R: Repository>(
         .map(|seed| file(sender.kernel().unwrap(), alice, vec![parent.id()], seed))
         .find(|fact| fact.id() < parent.id())
         .expect("fixture needs a child ordered before its parent");
-    let mut other_body = file(sender.kernel().unwrap(), alice, vec![], 3)
-        .body()
-        .clone();
-    other_body.resource = ResourceId::from_bytes([0xb1; 32]);
-    let other = seal_fact(sender.kernel().unwrap(), alice, other_body);
+    let other = (3..=u8::MAX)
+        .map(|seed| {
+            let mut other_body = file(sender.kernel().unwrap(), alice, vec![], seed)
+                .body()
+                .clone();
+            other_body.resource = ResourceId::from_bytes([0xb1; 32]);
+            seal_fact(sender.kernel().unwrap(), alice, other_body)
+        })
+        .find(|fact| fact.id() > parent.id())
+        .expect("fixture needs an unrelated fact ordered after parent");
     let facts: [&OpenedResourceFact; 3] = [&parent, &child, &other];
     for fact in facts {
         sender

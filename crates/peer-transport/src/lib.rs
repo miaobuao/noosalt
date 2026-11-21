@@ -18,6 +18,7 @@ mod file_fetch;
 mod framing;
 mod handshake;
 mod invitation;
+mod key_shard;
 mod management;
 mod metadata;
 mod pairing;
@@ -69,6 +70,10 @@ pub use invitation::{
     InvitationChallenged, InvitationChallenging, InvitationClaimed, InvitationIncomingHello,
     InvitationInitiator, InvitationProving, InvitationResponder, InvitationResponding,
     InvitationVerifying,
+};
+pub use key_shard::{
+    KeyShardClient, KeyShardFetchProgress, KeyShardIncoming, KeyShardOpening, KeyShardReply,
+    KeyShardRequest, KeyShardServer,
 };
 pub use management::{
     ManagementClient, ManagementIncoming, ManagementOpening, ManagementRequest,

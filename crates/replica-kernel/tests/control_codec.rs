@@ -4,8 +4,8 @@ use std::fmt::Debug;
 use protocol_types::codec::{DecodeError, Encoder, WireValue};
 use protocol_types::control::ControlScope;
 use protocol_types::envelope::{
-    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1,
-    PhaseSecretCommitment, SecretPurpose,
+    DomainIndexCommitment, EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeShardV1,
+    KeyEnvelopeV1, PhaseSecretCommitment, SecretPurpose,
 };
 use protocol_types::*;
 use replica_kernel::authority::{
@@ -13,7 +13,8 @@ use replica_kernel::authority::{
 };
 use replica_kernel::identity::{DeviceChanges, DeviceRegistration, UserGenesis, UserRecovery};
 use replica_kernel::keys::{
-    HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, PhaseSecretBinding, RecipientPlan,
+    HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, KeyDistributionPayload, PhaseSecretBinding,
+    RecipientPlan,
 };
 use replica_kernel::{Appointment, ControlRecord, DeviceRef, Request, SignedRequest, Subject};
 
@@ -60,38 +61,49 @@ fn distribution() -> KeyDistribution {
         key_id: ReceivingKeyId::from_bytes([9; 32]),
         public_key: [10; 32],
     };
-    KeyDistribution {
-        plan: RecipientPlan {
-            domain: AccessDomainId::from_bytes([11; 32]),
-            base: DomainControlId::from_object_id(ObjectId::from_bytes([12; 32])),
-            phase: u64::MAX,
-            profile: ProtocolProfileId::from_bytes([13; 32]),
-            nonce: IntentNonce::from_bytes([14; 32]),
-            identities: BTreeMap::from([(subject().user, reference().control)]),
-            recipients: vec![recipient.clone()],
-        },
-        commitment: PhaseSecretCommitment::from_bytes([28; 32]),
-        index_envelopes: vec![KeyEnvelopeV1 {
-            recipient: recipient.clone(),
-            encapsulated_key: [29; 32],
-            ciphertext: [30; 48],
-        }],
+    let shard = KeyEnvelopeShardV1 {
+        shard_index: 0,
+        first_user: subject().user,
+        last_user: subject().user,
+        identities: BTreeMap::from([(subject().user, reference().control)]),
+        recipients: vec![recipient.clone()],
         envelopes: vec![KeyEnvelopeV1 {
-            recipient,
+            recipient: recipient.clone(),
             encapsulated_key: [15; 32],
             ciphertext: [16; 48],
         }],
+        index_envelopes: vec![KeyEnvelopeV1 {
+            recipient,
+            encapsulated_key: [29; 32],
+            ciphertext: [30; 48],
+        }],
+    };
+    let plan_root = shard.plan_leaf_id();
+    let shards_root = shard.shard_leaf_id();
+    KeyDistribution {
+        domain: AccessDomainId::from_bytes([11; 32]),
+        base: DomainControlId::from_object_id(ObjectId::from_bytes([12; 32])),
+        phase: u64::MAX,
+        profile: ProtocolProfileId::from_bytes([13; 32]),
+        nonce: IntentNonce::from_bytes([14; 32]),
+        member_count: 1,
+        recipient_count: 1,
+        shard_count: 1,
+        plan_root,
+        shards_root,
+        commitment: PhaseSecretCommitment::from_bytes([28; 32]),
+        payload: KeyDistributionPayload::Inline(Box::new(shard)),
     }
 }
 
 fn genesis() -> DomainGenesis {
     DomainGenesis {
-        domain: distribution().plan.domain,
+        domain: distribution().domain,
         owner: reference(),
         manager: appointment(),
         host: reference(),
         index_commitment: DomainIndexCommitment::from_bytes([31; 32]),
-        nonce: distribution().plan.nonce,
+        nonce: distribution().nonce,
         signature: Ed25519Signature::from_bytes([27; 64]),
     }
 }
@@ -366,8 +378,8 @@ fn user_genesis_authenticates_its_independent_recovery_key_without_accepting_the
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
     let mut legacy = distribution().to_canonical_bytes();
-    assert_eq!(legacy[0], 0x84);
-    for old_shape in [0x82, 0x83] {
+    assert_eq!(legacy[0], 0x8d);
+    for old_shape in [0x82, 0x83, 0x84] {
         legacy[0] = old_shape;
         assert!(KeyDistribution::from_canonical_bytes(&legacy).is_err());
     }
@@ -445,13 +457,13 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
     });
     roundtrip(genesis());
     roundtrip(DomainRecovery {
-        domain: distribution().plan.domain,
+        domain: distribution().domain,
         owner: subject().user,
-        parents: CanonicalSet::new(vec![distribution().plan.base]),
-        selected: distribution().plan.base,
+        parents: CanonicalSet::new(vec![distribution().base]),
+        selected: distribution().base,
         manager: appointment(),
         host: reference(),
-        nonce: distribution().plan.nonce,
+        nonce: distribution().nonce,
         signature: Ed25519Signature::from_bytes([28; 64]),
     });
     let invalid = DeviceChanges {
@@ -464,7 +476,15 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         DeviceChanges::from_canonical_bytes(&invalid),
         Err(DecodeError::NonCanonical)
     );
-    let mut plan = distribution().plan;
+    let mut plan = RecipientPlan {
+        domain: distribution().domain,
+        base: distribution().base,
+        phase: distribution().phase,
+        profile: distribution().profile,
+        nonce: distribution().nonce,
+        identities: BTreeMap::from([(subject().user, reference().control)]),
+        recipients: distribution().inline_shard().unwrap().recipients.clone(),
+    };
     plan.recipients.push(plan.recipients[0].clone());
     assert_eq!(
         RecipientPlan::from_canonical_bytes(&plan.to_canonical_bytes()),

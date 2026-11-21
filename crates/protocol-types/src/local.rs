@@ -82,6 +82,8 @@ pub enum LocalRecordPurpose {
     LocalFsEntry,
     /// Encrypted compacted state snapshot of a local session.
     SessionSnapshot,
+    /// Content-addressed sharded key distribution tree manifest, leaf shard, or verified proof.
+    KeyDistributionShard,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -112,6 +114,7 @@ impl WireValue for LocalRecordPurpose {
             Self::AppVarEntry => 22,
             Self::LocalFsEntry => 23,
             Self::SessionSnapshot => 24,
+            Self::KeyDistributionShard => 25,
         });
     }
 
@@ -142,6 +145,7 @@ impl WireValue for LocalRecordPurpose {
             22 => Ok(Self::AppVarEntry),
             23 => Ok(Self::LocalFsEntry),
             24 => Ok(Self::SessionSnapshot),
+            25 => Ok(Self::KeyDistributionShard),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -299,6 +303,19 @@ mod tests {
             LocalRecordPurpose::from_canonical_bytes(&[0x18, 24]),
             Ok(LocalRecordPurpose::SessionSnapshot)
         );
-        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 25]).is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn key_distribution_shard_purpose_has_canonical_tag_25() {
+        assert_eq!(
+            LocalRecordPurpose::KeyDistributionShard.to_canonical_bytes(),
+            [0x18, 25]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 25]),
+            Ok(LocalRecordPurpose::KeyDistributionShard)
+        );
+        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 26]).is_err());
     }
 }

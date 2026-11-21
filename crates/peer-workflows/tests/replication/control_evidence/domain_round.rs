@@ -838,26 +838,48 @@ fn provenance_rejects_forged_and_unauthorized_records_before_participant_queries
     );
 
     // 1. Valid manager signs RotateSecret with Carol (unknown to receiver, not in member list!) -> RecipientsMismatch BEFORE NeedUserControl.
-    let fake_rot_plan = replica_kernel::keys::RecipientPlan {
+    let fake_identities = BTreeMap::from([
+        (alice.subject.user, alice.genesis.id()),
+        (bob.subject.user, bob.genesis.id()),
+        (carol.subject.user, carol.genesis.id()),
+    ]);
+    let fake_shard = protocol_types::envelope::KeyEnvelopeShardV1 {
+        shard_index: 0,
+        first_user: *fake_identities.first_key_value().unwrap().0,
+        last_user: *fake_identities.last_key_value().unwrap().0,
+        identities: fake_identities,
+        recipients: vec![],
+        envelopes: vec![],
+        index_envelopes: vec![],
+    };
+    let fake_plan_root = fake_shard.plan_leaf_id();
+    let fake_shards_root = fake_shard.shard_leaf_id();
+    let fake_context = replica_kernel::keys::KeyDistribution::context_for_parts(
+        DOMAIN,
+        add_bob_id,
+        2,
+        PROFILE,
+        IntentNonce::from_bytes([9; 32]),
+        3,
+        0,
+        1,
+        fake_plan_root,
+    );
+    let fake_dist = replica_kernel::keys::KeyDistribution {
         domain: DOMAIN,
         base: add_bob_id,
         phase: 2,
         profile: PROFILE,
         nonce: IntentNonce::from_bytes([9; 32]),
-        identities: BTreeMap::from([
-            (alice.subject.user, alice.genesis.id()),
-            (bob.subject.user, bob.genesis.id()),
-            (carol.subject.user, carol.genesis.id()),
-        ]),
-        recipients: vec![],
-    };
-    let fake_dist = replica_kernel::keys::KeyDistribution {
+        member_count: 3,
+        recipient_count: 0,
+        shard_count: 1,
+        plan_root: fake_plan_root,
+        shards_root: fake_shards_root,
         commitment: protocol_crypto::PhaseSecret::generate(&mut Entropy(0x15))
             .unwrap()
-            .commitment(&fake_rot_plan.context()),
-        plan: fake_rot_plan,
-        envelopes: vec![],
-        index_envelopes: vec![],
+            .commitment(&fake_context),
+        payload: replica_kernel::keys::KeyDistributionPayload::Inline(Box::new(fake_shard)),
     };
     let bad_members_rot = sign_domain_control(
         DOMAIN,

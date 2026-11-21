@@ -621,8 +621,12 @@ fn valid_but_inconsistent_index_envelopes_and_tampered_sources_cannot_create_or_
         )
         .unwrap();
     let mut distribution = prepared.distribution().clone();
-    let context = distribution.plan.index_context();
-    let envelope = distribution
+    let context = distribution.index_context();
+    let replica_kernel::keys::KeyDistributionPayload::Inline(shard) = &mut distribution.payload
+    else {
+        unreachable!()
+    };
+    let envelope = shard
         .index_envelopes
         .iter_mut()
         .find(|e| e.recipient.user == bob.subject.user)
@@ -634,6 +638,7 @@ fn valid_but_inconsistent_index_envelopes_and_tampered_sources_cannot_create_or_
         &mut Entropy(0x65),
     )
     .unwrap();
+    distribution.shards_root = shard.shard_leaf_id();
     admit_distribution(&mut session, &alice, &manager, distribution);
     let caller = bob.caller(session.kernel().unwrap());
     let snapshot = repository.records.borrow().clone();
@@ -892,8 +897,8 @@ fn next_distribution_requires_original_material_and_current_management_before_ke
                     &mut Entropy(0x60),
                 )
                 .unwrap();
-            assert_eq!(prepared.distribution().plan.recipients.len(), 2);
-            assert_eq!(prepared.distribution().plan.domain, DOMAIN);
+            assert_eq!(prepared.distribution().recipient_count, 2);
+            assert_eq!(prepared.distribution().domain, DOMAIN);
         }
         assert!(matches!(
             session.open_crypto_ready(&owner, DOMAIN),

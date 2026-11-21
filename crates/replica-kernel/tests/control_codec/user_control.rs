@@ -89,7 +89,7 @@ fn responses_wrap_original_encodings_and_reject_shape_namespace_or_version_chang
     let ReplicaUserControlResponse::Control(mut original) = responses()[2].clone() else {
         unreachable!()
     };
-    original.request.body.scope = ControlScope::Domain(distribution().plan.domain);
+    original.request.body.scope = ControlScope::Domain(distribution().domain);
     assert_eq!(
         ReplicaUserControlResponse::from_canonical_bytes(
             &ReplicaUserControlResponse::Control(original).to_canonical_bytes()

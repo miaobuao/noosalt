@@ -599,6 +599,7 @@ impl<R: Repository> ResourceSession<R> {
             &mut self.pairing,
             &mut self.invitations,
             &mut self.seal_cache,
+            &mut self.key_shards,
             &self.store,
         )?;
         self.blocked = true;

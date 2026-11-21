@@ -1,9 +1,11 @@
-use protocol_types::envelope::PhaseSecretCommitment;
+use protocol_types::envelope::{KeyEnvelopeShardV1, PhaseSecretCommitment};
 use protocol_types::{
     CanonicalSet, DeviceId, Ed25519Signature, FactId, ProtocolProfileId, ResourceId, UserControlId,
     UserId,
 };
-use replica_kernel::keys::{HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, RecipientPlan};
+use replica_kernel::keys::{
+    HistoryGrantPlan, HistoryKeyGrant, KeyDistribution, KeyDistributionPayload,
+};
 use replica_kernel::{DeviceRef, Request};
 
 use super::*;
@@ -16,15 +18,19 @@ fn preparation() -> PreparedDomainControl {
         nonce: IntentNonce::from_bytes([4; 32]),
         seal: HistorySealIndex::empty(AccessDomainId::from_bytes([1; 32])),
     };
-    let plan = RecipientPlan {
-        domain: intent.domain,
-        base: intent.base,
-        phase: u64::MAX,
-        profile: intent.profile,
-        nonce: intent.nonce,
-        identities: BTreeMap::new(),
+    let user = UserId::from_bytes([6; 32]);
+    let ctrl = UserControlId::from_object_id(ObjectId::from_bytes([8; 32]));
+    let shard = KeyEnvelopeShardV1 {
+        shard_index: 0,
+        first_user: user,
+        last_user: user,
+        identities: BTreeMap::from([(user, ctrl)]),
         recipients: vec![],
+        envelopes: vec![],
+        index_envelopes: vec![],
     };
+    let plan_root = shard.plan_leaf_id();
+    let shards_root = shard.shard_leaf_id();
     let request = SignedRequest {
         body: Request {
             scope: ControlScope::Domain(intent.domain),
@@ -32,19 +38,27 @@ fn preparation() -> PreparedDomainControl {
             term: u64::MAX,
             requester: DeviceRef {
                 subject: Subject {
-                    user: UserId::from_bytes([6; 32]),
+                    user,
                     device: DeviceId::from_bytes([7; 32]),
                 },
-                control: UserControlId::from_object_id(ObjectId::from_bytes([8; 32])),
+                control: ctrl,
             },
             nonce: intent.nonce,
             action: DomainProposal {
                 change: DomainChange::RotateSecret {
                     distribution: Box::new(KeyDistribution {
-                        plan,
+                        domain: intent.domain,
+                        base: intent.base,
+                        phase: u64::MAX,
+                        profile: intent.profile,
+                        nonce: intent.nonce,
+                        member_count: 1,
+                        recipient_count: 0,
+                        shard_count: 1,
+                        plan_root,
+                        shards_root,
                         commitment: PhaseSecretCommitment::from_bytes([9; 32]),
-                        envelopes: vec![],
-                        index_envelopes: vec![],
+                        payload: KeyDistributionPayload::Inline(Box::new(shard)),
                     }),
                 },
                 seal: intent.seal.commitment(),

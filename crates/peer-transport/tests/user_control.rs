@@ -33,6 +33,8 @@ mod domain_seal;
 mod domain_user_control;
 #[path = "user_control/fetch.rs"]
 mod fetch;
+#[path = "user_control/key_shard.rs"]
+mod key_shard;
 #[path = "user_control/recovery.rs"]
 mod recovery;
 

@@ -214,7 +214,8 @@ fn readiness_reopens_from_both_original_effects_without_writes_or_persisted_capa
     let reader = session.open_crypto_ready(&other, DOMAIN).unwrap();
     assert_eq!(session.crypto_ready_binding(&reader).unwrap(), &binding);
     let reads = model.reads.get();
-    for (position, recipient) in expected.plan.recipients.iter().enumerate() {
+    let expected_shard = expected.inline_shard().unwrap();
+    for (position, recipient) in expected_shard.recipients.iter().enumerate() {
         let subject = replica_kernel::Subject {
             user: recipient.user,
             device: recipient.device,
@@ -222,11 +223,11 @@ fn readiness_reopens_from_both_original_effects_without_writes_or_persisted_capa
         for current in [&ready, &reader] {
             assert_eq!(
                 session.key_envelope(current, subject).unwrap(),
-                &expected.envelopes[position]
+                &expected_shard.envelopes[position]
             );
             assert_eq!(
                 session.index_key_envelope(current, subject).unwrap(),
-                &expected.index_envelopes[position]
+                &expected_shard.index_envelopes[position]
             );
         }
     }

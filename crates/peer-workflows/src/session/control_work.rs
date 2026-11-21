@@ -85,6 +85,7 @@ impl<R: Repository> ResourceSession<R> {
             .identity(subject.user)?
             .current_device(subject.device)?
             .reference();
+        let mut extra_writes = Vec::new();
         let change = match &intent {
             DomainControlWorkIntent::Rotation(intent) => {
                 let prepared = self.prepare_key_distribution_with_stored_index(
@@ -94,6 +95,14 @@ impl<R: Repository> ResourceSession<R> {
                     intent.nonce,
                     entropy,
                 )?;
+                if prepared.distribution().is_external() {
+                    extra_writes.extend(crate::key_shards::prepare_tree_writes(
+                        store,
+                        prepared.distribution().id(),
+                        prepared.shards(),
+                        entropy,
+                    )?);
+                }
                 DomainChange::RotateSecret {
                     distribution: Box::new(prepared.distribution().clone()),
                 }
@@ -128,7 +137,7 @@ impl<R: Repository> ResourceSession<R> {
         let status = self.control_work.record(&preparation, &self.kernel)?;
         self.persist_event(
             SessionEvent::PrepareDomainControl(preparation),
-            Vec::new(),
+            extra_writes,
             entropy,
         )?;
         Ok(status)

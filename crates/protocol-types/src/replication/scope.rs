@@ -76,6 +76,7 @@ pub enum ReplicaStreamScope {
     ManagementRequest(ControlScope),
     UserCatalog(UserId),
     DomainCatalog(AccessDomainId),
+    KeyShard(AccessDomainId),
 }
 
 impl ReplicaStreamScope {
@@ -136,6 +137,13 @@ impl WireValue for ReplicaStreamScope {
                 encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(11);
+                domain.encode(encoder);
+                encoder.null();
+            }
+            Self::KeyShard(domain) => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(12);
                 domain.encode(encoder);
                 encoder.null();
             }
@@ -207,6 +215,11 @@ impl WireValue for ReplicaStreamScope {
                 decoder.null()?;
                 Ok(Self::DomainCatalog(domain))
             }
+            12 => {
+                let domain = AccessDomainId::decode(decoder)?;
+                decoder.null()?;
+                Ok(Self::KeyShard(domain))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -242,7 +255,8 @@ impl WireValue for ReplicaMetadataScope {
             | ReplicaStreamScope::DomainSeal(_)
             | ReplicaStreamScope::ManagementRequest(_)
             | ReplicaStreamScope::UserCatalog(_)
-            | ReplicaStreamScope::DomainCatalog(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainCatalog(_)
+            | ReplicaStreamScope::KeyShard(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }
@@ -270,7 +284,8 @@ impl WireValue for ReplicaBodyScope {
             | ReplicaStreamScope::DomainSeal(_)
             | ReplicaStreamScope::ManagementRequest(_)
             | ReplicaStreamScope::UserCatalog(_)
-            | ReplicaStreamScope::DomainCatalog(_) => Err(DecodeError::UnsupportedProfile),
+            | ReplicaStreamScope::DomainCatalog(_)
+            | ReplicaStreamScope::KeyShard(_) => Err(DecodeError::UnsupportedProfile),
         }
     }
 }

@@ -3,7 +3,9 @@ use std::sync::Arc;
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::RecordRevision;
-use protocol_types::{CanonicalSet, LocalRecordId, ObjectId, ResourceKind, RetentionRootId};
+use protocol_types::{
+    AccessDomainId, CanonicalSet, LocalRecordId, ObjectId, ResourceKind, RetentionRootId,
+};
 use replica_kernel::files::{OpenedResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{RecordWrite, Repository};
 use replica_kernel::retention::{ProtectionReason, ProtectionRoot, Retention, RetentionTransition};
@@ -19,6 +21,7 @@ use crate::editing::EditBinding;
 use crate::fetch::FetchBinding;
 use crate::import::ImportBinding;
 use crate::invitation::{InvitationEvent, InvitationIndex};
+use crate::key_shards::InstalledKeyShardIndex;
 use crate::onboarding::{UserSetupEvent, UserSetupState};
 use crate::outbox::{ManagementOutboxIndex, OutboxEvent};
 use crate::pairing::{PairingEvent, PairingIndex};
@@ -107,6 +110,11 @@ pub(crate) enum SessionEvent {
     Pairing(PairingEvent),
     Invitation(InvitationEvent),
     CacheResourceSealProof(Box<CachedResourceSealProof>),
+    InstallKeyShard {
+        domain: AccessDomainId,
+        distribution: ObjectId,
+        shard_index: u32,
+    },
 }
 
 impl SessionEvent {
@@ -149,6 +157,7 @@ impl SessionEvent {
         pairing: &mut PairingIndex,
         invitations: &mut InvitationIndex,
         seal_cache: &mut ResourceSealProofIndex,
+        key_shards: &mut InstalledKeyShardIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -244,6 +253,21 @@ impl SessionEvent {
             Self::Pairing(event) => pairing.apply(event, kernel)?,
             Self::Invitation(event) => invitations.apply(event, kernel)?,
             Self::CacheResourceSealProof(item) => seal_cache.apply(item, kernel)?,
+            Self::InstallKeyShard {
+                domain,
+                distribution,
+                shard_index,
+            } => {
+                let proof = crate::key_shards::load_proof_for_shard(
+                    store,
+                    *distribution,
+                    *shard_index,
+                    &mut || Ok(()),
+                )?
+                .ok_or(IntentError::InvalidSessionState)?;
+                kernel.install_key_shard_proof(*domain, *distribution, &proof)?;
+                key_shards.record(*domain, *distribution, *shard_index);
+            }
         }
         Ok(())
     }
@@ -349,6 +373,17 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(23);
                 item.encode(encoder);
             }
+            Self::InstallKeyShard {
+                domain,
+                distribution,
+                shard_index,
+            } => {
+                encoder.unsigned(24);
+                encoder.array(3);
+                domain.encode(encoder);
+                distribution.encode(encoder);
+                encoder.unsigned(u64::from(*shard_index));
+            }
         }
     }
 
@@ -393,6 +428,18 @@ impl WireValue for SessionEvent {
             23 => Ok(Self::CacheResourceSealProof(Box::new(
                 CachedResourceSealProof::decode(decoder)?,
             ))),
+            24 => {
+                decoder.array(3)?;
+                let domain = AccessDomainId::decode(decoder)?;
+                let distribution = ObjectId::decode(decoder)?;
+                let shard_index =
+                    u32::try_from(decoder.unsigned()?).map_err(|_| DecodeError::IntegerOverflow)?;
+                Ok(Self::InstallKeyShard {
+                    domain,
+                    distribution,
+                    shard_index,
+                })
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

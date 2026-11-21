@@ -20,8 +20,9 @@ use crate::grants::{GrantAudience, SignedGrantV1};
 use crate::identity::VerifiedDevice;
 use crate::journal::{Entry, Journal};
 use crate::keys::{
-    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution, PhaseAccessGrant,
-    PhaseAccessGrantSource, PhaseKeySource, PhaseSecretBinding,
+    DomainIndexBinding, HistoryGrantSource, HistoryKeyGrant, KeyDistribution,
+    KeyDistributionPayload, PhaseAccessGrant, PhaseAccessGrantSource, PhaseKeySource,
+    PhaseSecretBinding,
 };
 use crate::persistent_map::{PersistentMap, PersistentSet};
 use crate::{
@@ -372,7 +373,9 @@ impl ControlRecord<DomainProposal> {
         }
         match &request.action.change {
             DomainChange::RotateSecret { distribution } => {
-                required.extend(distribution.plan.identities.iter().map(|(&u, &c)| (u, c)));
+                if let Some(shard) = distribution.inline_shard() {
+                    required.extend(shard.identities.iter().map(|(&u, &c)| (u, c)));
+                }
             }
             DomainChange::GrantHistory { grant } => {
                 required.extend(
@@ -548,6 +551,7 @@ pub struct Authority {
     history_readers: Arc<BTreeSet<(ObjectId, UserId)>>,
     phase_grants: PersistentMap<DomainControlId, Arc<PhaseAccessGrantSource>>,
     phase_grant_readers: Arc<BTreeSet<(ObjectId, UserId)>>,
+    key_sources: PersistentMap<ObjectId, Arc<PhaseKeySource>>,
     known_grants: PersistentMap<InvitationId, Arc<SignedGrantV1>>,
     confirmations: seals::Confirmations,
     management_suspended: bool,
@@ -632,6 +636,7 @@ impl Authority {
             history_readers: Arc::new(BTreeSet::new()),
             phase_grants: PersistentMap::new(),
             phase_grant_readers: Arc::new(BTreeSet::new()),
+            key_sources: PersistentMap::new(),
             known_grants: PersistentMap::new(),
             confirmations: seals::Confirmations::default(),
             management_suspended: false,
@@ -889,6 +894,10 @@ impl Authority {
         self.known_grants.values().map(|g| (**g).clone()).collect()
     }
 
+    pub fn has_phase_grant_for(&self, subject: Subject, distribution: ObjectId) -> bool {
+        self.phase_grant_for(subject, distribution).is_some()
+    }
+
     pub(crate) fn phase_grant_for(
         &self,
         subject: Subject,
@@ -987,6 +996,59 @@ impl Authority {
         Ok(entry.state.members.keys().copied().collect())
     }
 
+    pub(crate) fn control_member_count_at(&self, id: DomainControlId) -> Result<usize, RuleError> {
+        Ok(self.control_entry(id.object_id())?.state.members.len())
+    }
+
+    pub(crate) fn key_source_by_distribution(
+        &self,
+        distribution: ObjectId,
+    ) -> Option<&Arc<PhaseKeySource>> {
+        self.key_sources.get(&distribution)
+    }
+
+    pub(crate) fn control_key_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<&Arc<PhaseKeySource>, RuleError> {
+        self.control_entry(policy.object_id())?
+            .state
+            .keys
+            .as_ref()
+            .ok_or(RuleError::WaitingKeys)
+    }
+
+    pub fn key_distribution_by_id(&self, distribution: ObjectId) -> Option<&KeyDistribution> {
+        self.key_sources
+            .get(&distribution)
+            .map(|source| &source.distribution)
+    }
+
+    pub fn qualified_key_distribution(&self) -> Option<(ObjectId, &KeyDistribution)> {
+        let head = self.qualified_head().ok()?;
+        let source = head.state.keys.as_ref()?;
+        Some((source.binding().distribution, &source.distribution))
+    }
+
+    pub fn has_member_at_control(
+        &self,
+        policy: DomainControlId,
+        user: UserId,
+    ) -> Result<bool, RuleError> {
+        self.has_member_at(policy, user)
+    }
+
+    pub fn installed_shard_index_for_user(
+        &self,
+        distribution: ObjectId,
+        user: UserId,
+    ) -> Option<u32> {
+        self.key_sources
+            .get(&distribution)?
+            .shard_for_user(user)
+            .map(|shard| shard.shard_index)
+    }
+
     /// Public material for a current signed recipient, without completing the
     /// head's metadata or admitting a proposed member. Output uses key_source.
     pub(crate) fn material_key_source(
@@ -1018,14 +1080,21 @@ impl Authority {
             .keys
             .as_ref()
             .ok_or(RuleError::WaitingKeys)?;
-        if source
-            .distribution
-            .plan
-            .identities
-            .keys()
-            .any(|user| !head.state.members.contains_key(user))
-        {
-            return Err(RuleError::NotAuthorized);
+        match &source.distribution.payload {
+            KeyDistributionPayload::Inline(shard) => {
+                if shard
+                    .identities
+                    .keys()
+                    .any(|member| !head.state.members.contains_key(member))
+                {
+                    return Err(RuleError::NotAuthorized);
+                }
+            }
+            KeyDistributionPayload::External => {
+                if !self.has_member_at(source.distribution.base, user)? {
+                    return Err(RuleError::NotAuthorized);
+                }
+            }
         }
         Ok(source)
     }
@@ -1111,6 +1180,9 @@ impl Authority {
         }
         state.phase_policies.insert(control);
         let selected = self.selected_history.successor(request.predecessor)?;
+        let rotated_source = matches!(request.action.change, DomainChange::RotateSecret { .. })
+            .then(|| state.keys.clone())
+            .flatten();
         self.journal.insert(
             id,
             BTreeSet::from([request.predecessor_id()]),
@@ -1118,6 +1190,10 @@ impl Authority {
             false,
             false,
         )?;
+        if let Some(source) = rotated_source {
+            self.key_sources
+                .insert(source.binding().distribution, source);
+        }
         self.domain_control = crate::lifetime::Lifetime::default();
         if let DomainChange::SetMember {
             user,
@@ -1266,9 +1342,9 @@ impl Authority {
     ) -> Result<&Entry<DomainState>, RuleError> {
         let previous = self.control_predecessor(request)?;
         if let DomainChange::RotateSecret { distribution } = &request.action.change
-            && (distribution.plan.base != request.predecessor
-                || distribution.plan.domain != self.domain
-                || distribution.plan.phase != next(previous.state.phase)?)
+            && (distribution.base != request.predecessor
+                || distribution.domain != self.domain
+                || distribution.phase != next(previous.state.phase)?)
         {
             return Err(RuleError::WrongScope);
         }
@@ -1309,7 +1385,7 @@ impl Authority {
                 if pg.plan.domain != self.domain
                     || pg.plan.base != request.predecessor
                     || pg.plan.phase != previous.state.phase
-                    || pg.plan.profile != source.distribution.plan.profile
+                    || pg.plan.profile != source.distribution.profile
                     || &pg.source_binding != source.binding()
                     || pg.plan.identities.len() != 1
                     || !pg.plan.identities.contains_key(user)
@@ -1338,7 +1414,7 @@ impl Authority {
             if grant.plan.domain != self.domain
                 || grant.plan.base != request.predecessor
                 || grant.plan.phase != previous.state.phase
-                || grant.plan.profile != source.distribution.plan.profile
+                || grant.plan.profile != source.distribution.profile
                 || &grant.source_binding != source.binding()
                 || grant.plan.identities.len() != 1
             {
@@ -1557,7 +1633,13 @@ impl Authority {
                     return Err(RuleError::NotAuthorized);
                 }
                 state.phase = next(state.phase)?;
-                state.keys = Some(Arc::new(PhaseKeySource::new(*distribution.clone())));
+                let dist_id = distribution.id();
+                let source = self
+                    .key_sources
+                    .get(&dist_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(PhaseKeySource::new(*distribution.clone())));
+                state.keys = Some(source);
             }
             DomainChange::GrantHistory { .. } => {}
             DomainChange::SetMember {
@@ -1725,7 +1807,7 @@ impl Authority {
                 };
                 if grant.plan.domain != self.domain
                     || grant.plan.phase != previous.phase
-                    || grant.plan.profile != source.distribution.plan.profile
+                    || grant.plan.profile != source.distribution.profile
                     || &grant.source_binding != source.binding()
                     || grant.plan.identities.len() != 1
                 {

@@ -5018,6 +5018,17 @@ async fn serve_replica_stream<
                     .await?;
             }
         }
+        ReplicaIncoming::KeyShard(inc) => {
+            let mut server = inner.with_committed_session(|s| inc.qualify(s)).await?;
+            while let Some(req) = server.receive().await? {
+                let mut reply = inner
+                    .with_committed_session(|s| req.prepare_reply(s))
+                    .await?;
+                server = inner
+                    .send_committed_session(|s, cx| reply.poll_send(s, cx))
+                    .await?;
+            }
+        }
         ReplicaIncoming::ResourceSeal(inc) => {
             let target = inc.scope().target;
             let req = inc.receive().await?;

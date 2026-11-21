@@ -20,7 +20,7 @@ fn domain_seal_scope_is_strict_and_disjoint() {
     assert!(ReplicaBodyScope::from_canonical_bytes(&bytes).is_err());
     assert!(ReplicaResourceSealScope::from_canonical_bytes(&bytes).is_err());
     assert!(ReplicaCustodyScope::from_canonical_bytes(&bytes).is_err());
-    for (offset, value) in [(1, 0), (1, 2), (2, 12), (37, 0)] {
+    for (offset, value) in [(1, 0), (1, 2), (2, 13), (37, 0)] {
         let mut invalid = bytes.clone();
         invalid[offset] = value;
         assert!(ReplicaStreamScope::from_canonical_bytes(&invalid).is_err());

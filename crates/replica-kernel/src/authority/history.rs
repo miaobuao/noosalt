@@ -150,7 +150,10 @@ impl Authority {
         }
         let entry = self.journal.get(policy.object_id())?;
         let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
-        if source.distribution.plan.identities.contains_key(&user) {
+        if self
+            .has_member_at(source.distribution.base, user)
+            .unwrap_or(false)
+        {
             return Ok(());
         }
         let distribution = source.binding().distribution;
@@ -207,7 +210,9 @@ impl Authority {
         let entry = self.journal.get(policy.object_id())?;
         let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
         let dist = source.binding().distribution;
-        if source.distribution.plan.identities.contains_key(&user)
+        if self
+            .has_member_at(source.distribution.base, user)
+            .unwrap_or(false)
             || self.history_readers.contains(&(dist, user))
             || self.phase_grant_readers.contains(&(dist, user))
         {
@@ -402,7 +407,7 @@ impl Authority {
         else {
             return false;
         };
-        if source.distribution.plan.identities.get(&user) == Some(&user_control) {
+        if source.user_control_for(user) == Some(user_control) {
             return true;
         }
         let distribution = source.binding().distribution;
@@ -433,7 +438,10 @@ impl Authority {
         else {
             return false;
         };
-        if source.distribution.plan.identities.contains_key(&user) {
+        if self
+            .has_member_at(source.distribution.base, user)
+            .unwrap_or(false)
+        {
             return false;
         }
         let distribution = source.binding().distribution;
@@ -465,7 +473,7 @@ impl Authority {
         let Some(source) = entry.state.keys.as_ref() else {
             return false;
         };
-        if source.distribution.plan.identities.get(&user) == Some(&user_control) {
+        if source.user_control_for(user) == Some(user_control) {
             return true;
         }
         let distribution = source.binding().distribution;

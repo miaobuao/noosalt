@@ -1,6 +1,12 @@
 use crate::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use crate::{AccessDomainId, DeviceId, KeyContextId, ProtocolProfileId, ReceivingKeyId, UserId};
 
+mod shards;
+pub use shards::{
+    KEY_SHARD_MERKLE_FANOUT, KEY_SHARD_TARGET_RECIPIENTS, KeyEnvelopeShardV1, KeyShardNodeRefV1,
+    KeyShardProofLevelV1, KeyShardProofV1, KeyShardTreeManifestV1,
+};
+
 /// Commitment to a high-entropy phase secret in its exact envelope context.
 /// This is public data, not the secret, a password verifier or access authority.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

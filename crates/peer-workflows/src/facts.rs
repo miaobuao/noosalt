@@ -80,5 +80,67 @@ pub(crate) fn apply_control_with_guard(
         }
     }
     guard(kernel)?;
-    Ok(kernel.apply_control(transition)?)
+    let mut preloaded_shards = Vec::new();
+    match transition {
+        ControlTransition::ObserveDomain(record) => {
+            if let replica_kernel::authority::DomainChange::RotateSecret { distribution } =
+                &record.request.body.action.change
+                && distribution.is_external()
+            {
+                let dist_id = distribution.id();
+                let mut users = [
+                    record.host.subject.user,
+                    record.request.body.requester.subject.user,
+                ];
+                users.sort();
+                let mut prev = None;
+                for user in users {
+                    if prev == Some(user) {
+                        continue;
+                    }
+                    prev = Some(user);
+                    if let Some(proof) =
+                        crate::key_shards::load_proof_for_user(store, dist_id, user, &mut || {
+                            guard(kernel)
+                        })?
+                    {
+                        preloaded_shards.push((distribution.domain, dist_id, proof));
+                    }
+                }
+            }
+        }
+        ControlTransition::ObserveUser(record) => {
+            let user = record.host.subject.user;
+            let domains = kernel.domain_ids();
+            for domain in domains {
+                let candidate = kernel.authority(domain).ok().and_then(|authority| {
+                    let (dist_id, dist) = authority.qualified_key_distribution()?;
+                    if dist.is_external()
+                        && authority
+                            .installed_shard_index_for_user(dist_id, user)
+                            .is_none()
+                    {
+                        Some(dist_id)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(dist_id) = candidate
+                    && let Some(proof) =
+                        crate::key_shards::load_proof_for_user(store, dist_id, user, &mut || {
+                            guard(kernel)
+                        })?
+                {
+                    preloaded_shards.push((domain, dist_id, proof));
+                }
+            }
+        }
+        _ => {}
+    }
+    guard(kernel)?;
+    kernel.apply_control(transition)?;
+    for (domain, dist_id, proof) in preloaded_shards {
+        let _ = kernel.install_key_shard_proof(domain, dist_id, &proof)?;
+    }
+    Ok(())
 }

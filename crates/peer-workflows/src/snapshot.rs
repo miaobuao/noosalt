@@ -11,6 +11,7 @@ use crate::control_work::DomainControlWorkIndex;
 use crate::custody::CustodyIndex;
 use crate::invitation::InvitationIndex;
 use crate::journal::{SessionCheckpoint, SessionEvent};
+use crate::key_shards::InstalledKeyShardIndex;
 use crate::onboarding::UserSetupState;
 use crate::outbox::ManagementOutboxIndex;
 use crate::pairing::PairingIndex;
@@ -135,6 +136,7 @@ pub(crate) struct SessionSnapshotV1 {
     pub pairing: PairingIndex,
     pub invitations: InvitationIndex,
     pub seal_cache: ResourceSealProofIndex,
+    pub key_shards: InstalledKeyShardIndex,
 }
 
 /// Borrowed view used to encode `SessionSnapshotV1` directly from live session
@@ -158,6 +160,7 @@ pub(crate) struct SessionSnapshotRef<'a> {
     pub pairing: &'a PairingIndex,
     pub invitations: &'a InvitationIndex,
     pub seal_cache: &'a ResourceSealProofIndex,
+    pub key_shards: &'a InstalledKeyShardIndex,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -181,8 +184,9 @@ fn encode_snapshot_fields(
     pairing: &PairingIndex,
     invitations: &InvitationIndex,
     seal_cache: &ResourceSealProofIndex,
+    key_shards: &InstalledKeyShardIndex,
 ) {
-    encoder.array(19);
+    encoder.array(20);
     SchemaVersion.encode(encoder);
     encoder.unsigned(sequence);
     tail.encode(encoder);
@@ -220,6 +224,7 @@ fn encode_snapshot_fields(
     pairing.encode_snapshot(encoder);
     invitations.encode_snapshot(encoder);
     seal_cache.encode_snapshot(encoder);
+    key_shards.encode_snapshot(encoder);
 }
 
 impl WireValue for SessionSnapshotRef<'_> {
@@ -244,6 +249,7 @@ impl WireValue for SessionSnapshotRef<'_> {
             self.pairing,
             self.invitations,
             self.seal_cache,
+            self.key_shards,
         );
     }
 
@@ -274,11 +280,12 @@ impl WireValue for SessionSnapshotV1 {
             &self.pairing,
             &self.invitations,
             &self.seal_cache,
+            &self.key_shards,
         );
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(19)?;
+        decoder.array(20)?;
         SchemaVersion::decode(decoder)?;
         let sequence = decoder.unsigned()?;
         if sequence == 0 {
@@ -335,6 +342,7 @@ impl WireValue for SessionSnapshotV1 {
         let pairing = PairingIndex::decode_snapshot(decoder)?;
         let invitations = InvitationIndex::decode_snapshot(decoder)?;
         let seal_cache = ResourceSealProofIndex::decode_snapshot(decoder)?;
+        let key_shards = InstalledKeyShardIndex::decode_snapshot(decoder)?;
         Ok(Self {
             sequence,
             tail,
@@ -354,6 +362,7 @@ impl WireValue for SessionSnapshotV1 {
             pairing,
             invitations,
             seal_cache,
+            key_shards,
         })
     }
 }

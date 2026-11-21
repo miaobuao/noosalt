@@ -114,7 +114,7 @@ impl PreparedDomainControl {
 
     fn status(&self) -> DomainControlWorkStatus {
         let phase = match &self.request.body.action.change {
-            DomainChange::RotateSecret { distribution } => distribution.plan.phase,
+            DomainChange::RotateSecret { distribution } => distribution.phase,
             DomainChange::GrantHistory { grant } => grant.plan.recipients.phase,
             _ => unreachable!("only consistent control requests enter the preparation index"),
         };
@@ -142,10 +142,10 @@ impl PreparedDomainControl {
                 DomainControlWorkIntent::Rotation(intent),
                 DomainChange::RotateSecret { distribution },
             ) => {
-                distribution.plan.domain == intent.domain
-                    && distribution.plan.base == intent.base
-                    && distribution.plan.profile == intent.profile
-                    && distribution.plan.nonce == intent.nonce
+                distribution.domain == intent.domain
+                    && distribution.base == intent.base
+                    && distribution.profile == intent.profile
+                    && distribution.nonce == intent.nonce
             }
             (
                 DomainControlWorkIntent::HistoryGrant(intent),

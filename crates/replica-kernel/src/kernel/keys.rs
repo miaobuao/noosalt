@@ -5,9 +5,13 @@ use protocol_crypto::{
     DomainIndexKey, EntropySource, HpkeReceivingKey, PhaseSecret, open_index_envelope,
     seal_index_envelope, seal_key_envelope,
 };
-use protocol_types::envelope::{EnvelopeContextV1, EnvelopeRecipientV1, KeyEnvelopeV1};
+use protocol_types::envelope::{
+    EnvelopeContextV1, EnvelopeRecipientV1, KEY_SHARD_TARGET_RECIPIENTS, KeyEnvelopeShardV1,
+    KeyEnvelopeV1, KeyShardProofV1,
+};
 use protocol_types::{
-    AccessDomainId, DomainControlId, IntentNonce, ProtocolProfileId, UserControlId, UserId,
+    AccessDomainId, DomainControlId, IntentNonce, ObjectId, ProtocolProfileId, UserControlId,
+    UserId,
 };
 
 use super::{Caller, Generations, Kernel};
@@ -15,15 +19,16 @@ use crate::authority::Authority;
 use crate::control::next;
 use crate::identity::VerifiedDevice;
 use crate::keys::{
-    DomainIndexBinding, KeyDistribution, PhaseAccessGrant, PhaseAccessGrantSource, PhaseKeySource,
-    PhaseMaterialEvidence, PhaseSecretBinding, RecipientPlan,
+    DomainIndexBinding, KeyDistribution, KeyDistributionPayload, KeyShardTree, PhaseAccessGrant,
+    PhaseAccessGrantSource, PhaseKeySource, PhaseMaterialEvidence, PhaseSecretBinding,
+    RecipientPlan,
 };
 use crate::{RuleError, Subject};
 
 struct ResolvedPhaseEnvelope<'a> {
     context: &'a EnvelopeContextV1,
-    envelope: &'a KeyEnvelopeV1,
-    index: Option<(&'a EnvelopeContextV1, &'a KeyEnvelopeV1)>,
+    envelope: KeyEnvelopeV1,
+    index: Option<(&'a EnvelopeContextV1, KeyEnvelopeV1)>,
 }
 
 /// Isolated effects for a signed control, not durable CryptoReady. The host
@@ -31,6 +36,7 @@ struct ResolvedPhaseEnvelope<'a> {
 pub struct PreparedKeyDistribution {
     distribution: KeyDistribution,
     secret: PhaseSecret,
+    shards: KeyShardTree,
 }
 
 impl PreparedKeyDistribution {
@@ -40,6 +46,10 @@ impl PreparedKeyDistribution {
 
     pub fn secret(&self) -> &PhaseSecret {
         &self.secret
+    }
+
+    pub fn shards(&self) -> &KeyShardTree {
+        &self.shards
     }
 }
 
@@ -52,6 +62,7 @@ impl PreparedKeyDistribution {
 pub struct KeyPublication {
     phase: PhaseSecretHandle,
     source: Arc<PhaseKeySource>,
+    shards: Vec<Arc<KeyEnvelopeShardV1>>,
     phase_grants: Vec<Arc<PhaseAccessGrantSource>>,
 }
 
@@ -134,42 +145,204 @@ impl Kernel {
         self.check_key_distribution_authority(caller, domain)?;
         let authority = self.authority(domain)?;
         self.check_domain_index_key(domain, index)?;
-        let mut identities = BTreeMap::new();
-        for user in authority.members()? {
-            identities.insert(user, self.identity(user)?.current_control()?);
+        let base = authority.current_control()?;
+        let phase = next(authority.current_phase()?)?;
+        let members = authority.members()?;
+        if members.is_empty() {
+            return Err(RuleError::RecipientsMismatch);
         }
-        let plan = RecipientPlan {
+
+        // Partition sorted members into <= KEY_SHARD_TARGET_RECIPIENTS shards
+        // without splitting any single user across shard boundaries.
+        let mut planned: Vec<(BTreeMap<UserId, UserControlId>, Vec<EnvelopeRecipientV1>)> =
+            Vec::new();
+        let mut current_identities = BTreeMap::new();
+        let mut current_recipients = Vec::new();
+        for user in members {
+            let identity = self.identity(user)?;
+            let frontier = identity.current_control()?;
+            let mut user_recipients: Vec<EnvelopeRecipientV1> = identity
+                .active_devices()?
+                .into_iter()
+                .map(|device| recipient(&device))
+                .collect();
+            user_recipients.sort();
+            if !current_identities.is_empty()
+                && current_recipients.len() + user_recipients.len() > KEY_SHARD_TARGET_RECIPIENTS
+            {
+                planned.push((
+                    std::mem::take(&mut current_identities),
+                    std::mem::take(&mut current_recipients),
+                ));
+            }
+            current_identities.insert(user, frontier);
+            current_recipients.extend(user_recipients);
+        }
+        if !current_identities.is_empty() {
+            planned.push((current_identities, current_recipients));
+        }
+
+        let shard_count = u32::try_from(planned.len()).map_err(|_| RuleError::CounterExhausted)?;
+        let (plan_root, member_count, recipient_count) =
+            KeyShardTree::compute_plan_root(&planned).map_err(|_| RuleError::RecipientsMismatch)?;
+        let context = KeyDistribution::context_for_parts(
             domain,
-            base: authority.current_control()?,
-            phase: next(authority.current_phase()?)?,
+            base,
+            phase,
             profile,
             nonce,
-            recipients: self.recipients_at(&identities)?,
-            identities,
-        };
-        self.require_exact_current_recipients(&plan)?;
+            member_count,
+            recipient_count,
+            shard_count,
+            plan_root,
+        );
+        let index_context = KeyDistribution::index_context_for_parts(
+            domain,
+            base,
+            phase,
+            profile,
+            nonce,
+            member_count,
+            recipient_count,
+            shard_count,
+            plan_root,
+        );
+
         let secret = PhaseSecret::generate(entropy)?;
-        let context = plan.context();
-        let envelopes = plan
-            .recipients
-            .iter()
-            .map(|recipient| seal_key_envelope(&context, recipient, &secret, entropy))
-            .collect::<Result<_, _>>()?;
-        let index_context = plan.index_context();
-        let index_envelopes = plan
-            .recipients
-            .iter()
-            .map(|recipient| seal_index_envelope(&index_context, recipient, index, entropy))
-            .collect::<Result<_, _>>()?;
-        Ok(PreparedKeyDistribution {
-            distribution: KeyDistribution {
-                plan,
-                commitment: secret.commitment(&context),
+        let mut shards = Vec::with_capacity(planned.len());
+        for (idx, (identities, recipients)) in planned.into_iter().enumerate() {
+            let first_user = *identities
+                .first_key_value()
+                .ok_or(RuleError::RecipientsMismatch)?
+                .0;
+            let last_user = *identities
+                .last_key_value()
+                .ok_or(RuleError::RecipientsMismatch)?
+                .0;
+            let envelopes = recipients
+                .iter()
+                .map(|r| seal_key_envelope(&context, r, &secret, entropy))
+                .collect::<Result<Vec<_>, _>>()?;
+            let index_envelopes = recipients
+                .iter()
+                .map(|r| seal_index_envelope(&index_context, r, index, entropy))
+                .collect::<Result<Vec<_>, _>>()?;
+            shards.push(KeyEnvelopeShardV1 {
+                shard_index: idx as u32,
+                first_user,
+                last_user,
+                identities,
+                recipients,
                 envelopes,
                 index_envelopes,
-            },
+            });
+        }
+        let tree = KeyShardTree::from_shards(shards).map_err(|_| RuleError::RecipientsMismatch)?;
+        debug_assert_eq!(tree.plan_root(), plan_root);
+        let payload = if tree.shard_count() == 1 {
+            KeyDistributionPayload::Inline(Box::new(tree.shards()[0].clone()))
+        } else {
+            KeyDistributionPayload::External
+        };
+        let distribution = KeyDistribution {
+            domain,
+            base,
+            phase,
+            profile,
+            nonce,
+            member_count: tree.member_count(),
+            recipient_count: tree.recipient_count(),
+            shard_count: tree.shard_count(),
+            plan_root: tree.plan_root(),
+            shards_root: tree.shards_root(),
+            commitment: secret.commitment(&context),
+            payload,
+        };
+        Ok(PreparedKeyDistribution {
+            distribution,
             secret,
+            shards: tree,
         })
+    }
+
+    /// Verify a content-addressed `KeyShardProofV1` against the accepted
+    /// `PhaseKeySource` for `(domain, distribution)`, check every member in the
+    /// shard against `distribution.base` and every locally known `Identity`, and
+    /// install it into memory. Returns `Ok(true)` if newly installed.
+    pub fn install_key_shard_proof(
+        &mut self,
+        domain: AccessDomainId,
+        distribution: ObjectId,
+        proof: &KeyShardProofV1,
+    ) -> Result<bool, RuleError> {
+        if self.locked {
+            return Err(RuleError::Locked);
+        }
+        let authority = self.authority(domain)?;
+        let source = authority
+            .key_source_by_distribution(distribution)
+            .cloned()
+            .ok_or(RuleError::WrongScope)?;
+        if !source.distribution.verify_shard_proof(proof) {
+            return Err(RuleError::RecipientsMismatch);
+        }
+        for &user in proof.shard.identities.keys() {
+            if !authority.has_member_at(source.distribution.base, user)? {
+                return Err(RuleError::RecipientsMismatch);
+            }
+        }
+        for (&user, &ctrl) in &proof.shard.identities {
+            if let Some(identity) = self.identities.get(&user) {
+                let mut expected: Vec<EnvelopeRecipientV1> = identity
+                    .devices_at(ctrl)?
+                    .into_iter()
+                    .map(|device| recipient(&device))
+                    .collect();
+                expected.sort();
+                let actual: Vec<&EnvelopeRecipientV1> = proof
+                    .shard
+                    .recipients
+                    .iter()
+                    .filter(|r| r.user == user)
+                    .collect();
+                if expected.len() != actual.len()
+                    || !expected.iter().zip(actual.iter()).all(|(a, b)| a == *b)
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+        }
+        let installed = source.install_verified_shard(proof.shard.clone());
+        if installed {
+            self.scope_dependencies.invalidate_domain(domain);
+        }
+        Ok(installed)
+    }
+
+    /// Return all selected phase policies whose `KeyDistribution` is `External`,
+    /// covers `caller.subject.user` at `distribution.base`, and lacks an
+    /// installed shard covering `caller.subject.user`.
+    pub fn missing_key_shard_distributions(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<Vec<(DomainControlId, ObjectId)>, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        let user = caller.subject.user;
+        let mut missing = Vec::new();
+        for policy in authority.selected_phase_key_policies()? {
+            let source = authority.control_key_source(policy)?;
+            if source.distribution.is_external()
+                && authority
+                    .has_member_at(source.distribution.base, user)
+                    .unwrap_or(false)
+                && !source.has_shard_for_user(user)
+            {
+                missing.push((policy, source.binding().distribution));
+            }
+        }
+        Ok(missing)
     }
 
     /// Build an O(1) incremental `PhaseAccessGrant` for `target_user`'s current
@@ -210,7 +383,7 @@ impl Kernel {
             domain,
             base: authority.current_control()?,
             phase: authority.current_phase()?,
-            profile: source.distribution.plan.profile,
+            profile: source.distribution.profile,
             nonce,
             recipients: self.recipients_at(&identities)?,
             identities,
@@ -248,10 +421,12 @@ impl Kernel {
         let phase = self.open_phase_secret_handle(caller, domain)?;
         let authority = self.authority(domain)?;
         let source = authority.key_source()?;
+        let shards = source.installed_shards_snapshot();
         let phase_grants = authority.matching_phase_grants(source.binding().distribution);
         Ok(KeyPublication {
             phase,
             source: Arc::clone(source),
+            shards,
             phase_grants,
         })
     }
@@ -368,7 +543,7 @@ impl Kernel {
         (
             &'a Arc<PhaseKeySource>,
             &'a EnvelopeContextV1,
-            &'a KeyEnvelopeV1,
+            KeyEnvelopeV1,
         ),
         RuleError,
     > {
@@ -423,7 +598,7 @@ impl Kernel {
         (
             &'a Arc<PhaseKeySource>,
             &'a EnvelopeContextV1,
-            &'a KeyEnvelopeV1,
+            KeyEnvelopeV1,
         ),
         RuleError,
     > {
@@ -473,7 +648,7 @@ impl Kernel {
         let resolved = self.resolve_phase_envelope(authority, source, handle.caller, true)?;
         let (index_context, envelope) = resolved.index.ok_or(RuleError::NotAuthorized)?;
         let expected = recipient(&self.current_subject(handle.caller)?);
-        let index = open_index_envelope(index_context, &expected, key, envelope)?;
+        let index = open_index_envelope(index_context, &expected, key, &envelope)?;
         self.check_domain_index_key(binding.domain, &index)?;
         Ok(index)
     }
@@ -543,7 +718,11 @@ impl Kernel {
         &self,
         authority: &Authority,
         source: &PhaseKeySource,
+        subject: Subject,
     ) -> Result<(), RuleError> {
+        if self.identity(subject.user)?.current_control().is_err() {
+            return Err(RuleError::StaleGeneration);
+        }
         let current_rev = authority
             .is_current_key_source(source)
             .then(|| self.scope_dependencies.revision(authority.domain()))
@@ -553,7 +732,32 @@ impl Kernel {
         {
             return Ok(());
         }
-        self.require_no_retired_recipients(&source.distribution.plan)?;
+        match &source.distribution.payload {
+            KeyDistributionPayload::Inline(shard) => {
+                self.require_no_retired_recipients_for(&shard.identities, &shard.recipients)?;
+            }
+            KeyDistributionPayload::External => {
+                for shard in source.installed_shards_snapshot() {
+                    for &user in shard.identities.keys() {
+                        if let Some(identity) = self.identities.get(&user)
+                            && identity.current_control().is_err()
+                        {
+                            return Err(RuleError::StaleGeneration);
+                        }
+                    }
+                    for expected in &shard.recipients {
+                        if let Some(identity) = self.identities.get(&expected.user) {
+                            let device = identity
+                                .current_device(expected.device)
+                                .map_err(|_| RuleError::StaleGeneration)?;
+                            if recipient(&device) != *expected {
+                                return Err(RuleError::StaleGeneration);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for pg in authority.matching_phase_grants(source.binding().distribution) {
             if let Some(rev) = current_rev
                 && pg.is_verified_at(rev)
@@ -578,39 +782,49 @@ impl Kernel {
         subject: Subject,
         require_index: bool,
     ) -> Result<ResolvedPhaseEnvelope<'a>, RuleError> {
-        self.verify_phase_recipients_unretired(authority, source)?;
-        if let Ok(env) = envelope_for(&source.distribution.envelopes, subject) {
+        self.verify_phase_recipients_unretired(authority, source, subject)?;
+        if let Some(shard) = source.shard_for_user(subject.user)
+            && let Ok(env) = envelope_for(&shard.envelopes, subject)
+        {
             let index = if require_index {
                 Some((
                     source.index_context(),
-                    envelope_for(&source.distribution.index_envelopes, subject)?,
+                    envelope_for(&shard.index_envelopes, subject)?.clone(),
                 ))
             } else {
                 None
             };
             return Ok(ResolvedPhaseEnvelope {
                 context: &source.binding().context,
-                envelope: env,
+                envelope: env.clone(),
                 index,
             });
         }
-        let pg = authority
-            .phase_grant_for(subject, source.binding().distribution)
-            .ok_or(RuleError::NotAuthorized)?;
-        let env = envelope_for(&pg.grant.envelopes, subject)?;
-        let index = if require_index {
-            Some((
-                pg.index_context(),
-                envelope_for(&pg.grant.index_envelopes, subject)?,
-            ))
-        } else {
-            None
-        };
-        Ok(ResolvedPhaseEnvelope {
-            context: pg.phase_context(),
-            envelope: env,
-            index,
-        })
+        if let Some(pg) = authority.phase_grant_for(subject, source.binding().distribution) {
+            let env = envelope_for(&pg.grant.envelopes, subject)?;
+            let index = if require_index {
+                Some((
+                    pg.index_context(),
+                    envelope_for(&pg.grant.index_envelopes, subject)?.clone(),
+                ))
+            } else {
+                None
+            };
+            return Ok(ResolvedPhaseEnvelope {
+                context: pg.phase_context(),
+                envelope: env.clone(),
+                index,
+            });
+        }
+        if source.distribution.is_external()
+            && authority
+                .has_member_at(source.distribution.base, subject.user)
+                .unwrap_or(false)
+            && !source.has_shard_for_user(subject.user)
+        {
+            return Err(RuleError::WaitingKeys);
+        }
+        Err(RuleError::NotAuthorized)
     }
 
     /// Recheck immediately before every controlled fragment, including retries.
@@ -620,13 +834,29 @@ impl Kernel {
         recipient: Subject,
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         self.phase_secret_binding(&publication.phase)?;
-        if let Ok(env) = envelope_for(&publication.source.distribution.envelopes, recipient) {
+        if let Some(shard) = publication
+            .shards
+            .iter()
+            .find(|s| s.covers_user(recipient.user) && s.identities.contains_key(&recipient.user))
+            && let Ok(env) = envelope_for(&shard.envelopes, recipient)
+        {
             return Ok(env);
         }
         for pg in publication.phase_grants.iter().rev() {
             if let Ok(env) = envelope_for(&pg.grant.envelopes, recipient) {
                 return Ok(env);
             }
+        }
+        if publication.source.distribution.is_external()
+            && self
+                .authority(publication.source.distribution.domain)?
+                .has_member_at(publication.source.distribution.base, recipient.user)
+                .unwrap_or(false)
+            && !publication.shards.iter().any(|s| {
+                s.covers_user(recipient.user) && s.identities.contains_key(&recipient.user)
+            })
+        {
+            return Err(RuleError::WaitingKeys);
         }
         Err(RuleError::NotAuthorized)
     }
@@ -638,7 +868,12 @@ impl Kernel {
     ) -> Result<&'a KeyEnvelopeV1, RuleError> {
         // The same barrier guards both purpose-separated output lists.
         self.key_envelope(publication, recipient)?;
-        if let Ok(env) = envelope_for(&publication.source.distribution.index_envelopes, recipient) {
+        if let Some(shard) = publication
+            .shards
+            .iter()
+            .find(|s| s.covers_user(recipient.user) && s.identities.contains_key(&recipient.user))
+            && let Ok(env) = envelope_for(&shard.index_envelopes, recipient)
+        {
             return Ok(env);
         }
         for pg in publication.phase_grants.iter().rev() {
@@ -680,21 +915,44 @@ impl Kernel {
         distribution: &KeyDistribution,
     ) -> Result<(), RuleError> {
         let domain = authority.domain();
-        let plan = &distribution.plan;
-        let members = authority.control_members_at(plan.base)?;
-        if plan.domain != domain
-            || members != plan.identities.keys().copied().collect::<Vec<_>>()
-            || self.recipients_at(&plan.identities)? != plan.recipients
-            || !plan
-                .recipients
-                .iter()
-                .eq(distribution.envelopes.iter().map(|e| &e.recipient))
-            || !plan
-                .recipients
-                .iter()
-                .eq(distribution.index_envelopes.iter().map(|e| &e.recipient))
+        if distribution.domain != domain
+            || distribution.member_count == 0
+            || distribution.shard_count == 0
+            || distribution.member_count < distribution.shard_count
         {
             return Err(RuleError::RecipientsMismatch);
+        }
+        match &distribution.payload {
+            KeyDistributionPayload::Inline(shard) => {
+                let members = authority.control_members_at(distribution.base)?;
+                if distribution.shard_count != 1
+                    || shard.shard_index != 0
+                    || members.len() != distribution.member_count as usize
+                    || members != shard.identities.keys().copied().collect::<Vec<_>>()
+                    || self.recipients_at(&shard.identities)? != shard.recipients
+                    || shard.recipients.len() != distribution.recipient_count as usize
+                    || shard.plan_leaf_id() != distribution.plan_root
+                    || shard.shard_leaf_id() != distribution.shards_root
+                    || !shard
+                        .recipients
+                        .iter()
+                        .eq(shard.envelopes.iter().map(|e| &e.recipient))
+                    || !shard
+                        .recipients
+                        .iter()
+                        .eq(shard.index_envelopes.iter().map(|e| &e.recipient))
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
+            KeyDistributionPayload::External => {
+                if distribution.shard_count < 2
+                    || distribution.member_count as usize
+                        != authority.control_member_count_at(distribution.base)?
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+            }
         }
         Ok(())
     }
@@ -713,12 +971,49 @@ impl Kernel {
         Ok(recipients)
     }
 
+    pub(super) fn require_exact_current_key_distribution_recipients(
+        &self,
+        domain: AccessDomainId,
+        distribution: &KeyDistribution,
+    ) -> Result<(), RuleError> {
+        match &distribution.payload {
+            KeyDistributionPayload::Inline(shard) => {
+                self.require_exact_current_recipients_for(&shard.identities, &shard.recipients)
+            }
+            KeyDistributionPayload::External => {
+                let authority = self.authority(domain)?;
+                if distribution.member_count as usize
+                    != authority.control_member_count_at(distribution.base)?
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+                if let Some(source) = authority.key_source_by_distribution(distribution.id()) {
+                    for shard in source.installed_shards_snapshot() {
+                        self.require_exact_current_recipients_for(
+                            &shard.identities,
+                            &shard.recipients,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn require_exact_current_recipients(
         &self,
         plan: &RecipientPlan,
     ) -> Result<(), RuleError> {
+        self.require_exact_current_recipients_for(&plan.identities, &plan.recipients)
+    }
+
+    fn require_exact_current_recipients_for(
+        &self,
+        identities: &BTreeMap<UserId, UserControlId>,
+        expected_recipients: &[EnvelopeRecipientV1],
+    ) -> Result<(), RuleError> {
         let mut recipients = Vec::new();
-        for (user, frontier) in &plan.identities {
+        for (user, frontier) in identities {
             let identity = self.identity(*user)?;
             if identity.current_control()? != *frontier {
                 return Err(RuleError::StaleGeneration);
@@ -728,7 +1023,7 @@ impl Kernel {
             }
         }
         recipients.sort();
-        if recipients != plan.recipients {
+        if recipients != expected_recipients {
             return Err(RuleError::StaleGeneration);
         }
         Ok(())
@@ -738,13 +1033,21 @@ impl Kernel {
         &self,
         plan: &RecipientPlan,
     ) -> Result<(), RuleError> {
-        for user in plan.identities.keys() {
+        self.require_no_retired_recipients_for(&plan.identities, &plan.recipients)
+    }
+
+    fn require_no_retired_recipients_for(
+        &self,
+        identities: &BTreeMap<UserId, UserControlId>,
+        expected_recipients: &[EnvelopeRecipientV1],
+    ) -> Result<(), RuleError> {
+        for user in identities.keys() {
             let identity = self.identity(*user)?;
             if identity.current_control().is_err() {
                 return Err(RuleError::StaleGeneration);
             }
         }
-        for expected in &plan.recipients {
+        for expected in expected_recipients {
             let device = self
                 .identity(expected.user)?
                 .current_device(expected.device)

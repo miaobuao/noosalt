@@ -350,7 +350,9 @@ impl Authority {
                 return Ok(false);
             };
             let dist = source.binding().distribution;
-            let accessible = source.distribution.plan.identities.contains_key(&user)
+            let accessible = self
+                .has_member_at(source.distribution.base, user)
+                .unwrap_or(false)
                 || self.history_readers.contains(&(dist, user))
                 || self.phase_grant_readers.contains(&(dist, user))
                 || self

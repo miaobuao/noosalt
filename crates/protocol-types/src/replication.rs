@@ -11,6 +11,8 @@ mod domain_control;
 pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRequest};
 mod domain_seal;
 pub use domain_seal::ReplicaDomainSealRequest;
+mod key_shard;
+pub use key_shard::ReplicaKeyShardRequest;
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
 mod scope;

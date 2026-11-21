@@ -19,6 +19,7 @@ mod import;
 mod intent;
 mod invitation;
 mod journal;
+mod key_shards;
 mod keyhost;
 mod management;
 mod notification;

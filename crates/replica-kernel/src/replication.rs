@@ -22,6 +22,8 @@ mod domain_control;
 pub use domain_control::ReplicaDomainControlResponse;
 mod domain_seal;
 pub use domain_seal::ReplicaDomainSealResponse;
+mod key_shard;
+pub use key_shard::ReplicaKeyShardResponse;
 mod invitation;
 pub use invitation::{
     DomainInvitationV1, InvitationChallenge, InvitationClaimRequest, InvitationClaimResponse,

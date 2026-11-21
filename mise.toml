@@ -134,6 +134,7 @@ run = [
   "node verification/anti-entropy-cursor/check.mjs",
   "node verification/signed-grants/check.mjs",
   "node verification/gossip-rotation/check.mjs",
+  "node verification/key-distribution/check.mjs",
 ]
 
 [tasks.check-formal-mutations]
@@ -161,4 +162,5 @@ run = [
   "node verification/anti-entropy-cursor/check.mjs --mutations",
   "node verification/signed-grants/check.mjs --mutations",
   "node verification/gossip-rotation/check.mjs --mutations",
+  "node verification/key-distribution/check.mjs --mutations",
 ]
