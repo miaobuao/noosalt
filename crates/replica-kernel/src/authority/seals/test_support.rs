@@ -6,7 +6,7 @@ pub(crate) struct TestSealBasis {
     resource: ResourceId,
     policy: DomainControlId,
     phase: u64,
-    policies: BTreeSet<DomainControlId>,
+    policies: PersistentSet<DomainControlId>,
     confirmations: Confirmations,
     history: SelectedHistory,
 }
@@ -20,25 +20,33 @@ impl TestSealBasis {
         policies: BTreeSet<DomainControlId>,
         sealed: BTreeSet<FactId>,
     ) -> Self {
+        let by_resource = if sealed.is_empty() {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(resource, sealed.clone())])
+        };
         Self {
             domain,
             resource,
             policy,
             phase,
-            policies,
+            policies: policies.into_iter().collect(),
             confirmations: Confirmations {
-                facts: sealed
-                    .into_iter()
-                    .map(|fact| {
-                        (
-                            fact,
-                            Confirmation {
-                                resource,
-                                controls: BTreeSet::from([policy]),
-                            },
-                        )
-                    })
-                    .collect(),
+                inner: Arc::new(ConfirmationsInner {
+                    facts: sealed
+                        .into_iter()
+                        .map(|fact| {
+                            (
+                                fact,
+                                Confirmation {
+                                    resource,
+                                    controls: BTreeSet::from([policy]),
+                                },
+                            )
+                        })
+                        .collect(),
+                    by_resource,
+                }),
             },
             history: SelectedHistory::new(policy),
         }

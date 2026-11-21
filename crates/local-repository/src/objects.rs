@@ -60,6 +60,8 @@ pub struct FileObjectRepository {
     recovery_required: bool,
     #[cfg(all(test, target_os = "linux"))]
     fault: Option<(tests::Boundary, bool)>,
+    #[cfg(all(test, target_os = "linux"))]
+    recover_syncs: usize,
 }
 
 impl FileObjectRepository {
@@ -133,6 +135,8 @@ impl FileObjectRepository {
             recovery_required: true,
             #[cfg(all(test, target_os = "linux"))]
             fault: None,
+            #[cfg(all(test, target_os = "linux"))]
+            recover_syncs: 0,
         };
         repository.recover()?;
         Ok(repository)
@@ -321,13 +325,19 @@ impl ObjectRepository for FileObjectRepository {
     }
 
     fn recover(&mut self) -> Result<(), RepositoryError> {
-        self.recovery_required = true;
+        if !self.recovery_required {
+            return Ok(());
+        }
         // Only synced files can enter objects/. Finish uncertain namespace
         // barriers, but preserve staging as unfinished-work evidence for GC.
         for directory in [&self.objects, &self.staging, &self.directory, &self.parent] {
             directory
                 .sync_all()
                 .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+        #[cfg(all(test, target_os = "linux"))]
+        {
+            self.recover_syncs += 1;
         }
         self.recovery_required = false;
         Ok(())
@@ -336,13 +346,20 @@ impl ObjectRepository for FileObjectRepository {
     fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
         self.check_ready()?;
         let path = self.object_path(id);
-        match path.symlink_metadata() {
+        let metadata = match path.symlink_metadata() {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(_) => return Err(RepositoryError::Unavailable),
-            Ok(_) => {}
+            Ok(metadata) => metadata,
+        };
+        if !metadata.is_file() {
+            return Err(RepositoryError::Corrupt);
         }
         let mut bytes = Vec::new();
-        regular_file(&path)?
+        if let Ok(length) = usize::try_from(metadata.len()) {
+            let _ = bytes.try_reserve_exact(length.saturating_add(1));
+        }
+        File::open(&path)
+            .map_err(unavailable)?
             .read_to_end(&mut bytes)
             .map_err(unavailable)?;
         if ObjectId::for_stored_object(&bytes) != id {

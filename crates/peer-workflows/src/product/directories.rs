@@ -155,20 +155,25 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             });
             let kernel = session.kernel()?;
             let mut domain_contexts = BTreeMap::new();
+            let mut target_kinds = BTreeMap::new();
             let mut entries = Vec::with_capacity(view.entries().len());
             for entry in view.entries() {
                 let target = entry.target();
-                let ctx = domain_contexts
-                    .entry(target.domain)
-                    .or_insert_with(|| session.cached_seal_context(target.domain).ok().flatten());
-                let proofs = ctx
-                    .as_ref()
-                    .map(|c| c.cached_for_resource(target.resource))
-                    .unwrap_or_default();
-                let kind = kernel
-                    .open_read(caller, target.domain, target.resource, &proofs)
-                    .ok()
-                    .and_then(|handle| kernel.resource_kind(&handle).ok().flatten());
+                let kind = *target_kinds
+                    .entry((target.domain, target.resource))
+                    .or_insert_with(|| {
+                        let ctx = domain_contexts.entry(target.domain).or_insert_with(|| {
+                            session.cached_seal_context(target.domain).ok().flatten()
+                        });
+                        let proofs = ctx
+                            .as_ref()
+                            .map(|c| c.cached_for_resource(target.resource))
+                            .unwrap_or_default();
+                        kernel
+                            .open_read(caller, target.domain, target.resource, &proofs)
+                            .ok()
+                            .and_then(|handle| kernel.resource_kind(&handle).ok().flatten())
+                    });
                 entries.push(DirectoryEntrySummary {
                     id: entry.id(),
                     creation: entry.creation(),
@@ -546,11 +551,10 @@ pub(super) fn validate_writable_parent_directory<R: Repository>(
     let _ = kernel.open_phase_secret_handle(caller, parent.domain)?;
     let _ = session.local_device_key(subject)?;
     let handle = kernel.open_read(caller, parent.domain, parent.resource, &[])?;
-    let tips = kernel.directory_tips(&handle)?;
+    let (_, tips) = kernel.directory_snapshot(&handle)?;
     if tips.as_slice().is_empty() {
         return Err(RuleError::InvalidDirectoryMetadata.into());
     }
-    let _ = kernel.directory_view(&handle)?;
     Ok(())
 }
 
@@ -562,8 +566,5 @@ fn snapshot<R: Repository>(
     let proofs = session.cached_resource_seal_proofs(directory)?;
     let kernel = session.kernel()?;
     let handle = kernel.open_read(caller, directory.domain, directory.resource, &proofs)?;
-    Ok((
-        kernel.directory_view(&handle)?,
-        kernel.directory_tips(&handle)?,
-    ))
+    Ok(kernel.directory_snapshot(&handle)?)
 }

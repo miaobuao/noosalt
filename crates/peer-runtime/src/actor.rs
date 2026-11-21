@@ -67,7 +67,61 @@ const REALTIME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REALTIME_FANOUT_CONCURRENCY: usize = 16;
 const MAX_ADDRS_PER_PEER: usize = 16;
 const MAX_UNLISTED_PEER_HINTS: usize = 256;
+pub(crate) const MAX_VERIFIED_COMPLETE_BODIES: usize = 16_384;
+pub(crate) const MAX_ANTI_ENTROPY_QUEUE_BATCH: usize = 64;
 pub(crate) const IDLE_BACKOFF_MAX: Duration = Duration::from_secs(300);
+
+pub(crate) type VerifiedBodyKey = (AccessDomainId, ResourceId, FactId);
+
+pub(crate) struct BoundedBodyCache {
+    cap: usize,
+    set: BTreeSet<VerifiedBodyKey>,
+    order: VecDeque<VerifiedBodyKey>,
+}
+
+impl BoundedBodyCache {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(MAX_VERIFIED_COMPLETE_BODIES)
+    }
+
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            cap,
+            set: BTreeSet::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn contains(&self, key: &VerifiedBodyKey) -> bool {
+        self.set.contains(key)
+    }
+
+    pub(crate) fn insert(&mut self, key: VerifiedBodyKey) -> bool {
+        if self.cap == 0 || self.set.contains(&key) {
+            return false;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key);
+        self.order.push_back(key);
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+}
 
 pub(crate) fn current_unix_secs() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -246,7 +300,9 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub last_progress_emit: BTreeMap<AccessDomainId, Instant>,
     pub sync_wake_seq: u64,
     pub memory_lookup: MemoryLookup,
-    pub verified_complete_bodies: BTreeSet<(AccessDomainId, ResourceId, FactId)>,
+    pub verified_complete_bodies: BoundedBodyCache,
+    pub(crate) cached_authoritative_peers: Option<Arc<BTreeSet<EndpointId>>>,
+    pub(crate) anti_entropy_cursor: Option<EndpointId>,
     pub domain_anchors: BTreeMap<AccessDomainId, DomainControlId>,
     pub identity_profile: IdentityProfileId,
     pub protocol_profile: ProtocolProfileId,
@@ -288,7 +344,12 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         Ok(())
     }
 
+    pub(crate) fn invalidate_authoritative_peers(&mut self) {
+        self.cached_authoritative_peers = None;
+    }
+
     pub fn host_mut(&mut self) -> Result<&mut Host<R, O>, RuntimeError> {
+        self.invalidate_authoritative_peers();
         self.host.as_mut().ok_or(RuntimeError::NoHost)
     }
 
@@ -314,7 +375,10 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         Ok(IntentNonce::from_bytes(bytes))
     }
 
-    pub(crate) fn authoritative_peer_endpoints(&mut self) -> BTreeSet<EndpointId> {
+    pub(crate) fn authoritative_peer_endpoints(&mut self) -> Arc<BTreeSet<EndpointId>> {
+        if let Some(cached) = &self.cached_authoritative_peers {
+            return Arc::clone(cached);
+        }
         let mut peers = BTreeSet::new();
         if let Some(host) = self.host.as_mut() {
             if let Ok(list) = host.known_peer_endpoints() {
@@ -341,6 +405,8 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
                 }
             }
         }
+        let peers = Arc::new(peers);
+        self.cached_authoritative_peers = Some(Arc::clone(&peers));
         peers
     }
 
@@ -406,32 +472,44 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         local_endpoint: EndpointId,
         respect_backoff: bool,
     ) -> bool {
-        let mut peers = self.authoritative_peer_endpoints();
-        peers.remove(&local_endpoint);
-        self.peer_backoff.retain(|ep, _| peers.contains(ep));
-        self.peer_idle.retain(|ep, _| peers.contains(ep));
+        let peers = self.authoritative_peer_endpoints();
+        self.peer_backoff
+            .retain(|ep, _| *ep != local_endpoint && peers.contains(ep));
+        self.peer_idle
+            .retain(|ep, _| *ep != local_endpoint && peers.contains(ep));
         let now = respect_backoff.then(Instant::now);
-        let mut requested = false;
-        for ep in peers {
-            if let Some(now) = now
-                && (self
+        let is_delayed = |state: &Self, ep: &EndpointId| -> bool {
+            now.is_some_and(|now| {
+                state
                     .peer_backoff
-                    .get(&ep)
+                    .get(ep)
                     .is_some_and(|(_, retry_at)| *retry_at > now)
-                    || self
+                    || state
                         .peer_idle
-                        .get(&ep)
-                        .is_some_and(|(_, retry_at)| *retry_at > now))
-            {
+                        .get(ep)
+                        .is_some_and(|(_, retry_at)| *retry_at > now)
+            })
+        };
+
+        let mut requested = false;
+
+        // 1. Always prioritize ready hinted peers (e.g. gossip hints).
+        let hinted_peers: Vec<EndpointId> = self
+            .peer_hints
+            .keys()
+            .copied()
+            .filter(|ep| *ep != local_endpoint && peers.contains(ep))
+            .collect();
+        for ep in hinted_peers {
+            if is_delayed(self, &ep) {
                 continue;
             }
             if !respect_backoff {
                 self.peer_backoff.remove(&ep);
                 self.peer_idle.remove(&ep);
             }
-            let force_full = !respect_backoff || !self.peer_hints.contains_key(&ep);
             if self.sync_state.request_sync(ep) {
-                if force_full {
+                if !respect_backoff {
                     self.peer_hints.entry(ep).or_default().full_sync = true;
                 }
                 requested = true;
@@ -439,6 +517,71 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
                 self.peer_hints.entry(ep).or_default().full_sync = true;
             }
         }
+
+        // 2. Fair round-robin anti-entropy over unhinted peers, bounded per round.
+        let mut unhinted_enqueued = 0_usize;
+        let start_cursor = self.anti_entropy_cursor;
+        let mut last_cursor = start_cursor;
+        let mut try_enqueue_unhinted = |ep: EndpointId| -> bool {
+            if ep == local_endpoint || self.peer_hints.contains_key(&ep) {
+                return false;
+            }
+            if is_delayed(self, &ep) {
+                return false;
+            }
+            if respect_backoff
+                && (self.sync_state.pending().contains(&ep)
+                    || self.sync_state.in_flight().contains_key(&ep))
+            {
+                return false;
+            }
+            if !respect_backoff {
+                self.peer_backoff.remove(&ep);
+                self.peer_idle.remove(&ep);
+            }
+            let enqueued = if self.sync_state.request_sync(ep) {
+                self.peer_hints.entry(ep).or_default().full_sync = true;
+                requested = true;
+                true
+            } else if !respect_backoff {
+                self.peer_hints.entry(ep).or_default().full_sync = true;
+                true
+            } else {
+                false
+            };
+            if enqueued {
+                last_cursor = Some(ep);
+                unhinted_enqueued += 1;
+            }
+            unhinted_enqueued >= MAX_ANTI_ENTROPY_QUEUE_BATCH
+        };
+
+        if let Some(cursor) = start_cursor {
+            let mut full = false;
+            for &ep in peers.range((
+                std::ops::Bound::Excluded(cursor),
+                std::ops::Bound::Unbounded,
+            )) {
+                if try_enqueue_unhinted(ep) {
+                    full = true;
+                    break;
+                }
+            }
+            if !full {
+                for &ep in peers.range(..=cursor) {
+                    if try_enqueue_unhinted(ep) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            for &ep in peers.iter() {
+                if try_enqueue_unhinted(ep) {
+                    break;
+                }
+            }
+        }
+        self.anti_entropy_cursor = last_cursor;
         requested
     }
 }
@@ -649,14 +792,58 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         future: impl Future<Output = Result<T, TransportError>>,
     ) -> Result<T, TransportError> {
         futures_util::pin_mut!(future);
-        self.committed_poll(|state, cx| {
-            if epoch.is_some_and(|epoch| !state.sync_state.is_current_epoch(epoch)) {
-                return Poll::Ready(Err(RuntimeError::Rule(RuleError::StaleGeneration)));
+        #[cfg(target_arch = "wasm32")]
+        let mut waiter = {
+            let guard = self
+                .state
+                .lock()
+                .map_err(|_| RuntimeError::LockPoisoned)
+                .map_err(runtime_to_transport)?;
+            guard.ensure_available().map_err(runtime_to_transport)?;
+            match (&guard.storage_namespace, guard.storage_generation) {
+                (Some(namespace), Some(generation)) => Some(
+                    local_repository::wasm::NamespaceCommitWaiter::new(namespace, generation)
+                        .map_err(RuntimeError::from)
+                        .map_err(runtime_to_transport)?,
+                ),
+                _ => None,
             }
-            future.as_mut().poll(cx).map_err(RuntimeError::Transport)
-        })
-        .await
-        .map_err(runtime_to_transport)
+        };
+        let mut shutdown_rx = self.subscribe_shutdown();
+        tokio::select! {
+            biased;
+            result = poll_fn(|cx| {
+                let guard = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => return Poll::Ready(Err(RuntimeError::LockPoisoned)),
+                };
+                if let Err(error) = guard.ensure_available() {
+                    return Poll::Ready(Err(error));
+                }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(waiter) = waiter.as_mut() {
+                    match waiter.poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(error)) => return Poll::Ready(Err(error.into())),
+                        Poll::Ready(Ok(())) => {}
+                    }
+                }
+                if epoch.is_some_and(|epoch| !guard.sync_state.is_current_epoch(epoch)) {
+                    return Poll::Ready(Err(RuntimeError::Rule(RuleError::StaleGeneration)));
+                }
+                drop(guard);
+                future.as_mut().poll(cx).map_err(RuntimeError::Transport)
+            }) => result.map_err(runtime_to_transport),
+            _ = wait_for_shutdown(&mut shutdown_rx) => {
+                let guard = self
+                    .state
+                    .lock()
+                    .map_err(|_| RuntimeError::LockPoisoned)
+                    .map_err(runtime_to_transport)?;
+                guard.ensure_available().map_err(runtime_to_transport)?;
+                Err(runtime_to_transport(RuntimeError::Shutdown))
+            }
+        }
     }
 
     /// Epoch- and shutdown-checked transport wrapper for idempotent pull loops
@@ -839,13 +1026,47 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         }
     }
 
-    pub(crate) fn try_clear_peer_conns(&self) {
+    pub(crate) async fn close_peer_connections_before_epoch(&self, min_epoch: u64) {
+        let stale: Vec<_> = {
+            let mut guard = self.peer_conns.lock().await;
+            let keys: Vec<_> = guard
+                .iter()
+                .filter(|(_, pooled)| pooled.epoch < min_epoch)
+                .map(|(ep, _)| *ep)
+                .collect();
+            keys.into_iter()
+                .filter_map(|ep| guard.remove(&ep))
+                .collect()
+        };
+        for conn in stale {
+            conn.close();
+        }
+        let stale_rt: Vec<_> = {
+            let mut guard = self.realtime_conns.lock().await;
+            let keys: Vec<_> = guard
+                .iter()
+                .filter(|(_, pooled)| pooled.epoch < min_epoch)
+                .map(|(ep, _)| *ep)
+                .collect();
+            keys.into_iter()
+                .filter_map(|ep| guard.remove(&ep))
+                .collect()
+        };
+        for conn in stale_rt {
+            conn.close();
+        }
+    }
+
+    pub(crate) fn try_clear_peer_conns(&self) -> bool {
+        let mut cleared_all = true;
         if let Ok(mut guard) = self.peer_conns.try_lock() {
             let drained = std::mem::take(&mut *guard);
             drop(guard);
             for (_, conn) in drained {
                 conn.close();
             }
+        } else {
+            cleared_all = false;
         }
         if let Ok(mut guard) = self.realtime_conns.try_lock() {
             let drained = std::mem::take(&mut *guard);
@@ -853,7 +1074,10 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             for (_, conn) in drained {
                 conn.close();
             }
+        } else {
+            cleared_all = false;
         }
+        cleared_all
     }
 
     pub(crate) async fn record_storage_fault(&self, error: RepositoryError) {
@@ -875,6 +1099,35 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         self.close_all_peer_connections().await;
         let _ = self.gossip.shutdown().await;
         self.endpoint.close().await;
+    }
+}
+
+impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 'static>
+    RuntimeInner<R, O>
+{
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn with_committed_state_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut RuntimeState<R, O>) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || inner.with_committed_state_now(f))
+            .await
+            .map_err(|err| {
+                if err.is_panic() {
+                    RuntimeError::LockPoisoned
+                } else {
+                    RuntimeError::Shutdown
+                }
+            })?
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) async fn with_committed_state_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut RuntimeState<R, O>) -> Result<T, RuntimeError> + Send + 'static,
+    ) -> Result<T, RuntimeError> {
+        self.with_committed_state(f).await
     }
 }
 
@@ -955,7 +1208,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 last_progress_emit: BTreeMap::new(),
                 sync_wake_seq: 0,
                 memory_lookup: memory_lookup.clone(),
-                verified_complete_bodies: BTreeSet::new(),
+                verified_complete_bodies: BoundedBodyCache::new(),
+                cached_authoritative_peers: None,
+                anti_entropy_cursor: None,
                 domain_anchors: BTreeMap::new(),
                 identity_profile: config.identity_profile,
                 protocol_profile: config.protocol_profile,
@@ -1152,6 +1407,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let mut domain_hints = Vec::new();
         let mut user_changed = false;
         let out = self.inner.with_committed_state_now(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let before_domains = snapshot_domain_generations(host);
@@ -1214,6 +1470,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
 
         let local_ep = self.endpoint_id();
         let finish = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1250,6 +1507,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<(LocalStoreId, Subject), RuntimeError> {
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1281,7 +1539,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     }
 
     pub fn lock(&self) -> Result<HostLockState, RuntimeError> {
-        let out = self.inner.with_state(|state| {
+        let (out, new_epoch) = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1294,15 +1553,20 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             if lock_state != HostLockState::Locked {
                 lock_state = host.finish_lock(entropy)?;
             }
-            sync_state.bump_epoch();
+            let new_epoch = sync_state.bump_epoch();
             events.append(ProductEvent::HostChanged {
                 lock_state,
                 subject: None,
             });
-            Ok(lock_state)
+            Ok((lock_state, new_epoch))
         })?;
         self.inner.reset_gossip_topics();
-        self.inner.try_clear_peer_conns();
+        if !self.inner.try_clear_peer_conns() {
+            let inner = Arc::clone(&self.inner);
+            spawn(async move {
+                inner.close_peer_connections_before_epoch(new_epoch).await;
+            });
+        }
         self.inner.work_notify.notify_waiters();
         Ok(out)
     }
@@ -1315,6 +1579,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<SpaceSummary, RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1351,7 +1616,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
 
     pub async fn list_spaces_committed(&self) -> Result<Vec<SpaceSummary>, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_spaces()?))
+            .with_committed_state_blocking(|state| Ok(state.host_mut()?.list_spaces()?))
             .await
     }
 
@@ -1362,6 +1627,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<DomainSummary, RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1399,7 +1665,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         domain: AccessDomainId,
     ) -> Result<DomainSummary, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.domain_summary(domain)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.domain_summary(domain)?)
+            })
             .await
     }
 
@@ -1408,7 +1676,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         domain: AccessDomainId,
     ) -> Result<(UserId, BTreeMap<UserId, Role>), RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.domain_members(domain)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.domain_members(domain)?)
+            })
             .await
     }
 
@@ -1419,6 +1689,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<FactId, RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1456,6 +1727,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<(EntryId, FactId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1525,7 +1797,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         directory: ResourceRef,
     ) -> Result<DirectoryListing, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_directory(directory)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.list_directory(directory)?)
+            })
             .await
     }
 
@@ -1537,6 +1811,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
     ) -> Result<(EntryId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1573,6 +1848,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         name: EntryName,
     ) -> Result<FactId, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1601,6 +1877,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         entry: EntryId,
     ) -> Result<FactId, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1631,6 +1908,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         new_name: Option<EntryName>,
     ) -> Result<(EntryId, FactId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1691,6 +1969,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<FileSaveReceipt, RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1729,6 +2008,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<(FileSaveReceipt, EntryId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1786,6 +2066,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         bytes: &[u8],
     ) -> Result<FileSaveReceipt, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1821,6 +2102,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         bytes: &[u8],
     ) -> Result<FileSaveReceipt, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -1855,26 +2137,18 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         base: FileVersionId,
         bytes: &[u8],
     ) -> Result<FileSaveReceipt, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = {
+            let owned_bytes = bytes.to_vec();
+            self.inner
+                .with_committed_state_blocking(move |state| {
+                    apply_save_file_state(state, import, target, base, &owned_bytes)
+                })
+                .await?
+        };
+        #[cfg(target_arch = "wasm32")]
         let out = with_web_object_prefetch(&self.inner, |state| {
-            let RuntimeState {
-                host,
-                entropy,
-                events,
-                ..
-            } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let receipt = host.save_file(import, target, base, bytes, entropy)?;
-            events.append(ProductEvent::OperationUpdated {
-                operation: receipt.operation,
-                domain: Some(target.domain),
-                space: None,
-                resource: Some(target),
-            });
-            events.append(ProductEvent::ResourceUpdated {
-                target,
-                version: Some(receipt.version.fact_id()),
-            });
-            Ok(receipt)
+            apply_save_file_state(state, import, target, base, bytes)
         })
         .await?;
         self.inner.notify_domain_gossip(
@@ -1893,39 +2167,18 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         expected_tip: Option<FileVersionId>,
         bytes: &[u8],
     ) -> Result<FileSaveReceipt, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = {
+            let owned_bytes = bytes.to_vec();
+            self.inner
+                .with_committed_state_blocking(move |state| {
+                    apply_write_file_cas_state(state, import, target, expected_tip, &owned_bytes)
+                })
+                .await?
+        };
+        #[cfg(target_arch = "wasm32")]
         let out = with_web_object_prefetch(&self.inner, |state| {
-            let profile = state.protocol_profile;
-            let RuntimeState {
-                host,
-                entropy,
-                events,
-                ..
-            } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let tips = host.list_file_tips(target)?;
-            if let Some(expected) = expected_tip
-                && (tips.len() != 1 || tips[0] != expected)
-            {
-                return Err(RuntimeError::Intent(IntentError::FileImportConflict));
-            }
-            let receipt = if tips.len() > 1 {
-                host.merge_file(import, target, tips, bytes, entropy)?
-            } else if let Some(base) = tips.first().copied() {
-                host.save_file(import, target, base, bytes, entropy)?
-            } else {
-                host.create_file(import, target, profile, bytes, entropy)?
-            };
-            events.append(ProductEvent::OperationUpdated {
-                operation: receipt.operation,
-                domain: Some(target.domain),
-                space: None,
-                resource: Some(target),
-            });
-            events.append(ProductEvent::ResourceUpdated {
-                target,
-                version: Some(receipt.version.fact_id()),
-            });
-            Ok(receipt)
+            apply_write_file_cas_state(state, import, target, expected_tip, bytes)
         })
         .await?;
         self.inner.notify_domain_gossip(
@@ -1951,35 +2204,33 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         if expected_set.len() != expected_parents.len() {
             return Err(RuntimeError::Product(ProductError::InvalidInput));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let out = {
+            let owned_parents = expected_parents.to_vec();
+            let owned_bytes = bytes.to_vec();
+            self.inner
+                .with_committed_state_blocking(move |state| {
+                    apply_merge_file_cas_state(
+                        state,
+                        import,
+                        target,
+                        &owned_parents,
+                        &expected_set,
+                        &owned_bytes,
+                    )
+                })
+                .await?
+        };
+        #[cfg(target_arch = "wasm32")]
         let out = with_web_object_prefetch(&self.inner, |state| {
-            let RuntimeState {
-                host,
-                entropy,
-                events,
-                ..
-            } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let tips = host.list_file_tips(target)?;
-            let tip_set: BTreeSet<FileVersionId> = tips.iter().copied().collect();
-            if tip_set != expected_set {
-                return Err(RuntimeError::Intent(IntentError::FileImportConflict));
-            }
-            let receipt = if expected_parents.len() > 1 {
-                host.merge_file(import, target, expected_parents.to_vec(), bytes, entropy)?
-            } else {
-                host.save_file(import, target, expected_parents[0], bytes, entropy)?
-            };
-            events.append(ProductEvent::OperationUpdated {
-                operation: receipt.operation,
-                domain: Some(target.domain),
-                space: None,
-                resource: Some(target),
-            });
-            events.append(ProductEvent::ResourceUpdated {
+            apply_merge_file_cas_state(
+                state,
+                import,
                 target,
-                version: Some(receipt.version.fact_id()),
-            });
-            Ok(receipt)
+                expected_parents,
+                &expected_set,
+                bytes,
+            )
         })
         .await?;
         self.inner.notify_domain_gossip(
@@ -1999,7 +2250,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
     ) -> Result<Vec<FileVersionId>, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_file_tips(target)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.list_file_tips(target)?)
+            })
             .await
     }
 
@@ -2011,6 +2264,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let (envelope, peers) = self
             .inner
             .with_committed_state(|state| {
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let (commitment, secret) = host.load_domain_phase_secret(target.domain)?;
@@ -2094,7 +2348,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.inner
-                .with_committed_state(|state| Ok(state.host_mut()?.read_file(target)?))
+                .with_committed_state_blocking(move |state| {
+                    Ok(state.host_mut()?.read_file(target)?)
+                })
                 .await
         }
         #[cfg(target_arch = "wasm32")]
@@ -2141,7 +2397,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.inner
-                .with_committed_state(|state| {
+                .with_committed_state_blocking(move |state| {
                     Ok(state.host_mut()?.read_file_version(target, version)?)
                 })
                 .await
@@ -2190,7 +2446,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.inner
-                .with_committed_state(|state| {
+                .with_committed_state_blocking(move |state| {
                     Ok(state
                         .host_mut()?
                         .read_file_range(target, version, range.clone())?)
@@ -2208,7 +2464,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         targets: Vec<ResourceRef>,
     ) -> Result<Vec<BatchFileMetaEntry>, RuntimeError> {
         self.inner
-            .with_committed_state(|state| {
+            .with_committed_state_blocking(move |state| {
                 Ok(state.host_mut()?.batch_file_current_meta(&targets)?)
             })
             .await
@@ -2243,6 +2499,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         value: &[u8],
     ) -> Result<(), RuntimeError> {
         self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.put_local_app_record(purpose, key, value, entropy)?)
@@ -2255,6 +2512,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         key: &[u8],
     ) -> Result<(), RuntimeError> {
         self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.delete_local_app_record(purpose, key, entropy)?)
@@ -2274,7 +2532,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
     ) -> Result<FileHistoryListing, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_file_history(target)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.list_file_history(target)?)
+            })
             .await
     }
 
@@ -2321,6 +2581,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
 
         let local_ep = self.endpoint_id();
         let res = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2362,6 +2623,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2386,7 +2648,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
     ) -> Result<Vec<ApproverPairingStatus>, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.approver_pairings()?))
+            .with_committed_state_blocking(|state| Ok(state.host_mut()?.approver_pairings()?))
             .await
     }
 
@@ -2397,6 +2659,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let status = self.inner.with_state(|state| {
             let nonce = state.next_nonce()?;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2420,6 +2683,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         ceremony: PairingCeremonyId,
     ) -> Result<ApproverPairingStatus, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2437,6 +2701,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
 
     pub fn dismiss_pairing(&self, ceremony: PairingCeremonyId) -> Result<(), RuntimeError> {
         self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2459,6 +2724,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             let _ = watch.await;
         }
         self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2515,6 +2781,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             for addr in approver_addrs {
                 state.record_peer_hint(approver_ep, addr);
             }
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2552,6 +2819,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2597,6 +2865,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2719,7 +2988,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     ) -> Result<Vec<DomainGrantSummary>, RuntimeError> {
         let now = current_unix_secs();
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_domain_grants(domain, now)?))
+            .with_committed_state_blocking(move |state| {
+                Ok(state.host_mut()?.list_domain_grants(domain, now)?)
+            })
             .await
     }
 
@@ -2731,6 +3002,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
             let nonce = state.next_nonce()?;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -2785,7 +3057,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
     ) -> Result<Vec<ClaimerInvitationRecord>, RuntimeError> {
         self.inner
-            .with_committed_state(|state| Ok(state.host_mut()?.list_claimer_invitations()?))
+            .with_committed_state_blocking(|state| {
+                Ok(state.host_mut()?.list_claimer_invitations()?)
+            })
             .await
     }
 
@@ -2797,6 +3071,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 (status.domain, status.space)
             };
             {
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 host.dismiss_claimer_invitation(invitation, entropy)?;
@@ -2842,6 +3117,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         spec: RecoveryTargetSpec,
     ) -> Result<RecoveryTargetStatus, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.approve_recovery_target(id, spec, entropy)?)
@@ -2856,6 +3132,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         spec: LocalCustodySpec,
     ) -> Result<LocalCustodyStatus, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.approve_local_custody(destination, spec, entropy)?)
@@ -2871,6 +3148,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         backup: BackupId,
     ) -> Result<FileProtectionStatus, RuntimeError> {
         let out = self.inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.protect_file_version(target, version, backup, entropy)?)
@@ -2956,6 +3234,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 }
             }
             let identity_profile = state.identity_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 entropy,
@@ -3085,6 +3364,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 let progress = self
                     .inner
                     .with_durable_transition(|state| {
+                        state.invalidate_authoritative_peers();
                         let RuntimeState { host, entropy, .. } = state;
                         let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                         let session = host.host_mut().session_mut()?;
@@ -3114,6 +3394,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             let (store, subject, user_recovery) = self
                 .inner
                 .with_durable_transition(|state| {
+                    state.invalidate_authoritative_peers();
                     let RuntimeState {
                         host,
                         entropy,
@@ -3178,6 +3459,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let outcome = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
             let nonce = state.next_nonce()?;
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let outcome = host.request_management_handover(operation, profile, nonce, entropy)?;
@@ -3219,6 +3501,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let outcome = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
             let nonce = state.next_nonce()?;
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let outcome = host.retire_device(operation, profile, device, nonce, entropy)?;
@@ -3299,8 +3582,120 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         }
         if let Ok(mut guard) = self.inner.state.lock() {
             guard.host = None;
+            guard.invalidate_authoritative_peers();
         }
     }
+}
+
+fn apply_save_file_state<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut RuntimeState<R, O>,
+    import: FileImportId,
+    target: ResourceRef,
+    base: FileVersionId,
+    bytes: &[u8],
+) -> Result<FileSaveReceipt, RuntimeError> {
+    state.invalidate_authoritative_peers();
+    let RuntimeState {
+        host,
+        entropy,
+        events,
+        ..
+    } = state;
+    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+    let receipt = host.save_file(import, target, base, bytes, entropy)?;
+    events.append(ProductEvent::OperationUpdated {
+        operation: receipt.operation,
+        domain: Some(target.domain),
+        space: None,
+        resource: Some(target),
+    });
+    events.append(ProductEvent::ResourceUpdated {
+        target,
+        version: Some(receipt.version.fact_id()),
+    });
+    Ok(receipt)
+}
+
+fn apply_write_file_cas_state<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut RuntimeState<R, O>,
+    import: FileImportId,
+    target: ResourceRef,
+    expected_tip: Option<FileVersionId>,
+    bytes: &[u8],
+) -> Result<FileSaveReceipt, RuntimeError> {
+    state.invalidate_authoritative_peers();
+    let profile = state.protocol_profile;
+    state.invalidate_authoritative_peers();
+    let RuntimeState {
+        host,
+        entropy,
+        events,
+        ..
+    } = state;
+    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+    let tips = host.list_file_tips(target)?;
+    if let Some(expected) = expected_tip
+        && (tips.len() != 1 || tips[0] != expected)
+    {
+        return Err(RuntimeError::Intent(IntentError::FileImportConflict));
+    }
+    let receipt = if tips.len() > 1 {
+        host.merge_file(import, target, tips, bytes, entropy)?
+    } else if let Some(base) = tips.first().copied() {
+        host.save_file(import, target, base, bytes, entropy)?
+    } else {
+        host.create_file(import, target, profile, bytes, entropy)?
+    };
+    events.append(ProductEvent::OperationUpdated {
+        operation: receipt.operation,
+        domain: Some(target.domain),
+        space: None,
+        resource: Some(target),
+    });
+    events.append(ProductEvent::ResourceUpdated {
+        target,
+        version: Some(receipt.version.fact_id()),
+    });
+    Ok(receipt)
+}
+
+fn apply_merge_file_cas_state<R: InstallationRepository, O: ObjectRepository>(
+    state: &mut RuntimeState<R, O>,
+    import: FileImportId,
+    target: ResourceRef,
+    expected_parents: &[FileVersionId],
+    expected_set: &BTreeSet<FileVersionId>,
+    bytes: &[u8],
+) -> Result<FileSaveReceipt, RuntimeError> {
+    state.invalidate_authoritative_peers();
+    let RuntimeState {
+        host,
+        entropy,
+        events,
+        ..
+    } = state;
+    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+    let tips = host.list_file_tips(target)?;
+    let tip_set: BTreeSet<FileVersionId> = tips.iter().copied().collect();
+    if &tip_set != expected_set {
+        return Err(RuntimeError::Intent(IntentError::FileImportConflict));
+    }
+    let receipt = if expected_parents.len() > 1 {
+        host.merge_file(import, target, expected_parents.to_vec(), bytes, entropy)?
+    } else {
+        host.save_file(import, target, expected_parents[0], bytes, entropy)?
+    };
+    events.append(ProductEvent::OperationUpdated {
+        operation: receipt.operation,
+        domain: Some(target.domain),
+        space: None,
+        resource: Some(target),
+    });
+    events.append(ProductEvent::ResourceUpdated {
+        target,
+        version: Some(receipt.version.fact_id()),
+    });
+    Ok(receipt)
 }
 
 impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
@@ -3405,6 +3800,7 @@ async fn watch_storage_failure<R, O>(
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 pub(crate) async fn with_web_object_prefetch<R, O, T, F>(
     inner: &RuntimeInner<R, O>,
     op: F,
@@ -3521,6 +3917,7 @@ async fn read_file_range_streaming<
             local_repository::wasm::clear_cache_misses(ns);
         }
         let step = inner.with_state(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut step_out: Option<Result<StreamReadStep, RuntimeError>> = None;
@@ -3892,6 +4289,7 @@ async fn handle_incoming_recovery<
             let handshake = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let _ = host.caller()?;
@@ -3949,6 +4347,7 @@ async fn handle_incoming_recovery<
                     let apply_res = inner
                         .with_durable_transition(|state| {
                             let protocol_profile = state.protocol_profile;
+                            state.invalidate_authoritative_peers();
                             let RuntimeState { host, entropy, .. } = state;
                             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                             let session = host.host().session()?;
@@ -4032,6 +4431,7 @@ async fn handle_incoming_invitation<
                 .with_durable_transition(|state| {
                     let profile = state.identity_profile;
                     let nonce = state.next_nonce().map_err(|_| RuntimeError::NoHost)?;
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let mut out = None;
@@ -4110,6 +4510,7 @@ async fn handle_incoming_replication<
             let handshake = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let peer_subject = host
@@ -4210,6 +4611,7 @@ async fn dial_realtime_connection<
     let handshake = inner
         .with_committed_state(|state| {
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let r = host
@@ -4391,6 +4793,7 @@ async fn handle_incoming_realtime_crdt<
             let (handshake, peer_subject) = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let peer_subject = host
@@ -4695,6 +5098,7 @@ async fn serve_replica_stream<
                 .with_durable_transition(|state| {
                     let identity_profile = state.identity_profile;
                     let protocol_profile = state.protocol_profile;
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let mut out = None;
@@ -4793,6 +5197,7 @@ async fn serve_replica_stream<
 
                 let mut reply = inner
                     .with_durable_transition(|state| {
+                        state.invalidate_authoritative_peers();
                         let RuntimeState { host, entropy, .. } = state;
                         let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                         let mut out = None;
@@ -4937,6 +5342,7 @@ async fn with_session_caller_entropy<R: InstallationRepository, O: ObjectReposit
     let mut f = Some(f);
     inner
         .with_durable_transition(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut out = None;
@@ -5017,6 +5423,455 @@ mod unit_tests {
         assert!(guard.check_and_record(vec![b], false));
         // Repeating the new miss set without progress aborts.
         assert!(!guard.check_and_record(vec![b], false));
+    }
+
+    fn body_key(tag: u8) -> VerifiedBodyKey {
+        (
+            AccessDomainId::from_bytes([tag; 32]),
+            ResourceId::from_bytes([tag; 32]),
+            FactId::from_object_id(protocol_types::ObjectId::from_bytes([tag; 32])),
+        )
+    }
+
+    #[test]
+    fn bounded_body_cache_evicts_oldest_fifo_and_ignores_duplicates() {
+        let mut zero = BoundedBodyCache::with_capacity(0);
+        assert!(!zero.insert(body_key(1)));
+        assert!(zero.is_empty());
+
+        let mut cache = BoundedBodyCache::with_capacity(3);
+        assert!(cache.is_empty());
+        let (k1, k2, k3, k4, k5) = (
+            body_key(1),
+            body_key(2),
+            body_key(3),
+            body_key(4),
+            body_key(5),
+        );
+        assert!(cache.insert(k1));
+        assert!(cache.insert(k2));
+        assert!(cache.insert(k3));
+        assert_eq!(cache.len(), 3);
+        assert!(cache.contains(&k1));
+        assert!(cache.contains(&k2));
+        assert!(cache.contains(&k3));
+
+        // Duplicate insert must be a no-op and preserve k1 as oldest FIFO entry.
+        assert!(!cache.insert(k1));
+        assert_eq!(cache.len(), 3);
+
+        // Inserting k4 evicts k1.
+        assert!(cache.insert(k4));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains(&k1));
+        assert!(cache.contains(&k2));
+        assert!(cache.contains(&k3));
+        assert!(cache.contains(&k4));
+
+        // Inserting k5 evicts k2.
+        assert!(cache.insert(k5));
+        assert_eq!(cache.len(), 3);
+        assert!(!cache.contains(&k2));
+        assert!(cache.contains(&k3));
+        assert!(cache.contains(&k4));
+        assert!(cache.contains(&k5));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod native_tests {
+        use super::*;
+        use std::net::Ipv4Addr;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        use iroh::RelayMode;
+        use iroh::endpoint::presets;
+        use local_repository::{
+            FileObjectRepository, SqliteInstallationRepository, SqliteRepository,
+        };
+        use platform_keyhost::{FileRecoveryMaterialHost, FileStoreKeyHost};
+
+        static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        struct TempDirGuard(PathBuf);
+
+        impl TempDirGuard {
+            fn new(tag: &str) -> Self {
+                let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir().join(format!(
+                    "noosalt-peer-runtime-unit-{}-{tag}-{seq}",
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        fn endpoint_from_u32(idx: u32) -> EndpointId {
+            let mut raw = [0_u8; 32];
+            raw[..4].copy_from_slice(&idx.to_be_bytes());
+            EndpointId::from_bytes(raw)
+        }
+
+        fn blank_state(
+            host: Option<Host<SqliteInstallationRepository, FileObjectRepository>>,
+        ) -> RuntimeState<SqliteInstallationRepository, FileObjectRepository> {
+            RuntimeState {
+                host,
+                entropy: OsEntropy::open().unwrap(),
+                events: EventLog::with_capacity(16),
+                sync_state: SyncCoordinatorState::new(),
+                sync_policy: SyncPolicy::default(),
+                peer_addrs: BTreeMap::new(),
+                peer_backoff: BTreeMap::new(),
+                peer_idle: BTreeMap::new(),
+                peer_hints: BTreeMap::new(),
+                pending_space_roots: BTreeMap::new(),
+                pending_invitation_domains: BTreeSet::new(),
+                domain_sync_progress: BTreeMap::new(),
+                last_progress_emit: BTreeMap::new(),
+                sync_wake_seq: 0,
+                memory_lookup: MemoryLookup::new(),
+                verified_complete_bodies: BoundedBodyCache::new(),
+                cached_authoritative_peers: None,
+                anti_entropy_cursor: None,
+                domain_anchors: BTreeMap::new(),
+                identity_profile: IdentityProfileId::from_bytes([0xaa; 32]),
+                protocol_profile: ProtocolProfileId::from_bytes([0xbb; 32]),
+                max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
+                poll_interval: DEFAULT_POLL_INTERVAL,
+                storage_namespace: None,
+                storage_fault: None,
+                shutdown: false,
+            }
+        }
+
+        fn create_test_host(
+            dir: &TempDirGuard,
+            local_ep: EndpointId,
+        ) -> (
+            Host<SqliteInstallationRepository, FileObjectRepository>,
+            Subject,
+        ) {
+            let mut entropy = OsEntropy::open().unwrap();
+            let mut key_host = FileStoreKeyHost::approve_target(dir.0.join("store.key")).unwrap();
+            let mut rec_host =
+                FileRecoveryMaterialHost::approve_target(dir.0.join("recovery.card")).unwrap();
+            let repo = SqliteRepository::discover(dir.0.join("store.sqlite"))
+                .unwrap()
+                .into_repository();
+            let mut op_bytes = [0_u8; 32];
+            entropy.fill_256_bits(&mut op_bytes).unwrap();
+            let setup = RecoverySetupRequest {
+                target: rec_host.target(),
+                operation: OperationId::from_bytes(op_bytes),
+                profile: IdentityProfileId::from_bytes([0xaa; 32]),
+            };
+            let obj_path = dir.0.join("objects");
+            let host = Host::create_installation(
+                repo,
+                |store| FileObjectRepository::create(&obj_path, store),
+                &mut key_host,
+                &mut rec_host,
+                setup,
+                local_ep,
+                KeyHostInteraction::UserInitiated,
+                &mut entropy,
+            )
+            .unwrap();
+            let subject = host.status().subject.unwrap();
+            (host, subject)
+        }
+
+        #[test]
+        fn authoritative_peer_endpoints_caches_and_invalidates_on_host_mut() {
+            let dir = TempDirGuard::new("auth-peer-cache");
+            let local_ep = endpoint_from_u32(1);
+            let (host, _) = create_test_host(&dir, local_ep);
+            let mut state = blank_state(Some(host));
+
+            assert!(state.cached_authoritative_peers.is_none());
+            let first = state.authoritative_peer_endpoints();
+            assert!(state.cached_authoritative_peers.is_some());
+            let second = state.authoritative_peer_endpoints();
+            assert!(
+                Arc::ptr_eq(&first, &second),
+                "subsequent call without host mutation must hit cache"
+            );
+
+            // Mutating host via host_mut() must invalidate the cached Arc.
+            let _ = state.host_mut().unwrap();
+            assert!(state.cached_authoritative_peers.is_none());
+
+            let third = state.authoritative_peer_endpoints();
+            assert!(
+                !Arc::ptr_eq(&first, &third),
+                "recomputation after host_mut must allocate a fresh peer set"
+            );
+            assert_eq!(*first, *third);
+        }
+
+        #[test]
+        fn collect_sync_peers_with_backoff_fair_round_robin_and_hint_priority() {
+            let mut state = blank_state(None);
+            let local_ep = endpoint_from_u32(0);
+            let total_remote = 150_u32;
+            let mut peers = BTreeSet::new();
+            peers.insert(local_ep);
+            for i in 1..=total_remote {
+                peers.insert(endpoint_from_u32(i));
+            }
+            state.cached_authoritative_peers = Some(Arc::new(peers));
+
+            // Inject a gossip hint for peer 140 (well past the first batch of 64).
+            let hinted_ep = endpoint_from_u32(140);
+            state.peer_hints.entry(hinted_ep).or_default().user_sync = true;
+
+            let mut seen_queued = BTreeSet::new();
+            let future_idle = Instant::now() + Duration::from_secs(60);
+
+            // Round 1: hinted peer 140 must be enqueued immediately alongside peers 1..=64.
+            assert!(state.collect_sync_peers_with_backoff(local_ep, true));
+            assert!(state.sync_state.pending().contains(&hinted_ep));
+            assert!(!state.sync_state.pending().contains(&local_ep));
+            assert_eq!(
+                state.sync_state.pending().len(),
+                1 + MAX_ANTI_ENTROPY_QUEUE_BATCH
+            );
+            assert_eq!(
+                state.anti_entropy_cursor,
+                Some(endpoint_from_u32(MAX_ANTI_ENTROPY_QUEUE_BATCH as u32))
+            );
+            while let Some((epoch, ep)) = state.sync_state.begin_next_sync() {
+                assert_ne!(ep, local_ep);
+                seen_queued.insert(ep);
+                state.peer_hints.remove(&ep);
+                assert_eq!(
+                    state.sync_state.complete_sync(epoch, ep),
+                    crate::cursor::SyncCompletion::Completed
+                );
+                state.peer_idle.insert(ep, (1, future_idle));
+            }
+
+            // Round 2: next 64 unhinted peers (65..=128).
+            assert!(state.collect_sync_peers_with_backoff(local_ep, true));
+            assert_eq!(
+                state.sync_state.pending().len(),
+                MAX_ANTI_ENTROPY_QUEUE_BATCH
+            );
+            assert_eq!(
+                state.anti_entropy_cursor,
+                Some(endpoint_from_u32((MAX_ANTI_ENTROPY_QUEUE_BATCH * 2) as u32))
+            );
+            while let Some((epoch, ep)) = state.sync_state.begin_next_sync() {
+                seen_queued.insert(ep);
+                state.peer_hints.remove(&ep);
+                assert_eq!(
+                    state.sync_state.complete_sync(epoch, ep),
+                    crate::cursor::SyncCompletion::Completed
+                );
+                state.peer_idle.insert(ep, (1, future_idle));
+            }
+
+            // Round 3: remaining peers (129..=150 minus already-idle 140 => 21 peers).
+            assert!(state.collect_sync_peers_with_backoff(local_ep, true));
+            assert_eq!(state.sync_state.pending().len(), 21);
+            assert_eq!(
+                state.anti_entropy_cursor,
+                Some(endpoint_from_u32(total_remote))
+            );
+            while let Some((epoch, ep)) = state.sync_state.begin_next_sync() {
+                seen_queued.insert(ep);
+                state.peer_hints.remove(&ep);
+                assert_eq!(
+                    state.sync_state.complete_sync(epoch, ep),
+                    crate::cursor::SyncCompletion::Completed
+                );
+                state.peer_idle.insert(ep, (1, future_idle));
+            }
+
+            // Every single remote peer was scheduled without starvation; local_ep never scheduled.
+            assert_eq!(seen_queued.len(), total_remote as usize);
+            assert!(!seen_queued.contains(&local_ep));
+            for i in 1..=total_remote {
+                assert!(seen_queued.contains(&endpoint_from_u32(i)));
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn close_peer_connections_before_epoch_closes_only_older_epochs() {
+            let bind = || async {
+                let builder = iroh::Endpoint::builder(presets::Minimal)
+                    .relay_mode(RelayMode::Disabled)
+                    .clear_ip_transports()
+                    .bind_addr((Ipv4Addr::LOCALHOST, 0))
+                    .unwrap();
+                let ep = TransportEndpoint::bind(builder).await.unwrap();
+                let addrs: Vec<SocketAddr> = ep.addr().ip_addrs().copied().collect();
+                (ep, addrs)
+            };
+
+            let dir_a = TempDirGuard::new("epoch-close-a");
+            let dir_b = TempDirGuard::new("epoch-close-b");
+            let (ep_a, addrs_a) = bind().await;
+            let (ep_b, addrs_b) = bind().await;
+            let (host_a, _subj_a) = create_test_host(&dir_a, ep_a.id());
+            let (host_b, subj_b) = create_test_host(&dir_b, ep_b.id());
+
+            let mut cfg = RuntimeConfig::new(
+                IdentityProfileId::from_bytes([0xaa; 32]),
+                ProtocolProfileId::from_bytes([0xbb; 32]),
+            );
+            cfg.poll_interval = Duration::from_secs(60);
+            let handle_a = RuntimeHandle::spawn(host_a, ep_a, cfg.clone()).unwrap();
+            let handle_b = RuntimeHandle::spawn(host_b, ep_b, cfg).unwrap();
+
+            // Introduce B to A via a space invitation so A recognizes B's device subject.
+            let mut entropy = OsEntropy::open().unwrap();
+            let mut op_raw = [0_u8; 32];
+            entropy.fill_256_bits(&mut op_raw).unwrap();
+            let mut space_raw = [0_u8; 32];
+            entropy.fill_256_bits(&mut space_raw).unwrap();
+            let space = handle_a
+                .create_space(
+                    OperationId::from_bytes(op_raw),
+                    SpaceId::from_bytes(space_raw),
+                    EntryName::new("epoch-test").unwrap(),
+                )
+                .unwrap();
+            let inv = handle_a
+                .create_space_invitation(
+                    space.space,
+                    Role::Editor,
+                    true,
+                    GrantAudience::Targeted(subj_b.user),
+                    None,
+                )
+                .unwrap();
+            let _ = handle_b
+                .claim_invitation(inv, vec![(handle_a.endpoint_id(), addrs_a)], None)
+                .await
+                .unwrap();
+            handle_a
+                .register_peer_addr(handle_b.endpoint_id(), addrs_b)
+                .unwrap();
+
+            // Bump A's epoch to 2 so `epoch == 2` is current and cannot be
+            // evicted by the background sync loop.
+            let cur_epoch = handle_a.inner.state.lock().unwrap().sync_state.bump_epoch();
+            assert_eq!(cur_epoch, 2);
+
+            let ep_old = endpoint_from_u32(101);
+            let ep_new = endpoint_from_u32(102);
+
+            let (conn_old, watch_old) = sync::connect_device_session_for_test(
+                &handle_a.inner,
+                cur_epoch,
+                handle_b.endpoint_id(),
+                subj_b,
+            )
+            .await
+            .unwrap();
+            let (conn_new, watch_new) = sync::connect_device_session_for_test(
+                &handle_a.inner,
+                cur_epoch,
+                handle_b.endpoint_id(),
+                subj_b,
+            )
+            .await
+            .unwrap();
+
+            let rt_old =
+                dial_realtime_connection(&handle_a.inner, 1, subj_b, handle_b.endpoint_id())
+                    .await
+                    .unwrap();
+            let rt_new =
+                dial_realtime_connection(&handle_a.inner, 2, subj_b, handle_b.endpoint_id())
+                    .await
+                    .unwrap();
+
+            {
+                let mut conns = handle_a.inner.peer_conns.lock().await;
+                conns.clear();
+                conns.insert(
+                    ep_old,
+                    PooledPeerConnection {
+                        epoch: 1,
+                        peer_subject: subj_b,
+                        conn: conn_old,
+                        watch_task: watch_old,
+                    },
+                );
+                conns.insert(
+                    ep_new,
+                    PooledPeerConnection {
+                        epoch: 2,
+                        peer_subject: subj_b,
+                        conn: conn_new,
+                        watch_task: watch_new,
+                    },
+                );
+            }
+            {
+                let mut rt = handle_a.inner.realtime_conns.lock().await;
+                rt.clear();
+                rt.insert(ep_old, rt_old);
+                rt.insert(ep_new, rt_new);
+            }
+
+            // While peer_conns lock is contended, try_clear_peer_conns must report false.
+            {
+                let _hold = handle_a.inner.peer_conns.lock().await;
+                assert!(!handle_a.inner.try_clear_peer_conns());
+            }
+
+            // Re-insert rt_old & rt_new because try_clear_peer_conns drained uncontended realtime_conns.
+            let rt_old =
+                dial_realtime_connection(&handle_a.inner, 1, subj_b, handle_b.endpoint_id())
+                    .await
+                    .unwrap();
+            let rt_new =
+                dial_realtime_connection(&handle_a.inner, 2, subj_b, handle_b.endpoint_id())
+                    .await
+                    .unwrap();
+            {
+                let mut rt = handle_a.inner.realtime_conns.lock().await;
+                rt.insert(ep_old, rt_old);
+                rt.insert(ep_new, rt_new);
+            }
+
+            // Closing connections before epoch 2 must remove epoch 1 and preserve epoch 2.
+            handle_a.inner.close_peer_connections_before_epoch(2).await;
+
+            {
+                let conns = handle_a.inner.peer_conns.lock().await;
+                assert!(!conns.contains_key(&ep_old));
+                let kept = conns.get(&ep_new).expect("epoch 2 peer conn preserved");
+                assert_eq!(kept.epoch, 2);
+                assert!(!kept.conn.is_closed());
+            }
+            {
+                let rt = handle_a.inner.realtime_conns.lock().await;
+                assert!(!rt.contains_key(&ep_old));
+                let kept = rt.get(&ep_new).expect("epoch 2 realtime conn preserved");
+                assert_eq!(kept.epoch, 2);
+                assert!(!kept.conn.is_closed());
+            }
+
+            assert!(handle_a.inner.try_clear_peer_conns());
+            assert!(handle_a.inner.peer_conns.lock().await.is_empty());
+            assert!(handle_a.inner.realtime_conns.lock().await.is_empty());
+
+            handle_a.shutdown().await;
+            handle_b.shutdown().await;
+        }
     }
 }
 

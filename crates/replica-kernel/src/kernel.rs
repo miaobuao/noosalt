@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use protocol_crypto::{
     DeviceSigner, DeviceSigningPurpose, EntropySource, SigningDomain, verify_ed25519_signature,
@@ -6,18 +7,18 @@ use protocol_crypto::{
 use protocol_types::codec::{Encoder, SchemaVersion, WireValue};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, EndpointId, FactId, ResourceId, UserControlId,
-    UserId,
+    AccessDomainId, CanonicalSet, DomainControlId, EndpointId, FactId, ObjectId, ResourceId,
+    UserControlId, UserId,
 };
 
-use crate::authority::{Authority, DomainGenesis, DomainProposal, DomainRecovery};
+use crate::authority::{Authority, DomainChange, DomainGenesis, DomainProposal, DomainRecovery};
 use crate::control::next;
 use crate::files::{
     OpenedResourceFact, ResourceHistory, ResourceHistoryBasis, ValidatedResourceFact,
 };
 use crate::identity::{DeviceChanges, Identity, UserRecovery, VerifiedDevice};
 use crate::lifetime::Lifetime;
-use crate::{ControlRecord, DeviceRef, RuleError, Subject};
+use crate::{ControlRecord, ControlStatus, DeviceRef, RuleError, Subject};
 
 mod keys;
 pub(crate) use keys::envelope_for as envelope_for_slice;
@@ -101,6 +102,7 @@ pub struct Kernel {
     user_endpoints: BTreeMap<UserId, Vec<(EndpointId, Subject)>>,
     domains: BTreeMap<AccessDomainId, Authority>,
     scope_dependencies: ScopeDependencies,
+    control_checkpoint_digest: OnceLock<ObjectId>,
     files: ResourceHistory,
     work: BTreeMap<FactId, OpenedResourceFact>,
     instance: [u8; 32],
@@ -123,6 +125,7 @@ impl Kernel {
             user_endpoints: BTreeMap::new(),
             domains: BTreeMap::new(),
             scope_dependencies: ScopeDependencies::default(),
+            control_checkpoint_digest: OnceLock::new(),
             files: ResourceHistory::default(),
             work: BTreeMap::new(),
             instance,
@@ -140,6 +143,7 @@ impl Kernel {
         }
         let user = identity.user();
         self.identities.insert(user, identity);
+        self.invalidate_control_checkpoint_digest();
         self.refresh_endpoint_index(user);
         self.user_bootstrap = Lifetime::default();
         self.scope_dependencies.invalidate(user);
@@ -306,6 +310,7 @@ impl Kernel {
         let host = self.current_bound(genesis.host)?;
         let authority = Authority::initialize(genesis, &owner, &host)?;
         self.domains.insert(genesis.domain, authority);
+        self.invalidate_control_checkpoint_digest();
         self.domain_bootstrap = Lifetime::default();
         self.refresh_scope_dependencies(genesis.domain);
         Ok(())
@@ -323,6 +328,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.observe(record)?;
         if previous != identity.generation() {
+            self.invalidate_control_checkpoint_digest();
             self.refresh_endpoint_index(user);
             self.scope_dependencies.invalidate(user);
         }
@@ -338,6 +344,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.recover(recovery)?;
         if previous != identity.generation() {
+            self.invalidate_control_checkpoint_digest();
             self.refresh_endpoint_index(recovery.user);
             self.scope_dependencies.invalidate(recovery.user);
         }
@@ -354,21 +361,44 @@ impl Kernel {
     ) -> Result<DomainControlId, RuleError> {
         // Known records are idempotent even if their historical author retired.
         let id = DomainControlId::from_object_id(record.object_id());
-        if self.authority(domain)?.has_control(id) {
+        let authority = self.authority(domain)?;
+        if authority.has_control(id) {
             return Ok(id);
         }
+        let was_forked = authority.status() == ControlStatus::Fork;
         let devices = self.domain_control_devices(domain, &record.request.body, record.host)?;
-        let id = self
+        let authority = self
             .domains
             .get_mut(&domain)
-            .ok_or(RuleError::NotAuthorized)?
-            .observe(
-                record,
-                &devices.requester,
-                &devices.host,
-                devices.next_host.as_ref(),
-            )?;
-        self.refresh_scope_dependencies(domain);
+            .ok_or(RuleError::NotAuthorized)?;
+        let id = authority.observe(
+            record,
+            &devices.requester,
+            &devices.host,
+            devices.next_host.as_ref(),
+        )?;
+        let is_forked = authority.status() == ControlStatus::Fork;
+        self.invalidate_control_checkpoint_digest();
+        if was_forked || is_forked {
+            self.refresh_scope_dependencies(domain);
+        } else {
+            match &record.request.body.action.change {
+                DomainChange::SetMember {
+                    user,
+                    role: Some(_),
+                }
+                | DomainChange::AdmitMemberWithGrant { user, .. } => {
+                    self.scope_dependencies.add_user(domain, *user);
+                }
+                DomainChange::SetMember { role: None, .. }
+                | DomainChange::Seal
+                | DomainChange::RotateSecret { .. }
+                | DomainChange::GrantHistory { .. }
+                | DomainChange::Handoff { .. }
+                | DomainChange::TransferOwnership { .. }
+                | DomainChange::RevokeGrant { .. } => {}
+            }
+        }
         Ok(id)
     }
 
@@ -393,6 +423,10 @@ impl Kernel {
         // Completing its historical seal grants no current ability while the
         // independent management-retirement barrier remains in force.
         let base = record.request.body.predecessor;
+        let removed_user = match &record.request.body.action.change {
+            DomainChange::SetMember { user, role: None } => Some(*user),
+            _ => None,
+        };
         if additions.domain() != domain || additions.commitment() != record.request.body.action.seal
         {
             return Err(RuleError::NonClosedSeal);
@@ -400,8 +434,18 @@ impl Kernel {
         let seal = self
             .files
             .validate_seal(authority.domain_seal_basis(base)?, additions)?;
-        self.domains.get_mut(&domain).unwrap().finish(id, &seal)?;
-        self.refresh_scope_dependencies(domain);
+        let authority = self.domains.get_mut(&domain).unwrap();
+        authority.finish(id, &seal)?;
+        let is_forked = authority.status() == ControlStatus::Fork;
+        let still_in_scope = removed_user.is_some_and(|user| authority.is_user_in_scope(user));
+        self.invalidate_control_checkpoint_digest();
+        if is_forked {
+            self.refresh_scope_dependencies(domain);
+        } else if let Some(user) = removed_user
+            && !still_in_scope
+        {
+            self.scope_dependencies.remove_user(domain, user);
+        }
         Ok(())
     }
 
@@ -494,11 +538,15 @@ impl Kernel {
         recovery: &DomainRecovery,
     ) -> Result<DomainControlId, RuleError> {
         let host = self.current_bound(recovery.host)?;
-        let id = self
+        let authority = self
             .domains
             .get_mut(&recovery.domain)
-            .ok_or(RuleError::NotAuthorized)?
-            .recover(recovery, &host)?;
+            .ok_or(RuleError::NotAuthorized)?;
+        let previous = authority.generation();
+        let id = authority.recover(recovery, &host)?;
+        if previous != authority.generation() {
+            self.invalidate_control_checkpoint_digest();
+        }
         self.refresh_scope_dependencies(recovery.domain);
         Ok(id)
     }
@@ -591,6 +639,10 @@ impl Kernel {
         self.identity(subject.user)?.current_device(subject.device)
     }
 
+    pub(super) fn invalidate_control_checkpoint_digest(&mut self) {
+        self.control_checkpoint_digest = OnceLock::new();
+    }
+
     fn refresh_scope_dependencies(&mut self, domain: AccessDomainId) {
         // Pending parents and fork heads remain dependencies until the same
         // authority rules stop considering them part of the live scope.
@@ -610,11 +662,17 @@ impl Kernel {
                     })
                 })
                 .collect();
+        let mut suspended_any = false;
         for domain in affected {
-            self.domains
-                .get_mut(&domain)
-                .unwrap()
-                .suspend_management()?;
+            let authority = self.domains.get_mut(&domain).unwrap();
+            let was_suspended = authority.management_suspended();
+            authority.suspend_management()?;
+            if !was_suspended && authority.management_suspended() {
+                suspended_any = true;
+            }
+        }
+        if suspended_any {
+            self.invalidate_control_checkpoint_digest();
         }
         Ok(())
     }

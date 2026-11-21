@@ -10,8 +10,8 @@ use replica_kernel::repository::RepositoryError;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 
 use super::{
-    APPLICATION_ID, DirectoryHandle, RepositoryAccess, SqliteRepository, check_file, map_error,
-    recover_connection, same_file,
+    APPLICATION_ID, DirectoryHandle, FileIdentity, RepositoryAccess, SqliteRepository, check_file,
+    map_error, recover_connection, same_file, suffixed,
 };
 
 /// Owns the physical writer before platform protection and across format
@@ -94,12 +94,12 @@ impl SqliteCreateReservation {
     pub fn finish(mut self) -> Result<SqliteRepository, Box<SqliteCreateFailure>> {
         let result = self.finish_connection();
         match result {
-            Ok(connection) => {
+            Ok((connection, file_id)) => {
                 let CreationState::Published(file) = self.state else {
                     unreachable!()
                 };
                 let mut repository =
-                    SqliteRepository::from_connection(connection, self.access, file);
+                    SqliteRepository::from_connection(connection, self.access, file, file_id);
                 repository.recovery_required = false;
                 Ok(repository)
             }
@@ -115,7 +115,7 @@ impl SqliteCreateReservation {
         }
     }
 
-    fn finish_connection(&mut self) -> Result<Connection, RepositoryError> {
+    fn finish_connection(&mut self) -> Result<(Connection, FileIdentity), RepositoryError> {
         if let CreationState::Rejected(error) = self.state {
             return Err(error);
         }
@@ -131,7 +131,11 @@ impl SqliteCreateReservation {
         recover_connection(&connection, &self.access.directory)?;
         #[cfg(all(test, target_os = "linux"))]
         self.inject(tests::Boundary::Recovered)?;
-        Ok(connection)
+        let CreationState::Published(file) = &self.state else {
+            unreachable!()
+        };
+        let file_id = FileIdentity::from_file(file)?;
+        Ok((connection, file_id))
     }
 
     fn prepare(&mut self) -> Result<(), RepositoryError> {
@@ -287,12 +291,6 @@ fn check_absent(path: &Path) -> Result<(), RepositoryError> {
         Ok(_) => Err(RepositoryError::Conflict),
         Err(_) => Err(RepositoryError::Unavailable),
     }
-}
-
-fn suffixed(path: &Path, suffix: &str) -> PathBuf {
-    let mut path = path.as_os_str().to_os_string();
-    path.push(suffix);
-    path.into()
 }
 
 fn rename_noreplace(

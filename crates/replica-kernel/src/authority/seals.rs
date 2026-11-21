@@ -8,21 +8,28 @@ struct Confirmation {
     controls: BTreeSet<DomainControlId>,
 }
 
+#[derive(Clone, Default)]
+struct ConfirmationsInner {
+    facts: BTreeMap<FactId, Confirmation>,
+    by_resource: BTreeMap<ResourceId, BTreeSet<FactId>>,
+}
+
 /// Derived only from metadata proofs accepted by the original control journal.
 /// Selected ancestry chooses the baseline; pending signed claims are absent.
 #[derive(Clone, Default)]
 pub(super) struct Confirmations {
-    facts: BTreeMap<FactId, Confirmation>,
+    inner: Arc<ConfirmationsInner>,
 }
 
 impl Confirmations {
     pub fn contains(&self, fact: FactId) -> bool {
-        self.facts.contains_key(&fact)
+        self.inner.facts.contains_key(&fact)
     }
 
     pub fn check(&self, validated: &ValidatedSeal) -> Result<(), RuleError> {
         for (fact, resource) in validated.resources() {
             if self
+                .inner
                 .facts
                 .get(fact)
                 .is_some_and(|known| known.resource != *resource)
@@ -33,27 +40,71 @@ impl Confirmations {
         Ok(())
     }
 
+    fn record_one(
+        inner: &mut ConfirmationsInner,
+        control: DomainControlId,
+        fact: FactId,
+        resource: ResourceId,
+        history: &SelectedHistory,
+    ) {
+        let confirmation = inner.facts.entry(fact).or_insert_with(|| {
+            inner.by_resource.entry(resource).or_default().insert(fact);
+            Confirmation {
+                resource,
+                controls: BTreeSet::new(),
+            }
+        });
+        // Reconfirming an ancestor adds no evidence. Keep independent fork
+        // confirmations, not one entry per later seal in a long history.
+        if !confirmation
+            .controls
+            .iter()
+            .any(|known| history.contains(control, *known))
+        {
+            confirmation.controls.insert(control);
+        }
+    }
+
     pub fn record(
         &mut self,
         control: DomainControlId,
         validated: &ValidatedSeal,
         history: &SelectedHistory,
     ) {
-        for (fact, resource) in validated.resources() {
-            let confirmation = self.facts.entry(*fact).or_insert_with(|| Confirmation {
-                resource: *resource,
-                controls: BTreeSet::new(),
-            });
-            // Reconfirming an ancestor adds no evidence. Keep independent fork
-            // confirmations, not one entry per later seal in a long history.
-            if !confirmation
-                .controls
-                .iter()
-                .any(|known| history.contains(control, *known))
+        if validated.resources().is_empty() {
+            return;
+        }
+        let inner = Arc::make_mut(&mut self.inner);
+        for (&fact, &resource) in validated.resources() {
+            Self::record_one(inner, control, fact, resource, history);
+        }
+    }
+
+    pub fn record_resource_facts(
+        &mut self,
+        control: DomainControlId,
+        resource: ResourceId,
+        facts: &[FactId],
+        history: &SelectedHistory,
+    ) -> Result<(), RuleError> {
+        for fact in facts {
+            if self
+                .inner
+                .facts
+                .get(fact)
+                .is_some_and(|known| known.resource != resource)
             {
-                confirmation.controls.insert(control);
+                return Err(RuleError::InvalidResourceMetadata);
             }
         }
+        if facts.is_empty() {
+            return Ok(());
+        }
+        let inner = Arc::make_mut(&mut self.inner);
+        for &fact in facts {
+            Self::record_one(inner, control, fact, resource, history);
+        }
+        Ok(())
     }
 }
 
@@ -61,7 +112,7 @@ pub(crate) struct DomainSealBasis<'a> {
     pub(crate) domain: AccessDomainId,
     pub(crate) policy: DomainControlId,
     pub(crate) phase: u64,
-    pub(crate) policies: &'a BTreeSet<DomainControlId>,
+    pub(crate) policies: &'a PersistentSet<DomainControlId>,
     confirmations: &'a Confirmations,
     history: &'a SelectedHistory,
 }
@@ -81,7 +132,7 @@ pub struct SealBasis<'a> {
     pub(crate) resource: ResourceId,
     pub(crate) policy: DomainControlId,
     pub(crate) phase: u64,
-    pub(crate) policies: &'a BTreeSet<DomainControlId>,
+    pub(crate) policies: &'a PersistentSet<DomainControlId>,
     confirmations: &'a Confirmations,
     history: &'a SelectedHistory,
 }
@@ -122,7 +173,7 @@ pub(crate) struct ResourceSealValidationScope<'a> {
     pub(crate) domain: AccessDomainId,
     pub(crate) resource: ResourceId,
     pub(crate) phase: u64,
-    pub(crate) policies: &'a BTreeSet<DomainControlId>,
+    pub(crate) policies: &'a PersistentSet<DomainControlId>,
 }
 
 pub(crate) struct ResourceSealValidationPath<'authority, 'proof> {
@@ -180,7 +231,7 @@ impl<'a> SealBasis<'a> {
     }
 
     pub(crate) fn is_confirmed(&self, id: &FactId) -> bool {
-        self.confirmations.facts.get(id).is_some_and(|known| {
+        self.confirmations.inner.facts.get(id).is_some_and(|known| {
             known.resource == self.resource
                 && known
                     .controls
@@ -373,17 +424,24 @@ impl Authority {
         settled_policy: DomainControlId,
         resource: ResourceId,
     ) -> Vec<FactId> {
-        self.confirmations
-            .facts
+        let Some(facts) = self.confirmations.inner.by_resource.get(&resource) else {
+            return Vec::new();
+        };
+        facts
             .iter()
-            .filter(|(_, known)| {
-                known.resource == resource
-                    && known
-                        .controls
-                        .iter()
-                        .any(|control| self.selected_history.contains(settled_policy, *control))
+            .filter(|fact| {
+                self.confirmations
+                    .inner
+                    .facts
+                    .get(fact)
+                    .is_some_and(|known| {
+                        known
+                            .controls
+                            .iter()
+                            .any(|control| self.selected_history.contains(settled_policy, *control))
+                    })
             })
-            .map(|(fact, _)| *fact)
+            .copied()
             .collect()
     }
 
@@ -393,34 +451,12 @@ impl Authority {
         resource: ResourceId,
         facts: &CanonicalSet<FactId>,
     ) -> Result<(), RuleError> {
-        for fact in facts.as_slice() {
-            if self
-                .confirmations
-                .facts
-                .get(fact)
-                .is_some_and(|known| known.resource != resource)
-            {
-                return Err(RuleError::InvalidResourceMetadata);
-            }
-        }
-        for fact in facts.as_slice() {
-            let confirmation =
-                self.confirmations
-                    .facts
-                    .entry(*fact)
-                    .or_insert_with(|| Confirmation {
-                        resource,
-                        controls: BTreeSet::new(),
-                    });
-            if !confirmation
-                .controls
-                .iter()
-                .any(|known| self.selected_history.contains(control, *known))
-            {
-                confirmation.controls.insert(control);
-            }
-        }
-        Ok(())
+        self.confirmations.record_resource_facts(
+            control,
+            resource,
+            facts.as_slice(),
+            &self.selected_history,
+        )
     }
 }
 

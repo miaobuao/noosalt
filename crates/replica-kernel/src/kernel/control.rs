@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, IdentityProfileId, UserControlId, UserId,
+    AccessDomainId, CanonicalSet, DomainControlId, IdentityProfileId, ObjectId, UserControlId,
+    UserId,
 };
 
 use super::Kernel;
@@ -253,6 +254,12 @@ impl Kernel {
                 self.finish_domain(*domain, *control, &seal)
             }
         }
+    }
+
+    pub fn control_checkpoint_digest(&self) -> ObjectId {
+        *self.control_checkpoint_digest.get_or_init(|| {
+            ObjectId::for_stored_object(&self.control_checkpoint().to_canonical_bytes())
+        })
     }
 
     pub fn control_checkpoint(&self) -> ControlCheckpoint {

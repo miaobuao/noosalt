@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use protocol_types::ObjectId;
 
 use crate::RuleError;
 use crate::control::next;
 use crate::lifetime::{Lifetime, Revision};
+use crate::persistent_map::PersistentMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlStatus {
@@ -22,16 +23,17 @@ pub(crate) struct Entry<S> {
 }
 
 pub(crate) struct Journal<S> {
-    entries: BTreeMap<ObjectId, Entry<S>>,
+    entries: PersistentMap<ObjectId, Entry<S>>,
     heads: BTreeSet<ObjectId>,
     generation: u64,
+    unready_count: usize,
     lifetime: Lifetime,
 }
 
-impl<S> Journal<S> {
+impl<S: Clone> Journal<S> {
     pub fn new(id: ObjectId, state: S) -> Self {
         Self {
-            entries: BTreeMap::from([(
+            entries: PersistentMap::from([(
                 id,
                 Entry {
                     state,
@@ -42,6 +44,7 @@ impl<S> Journal<S> {
             )]),
             heads: BTreeSet::from([id]),
             generation: 0,
+            unready_count: 0,
             lifetime: Lifetime::default(),
         }
     }
@@ -49,36 +52,21 @@ impl<S> Journal<S> {
     pub fn contains(&self, id: ObjectId) -> bool {
         self.entries.contains_key(&id)
     }
-    pub(crate) fn clone_snapshot(&self) -> Self
-    where
-        S: Clone,
-    {
-        self.map_snapshot(Clone::clone)
+
+    pub fn all_ready(&self) -> bool {
+        self.unready_count == 0
     }
 
-    pub(crate) fn map_snapshot<T>(&self, mut map_state: impl FnMut(&S) -> T) -> Journal<T> {
-        let entries = self
-            .entries
-            .iter()
-            .map(|(id, entry)| {
-                (
-                    *id,
-                    Entry {
-                        state: map_state(&entry.state),
-                        parents: entry.parents.clone(),
-                        ready: entry.ready,
-                        recovery: entry.recovery,
-                    },
-                )
-            })
-            .collect();
-        Journal {
-            entries,
+    pub(crate) fn clone_snapshot(&self) -> Self {
+        Self {
+            entries: self.entries.clone(),
             heads: self.heads.clone(),
             generation: self.generation,
+            unready_count: self.unready_count,
             lifetime: Lifetime::default(),
         }
     }
+
     pub fn heads(&self) -> &BTreeSet<ObjectId> {
         &self.heads
     }
@@ -101,7 +89,7 @@ impl<S> Journal<S> {
     pub fn status(&self) -> ControlStatus {
         if self.heads.len() != 1 {
             ControlStatus::Fork
-        } else if !self.entries[self.heads.first().unwrap()].ready {
+        } else if !self.entries.get(self.heads.first().unwrap()).unwrap().ready {
             ControlStatus::WaitingSeal
         } else {
             ControlStatus::Ready
@@ -114,7 +102,7 @@ impl<S> Journal<S> {
             ControlStatus::WaitingSeal => Err(RuleError::WaitingSeal),
             ControlStatus::Ready => {
                 let id = *self.heads.first().unwrap();
-                Ok((id, &self.entries[&id].state))
+                Ok((id, &self.entries.get(&id).unwrap().state))
             }
         }
     }
@@ -147,6 +135,9 @@ impl<S> Journal<S> {
                 recovery,
             },
         );
+        if !ready {
+            self.unready_count += 1;
+        }
         self.generation = generation;
         self.lifetime = Lifetime::default();
         Ok(())
@@ -158,6 +149,7 @@ impl<S> Journal<S> {
         }
         let generation = next(self.generation)?;
         self.entries.get_mut(&id).unwrap().ready = true;
+        self.unready_count -= 1;
         self.generation = generation;
         self.lifetime = Lifetime::default();
         Ok(())

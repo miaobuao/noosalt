@@ -48,6 +48,36 @@ impl ScopeDependencies {
         );
     }
 
+    pub fn add_user(&mut self, domain: AccessDomainId, user: UserId) {
+        if let Some(scope) = self.scopes.get_mut(&domain) {
+            if scope.users.insert(user) {
+                self.dependents.entry(user).or_default().insert(domain);
+                scope.revision = Lifetime::default();
+            }
+        } else {
+            self.bind(domain, BTreeSet::from([user]));
+        }
+    }
+
+    pub fn remove_user(&mut self, domain: AccessDomainId, user: UserId) {
+        if let Some(scope) = self.scopes.get_mut(&domain)
+            && scope.users.remove(&user)
+        {
+            if let Some(domains) = self.dependents.get_mut(&user) {
+                domains.remove(&domain);
+                if domains.is_empty() {
+                    self.dependents.remove(&user);
+                }
+            }
+            scope.revision = Lifetime::default();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn users(&self, domain: AccessDomainId) -> Option<&BTreeSet<UserId>> {
+        self.scopes.get(&domain).map(|scope| &scope.users)
+    }
+
     pub fn revision(&self, domain: AccessDomainId) -> Option<&IdentityRevision> {
         self.scopes
             .get(&domain)

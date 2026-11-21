@@ -147,23 +147,24 @@ fn compute_next_sleep<R: InstallationRepository, O: ObjectRepository>(
         return poll_interval;
     }
 
-    let mut known_peers = guard.authoritative_peer_endpoints();
-    known_peers.remove(&local_ep);
+    let known_peers = guard.authoritative_peer_endpoints();
+    let has_remote_peers = known_peers.iter().any(|ep| *ep != local_ep);
     let earliest_failure = known_peers
         .iter()
+        .filter(|ep| **ep != local_ep)
         .filter_map(|ep| guard.peer_backoff.get(ep).map(|(_, at)| *at))
         .min();
 
     let mut sleep_dur = poll_interval;
     let pending_inv = !guard.pending_invitation_domains.is_empty();
-    if !known_peers.is_empty()
+    if has_remote_peers
         && in_flight_empty
         && guard.sync_state.pending().is_empty()
         && guard.sync_state.in_flight().is_empty()
     {
         let mut all_delayed = true;
         let mut earliest_peer_due: Option<Instant> = None;
-        for ep in &known_peers {
+        for ep in known_peers.iter().filter(|ep| **ep != local_ep) {
             let b = guard.peer_backoff.get(ep).map(|(_, at)| *at);
             let i = guard.peer_idle.get(ep).map(|(_, at)| *at);
             let peer_due = match (b, i) {
@@ -368,7 +369,13 @@ pub(crate) async fn run_sync_loop<
         let local_ep = inner.endpoint.id();
         let _ = inner.with_state(|state| {
             let unlocked = state.host.as_ref().is_some_and(|h| h.caller().is_ok());
-            if unlocked {
+            let launchable = state
+                .sync_state
+                .pending()
+                .iter()
+                .filter(|ep| !state.sync_state.in_flight().contains_key(ep))
+                .count();
+            if unlocked && launchable < MAX_CONCURRENT_PEER_SYNCS {
                 state.collect_sync_peers_with_backoff(local_ep, true);
             }
             Ok(())
@@ -535,6 +542,7 @@ async fn claim_single_invitation_endpoint<
     let claim_res: Result<ClaimerInvitationStatus, RuntimeError> = async {
         let init = inner
             .with_committed_state(|state| {
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let mut res = None;
@@ -588,6 +596,7 @@ async fn claim_single_invitation_endpoint<
             .with_committed_state(|state| {
                 let profile = state.identity_profile;
                 let (not_rejected, mut conn) = {
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let mut out = None;
@@ -757,6 +766,7 @@ pub(crate) async fn poll_enrollee_once<
                 .await?;
             inner
                 .with_durable_transition(|state| {
+                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                     let sess = host.host_mut().session_mut()?;
@@ -795,6 +805,7 @@ pub(crate) async fn poll_enrollee_once<
 
     let outcome = inner
         .with_durable_transition(|state| {
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             Ok(host.complete_enrollee_pairing_poll(poll_resp, entropy)?)
@@ -1200,6 +1211,7 @@ async fn ensure_device_connection<
             if !state.sync_state.is_current_epoch(epoch) {
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
+            state.invalidate_authoritative_peers();
             let RuntimeState {
                 host,
                 events,
@@ -1236,6 +1248,19 @@ async fn ensure_device_connection<
     Ok(())
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) async fn connect_device_session_for_test<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    peer_ep: EndpointId,
+    peer_subject: replica_kernel::Subject,
+) -> Result<(DeviceConnection, AbortOnDropHandle<()>), RuntimeError> {
+    connect_device_session(inner, epoch, peer_ep, peer_subject).await
+}
+
 async fn connect_device_session<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -1264,6 +1289,7 @@ async fn connect_device_session<
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
             let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let r = host
@@ -1359,6 +1385,7 @@ async fn sync_user_control_once<
             if !state.sync_state.is_current_epoch(epoch) {
                 return Ok(None);
             }
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut out = None;
@@ -1578,6 +1605,7 @@ async fn drain_outbox_over_link<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(None);
                 }
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let previous = host.outbox_status(op)?.phase;
@@ -1660,6 +1688,7 @@ async fn drain_outbox_over_link<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(None);
                 }
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let mut out = None;
@@ -1836,6 +1865,7 @@ async fn sync_domain_with_peer_inner<
                 return Ok(None);
             }
             let sync_policy = state.sync_policy;
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut captured = None;
@@ -2726,6 +2756,7 @@ async fn ensure_resource_seal_proofs<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(None);
                 }
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let mut out = None;
@@ -2764,6 +2795,7 @@ async fn ensure_resource_seal_proofs<
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(());
         }
+        state.invalidate_authoritative_peers();
         let RuntimeState { host, entropy, .. } = state;
         let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
         host.with_session_and_objects(|session, _, _| {
@@ -2813,6 +2845,7 @@ async fn sync_inventory_metadata<
             if !state.sync_state.is_current_epoch(epoch) {
                 return Ok(None);
             }
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut out = None;
@@ -3017,6 +3050,7 @@ async fn sync_file_body<
             if !state.sync_state.is_current_epoch(epoch) {
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
+            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let mut out = None;
@@ -3195,6 +3229,7 @@ async fn run_custody_upload_task<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(None);
                 }
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let mut out = None;
@@ -3335,6 +3370,7 @@ async fn run_custody_verify_task<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(None);
                 }
+                state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let mut out = None;

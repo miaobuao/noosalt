@@ -208,8 +208,26 @@ impl Kernel {
 
     pub fn directory_tips(&self, handle: &ReadHandle) -> Result<CanonicalSet<FactId>, RuleError> {
         let history = self.readable_history(handle, ResourceKind::Directory)?;
+        self.directory_tips_from_history(&history)
+    }
+
+    /// Computes both `DirectoryView` and causal tips from a single readable
+    /// history pass.
+    pub fn directory_snapshot(
+        &self,
+        handle: &ReadHandle,
+    ) -> Result<(DirectoryView, CanonicalSet<FactId>), RuleError> {
+        let history = self.readable_history(handle, ResourceKind::Directory)?;
+        let tips = self.directory_tips_from_history(&history)?;
+        Ok((self.files.directory_view(history), tips))
+    }
+
+    fn directory_tips_from_history(
+        &self,
+        history: &[FactId],
+    ) -> Result<CanonicalSet<FactId>, RuleError> {
         let mut tips: BTreeSet<_> = history.iter().copied().collect();
-        for id in history {
+        for &id in history {
             let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
             for parent in fact.body().parents.as_slice() {
                 tips.remove(parent);
@@ -266,11 +284,14 @@ impl Kernel {
         )?;
         // Filtering an unreadable operation (including a removal) would
         // fabricate a different resource state. Every contributor must pass.
+        let mut last_policy = None;
         for id in &history {
-            authority.can_disclose_source(
-                handle.qualification.caller.user,
-                self.files.fact(*id).unwrap().body().policy,
-            )?;
+            let policy = self.files.fact(*id).unwrap().body().policy;
+            if last_policy == Some(policy) {
+                continue;
+            }
+            authority.can_disclose_source(handle.qualification.caller.user, policy)?;
+            last_policy = Some(policy);
         }
         Ok(history)
     }

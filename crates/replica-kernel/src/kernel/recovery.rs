@@ -908,6 +908,7 @@ impl Kernel {
             self.files.retain(validated);
         }
         self.domains.insert(domain, authority);
+        self.invalidate_control_checkpoint_digest();
         if was_uninitialized {
             self.domain_bootstrap = Lifetime::default();
         }

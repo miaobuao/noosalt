@@ -1,7 +1,7 @@
 use protocol_types::{AccessDomainId, DomainControlId, FactId, ResourceId};
-use std::collections::BTreeSet;
 
 use crate::authority::{ResourceSealValidationScope, SealBasis};
+use crate::persistent_map::PersistentSet;
 use crate::{RuleError, Subject};
 
 use super::ValidatedResourcePath;
@@ -13,7 +13,7 @@ pub(crate) struct ResourceHistoryBasis<'a> {
     pub(super) domain: AccessDomainId,
     pub(super) resource: ResourceId,
     pub(super) phase: u64,
-    pub(super) policies: &'a BTreeSet<DomainControlId>,
+    pub(super) policies: &'a PersistentSet<DomainControlId>,
     anchor: SealBasis<'a>,
     path: Option<&'a ValidatedResourcePath>,
     current_author: &'a dyn Fn(Subject) -> bool,

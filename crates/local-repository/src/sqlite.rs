@@ -75,12 +75,57 @@ pub struct SqliteRepository {
     connection: Connection,
     path: PathBuf,
     file: File,
+    file_id: FileIdentity,
+    #[cfg(unix)]
+    wal_path: PathBuf,
+    #[cfg(unix)]
+    synced_wal_id: Option<(u64, u64)>,
+    #[cfg(all(test, unix))]
+    dir_syncs: usize,
     directory: DirectoryHandle,
     _writer: WriterLock,
     installation: InstallationMetadata,
     bootstrap: BootstrapMetadata,
     recovery_required: bool,
     rejected: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    pub(super) fn from_file(file: &File) -> Result<Self, RepositoryError> {
+        let metadata = file.metadata().map_err(|_| RepositoryError::Unavailable)?;
+        if !metadata.is_file() {
+            return Err(RepositoryError::Corrupt);
+        }
+        Ok(Self {
+            #[cfg(unix)]
+            dev: metadata.dev(),
+            #[cfg(unix)]
+            ino: metadata.ino(),
+        })
+    }
+
+    fn matches(&self, file: &File, metadata: &std::fs::Metadata) -> Result<bool, RepositoryError> {
+        #[cfg(unix)]
+        {
+            let _ = file;
+            Ok(metadata.is_file()
+                && metadata.nlink() == 1
+                && self.dev == metadata.dev()
+                && self.ino == metadata.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            same_file(file, metadata)
+        }
+    }
 }
 
 struct RepositoryAccess {
@@ -210,7 +255,12 @@ impl SqliteRepository {
         self.installation.read(&self.directory)
     }
 
-    fn from_connection(connection: Connection, access: RepositoryAccess, file: File) -> Self {
+    fn from_connection(
+        connection: Connection,
+        access: RepositoryAccess,
+        file: File,
+        file_id: FileIdentity,
+    ) -> Self {
         let RepositoryAccess {
             directory,
             writer,
@@ -218,10 +268,19 @@ impl SqliteRepository {
             bootstrap,
             path,
         } = access;
+        #[cfg(unix)]
+        let wal_path = suffixed(&path, "-wal");
         Self {
             connection,
             path,
             file,
+            file_id,
+            #[cfg(unix)]
+            wal_path,
+            #[cfg(unix)]
+            synced_wal_id: None,
+            #[cfg(all(test, unix))]
+            dir_syncs: 0,
             directory,
             _writer: writer,
             installation,
@@ -275,6 +334,10 @@ impl SqliteRepository {
 impl Repository for SqliteRepository {
     fn recover(&mut self) -> Result<(), RepositoryError> {
         self.recovery_required = true;
+        #[cfg(unix)]
+        {
+            self.synced_wal_id = None;
+        }
         self.check_physical_file()?;
         self.installation.check(&self.directory)?;
         self.bootstrap.check(&self.directory)?;
@@ -312,6 +375,12 @@ impl Repository for SqliteRepository {
             return Err(RepositoryError::OutcomeUnknown);
         }
         let result = self.write(transaction);
+        if result.is_err() {
+            #[cfg(unix)]
+            {
+                self.synced_wal_id = None;
+            }
+        }
         if matches!(
             result,
             Err(RepositoryError::Unavailable
@@ -376,19 +445,57 @@ impl SqliteRepository {
         pending
             .commit()
             .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        self.sync_wal_directory()?;
+        self.check_physical_file()
+    }
+
+    fn sync_wal_directory(&mut self) -> Result<(), RepositoryError> {
         // A newly created/recreated WAL name must be durable before a workflow
         // can acknowledge its commit, even when SQLite has synced its contents.
-        self.directory
-            .sync_all()
-            .map_err(|_| RepositoryError::OutcomeUnknown)?;
-        self.check_physical_file()
+        #[cfg(unix)]
+        {
+            match self.wal_path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    let wal_id = (meta.dev(), meta.ino());
+                    if self.synced_wal_id == Some(wal_id) {
+                        return Ok(());
+                    }
+                    self.directory
+                        .sync_all()
+                        .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                    #[cfg(test)]
+                    {
+                        self.dir_syncs += 1;
+                    }
+                    self.synced_wal_id = Some(wal_id);
+                    Ok(())
+                }
+                Ok(_) | Err(_) => {
+                    self.synced_wal_id = None;
+                    self.directory
+                        .sync_all()
+                        .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                    #[cfg(test)]
+                    {
+                        self.dir_syncs += 1;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            self.directory
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)
+        }
     }
 
     fn check_physical_file(&mut self) -> Result<(), RepositoryError> {
         if self.rejected {
             return Err(RepositoryError::Corrupt);
         }
-        let result = check_file(&self.file, &self.path);
+        let result = check_file_identity(&self.file_id, &self.file, &self.path);
         if result == Err(RepositoryError::Corrupt) {
             self.rejected = true;
         }
@@ -425,6 +532,30 @@ fn check_file(file: &File, path: &Path) -> Result<(), RepositoryError> {
     } else {
         Err(RepositoryError::Corrupt)
     }
+}
+
+fn check_file_identity(
+    file_id: &FileIdentity,
+    file: &File,
+    path: &Path,
+) -> Result<(), RepositoryError> {
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => RepositoryError::Corrupt,
+            _ => RepositoryError::Unavailable,
+        })?;
+    if file_id.matches(file, &metadata)? {
+        Ok(())
+    } else {
+        Err(RepositoryError::Corrupt)
+    }
+}
+
+pub(super) fn suffixed(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    path.into()
 }
 
 fn is_regular_physical(metadata: &std::fs::Metadata) -> bool {
@@ -498,4 +629,191 @@ fn map_error(error: rusqlite::Error) -> RepositoryError {
         }
     }
     RepositoryError::Unavailable
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use protocol_types::LocalRecordId;
+    use protocol_types::cipher::ObjectNonce;
+    use protocol_types::local::{EncryptedLocalRecordV1, RecordRevision};
+    use replica_kernel::repository::{
+        RecordWrite, Repository, RepositoryError, RepositoryTransaction,
+    };
+
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            loop {
+                let path = std::env::temp_dir().join(format!(
+                    "noosalt-sqlite-unit-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match std::fs::create_dir(&path) {
+                    Ok(()) => return Self(path.join("repository.sqlite")),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(self.0.parent().unwrap()).unwrap();
+        }
+    }
+
+    fn record(byte: u8) -> EncryptedLocalRecordV1 {
+        EncryptedLocalRecordV1 {
+            nonce: ObjectNonce::from_bytes([byte; 24]),
+            ciphertext: vec![byte; 16],
+        }
+    }
+
+    fn write_tx(byte: u8, expected: Option<RecordRevision>) -> RepositoryTransaction {
+        RepositoryTransaction {
+            require_empty: false,
+            writes: vec![RecordWrite {
+                key: LocalRecordId::from_bytes([0x11; 32]),
+                expected,
+                value: record(byte),
+            }],
+        }
+    }
+
+    #[test]
+    fn consecutive_commits_reuse_wal_inode_cache_and_persist_across_reopen() {
+        let scratch = Scratch::new();
+        let mut repository = SqliteRepository::create(&scratch.0).unwrap();
+        assert_eq!(repository.synced_wal_id, None);
+        assert_eq!(repository.dir_syncs, 0);
+
+        repository.commit(&write_tx(1, None)).unwrap();
+        assert_eq!(repository.dir_syncs, 1);
+        let wal_meta = repository.wal_path.symlink_metadata().unwrap();
+        assert_eq!(
+            repository.synced_wal_id,
+            Some((wal_meta.dev(), wal_meta.ino()))
+        );
+
+        let rev1 = RecordRevision::FIRST;
+        let rev2 = rev1.next().unwrap();
+        repository.commit(&write_tx(2, Some(rev1))).unwrap();
+        assert_eq!(repository.dir_syncs, 1);
+
+        repository.commit(&write_tx(3, Some(rev2))).unwrap();
+        assert_eq!(repository.dir_syncs, 1);
+
+        drop(repository);
+
+        let reopened = SqliteRepository::open(&scratch.0).unwrap();
+        let stored = reopened
+            .read(LocalRecordId::from_bytes([0x11; 32]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.revision, rev2.next().unwrap());
+        assert_eq!(stored.value, record(3));
+    }
+
+    #[test]
+    fn wal_invalidation_recover_and_commit_errors_trigger_fresh_directory_sync() {
+        let scratch = Scratch::new();
+        let mut repository = SqliteRepository::create(&scratch.0).unwrap();
+
+        let mut rev = None;
+        repository.commit(&write_tx(1, rev)).unwrap();
+        rev = Some(RecordRevision::FIRST);
+        assert_eq!(repository.dir_syncs, 1);
+        assert!(repository.synced_wal_id.is_some());
+
+        // recover() clears cached WAL identity so the next commit syncs again.
+        repository.recover().unwrap();
+        assert_eq!(repository.synced_wal_id, None);
+        repository.commit(&write_tx(2, rev)).unwrap();
+        rev = Some(rev.unwrap().next().unwrap());
+        assert_eq!(repository.dir_syncs, 2);
+        assert!(repository.synced_wal_id.is_some());
+
+        // Any commit error clears cached WAL identity.
+        assert_eq!(
+            repository.commit(&write_tx(99, None)),
+            Err(RepositoryError::Conflict)
+        );
+        assert_eq!(repository.synced_wal_id, None);
+        repository.commit(&write_tx(3, rev)).unwrap();
+        rev = Some(rev.unwrap().next().unwrap());
+        assert_eq!(repository.dir_syncs, 3);
+        let original_wal = repository.synced_wal_id.unwrap();
+
+        // Replacing -wal with a new inode misses the cache and syncs the directory.
+        let wal_copy = scratch.0.with_file_name("wal-copy");
+        std::fs::copy(&repository.wal_path, &wal_copy).unwrap();
+        std::fs::rename(&wal_copy, &repository.wal_path).unwrap();
+        let replaced_meta = repository.wal_path.symlink_metadata().unwrap();
+        assert_ne!((replaced_meta.dev(), replaced_meta.ino()), original_wal);
+        repository.commit(&write_tx(4, rev)).unwrap();
+        rev = Some(rev.unwrap().next().unwrap());
+        assert_eq!(repository.dir_syncs, 4);
+        assert_eq!(
+            repository.synced_wal_id,
+            Some((replaced_meta.dev(), replaced_meta.ino()))
+        );
+
+        // Removing -wal clears cache and forces directory sync.
+        std::fs::remove_file(&repository.wal_path).unwrap();
+        repository.commit(&write_tx(5, rev)).unwrap();
+        rev = Some(rev.unwrap().next().unwrap());
+        assert_eq!(repository.dir_syncs, 5);
+        assert_eq!(repository.synced_wal_id, None);
+
+        // A symlink at -wal is never cached and forces directory sync.
+        let external = scratch.0.with_file_name("external-wal");
+        std::fs::write(&external, b"").unwrap();
+        symlink(&external, &repository.wal_path).unwrap();
+        repository.commit(&write_tx(6, rev)).unwrap();
+        assert_eq!(repository.dir_syncs, 6);
+        assert_eq!(repository.synced_wal_id, None);
+    }
+
+    #[test]
+    fn cached_physical_file_identity_catches_unlink_replacement_hard_link_and_symlink() {
+        for tamper in 0..4 {
+            let scratch = Scratch::new();
+            let mut repository = SqliteRepository::create(&scratch.0).unwrap();
+            repository.commit(&write_tx(1, None)).unwrap();
+            let other = scratch.0.with_file_name("other.sqlite");
+            match tamper {
+                0 => std::fs::remove_file(&scratch.0).unwrap(),
+                1 => {
+                    drop(SqliteRepository::create(&other).unwrap());
+                    std::fs::rename(&other, &scratch.0).unwrap();
+                }
+                2 => std::fs::hard_link(&scratch.0, &other).unwrap(),
+                _ => {
+                    std::fs::rename(&scratch.0, &other).unwrap();
+                    symlink(&other, &scratch.0).unwrap();
+                }
+            }
+            assert_eq!(
+                repository.commit(&write_tx(2, Some(RecordRevision::FIRST))),
+                Err(RepositoryError::Corrupt),
+                "tamper={tamper}"
+            );
+            assert!(repository.rejected);
+            assert_eq!(
+                repository.recover(),
+                Err(RepositoryError::Corrupt),
+                "tamper={tamper}"
+            );
+        }
+    }
 }

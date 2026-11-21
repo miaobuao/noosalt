@@ -59,6 +59,9 @@ impl ResourceHistory {
         let Some(genesis) = self.eligible_genesis(resource, kind, &basis)? else {
             return Ok(Vec::new());
         };
+        if ids.len() == 1 {
+            return Ok(vec![genesis]);
+        }
         let candidates: BTreeMap<_, _> = ids
             .iter()
             .filter(|id| self.eligible(id, &basis) && self.facts[id].genesis == genesis)

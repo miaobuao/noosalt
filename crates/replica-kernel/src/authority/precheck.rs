@@ -2,47 +2,10 @@ use super::*;
 
 impl Authority {
     pub(crate) fn clone_snapshot(&self) -> Self {
-        let mut latches: BTreeMap<usize, Arc<OnceLock<()>>> = BTreeMap::new();
-        let journal = self.journal.map_snapshot(|state| {
-            let members = state
-                .members
-                .iter()
-                .map(|(&user, member)| {
-                    let key = Arc::as_ptr(&member.admitted) as usize;
-                    let admitted = latches
-                        .entry(key)
-                        .or_insert_with(|| {
-                            Arc::new(if member.admitted.get().is_some() {
-                                OnceLock::from(())
-                            } else {
-                                OnceLock::new()
-                            })
-                        })
-                        .clone();
-                    (
-                        user,
-                        DomainMember {
-                            role: member.role,
-                            admitted,
-                        },
-                    )
-                })
-                .collect();
-            DomainState {
-                members,
-                manager: state.manager.clone(),
-                management_keys: state.management_keys.clone(),
-                phase: state.phase,
-                phase_policies: state.phase_policies.clone(),
-                keys: state.keys.clone(),
-                revoked_grants: state.revoked_grants.clone(),
-                grant_uses: state.grant_uses.clone(),
-            }
-        });
         Self {
             domain: self.domain,
             index: self.index.clone(),
-            journal,
+            journal: self.journal.clone_snapshot(),
             domain_control: crate::lifetime::Lifetime::default(),
             participants: self.participants.clone(),
             pending: self.pending.clone(),
@@ -259,8 +222,9 @@ impl Authority {
         match &request.action.change {
             DomainChange::RotateSecret { distribution } => {
                 let plan = &distribution.plan;
-                let members = self.control_members_at(plan.base)?;
-                if members != plan.identities.keys().copied().collect::<Vec<_>>()
+                let entry = self.control_entry(plan.base.object_id())?;
+                if entry.state.members.len() != plan.identities.len()
+                    || !entry.state.members.keys().eq(plan.identities.keys())
                     || !plan
                         .recipients
                         .iter()
@@ -302,6 +266,7 @@ impl Authority {
             _ => {}
         }
         self.apply_transition(
+            DomainControlId::from_object_id(record.object_id()),
             &previous.state,
             request.requester.subject.user,
             &request.action,
@@ -549,13 +514,6 @@ mod tests {
         // Clone snapshot and verify intra-snapshot episode settlement doesn't touch live Authority.
         let mut snap = live.clone_snapshot();
         snap.journal.mark_ready(add_bob_id.object_id()).unwrap();
-        snap.journal
-            .get(add_bob_id.object_id())
-            .unwrap()
-            .state
-            .members[&bob.user]
-            .admitted
-            .get_or_init(|| ());
         assert_eq!(snap.can_read(bob.user), Ok(()));
         assert_eq!(live.can_read(bob.user), Err(RuleError::NotAuthorized));
 
@@ -622,6 +580,141 @@ mod tests {
         assert_eq!(
             live.precheck_recover(&non_empty_rec),
             Err(RuleError::WaitingSeal)
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn scale_2048_members_with_structural_sharing_and_o1_snapshot_isolation() {
+        use crate::grants::{GrantAction, GrantAudience, SignedGrantV1};
+        use protocol_types::{InvitationId, ProtocolProfileId};
+
+        let domain = AccessDomainId::from_bytes([0xd0; 32]);
+        let alice = TestActor::new(10);
+        let alice_id = alice.identity();
+        let alice_ver = alice_id.current_device(alice.device.device_id()).unwrap();
+        let dom_mgr =
+            ManagementSigningKey::generate(ControlScope::Domain(domain), &mut TestEntropy(95))
+                .unwrap();
+        let dom_gen = DomainGenesis::sign(
+            domain,
+            alice.device_ref(),
+            Appointment::new(0, alice.device_ref().subject, &dom_mgr).unwrap(),
+            alice.device_ref(),
+            DomainIndexKey::from_bytes(domain, [0xd1; 32]).commitment(),
+            IntentNonce::from_bytes([1; 32]),
+            &alice.device,
+        )
+        .unwrap();
+        let mut live = Authority::initialize(&dom_gen, &alice_ver, &alice_ver).unwrap();
+
+        let open_grant = SignedGrantV1::sign(
+            InvitationId::from_bytes([0xd2; 32]),
+            ProtocolProfileId::from_bytes([0xd3; 32]),
+            alice.device_ref(),
+            *alice.device.device_id().as_bytes(),
+            None,
+            GrantAction::AdmitMember {
+                domain,
+                domain_genesis: dom_gen.id(),
+                space: None,
+                role: Role::Viewer,
+                include_history: false,
+                audience: GrantAudience::Open { max_uses: None },
+            },
+            &alice.device,
+        )
+        .unwrap();
+
+        let member_user = |index: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(index + 1).to_be_bytes());
+            bytes[31] = 0x77;
+            UserId::from_bytes(bytes)
+        };
+        let nonce_for = |index: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[..4].copy_from_slice(&(index + 100).to_be_bytes());
+            IntentNonce::from_bytes(bytes)
+        };
+
+        const MEMBER_COUNT: u32 = 2_048;
+        let mut predecessor = dom_gen.id();
+        let mut control_ids = Vec::with_capacity(MEMBER_COUNT as usize);
+        for i in 0..MEMBER_COUNT {
+            let user = member_user(i);
+            let change = if i % 2 == 0 {
+                DomainChange::SetMember {
+                    user,
+                    role: Some(Role::Editor),
+                }
+            } else {
+                DomainChange::AdmitMemberWithGrant {
+                    grant: Box::new(open_grant.clone()),
+                    user,
+                    phase_grant: None,
+                }
+            };
+            let record = ControlRecord::sign(
+                SignedRequest::sign(
+                    Request {
+                        scope: ControlScope::Domain(domain),
+                        predecessor,
+                        term: 0,
+                        requester: alice.device_ref(),
+                        nonce: nonce_for(i),
+                        action: DomainProposal {
+                            change,
+                            seal: HistorySeal::empty(domain),
+                        },
+                    },
+                    &alice.device,
+                )
+                .unwrap(),
+                alice.device_ref(),
+                &dom_mgr,
+            )
+            .unwrap();
+            predecessor = live.observe(&record, &alice_ver, &alice_ver, None).unwrap();
+            control_ids.push(predecessor);
+        }
+
+        // Before settling, only genesis owner is admitted.
+        assert_eq!(live.owner(), Ok(alice.user));
+        assert_eq!(live.member_count(), Ok(1));
+        assert_eq!(live.member_role(member_user(0)), Ok(None));
+
+        // O(1) snapshot clones are isolated from live state.
+        let mut snap = live.clone_snapshot();
+        snap.journal.mark_ready(control_ids[0].object_id()).unwrap();
+        snap.journal.mark_ready(control_ids[1].object_id()).unwrap();
+        assert_eq!(snap.member_count(), Ok(3));
+        assert_eq!(snap.member_role(member_user(0)), Ok(Some(Role::Editor)));
+        assert_eq!(snap.member_role(member_user(1)), Ok(Some(Role::Viewer)));
+        assert_eq!(live.member_count(), Ok(1));
+        assert_eq!(live.member_role(member_user(0)), Ok(None));
+
+        // Settle all 2,048 controls in `live` and verify O(1) fast-paths.
+        for control_id in &control_ids {
+            live.settle_historical_control_for_recovery(*control_id)
+                .unwrap();
+        }
+        assert!(live.journal.all_ready());
+        assert_eq!(live.owner(), Ok(alice.user));
+        assert_eq!(live.member_count(), Ok(1 + MEMBER_COUNT as usize));
+        assert_eq!(live.member_role(member_user(0)), Ok(Some(Role::Editor)));
+        assert_eq!(live.member_role(member_user(1)), Ok(Some(Role::Viewer)));
+        assert_eq!(
+            live.member_role(member_user(MEMBER_COUNT - 2)),
+            Ok(Some(Role::Editor))
+        );
+        assert_eq!(
+            live.member_role(member_user(MEMBER_COUNT - 1)),
+            Ok(Some(Role::Viewer))
+        );
+        assert_eq!(
+            live.grant_use_count(open_grant.grant_id),
+            Ok(MEMBER_COUNT / 2)
         );
     }
 }

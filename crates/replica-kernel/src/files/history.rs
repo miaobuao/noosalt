@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol_types::{AccessDomainId, CanonicalSet, FactId, ResourceId, ResourceRef};
+use protocol_types::{AccessDomainId, CanonicalSet, EntryId, FactId, ResourceId, ResourceRef};
 
 use crate::RuleError;
 use crate::authority::WriterAuthorization;
@@ -34,10 +34,19 @@ impl ValidatedResourceFact {
 }
 
 #[derive(Default)]
+pub(super) struct DirectoryFastIndex {
+    pub linear_tip: Option<FactId>,
+    pub chain_facts: BTreeSet<FactId>,
+    pub created_entries: BTreeSet<EntryId>,
+    pub consumed_observed: BTreeSet<FactId>,
+}
+
+#[derive(Default)]
 pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
     pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
+    pub(super) dir_index: BTreeMap<(AccessDomainId, ResourceId), DirectoryFastIndex>,
     space_roots: BTreeMap<AccessDomainId, ResourceId>,
     missing_bindings: MissingBindings,
     #[cfg(test)]
@@ -226,6 +235,42 @@ impl ResourceHistory {
                     lifetime: Lifetime::default(),
                     changed: Lifetime::default(),
                 });
+        }
+        if let ResourceMetadata::Directory(change) = &body.metadata {
+            let key = (body.domain, body.resource);
+            match self.dir_index.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    if body.is_genesis() {
+                        slot.insert(DirectoryFastIndex {
+                            linear_tip: Some(id),
+                            chain_facts: BTreeSet::from([id]),
+                            created_entries: BTreeSet::new(),
+                            consumed_observed: BTreeSet::new(),
+                        });
+                    } else {
+                        slot.insert(DirectoryFastIndex::default());
+                    }
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let idx = slot.get_mut();
+                    if body.parents.as_slice().len() == 1
+                        && idx.linear_tip == Some(body.parents.as_slice()[0])
+                    {
+                        idx.linear_tip = Some(id);
+                        idx.chain_facts.insert(id);
+                        if let DirectoryChange::Create { entry, .. } = change {
+                            idx.created_entries.insert(*entry);
+                        }
+                        idx.consumed_observed
+                            .extend(change.observed().iter().copied());
+                    } else {
+                        idx.linear_tip = None;
+                        idx.chain_facts.clear();
+                        idx.created_entries.clear();
+                        idx.consumed_observed.clear();
+                    }
+                }
+            }
         }
         self.resources
             .entry((body.domain, body.resource))

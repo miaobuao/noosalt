@@ -725,14 +725,26 @@ impl DirectoryIntentService {
             ));
         }
         let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
-        let tips = kernel.directory_tips(&handle)?;
+        let needs_view = matches!(
+            intent,
+            DirectoryWriteIntent::RenameSpace { .. }
+                | DirectoryWriteIntent::RestoreEntry { .. }
+                | DirectoryWriteIntent::RenameEntry { basis: None, .. }
+                | DirectoryWriteIntent::RemoveEntry { basis: None, .. }
+        );
+        let (view, tips) = if needs_view {
+            let (view, tips) = kernel.directory_snapshot(&handle)?;
+            (Some(view), tips)
+        } else {
+            (None, kernel.directory_tips(&handle)?)
+        };
         let Some(&first_tip) = tips.as_slice().first() else {
             return Err(RuleError::InvalidDirectoryMetadata.into());
         };
         let tip_profile = kernel.read_fact(&handle, first_tip)?.body().profile;
         match intent {
             DirectoryWriteIntent::RenameSpace { name, observed, .. } => {
-                let view = kernel.directory_view(&handle)?;
+                let view = view.as_ref().unwrap();
                 let header = view.space().ok_or(RuleError::InvalidDirectoryMetadata)?;
                 let observed = match observed {
                     Some(observed) => observed.clone(),
@@ -765,8 +777,15 @@ impl DirectoryIntentService {
             DirectoryWriteIntent::RenameEntry {
                 entry, name, basis, ..
             } => {
-                let (profile, parents, observed) =
-                    Self::resolve_entry_basis(kernel, &handle, tip_profile, &tips, *entry, basis)?;
+                let (profile, parents, observed) = Self::resolve_entry_basis(
+                    kernel,
+                    &handle,
+                    view.as_ref(),
+                    tip_profile,
+                    &tips,
+                    *entry,
+                    basis,
+                )?;
                 Ok((
                     profile,
                     parents,
@@ -778,8 +797,15 @@ impl DirectoryIntentService {
                 ))
             }
             DirectoryWriteIntent::RemoveEntry { entry, basis, .. } => {
-                let (profile, parents, observed) =
-                    Self::resolve_entry_basis(kernel, &handle, tip_profile, &tips, *entry, basis)?;
+                let (profile, parents, observed) = Self::resolve_entry_basis(
+                    kernel,
+                    &handle,
+                    view.as_ref(),
+                    tip_profile,
+                    &tips,
+                    *entry,
+                    basis,
+                )?;
                 Ok((
                     profile,
                     parents,
@@ -790,7 +816,7 @@ impl DirectoryIntentService {
                 ))
             }
             DirectoryWriteIntent::RestoreEntry { entry, name, .. } => {
-                let view = kernel.directory_view(&handle)?;
+                let view = view.as_ref().unwrap();
                 let removed = view
                     .entry(*entry)?
                     .ok_or(RuleError::InvalidDirectoryMetadata)?;
@@ -832,6 +858,7 @@ impl DirectoryIntentService {
     fn resolve_entry_basis(
         kernel: &Kernel,
         handle: &replica_kernel::ReadHandle,
+        view: Option<&replica_kernel::files::DirectoryView>,
         tip_profile: ProtocolProfileId,
         tips: &CanonicalSet<FactId>,
         entry: EntryId,
@@ -847,7 +874,7 @@ impl DirectoryIntentService {
         let (parents, observed) = match basis {
             Some(basis) => (basis.parents.clone(), basis.observed.clone()),
             None => {
-                let view = kernel.directory_view(handle)?;
+                let view = view.unwrap();
                 let entry = view
                     .entry(entry)?
                     .ok_or(RuleError::InvalidDirectoryMetadata)?;

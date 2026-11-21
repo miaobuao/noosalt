@@ -54,7 +54,7 @@ impl Default for SessionCheckpoint {
 impl SessionCheckpoint {
     pub fn of(kernel: &Kernel, retention: u64) -> Self {
         Self {
-            control: ObjectId::for_stored_object(&kernel.control_checkpoint().to_canonical_bytes()),
+            control: kernel.control_checkpoint_digest(),
             facts: kernel.retained_fact_count(),
             retention,
         }

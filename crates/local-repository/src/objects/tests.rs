@@ -452,3 +452,134 @@ fn removal_crash_worker() {
     repository.remove(sample().object.id()).unwrap();
     panic!("crash boundary was not reached");
 }
+
+#[test]
+fn clean_recover_skips_redundant_directory_syncs_and_faults_restore_full_recovery() {
+    let scratch = Scratch::new();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+    assert_eq!(repository.recover_syncs, 1);
+    assert!(!repository.recovery_required);
+
+    repository.recover().unwrap();
+    assert_eq!(repository.recover_syncs, 1);
+
+    let sealed = sample();
+    let id = repository.publish(&sealed.object).unwrap();
+    repository.recover().unwrap();
+    assert_eq!(repository.recover_syncs, 1);
+
+    drop(repository);
+    let mut repository = FileObjectRepository::open(scratch.root()).unwrap();
+    assert_eq!(repository.recover_syncs, 1);
+    repository.recover().unwrap();
+    assert_eq!(repository.recover_syncs, 1);
+
+    let second = seal_object(
+        AccessDomainId::from_bytes([0x42; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"second chunk",
+        &mut Entropy(0x70),
+    )
+    .unwrap();
+    repository.fault = Some((Boundary::FileSynced, false));
+    assert_eq!(
+        repository.publish(&second.object),
+        Err(RepositoryError::OutcomeUnknown)
+    );
+    assert!(repository.recovery_required);
+    repository.recover().unwrap();
+    assert_eq!(repository.recover_syncs, 2);
+    assert!(!repository.recovery_required);
+
+    repository.fault = Some((Boundary::BeforeRemove, false));
+    assert_eq!(repository.remove(id), Err(RepositoryError::OutcomeUnknown));
+    assert!(repository.recovery_required);
+    repository.recover().unwrap();
+    assert_eq!(repository.recover_syncs, 3);
+    assert!(!repository.recovery_required);
+    assert_eq!(repository.read(id), Ok(Some(sealed.object)));
+}
+
+#[test]
+fn single_lstat_read_handles_empty_and_large_objects_and_detects_in_place_corruption() {
+    let scratch = Scratch::new();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+
+    let empty = seal_object(
+        AccessDomainId::from_bytes([0x43; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"",
+        &mut Entropy(0x80),
+    )
+    .unwrap();
+    let large_plaintext = vec![0x5a; 256 * 1024];
+    let large = seal_object(
+        AccessDomainId::from_bytes([0x44; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        &large_plaintext,
+        &mut Entropy(0x90),
+    )
+    .unwrap();
+
+    let empty_id = repository.publish(&empty.object).unwrap();
+    let large_id = repository.publish(&large.object).unwrap();
+
+    let read_empty = repository.read(empty_id).unwrap().unwrap();
+    assert_eq!(read_empty, empty.object);
+    assert_eq!(
+        open_object(
+            &read_empty,
+            ObjectBinding {
+                object_id: empty_id,
+                domain_id: read_empty.header.domain_id,
+                kind: read_empty.header.kind,
+                plaintext_length: 0,
+            },
+            &empty.key,
+        )
+        .unwrap()
+        .as_bytes(),
+        b""
+    );
+
+    let read_large = repository.read(large_id).unwrap().unwrap();
+    assert_eq!(read_large, large.object);
+    assert_eq!(
+        open_object(
+            &read_large,
+            ObjectBinding {
+                object_id: large_id,
+                domain_id: read_large.header.domain_id,
+                kind: read_large.header.kind,
+                plaintext_length: large_plaintext.len() as u64,
+            },
+            &large.key,
+        )
+        .unwrap()
+        .as_bytes(),
+        large_plaintext.as_slice()
+    );
+
+    // Same-length in-place overwrite must still be caught on read().
+    let large_path = repository.object_path(large_id);
+    let mut tampered = std::fs::read(&large_path).unwrap();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    std::fs::write(&large_path, &tampered).unwrap();
+    assert_eq!(repository.read(large_id), Err(RepositoryError::Corrupt));
+
+    // A 0-byte truncated file on disk must also be rejected as Corrupt.
+    let empty_path = repository.object_path(empty_id);
+    std::fs::write(&empty_path, b"").unwrap();
+    assert_eq!(repository.read(empty_id), Err(RepositoryError::Corrupt));
+
+    // Replacing an object file with a symlink must still fail as Corrupt.
+    std::fs::remove_file(&empty_path).unwrap();
+    let external = scratch.0.join("external-object");
+    std::fs::write(&external, empty.object.to_canonical_bytes()).unwrap();
+    symlink(&external, &empty_path).unwrap();
+    assert_eq!(repository.read(empty_id), Err(RepositoryError::Corrupt));
+}

@@ -5,7 +5,7 @@ use protocol_types::LocalStoreId;
 use replica_kernel::repository::RepositoryError;
 use rusqlite::Connection;
 
-use super::{RepositoryAccess, SqliteRepository, check_file, recover_connection};
+use super::{FileIdentity, RepositoryAccess, SqliteRepository, check_file, recover_connection};
 
 /// Holds the physical writer and original file before platform unsealing or
 /// SQLite recovery. No key, schema initialization or session authority lives here.
@@ -70,9 +70,9 @@ impl SqliteOpenReservation {
         let result = self.finish_connection();
         self.remember_error(&result);
         match result {
-            Ok(connection) => {
+            Ok((connection, file_id)) => {
                 let mut repository =
-                    SqliteRepository::from_connection(connection, self.access, self.file);
+                    SqliteRepository::from_connection(connection, self.access, self.file, file_id);
                 repository.recovery_required = false;
                 Ok(repository)
             }
@@ -83,14 +83,15 @@ impl SqliteOpenReservation {
         }
     }
 
-    fn finish_connection(&mut self) -> Result<Connection, RepositoryError> {
+    fn finish_connection(&mut self) -> Result<(Connection, FileIdentity), RepositoryError> {
         self.check_file()?;
         self.access.installation.check(&self.access.directory)?;
         self.access.bootstrap.check(&self.access.directory)?;
         let connection = SqliteRepository::open_connection(&self.access.path)?;
         recover_connection(&connection, &self.access.directory)?;
         self.check_file()?;
-        Ok(connection)
+        let file_id = FileIdentity::from_file(&self.file)?;
+        Ok((connection, file_id))
     }
 
     fn check_file(&self) -> Result<(), RepositoryError> {

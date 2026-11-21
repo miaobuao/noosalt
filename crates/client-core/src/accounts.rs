@@ -735,14 +735,18 @@ pub async fn open_accounts_workspace(
             let mut pruned_ids = BTreeSet::new();
             let total = reg.accounts.len();
 
+            // Pass 1 (fast sequential pre-pass): prune non-active blank slots
+            // that have no open node and no native store on disk while always
+            // keeping at least one account.
+            let mut to_open: Vec<(usize, AccountRegistryRecord, bool)> = Vec::with_capacity(total);
             for idx in 0..total {
-                let mut record = reg.accounts[idx].clone();
+                let record = reg.accounts[idx].clone();
                 let is_active = record.account_id == reg.active_account_id;
-                let can_prune_candidate =
-                    !is_active && record.user_hex.is_none() && (total - pruned_ids.len()) > 1;
+                let base_prune_eligible = !is_active && record.user_hex.is_none();
 
                 #[cfg(not(target_arch = "wasm32"))]
-                if can_prune_candidate
+                if base_prune_eligible
+                    && (total - pruned_ids.len()) > 1
                     && host::find_open_node_for_binding(&account_binding(&root, &record.account_id))?
                         .is_none()
                     && !native_account_store_exists(&root.path, &record.account_id)
@@ -754,17 +758,40 @@ pub async fn open_accounts_workspace(
                     continue;
                 }
 
-                match open_or_reuse_account_node(
-                    &root,
-                    &mut record,
-                    key_file.as_deref(),
-                    bind_addr.as_deref(),
-                    no_relay,
-                )
-                .await
-                {
+                to_open.push((idx, record, base_prune_eligible));
+            }
+
+            // Pass 2 (concurrent open pass): open or reuse all remaining
+            // accounts concurrently across per-account storage namespaces.
+            let open_futures = to_open
+                .into_iter()
+                .map(|(idx, mut record, base_prune_eligible)| {
+                    let root = &root;
+                    let key_file = key_file.as_deref();
+                    let bind_addr = bind_addr.as_deref();
+                    async move {
+                        let res = open_or_reuse_account_node(
+                            root,
+                            &mut record,
+                            key_file,
+                            bind_addr,
+                            no_relay,
+                        )
+                        .await;
+                        (idx, record, base_prune_eligible, res)
+                    }
+                });
+            let opened = n0_future::join_all(open_futures).await;
+
+            // Pass 3 (sequential post-pass in ascending original index order):
+            // prune remaining blank idle slots while keeping at least one
+            // account, update registry records, and assemble ordered sessions.
+            for (idx, record, base_prune_eligible, res) in opened {
+                let can_prune_candidate = base_prune_eligible && (total - pruned_ids.len()) > 1;
+                match res {
                     Ok(node_id) => {
-                        let is_still_blank_idle = if can_prune_candidate && record.user_hex.is_none() {
+                        let is_still_blank_idle = if can_prune_candidate && record.user_hex.is_none()
+                        {
                             if let Some(handle) = host::get_node_handle(node_id)? {
                                 matches!(handle.enrollee_pairing_status_committed().await, Ok(None))
                             } else {

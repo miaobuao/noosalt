@@ -23,8 +23,12 @@ fn verified_confirmations_follow_selected_ancestry_and_do_not_grow_on_reconfirma
         confirmations.check(&proof).unwrap();
         confirmations.record(control(sequence), &proof, &history);
     }
-    assert_eq!(confirmations.facts.len(), 1);
-    assert_eq!(confirmations.facts[&common].controls.len(), 1);
+    assert_eq!(confirmations.inner.facts.len(), 1);
+    assert_eq!(confirmations.inner.facts[&common].controls.len(), 1);
+    assert_eq!(
+        confirmations.inner.by_resource.get(&resource),
+        Some(&BTreeSet::from([common]))
+    );
 
     let branch_proof = ValidatedSeal::synthetic(
         domain,
@@ -35,10 +39,14 @@ fn verified_confirmations_follow_selected_ancestry_and_do_not_grow_on_reconfirma
     let sibling = history.successor(control(0)).unwrap();
     history.insert(control(4097), sibling);
     confirmations.record(control(4097), &proof, &history);
-    assert_eq!(confirmations.facts[&common].controls.len(), 2);
+    assert_eq!(confirmations.inner.facts[&common].controls.len(), 2);
+    assert_eq!(
+        confirmations.inner.by_resource.get(&resource),
+        Some(&BTreeSet::from([common, branch_only]))
+    );
     let recovered = history.successor(control(4097)).unwrap();
     history.insert(control(4098), recovered);
-    let policies = BTreeSet::new();
+    let policies = PersistentSet::new();
     let basis = |policy| DomainSealBasis {
         domain,
         policy,

@@ -17,6 +17,7 @@ mod kernel;
 pub mod keys;
 mod lifetime;
 pub mod objects;
+mod persistent_map;
 pub mod replication;
 pub mod repository;
 pub mod retention;

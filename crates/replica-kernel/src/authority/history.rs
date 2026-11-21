@@ -6,7 +6,7 @@ use super::*;
 /// are built only on control changes; grant checks do not scan lifetime history.
 #[derive(Clone)]
 pub(super) struct SelectedHistory {
-    entries: BTreeMap<DomainControlId, SelectedControl>,
+    entries: PersistentMap<DomainControlId, Arc<SelectedControl>>,
 }
 
 #[derive(Clone)]
@@ -18,12 +18,12 @@ pub(super) struct SelectedControl {
 impl SelectedHistory {
     pub fn new(genesis: DomainControlId) -> Self {
         Self {
-            entries: BTreeMap::from([(
+            entries: PersistentMap::from([(
                 genesis,
-                SelectedControl {
+                Arc::new(SelectedControl {
                     depth: 0,
                     ancestors: Vec::new(),
-                },
+                }),
             )]),
         }
     }
@@ -35,7 +35,7 @@ impl SelectedHistory {
             .ok_or(RuleError::MissingControl(parent.object_id()))?;
         let mut ancestors = vec![parent];
         for level in 0.. {
-            let entry = &self.entries[&ancestors[level]];
+            let entry = self.entries.get(&ancestors[level]).unwrap();
             let Some(ancestor) = entry.ancestors.get(level) else {
                 break;
             };
@@ -48,7 +48,7 @@ impl SelectedHistory {
     }
 
     pub fn insert(&mut self, id: DomainControlId, entry: SelectedControl) {
-        self.entries.insert(id, entry);
+        self.entries.insert(id, Arc::new(entry));
     }
 
     pub(super) fn depth(&self, id: DomainControlId) -> Option<u64> {
@@ -65,7 +65,7 @@ impl SelectedHistory {
         };
         while distance != 0 {
             let level = distance.trailing_zeros() as usize;
-            base = self.entries[&base].ancestors[level];
+            base = self.entries.get(&base).unwrap().ancestors[level];
             distance &= distance - 1;
         }
         base == policy
@@ -82,7 +82,7 @@ impl SelectedHistory {
         let mut chain = Vec::with_capacity((entry.depth as usize).saturating_add(1));
         loop {
             chain.push(current);
-            let Some(&parent) = self.entries[&current].ancestors.first() else {
+            let Some(&parent) = self.entries.get(&current).unwrap().ancestors.first() else {
                 break;
             };
             current = parent;
@@ -230,14 +230,16 @@ impl Authority {
         {
             return;
         }
-        self.history_readers.extend(
+        let distribution = source.grant.plan.source.distribution;
+        let readers = Arc::make_mut(&mut self.history_readers);
+        readers.extend(
             source
                 .grant
                 .plan
                 .recipients
                 .identities
                 .keys()
-                .map(|user| (source.grant.plan.source.distribution, *user)),
+                .map(|user| (distribution, *user)),
         );
     }
 
@@ -254,20 +256,24 @@ impl Authority {
         {
             return;
         }
-        self.phase_grant_readers.extend(
+        let distribution = source.grant.source_binding.distribution;
+        let readers = Arc::make_mut(&mut self.phase_grant_readers);
+        readers.extend(
             source
                 .grant
                 .plan
                 .identities
                 .keys()
-                .map(|user| (source.grant.source_binding.distribution, *user)),
+                .map(|user| (distribution, *user)),
         );
     }
 
     /// Recovery may select a different branch. Rebuild only at that boundary;
     /// ordinary completion is incremental and output never walks grant history.
     pub(super) fn rebuild_history_readers(&mut self) {
-        self.history_readers.clear();
+        if !self.history_readers.is_empty() {
+            Arc::make_mut(&mut self.history_readers).clear();
+        }
         let completed: Vec<_> = self
             .history_grants
             .keys()
@@ -281,7 +287,9 @@ impl Authority {
     }
 
     pub(super) fn rebuild_phase_grant_readers(&mut self) {
-        self.phase_grant_readers.clear();
+        if !self.phase_grant_readers.is_empty() {
+            Arc::make_mut(&mut self.phase_grant_readers).clear();
+        }
         let completed: Vec<_> = self
             .phase_grants
             .keys()

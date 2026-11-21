@@ -42,7 +42,7 @@ pub enum DirectoryChange {
 }
 
 impl DirectoryChange {
-    fn observed(&self) -> &[FactId] {
+    pub(super) fn observed(&self) -> &[FactId] {
         match self {
             Self::Rename { observed, .. }
             | Self::Remove { observed, .. }
@@ -332,16 +332,37 @@ impl ResourceHistory {
             _ if is_genesis => return Err(RuleError::InvalidDirectoryMetadata),
             _ => {}
         }
-        let past = self.causal_past(parents)?;
+        let fast = (parents.as_slice().len() == 1)
+            .then(|| {
+                self.dir_index
+                    .get(&(target.domain, target.resource))
+                    .filter(|idx| idx.linear_tip == Some(parents.as_slice()[0]))
+            })
+            .flatten();
+        let slow_past = if fast.is_none() {
+            Some(self.causal_past(parents)?)
+        } else {
+            None
+        };
+        let past_contains = |id: &FactId| match (fast, &slow_past) {
+            (Some(idx), _) => idx.chain_facts.contains(id),
+            (None, Some(past)) => past.contains(id),
+            (None, None) => unreachable!(),
+        };
         match change {
             DirectoryChange::Create { entry, target, .. } => {
                 // Looking only at declared ancestry avoids first-arrival wins when
                 // two independent creations happen to reuse an entry ID.
-                if past.iter().any(|id| {
-                    self.facts[id]
-                        .entry
-                        .is_some_and(|value| value.entry == *entry)
-                }) {
+                let duplicate = match (fast, &slow_past) {
+                    (Some(idx), _) => idx.created_entries.contains(entry),
+                    (None, Some(past)) => past.iter().any(|id| {
+                        self.facts[id]
+                            .entry
+                            .is_some_and(|value| value.entry == *entry)
+                    }),
+                    (None, None) => unreachable!(),
+                };
+                if duplicate {
                     return Err(RuleError::InvalidDirectoryMetadata);
                 }
                 Ok(creation_fact.map(|creation| EntryLineage {
@@ -361,7 +382,7 @@ impl ResourceHistory {
                     return Err(RuleError::InvalidDirectoryMetadata);
                 }
                 for id in observed.as_slice() {
-                    if !past.contains(id) {
+                    if !past_contains(id) {
                         return Err(RuleError::InvalidDirectoryMetadata);
                     }
                     let previous = &self.facts[id];
@@ -377,7 +398,19 @@ impl ResourceHistory {
                         return Err(RuleError::InvalidDirectoryMetadata);
                     }
                 }
-                self.ensure_unconsumed(&past, observed)?;
+                match (fast, &slow_past) {
+                    (Some(idx), _) => {
+                        if observed
+                            .as_slice()
+                            .iter()
+                            .any(|id| idx.consumed_observed.contains(id))
+                        {
+                            return Err(RuleError::InvalidDirectoryMetadata);
+                        }
+                    }
+                    (None, Some(past)) => self.ensure_unconsumed(past, observed)?,
+                    (None, None) => unreachable!(),
+                }
                 Ok(None)
             }
             DirectoryChange::Rename {
@@ -389,7 +422,7 @@ impl ResourceHistory {
                 }
                 let mut lineage = None;
                 for id in observed.as_slice() {
-                    if !past.contains(id) {
+                    if !past_contains(id) {
                         return Err(RuleError::InvalidDirectoryMetadata);
                     }
                     let previous = &self.facts[id];
@@ -407,7 +440,19 @@ impl ResourceHistory {
                     }
                     lineage = Some(origin);
                 }
-                self.ensure_unconsumed(&past, observed)?;
+                match (fast, &slow_past) {
+                    (Some(idx), _) => {
+                        if observed
+                            .as_slice()
+                            .iter()
+                            .any(|id| idx.consumed_observed.contains(id))
+                        {
+                            return Err(RuleError::InvalidDirectoryMetadata);
+                        }
+                    }
+                    (None, Some(past)) => self.ensure_unconsumed(past, observed)?,
+                    (None, None) => unreachable!(),
+                }
                 Ok(lineage)
             }
             DirectoryChange::Initialize | DirectoryChange::InitializeSpace { .. } => {
@@ -504,5 +549,316 @@ impl ResourceHistory {
             space,
             entries: entries.into_values().collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use protocol_types::{
+        AccessDomainId, CanonicalSet, DeviceId, DomainControlId, EntryId, EntryName, FactId,
+        ObjectId, ProtocolProfileId, ResourceId, ResourceRef, SpaceId, UserControlId, UserId,
+    };
+
+    use super::*;
+    use crate::authority::WriterAuthorization;
+    use crate::files::{ResourceFact, ResourceMetadata};
+    use crate::{DeviceRef, Subject};
+
+    fn make_fact(
+        target: ResourceRef,
+        parents: &[FactId],
+        change: DirectoryChange,
+        ordinal: u64,
+    ) -> OpenedResourceFact {
+        let body = ResourceFact {
+            domain: target.domain,
+            resource: target.resource,
+            profile: ProtocolProfileId::from_bytes([3; 32]),
+            author: DeviceRef {
+                subject: Subject {
+                    user: UserId::from_bytes([4; 32]),
+                    device: DeviceId::from_bytes([5; 32]),
+                },
+                control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
+            },
+            policy: DomainControlId::from_object_id(ObjectId::from_bytes([1; 32])),
+            parents: CanonicalSet::new(parents.to_vec()),
+            metadata: ResourceMetadata::Directory(change),
+        };
+        crate::files::fact::test_support::query_fact(body, ordinal)
+    }
+
+    fn writer(domain: AccessDomainId) -> WriterAuthorization {
+        WriterAuthorization {
+            domain,
+            policy: DomainControlId::from_object_id(ObjectId::from_bytes([1; 32])),
+            phase: 0,
+            device: DeviceRef {
+                subject: Subject {
+                    user: UserId::from_bytes([4; 32]),
+                    device: DeviceId::from_bytes([5; 32]),
+                },
+                control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
+            },
+        }
+    }
+
+    fn entry_id(index: u32) -> EntryId {
+        let mut bytes = [0u8; 32];
+        bytes[..4].copy_from_slice(&index.to_be_bytes());
+        EntryId::from_bytes(bytes)
+    }
+
+    fn entry_name(label: &str) -> EntryName {
+        EntryName::new(label).unwrap()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn linear_fast_path_and_fork_merge_fallback_validate_identically() {
+        let space = SpaceId::from_bytes([0x22; 32]);
+        let target = space.root_ref();
+        let auth = writer(target.domain);
+        let child_target = ResourceRef {
+            domain: target.domain,
+            resource: ResourceId::from_bytes([0x33; 32]),
+        };
+
+        let mut history = ResourceHistory::default();
+        let mut ordinal = 0u64;
+
+        let genesis_fact = make_fact(
+            target,
+            &[],
+            DirectoryChange::InitializeSpace {
+                space,
+                name: entry_name("Root"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        let genesis = genesis_fact.id();
+        let validated = history.validate(&genesis_fact, &auth).unwrap();
+        history.retain(validated);
+        assert_eq!(
+            history.dir_index[&(target.domain, target.resource)].linear_tip,
+            Some(genesis)
+        );
+
+        let mut tip = genesis;
+        let mut space_name_fact = genesis;
+
+        // 500+ linear directory ops: Space rename + Creates + Renames + Removes.
+        let rename_space = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::RenameSpace {
+                observed: CanonicalSet::new(vec![space_name_fact]),
+                name: entry_name("Root-2"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        let validated = history.validate(&rename_space, &auth).unwrap();
+        tip = rename_space.id();
+        space_name_fact = tip;
+        history.retain(validated);
+
+        // Consuming already-consumed genesis space name is rejected on the fast-path.
+        let stale_space_rename = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::RenameSpace {
+                observed: CanonicalSet::new(vec![genesis]),
+                name: entry_name("Stale"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        assert_eq!(
+            history.validate(&stale_space_rename, &auth).err(),
+            Some(RuleError::InvalidDirectoryMetadata)
+        );
+
+        let mut live_entries = Vec::new();
+        for i in 0..200u32 {
+            let id = entry_id(i);
+            let create = make_fact(
+                target,
+                &[tip],
+                DirectoryChange::Create {
+                    entry: id,
+                    name: entry_name(&format!("item-{i}")),
+                    target: child_target,
+                },
+                ordinal,
+            );
+            ordinal += 1;
+            let validated = history.validate(&create, &auth).unwrap();
+            tip = create.id();
+            history.retain(validated);
+
+            let rename = make_fact(
+                target,
+                &[tip],
+                DirectoryChange::Rename {
+                    entry: id,
+                    observed: CanonicalSet::new(vec![tip]),
+                    name: entry_name(&format!("renamed-{i}")),
+                },
+                ordinal,
+            );
+            ordinal += 1;
+            let validated = history.validate(&rename, &auth).unwrap();
+            let create_fact = tip;
+            tip = rename.id();
+            history.retain(validated);
+
+            if i % 2 == 0 {
+                let remove = make_fact(
+                    target,
+                    &[tip],
+                    DirectoryChange::Remove {
+                        entry: id,
+                        observed: CanonicalSet::new(vec![tip]),
+                    },
+                    ordinal,
+                );
+                ordinal += 1;
+                let validated = history.validate(&remove, &auth).unwrap();
+                tip = remove.id();
+                history.retain(validated);
+            } else {
+                live_entries.push((id, create_fact, tip));
+            }
+        }
+        assert!(history.fact_count() > 500);
+        assert_eq!(
+            history.dir_index[&(target.domain, target.resource)].linear_tip,
+            Some(tip)
+        );
+
+        // Duplicate entry ID rejected on linear fast-path.
+        let dup_create = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::Create {
+                entry: entry_id(0),
+                name: entry_name("dup"),
+                target: child_target,
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        assert_eq!(
+            history.validate(&dup_create, &auth).err(),
+            Some(RuleError::InvalidDirectoryMetadata)
+        );
+
+        // Double-consumed observed fact rejected on linear fast-path.
+        let (live_entry, consumed_create, live_rename) = live_entries[0];
+        let double_consume = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::Rename {
+                entry: live_entry,
+                observed: CanonicalSet::new(vec![consumed_create]),
+                name: entry_name("stale"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        assert_eq!(
+            history.validate(&double_consume, &auth).err(),
+            Some(RuleError::InvalidDirectoryMetadata)
+        );
+
+        // Now create a fork off `tip` to disable the linear fast-path and verify fallback matches.
+        let fork_a = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::Rename {
+                entry: live_entry,
+                observed: CanonicalSet::new(vec![live_rename]),
+                name: entry_name("branch-a"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        let validated = history.validate(&fork_a, &auth).unwrap();
+        let fork_a_id = fork_a.id();
+        history.retain(validated);
+        assert_eq!(
+            history.dir_index[&(target.domain, target.resource)].linear_tip,
+            Some(fork_a_id)
+        );
+
+        let fork_b = make_fact(
+            target,
+            &[tip],
+            DirectoryChange::Rename {
+                entry: live_entry,
+                observed: CanonicalSet::new(vec![live_rename]),
+                name: entry_name("branch-b"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        let validated = history.validate(&fork_b, &auth).unwrap();
+        let fork_b_id = fork_b.id();
+        history.retain(validated);
+        assert_eq!(
+            history.dir_index[&(target.domain, target.resource)].linear_tip,
+            None
+        );
+
+        // Duplicate entry ID rejected on forked/merged fallback path.
+        let dup_on_merge = make_fact(
+            target,
+            &[fork_a_id, fork_b_id],
+            DirectoryChange::Create {
+                entry: entry_id(0),
+                name: entry_name("dup-merge"),
+                target: child_target,
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        assert_eq!(
+            history.validate(&dup_on_merge, &auth).err(),
+            Some(RuleError::InvalidDirectoryMetadata)
+        );
+
+        // Double-consumed observed fact rejected on forked/merged fallback path.
+        let stale_on_merge = make_fact(
+            target,
+            &[fork_a_id, fork_b_id],
+            DirectoryChange::Rename {
+                entry: live_entry,
+                observed: CanonicalSet::new(vec![live_rename]),
+                name: entry_name("stale-merge"),
+            },
+            ordinal,
+        );
+        ordinal += 1;
+        assert_eq!(
+            history.validate(&stale_on_merge, &auth).err(),
+            Some(RuleError::InvalidDirectoryMetadata)
+        );
+
+        // Valid resolution merge consuming both concurrent branch names succeeds.
+        let resolve_merge = make_fact(
+            target,
+            &[fork_a_id, fork_b_id],
+            DirectoryChange::Rename {
+                entry: live_entry,
+                observed: CanonicalSet::new(vec![fork_a_id, fork_b_id]),
+                name: entry_name("merged"),
+            },
+            ordinal,
+        );
+        let validated = history.validate(&resolve_merge, &auth).unwrap();
+        history.retain(validated);
+        assert_eq!(space_name_fact, rename_space.id());
     }
 }
