@@ -172,3 +172,7 @@ run = [
   "node verification/process-manager/check.mjs --mutations",
   "node verification/web-storage/check.mjs --mutations",
 ]
+
+[tasks.bench-infra]
+description = "Run L0-L3 infrastructure performance benchmark suite (release)"
+run = "cargo run --release -p peer-runtime --example infra_bench --locked"
