@@ -432,7 +432,7 @@ pub(crate) async fn connect_device_session_for_test<
     connect_device_session(inner, epoch, peer_ep, peer_subject).await
 }
 
-async fn connect_device_session<
+pub(super) async fn connect_device_session<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(

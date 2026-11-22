@@ -9,7 +9,7 @@ use std::time::Duration;
 use protocol_types::cipher::CipherObjectV1;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::{LocalStoreId, ObjectId};
-use replica_kernel::repository::{ObjectRepository, RepositoryError};
+use replica_kernel::repository::{ConcurrentObjectReader, ObjectRepository, RepositoryError};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::writer::WriterLock;
@@ -803,6 +803,27 @@ impl ObjectRepository for FileObjectRepository {
         self.read_loose(id)
     }
 
+    fn concurrent_reader(&self) -> Option<Box<dyn ConcurrentObjectReader + Send>> {
+        if self.recovery_required {
+            return None;
+        }
+        let meta = self.inline_path.symlink_metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let inline_db = Connection::open_with_flags(
+            &self.inline_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .ok()?;
+        let _ = inline_db.busy_timeout(Duration::from_millis(50));
+        Some(Box::new(FileObjectReader {
+            root: self.root.clone(),
+            store: self.store,
+            inline_db,
+        }))
+    }
+
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
         self.check_ready()?;
         let result = self.publish_inner(object);
@@ -828,6 +849,60 @@ impl ObjectRepository for FileObjectRepository {
         self.check_ready()?;
         let result = self.remove_batch_inner(ids);
         self.finish_io(result)
+    }
+}
+
+struct FileObjectReader {
+    root: PathBuf,
+    store: LocalStoreId,
+    inline_db: Connection,
+}
+
+impl ConcurrentObjectReader for FileObjectReader {
+    fn store_id(&self) -> LocalStoreId {
+        self.store
+    }
+
+    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
+        let mut stmt = self
+            .inline_db
+            .prepare("SELECT data FROM objects WHERE id = ?1")
+            .map_err(map_inline_error)?;
+        let inline_bytes: Option<Vec<u8>> = stmt
+            .query_row([id.as_bytes().as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(map_inline_error)?;
+        if let Some(bytes) = inline_bytes {
+            if ObjectId::for_stored_object(&bytes) != id {
+                return Err(RepositoryError::Corrupt);
+            }
+            let object = CipherObjectV1::from_canonical_bytes(&bytes)
+                .map_err(|_| RepositoryError::Corrupt)?;
+            return Ok(Some(object));
+        }
+        let path = self.root.join("objects").join(object_name(id));
+        let metadata = match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(RepositoryError::Unavailable),
+            Ok(metadata) => metadata,
+        };
+        if !metadata.is_file() {
+            return Err(RepositoryError::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        if let Ok(length) = usize::try_from(metadata.len()) {
+            let _ = bytes.try_reserve_exact(length.saturating_add(1));
+        }
+        File::open(&path)
+            .map_err(unavailable)?
+            .read_to_end(&mut bytes)
+            .map_err(unavailable)?;
+        if ObjectId::for_stored_object(&bytes) != id {
+            return Err(RepositoryError::Corrupt);
+        }
+        let object =
+            CipherObjectV1::from_canonical_bytes(&bytes).map_err(|_| RepositoryError::Corrupt)?;
+        Ok(Some(object))
     }
 }
 

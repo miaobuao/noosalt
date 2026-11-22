@@ -24,6 +24,7 @@ mod resources;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use peer::connect_device_session_for_test;
 
+pub(crate) use domain::fetch_specific_file_body;
 pub(crate) use onboarding::{poll_enrollee_once, try_claim_invitation_entrypoints};
 
 const MAX_CONCURRENT_PEER_SYNCS: usize = 8;

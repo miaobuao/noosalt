@@ -14,7 +14,9 @@ mod types;
 mod web_storage;
 
 pub(crate) use state::{RuntimeInner, RuntimeState, wait_for_shutdown};
-pub use types::{GcPolicy, RuntimeConfig, RuntimeError, SyncPolicy};
+pub use types::{
+    BodySyncPolicy, DomainAreaSubscription, GcPolicy, RuntimeConfig, RuntimeError, SyncPolicy,
+};
 pub(crate) use types::{
     IDLE_BACKOFF_MAX, PooledPeerConnection, current_unix_secs, product_to_transport,
 };

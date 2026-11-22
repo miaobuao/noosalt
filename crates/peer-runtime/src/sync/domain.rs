@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use peer_transport::{
     DeviceConnection, DomainConvergenceProgress, DomainSealFetchProgress, DomainSyncClient,
@@ -15,14 +16,15 @@ use protocol_types::{
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
+use super::peer::connect_device_session;
 use super::resources::{
     ensure_resource_seal_proofs, is_control_stale_err, maybe_handle_directory_meta_event,
     needs_resource_seal_proofs,
 };
 use super::{DomainSyncPhase, DomainSyncProgress};
 use crate::actor::{
-    RuntimeError, RuntimeInner, RuntimeState, SyncPolicy, flush_web_namespace,
-    product_to_transport, with_web_object_prefetch_unflushed,
+    DomainAreaSubscription, PooledPeerConnection, RuntimeError, RuntimeInner, RuntimeState,
+    SyncPolicy, flush_web_namespace, product_to_transport, with_web_object_prefetch_unflushed,
 };
 use crate::cursor::ProductEvent;
 use crate::gossip::DomainSyncHint;
@@ -436,21 +438,44 @@ async fn sync_domain_via_rbsr<
         }
     };
 
-    // Stage 1: RBSR Reconcile
+    // Stage 1: RBSR Reconcile (reuses cached Arc<DomainSyncIndex> when unchanged)
     let Some((local_index, has_seal_boundaries)) = inner.with_state(|state| {
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
-        let session = state.session()?;
-        let idx = session.build_local_domain_sync_index(
-            client.session(),
-            client.observation(),
-            domain,
-        )?;
-        let kernel = session.kernel()?;
-        let auth = kernel.authority(domain)?;
-        let head = auth.qualified_control()?;
-        let has_seals = !auth.seal_boundary_plan(head)?.controls().is_empty();
+        let (local_user, auth_gen, fact_count, has_seals) = {
+            let session = state.session()?;
+            let kernel = session.kernel()?;
+            let auth = kernel.authority(domain)?;
+            let head = auth.qualified_control()?;
+            let has_seals = !auth.seal_boundary_plan(head)?.controls().is_empty();
+            let local_user = state.host()?.caller()?.subject().user;
+            (
+                local_user,
+                auth.generation(),
+                kernel.retained_fact_count(),
+                has_seals,
+            )
+        };
+        let idx = if let Some(cached) =
+            state.get_cached_sync_index(domain, local_user, auth_gen, fact_count)
+        {
+            cached
+        } else {
+            let built = Arc::new(state.session()?.build_local_domain_sync_index(
+                client.session(),
+                client.observation(),
+                domain,
+            )?);
+            state.put_cached_sync_index(
+                domain,
+                local_user,
+                auth_gen,
+                fact_count,
+                Arc::clone(&built),
+            );
+            built
+        };
         Ok(Some((idx, has_seals)))
     })?
     else {
@@ -659,6 +684,7 @@ async fn sync_domain_via_rbsr<
                 fetch_queue.push_front(dep);
             }
         }
+        tokio::task::yield_now().await;
     }
 
     if !inner.is_current_epoch(epoch) {
@@ -737,7 +763,7 @@ async fn sync_domain_via_rbsr<
         })?;
     }
 
-    // Stage 3: Fast body completeness check + batched FetchBodies
+    // Stage 3: Area-aware body completeness check + batched FetchBodies
     let mut all_file_resources = BTreeSet::new();
     for item in local_index.items() {
         if item.kind == ResourceKind::File {
@@ -755,6 +781,14 @@ async fn sync_domain_via_rbsr<
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
+        let area = state.effective_domain_area(domain);
+        if matches!(area, DomainAreaSubscription::MetadataOnly) {
+            return Ok(Some(Vec::new()));
+        }
+        let subscribed_files = {
+            let host = state.host.as_mut().ok_or(RuntimeError::NoHost)?;
+            RuntimeState::resolve_area_files(host, domain, &area)
+        };
         let mut pending: Vec<(ResourceId, FactId, u64)> = Vec::new();
         let RuntimeState {
             host,
@@ -766,6 +800,11 @@ async fn sync_domain_via_rbsr<
             let kernel = session.kernel()?;
             let retention = session.retention()?;
             for &resource in &all_file_resources {
+                if let Some(allowed) = &subscribed_files
+                    && !allowed.contains(&resource)
+                {
+                    continue;
+                }
                 let target = ResourceRef { domain, resource };
                 let proofs = session.cached_resource_seal_proofs(target)?;
                 let Ok(read_handle) = kernel.open_read(caller, domain, resource, &proofs) else {
@@ -1056,6 +1095,7 @@ async fn sync_domain_via_rbsr<
                 {
                     break;
                 }
+                tokio::task::yield_now().await;
             }
             Ok(false)
         }
@@ -1093,7 +1133,7 @@ async fn sync_domain_via_rbsr<
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Ok(());
                 }
-                for key in completed_versions {
+                for key in &completed_versions {
                     state.emit(ProductEvent::ResourceUpdated {
                         target: ResourceRef {
                             domain,
@@ -1103,11 +1143,34 @@ async fn sync_domain_via_rbsr<
                     });
                 }
                 if state.gc_policy.auto_collect_superseded {
-                    let RuntimeState { host, entropy, .. } = state;
-                    if let Some(host) = host.as_mut()
-                        && let Ok(keep) = host.live_current_file_roots(None, None)
-                    {
-                        let _ = host.collect_garbage(&keep, entropy);
+                    let any_superseded = state.host.as_mut().is_some_and(|host| {
+                        let mut superseded = false;
+                        let _ = host.with_session_and_objects(|session, _, caller| {
+                            let kernel = session.kernel()?;
+                            for key in &completed_versions {
+                                let target = ResourceRef {
+                                    domain,
+                                    resource: key.resource,
+                                };
+                                let proofs = session.cached_resource_seal_proofs(target)?;
+                                if let Ok(handle) =
+                                    kernel.open_read(caller, domain, key.resource, &proofs)
+                                    && let Ok(fact) = kernel.read_fact(&handle, key.fact)
+                                    && !fact.body().parents.as_slice().is_empty()
+                                {
+                                    superseded = true;
+                                    break;
+                                }
+                            }
+                            Ok(())
+                        });
+                        superseded
+                    });
+                    if any_superseded && let Ok(keep) = state.resolve_gc_keep_roots() {
+                        let RuntimeState { host, entropy, .. } = state;
+                        if let Some(host) = host.as_mut() {
+                            let _ = host.collect_garbage(&keep, entropy);
+                        }
                     }
                 }
                 Ok(())
@@ -1121,4 +1184,302 @@ async fn sync_domain_via_rbsr<
     }
 
     Ok((changed && inner.is_current_epoch(epoch), false))
+}
+
+/// Transparently fetch a single file version's missing body closure on demand
+/// from any reachable domain peer over the multiplexed `DomainSync` stream.
+/// Returns `Ok(true)` once the body closure is locally complete.
+pub(crate) async fn fetch_specific_file_body<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &Arc<RuntimeInner<R, O>>,
+    target: ResourceRef,
+    version: FactId,
+) -> Result<bool, RuntimeError> {
+    let domain = target.domain;
+    let local_ep = inner.endpoint.id();
+    let Some((epoch, max_frame, index, candidates)) = inner.with_state(|state| {
+        let epoch = state.sync_state.epoch();
+        let max_frame = state.max_frame_bytes;
+        let host = state.host_mut()?;
+        let mut already_complete = false;
+        let mut peers = Vec::new();
+        host.with_session_and_objects(|session, _, caller| {
+            let proofs = session.cached_resource_seal_proofs(target)?;
+            let kernel = session.kernel()?;
+            let file_handle = kernel.open_file_read(
+                caller,
+                replica_kernel::FileReadRequest {
+                    target,
+                    version,
+                    proofs: &proofs,
+                },
+            )?;
+            let root_id = kernel.read_file_version(&file_handle)?.content.root_id();
+            if session.retention()?.has_complete_closure(root_id) {
+                already_complete = true;
+                return Ok(());
+            }
+            let auth = kernel.authority(domain)?;
+            let members = auth.members()?;
+            for user in members {
+                if let Ok(identity) = kernel.identity(user)
+                    && let Ok(devices) = identity.active_devices()
+                {
+                    for dev in devices {
+                        let ep = dev.registration().endpoint;
+                        if ep != local_ep {
+                            peers.push((dev.reference().subject, ep));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        if already_complete {
+            return Ok(None);
+        }
+        let index = host.load_domain_index_key(domain)?;
+        Ok(Some((epoch, max_frame, index, peers)))
+    })?
+    else {
+        return Ok(true);
+    };
+
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    // Prioritize peers with an already-pooled live DeviceConnection.
+    let pooled_eps: BTreeSet<_> = {
+        let conns = inner.peer_conns.lock().await;
+        conns.keys().copied().collect()
+    };
+    let mut ordered = candidates;
+    ordered.sort_by_key(|(_, ep)| (!pooled_eps.contains(ep), *ep));
+
+    for (peer_subject, peer_ep) in ordered {
+        if !inner.is_current_epoch(epoch) {
+            return Ok(false);
+        }
+        let pooled = {
+            let mut conns = inner.peer_conns.lock().await;
+            conns.remove(&peer_ep)
+        };
+        let conn_pair = match pooled {
+            Some(p)
+                if p.epoch == epoch && p.peer_subject == peer_subject && !p.conn.is_closed() =>
+            {
+                Ok((p.conn, p.watch_task))
+            }
+            Some(stale) => {
+                stale.close();
+                connect_device_session(inner, epoch, peer_ep, peer_subject).await
+            }
+            None => connect_device_session(inner, epoch, peer_ep, peer_subject).await,
+        };
+        let Ok((mut conn, watch_task)) = conn_pair else {
+            continue;
+        };
+
+        let fetch_res = fetch_single_body_on_connection(
+            inner, epoch, &conn, target, version, &index, max_frame,
+        )
+        .await;
+
+        if !conn.is_closed() && inner.is_current_epoch(epoch) {
+            let mut conns = inner.peer_conns.lock().await;
+            let prev = conns.insert(
+                peer_ep,
+                PooledPeerConnection {
+                    epoch,
+                    peer_subject,
+                    conn,
+                    watch_task,
+                },
+            );
+            drop(conns);
+            if let Some(old) = prev {
+                old.close();
+            }
+        } else {
+            conn.close();
+            drop(watch_task);
+        }
+
+        if let Ok(true) = fetch_res {
+            flush_web_namespace(inner).await?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn fetch_single_body_on_connection<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    conn: &DeviceConnection,
+    target: ResourceRef,
+    version: FactId,
+    index: &DomainIndexKey,
+    max_frame: usize,
+) -> Result<bool, RuntimeError> {
+    let domain = target.domain;
+    let Ok(Some(opening)) = inner
+        .with_committed_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
+            }
+            let kernel = state.session()?.kernel()?;
+            Ok(Some(conn.begin_domain_sync(kernel, domain, max_frame)?))
+        })
+        .await
+    else {
+        return Ok(false);
+    };
+    let mut client = Some(inner.epoch_transport(epoch, opening.open()).await?);
+    let Some(mut body_intake) = inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(None);
+        }
+        Ok(Some(state.session()?.begin_domain_body_intake(domain)))
+    })?
+    else {
+        if let Some(c) = client {
+            let _ = c.finish();
+        }
+        return Ok(false);
+    };
+
+    let targets = vec![(target.resource, version)];
+    let mut complete = false;
+    let loop_res: Result<(), RuntimeError> = async {
+        while !complete && inner.is_current_epoch(epoch) && !conn.is_closed() {
+            let client_ref = client.as_ref().expect("active client");
+            let (cursors, already_complete) = with_web_object_prefetch_unflushed(inner, |state| {
+                if !state.sync_state.is_current_epoch(epoch) {
+                    return Err(RuntimeError::Rule(
+                        replica_kernel::RuleError::StaleGeneration,
+                    ));
+                }
+                let RuntimeState {
+                    host,
+                    verified_complete_bodies,
+                    ..
+                } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let mut out = None;
+                host.with_session_and_objects(|session, objects, _| {
+                    out = Some(session.prepare_domain_body_cursors(
+                        objects,
+                        client_ref.session(),
+                        client_ref.observation(),
+                        index,
+                        domain,
+                        &targets,
+                        1,
+                        &mut body_intake,
+                    )?);
+                    Ok(())
+                })?;
+                let (cursors, done) = out.unwrap();
+                for key in &done {
+                    verified_complete_bodies.insert((domain, key.resource, key.fact));
+                }
+                Ok((cursors, done))
+            })
+            .await?;
+            if !already_complete.is_empty() {
+                complete = true;
+                break;
+            }
+            if cursors.is_empty() {
+                break;
+            }
+            let req = DomainSyncRequest::FetchBodies {
+                cursors,
+                max_bytes: BODY_BATCH_MAX_BYTES,
+                max_objects: BODY_BATCH_MAX_OBJECTS,
+            };
+            let active = client.take().expect("active client");
+            let Some((next_client, resp)) =
+                exchange_domain_sync(inner, epoch, active, &req).await?
+            else {
+                break;
+            };
+            client = Some(next_client);
+            let DomainSyncResponse::Bodies {
+                chunks,
+                completed: completed_by_peer,
+                unavailable,
+                ..
+            } = resp
+            else {
+                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+            };
+            if !unavailable.is_empty() {
+                break;
+            }
+            let client_ref = client.as_ref().expect("active client");
+            let outcome = inner.with_state(|state| {
+                if !state.sync_state.is_current_epoch(epoch) {
+                    return Err(RuntimeError::Rule(
+                        replica_kernel::RuleError::StaleGeneration,
+                    ));
+                }
+                let RuntimeState {
+                    host,
+                    entropy,
+                    verified_complete_bodies,
+                    ..
+                } = state;
+                let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                let mut out = None;
+                host.with_session_and_objects(|session, objects, _| {
+                    out = Some(session.receive_domain_body_chunks(
+                        objects,
+                        client_ref.observation(),
+                        &mut body_intake,
+                        chunks,
+                        &completed_by_peer,
+                        entropy,
+                    )?);
+                    Ok(())
+                })?;
+                let outcome = out.unwrap();
+                for key in &outcome.completed {
+                    verified_complete_bodies.insert((domain, key.resource, key.fact));
+                }
+                Ok(outcome)
+            })?;
+            if !outcome.completed.is_empty() {
+                complete = true;
+                break;
+            }
+            if outcome.objects_published == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = inner.with_state(|state| {
+        let host = state.host_mut()?;
+        host.with_session_and_objects(|session, _, _| {
+            session.cancel_domain_body_intake(body_intake)?;
+            Ok(())
+        })?;
+        Ok(())
+    });
+    if let Some(c) = client {
+        let _ = c.finish();
+    }
+    loop_res?;
+    Ok(complete)
 }

@@ -12,7 +12,10 @@ pub mod entropy;
 pub mod gossip;
 mod sync;
 
-pub use actor::{GcPolicy, RuntimeConfig, RuntimeError, RuntimeHandle, SyncPolicy};
+pub use actor::{
+    BodySyncPolicy, DomainAreaSubscription, GcPolicy, RuntimeConfig, RuntimeError, RuntimeHandle,
+    SyncPolicy,
+};
 pub use entropy::OsEntropy;
 pub use peer_workflows::GcReport;
 pub use sync::{DomainSyncPhase, DomainSyncProgress};

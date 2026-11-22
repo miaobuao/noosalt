@@ -14,9 +14,13 @@ use protocol_types::{
 use replica_kernel::authority::Role;
 use replica_kernel::files::{FileContentRef, ResourceMetadata};
 use replica_kernel::objects::{
-    FileChunker, ManifestBuilder, ManifestDescriptor, seal_chunk, seal_manifest,
+    FileChunker, FileRangeReader, ManifestBuilder, ManifestDescriptor, ObjectError, seal_chunk,
+    seal_manifest,
 };
-use replica_kernel::repository::{InstallationRepository, ObjectRepository, Repository};
+use replica_kernel::repository::{
+    ConcurrentObjectReader, InstallationRepository, ObjectRepository, Repository,
+};
+use replica_kernel::retention::{ObjectLease, RetentionError};
 use replica_kernel::{Caller, FileReadRequest, LocalWorkHandle, RuleError, Subject};
 
 use crate::directories::{DirectoryOperation, DirectoryWriteIntent};
@@ -66,6 +70,75 @@ pub struct FileHistoryListing {
     pub target: ResourceRef,
     pub current: Option<FileVersionId>,
     pub versions: Vec<FileHistoryEntry>,
+}
+
+/// Pre-sealed whole-file ciphertext chunks and root manifest produced outside
+/// the session writer lock so heavy chunking and AEAD encryption never stall
+/// concurrent readers or sync tasks.
+pub struct SealedWholeFile {
+    domain: AccessDomainId,
+    length: u64,
+    root: ManifestDescriptor,
+    objects: Vec<CipherObjectV1>,
+}
+
+/// Seal a whole file's bytes into content-addressed encrypted chunks and
+/// manifest tree using `index` without borrowing any session or repository lock.
+pub fn seal_whole_file(
+    domain: AccessDomainId,
+    index: &DomainIndexKey,
+    bytes: &[u8],
+    entropy: &mut impl EntropySource,
+) -> Result<SealedWholeFile, ProductError> {
+    let (root, objects) = seal_whole_file_in_memory(domain, index, bytes, entropy)?;
+    Ok(SealedWholeFile {
+        domain,
+        length: bytes.len() as u64,
+        root,
+        objects,
+    })
+}
+
+/// Qualified, lease-protected file read plan that can stream and decrypt
+/// immutable ciphertext objects via a `ConcurrentObjectReader` outside the
+/// session writer lock before rechecking read qualification on completion.
+pub struct LeasedFileReadPlan {
+    pub target: ResourceRef,
+    pub version: FileVersionId,
+    pub total_length: u64,
+    pub range: Range<u64>,
+    root: Arc<ManifestDescriptor>,
+    index: DomainIndexKey,
+    lease: ObjectLease,
+}
+
+/// Qualified leased read plan paired with its lock-free object reader.
+pub type LeasedFileRead = (LeasedFileReadPlan, Box<dyn ConcurrentObjectReader + Send>);
+
+/// Execute a leased file read plan against an immutable `ConcurrentObjectReader`
+/// completely outside any session or runtime mutex.
+pub fn execute_leased_file_read(
+    plan: &LeasedFileReadPlan,
+    reader: &dyn ConcurrentObjectReader,
+) -> Result<Vec<u8>, ProductError> {
+    let capacity = usize::try_from(plan.range.end.saturating_sub(plan.range.start))
+        .map_err(|_| ProductError::InvalidInput)?;
+    let mut range_reader =
+        FileRangeReader::new(Arc::clone(&plan.root), &plan.index, plan.range.clone())?;
+    let mut out = Vec::with_capacity(capacity);
+    while let Some(binding) = range_reader.next_object() {
+        let object = reader
+            .read(binding.object_id)?
+            .ok_or(IntentError::MissingFileObject(binding.object_id))?;
+        if let Some(fragment) = range_reader.supply(&object)? {
+            out.extend_from_slice(fragment.as_bytes());
+        }
+    }
+    if range_reader.position() != range_reader.range().end {
+        return Err(ObjectError::IncompleteRead.into());
+    }
+    range_reader.finish()?;
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -236,7 +309,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    pub fn create_mounted_file_with_policy(
+    pub fn create_mounted_file_with_policy_presealed(
         &mut self,
         import: FileImportId,
         mount_operation: OperationId,
@@ -246,6 +319,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         profile: ProtocolProfileId,
         write_policy: Option<ResourceWritePolicy>,
         bytes: &[u8],
+        presealed: Option<SealedWholeFile>,
         entropy: &mut impl EntropySource,
     ) -> Result<(FileSaveReceipt, EntryId, FactId), ProductError> {
         if target.domain != parent.domain || target == parent {
@@ -267,6 +341,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     write_policy: child_policy,
                 },
                 bytes,
+                presealed,
                 Some(MountSpec {
                     directories,
                     operation: mount_operation,
@@ -279,6 +354,33 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 mounted.ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
             Ok((receipt, entry, mount_fact))
         })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn create_mounted_file_with_policy(
+        &mut self,
+        import: FileImportId,
+        mount_operation: OperationId,
+        parent: ResourceRef,
+        name: EntryName,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        write_policy: Option<ResourceWritePolicy>,
+        bytes: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<(FileSaveReceipt, EntryId, FactId), ProductError> {
+        self.create_mounted_file_with_policy_presealed(
+            import,
+            mount_operation,
+            parent,
+            name,
+            target,
+            profile,
+            write_policy,
+            bytes,
+            None,
+            entropy,
+        )
     }
 
     pub fn create_file(
@@ -299,6 +401,27 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         )
     }
 
+    pub fn create_file_presealed(
+        &mut self,
+        import: FileImportId,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        bytes: &[u8],
+        presealed: Option<SealedWholeFile>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileSaveReceipt, ProductError> {
+        self.write_whole_file_presealed(
+            import,
+            target,
+            Some(profile),
+            None,
+            Some(ResourceWritePolicy::DomainEditors),
+            bytes,
+            presealed,
+            entropy,
+        )
+    }
+
     pub fn create_file_with_policy(
         &mut self,
         import: FileImportId,
@@ -308,13 +431,14 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
-        self.write_whole_file(
+        self.write_whole_file_presealed(
             import,
             target,
             Some(profile),
             None,
             Some(write_policy),
             bytes,
+            None,
             entropy,
         )
     }
@@ -327,7 +451,28 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
-        self.write_whole_file(import, target, None, Some(base), None, bytes, entropy)
+        self.save_file_presealed(import, target, base, bytes, None, entropy)
+    }
+
+    pub fn save_file_presealed(
+        &mut self,
+        import: FileImportId,
+        target: ResourceRef,
+        base: FileVersionId,
+        bytes: &[u8],
+        presealed: Option<SealedWholeFile>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileSaveReceipt, ProductError> {
+        self.write_whole_file_presealed(
+            import,
+            target,
+            None,
+            Some(base),
+            None,
+            bytes,
+            presealed,
+            entropy,
+        )
     }
 
     pub fn merge_file(
@@ -336,6 +481,18 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         target: ResourceRef,
         parents: Vec<FileVersionId>,
         bytes: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileSaveReceipt, ProductError> {
+        self.merge_file_presealed(import, target, parents, bytes, None, entropy)
+    }
+
+    pub fn merge_file_presealed(
+        &mut self,
+        import: FileImportId,
+        target: ResourceRef,
+        parents: Vec<FileVersionId>,
+        bytes: &[u8],
+        presealed: Option<SealedWholeFile>,
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
         if parents.is_empty() {
@@ -352,6 +509,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 target,
                 WholeFileSpec::Merge { parents },
                 bytes,
+                presealed,
                 None,
                 entropy,
             )?;
@@ -360,7 +518,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     }
 
     #[expect(clippy::too_many_arguments)]
-    fn write_whole_file(
+    fn write_whole_file_presealed(
         &mut self,
         import: FileImportId,
         target: ResourceRef,
@@ -368,6 +526,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         base: Option<FileVersionId>,
         create_policy: Option<ResourceWritePolicy>,
         bytes: &[u8],
+        presealed: Option<SealedWholeFile>,
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
         self.with_services(|session, objects, caller, files, _| {
@@ -382,6 +541,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 base,
                 create_policy,
                 bytes,
+                presealed,
                 entropy,
             )
         })
@@ -509,6 +669,110 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 .open_domain_index_handle(caller, target.domain)?;
             let index = session.load_domain_index_key(caller, &handle)?;
             read_range_into_vec(session, objects, caller, target, version, &index, range)
+        })
+    }
+
+    /// Prepare a lease-protected concurrent file read if the underlying
+    /// `ObjectRepository` provides a lock-free `ConcurrentObjectReader`.
+    /// Returns `Ok(None)` when serialized reading via `read_file*` is required.
+    pub fn begin_leased_file_read(
+        &mut self,
+        target: ResourceRef,
+        version: Option<FileVersionId>,
+        range: Option<Range<u64>>,
+    ) -> Result<Option<LeasedFileRead>, ProductError> {
+        self.with_session_and_objects(|session, objects, caller| {
+            let Some(reader) = objects.concurrent_reader() else {
+                return Ok(None);
+            };
+            if reader.store_id() != objects.store_id() {
+                return Err(IntentError::InvalidStore.into());
+            }
+            let proofs = session.cached_resource_seal_proofs(target)?;
+            let resolved_version = match version {
+                Some(v) => v,
+                None => {
+                    let handle = session.kernel()?.open_read(
+                        caller,
+                        target.domain,
+                        target.resource,
+                        &proofs,
+                    )?;
+                    let current = session
+                        .kernel()?
+                        .file_history(&handle)?
+                        .current()
+                        .ok_or(ProductError::MissingEntry)?;
+                    FileVersionId::from_fact_id(current)
+                }
+            };
+            let file_handle = session.kernel()?.open_file_read(
+                caller,
+                FileReadRequest {
+                    target,
+                    version: resolved_version.fact_id(),
+                    proofs: &proofs,
+                },
+            )?;
+            let content = session
+                .kernel()?
+                .read_file_version(&file_handle)?
+                .content
+                .clone();
+            let total_length = content.length();
+            let root_id = content.root_id();
+            let resolved_range = range.unwrap_or(0..total_length);
+            if resolved_range.start > resolved_range.end || resolved_range.end > total_length {
+                return Err(ObjectError::InvalidRange.into());
+            }
+            if !session.retention()?.has_complete_closure(root_id) {
+                return Err(IntentError::Retention(RetentionError::MissingObject(root_id)).into());
+            }
+            let idx_handle = session
+                .kernel()?
+                .open_domain_index_handle(caller, target.domain)?;
+            let index = session.load_domain_index_key(caller, &idx_handle)?;
+            session
+                .kernel()?
+                .check_domain_index_key(target.domain, &index)?;
+            let lease = session.acquire_file_lease(&file_handle)?;
+            Ok(Some((
+                LeasedFileReadPlan {
+                    target,
+                    version: resolved_version,
+                    total_length,
+                    range: resolved_range,
+                    root: content.into_root(),
+                    index,
+                    lease,
+                },
+                reader,
+            )))
+        })
+    }
+
+    /// Release the object lease and reverify caller read qualification before
+    /// exposing bytes decrypted off-lock.
+    pub fn finish_leased_file_read(
+        &mut self,
+        plan: LeasedFileReadPlan,
+    ) -> Result<(), ProductError> {
+        let target = plan.target;
+        let version = plan.version;
+        let lease = plan.lease;
+        self.with_session_and_objects(|session, _, caller| {
+            let release_res = session.release_object_lease(lease);
+            let proofs = session.cached_resource_seal_proofs(target)?;
+            let _ = session.kernel()?.open_file_read(
+                caller,
+                FileReadRequest {
+                    target,
+                    version: version.fact_id(),
+                    proofs: &proofs,
+                },
+            )?;
+            release_res?;
+            Ok(())
         })
     }
 
@@ -1535,6 +1799,7 @@ fn commit_whole_file<R: Repository>(
     target: ResourceRef,
     spec: WholeFileSpec,
     bytes: &[u8],
+    presealed: Option<SealedWholeFile>,
     mount: Option<MountSpec<'_>>,
     entropy: &mut impl EntropySource,
 ) -> Result<(FileSaveReceipt, Option<(EntryId, FactId)>), ProductError> {
@@ -1560,10 +1825,6 @@ fn commit_whole_file<R: Repository>(
             Some(mount) => session.resolve_needed_write_grant(caller, mount.parent)?,
             None => None,
         };
-        let handle = session
-            .kernel()?
-            .open_domain_index_handle(caller, target.domain)?;
-        let index = session.load_domain_index_key(caller, &handle)?;
         session
             .kernel()?
             .open_read(caller, target.domain, target.resource, &[])?;
@@ -1572,8 +1833,20 @@ fn commit_whole_file<R: Repository>(
                 .kernel()?
                 .open_read(caller, mount.parent.domain, mount.parent.resource, &[])?;
         }
-        let (root, cipher_objects) =
-            seal_whole_file_in_memory(target.domain, &index, bytes, entropy)?;
+        let (root, cipher_objects) = match presealed {
+            Some(sealed)
+                if sealed.domain == target.domain && sealed.length == bytes.len() as u64 =>
+            {
+                (sealed.root, sealed.objects)
+            }
+            _ => {
+                let handle = session
+                    .kernel()?
+                    .open_domain_index_handle(caller, target.domain)?;
+                let index = session.load_domain_index_key(caller, &handle)?;
+                seal_whole_file_in_memory(target.domain, &index, bytes, entropy)?
+            }
+        };
         let content = FileContentRef::new(Arc::new(root))?;
         let file_intent = spec.into_intent(target, content);
         let signer = session.local_device_key(subject)?;
@@ -1828,6 +2101,7 @@ fn write_whole_file_in_services<R: Repository>(
     base: Option<FileVersionId>,
     create_policy: Option<ResourceWritePolicy>,
     bytes: &[u8],
+    presealed: Option<SealedWholeFile>,
     entropy: &mut impl EntropySource,
 ) -> Result<FileSaveReceipt, ProductError> {
     let spec = match (profile, base) {
@@ -1839,7 +2113,7 @@ fn write_whole_file_in_services<R: Repository>(
         _ => return Err(ProductError::InvalidInput),
     };
     let (receipt, _) = commit_whole_file(
-        session, objects, caller, files, import, target, spec, bytes, None, entropy,
+        session, objects, caller, files, import, target, spec, bytes, presealed, None, entropy,
     )?;
     Ok(receipt)
 }

@@ -125,6 +125,39 @@ pub enum SyncPolicy {
     SparseResourceSeals,
 }
 
+/// Controls whether file bodies are mirrored eagerly during background domain
+/// sync or fetched lazily on demand when read (Willow-inspired partial sync).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BodySyncPolicy {
+    #[default]
+    Eager,
+    OnDemand,
+}
+
+/// Willow-inspired per-domain Area subscription controlling which file bodies
+/// are eagerly synchronized and preserved during garbage collection.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DomainAreaSubscription {
+    /// Eagerly sync and retain bodies for every file in the domain.
+    All,
+    /// Sync metadata only; fetch file bodies lazily on demand when read.
+    MetadataOnly,
+    /// Eagerly sync and retain bodies only for files reachable under the given
+    /// directory subtrees and/or explicitly pinned file resources.
+    Subtrees {
+        directories: std::collections::BTreeSet<protocol_types::ResourceId>,
+        files: std::collections::BTreeSet<protocol_types::ResourceId>,
+    },
+}
+
+pub(crate) struct CachedDomainSyncIndex {
+    pub authority_generation: u64,
+    pub retained_fact_count: u64,
+    pub index: std::sync::Arc<protocol_types::replication::DomainSyncIndex>,
+}
+
+pub(crate) const MAX_CACHED_SYNC_INDICES: usize = 64;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GcPolicy {
     /// Automatically reclaim unprotected remote body objects superseded by
@@ -151,6 +184,7 @@ pub struct RuntimeConfig {
     pub max_frame_bytes: usize,
     pub poll_interval: Duration,
     pub sync_policy: SyncPolicy,
+    pub body_sync_policy: BodySyncPolicy,
     pub gc_policy: GcPolicy,
     pub storage_namespace: Option<String>,
 }
@@ -164,6 +198,7 @@ impl RuntimeConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             poll_interval: DEFAULT_POLL_INTERVAL,
             sync_policy: SyncPolicy::FullDomainSeals,
+            body_sync_policy: BodySyncPolicy::Eager,
             gc_policy: GcPolicy::default(),
             storage_namespace: None,
         }

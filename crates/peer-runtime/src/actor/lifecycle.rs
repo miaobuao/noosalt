@@ -23,7 +23,8 @@ use super::RuntimeHandle;
 use super::incoming::run_accept_loop;
 use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
 use super::types::{
-    BoundedBodyCache, GcPolicy, MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy,
+    BodySyncPolicy, BoundedBodyCache, DomainAreaSubscription, GcPolicy, MAX_CONCURRENT_HANDSHAKES,
+    RuntimeConfig, RuntimeError, SyncPolicy,
 };
 #[cfg(target_arch = "wasm32")]
 use super::web_storage::watch_storage_failure;
@@ -67,6 +68,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 events: EventLog::with_capacity(config.event_log_capacity),
                 sync_state: SyncCoordinatorState::new(),
                 sync_policy: config.sync_policy,
+                body_sync_policy: config.body_sync_policy,
+                domain_areas: BTreeMap::new(),
+                domain_sync_index_cache: BTreeMap::new(),
                 gc_policy: config.gc_policy,
                 peer_addrs: BTreeMap::new(),
                 peer_backoff: BTreeMap::new(),
@@ -184,6 +188,55 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         })
     }
 
+    pub fn set_body_sync_policy(&self, policy: BodySyncPolicy) -> Result<(), RuntimeError> {
+        let local = self.endpoint_id();
+        self.inner.with_state(|state| {
+            state.body_sync_policy = policy;
+            if policy == BodySyncPolicy::Eager
+                && state.host.as_ref().is_some_and(|h| h.caller().is_ok())
+            {
+                state.peer_idle.clear();
+                state.collect_sync_peers(local);
+            }
+            Ok(())
+        })?;
+        if policy == BodySyncPolicy::Eager {
+            self.inner.work_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn set_domain_area_subscription(
+        &self,
+        domain: AccessDomainId,
+        area: DomainAreaSubscription,
+    ) -> Result<(), RuntimeError> {
+        let local = self.endpoint_id();
+        let wake = !matches!(area, DomainAreaSubscription::MetadataOnly);
+        self.inner.with_state(|state| {
+            state.domain_areas.insert(domain, area);
+            if wake && state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
+                state.peer_idle.clear();
+                state.collect_sync_peers(local);
+            }
+            Ok(())
+        })?;
+        if wake {
+            self.inner.work_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    pub fn clear_domain_area_subscription(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<(), RuntimeError> {
+        self.inner.with_state(|state| {
+            state.domain_areas.remove(&domain);
+            Ok(())
+        })
+    }
+
     pub fn set_gc_policy(&self, policy: GcPolicy) -> Result<(), RuntimeError> {
         self.inner.with_state(|state| {
             state.gc_policy = policy;
@@ -192,12 +245,12 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     }
 
     /// Reclaim crash-interrupted deletions and unprotected cached remote body
-    /// objects outside live current-tip file closures.
+    /// objects outside live current-tip file closures (honoring Area subscriptions).
     pub fn collect_garbage(&self) -> Result<peer_workflows::GcReport, RuntimeError> {
         self.inner.with_committed_state_now(|state| {
+            let keep = state.resolve_gc_keep_roots()?;
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let keep = host.live_current_file_roots(None, None)?;
             Ok(host.collect_garbage(&keep, entropy)?)
         })
     }
@@ -210,9 +263,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         {
             self.inner
                 .with_committed_state_blocking(|state| {
+                    let keep = state.resolve_gc_keep_roots()?;
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                    let keep = host.live_current_file_roots(None, None)?;
                     Ok(host.collect_garbage(&keep, entropy)?)
                 })
                 .await
@@ -221,9 +274,9 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         {
             self.inner
                 .with_committed_state(|state| {
+                    let keep = state.resolve_gc_keep_roots()?;
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                    let keep = host.live_current_file_roots(None, None)?;
                     Ok(host.collect_garbage(&keep, entropy)?)
                 })
                 .await

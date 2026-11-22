@@ -15,15 +15,16 @@ use peer_workflows::{ClaimerInvitationPhase, Host, ProductError, ResourceSession
 use protocol_crypto::EntropySource;
 use protocol_types::recovery::CustodyActor;
 use protocol_types::{
-    AccessDomainId, DomainControlId, EndpointId, IdentityProfileId, IntentNonce, ProtocolProfileId,
-    ResourceId,
+    AccessDomainId, DomainControlId, EndpointId, IdentityProfileId, IntentNonce, ObjectId,
+    ProtocolProfileId, ResourceId, ResourceKind, ResourceRef, UserId,
 };
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
 use replica_kernel::{Caller, RuleError};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use super::types::{
-    BoundedBodyCache, GcPolicy, MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH,
+    BodySyncPolicy, BoundedBodyCache, CachedDomainSyncIndex, DomainAreaSubscription, GcPolicy,
+    MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH, MAX_CACHED_SYNC_INDICES,
     MAX_UNLISTED_PEER_HINTS, PooledPeerConnection, PooledRealtimeConnection, RuntimeError,
     SyncPolicy, product_to_transport, runtime_to_transport,
 };
@@ -38,6 +39,9 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub events: EventLog,
     pub sync_state: SyncCoordinatorState,
     pub sync_policy: SyncPolicy,
+    pub body_sync_policy: BodySyncPolicy,
+    pub domain_areas: BTreeMap<AccessDomainId, DomainAreaSubscription>,
+    pub domain_sync_index_cache: BTreeMap<(AccessDomainId, UserId), CachedDomainSyncIndex>,
     pub gc_policy: GcPolicy,
     pub peer_addrs: BTreeMap<EndpointId, VecDeque<TransportAddr>>,
     pub peer_backoff: BTreeMap<EndpointId, (u32, Instant)>,
@@ -95,6 +99,137 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
 
     pub(crate) fn invalidate_authoritative_peers(&mut self) {
         self.cached_authoritative_peers = None;
+    }
+
+    pub(crate) fn effective_domain_area(&self, domain: AccessDomainId) -> DomainAreaSubscription {
+        if let Some(area) = self.domain_areas.get(&domain) {
+            return area.clone();
+        }
+        match self.body_sync_policy {
+            BodySyncPolicy::Eager => DomainAreaSubscription::All,
+            BodySyncPolicy::OnDemand => DomainAreaSubscription::MetadataOnly,
+        }
+    }
+
+    pub(crate) fn get_cached_sync_index(
+        &self,
+        domain: AccessDomainId,
+        user: UserId,
+        authority_generation: u64,
+        retained_fact_count: u64,
+    ) -> Option<Arc<protocol_types::replication::DomainSyncIndex>> {
+        self.domain_sync_index_cache
+            .get(&(domain, user))
+            .filter(|entry| {
+                entry.authority_generation == authority_generation
+                    && entry.retained_fact_count == retained_fact_count
+            })
+            .map(|entry| Arc::clone(&entry.index))
+    }
+
+    pub(crate) fn put_cached_sync_index(
+        &mut self,
+        domain: AccessDomainId,
+        user: UserId,
+        authority_generation: u64,
+        retained_fact_count: u64,
+        index: Arc<protocol_types::replication::DomainSyncIndex>,
+    ) {
+        if self.domain_sync_index_cache.len() >= MAX_CACHED_SYNC_INDICES
+            && !self.domain_sync_index_cache.contains_key(&(domain, user))
+            && let Some(first_key) = self.domain_sync_index_cache.keys().next().copied()
+        {
+            self.domain_sync_index_cache.remove(&first_key);
+        }
+        self.domain_sync_index_cache.insert(
+            (domain, user),
+            CachedDomainSyncIndex {
+                authority_generation,
+                retained_fact_count,
+                index,
+            },
+        );
+    }
+
+    /// Resolve all file `ResourceId`s in `domain` subscribed by `area`.
+    /// Returns `None` for `DomainAreaSubscription::All` (unrestricted).
+    pub(crate) fn resolve_area_files(
+        host: &mut Host<R, O>,
+        domain: AccessDomainId,
+        area: &DomainAreaSubscription,
+    ) -> Option<BTreeSet<ResourceId>> {
+        match area {
+            DomainAreaSubscription::All => None,
+            DomainAreaSubscription::MetadataOnly => Some(BTreeSet::new()),
+            DomainAreaSubscription::Subtrees { directories, files } => {
+                let mut resolved_files = files.clone();
+                let mut visited_dirs = BTreeSet::new();
+                let mut queue: VecDeque<ResourceId> = directories.iter().copied().collect();
+                while let Some(dir_id) = queue.pop_front() {
+                    if !visited_dirs.insert(dir_id) {
+                        continue;
+                    }
+                    let Ok(listing) = host.list_directory(ResourceRef {
+                        domain,
+                        resource: dir_id,
+                    }) else {
+                        continue;
+                    };
+                    for entry in listing.entries {
+                        if entry.is_removed() || entry.target.domain != domain {
+                            continue;
+                        }
+                        match entry.kind {
+                            Some(ResourceKind::File) => {
+                                resolved_files.insert(entry.target.resource);
+                            }
+                            Some(ResourceKind::Directory)
+                                if !visited_dirs.contains(&entry.target.resource) =>
+                            {
+                                queue.push_back(entry.target.resource);
+                            }
+                            Some(ResourceKind::Directory) | None => {}
+                        }
+                    }
+                }
+                Some(resolved_files)
+            }
+        }
+    }
+
+    /// Compute the set of live current-tip file roots to preserve during GC,
+    /// honoring per-domain `DomainAreaSubscription` and global `BodySyncPolicy`.
+    pub(crate) fn resolve_gc_keep_roots(&mut self) -> Result<BTreeSet<ObjectId>, RuntimeError> {
+        let domains = self.session()?.kernel()?.domain_ids();
+        let policy = self.body_sync_policy;
+        let areas = self.domain_areas.clone();
+        let host = self.host.as_mut().ok_or(RuntimeError::NoHost)?;
+        let mut keep_roots = BTreeSet::new();
+        let mut eager_domains = BTreeSet::new();
+        let mut allowed_resources = BTreeSet::new();
+        for domain in domains {
+            let area = areas.get(&domain).cloned().unwrap_or(match policy {
+                BodySyncPolicy::Eager => DomainAreaSubscription::All,
+                BodySyncPolicy::OnDemand => DomainAreaSubscription::MetadataOnly,
+            });
+            match Self::resolve_area_files(host, domain, &area) {
+                None => {
+                    eager_domains.insert(domain);
+                }
+                Some(files) => {
+                    for res in files {
+                        allowed_resources.insert((domain, res));
+                    }
+                }
+            }
+        }
+        if !eager_domains.is_empty() {
+            keep_roots.extend(host.live_current_file_roots(Some(&eager_domains), None)?);
+        }
+        if !allowed_resources.is_empty() {
+            keep_roots.extend(host.live_current_file_roots(None, Some(&allowed_resources))?);
+        }
+        Ok(keep_roots)
     }
 
     pub fn host_mut(&mut self) -> Result<&mut Host<R, O>, RuntimeError> {

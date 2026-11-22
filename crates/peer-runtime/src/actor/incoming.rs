@@ -16,9 +16,7 @@ use protocol_crypto::{CustodianSigningKey, DeviceSigningKey, DomainIndexKey};
 use protocol_types::EndpointId;
 #[cfg(target_arch = "wasm32")]
 use protocol_types::ResourceRef;
-use protocol_types::replication::{
-    DomainSyncIndex, DomainSyncRequest, DomainSyncResponse, RecoveryPublishResponse,
-};
+use protocol_types::replication::{DomainSyncRequest, DomainSyncResponse, RecoveryPublishResponse};
 use replica_kernel::RuleError;
 use replica_kernel::replication::{InvitationClaimResponse, PairingPollResponse};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
@@ -654,39 +652,61 @@ async fn serve_replica_stream<
             let mut server = inner
                 .with_committed_session(|s| inc.qualify(s.kernel()?))
                 .await?;
-            let mut cached_sync_index: Option<DomainSyncIndex> = None;
             let mut cached_domain_index_key: Option<DomainIndexKey> = None;
             while let Some(req) = server.receive().await? {
                 let fut = match req.request() {
                     DomainSyncRequest::Reconcile { .. } => {
-                        let cached_ref = &cached_sync_index;
-                        let (fut, built_index) = inner
-                            .with_committed_session(|s| {
-                                let kernel = s.kernel()?;
-                                let req = req.qualify(kernel)?;
-                                let (responder, body_req) = req.split();
-                                let DomainSyncRequest::Reconcile { ranges } = body_req else {
-                                    return Err(TransportError::WrongProtocol);
-                                };
-                                let (resolutions, new_idx) = if let Some(idx) = cached_ref {
-                                    (idx.resolve_claims(&ranges), None)
-                                } else {
-                                    let idx = s.build_replica_domain_sync_index(
+                        let (responder, ranges, idx) = inner
+                            .with_committed_state(|state| {
+                                let (responder, ranges, peer_user, auth_gen, fact_count) = {
+                                    let s = state.session()?;
+                                    let kernel = s.kernel()?;
+                                    let req = req.qualify(kernel)?;
+                                    let (responder, body_req) = req.split();
+                                    let DomainSyncRequest::Reconcile { ranges } = body_req else {
+                                        return Err(RuntimeError::Transport(
+                                            TransportError::WrongProtocol,
+                                        ));
+                                    };
+                                    let peer = kernel.check_replica_domain_sync_scope(
                                         responder.session(),
                                         responder.observation(),
                                         domain,
                                     )?;
-                                    let resolutions = idx.resolve_claims(&ranges);
-                                    (resolutions, Some(idx))
+                                    let auth_gen = kernel.authority(domain)?.generation();
+                                    let fact_count = kernel.retained_fact_count();
+                                    (responder, ranges, peer.user, auth_gen, fact_count)
                                 };
-                                let resp = DomainSyncResponse::Reconcile { resolutions };
-                                Ok((responder.respond(s.kernel()?, &resp), new_idx))
+                                let idx = if let Some(cached) = state
+                                    .get_cached_sync_index(domain, peer_user, auth_gen, fact_count)
+                                {
+                                    cached
+                                } else {
+                                    let built = Arc::new(
+                                        state.session()?.build_replica_domain_sync_index(
+                                            responder.session(),
+                                            responder.observation(),
+                                            domain,
+                                        )?,
+                                    );
+                                    state.put_cached_sync_index(
+                                        domain,
+                                        peer_user,
+                                        auth_gen,
+                                        fact_count,
+                                        Arc::clone(&built),
+                                    );
+                                    built
+                                };
+                                Ok((responder, ranges, idx))
                             })
-                            .await?;
-                        if let Some(idx) = built_index {
-                            cached_sync_index = Some(idx);
-                        }
-                        fut
+                            .await
+                            .map_err(runtime_to_transport)?;
+                        let resolutions = idx.resolve_claims(&ranges);
+                        let resp = DomainSyncResponse::Reconcile { resolutions };
+                        inner
+                            .with_committed_session(|s| Ok(responder.respond(s.kernel()?, &resp)))
+                            .await?
                     }
                     DomainSyncRequest::FetchFacts { .. } => {
                         let fact_budget = (max_frame / 2).clamp(256 * 1024, 2 * 1024 * 1024);

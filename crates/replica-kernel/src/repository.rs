@@ -122,6 +122,14 @@ pub trait Repository {
     }
 }
 
+/// Read-only concurrent handle for immutable content-addressed ciphertext
+/// objects protected by an active `ObjectLease`. Grants no read authority.
+pub trait ConcurrentObjectReader: Send {
+    fn store_id(&self) -> LocalStoreId;
+
+    fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError>;
+}
+
 /// A host-internal ciphertext port, never a peer's hash-download capability.
 /// Publication proves durable bytes, not decryption, file completeness or a
 /// recoverable backup. Retention decisions do not belong in this adapter.
@@ -134,6 +142,12 @@ pub trait ObjectRepository {
 
     /// Check the exact stored hash and public structure before returning bytes.
     fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError>;
+
+    /// Open an optional concurrent read-only handle so callers holding a valid
+    /// `ObjectLease` can read immutable objects without holding the writer lock.
+    fn concurrent_reader(&self) -> Option<Box<dyn ConcurrentObjectReader + Send>> {
+        None
+    }
 
     /// Publish a complete immutable object without overwriting existing bytes.
     /// Ok includes file and namespace barriers. Errors do not prove absence;

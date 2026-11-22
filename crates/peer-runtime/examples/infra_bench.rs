@@ -13,28 +13,35 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fmt::Write as _;
     use std::fs;
     use std::net::{Ipv4Addr, SocketAddr};
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     use iroh::RelayMode;
     use iroh::endpoint::presets;
     use local_repository::{FileObjectRepository, SqliteInstallationRepository, SqliteRepository};
     use peer_runtime::{
-        ObservationBatch, ObserveScope, OsEntropy, ProductEvent, RuntimeConfig, RuntimeHandle,
+        BodySyncPolicy, DomainAreaSubscription, GcPolicy, ObservationBatch, ObserveScope,
+        OsEntropy, ProductEvent, RuntimeConfig, RuntimeHandle,
     };
     use peer_transport::TransportEndpoint;
     use peer_workflows::{Host, KeyHostInteraction, RecoveryMaterialHost, RecoverySetupRequest};
     use platform_keyhost::{FileRecoveryMaterialHost, FileStoreKeyHost};
     use protocol_crypto::EntropySource;
+    use protocol_types::envelope::{
+        EnvelopeRecipientV1, KEY_SHARD_TARGET_RECIPIENTS, KeyEnvelopeShardV1, KeyEnvelopeV1,
+    };
     use protocol_types::{
-        EntryName, FileImportId, IdentityProfileId, OperationId, ProtocolProfileId, ResourceId,
-        ResourceRef, SpaceId,
+        DeviceId, EntryName, FileImportId, IdentityProfileId, ObjectId, OperationId,
+        ProtocolProfileId, ReceivingKeyId, ResourceId, ResourceRef, SpaceId, UserControlId, UserId,
     };
     use replica_kernel::authority::Role;
+    use replica_kernel::keys::KeyShardTree;
     use replica_kernel::{GrantAudience, Subject};
 
     const ID_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xb1; 32]);
@@ -161,6 +168,39 @@ mod native {
         post_cold_ms: f64,
         pre_sqlite_bytes: u64,
         post_sqlite_bytes: u64,
+        vm_rss_kib: u64,
+        vm_hwm_kib: u64,
+    }
+
+    struct OnDemandAreaStats {
+        total_files: usize,
+        area_files: usize,
+        on_demand_meta_ms: f64,
+        single_file_fetch_ms: f64,
+        area_sync_ms: f64,
+    }
+
+    struct GcReclaimStats {
+        reclaimed_objects: usize,
+        reclaimed_bytes: u64,
+        gc_ms: f64,
+        before_obj_bytes: u64,
+        after_obj_bytes: u64,
+    }
+
+    struct ConcurrentReadStats {
+        read_p50_ms: f64,
+        read_p99_ms: f64,
+        list_p50_ms: f64,
+        list_p99_ms: f64,
+    }
+
+    struct Membership10kStats {
+        members: u32,
+        shards: u32,
+        tree_build_ms: f64,
+        proof_extract_us: f64,
+        proof_verify_us: f64,
         vm_rss_kib: u64,
         vm_hwm_kib: u64,
     }
@@ -1049,6 +1089,519 @@ mod native {
         })
     }
 
+    async fn bench_on_demand_and_area_sync(
+        total_files: usize,
+        area_files: usize,
+        entropy: &mut OsEntropy,
+    ) -> Result<OnDemandAreaStats, String> {
+        let alice_dir = ScratchDir::new("od-alice")?;
+        let bob_dir = ScratchDir::new("od-bob")?;
+        let carol_dir = ScratchDir::new("od-carol")?;
+        let alice_secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+        let bob_secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+        let carol_secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+
+        let (_a_subj, alice, alice_addrs) =
+            spawn_runtime_node(&alice_dir.path, alice_secret).await?;
+        let (bob_subj, bob, _) = spawn_runtime_node(&bob_dir.path, bob_secret).await?;
+        let (carol_subj, carol, _) = spawn_runtime_node(&carol_dir.path, carol_secret).await?;
+        bob.set_body_sync_policy(BodySyncPolicy::OnDemand)
+            .map_err(|e| format!("bob policy: {e}"))?;
+        carol
+            .set_body_sync_policy(BodySyncPolicy::OnDemand)
+            .map_err(|e| format!("carol policy: {e}"))?;
+
+        let space_id = SpaceId::from_bytes(rand_32(entropy)?);
+        let summary = alice
+            .create_space(
+                OperationId::from_bytes(rand_32(entropy)?),
+                space_id,
+                EntryName::new("WillowAreaSpace").map_err(|e| format!("name: {e:?}"))?,
+            )
+            .map_err(|e| format!("create_space: {e}"))?;
+        let domain = summary.default_domain;
+        let root_ref = summary.space.root_ref();
+
+        let area_a = ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes(rand_32(entropy)?),
+        };
+        let area_b = ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes(rand_32(entropy)?),
+        };
+        alice
+            .create_mounted_directory(
+                OperationId::from_bytes(rand_32(entropy)?),
+                OperationId::from_bytes(rand_32(entropy)?),
+                root_ref,
+                EntryName::new("area_a").map_err(|e| format!("name: {e:?}"))?,
+                area_a,
+            )
+            .map_err(|e| format!("area_a: {e}"))?;
+        alice
+            .create_mounted_directory(
+                OperationId::from_bytes(rand_32(entropy)?),
+                OperationId::from_bytes(rand_32(entropy)?),
+                root_ref,
+                EntryName::new("area_b").map_err(|e| format!("name: {e:?}"))?,
+                area_b,
+            )
+            .map_err(|e| format!("area_b: {e}"))?;
+
+        let payload = pseudo_random_bytes(0x5151, 8192);
+        let mut area_a_files = Vec::with_capacity(area_files);
+        let mut area_b_files = Vec::with_capacity(total_files.saturating_sub(area_files));
+        for idx in 0..total_files {
+            let parent = if idx < area_files { area_a } else { area_b };
+            let target = ResourceRef {
+                domain,
+                resource: ResourceId::from_bytes(rand_32(entropy)?),
+            };
+            alice
+                .create_mounted_file(
+                    FileImportId::from_bytes(rand_32(entropy)?),
+                    OperationId::from_bytes(rand_32(entropy)?),
+                    parent,
+                    EntryName::new(&format!("item-{idx:04}.bin"))
+                        .map_err(|e| format!("name: {e:?}"))?,
+                    target,
+                    &payload,
+                )
+                .map_err(|e| format!("create_mounted_file: {e}"))?;
+            if idx < area_files {
+                area_a_files.push(target);
+            } else {
+                area_b_files.push(target);
+            }
+        }
+        let target_b = area_b_files[0];
+        let last_a = *area_a_files.last().ok_or("area_a empty")?;
+
+        // 1) Bob joins in OnDemand mode: measure metadata-only convergence.
+        let bob_inv = alice
+            .create_space_invitation(
+                space_id,
+                Role::Viewer,
+                true,
+                GrantAudience::Targeted(bob_subj.user),
+                None,
+            )
+            .map_err(|e| format!("bob inv: {e}"))?;
+        let t_meta = Instant::now();
+        bob.claim_invitation(
+            bob_inv,
+            vec![(alice.endpoint_id(), alice_addrs.clone())],
+            None,
+        )
+        .await
+        .map_err(|e| format!("bob claim: {e}"))?;
+        bob.sync_now().map_err(|e| format!("bob sync: {e}"))?;
+        let expected_b = total_files.saturating_sub(area_files);
+        poll_until_async("bob on-demand metadata", Duration::from_secs(30), || {
+            (bob.list_directory(area_a)
+                .is_ok_and(|l| l.entries.len() == area_files)
+                && bob
+                    .list_directory(area_b)
+                    .is_ok_and(|l| l.entries.len() == expected_b)
+                && bob
+                    .list_file_history(target_b)
+                    .is_ok_and(|h| !h.versions.is_empty()))
+            .then_some(())
+        })
+        .await?;
+        let on_demand_meta_ms = ms(t_meta.elapsed());
+        if bob.read_file(target_b).is_ok() {
+            return Err("expected target_b body to remain un-fetched under OnDemand".to_owned());
+        }
+
+        // 2) Single-file transparent on-demand fetch on read.
+        let t_fetch = Instant::now();
+        let fetched = bob
+            .read_file_committed(target_b)
+            .await
+            .map_err(|e| format!("on-demand read: {e}"))?;
+        let single_file_fetch_ms = ms(t_fetch.elapsed());
+        if fetched.bytes != payload {
+            return Err("on-demand read payload mismatch".to_owned());
+        }
+
+        // 3) Carol subscribes ONLY to area_a subtree.
+        carol
+            .set_domain_area_subscription(
+                domain,
+                DomainAreaSubscription::Subtrees {
+                    directories: BTreeSet::from([area_a.resource]),
+                    files: BTreeSet::new(),
+                },
+            )
+            .map_err(|e| format!("carol area: {e}"))?;
+        let carol_inv = alice
+            .create_space_invitation(
+                space_id,
+                Role::Viewer,
+                true,
+                GrantAudience::Targeted(carol_subj.user),
+                None,
+            )
+            .map_err(|e| format!("carol inv: {e}"))?;
+        let t_area = Instant::now();
+        carol
+            .claim_invitation(
+                carol_inv,
+                vec![(alice.endpoint_id(), alice_addrs.clone())],
+                None,
+            )
+            .await
+            .map_err(|e| format!("carol claim: {e}"))?;
+        carol.sync_now().map_err(|e| format!("carol sync: {e}"))?;
+        poll_until_async("carol area sync", Duration::from_secs(30), || {
+            (carol.read_file(last_a).is_ok()
+                && carol
+                    .list_directory(area_b)
+                    .is_ok_and(|l| l.entries.len() == expected_b))
+            .then_some(())
+        })
+        .await?;
+        let area_sync_ms = ms(t_area.elapsed());
+        if carol.read_file(target_b).is_ok() {
+            return Err("expected unsubscribed area_b body to remain lazy on Carol".to_owned());
+        }
+
+        carol.shutdown().await;
+        bob.shutdown().await;
+        alice.shutdown().await;
+
+        Ok(OnDemandAreaStats {
+            total_files,
+            area_files,
+            on_demand_meta_ms,
+            single_file_fetch_ms,
+            area_sync_ms,
+        })
+    }
+
+    async fn bench_gc_reclamation(
+        updates: usize,
+        entropy: &mut OsEntropy,
+    ) -> Result<GcReclaimStats, String> {
+        let alice_dir = ScratchDir::new("gc-alice")?;
+        let bob_dir = ScratchDir::new("gc-bob")?;
+        let alice_secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+        let bob_secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+
+        let (_a_subj, alice, alice_addrs) =
+            spawn_runtime_node(&alice_dir.path, alice_secret).await?;
+        let (bob_subj, bob, _) = spawn_runtime_node(&bob_dir.path, bob_secret).await?;
+        bob.set_gc_policy(GcPolicy {
+            auto_collect_superseded: false,
+            max_unprotected_bytes: None,
+        })
+        .map_err(|e| format!("gc policy: {e}"))?;
+
+        let space_id = SpaceId::from_bytes(rand_32(entropy)?);
+        let summary = alice
+            .create_space(
+                OperationId::from_bytes(rand_32(entropy)?),
+                space_id,
+                EntryName::new("GcBenchSpace").map_err(|e| format!("name: {e:?}"))?,
+            )
+            .map_err(|e| format!("create_space: {e}"))?;
+        let domain = summary.default_domain;
+        let root_ref = summary.space.root_ref();
+        let target = ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes(rand_32(entropy)?),
+        };
+        let mut body = pseudo_random_bytes(0x9090, 32 * 1024);
+        let (v1, _, _) = alice
+            .create_mounted_file(
+                FileImportId::from_bytes(rand_32(entropy)?),
+                OperationId::from_bytes(rand_32(entropy)?),
+                root_ref,
+                EntryName::new("churn.bin").map_err(|e| format!("name: {e:?}"))?,
+                target,
+                &body,
+            )
+            .map_err(|e| format!("create file: {e}"))?;
+
+        let inv = alice
+            .create_space_invitation(
+                space_id,
+                Role::Viewer,
+                true,
+                GrantAudience::Targeted(bob_subj.user),
+                None,
+            )
+            .map_err(|e| format!("inv: {e}"))?;
+        bob.claim_invitation(inv, vec![(alice.endpoint_id(), alice_addrs.clone())], None)
+            .await
+            .map_err(|e| format!("claim: {e}"))?;
+        bob.sync_now().map_err(|e| format!("sync: {e}"))?;
+
+        let mut prev_ver = v1.version;
+        poll_until_async("bob initial v1", Duration::from_secs(20), || {
+            bob.read_file(target)
+                .is_ok_and(|r| r.version == prev_ver)
+                .then_some(())
+        })
+        .await?;
+
+        for step in 1..=updates {
+            body[..8].copy_from_slice(&(step as u64).to_le_bytes());
+            let rec = alice
+                .save_file(
+                    FileImportId::from_bytes(rand_32(entropy)?),
+                    target,
+                    prev_ver,
+                    &body,
+                )
+                .map_err(|e| format!("save {step}: {e}"))?;
+            prev_ver = rec.version;
+            bob.sync_now().map_err(|e| format!("sync {step}: {e}"))?;
+            poll_until_async("bob update", Duration::from_secs(20), || {
+                bob.read_file(target)
+                    .is_ok_and(|r| r.version == prev_ver)
+                    .then_some(())
+            })
+            .await?;
+        }
+
+        let before_obj_bytes = collect_disk_stats(&bob_dir.path)?.object_bytes;
+        let t_gc = Instant::now();
+        let report = bob
+            .collect_garbage_committed()
+            .await
+            .map_err(|e| format!("collect_garbage: {e}"))?;
+        let gc_ms = ms(t_gc.elapsed());
+        let after_obj_bytes = collect_disk_stats(&bob_dir.path)?.object_bytes;
+
+        bob.shutdown().await;
+        alice.shutdown().await;
+
+        Ok(GcReclaimStats {
+            reclaimed_objects: report.reclaimed_objects,
+            reclaimed_bytes: report.reclaimed_bytes,
+            gc_ms,
+            before_obj_bytes,
+            after_obj_bytes,
+        })
+    }
+
+    async fn bench_concurrent_read_under_load(
+        entropy: &mut OsEntropy,
+    ) -> Result<ConcurrentReadStats, String> {
+        let dir = ScratchDir::new("conc-read")?;
+        let secret = iroh::SecretKey::from_bytes(&rand_32(entropy)?);
+        let (_subj, handle, _) = spawn_runtime_node(&dir.path, secret).await?;
+        let space_id = SpaceId::from_bytes(rand_32(entropy)?);
+        let summary = handle
+            .create_space(
+                OperationId::from_bytes(rand_32(entropy)?),
+                space_id,
+                EntryName::new("ConcSpace").map_err(|e| format!("name: {e:?}"))?,
+            )
+            .map_err(|e| format!("create_space: {e}"))?;
+        let domain = summary.default_domain;
+        let root_ref = summary.space.root_ref();
+        let read_target = ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes(rand_32(entropy)?),
+        };
+        let read_payload = pseudo_random_bytes(0xaaaa, 2 * 1024 * 1024);
+        handle
+            .create_mounted_file(
+                FileImportId::from_bytes(rand_32(entropy)?),
+                OperationId::from_bytes(rand_32(entropy)?),
+                root_ref,
+                EntryName::new("hot-read.bin").map_err(|e| format!("name: {e:?}"))?,
+                read_target,
+                &read_payload,
+            )
+            .map_err(|e| format!("seed read file: {e}"))?;
+
+        let write_target = ResourceRef {
+            domain,
+            resource: ResourceId::from_bytes(rand_32(entropy)?),
+        };
+        let write_payload = pseudo_random_bytes(0xbbbb, 4 * 1024 * 1024);
+        let (mut write_ver, _, _) = handle
+            .create_mounted_file(
+                FileImportId::from_bytes(rand_32(entropy)?),
+                OperationId::from_bytes(rand_32(entropy)?),
+                root_ref,
+                EntryName::new("heavy-write.bin").map_err(|e| format!("name: {e:?}"))?,
+                write_target,
+                &write_payload,
+            )
+            .map_err(|e| format!("seed write file: {e}"))?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = Arc::clone(&stop);
+        let writer_handle = handle.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut buf = write_payload;
+            let mut step = 0_u64;
+            let mut ent = OsEntropy::open().expect("entropy");
+            while !stop_writer.load(Ordering::Relaxed) {
+                step += 1;
+                buf[..8].copy_from_slice(&step.to_le_bytes());
+                let mut imp = [0_u8; 32];
+                ent.fill_256_bits(&mut imp).expect("entropy");
+                if let Ok(rec) = writer_handle
+                    .save_file_committed(
+                        FileImportId::from_bytes(imp),
+                        write_target,
+                        write_ver.version,
+                        &buf,
+                    )
+                    .await
+                {
+                    write_ver = rec;
+                }
+            }
+        });
+
+        let mut read_samples = Vec::with_capacity(24);
+        let mut list_samples = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let t_l = Instant::now();
+            let _ = handle
+                .list_directory_committed(root_ref)
+                .await
+                .map_err(|e| format!("list: {e}"))?;
+            list_samples.push(ms(t_l.elapsed()));
+
+            let t_r = Instant::now();
+            let res = handle
+                .read_file_committed(read_target)
+                .await
+                .map_err(|e| format!("read: {e}"))?;
+            read_samples.push(ms(t_r.elapsed()));
+            if res.bytes.len() != read_payload.len() {
+                return Err("concurrent read length mismatch".to_owned());
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        let _ = writer_task.await;
+        handle.shutdown().await;
+
+        Ok(ConcurrentReadStats {
+            read_p50_ms: percentile_ms(&read_samples, 0.50),
+            read_p99_ms: percentile_ms(&read_samples, 0.99),
+            list_p50_ms: percentile_ms(&list_samples, 0.50),
+            list_p99_ms: percentile_ms(&list_samples, 0.99),
+        })
+    }
+
+    fn bench_large_membership_10k() -> Result<Membership10kStats, String> {
+        const TOTAL_MEMBERS: u32 = 10_000;
+        let shard_count = TOTAL_MEMBERS.div_ceil(KEY_SHARD_TARGET_RECIPIENTS as u32);
+        let user_id = |idx: u32| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(idx + 1).to_be_bytes());
+            b[31] = 0x55;
+            UserId::from_bytes(b)
+        };
+        let ctrl_id = |idx: u32| {
+            let mut b = [0u8; 32];
+            b[..4].copy_from_slice(&(idx + 1).to_be_bytes());
+            b[31] = 0x66;
+            UserControlId::from_object_id(ObjectId::from_bytes(b))
+        };
+
+        let mut shards = Vec::with_capacity(shard_count as usize);
+        for s in 0..shard_count {
+            let start = s * (KEY_SHARD_TARGET_RECIPIENTS as u32);
+            let end = (start + KEY_SHARD_TARGET_RECIPIENTS as u32).min(TOTAL_MEMBERS);
+            let mut identities = BTreeMap::new();
+            let mut recipients = Vec::with_capacity((end - start) as usize);
+            let mut envelopes = Vec::with_capacity((end - start) as usize);
+            let mut index_envelopes = Vec::with_capacity((end - start) as usize);
+            for i in start..end {
+                let u = user_id(i);
+                identities.insert(u, ctrl_id(i));
+                let mut dev = [0u8; 32];
+                dev[..4].copy_from_slice(&i.to_be_bytes());
+                let recipient = EnvelopeRecipientV1 {
+                    user: u,
+                    device: DeviceId::from_bytes(dev),
+                    key_id: ReceivingKeyId::from_bytes([0x12; 32]),
+                    public_key: [0x34; 32],
+                };
+                envelopes.push(KeyEnvelopeV1 {
+                    recipient: recipient.clone(),
+                    encapsulated_key: [0x56; 32],
+                    ciphertext: [0x78; 48],
+                });
+                index_envelopes.push(KeyEnvelopeV1 {
+                    recipient: recipient.clone(),
+                    encapsulated_key: [0x9a; 32],
+                    ciphertext: [0xbc; 48],
+                });
+                recipients.push(recipient);
+            }
+            let first_user = *identities.first_key_value().unwrap().0;
+            let last_user = *identities.last_key_value().unwrap().0;
+            shards.push(KeyEnvelopeShardV1 {
+                shard_index: s,
+                first_user,
+                last_user,
+                identities,
+                recipients,
+                envelopes,
+                index_envelopes,
+            });
+        }
+
+        let t_build = Instant::now();
+        let tree = KeyShardTree::from_shards(shards)
+            .map_err(|e| format!("KeyShardTree::from_shards: {e:?}"))?;
+        let tree_build_ms = ms(t_build.elapsed());
+        let plan_root = tree.plan_root();
+        let shards_root = tree.shards_root();
+        let shard_count = tree.shard_count();
+        let member_count = tree.member_count();
+        let recipient_count = tree.recipient_count();
+
+        const PROBES: u32 = 100;
+        let t_extract = Instant::now();
+        let mut proofs = Vec::with_capacity(PROBES as usize);
+        for p in 0..PROBES {
+            let member = user_id((p * 99) % TOTAL_MEMBERS);
+            let proof = tree
+                .proof_for_user(member)
+                .ok_or_else(|| format!("missing proof for member {p}"))?;
+            proofs.push(proof);
+        }
+        let proof_extract_us = t_extract.elapsed().as_secs_f64() * 1_000_000.0 / (PROBES as f64);
+
+        let t_verify = Instant::now();
+        for proof in &proofs {
+            if !proof.verify(
+                plan_root,
+                shards_root,
+                shard_count,
+                member_count,
+                recipient_count,
+            ) {
+                return Err("proof verify returned false".to_owned());
+            }
+        }
+        let proof_verify_us = t_verify.elapsed().as_secs_f64() * 1_000_000.0 / (PROBES as f64);
+        let (vm_rss_kib, vm_hwm_kib) = sample_proc_mem_kib();
+
+        Ok(Membership10kStats {
+            members: TOTAL_MEMBERS,
+            shards: tree.shard_count(),
+            tree_build_ms,
+            proof_extract_us,
+            proof_verify_us,
+            vm_rss_kib,
+            vm_hwm_kib,
+        })
+    }
+
     pub fn run() -> Result<(), String> {
         let cfg = BenchConfig::from_args();
         let mut entropy = OsEntropy::open().map_err(|e| format!("OsEntropy::open: {e:?}"))?;
@@ -1071,6 +1624,19 @@ mod native {
         ))?;
 
         let history = bench_history_growth(cfg.history_edits, &mut entropy)?;
+        let (od_total, od_area, gc_updates) = if cfg.quick {
+            (40, 10, 4)
+        } else {
+            (200, 20, 10)
+        };
+        let on_demand = rt.block_on(bench_on_demand_and_area_sync(
+            od_total,
+            od_area,
+            &mut entropy,
+        ))?;
+        let gc = rt.block_on(bench_gc_reclamation(gc_updates, &mut entropy))?;
+        let conc = rt.block_on(bench_concurrent_read_under_load(&mut entropy))?;
+        let mem10k = bench_large_membership_10k()?;
 
         println!("| Scenario | Key Metric | Measured | Secondary / Resource |");
         println!("| --- | --- | --- | --- |");
@@ -1144,6 +1710,36 @@ mod native {
             history.post_sqlite_bytes,
             history.vm_rss_kib,
             history.vm_hwm_kib,
+        );
+        println!(
+            "| `on_demand_area_sync` (N={}, area={}) | meta-only `{:.1} ms` | 1-file lazy fetch `{:.1} ms`, area sync `{:.1} ms` | 0 eager cold bodies |",
+            on_demand.total_files,
+            on_demand.area_files,
+            on_demand.on_demand_meta_ms,
+            on_demand.single_file_fetch_ms,
+            on_demand.area_sync_ms,
+        );
+        println!(
+            "| `gc_reclamation` | reclaimed `{}` objs (`{}` B) | GC `{:.2} ms` | obj `{}` -> `{}` B |",
+            gc.reclaimed_objects,
+            gc.reclaimed_bytes,
+            gc.gc_ms,
+            gc.before_obj_bytes,
+            gc.after_obj_bytes,
+        );
+        println!(
+            "| `concurrent_read_under_load` | 2 MiB read p50 `{:.2}` / p99 `{:.2} ms` | list_dir p50 `{:.2}` / p99 `{:.2} ms` | concurrent 4 MiB writer active |",
+            conc.read_p50_ms, conc.read_p99_ms, conc.list_p50_ms, conc.list_p99_ms,
+        );
+        println!(
+            "| `large_membership_10k` (M={}, S={}) | tree build `{:.2} ms` | proof extract `{:.1} us`, verify `{:.1} us` | RSS `{} KiB`, HWM `{} KiB` |",
+            mem10k.members,
+            mem10k.shards,
+            mem10k.tree_build_ms,
+            mem10k.proof_extract_us,
+            mem10k.proof_verify_us,
+            mem10k.vm_rss_kib,
+            mem10k.vm_hwm_kib,
         );
 
         let mut json = String::from("{");
@@ -1223,7 +1819,7 @@ mod native {
         );
         let _ = write!(
             json,
-            "\"history_growth\":{{\"edits\":{},\"early_avg_ms\":{:.3},\"late_avg_ms\":{:.3},\"list_history_ms\":{:.3},\"pre_cold_ms\":{:.3},\"post_cold_ms\":{:.3},\"pre_sqlite_bytes\":{},\"post_sqlite_bytes\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}}}",
+            "\"history_growth\":{{\"edits\":{},\"early_avg_ms\":{:.3},\"late_avg_ms\":{:.3},\"list_history_ms\":{:.3},\"pre_cold_ms\":{:.3},\"post_cold_ms\":{:.3},\"pre_sqlite_bytes\":{},\"post_sqlite_bytes\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},\"on_demand_area_sync\":{{\"total_files\":{},\"area_files\":{},\"on_demand_meta_ms\":{:.3},\"single_file_fetch_ms\":{:.3},\"area_sync_ms\":{:.3}}},\"gc_reclamation\":{{\"reclaimed_objects\":{},\"reclaimed_bytes\":{},\"gc_ms\":{:.3},\"before_obj_bytes\":{},\"after_obj_bytes\":{}}},\"concurrent_read_under_load\":{{\"read_p50_ms\":{:.3},\"read_p99_ms\":{:.3},\"list_p50_ms\":{:.3},\"list_p99_ms\":{:.3}}},\"large_membership_10k\":{{\"members\":{},\"shards\":{},\"tree_build_ms\":{:.3},\"proof_extract_us\":{:.3},\"proof_verify_us\":{:.3},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}}}",
             history.edits,
             history.early_avg_ms,
             history.late_avg_ms,
@@ -1234,6 +1830,27 @@ mod native {
             history.post_sqlite_bytes,
             history.vm_rss_kib,
             history.vm_hwm_kib,
+            on_demand.total_files,
+            on_demand.area_files,
+            on_demand.on_demand_meta_ms,
+            on_demand.single_file_fetch_ms,
+            on_demand.area_sync_ms,
+            gc.reclaimed_objects,
+            gc.reclaimed_bytes,
+            gc.gc_ms,
+            gc.before_obj_bytes,
+            gc.after_obj_bytes,
+            conc.read_p50_ms,
+            conc.read_p99_ms,
+            conc.list_p50_ms,
+            conc.list_p99_ms,
+            mem10k.members,
+            mem10k.shards,
+            mem10k.tree_build_ms,
+            mem10k.proof_extract_us,
+            mem10k.proof_verify_us,
+            mem10k.vm_rss_kib,
+            mem10k.vm_hwm_kib,
         );
         println!("INFRA_BENCH_JSON={json}");
         Ok(())
