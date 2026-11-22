@@ -336,7 +336,8 @@ impl ResourceHistory {
                 has_valid_write_grant,
             );
         }
-        let history = self.ordered_history(target.resource, ResourceKind::Directory, basis)?;
+        let eligible_genesis =
+            self.eligible_genesis(target.resource, ResourceKind::Directory, &basis)?;
         for parent in parents.as_slice() {
             let previous = self.fact(*parent).ok_or(RuleError::MissingFact(*parent))?;
             let previous_body = previous.body();
@@ -346,9 +347,10 @@ impl ResourceHistory {
             if !matches!(previous_body.metadata, ResourceMetadata::Directory(_)) {
                 return Err(RuleError::WrongResourceKind);
             }
-            if !history.contains(parent) {
+            let Some(expected_genesis) = eligible_genesis else {
                 return Err(RuleError::ClosedPhase);
-            }
+            };
+            self.qualify_under_genesis(*parent, expected_genesis, &basis)?;
             if previous_body.profile != profile {
                 return Err(RuleError::InvalidResourceMetadata);
             }
@@ -947,5 +949,139 @@ mod tests {
         let validated = history.validate(&resolve_merge, &auth).unwrap();
         history.retain(validated);
         assert_eq!(space_name_fact, rename_space.id());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn linear_fast_path_ordered_history_tips_and_epoch_invalidation_match_slow_path() {
+        use crate::authority::TestSealBasis;
+        use crate::files::SettledEpoch;
+
+        let space = SpaceId::from_bytes([0x44; 32]);
+        let target = space.root_ref();
+        let auth = writer(target.domain);
+        let child_target = ResourceRef {
+            domain: target.domain,
+            resource: ResourceId::from_bytes([0x45; 32]),
+        };
+        let epoch0 = SettledEpoch {
+            control: auth.policy,
+            authority_generation: 0,
+            identities_epoch: 0,
+        };
+
+        let mut history = ResourceHistory::default();
+        let genesis_fact = make_fact(
+            target,
+            &[],
+            DirectoryChange::InitializeSpace {
+                space,
+                name: entry_name("FastRoot"),
+                write_policy: ResourceWritePolicy::DomainEditors,
+            },
+            0,
+        );
+        let genesis = genesis_fact.id();
+        let validated = history.validate(&genesis_fact, &auth).unwrap();
+        history.retain(validated);
+        history.mark_ancestry_verified(target.domain, target.resource, epoch0, genesis);
+
+        let mut tip = genesis;
+        let mut expected_order = vec![genesis];
+        for i in 1..=500_u64 {
+            let create = make_fact(
+                target,
+                &[tip],
+                DirectoryChange::Create {
+                    entry: entry_id(i as u32),
+                    name: entry_name(&format!("entry-{i}")),
+                    target: child_target,
+                },
+                i,
+            );
+            let validated = history.validate(&create, &auth).unwrap();
+            tip = create.id();
+            expected_order.push(tip);
+            history.retain(validated);
+            history.mark_ancestry_verified(target.domain, target.resource, epoch0, tip);
+        }
+
+        let evidence = TestSealBasis::new(
+            target.domain,
+            target.resource,
+            auth.policy,
+            0,
+            BTreeSet::from([auth.policy]),
+            BTreeSet::new(),
+        );
+        let all_current = |_: Subject| true;
+        let basis_cached =
+            ResourceHistoryBasis::settled_with_epoch(evidence.basis(), epoch0, &all_current);
+        assert_eq!(
+            history.linear_directory_tip(target.resource, &basis_cached),
+            Ok(Some((tip, &BTreeSet::from([auth.policy]))))
+        );
+        assert_eq!(
+            history.ordered_history(
+                target.resource,
+                ResourceKind::Directory,
+                ResourceHistoryBasis::settled_with_epoch(evidence.basis(), epoch0, &all_current)
+            ),
+            Ok(expected_order.clone())
+        );
+
+        // Slow path with no epoch yields identical ordered history.
+        assert_eq!(
+            history.ordered_history(
+                target.resource,
+                ResourceKind::Directory,
+                ResourceHistoryBasis::settled(evidence.basis(), &all_current)
+            ),
+            Ok(expected_order)
+        );
+
+        // Bumping identities_epoch or authority_generation or control invalidates the cache.
+        for bumped in [
+            SettledEpoch {
+                identities_epoch: 1,
+                ..epoch0
+            },
+            SettledEpoch {
+                authority_generation: 1,
+                ..epoch0
+            },
+            SettledEpoch {
+                control: DomainControlId::from_object_id(ObjectId::from_bytes([0x99; 32])),
+                ..epoch0
+            },
+        ] {
+            let basis_bumped =
+                ResourceHistoryBasis::settled_with_epoch(evidence.basis(), bumped, &all_current);
+            assert_eq!(
+                history.linear_directory_tip(target.resource, &basis_bumped),
+                Ok(None)
+            );
+            // With author retired after identities_epoch bump, proposal qualification must fail closed.
+            let nobody_current = |_: Subject| false;
+            let basis_retired =
+                ResourceHistoryBasis::settled_with_epoch(evidence.basis(), bumped, &nobody_current);
+            assert_eq!(
+                history.validate_directory_proposal(
+                    target,
+                    ProtocolProfileId::from_bytes([3; 32]),
+                    &CanonicalSet::new(vec![tip]),
+                    &DirectoryChange::Create {
+                        entry: entry_id(999),
+                        name: entry_name("after-retire"),
+                        target: child_target,
+                    },
+                    basis_retired,
+                    auth.device.subject.user,
+                    Role::Owner,
+                    false,
+                ),
+                Err(RuleError::ClosedPhase)
+            );
+        }
     }
 }

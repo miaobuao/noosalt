@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use protocol_crypto::EntropySource;
 use protocol_types::cipher::CipherObjectV1;
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
@@ -171,13 +173,32 @@ impl<R: Repository> ResourceSession<R> {
             &snapshot,
             entropy,
         )?;
+        let prune_start = self.last_snapshot_sequence.saturating_add(1);
+        let prune_end = self.frontier.count;
         let next_revision = write.revision()?;
         if let Err(error) = self.store.commit(vec![write]) {
             self.blocked = true;
             return Err(error);
         }
-        self.last_snapshot_sequence = self.frontier.count;
+        self.last_snapshot_sequence = prune_end;
         self.snapshot_revision = Some(next_revision);
+        let retained_control_seqs = self.control_evidence.retained_sequences();
+        let obsolete_count =
+            usize::try_from(prune_end.saturating_sub(prune_start) + 1).unwrap_or(0);
+        let mut obsolete_keys = Vec::with_capacity(obsolete_count);
+        for seq in prune_start..=prune_end {
+            if retained_control_seqs.contains(&seq) {
+                continue;
+            }
+            obsolete_keys.push(
+                self.store
+                    .record_key(LocalRecordPurpose::SessionEntry, &seq.to_be_bytes())?,
+            );
+        }
+        if let Err(error) = self.store.prune_obsolete_records(&obsolete_keys) {
+            self.blocked = true;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -195,7 +216,7 @@ impl<R: Repository> ResourceSession<R> {
             .ok_or(IntentError::UnpreparedOperation)?
             .clone();
         self.persist_event_with_deferred(
-            SessionEvent::PrepareFileCandidate(fact),
+            SessionEvent::PrepareFileCandidate(Arc::new(fact)),
             Vec::new(),
             Some(DeferredWrite::FileCandidate {
                 key,
@@ -371,7 +392,8 @@ impl<R: Repository> ResourceSession<R> {
             entropy,
         );
         check_before_commit!();
-        let entry_write = entry_write?;
+        let mut entry_write = entry_write?;
+        entry_write.prunable = !matches!(entry.event, SessionEvent::Control(_));
         let frontier_write = self.store.prepare_write(
             frontier_key,
             LocalRecordPurpose::SessionFrontier,
@@ -448,7 +470,7 @@ impl<R: Repository> ResourceSession<R> {
         guard(&self.kernel)?;
         let id = self.kernel.retain_history_candidate(fact)?;
         self.persist_event_with_guard(
-            SessionEvent::RetainHistory(fact.original().clone()),
+            SessionEvent::RetainHistory(fact.original_arc()),
             Vec::new(),
             None,
             entropy,
@@ -497,11 +519,7 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(id);
         }
         let is_file = fact.original().encrypted.header.context.kind == ResourceKind::File;
-        let result = self.persist_event(
-            SessionEvent::Admit(fact.original().clone()),
-            writes,
-            entropy,
-        );
+        let result = self.persist_event(SessionEvent::Admit(fact.original_arc()), writes, entropy);
         if is_file {
             self.protection_changes.changed_all();
         }
@@ -567,7 +585,7 @@ impl<R: Repository> ResourceSession<R> {
                 any_file = true;
             }
             admitted_ids.push(id);
-            originals.push(fact.original().clone());
+            originals.push(fact.original_arc());
         }
         let result = self.persist_event(
             SessionEvent::CommitBundle {

@@ -58,6 +58,7 @@ mod opening;
 pub use opening::{SqliteOpenFailure, SqliteOpenReservation};
 
 const APPLICATION_ID: u32 = 0x4e534c54;
+const PRUNABLE_ROWID_BASE: i64 = -(1_i64 << 62);
 
 /// A physical namespace observed under its single writer, not permission to
 /// provision a key, initialize an encrypted session or replace missing data.
@@ -314,7 +315,7 @@ impl SqliteRepository {
                  PRAGMA checkpoint_fullfsync=ON;
                  PRAGMA temp_store=MEMORY;
                  PRAGMA trusted_schema=OFF;
-                 PRAGMA cache_size=-32768;",
+                 PRAGMA cache_size=-8192;",
             )
             .map_err(map_error)?;
         let _ = connection.execute_batch("PRAGMA mmap_size = 268435456;");
@@ -451,6 +452,31 @@ impl Repository for SqliteRepository {
         }
         result
     }
+
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        if self.recovery_required {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let result = self.prune_keys(keys);
+        if result.is_err() {
+            #[cfg(unix)]
+            {
+                self.synced_wal_id = None;
+            }
+        }
+        if matches!(
+            result,
+            Err(RepositoryError::Unavailable
+                | RepositoryError::OutcomeUnknown
+                | RepositoryError::Corrupt)
+        ) {
+            self.recovery_required = true;
+        }
+        result
+    }
 }
 
 impl SqliteRepository {
@@ -485,26 +511,131 @@ impl SqliteRepository {
                 }
             }
         }
+        let mut next_durable_rowid = if transaction
+            .writes
+            .iter()
+            .any(|write| write.expected.is_none() && !write.prunable)
         {
-            let mut upsert = pending
-                .prepare(
-                    "INSERT INTO records (key, revision, value) VALUES (?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET revision = excluded.revision, value = excluded.value",
+            let max_rowid: i64 = pending
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid), 0) FROM records WHERE rowid > 0",
+                    [],
+                    |row| row.get(0),
                 )
                 .map_err(map_error)?;
+            Some(max_rowid)
+        } else {
+            None
+        };
+        let mut next_prunable_rowid = if transaction
+            .writes
+            .iter()
+            .any(|write| write.expected.is_none() && write.prunable)
+        {
+            let max_rowid: i64 = pending
+                .query_row(
+                    "SELECT COALESCE(MAX(rowid), ?1) FROM records WHERE rowid < 0",
+                    [PRUNABLE_ROWID_BASE],
+                    |row| row.get(0),
+                )
+                .map_err(map_error)?;
+            Some(max_rowid)
+        } else {
+            None
+        };
+        {
+            let mut insert = pending
+                .prepare(
+                    "INSERT INTO records (rowid, key, revision, value) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(map_error)?;
+            let mut update = pending
+                .prepare("UPDATE records SET revision = ?2, value = ?3 WHERE key = ?1")
+                .map_err(map_error)?;
             for write in &transaction.writes {
-                upsert
-                    .execute(params![
-                        write.key.as_bytes().as_slice(),
-                        write.revision()?.get().to_be_bytes().as_slice(),
-                        write.value.to_canonical_bytes()
-                    ])
+                let revision_bytes = write.revision()?.get().to_be_bytes();
+                let value_bytes = write.value.to_canonical_bytes();
+                if write.expected.is_none() {
+                    let rowid = if write.prunable {
+                        let next = next_prunable_rowid
+                            .as_mut()
+                            .ok_or(RepositoryError::Unavailable)?;
+                        *next = next
+                            .checked_add(1)
+                            .filter(|&r| r < 0)
+                            .ok_or(RepositoryError::CounterExhausted)?;
+                        *next
+                    } else {
+                        let next = next_durable_rowid
+                            .as_mut()
+                            .ok_or(RepositoryError::Unavailable)?;
+                        *next = next
+                            .checked_add(1)
+                            .ok_or(RepositoryError::CounterExhausted)?;
+                        *next
+                    };
+                    insert
+                        .execute(params![
+                            rowid,
+                            write.key.as_bytes().as_slice(),
+                            revision_bytes.as_slice(),
+                            value_bytes,
+                        ])
+                        .map_err(map_error)?;
+                } else {
+                    let updated = update
+                        .execute(params![
+                            write.key.as_bytes().as_slice(),
+                            revision_bytes.as_slice(),
+                            value_bytes,
+                        ])
+                        .map_err(map_error)?;
+                    if updated != 1 {
+                        return Err(RepositoryError::Corrupt);
+                    }
+                }
+            }
+        }
+        pending
+            .commit()
+            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        self.sync_wal_directory()?;
+        self.check_physical_file()
+    }
+
+    fn prune_keys(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        self.check_physical_file()?;
+        let pending = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_error)?;
+        {
+            let mut delete = pending
+                .prepare("DELETE FROM records WHERE key = ?1")
+                .map_err(map_error)?;
+            for key in keys {
+                delete
+                    .execute([key.as_bytes().as_slice()])
                     .map_err(map_error)?;
             }
         }
         pending
             .commit()
             .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        if let Ok(mut stmt) = self.connection.prepare("PRAGMA incremental_vacuum")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while matches!(rows.next(), Ok(Some(_))) {}
+        }
+        let _ = self
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, u32>(0)
+            });
+        #[cfg(unix)]
+        {
+            self.synced_wal_id = None;
+        }
         self.sync_wal_directory()?;
         self.check_physical_file()
     }
@@ -746,6 +877,7 @@ mod tests {
                 key: LocalRecordId::from_bytes([0x11; 32]),
                 expected,
                 value: record(byte),
+                prunable: false,
             }],
         }
     }
@@ -892,11 +1024,13 @@ mod tests {
                     key: k1,
                     expected: None,
                     value: record(11),
+                    prunable: false,
                 },
                 RecordWrite {
                     key: k2,
                     expected: None,
                     value: record(22),
+                    prunable: false,
                 },
             ],
         };
@@ -908,6 +1042,7 @@ mod tests {
                     key: k2,
                     expected: Some(RecordRevision::FIRST),
                     value: record(23),
+                    prunable: false,
                 }],
             })
             .unwrap();
@@ -932,6 +1067,178 @@ mod tests {
         assert_eq!(
             repository.read_fingerprints(&[k1]),
             Err(RepositoryError::OutcomeUnknown)
+        );
+        assert_eq!(
+            repository.prune_obsolete(&[k1]),
+            Err(RepositoryError::OutcomeUnknown)
+        );
+    }
+
+    #[test]
+    fn prune_obsolete_deletes_records_reclaims_space_and_persists_across_reopen() {
+        let scratch = Scratch::new();
+        let mut repository = SqliteRepository::create(&scratch.0).unwrap();
+
+        let make_key = |tag: u8, idx: u16| {
+            let mut bytes = [0_u8; 32];
+            bytes[..2].copy_from_slice(&idx.to_le_bytes());
+            bytes[31] = tag;
+            LocalRecordId::from_bytes(bytes)
+        };
+        let prunable_keys: Vec<LocalRecordId> = (0..200_u16).map(|i| make_key(0x10, i)).collect();
+        let durable_keys: Vec<LocalRecordId> = (0..200_u16).map(|i| make_key(0x20, i)).collect();
+        let large_key = LocalRecordId::from_bytes([0x99; 32]);
+
+        repository
+            .commit(&RepositoryTransaction {
+                require_empty: false,
+                writes: vec![RecordWrite {
+                    key: large_key,
+                    expected: None,
+                    value: EncryptedLocalRecordV1 {
+                        nonce: ObjectNonce::from_bytes([0x55; 24]),
+                        ciphertext: vec![0x5a; 200 * 1024],
+                    },
+                    prunable: false,
+                }],
+            })
+            .unwrap();
+
+        // Interleave prunable and durable inserts in alternating commits.
+        for i in 0..200_u16 {
+            repository
+                .commit(&RepositoryTransaction {
+                    require_empty: false,
+                    writes: vec![RecordWrite {
+                        key: prunable_keys[usize::from(i)],
+                        expected: None,
+                        value: EncryptedLocalRecordV1 {
+                            nonce: ObjectNonce::from_bytes([i as u8; 24]),
+                            ciphertext: vec![(i as u8).wrapping_add(1); 1536],
+                        },
+                        prunable: true,
+                    }],
+                })
+                .unwrap();
+            repository
+                .commit(&RepositoryTransaction {
+                    require_empty: false,
+                    writes: vec![RecordWrite {
+                        key: durable_keys[usize::from(i)],
+                        expected: None,
+                        value: EncryptedLocalRecordV1 {
+                            nonce: ObjectNonce::from_bytes([(i as u8).wrapping_add(3); 24]),
+                            ciphertext: vec![(i as u8).wrapping_add(7); 1536],
+                        },
+                        prunable: false,
+                    }],
+                })
+                .unwrap();
+        }
+
+        // Overwrite the large durable blob so old overflow pages enter the freelist.
+        repository
+            .commit(&RepositoryTransaction {
+                require_empty: false,
+                writes: vec![RecordWrite {
+                    key: large_key,
+                    expected: Some(RecordRevision::FIRST),
+                    value: EncryptedLocalRecordV1 {
+                        nonce: ObjectNonce::from_bytes([0x66; 24]),
+                        ciphertext: vec![0x6b; 240 * 1024],
+                    },
+                    prunable: false,
+                }],
+            })
+            .unwrap();
+
+        let _ = repository
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, u32>(0)
+            });
+        let wal_bytes = std::fs::metadata(suffixed(&scratch.0, "-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_bytes, 0);
+
+        let total_disk = |db: &Path| -> u64 {
+            let main = std::fs::metadata(db).map(|m| m.len()).unwrap_or(0);
+            let wal = std::fs::metadata(suffixed(db, "-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            main + wal
+        };
+        let before_bytes = total_disk(&scratch.0);
+        assert!(
+            repository
+                .read_fingerprints(&prunable_keys)
+                .unwrap()
+                .iter()
+                .all(Option::is_some)
+        );
+        let pre_durable_fps = repository.read_fingerprints(&durable_keys).unwrap();
+        assert!(pre_durable_fps.iter().all(Option::is_some));
+        let pre_large_fp = repository.read_fingerprints(&[large_key]).unwrap();
+        assert_eq!(
+            repository
+                .read(large_key)
+                .unwrap()
+                .unwrap()
+                .value
+                .ciphertext
+                .len(),
+            240 * 1024
+        );
+
+        repository.prune_obsolete(&prunable_keys).unwrap();
+        let freelist: u32 = repository
+            .connection
+            .pragma_query_value(None, "freelist_count", |row| row.get(0))
+            .unwrap();
+        assert_eq!(freelist, 0);
+        let after_bytes = total_disk(&scratch.0);
+        assert!(
+            after_bytes + 200_000 < before_bytes,
+            "expected sqlite disk size to shrink by >200 KB after pruning: before={before_bytes} after={after_bytes}"
+        );
+
+        assert!(
+            repository
+                .read_fingerprints(&prunable_keys)
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(
+            repository.read_fingerprints(&durable_keys).unwrap(),
+            pre_durable_fps
+        );
+        assert_eq!(
+            repository.read_fingerprints(&[large_key]).unwrap(),
+            pre_large_fp
+        );
+
+        drop(repository);
+        let reopened = SqliteRepository::open(&scratch.0).unwrap();
+        assert!(
+            reopened
+                .read_fingerprints(&prunable_keys)
+                .unwrap()
+                .iter()
+                .all(Option::is_none)
+        );
+        assert_eq!(
+            reopened.read_fingerprints(&durable_keys).unwrap(),
+            pre_durable_fps
+        );
+        assert_eq!(
+            reopened.read_fingerprints(&[large_key]).unwrap(),
+            pre_large_fp
+        );
+        assert_eq!(
+            reopened.read(large_key).unwrap().unwrap().value.ciphertext,
+            vec![0x6b; 240 * 1024]
         );
     }
 }

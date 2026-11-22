@@ -308,9 +308,8 @@ impl FileObjectRepository {
         if objects.is_empty() {
             return Ok(Vec::new());
         }
-        if objects.len() == 1 {
-            return self.publish_inner(objects[0]).map(|id| vec![id]);
-        }
+
+        const STAGE_SYNC_WINDOW: usize = 64;
 
         struct StagedObject<'a> {
             id: ObjectId,
@@ -340,7 +339,7 @@ impl FileObjectRepository {
         }
 
         let mut any_existing = false;
-        let mut newly_staged = Vec::new();
+        let mut to_stage = Vec::with_capacity(deduped.len());
         for (id, object, bytes) in deduped {
             let target = self.object_path(id);
             if let Some(existing) = self.read(id)? {
@@ -351,19 +350,34 @@ impl FileObjectRepository {
                     .sync_all()
                     .map_err(|_| RepositoryError::OutcomeUnknown)?;
                 any_existing = true;
-                continue;
+            } else {
+                to_stage.push((id, object, bytes, target));
             }
-            let (staged, mut file) = self.stage(id)?;
-            file.write_all(&bytes)
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            file.sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            newly_staged.push(StagedObject {
-                id,
-                object,
-                staged,
-                target,
-            });
+        }
+
+        let mut newly_staged = Vec::with_capacity(to_stage.len());
+        let mut pending = to_stage.into_iter().peekable();
+        while pending.peek().is_some() {
+            let mut open_files = Vec::with_capacity(STAGE_SYNC_WINDOW);
+            for _ in 0..STAGE_SYNC_WINDOW {
+                let Some((id, object, bytes, target)) = pending.next() else {
+                    break;
+                };
+                let (staged, mut file) = self.stage(id)?;
+                file.write_all(&bytes)
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                open_files.push(file);
+                newly_staged.push(StagedObject {
+                    id,
+                    object,
+                    staged,
+                    target,
+                });
+            }
+            for file in open_files {
+                file.sync_all()
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            }
         }
 
         if newly_staged.is_empty() {
@@ -375,9 +389,58 @@ impl FileObjectRepository {
             return Ok(ids);
         }
 
-        #[cfg(target_os = "linux")]
-        {
-            for entry in &newly_staged {
+        for entry in &newly_staged {
+            #[cfg(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "android",
+                target_os = "redox"
+            ))]
+            {
+                let from_name = entry
+                    .staged
+                    .file_name()
+                    .ok_or(RepositoryError::Unavailable)?;
+                let to_name = entry
+                    .target
+                    .file_name()
+                    .ok_or(RepositoryError::Unavailable)?;
+                match rustix::fs::renameat_with(
+                    &self.staging,
+                    from_name,
+                    &self.objects,
+                    to_name,
+                    rustix::fs::RenameFlags::NOREPLACE,
+                ) {
+                    Ok(()) => {}
+                    Err(rustix::io::Errno::EXIST) => {
+                        self.verify_existing_and_sync(entry.id, &entry.target, entry.object)?;
+                        let _ = std::fs::remove_file(&entry.staged);
+                    }
+                    Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
+                        match std::fs::hard_link(&entry.staged, &entry.target) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                self.verify_existing_and_sync(
+                                    entry.id,
+                                    &entry.target,
+                                    entry.object,
+                                )?;
+                            }
+                            Err(_) => return Err(RepositoryError::OutcomeUnknown),
+                        }
+                        let _ = std::fs::remove_file(&entry.staged);
+                    }
+                    Err(_) => return Err(RepositoryError::OutcomeUnknown),
+                }
+            }
+            #[cfg(not(any(
+                target_os = "linux",
+                target_vendor = "apple",
+                target_os = "android",
+                target_os = "redox"
+            )))]
+            {
                 match std::fs::hard_link(&entry.staged, &entry.target) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -385,75 +448,12 @@ impl FileObjectRepository {
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
+                let _ = std::fs::remove_file(&entry.staged);
             }
-            self.objects
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            for entry in &newly_staged {
-                std::fs::remove_file(&entry.staged).map_err(|_| RepositoryError::OutcomeUnknown)?;
-            }
-            self.staging
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            for entry in &newly_staged {
-                #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
-                {
-                    let from_name = entry
-                        .staged
-                        .file_name()
-                        .ok_or(RepositoryError::Unavailable)?;
-                    let to_name = entry
-                        .target
-                        .file_name()
-                        .ok_or(RepositoryError::Unavailable)?;
-                    match rustix::fs::renameat_with(
-                        &self.staging,
-                        from_name,
-                        &self.objects,
-                        to_name,
-                        rustix::fs::RenameFlags::NOREPLACE,
-                    ) {
-                        Ok(()) => {}
-                        Err(rustix::io::Errno::EXIST) => {
-                            if self.read(entry.id)?.as_ref() != Some(entry.object) {
-                                return Err(RepositoryError::Corrupt);
-                            }
-                            let _ = std::fs::remove_file(&entry.staged);
-                        }
-                        Err(_) => return Err(RepositoryError::OutcomeUnknown),
-                    }
-                }
-                #[cfg(not(any(
-                    target_os = "linux",
-                    target_vendor = "apple",
-                    target_os = "android",
-                    target_os = "redox"
-                )))]
-                {
-                    match std::fs::hard_link(&entry.staged, &entry.target) {
-                        Ok(()) => {
-                            let _ = std::fs::remove_file(&entry.staged);
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if self.read(entry.id)?.as_ref() != Some(entry.object) {
-                                return Err(RepositoryError::Corrupt);
-                            }
-                            let _ = std::fs::remove_file(&entry.staged);
-                        }
-                        Err(_) => return Err(RepositoryError::OutcomeUnknown),
-                    }
-                }
-            }
-            self.objects
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            self.staging
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-        }
+        self.objects
+            .sync_all()
+            .map_err(|_| RepositoryError::OutcomeUnknown)?;
 
         Ok(ids)
     }

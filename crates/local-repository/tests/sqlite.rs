@@ -56,6 +56,7 @@ fn transaction(expected: Option<RecordRevision>) -> RepositoryTransaction {
                 key: LocalRecordId::from_bytes([byte; 32]),
                 expected,
                 value: value(byte),
+                prunable: false,
             })
             .into(),
     }

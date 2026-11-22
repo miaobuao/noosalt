@@ -10,7 +10,7 @@ mod history;
 mod linear;
 mod proposal;
 
-pub(crate) use basis::ResourceHistoryBasis;
+pub(crate) use basis::{ResourceHistoryBasis, SettledEpoch};
 pub use content::FileContentRef;
 pub use directory::{DirectoryChange, DirectoryEntry, DirectoryView, SpaceHeader};
 pub use fact::{

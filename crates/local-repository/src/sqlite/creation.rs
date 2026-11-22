@@ -154,6 +154,7 @@ impl SqliteCreateReservation {
         connection
             .execute_batch(
                 "PRAGMA journal_mode=DELETE;
+                 PRAGMA auto_vacuum=INCREMENTAL;
                  PRAGMA synchronous=FULL;
                  PRAGMA fullfsync=ON;
                  PRAGMA temp_store=MEMORY;
@@ -178,7 +179,7 @@ impl SqliteCreateReservation {
                      key BLOB PRIMARY KEY NOT NULL CHECK(length(key) = 32),
                      revision BLOB NOT NULL CHECK(length(revision) = 8),
                      value BLOB NOT NULL
-                 ) STRICT, WITHOUT ROWID;
+                 ) STRICT;
                  PRAGMA user_version=1;",
             )
             .map_err(map_error)?;

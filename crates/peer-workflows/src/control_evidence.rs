@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_types::control::ControlScope;
 use protocol_types::{AccessDomainId, DomainControlId, ObjectId, UserControlId};
@@ -102,5 +102,13 @@ impl ControlEvidenceIndex {
 
     pub fn matches(key: ControlEvidenceKey, transition: &ControlTransition) -> bool {
         transition_key(transition) == Some(key)
+    }
+
+    pub fn retained_sequences(&self) -> BTreeSet<u64> {
+        self.originals
+            .values()
+            .chain(self.seals.values())
+            .map(|location| location.sequence)
+            .collect()
     }
 }

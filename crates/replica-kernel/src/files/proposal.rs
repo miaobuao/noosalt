@@ -1,11 +1,10 @@
-use protocol_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceRef, UserId};
+use protocol_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceKind, ResourceRef, UserId};
 
 use crate::RuleError;
 use crate::authority::Role;
 
 use super::{
-    FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceHistoryBasis,
-    ResourceMetadata,
+    FileVersion, OpenedResourceFact, ResourceHistory, ResourceHistoryBasis, ResourceMetadata,
 };
 
 /// A product service resolves user intent into explicit metadata. This proposal
@@ -52,9 +51,11 @@ impl ResourceHistory {
                 has_valid_write_grant,
             );
         }
-        let history = self.linear_history(proposal.target.resource, basis)?;
+        let eligible_genesis =
+            self.eligible_genesis(proposal.target.resource, ResourceKind::File, &basis)?;
         for parent in proposal.parents.as_slice() {
-            let previous = self.proposal_source(proposal.target, *parent, &history)?;
+            let previous =
+                self.proposal_source(proposal.target, *parent, eligible_genesis, &basis)?;
             if previous.body().profile != proposal.profile {
                 return Err(RuleError::InvalidResourceMetadata);
             }
@@ -71,7 +72,7 @@ impl ResourceHistory {
             has_valid_write_grant,
         )?;
         if let Some(id) = proposal.version.adopted_from {
-            let source = self.proposal_source(proposal.target, id, &history)?;
+            let source = self.proposal_source(proposal.target, id, eligible_genesis, &basis)?;
             let ResourceMetadata::File(version) = &source.body().metadata else {
                 unreachable!()
             };
@@ -88,7 +89,8 @@ impl ResourceHistory {
         &self,
         target: ResourceRef,
         id: FactId,
-        history: &LinearFileHistory,
+        eligible_genesis: Option<FactId>,
+        basis: &ResourceHistoryBasis<'_>,
     ) -> Result<&OpenedResourceFact, RuleError> {
         let fact = self.fact(id).ok_or(RuleError::MissingFact(id))?;
         if fact.body().domain != target.domain || fact.body().resource != target.resource {
@@ -97,9 +99,10 @@ impl ResourceHistory {
         if !matches!(fact.body().metadata, ResourceMetadata::File(_)) {
             return Err(RuleError::WrongResourceKind);
         }
-        if !history.versions().contains(&id) {
+        let Some(expected_genesis) = eligible_genesis else {
             return Err(RuleError::ClosedPhase);
-        }
+        };
+        self.qualify_under_genesis(id, expected_genesis, basis)?;
         Ok(fact)
     }
 }

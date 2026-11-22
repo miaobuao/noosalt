@@ -310,6 +310,20 @@ fn compact_snapshot_recovers_identical_state_with_bounded_tail_reads() {
 
     let frontier_after_snap = repo.records.borrow()[&frontier_record_key()].revision.get() - 1;
     assert!(frontier_after_snap >= 10);
+    let pruned_count = (1..=frontier_after_snap)
+        .filter(|seq| !repo.records.borrow().contains_key(&entry_record_key(*seq)))
+        .count();
+    assert!(
+        pruned_count >= 10,
+        "expected non-control pre-snapshot entries to be pruned, got {pruned_count}"
+    );
+    assert!(
+        !repo
+            .records
+            .borrow()
+            .contains_key(&entry_record_key(frontier_after_snap)),
+        "last pre-snapshot non-control SessionEntry {frontier_after_snap} must be pruned"
+    );
 
     // Append tail events AFTER the snapshot:
     // A) Publish the pre-snapshot ObjectWork (mutates its encrypted record rev 1 -> rev 2!).
@@ -800,5 +814,171 @@ fn commit_bundle_roundtrips_across_tail_and_compact_snapshot_reopen() {
     assert_eq!(
         reopened.list_file_history(target).unwrap().versions.len(),
         2
+    );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn deleting_compacted_snapshot_after_pruning_fails_closed() {
+    let alice = Actor::new(0x13);
+    let repo = TestRepository::default();
+    let (mut session, _manager) = setup_repository(repo.clone(), &[&alice], 0xc0);
+    let sealed_obj = seal_object(
+        DOMAIN,
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"prune-target-payload",
+        &mut Entropy(0xc0),
+    )
+    .unwrap();
+    session
+        .protect_objects(
+            ProtectionRoot {
+                id: RetentionRootId::from_bytes([0xc3; 32]),
+                reason: ProtectionReason::OfflineAvailability,
+                objects: CanonicalSet::new(vec![sealed_obj.object.id()]),
+            },
+            &mut Entropy(0xc1),
+        )
+        .unwrap();
+    let snap_seq = repo.records.borrow()[&frontier_record_key()].revision.get() - 1;
+    assert!(session.compact_snapshot(&mut Entropy(0xc2)).unwrap());
+    assert!(
+        !repo
+            .records
+            .borrow()
+            .contains_key(&entry_record_key(snap_seq)),
+        "pruned non-control entry {snap_seq} must be absent after compaction"
+    );
+    drop(session);
+    repo.records.borrow_mut().remove(&snapshot_record_key());
+    assert!(matches!(
+        ResourceSession::open(repo, STORE, store_key(), &mut Entropy(0xc3)),
+        Err(IntentError::InvalidSessionState)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn compact_snapshot_prunes_compacted_entries_and_reclaims_sqlite_space() {
+    use local_repository::SqliteRepository;
+
+    let scratch = durable::Scratch::new("snapshot-prune");
+    let db_path = scratch.0.join("store.sqlite");
+    let sqlite = SqliteRepository::create(&db_path).unwrap();
+    let alice = Actor::new(0x14);
+    let (mut session, _manager) = setup_repository(sqlite, &[&alice], 0xd0);
+    let mut objects_repo = support::objects::TestObjects::default();
+    let caller = alice.caller(session.kernel().unwrap());
+    let work_handle = session.kernel().unwrap().open_local_work(&caller).unwrap();
+    let target = ResourceRef {
+        domain: DOMAIN,
+        resource: RESOURCE,
+    };
+
+    let mut entropy = Entropy(0xd1);
+    for i in 0..200_u32 {
+        let mut id_bytes = [0_u8; 32];
+        id_bytes[..4].copy_from_slice(&i.to_be_bytes());
+        session
+            .stage_object_work(
+                &mut objects_repo,
+                &work_handle,
+                ObjectWorkId::from_bytes(id_bytes),
+                &ObjectWorkInput {
+                    target,
+                    base: None,
+                    kind: CipherKind::DataChunk,
+                    storage_children: CanonicalSet::new(vec![]),
+                    plaintext: &[i as u8; 1024],
+                },
+                &mut entropy,
+            )
+            .unwrap();
+    }
+
+    let sqlite_disk_bytes = |dir: &std::path::Path| -> u64 {
+        ["store.sqlite", "store.sqlite-wal"]
+            .into_iter()
+            .filter_map(|name| std::fs::metadata(dir.join(name)).ok().map(|m| m.len()))
+            .sum()
+    };
+    let wal_bytes = |dir: &std::path::Path| -> u64 {
+        std::fs::metadata(dir.join("store.sqlite-wal"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    drop(session);
+    assert_eq!(wal_bytes(&scratch.0), 0);
+    let before_compact_bytes = sqlite_disk_bytes(&scratch.0);
+
+    let mut session = ResourceSession::open(
+        SqliteRepository::open(&db_path).unwrap(),
+        STORE,
+        store_key(),
+        &mut entropy,
+    )
+    .unwrap();
+    assert!(session.compact_snapshot(&mut entropy).unwrap());
+    drop(session);
+    assert_eq!(wal_bytes(&scratch.0), 0);
+    let after_compact_bytes = sqlite_disk_bytes(&scratch.0);
+    assert!(
+        after_compact_bytes < before_compact_bytes,
+        "expected sqlite disk usage to shrink after compact+prune: before={before_compact_bytes} after={after_compact_bytes}"
+    );
+
+    // Add a post-compaction tail commit, drop, and reopen cleanly.
+    let mut session = ResourceSession::open(
+        SqliteRepository::open(&db_path).unwrap(),
+        STORE,
+        store_key(),
+        &mut entropy,
+    )
+    .unwrap();
+    let caller = alice.caller(session.kernel().unwrap());
+    let work_handle = session.kernel().unwrap().open_local_work(&caller).unwrap();
+    let mut tail_id_bytes = [0_u8; 32];
+    tail_id_bytes[..4].copy_from_slice(&999_u32.to_be_bytes());
+    let tail_id = ObjectWorkId::from_bytes(tail_id_bytes);
+    session
+        .stage_object_work(
+            &mut objects_repo,
+            &work_handle,
+            tail_id,
+            &ObjectWorkInput {
+                target,
+                base: None,
+                kind: CipherKind::DataChunk,
+                storage_children: CanonicalSet::new(vec![]),
+                plaintext: b"tail-work-payload",
+            },
+            &mut entropy,
+        )
+        .unwrap();
+    drop(session);
+
+    let sqlite = SqliteRepository::open(&db_path).unwrap();
+    let pruned_keys: Vec<_> = (5..=200_u64).map(entry_record_key).collect();
+    assert!(
+        sqlite
+            .read_fingerprints(&pruned_keys)
+            .unwrap()
+            .iter()
+            .all(Option::is_none)
+    );
+    let reopened = ResourceSession::open(sqlite, STORE, store_key(), &mut Entropy(0xe0)).unwrap();
+    let reopened_caller = alice.caller(reopened.kernel().unwrap());
+    let reopened_work = reopened
+        .kernel()
+        .unwrap()
+        .open_local_work(&reopened_caller)
+        .unwrap();
+    assert_eq!(
+        reopened
+            .object_work_status(&reopened_work, tail_id)
+            .unwrap()
+            .phase,
+        ObjectWorkPhase::Staged
     );
 }

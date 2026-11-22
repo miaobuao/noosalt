@@ -44,6 +44,9 @@ pub struct RecordWrite {
     /// None means the record must not exist, not an unconditional overwrite.
     pub expected: Option<RecordRevision>,
     pub value: EncryptedLocalRecordV1,
+    /// Storage-placement hint indicating the record is ephemeral (such as a
+    /// compacted journal entry) and expected to be deleted via `prune_obsolete`.
+    pub prunable: bool,
 }
 
 impl RecordWrite {
@@ -109,6 +112,14 @@ pub trait Repository {
     /// the platform's durable commit barrier, including namespace durability.
     /// Err must never be interpreted as proof that no commit happened.
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError>;
+
+    /// Best-effort deletion of obsolete records (such as compacted journal
+    /// entries) and optional space reclamation. Callers must only invoke this
+    /// after the superseding durable record has already committed.
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        let _ = keys;
+        Ok(())
+    }
 }
 
 /// A host-internal ciphertext port, never a peer's hash-download capability.

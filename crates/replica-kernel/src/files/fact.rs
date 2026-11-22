@@ -1,8 +1,8 @@
 use std::{fmt, sync::Arc};
 
 use protocol_crypto::{
-    DeviceSigner, EntropySource, PhaseSecret, open_signed_fact_metadata, seal_fact_metadata,
-    sign_fact_envelope, verify_fact_envelope,
+    AeadOpenedPlaintext, DeviceSigner, EntropySource, PhaseSecret, open_fact_metadata,
+    open_signed_fact_metadata, seal_fact_metadata, sign_fact_envelope, verify_fact_envelope,
 };
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::{
@@ -220,6 +220,9 @@ impl OpenedResourceFact {
     pub fn original(&self) -> &SignedResourceFact {
         &self.original
     }
+    pub fn original_arc(&self) -> Arc<SignedResourceFact> {
+        Arc::clone(&self.original)
+    }
     pub fn id(&self) -> FactId {
         self.id
     }
@@ -261,9 +264,40 @@ impl OpenedResourceFact {
         source: &PhaseSecretBinding,
         secret: &PhaseSecret,
     ) -> Result<Self, RuleError> {
+        Self::open_arc(Arc::new(original), source, secret)
+    }
+
+    pub fn open_arc(
+        original: Arc<SignedResourceFact>,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<Self, RuleError> {
         let context = &original.encrypted.header.context;
         Self::check_material(context, source, secret)?;
         let plaintext = open_signed_fact_metadata(secret, &original)?;
+        Self::decode_opened_fact(original, source, plaintext)
+    }
+
+    /// Reopen a resource fact loaded from an AEAD-authenticated (`K_store`)
+    /// local snapshot without redundantly re-verifying its Ed25519 signature.
+    /// MUST NEVER be called on uncompacted journal entries or network inputs.
+    pub fn open_from_authenticated_snapshot_arc(
+        original: Arc<SignedResourceFact>,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<Self, RuleError> {
+        let context = &original.encrypted.header.context;
+        Self::check_material(context, source, secret)?;
+        let plaintext = open_fact_metadata(secret, &original.encrypted)?;
+        Self::decode_opened_fact(original, source, plaintext)
+    }
+
+    fn decode_opened_fact(
+        original: Arc<SignedResourceFact>,
+        source: &PhaseSecretBinding,
+        plaintext: AeadOpenedPlaintext,
+    ) -> Result<Self, RuleError> {
+        let context = &original.encrypted.header.context;
         let mut decoder = Decoder::new(plaintext.as_bytes());
         let metadata = ResourceMetadata::decode(&mut decoder)
             .map_err(|_| RuleError::InvalidResourceMetadata)?;
@@ -295,7 +329,7 @@ impl OpenedResourceFact {
             id: original.id(),
             body,
             source: source.clone(),
-            original: Arc::new(original),
+            original,
         })
     }
 

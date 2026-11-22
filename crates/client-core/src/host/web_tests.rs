@@ -273,6 +273,7 @@ async fn init_preserves_an_installation_and_ciphertext_without_a_subject_hint() 
                 key: record_id,
                 expected: None,
                 value: record.clone(),
+                prunable: false,
             }],
         })
         .unwrap();

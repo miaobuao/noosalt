@@ -209,6 +209,7 @@ async fn web_repository_enforces_bootstrap_cas_and_detects_missing_idb() {
                 key,
                 expected: None,
                 value: val.clone(),
+                prunable: false,
             }],
         })
         .unwrap();
@@ -219,6 +220,7 @@ async fn web_repository_enforces_bootstrap_cas_and_detects_missing_idb() {
                     key,
                     expected: None,
                     value: val,
+                    prunable: false,
                 }],
             })
             .is_err()

@@ -90,8 +90,8 @@ impl WireValue for SessionCheckpoint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SessionEvent {
     Control(ControlTransition),
-    Admit(SignedResourceFact),
-    RetainHistory(SignedResourceFact),
+    Admit(Arc<SignedResourceFact>),
+    RetainHistory(Arc<SignedResourceFact>),
     Retention(RetentionTransition),
     StageObjectWork(WorkBinding),
     PublishObjectWork(WorkBinding),
@@ -100,7 +100,7 @@ pub(crate) enum SessionEvent {
     CachePhaseSecret(PhaseSecretObservation),
     CacheDomainIndex(DomainIndexObservation),
     CachePrivateKey(PrivateKeyBinding),
-    PrepareFileCandidate(SignedResourceFact),
+    PrepareFileCandidate(Arc<SignedResourceFact>),
     UserSetup(UserSetupEvent),
     PrepareDomainControl(Arc<PreparedDomainControl>),
     CacheHistoricalPhaseSecret(HistoricalPhaseSecretObservation),
@@ -121,7 +121,7 @@ pub(crate) enum SessionEvent {
     WriteResourceGrant(WriteResourceGrantEvent),
     CommitBundle {
         objects: Vec<ObjectDescriptor>,
-        admitted: Vec<SignedResourceFact>,
+        admitted: Vec<Arc<SignedResourceFact>>,
     },
 }
 
@@ -221,13 +221,14 @@ impl SessionEvent {
                 crate::facts::apply_control_cached(kernel, store, transition, phase_cache)?
             }
             Self::Admit(fact) => {
-                let opened = crate::facts::open_original_cached(kernel, store, fact, phase_cache)?;
+                let opened =
+                    crate::facts::open_original_arc_cached(kernel, store, fact, phase_cache)?;
                 kernel.replay_admission(&opened)?;
                 Self::protect_original(&opened, retention)?;
             }
             Self::Retention(transition) => transition.apply(retention)?,
             Self::RetainHistory(fact) => {
-                kernel.retain_history_candidate(&crate::facts::open_original_cached(
+                kernel.retain_history_candidate(&crate::facts::open_original_arc_cached(
                     kernel,
                     store,
                     fact,
@@ -285,7 +286,7 @@ impl SessionEvent {
                 kernel.check_private_key_observation(binding.subject, binding.key)?
             }
             Self::PrepareFileCandidate(fact) => kernel.replay_file_preparation(
-                &crate::facts::open_original_cached(kernel, store, fact, phase_cache)?,
+                &crate::facts::open_original_arc_cached(kernel, store, fact, phase_cache)?,
             )?,
             Self::UserSetup(event) => user_setup.apply(*event, kernel)?,
             Self::PrepareDomainControl(preparation) => {
@@ -338,7 +339,7 @@ impl SessionEvent {
                 }
                 for fact in admitted {
                     let opened =
-                        crate::facts::open_original_cached(kernel, store, fact, phase_cache)?;
+                        crate::facts::open_original_arc_cached(kernel, store, fact, phase_cache)?;
                     kernel.replay_admission(&opened)?;
                     Self::protect_original(&opened, retention)?;
                 }
@@ -482,8 +483,10 @@ impl WireValue for SessionEvent {
         decoder.array(2)?;
         match decoder.unsigned()? {
             0 => Ok(Self::Control(ControlTransition::decode(decoder)?)),
-            1 => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
-            2 => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
+            1 => Ok(Self::Admit(Arc::new(SignedResourceFact::decode(decoder)?))),
+            2 => Ok(Self::RetainHistory(Arc::new(SignedResourceFact::decode(
+                decoder,
+            )?))),
             3 => Ok(Self::Retention(RetentionTransition::decode(decoder)?)),
             4 => Ok(Self::StageObjectWork(WorkBinding::decode(decoder)?)),
             5 => Ok(Self::PublishObjectWork(WorkBinding::decode(decoder)?)),
@@ -496,9 +499,9 @@ impl WireValue for SessionEvent {
                 decoder,
             )?)),
             10 => Ok(Self::CachePrivateKey(PrivateKeyBinding::decode(decoder)?)),
-            11 => Ok(Self::PrepareFileCandidate(SignedResourceFact::decode(
-                decoder,
-            )?)),
+            11 => Ok(Self::PrepareFileCandidate(Arc::new(
+                SignedResourceFact::decode(decoder)?,
+            ))),
             12 => Ok(Self::UserSetup(UserSetupEvent::decode(decoder)?)),
             13 => Ok(Self::PrepareDomainControl(Arc::new(
                 PreparedDomainControl::decode(decoder)?,
@@ -544,7 +547,7 @@ impl WireValue for SessionEvent {
                 let adm_len = decoder.array_len()?;
                 let mut admitted = Vec::with_capacity(adm_len.min(64) as usize);
                 for _ in 0..adm_len {
-                    admitted.push(SignedResourceFact::decode(decoder)?);
+                    admitted.push(Arc::new(SignedResourceFact::decode(decoder)?));
                 }
                 if objects.is_empty() && admitted.is_empty() {
                     return Err(DecodeError::InvalidValue);

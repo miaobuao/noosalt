@@ -133,6 +133,7 @@ impl<R: Repository> SessionCreation<R> {
                 key,
                 expected: None,
                 value,
+                prunable: false,
             });
         }
         self.transaction.writes = writes;

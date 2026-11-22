@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::RecordRevision;
@@ -32,9 +33,9 @@ pub(crate) enum KernelReplayEntry {
         entry_id: ObjectId,
         transition: ControlTransition,
     },
-    Admit(SignedResourceFact),
-    RetainHistory(SignedResourceFact),
-    PrepareFileCandidate(SignedResourceFact),
+    Admit(Arc<SignedResourceFact>),
+    RetainHistory(Arc<SignedResourceFact>),
+    PrepareFileCandidate(Arc<SignedResourceFact>),
 }
 
 impl KernelReplayEntry {
@@ -50,13 +51,13 @@ impl KernelReplayEntry {
                 entry_id,
                 transition: transition.clone(),
             }),
-            SessionEvent::Admit(fact) => out.push(Self::Admit(fact.clone())),
-            SessionEvent::RetainHistory(fact) => out.push(Self::RetainHistory(fact.clone())),
+            SessionEvent::Admit(fact) => out.push(Self::Admit(Arc::clone(fact))),
+            SessionEvent::RetainHistory(fact) => out.push(Self::RetainHistory(Arc::clone(fact))),
             SessionEvent::PrepareFileCandidate(fact) => {
-                out.push(Self::PrepareFileCandidate(fact.clone()))
+                out.push(Self::PrepareFileCandidate(Arc::clone(fact)))
             }
             SessionEvent::CommitBundle { admitted, .. } => {
-                out.extend(admitted.iter().cloned().map(Self::Admit));
+                out.extend(admitted.iter().map(|fact| Self::Admit(Arc::clone(fact))));
             }
             _ => {}
         }
@@ -109,11 +110,13 @@ impl WireValue for KernelReplayEntry {
                     transition: ControlTransition::decode(decoder)?,
                 })
             }
-            (2, 1) => Ok(Self::Admit(SignedResourceFact::decode(decoder)?)),
-            (2, 2) => Ok(Self::RetainHistory(SignedResourceFact::decode(decoder)?)),
-            (2, 3) => Ok(Self::PrepareFileCandidate(SignedResourceFact::decode(
+            (2, 1) => Ok(Self::Admit(Arc::new(SignedResourceFact::decode(decoder)?))),
+            (2, 2) => Ok(Self::RetainHistory(Arc::new(SignedResourceFact::decode(
                 decoder,
-            )?)),
+            )?))),
+            (2, 3) => Ok(Self::PrepareFileCandidate(Arc::new(
+                SignedResourceFact::decode(decoder)?,
+            ))),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

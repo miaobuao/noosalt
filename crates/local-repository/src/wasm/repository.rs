@@ -2,9 +2,9 @@ use std::sync::{Arc, Mutex};
 
 use protocol_types::codec::WireValue;
 use protocol_types::local::{
-    LocalBootstrapCompletionV1, LocalBootstrapIntentV1, LocalInstallationV1,
+    LocalBootstrapCompletionV1, LocalBootstrapIntentV1, LocalInstallationV1, RecordRevision,
 };
-use protocol_types::{LocalBootstrapPlanId, LocalRecordId, LocalStoreId};
+use protocol_types::{LocalBootstrapPlanId, LocalRecordId, LocalStoreId, ObjectId};
 use replica_kernel::repository::{
     BootstrapSnapshot, InstallationDatabaseState, InstallationRepository, Repository,
     RepositoryError, RepositoryTransaction, StoredRecord,
@@ -438,6 +438,35 @@ impl Repository for WebInstallationRepository {
         }))
     }
 
+    fn read_fingerprints(
+        &self,
+        keys: &[LocalRecordId],
+    ) -> Result<Vec<Option<(RecordRevision, ObjectId)>>, RepositoryError> {
+        if !self.db_open {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| RepositoryError::Unavailable)?;
+        if guard.recovery_required {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let key_hex = hex::encode(key.as_bytes());
+            out.push(
+                guard.records.get(&key_hex).map(|(rev, val)| {
+                    (*rev, ObjectId::for_stored_object(&val.to_canonical_bytes()))
+                }),
+            );
+        }
+        Ok(out)
+    }
+
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
         transaction.validate()?;
         if !self.db_open {
@@ -475,6 +504,38 @@ impl Repository for WebInstallationRepository {
         }
         drop(guard);
         schedule_background_flush(&self.namespace);
+        Ok(())
+    }
+
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        if !self.db_open {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| RepositoryError::Unavailable)?;
+        if guard.recovery_required {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        let mut removed = false;
+        for key in keys {
+            let key_hex = hex::encode(key.as_bytes());
+            if guard.records.remove(&key_hex).is_some() {
+                removed = true;
+                guard.queue(WebMutation::Delete {
+                    store: STORE_RECORDS,
+                    key: key_hex,
+                });
+            }
+        }
+        drop(guard);
+        if removed {
+            schedule_background_flush(&self.namespace);
+        }
         Ok(())
     }
 }

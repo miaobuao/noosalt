@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use protocol_crypto::PhaseSecret;
 use protocol_types::fact::FactContextV1;
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
@@ -64,13 +66,36 @@ pub(crate) fn open_original(
     open_original_with_guard(kernel, store, original, &mut |_| Ok(()))
 }
 
-pub(crate) fn open_original_cached(
+pub(crate) fn open_original_arc_cached(
     kernel: &Kernel,
     store: &EncryptedStore<impl Repository>,
-    original: &SignedResourceFact,
+    original: &Arc<SignedResourceFact>,
     cache: &mut PhaseSecretCache,
 ) -> Result<OpenedResourceFact, IntentError> {
-    open_original_with_guard_inner(kernel, store, original, Some(cache), &mut |_| Ok(()))
+    open_original_with_guard_inner(
+        kernel,
+        store,
+        Arc::clone(original),
+        Some(cache),
+        true,
+        &mut |_| Ok(()),
+    )
+}
+
+pub(crate) fn open_original_from_snapshot_cached(
+    kernel: &Kernel,
+    store: &EncryptedStore<impl Repository>,
+    original: &Arc<SignedResourceFact>,
+    cache: &mut PhaseSecretCache,
+) -> Result<OpenedResourceFact, IntentError> {
+    open_original_with_guard_inner(
+        kernel,
+        store,
+        Arc::clone(original),
+        Some(cache),
+        false,
+        &mut |_| Ok(()),
+    )
 }
 
 pub(crate) fn open_original_with_guard(
@@ -79,32 +104,40 @@ pub(crate) fn open_original_with_guard(
     original: &SignedResourceFact,
     guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
 ) -> Result<OpenedResourceFact, IntentError> {
-    open_original_with_guard_inner(kernel, store, original, None, guard)
+    open_original_with_guard_inner(kernel, store, Arc::new(original.clone()), None, true, guard)
 }
 
 fn open_original_with_guard_inner(
     kernel: &Kernel,
     store: &EncryptedStore<impl Repository>,
-    original: &SignedResourceFact,
+    original: Arc<SignedResourceFact>,
     cache: Option<&mut PhaseSecretCache>,
+    verify_signature: bool,
     guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
 ) -> Result<OpenedResourceFact, IntentError> {
     guard(kernel)?;
     let context = &original.encrypted.header.context;
     let evidence = kernel.historical_fact_evidence(context)?;
     let source = evidence.source();
+    let open_fact = |secret: &PhaseSecret| {
+        if verify_signature {
+            OpenedResourceFact::open_arc(original, source, secret)
+        } else {
+            OpenedResourceFact::open_from_authenticated_snapshot_arc(original, source, secret)
+        }
+    };
     match cache {
         Some(cache) => {
             let secret = cache.get_or_load(store, source, &mut || guard(kernel))?;
             guard(kernel)?;
-            Ok(OpenedResourceFact::open(original.clone(), source, secret)?)
+            Ok(open_fact(secret)?)
         }
         None => {
             let secret = StoredPhaseSecret::load_with_guard(store, source, &mut || guard(kernel))?
                 .ok_or(IntentError::UnknownPhaseSecret)?
                 .secret;
             guard(kernel)?;
-            Ok(OpenedResourceFact::open(original.clone(), source, &secret)?)
+            Ok(open_fact(&secret)?)
         }
     }
 }
@@ -150,8 +183,9 @@ fn apply_control_with_guard_inner(
                 let opened = open_original_with_guard_inner(
                     kernel,
                     store,
-                    original,
+                    Arc::new(original.clone()),
                     cache.as_deref_mut(),
+                    true,
                     guard,
                 )?;
                 guard(kernel)?;

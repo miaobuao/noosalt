@@ -107,6 +107,7 @@ fn write_one(repository: &mut SqliteRepository) -> EncryptedLocalRecordV1 {
                 key: RECORD,
                 expected: None,
                 value: value.clone(),
+                prunable: false,
             }],
         })
         .unwrap();

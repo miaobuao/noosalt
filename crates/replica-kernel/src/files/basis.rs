@@ -13,6 +13,13 @@ use super::ValidatedResourcePath;
 static EMPTY_GROUPS: LazyLock<PersistentMap<GroupId, DomainGroupState>> =
     LazyLock::new(PersistentMap::new);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SettledEpoch {
+    pub control: DomainControlId,
+    pub authority_generation: u64,
+    pub identities_epoch: u64,
+}
+
 /// One eligibility rule for settled and per-call verified resource history.
 /// The public SealBasis still represents completed controls only. The kernel
 /// supplies current author lookup; Files never owns or rebuilds identities.
@@ -24,6 +31,7 @@ pub(crate) struct ResourceHistoryBasis<'a> {
     groups: &'a PersistentMap<GroupId, DomainGroupState>,
     anchor: SealBasis<'a>,
     path: Option<&'a ValidatedResourcePath>,
+    pub(super) settled_epoch: Option<SettledEpoch>,
     current_author: &'a dyn Fn(Subject) -> bool,
 }
 
@@ -40,6 +48,25 @@ impl<'a> ResourceHistoryBasis<'a> {
             groups: anchor.groups,
             anchor,
             path: None,
+            settled_epoch: None,
+            current_author,
+        }
+    }
+
+    pub(crate) fn settled_with_epoch(
+        anchor: SealBasis<'a>,
+        epoch: SettledEpoch,
+        current_author: &'a dyn Fn(Subject) -> bool,
+    ) -> Self {
+        Self {
+            domain: anchor.domain,
+            resource: anchor.resource,
+            phase: anchor.phase,
+            policies: anchor.policies,
+            groups: anchor.groups,
+            anchor,
+            path: None,
+            settled_epoch: Some(epoch),
             current_author,
         }
     }
@@ -66,6 +93,7 @@ impl<'a> ResourceHistoryBasis<'a> {
             groups: &EMPTY_GROUPS,
             anchor,
             path: Some(path),
+            settled_epoch: None,
             current_author,
         })
     }

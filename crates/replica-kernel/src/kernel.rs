@@ -107,6 +107,7 @@ pub struct Kernel {
     work: BTreeMap<FactId, OpenedResourceFact>,
     instance: [u8; 32],
     lock_generation: u64,
+    identities_epoch: u64,
     locked: bool,
     lifetime: Lifetime,
     user_bootstrap: Lifetime,
@@ -130,6 +131,7 @@ impl Kernel {
             work: BTreeMap::new(),
             instance,
             lock_generation: 0,
+            identities_epoch: 0,
             locked: false,
             lifetime: Lifetime::default(),
             user_bootstrap: Lifetime::default(),
@@ -143,6 +145,7 @@ impl Kernel {
         }
         let user = identity.user();
         self.identities.insert(user, identity);
+        self.identities_epoch = next(self.identities_epoch)?;
         self.invalidate_control_checkpoint_digest();
         self.refresh_endpoint_index(user);
         self.user_bootstrap = Lifetime::default();
@@ -328,6 +331,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.observe(record)?;
         if previous != identity.generation() {
+            self.identities_epoch = next(self.identities_epoch)?;
             self.invalidate_control_checkpoint_digest();
             self.refresh_endpoint_index(user);
             self.scope_dependencies.invalidate(user);
@@ -344,6 +348,7 @@ impl Kernel {
         let previous = identity.generation();
         let id = identity.recover(recovery)?;
         if previous != identity.generation() {
+            self.identities_epoch = next(self.identities_epoch)?;
             self.invalidate_control_checkpoint_digest();
             self.refresh_endpoint_index(recovery.user);
             self.scope_dependencies.invalidate(recovery.user);
@@ -707,12 +712,10 @@ impl Kernel {
             has_live_write_grant,
         )?;
         let current_author = |subject| self.current_subject(subject).is_ok();
+        let control = authority.current_control()?;
         self.files.validate_current_ancestry(
             fact,
-            ResourceHistoryBasis::settled(
-                authority.seal_basis(authority.current_control()?, fact.body().resource)?,
-                &current_author,
-            ),
+            self.settled_basis(authority, control, fact.body().resource, &current_author)?,
         )?;
         Ok(validated)
     }
@@ -722,7 +725,12 @@ impl Kernel {
     /// capability and is not an unknown-history network import shortcut.
     pub fn replay_admission(&mut self, fact: &OpenedResourceFact) -> Result<FactId, RuleError> {
         let validated = self.validate_current_admission(fact)?;
+        let body = fact.body();
+        let authority = self.authority(body.domain)?;
+        let epoch = self.settled_epoch(authority, authority.current_control()?);
         self.files.retain(validated);
+        self.files
+            .mark_ancestry_verified(body.domain, body.resource, epoch, fact.id());
         Ok(fact.id())
     }
 
@@ -766,8 +774,40 @@ impl Kernel {
     pub fn commit_admission(&mut self, prepared: PreparedAdmission) -> Result<FactId, RuleError> {
         self.check_prepared_admission(&prepared)?;
         let id = prepared.fact().id();
+        let domain = prepared.fact().body().domain;
+        let resource = prepared.fact().body().resource;
+        let authority = self.authority(domain)?;
+        let epoch = self.settled_epoch(authority, authority.current_control()?);
         self.files.retain(prepared.validated);
+        self.files
+            .mark_ancestry_verified(domain, resource, epoch, id);
         Ok(id)
+    }
+
+    pub(super) fn settled_epoch(
+        &self,
+        authority: &Authority,
+        control: DomainControlId,
+    ) -> crate::files::SettledEpoch {
+        crate::files::SettledEpoch {
+            control,
+            authority_generation: authority.generation(),
+            identities_epoch: self.identities_epoch,
+        }
+    }
+
+    pub(super) fn settled_basis<'a>(
+        &self,
+        authority: &'a Authority,
+        control: DomainControlId,
+        resource: ResourceId,
+        current_author: &'a dyn Fn(Subject) -> bool,
+    ) -> Result<ResourceHistoryBasis<'a>, RuleError> {
+        Ok(ResourceHistoryBasis::settled_with_epoch(
+            authority.seal_basis(control, resource)?,
+            self.settled_epoch(authority, control),
+            current_author,
+        ))
     }
 
     pub fn check_write_resource_grant(

@@ -1,4 +1,5 @@
-use protocol_types::{LocalBootstrapPlanId, LocalRecordId, LocalStoreId};
+use protocol_types::local::RecordRevision;
+use protocol_types::{LocalBootstrapPlanId, LocalRecordId, LocalStoreId, ObjectId};
 use replica_kernel::repository::{
     BootstrapSnapshot, InstallationDatabaseState, InstallationRepository, Repository,
     RepositoryError, RepositoryTransaction, StoredRecord,
@@ -211,9 +212,26 @@ impl Repository for SqliteInstallationRepository {
         }
     }
 
+    fn read_fingerprints(
+        &self,
+        keys: &[LocalRecordId],
+    ) -> Result<Vec<Option<(RecordRevision, ObjectId)>>, RepositoryError> {
+        match self.state.as_ref().ok_or(RepositoryError::OutcomeUnknown)? {
+            State::Open(repository) => repository.read_fingerprints(keys),
+            _ => Err(RepositoryError::OutcomeUnknown),
+        }
+    }
+
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
         match self.state.as_mut().ok_or(RepositoryError::OutcomeUnknown)? {
             State::Open(repository) => repository.commit(transaction),
+            _ => Err(RepositoryError::OutcomeUnknown),
+        }
+    }
+
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        match self.state.as_mut().ok_or(RepositoryError::OutcomeUnknown)? {
+            State::Open(repository) => repository.prune_obsolete(keys),
             _ => Err(RepositoryError::OutcomeUnknown),
         }
     }

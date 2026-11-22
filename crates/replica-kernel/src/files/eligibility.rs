@@ -95,18 +95,39 @@ impl ResourceHistory {
                 basis,
             )?
             .ok_or(RuleError::ClosedPhase)?;
+        self.qualify_under_genesis(id, genesis, basis)
+    }
+
+    pub(super) fn qualify_under_genesis(
+        &self,
+        id: FactId,
+        genesis: FactId,
+        basis: &ResourceHistoryBasis<'_>,
+    ) -> Result<&OpenedResourceFact, RuleError> {
+        let candidate = self.facts.get(&id).ok_or(RuleError::MissingFact(id))?;
+        if candidate.fact.body().domain != basis.domain
+            || candidate.fact.body().resource != basis.resource
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if candidate.genesis != genesis {
+            return Err(RuleError::ClosedPhase);
+        }
+        if self.is_ancestry_cached(basis, &id) {
+            return Ok(&candidate.fact);
+        }
         let mut pending = vec![id];
         let mut visited = BTreeSet::new();
-        while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
+        while let Some(cur) = pending.pop() {
+            if !visited.insert(cur) || self.is_ancestry_cached(basis, &cur) {
                 continue;
             }
-            let candidate = self.facts.get(&id).ok_or(RuleError::MissingFact(id))?;
-            if candidate.genesis != genesis || !self.eligible(&id, basis) {
+            let current = self.facts.get(&cur).ok_or(RuleError::MissingFact(cur))?;
+            if current.genesis != genesis || !self.eligible(&cur, basis) {
                 return Err(RuleError::ClosedPhase);
             }
-            if !basis.is_verified(&id) {
-                pending.extend(candidate.fact.body().parents.as_slice());
+            if !basis.is_verified(&cur) {
+                pending.extend(current.fact.body().parents.as_slice());
             }
         }
         Ok(&candidate.fact)

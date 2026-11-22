@@ -19,6 +19,7 @@ use protocol_types::{
     UserId,
 };
 use replica_kernel::authority::DomainProposal;
+use replica_kernel::files::SignedResourceFact;
 use replica_kernel::objects::FileBodyClosureValidation;
 use replica_kernel::replication::{
     PublicReadResponse, ReplicaDomainControlResponse, ReplicaDomainSealResponse,
@@ -560,7 +561,13 @@ async fn pull_public_read_inner<
             _ => return Err(RuntimeError::Transport(TransportError::UnexpectedReply)),
         };
 
-        for &fid in fact_ids.as_slice() {
+        let mut pending: Vec<FactId> = fact_ids.as_slice().to_vec();
+        let mut seen = BTreeSet::new();
+        let mut fetched: BTreeMap<FactId, SignedResourceFact> = BTreeMap::new();
+        while let Some(fid) = pending.pop() {
+            if !seen.insert(fid) {
+                continue;
+            }
             let has_fact = inner
                 .with_committed_state(|state| {
                     Ok(state.session()?.kernel()?.has_resource_fact(
@@ -570,38 +577,109 @@ async fn pull_public_read_inner<
                     )?)
                 })
                 .await?;
-            if !has_fact {
-                let fact = match run_public_read_exchange(
-                    inner,
-                    client.exchange(&PublicReadRequest::ResourceFact { target, fact: fid }),
-                )
-                .await?
-                {
-                    PublicReadResponse::ResourceFact(fact) => *fact,
-                    PublicReadResponse::Unavailable => {
-                        return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
-                    }
-                    _ => return Err(RuntimeError::Transport(TransportError::UnexpectedReply)),
-                };
-                if fact.encrypted.header.context.domain != anchor.domain
-                    || fact.encrypted.header.context.resource != entry.resource
-                {
-                    return Err(RuntimeError::Transport(TransportError::UnexpectedReply));
-                }
-                inner
-                    .with_durable_transition(|state| {
-                        let RuntimeState { host, entropy, .. } = state;
-                        let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                        host.with_session_and_objects(|session, _, _| {
-                            session.retain_public_read_fact(&fact, entropy)?;
-                            Ok(())
-                        })?;
-                        Ok(())
-                    })
-                    .await??;
+            if has_fact {
+                continue;
             }
+            let fact = match run_public_read_exchange(
+                inner,
+                client.exchange(&PublicReadRequest::ResourceFact { target, fact: fid }),
+            )
+            .await?
+            {
+                PublicReadResponse::ResourceFact(fact) => *fact,
+                PublicReadResponse::Unavailable => {
+                    return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
+                }
+                _ => return Err(RuntimeError::Transport(TransportError::UnexpectedReply)),
+            };
+            let context = &fact.encrypted.header.context;
+            if fact.id() != fid
+                || context.domain != anchor.domain
+                || context.resource != entry.resource
+            {
+                return Err(RuntimeError::Transport(TransportError::UnexpectedReply));
+            }
+            for &parent in context.parents.as_slice() {
+                if !seen.contains(&parent) {
+                    pending.push(parent);
+                }
+            }
+            fetched.insert(fid, fact);
+        }
 
-            if entry.kind == ResourceKind::File {
+        let mut ordered_facts = Vec::with_capacity(fetched.len());
+        if !fetched.is_empty() {
+            let roots: Vec<FactId> = fetched.keys().copied().collect();
+            let mut visiting = BTreeSet::new();
+            let mut visited = BTreeSet::new();
+            let mut stack: Vec<(FactId, bool)> = Vec::new();
+
+            for root in roots {
+                if visited.contains(&root) {
+                    continue;
+                }
+                stack.push((root, false));
+                while let Some((fid, expanded)) = stack.pop() {
+                    if visited.contains(&fid) {
+                        continue;
+                    }
+                    if expanded {
+                        visiting.remove(&fid);
+                        visited.insert(fid);
+                        if let Some(fact) = fetched.remove(&fid) {
+                            ordered_facts.push(fact);
+                        }
+                        continue;
+                    }
+                    if !visiting.insert(fid) {
+                        return Err(RuntimeError::Transport(TransportError::UnexpectedReply));
+                    }
+                    stack.push((fid, true));
+                    if let Some(fact) = fetched.get(&fid) {
+                        for &parent in fact
+                            .encrypted
+                            .header
+                            .context
+                            .parents
+                            .as_slice()
+                            .iter()
+                            .rev()
+                        {
+                            if visited.contains(&parent) {
+                                continue;
+                            }
+                            if visiting.contains(&parent) {
+                                return Err(RuntimeError::Transport(
+                                    TransportError::UnexpectedReply,
+                                ));
+                            }
+                            if fetched.contains_key(&parent) {
+                                stack.push((parent, false));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !ordered_facts.is_empty() {
+            inner
+                .with_durable_transition(|state| {
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    host.with_session_and_objects(|session, _, _| {
+                        for fact in &ordered_facts {
+                            session.retain_public_read_fact(fact, entropy)?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(())
+                })
+                .await??;
+        }
+
+        if entry.kind == ResourceKind::File {
+            for &fid in fact_ids.as_slice() {
                 pull_public_read_file_body(inner, client, target, fid).await?;
             }
         }

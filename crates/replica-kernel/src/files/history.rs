@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_types::{
-    AccessDomainId, CanonicalSet, EntryId, FactId, ResourceId, ResourceRef, ResourceWritePolicy,
-    UserId,
+    AccessDomainId, CanonicalSet, DomainControlId, EntryId, FactId, ResourceId, ResourceRef,
+    ResourceWritePolicy, UserId,
 };
 
 use crate::RuleError;
@@ -10,7 +10,9 @@ use crate::authority::{Role, WriterAuthorization};
 use crate::lifetime::{Lifetime, Revision};
 
 use super::directory::EntryLineage;
-use super::{DirectoryChange, OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata};
+use super::{
+    DirectoryChange, OpenedResourceFact, ResourceHistoryBasis, ResourceMetadata, SettledEpoch,
+};
 
 mod seal;
 pub(crate) use seal::ValidatedResourcePath;
@@ -45,11 +47,25 @@ pub(super) struct DirectoryFastIndex {
 }
 
 #[derive(Default)]
+pub(super) struct LinearChainIndex {
+    pub linear_tip: Option<FactId>,
+    pub order: Vec<FactId>,
+    pub policies: BTreeSet<DomainControlId>,
+}
+
+pub(super) struct AncestryCache {
+    pub epoch: SettledEpoch,
+    pub verified: BTreeSet<FactId>,
+}
+
+#[derive(Default)]
 pub(crate) struct ResourceHistory {
     pub(super) facts: BTreeMap<FactId, ValidatedResourceFact>,
     pub(super) genesis: BTreeMap<(AccessDomainId, ResourceId), GenesisBindings>,
     pub(super) resources: BTreeMap<(AccessDomainId, ResourceId), BTreeSet<FactId>>,
     pub(super) dir_index: BTreeMap<(AccessDomainId, ResourceId), DirectoryFastIndex>,
+    pub(super) linear_index: BTreeMap<(AccessDomainId, ResourceId), LinearChainIndex>,
+    pub(super) ancestry_cache: BTreeMap<(AccessDomainId, ResourceId), AncestryCache>,
     space_roots: BTreeMap<AccessDomainId, ResourceId>,
     missing_bindings: MissingBindings,
     #[cfg(test)]
@@ -470,6 +486,36 @@ impl ResourceHistory {
                 }
             }
         }
+        {
+            let key = (body.domain, body.resource);
+            match self.linear_index.entry(key) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    if body.is_genesis() {
+                        slot.insert(LinearChainIndex {
+                            linear_tip: Some(id),
+                            order: vec![id],
+                            policies: BTreeSet::from([body.policy]),
+                        });
+                    } else {
+                        slot.insert(LinearChainIndex::default());
+                    }
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let idx = slot.get_mut();
+                    if body.parents.as_slice().len() == 1
+                        && idx.linear_tip == Some(body.parents.as_slice()[0])
+                    {
+                        idx.linear_tip = Some(id);
+                        idx.order.push(id);
+                        idx.policies.insert(body.policy);
+                    } else {
+                        idx.linear_tip = None;
+                        idx.order.clear();
+                        idx.policies.clear();
+                    }
+                }
+            }
+        }
         self.resources
             .entry((body.domain, body.resource))
             .or_default()
@@ -480,6 +526,39 @@ impl ResourceHistory {
         if let Some(target) = new_binding {
             self.missing_bindings.retained(target);
         }
+    }
+
+    pub(crate) fn mark_ancestry_verified(
+        &mut self,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        epoch: SettledEpoch,
+        id: FactId,
+    ) {
+        match self.ancestry_cache.entry((domain, resource)) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(AncestryCache {
+                    epoch,
+                    verified: BTreeSet::from([id]),
+                });
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                let entry = slot.get_mut();
+                if entry.epoch != epoch {
+                    entry.epoch = epoch;
+                    entry.verified.clear();
+                }
+                entry.verified.insert(id);
+            }
+        }
+    }
+
+    pub(super) fn is_ancestry_cached(&self, basis: &ResourceHistoryBasis<'_>, id: &FactId) -> bool {
+        basis.settled_epoch.is_some_and(|epoch| {
+            self.ancestry_cache
+                .get(&(basis.domain, basis.resource))
+                .is_some_and(|cache| cache.epoch == epoch && cache.verified.contains(id))
+        })
     }
 
     pub(crate) fn causal_past(
@@ -512,7 +591,8 @@ impl ResourceHistory {
         let mut pending = fact.body().parents.as_slice().to_vec();
         let mut visited = BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) || basis.is_verified(&id) {
+            if !visited.insert(id) || basis.is_verified(&id) || self.is_ancestry_cached(&basis, &id)
+            {
                 continue;
             }
             let previous = self.fact(id).ok_or(RuleError::MissingFact(id))?;

@@ -9,7 +9,7 @@ use protocol_types::{
 use super::{Caller, Generations, Kernel};
 use crate::authority::Authority;
 use crate::files::{
-    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistoryBasis,
+    DirectoryView, LinearFileHistory, OpenedResourceFact, ResourceHistoryBasis, SettledEpoch,
     ValidatedResourcePath,
 };
 use crate::lifetime::{Invalidated, Revision};
@@ -78,6 +78,7 @@ impl ReadHandle {
     fn basis<'a>(
         &'a self,
         authority: &'a Authority,
+        identities_epoch: u64,
         current_author: &'a dyn Fn(Subject) -> bool,
     ) -> Result<ResourceHistoryBasis<'a>, RuleError> {
         match &self.history {
@@ -85,8 +86,13 @@ impl ReadHandle {
                 if authority.current_control()? != *policy {
                     return Err(RuleError::StaleGeneration);
                 }
-                Ok(ResourceHistoryBasis::settled(
+                Ok(ResourceHistoryBasis::settled_with_epoch(
                     authority.seal_basis(*policy, self.qualification.resource)?,
+                    SettledEpoch {
+                        control: *policy,
+                        authority_generation: authority.generation(),
+                        identities_epoch,
+                    },
                     current_author,
                 ))
             }
@@ -186,9 +192,10 @@ impl Kernel {
     ) -> Result<&OpenedResourceFact, RuleError> {
         let authority = self.check_read_handle(handle)?;
         let current_author = |subject| self.current_subject(subject).is_ok();
-        let fact = self
-            .files
-            .qualify_resource_fact(id, &handle.basis(authority, &current_author)?)?;
+        let fact = self.files.qualify_resource_fact(
+            id,
+            &handle.basis(authority, self.identities_epoch, &current_author)?,
+        )?;
         authority.can_disclose_source(handle.qualification.caller.user, fact.body().policy)?;
         Ok(fact)
     }
@@ -208,6 +215,20 @@ impl Kernel {
     }
 
     pub fn directory_tips(&self, handle: &ReadHandle) -> Result<CanonicalSet<FactId>, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        if matches!(handle.history, ReadBasis::Settled(_)) {
+            let current_author = |subject| self.current_subject(subject).is_ok();
+            let basis = handle.basis(authority, self.identities_epoch, &current_author)?;
+            if let Some((tip, policies)) = self
+                .files
+                .linear_directory_tip(handle.qualification.resource, &basis)?
+            {
+                for &policy in policies {
+                    authority.can_disclose_source(handle.qualification.caller.user, policy)?;
+                }
+                return Ok(CanonicalSet::new(vec![tip]));
+            }
+        }
         let history = self.readable_history(handle, ResourceKind::Directory)?;
         self.directory_tips_from_history(&history)
     }
@@ -263,7 +284,7 @@ impl Kernel {
         let current_author = |subject| self.current_subject(subject).is_ok();
         let Some((genesis, _)) = self.files.eligible_genesis_kind(
             handle.qualification.resource,
-            &handle.basis(authority, &current_author)?,
+            &handle.basis(authority, self.identities_epoch, &current_author)?,
         )?
         else {
             return Ok(None);
@@ -309,7 +330,7 @@ impl Kernel {
         let history = self.files.ordered_history(
             handle.qualification.resource,
             kind,
-            handle.basis(authority, &current_author)?,
+            handle.basis(authority, self.identities_epoch, &current_author)?,
         )?;
         // Filtering an unreadable operation (including a removal) would
         // fabricate a different resource state. Every contributor must pass.

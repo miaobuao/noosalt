@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol_types::{FactId, ResourceId, ResourceKind};
+use protocol_types::{DomainControlId, FactId, ResourceId, ResourceKind};
 
 use super::{ResourceHistory, ResourceHistoryBasis};
 use crate::RuleError;
@@ -32,6 +32,7 @@ impl LinearFileHistory {
 }
 
 impl ResourceHistory {
+    #[cfg(test)]
     pub(crate) fn linear_history(
         &self,
         resource: ResourceId,
@@ -61,6 +62,14 @@ impl ResourceHistory {
         };
         if ids.len() == 1 {
             return Ok(vec![genesis]);
+        }
+        if let Some(idx) = self.linear_index.get(&(basis.domain, resource))
+            && let Some(tip) = idx.linear_tip
+            && idx.order.len() == ids.len()
+            && idx.order.first() == Some(&genesis)
+            && self.is_ancestry_cached(&basis, &tip)
+        {
+            return Ok(idx.order.clone());
         }
         let candidates: BTreeMap<_, _> = ids
             .iter()
@@ -99,5 +108,30 @@ impl ResourceHistory {
         // Its missing eligible predecessor keeps it and its descendants out;
         // retained history/work is left untouched for safe republication.
         Ok(versions)
+    }
+
+    pub(crate) fn linear_directory_tip(
+        &self,
+        resource: ResourceId,
+        basis: &ResourceHistoryBasis<'_>,
+    ) -> Result<Option<(FactId, &BTreeSet<DomainControlId>)>, RuleError> {
+        if resource != basis.resource {
+            return Err(RuleError::WrongScope);
+        }
+        let Some(ids) = self.resources.get(&(basis.domain, resource)) else {
+            return Ok(None);
+        };
+        let Some(genesis) = self.eligible_genesis(resource, ResourceKind::Directory, basis)? else {
+            return Ok(None);
+        };
+        if let Some(idx) = self.linear_index.get(&(basis.domain, resource))
+            && let Some(tip) = idx.linear_tip
+            && idx.order.len() == ids.len()
+            && idx.order.first() == Some(&genesis)
+            && self.is_ancestry_cached(basis, &tip)
+        {
+            return Ok(Some((tip, &idx.policies)));
+        }
+        Ok(None)
     }
 }

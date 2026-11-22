@@ -280,6 +280,7 @@ impl<R: Repository> EncryptedStore<R> {
                 ),
                 entropy,
             )?,
+            prunable: false,
         })
     }
 
@@ -348,6 +349,7 @@ impl<R: Repository> EncryptedStore<R> {
                 &plaintext,
                 entropy,
             )?,
+            prunable: false,
         })
     }
 
@@ -463,6 +465,27 @@ impl<R: Repository> EncryptedStore<R> {
                     invalidated: false,
                 });
             }
+        }
+        Ok(())
+    }
+
+    /// Delete obsolete keys already superseded by a durable snapshot, then drop
+    /// their stale observations from memory so `observed` stays bounded.
+    pub fn prune_obsolete_records(&mut self, keys: &[LocalRecordId]) -> Result<(), IntentError> {
+        self.check_ready()?;
+        if keys.is_empty() {
+            return Ok(());
+        }
+        if keys.contains(&STORE_CHECK) {
+            return Err(IntentError::InvalidSessionState);
+        }
+        if let Err(error) = self.repository.prune_obsolete(keys) {
+            self.recovery_required.set(true);
+            return Err(error.into());
+        }
+        let mut observed = self.observed.borrow_mut();
+        for key in keys {
+            observed.remove(key);
         }
         Ok(())
     }

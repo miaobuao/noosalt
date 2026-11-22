@@ -72,6 +72,14 @@ impl Repository for TestRepository {
         }
         Ok(())
     }
+
+    fn prune_obsolete(&mut self, keys: &[LocalRecordId]) -> Result<(), RepositoryError> {
+        let mut records = self.records.borrow_mut();
+        for key in keys {
+            records.remove(key);
+        }
+        Ok(())
+    }
 }
 
 pub fn service() -> FileIntentService {

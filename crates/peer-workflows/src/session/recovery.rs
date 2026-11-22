@@ -220,7 +220,7 @@ impl<R: Repository> ResourceSession<R> {
                         control_evidence.observe_transition(*sequence, *entry_id, transition);
                     }
                     KernelReplayEntry::Admit(fact) => {
-                        let opened = crate::facts::open_original_cached(
+                        let opened = crate::facts::open_original_from_snapshot_cached(
                             &kernel,
                             &self.store,
                             fact,
@@ -229,7 +229,7 @@ impl<R: Repository> ResourceSession<R> {
                         kernel.replay_admission(&opened)?;
                     }
                     KernelReplayEntry::RetainHistory(fact) => {
-                        let opened = crate::facts::open_original_cached(
+                        let opened = crate::facts::open_original_from_snapshot_cached(
                             &kernel,
                             &self.store,
                             fact,
@@ -238,7 +238,7 @@ impl<R: Repository> ResourceSession<R> {
                         kernel.retain_history_candidate(&opened)?;
                     }
                     KernelReplayEntry::PrepareFileCandidate(fact) => {
-                        let opened = crate::facts::open_original_cached(
+                        let opened = crate::facts::open_original_from_snapshot_cached(
                             &kernel,
                             &self.store,
                             fact,

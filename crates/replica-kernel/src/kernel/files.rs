@@ -7,7 +7,7 @@ use protocol_types::{
 
 use crate::files::{
     DirectoryChange, FileVersion, FileVersionProposal, OpenedResourceFact, ResourceFact,
-    ResourceHistoryBasis, ResourceMetadata,
+    ResourceMetadata,
 };
 use crate::lifetime::{Invalidated, Revision};
 use crate::{Caller, Kernel, PreparedAdmission, RuleError, Subject};
@@ -148,10 +148,7 @@ impl Kernel {
             profile,
             &parents,
             &change,
-            ResourceHistoryBasis::settled(
-                authority.seal_basis(policy, target.resource)?,
-                &current_author,
-            ),
+            self.settled_basis(authority, policy, target.resource, &current_author)?,
             caller.subject.user,
             caller_role,
             has_valid_write_grant,
@@ -280,6 +277,7 @@ impl Kernel {
         };
         let current_author = |subject| self.current_subject(subject).is_ok();
         if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
+            let control = authority.current_control()?;
             self.files.validate_directory_proposal(
                 ResourceRef {
                     domain: fixed.domain,
@@ -288,10 +286,7 @@ impl Kernel {
                 fixed.profile,
                 &fixed.parents,
                 change,
-                ResourceHistoryBasis::settled(
-                    authority.seal_basis(authority.current_control()?, fixed.resource)?,
-                    &current_author,
-                ),
+                self.settled_basis(authority, control, fixed.resource, &current_author)?,
                 fixed.author.subject.user,
                 author_role,
                 has_valid_write_grant,
@@ -528,6 +523,7 @@ impl Kernel {
         // An exact self-admitted genesis is an idempotent retry, not a second
         // creation. Other genesis candidates must still pass the normal gate.
         if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
+            let control = authority.current_control()?;
             self.files.validate_file_proposal(
                 &FileVersionProposal {
                     target: protocol_types::ResourceRef {
@@ -538,10 +534,7 @@ impl Kernel {
                     parents: fixed.parents.clone(),
                     version: version.clone(),
                 },
-                ResourceHistoryBasis::settled(
-                    authority.seal_basis(authority.current_control()?, fixed.resource)?,
-                    &current_author,
-                ),
+                self.settled_basis(authority, control, fixed.resource, &current_author)?,
                 fixed.author.subject.user,
                 author_role,
                 has_valid_write_grant,
@@ -587,10 +580,7 @@ impl Kernel {
         let policy = authority.current_control()?;
         let author = self.current_subject(caller.subject)?.reference();
         let current_author = |subject| self.current_subject(subject).is_ok();
-        let basis = ResourceHistoryBasis::settled(
-            authority.seal_basis(policy, target.resource)?,
-            &current_author,
-        );
+        let basis = self.settled_basis(authority, policy, target.resource, &current_author)?;
         self.files.validate_file_proposal(
             proposal,
             basis,
