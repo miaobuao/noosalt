@@ -157,6 +157,36 @@ impl Retention {
             .is_some_and(|entry| entry.references > 0)
     }
 
+    /// True when `root` and every storage child reachable from it are currently
+    /// indexed as `Present` (header present, not `Deleting`). Does not inspect
+    /// physical bytes in `ObjectRepository`.
+    pub fn has_complete_closure(&self, root: ObjectId) -> bool {
+        let mut visited = BTreeSet::new();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(entry) = self.objects.get(&id) else {
+                return false;
+            };
+            if entry.deleting.is_some() {
+                return false;
+            }
+            let Some(children) = entry.children() else {
+                return false;
+            };
+            stack.extend(
+                children
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .filter(|child| !visited.contains(child)),
+            );
+        }
+        true
+    }
+
     /// Host bookkeeping only, not access authority or available body evidence.
     pub fn protection_root(&self, id: RetentionRootId) -> Option<&ProtectionRoot> {
         self.roots.get(&id)

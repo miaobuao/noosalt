@@ -25,6 +25,8 @@ pub use domain_control::{
     DomainControlDiscovery, ReplicaDomainControlRound, ReplicaDomainControlRoundInput,
     ReplicaDomainControlStep,
 };
+mod domain_sync;
+pub use domain_sync::{DomainBodyBatchOutcome, DomainBodyIntake, DomainFactBatchOutcome};
 mod fetch;
 pub use fetch::{ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound};
 mod inventory;

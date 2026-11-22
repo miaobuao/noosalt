@@ -113,15 +113,16 @@ pub use replica_kernel::{
     VerifiedRecoveryBundleBody, open_file_recovery_bundle,
 };
 pub use replication::{
-    ColdCustodyBodyInput, ColdCustodyBodyRound, ColdCustodyBodyStep, DomainControlDiscovery,
-    DomainUserControlDiscovery, RecoveryUserControlDiscovery, ReplicaBodyFetchStep,
-    ReplicaBodyInput, ReplicaBodyRound, ReplicaBodySelection, ReplicaBodyStep, ReplicaBodyStream,
-    ReplicaBodyTransfer, ReplicaBodyWait, ReplicaCustodyUploadInput, ReplicaCustodyUploadRound,
-    ReplicaCustodyUploadStep, ReplicaDomainControlRound, ReplicaDomainControlRoundInput,
-    ReplicaDomainControlStep, ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep,
-    ReplicaMetadataInput, ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep,
-    ReplicaResourceSealSource, ReplicaUserControlInput, ReplicaUserControlRound,
-    ReplicaUserControlRoundInput, ReplicaUserControlStep, open_cold_custody_bundle,
+    ColdCustodyBodyInput, ColdCustodyBodyRound, ColdCustodyBodyStep, DomainBodyBatchOutcome,
+    DomainBodyIntake, DomainControlDiscovery, DomainFactBatchOutcome, DomainUserControlDiscovery,
+    RecoveryUserControlDiscovery, ReplicaBodyFetchStep, ReplicaBodyInput, ReplicaBodyRound,
+    ReplicaBodySelection, ReplicaBodyStep, ReplicaBodyStream, ReplicaBodyTransfer, ReplicaBodyWait,
+    ReplicaCustodyUploadInput, ReplicaCustodyUploadRound, ReplicaCustodyUploadStep,
+    ReplicaDomainControlRound, ReplicaDomainControlRoundInput, ReplicaDomainControlStep,
+    ReplicaInventoryInput, ReplicaInventoryRound, ReplicaInventoryStep, ReplicaMetadataInput,
+    ReplicaMetadataRound, ReplicaMetadataSource, ReplicaMetadataStep, ReplicaResourceSealSource,
+    ReplicaUserControlInput, ReplicaUserControlRound, ReplicaUserControlRoundInput,
+    ReplicaUserControlStep, open_cold_custody_bundle,
 };
 pub use rotation::{DomainRotationIntent, DomainRotationStatus};
 pub use secrets::PhaseSecretStatus;

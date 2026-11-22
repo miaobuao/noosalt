@@ -11,6 +11,12 @@ mod domain_control;
 pub use domain_control::{ReplicaDomainControlRequest, ReplicaDomainUserControlRequest};
 mod domain_seal;
 pub use domain_seal::ReplicaDomainSealRequest;
+mod domain_sync;
+pub use domain_sync::{
+    DomainSyncBodyChunk, DomainSyncBodyCursor, DomainSyncFingerprint, DomainSyncIndex,
+    DomainSyncItem, DomainSyncKey, DomainSyncRangeClaim, DomainSyncRangeResolution,
+    DomainSyncRequest, DomainSyncResponse,
+};
 mod key_shard;
 pub use key_shard::ReplicaKeyShardRequest;
 mod metadata;

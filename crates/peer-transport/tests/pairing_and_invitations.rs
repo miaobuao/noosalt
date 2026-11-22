@@ -574,7 +574,8 @@ fn spawn_readonly_handler<'a>(
             | ReplicaIncoming::Custody(_)
             | ReplicaIncoming::ManagementRequest(_)
             | ReplicaIncoming::UserCatalog(_)
-            | ReplicaIncoming::DomainCatalog(_) => return Err(TransportError::WrongProtocol),
+            | ReplicaIncoming::DomainCatalog(_)
+            | ReplicaIncoming::DomainSync(_) => return Err(TransportError::WrongProtocol),
         }
         Ok(())
     })

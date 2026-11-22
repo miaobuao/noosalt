@@ -12,9 +12,13 @@ use peer_transport::{
     TransportError, TransportIncoming, TransportProtocol,
 };
 use peer_workflows::CustodyReceiptSigner;
-use protocol_crypto::{CustodianSigningKey, DeviceSigningKey};
+use protocol_crypto::{CustodianSigningKey, DeviceSigningKey, DomainIndexKey};
 use protocol_types::EndpointId;
-use protocol_types::replication::RecoveryPublishResponse;
+#[cfg(target_arch = "wasm32")]
+use protocol_types::ResourceRef;
+use protocol_types::replication::{
+    DomainSyncIndex, DomainSyncRequest, DomainSyncResponse, RecoveryPublishResponse,
+};
 use replica_kernel::RuleError;
 use replica_kernel::replication::{InvitationClaimResponse, PairingPollResponse};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
@@ -637,6 +641,143 @@ async fn serve_replica_stream<
                         Ok(responder.respond(kernel, &resp))
                     })
                     .await?;
+                server = inner.committed_transport(None, fut).await?;
+            }
+        }
+        ReplicaIncoming::DomainSync(inc) => {
+            let domain = inc.domain();
+            let max_frame = inner
+                .state
+                .lock()
+                .map_err(|_| TransportError::WrongProtocol)?
+                .max_frame_bytes;
+            let mut server = inner
+                .with_committed_session(|s| inc.qualify(s.kernel()?))
+                .await?;
+            let mut cached_sync_index: Option<DomainSyncIndex> = None;
+            let mut cached_domain_index_key: Option<DomainIndexKey> = None;
+            while let Some(req) = server.receive().await? {
+                let fut = match req.request() {
+                    DomainSyncRequest::Reconcile { .. } => {
+                        let cached_ref = &cached_sync_index;
+                        let (fut, built_index) = inner
+                            .with_committed_session(|s| {
+                                let kernel = s.kernel()?;
+                                let req = req.qualify(kernel)?;
+                                let (responder, body_req) = req.split();
+                                let DomainSyncRequest::Reconcile { ranges } = body_req else {
+                                    return Err(TransportError::WrongProtocol);
+                                };
+                                let (resolutions, new_idx) = if let Some(idx) = cached_ref {
+                                    (idx.resolve_claims(&ranges), None)
+                                } else {
+                                    let idx = s.build_replica_domain_sync_index(
+                                        responder.session(),
+                                        responder.observation(),
+                                        domain,
+                                    )?;
+                                    let resolutions = idx.resolve_claims(&ranges);
+                                    (resolutions, Some(idx))
+                                };
+                                let resp = DomainSyncResponse::Reconcile { resolutions };
+                                Ok((responder.respond(s.kernel()?, &resp), new_idx))
+                            })
+                            .await?;
+                        if let Some(idx) = built_index {
+                            cached_sync_index = Some(idx);
+                        }
+                        fut
+                    }
+                    DomainSyncRequest::FetchFacts { .. } => {
+                        let fact_budget = (max_frame / 2).clamp(256 * 1024, 2 * 1024 * 1024);
+                        inner
+                            .with_committed_session(|s| {
+                                let kernel = s.kernel()?;
+                                let req = req.qualify(kernel)?;
+                                let (responder, body_req) = req.split();
+                                let DomainSyncRequest::FetchFacts { keys } = body_req else {
+                                    return Err(TransportError::WrongProtocol);
+                                };
+                                let (facts, has_more) = s.replica_domain_sync_facts(
+                                    responder.session(),
+                                    responder.observation(),
+                                    domain,
+                                    &keys,
+                                    fact_budget,
+                                )?;
+                                let resp = DomainSyncResponse::Facts { facts, has_more };
+                                Ok(responder.respond(s.kernel()?, &resp))
+                            })
+                            .await?
+                    }
+                    DomainSyncRequest::FetchBodies { cursors, .. } => {
+                        #[cfg(target_arch = "wasm32")]
+                        let wasm_targets: Vec<_> =
+                            cursors.iter().map(|c| (c.target, c.version)).collect();
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let _ = cursors;
+                        let index = if let Some(idx) = cached_domain_index_key.as_ref() {
+                            idx
+                        } else {
+                            let loaded = inner
+                                .with_committed_state(|state| {
+                                    Ok(state.host_mut()?.load_domain_index_key(domain)?)
+                                })
+                                .await
+                                .map_err(runtime_to_transport)?;
+                            cached_domain_index_key.insert(loaded)
+                        };
+                        #[cfg(target_arch = "wasm32")]
+                        let _pin_guards = {
+                            let mut guards = Vec::with_capacity(wasm_targets.len());
+                            for (res, version) in wasm_targets {
+                                if let Some(guard) = prefetch_and_pin_version_objects(
+                                    inner,
+                                    ResourceRef {
+                                        domain,
+                                        resource: res,
+                                    },
+                                    version,
+                                )
+                                .await
+                                .map_err(runtime_to_transport)?
+                                {
+                                    guards.push(guard);
+                                }
+                            }
+                            guards
+                        };
+                        inner
+                            .with_committed_session_and_objects(|s, obj, _| {
+                                let kernel = s.kernel()?;
+                                let req = req.qualify(kernel)?;
+                                let (responder, body_req) = req.split();
+                                let DomainSyncRequest::FetchBodies {
+                                    cursors,
+                                    max_bytes,
+                                    max_objects,
+                                } = body_req
+                                else {
+                                    return Err(TransportError::WrongProtocol);
+                                };
+                                let effective_max_bytes = (max_bytes as usize)
+                                    .min(max_frame.saturating_sub(4096).max(64 * 1024));
+                                let effective_max_objects = (max_objects as usize).clamp(1, 256);
+                                let resp = s.replica_domain_sync_body_batch(
+                                    obj,
+                                    responder.session(),
+                                    responder.observation(),
+                                    domain,
+                                    &cursors,
+                                    index,
+                                    effective_max_bytes,
+                                    effective_max_objects,
+                                )?;
+                                Ok(responder.respond(s.kernel()?, &resp))
+                            })
+                            .await?
+                    }
+                };
                 server = inner.committed_transport(None, fut).await?;
             }
         }

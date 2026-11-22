@@ -1,25 +1,35 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use peer_transport::{
-    DeviceConnection, DomainConvergenceProgress, DomainSealFetchProgress,
+    DeviceConnection, DomainConvergenceProgress, DomainSealFetchProgress, DomainSyncClient,
     DomainUserControlFetchProgress, KeyShardFetchProgress, TransportError,
 };
-use peer_workflows::ProductError;
-use protocol_types::{AccessDomainId, DomainControlId, ResourceId, ResourceKind, ResourceRef};
-use replica_kernel::replication::ReplicaDomainCatalogResponse;
+use peer_workflows::{DomainBodyIntake, ProductError};
+use protocol_crypto::DomainIndexKey;
+use protocol_types::fact::SignedFactEnvelopeV1;
+use protocol_types::replication::{
+    DomainSyncItem, DomainSyncKey, DomainSyncRequest, DomainSyncResponse,
+};
+use protocol_types::{
+    AccessDomainId, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
+};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
 use super::resources::{
-    is_control_stale_err, is_local_body_complete, maybe_handle_directory_meta_event,
-    run_metadata_batch, sync_file_body, sync_single_entry_metadata,
+    ensure_resource_seal_proofs, is_control_stale_err, maybe_handle_directory_meta_event,
+    needs_resource_seal_proofs,
 };
-use super::{BoxedLocalFuture, DomainSyncPhase, DomainSyncProgress, MAX_CONCURRENT_BODY_STREAMS};
+use super::{DomainSyncPhase, DomainSyncProgress};
 use crate::actor::{
-    RuntimeError, RuntimeInner, RuntimeState, SyncPolicy, flush_web_namespace, product_to_transport,
+    RuntimeError, RuntimeInner, RuntimeState, SyncPolicy, flush_web_namespace,
+    product_to_transport, with_web_object_prefetch_unflushed,
 };
 use crate::cursor::ProductEvent;
 use crate::gossip::DomainSyncHint;
+
+const BODY_BATCH_MAX_BYTES: u32 = 2 * 1024 * 1024;
+const BODY_BATCH_MAX_OBJECTS: u32 = 256;
+const BODY_BATCH_MAX_CURSORS: usize = 128;
 
 pub(super) fn collect_known_anchors<R: InstallationRepository, O: ObjectRepository>(
     inner: &RuntimeInner<R, O>,
@@ -273,94 +283,16 @@ async fn sync_domain_with_peer_inner<
         inner.reconcile_gossip_topics();
     }
 
-    // Check if this peer can also serve DomainCatalog for `domain`.
-    let catalog_frame = max_frame.min(ReplicaDomainCatalogResponse::MAX_ENCODED_LEN);
-    let Ok(Some(opening)) = inner
-        .with_committed_state(|state| {
-            if !state.sync_state.is_current_epoch(epoch) {
-                return Ok(None);
-            }
-            let kernel = state.session()?.kernel()?;
-            Ok(Some(conn.begin_domain_catalog(
-                kernel,
-                domain,
-                catalog_frame,
-            )?))
-        })
-        .await
-    else {
-        return Ok(domain_changed && inner.is_current_epoch(epoch));
-    };
-    let Ok(client) = inner.epoch_transport(epoch, opening.open()).await else {
-        return Ok(domain_changed && inner.is_current_epoch(epoch));
-    };
-    let mut client = Some(client);
-    let mut after = None;
-    let mut entries = Vec::new();
-    loop {
-        if !inner.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-        let active_client = client
-            .take()
-            .expect("catalog client present for page request");
-        let Some(fut) = inner
-            .with_committed_state(|state| {
-                if !state.sync_state.is_current_epoch(epoch) {
-                    return Ok(None);
-                }
-                let kernel = state.session()?.kernel()?;
-                Ok(Some(active_client.page(kernel, after)))
-            })
-            .await?
-        else {
-            return Ok(false);
-        };
-        let (next_client, page) = match inner.epoch_transport(epoch, fut).await {
-            Ok(pair) => pair,
-            Err(err) => {
-                if !inner.is_current_epoch(epoch) {
-                    return Ok(false);
-                }
-                if entries.is_empty() {
-                    return Err(err.into());
-                }
-                break;
-            }
-        };
-        client = Some(next_client);
-        let has_more = page.has_more;
-        if has_more && page.resources.is_empty() {
-            return Err(RuntimeError::Transport(TransportError::WrongProtocol));
-        }
-        if let (Some(prev), Some(first), Some(last)) =
-            (after, page.resources.first(), page.resources.last())
-            && (first.resource <= prev || last.resource <= prev)
-        {
-            return Err(RuntimeError::Transport(TransportError::WrongProtocol));
-        }
-        after = page.resources.last().map(|entry| entry.resource);
-        entries.extend(page.resources);
-        if !has_more {
-            break;
-        }
-    }
-    if let Some(client) = client {
-        let _ = client.finish();
-    }
-
-    let items: Vec<(ResourceId, ResourceKind)> =
-        entries.into_iter().map(|e| (e.resource, e.kind)).collect();
     let report_meta = is_pending_join || domain_changed || hint.is_some();
-    let (res_changed, _) = sync_domain_entries_tiered(
+    let (res_changed, _) = sync_domain_via_rbsr(
         inner,
         epoch,
         conn,
         domain,
-        &items,
-        known_space_root,
         max_frame,
+        known_space_root,
         false,
+        true,
         report_meta,
     )
     .await?;
@@ -376,7 +308,7 @@ pub(super) async fn sync_domain_resources_only<
     epoch: u64,
     conn: &DeviceConnection,
     domain: AccessDomainId,
-    resources: &BTreeMap<ResourceId, ResourceKind>,
+    _resources: &BTreeMap<ResourceId, ResourceKind>,
 ) -> Result<ResourceSyncOutcome, RuntimeError> {
     if !inner.is_current_epoch(epoch) {
         return Ok(ResourceSyncOutcome::Done(false));
@@ -408,16 +340,15 @@ pub(super) async fn sync_domain_resources_only<
         return Ok(ResourceSyncOutcome::NeedFullDomain);
     }
 
-    let items: Vec<(ResourceId, ResourceKind)> = resources.iter().map(|(r, k)| (*r, *k)).collect();
-    let res = sync_domain_entries_tiered(
+    let res = sync_domain_via_rbsr(
         inner,
         epoch,
         conn,
         domain,
-        &items,
-        known_space_root,
         max_frame,
+        known_space_root,
         true,
+        false,
         true,
     )
     .await;
@@ -436,8 +367,33 @@ pub(super) async fn sync_domain_resources_only<
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn sync_domain_entries_tiered<
+async fn exchange_domain_sync<
+    'c,
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    epoch: u64,
+    client: DomainSyncClient<'c>,
+    request: &DomainSyncRequest,
+) -> Result<Option<(DomainSyncClient<'c>, DomainSyncResponse)>, RuntimeError> {
+    let Some(fut) = inner
+        .with_committed_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
+            }
+            let kernel = state.session()?.kernel()?;
+            Ok(Some(client.exchange(kernel, request)))
+        })
+        .await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(inner.epoch_transport(epoch, fut).await?))
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn sync_domain_via_rbsr<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
@@ -445,34 +401,122 @@ async fn sync_domain_entries_tiered<
     epoch: u64,
     conn: &DeviceConnection,
     domain: AccessDomainId,
-    items: &[(ResourceId, ResourceKind)],
-    known_space_root: Option<ResourceId>,
     max_frame: usize,
+    known_space_root: Option<ResourceId>,
     detect_stale_control: bool,
+    soft_open_failure: bool,
     report_meta: bool,
 ) -> Result<(bool, bool), RuntimeError> {
-    let mut tier1_roots = Vec::new();
-    let mut tier2_dirs = Vec::new();
-    let mut tier2_files = Vec::new();
-    let mut seen = BTreeSet::new();
-    for &(resource, kind) in items {
-        if !seen.insert(resource) {
-            continue;
+    let Ok(Some(opening)) = inner
+        .with_committed_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
+            }
+            let kernel = state.session()?.kernel()?;
+            Ok(Some(conn.begin_domain_sync(kernel, domain, max_frame)?))
+        })
+        .await
+    else {
+        return Ok((false, false));
+    };
+    let mut client = match inner.epoch_transport(epoch, opening.open()).await {
+        Ok(client) => client,
+        Err(err) => {
+            if !inner.is_current_epoch(epoch) {
+                return Ok((false, false));
+            }
+            if soft_open_failure {
+                return Ok((false, false));
+            }
+            let r_err = RuntimeError::Transport(err);
+            if detect_stale_control && is_control_stale_err(&r_err) {
+                return Ok((false, true));
+            }
+            return Err(r_err);
         }
-        match kind {
-            ResourceKind::Directory if known_space_root == Some(resource) => {
-                tier1_roots.push((resource, kind));
-            }
-            ResourceKind::Directory => {
-                tier2_dirs.push((resource, kind));
-            }
-            ResourceKind::File => {
-                tier2_files.push((resource, kind));
-            }
+    };
+
+    // Stage 1: RBSR Reconcile
+    let Some((local_index, has_seal_boundaries)) = inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(None);
+        }
+        let session = state.session()?;
+        let idx = session.build_local_domain_sync_index(
+            client.session(),
+            client.observation(),
+            domain,
+        )?;
+        let kernel = session.kernel()?;
+        let auth = kernel.authority(domain)?;
+        let head = auth.qualified_control()?;
+        let has_seals = !auth.seal_boundary_plan(head)?.controls().is_empty();
+        Ok(Some((idx, has_seals)))
+    })?
+    else {
+        return Ok((false, false));
+    };
+
+    let mut claims = local_index.initial_claims();
+    let mut missing_items: Vec<DomainSyncItem> = Vec::new();
+    let mut seen_missing = BTreeSet::new();
+    for _round in 0..32 {
+        if claims.is_empty() || !inner.is_current_epoch(epoch) {
+            break;
+        }
+        let mut resolutions = Vec::new();
+        for chunk in claims.chunks(DomainSyncRequest::MAX_RANGES_PER_REQUEST) {
+            let req = DomainSyncRequest::Reconcile {
+                ranges: chunk.to_vec(),
+            };
+            let (next_client, resp) = match exchange_domain_sync(inner, epoch, client, &req).await {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return Ok((false, false)),
+                Err(err) => {
+                    if detect_stale_control && is_control_stale_err(&err) {
+                        return Ok((false, true));
+                    }
+                    return Err(err);
+                }
+            };
+            client = next_client;
+            let DomainSyncResponse::Reconcile { resolutions: batch } = resp else {
+                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+            };
+            resolutions.extend(batch);
+        }
+        let mut next_claims = Vec::new();
+        local_index.apply_resolutions(
+            &resolutions,
+            &mut next_claims,
+            &mut missing_items,
+            &mut seen_missing,
+        );
+        claims = next_claims;
+    }
+
+    // Order missing items: space root dirs -> other dirs -> files.
+    missing_items.sort_by_key(|item| {
+        let tier = match item.kind {
+            ResourceKind::Directory if known_space_root == Some(item.key.resource) => 0_u8,
+            ResourceKind::Directory => 1_u8,
+            ResourceKind::File => 2_u8,
+        };
+        (tier, item.key)
+    });
+
+    // Stage 2: Batched FetchFacts + receive_replica_candidates_batch
+    let mut kind_by_resource: BTreeMap<ResourceId, ResourceKind> = BTreeMap::new();
+    let mut fetch_queue: VecDeque<DomainSyncKey> = VecDeque::with_capacity(missing_items.len());
+    let mut scheduled_keys: BTreeSet<DomainSyncKey> = BTreeSet::new();
+    for item in &missing_items {
+        kind_by_resource.insert(item.key.resource, item.kind);
+        if scheduled_keys.insert(item.key) {
+            fetch_queue.push_back(item.key);
         }
     }
 
-    let meta_total = (tier1_roots.len() + tier2_dirs.len() + tier2_files.len()) as u64;
+    let meta_total = missing_items.len() as u64;
     let mut meta_done = 0_u64;
     if report_meta && meta_total > 0 {
         inner.update_domain_sync_progress(
@@ -491,70 +535,169 @@ async fn sync_domain_entries_tiered<
     }
 
     let mut changed = false;
-    let mut emitted_space_roots = BTreeSet::new();
+    let mut deferred_facts = Vec::new();
+    let mut retained_dirs = BTreeSet::new();
+    let mut retained_files = BTreeSet::new();
 
-    // Tier 1: Space root directory FIRST so Space appears immediately in list_spaces().
-    for (resource, kind) in tier1_roots {
-        if !inner.is_current_epoch(epoch) || conn.is_closed() {
-            return Ok((false, false));
+    while !fetch_queue.is_empty() && inner.is_current_epoch(epoch) && !conn.is_closed() {
+        let mut batch_keys = Vec::with_capacity(DomainSyncRequest::MAX_FACT_KEYS_PER_REQUEST);
+        while batch_keys.len() < DomainSyncRequest::MAX_FACT_KEYS_PER_REQUEST {
+            let Some(key) = fetch_queue.pop_front() else {
+                break;
+            };
+            batch_keys.push(key);
         }
-        let target = ResourceRef { domain, resource };
-        match sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await {
-            Ok(retained_meta) => {
-                if retained_meta {
-                    changed = true;
+        let req = DomainSyncRequest::FetchFacts {
+            keys: batch_keys.clone(),
+        };
+        let (next_client, resp) = match exchange_domain_sync(inner, epoch, client, &req).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok((changed, false)),
+            Err(err) => {
+                if detect_stale_control && is_control_stale_err(&err) {
+                    return Ok((changed, true));
                 }
-                if maybe_handle_directory_meta_event(inner, epoch, domain, target, retained_meta)
-                    .await?
-                {
-                    emitted_space_roots.insert(resource);
+                return Err(err);
+            }
+        };
+        client = next_client;
+        let DomainSyncResponse::Facts {
+            mut facts,
+            has_more,
+        } = resp
+        else {
+            return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+        };
+        if has_more {
+            if facts.is_empty() {
+                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+            }
+            let returned_ids: BTreeSet<FactId> =
+                facts.iter().map(SignedFactEnvelopeV1::id).collect();
+            for key in batch_keys.into_iter().rev() {
+                if !returned_ids.contains(&key.fact) {
+                    fetch_queue.push_front(key);
                 }
             }
-            Err(err @ RuntimeError::Repository(_)) => return Err(err),
-            Err(err) if detect_stale_control && is_control_stale_err(&err) => {
-                return Ok((changed, true));
-            }
-            Err(_) => {}
         }
-        meta_done = meta_done.saturating_add(1);
+        if !deferred_facts.is_empty() {
+            facts.append(&mut deferred_facts);
+        }
+        if facts.is_empty() {
+            continue;
+        }
+
+        let Some(outcome_res) = inner.with_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
+            }
+            state.invalidate_authoritative_peers();
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let mut batch_out = None;
+            let res = host.with_session_and_objects(|session, _, _| {
+                batch_out = Some(session.receive_replica_candidates_batch(
+                    client.session(),
+                    client.observation(),
+                    domain,
+                    facts,
+                    entropy,
+                )?);
+                Ok(())
+            });
+            Ok(Some((res, batch_out)))
+        })?
+        else {
+            return Ok((changed, false));
+        };
+
+        let outcome = match outcome_res {
+            (Ok(()), Some(outcome)) => outcome,
+            (Err(err), _) => {
+                let r_err = RuntimeError::Product(err);
+                if detect_stale_control && is_control_stale_err(&r_err) {
+                    return Ok((changed, true));
+                }
+                return Err(r_err);
+            }
+            (Ok(()), None) => unreachable!(),
+        };
+
+        if !outcome.retained.is_empty() {
+            changed = true;
+            meta_done = meta_done.saturating_add(outcome.retained.len() as u64);
+            for key in &outcome.retained {
+                match kind_by_resource.get(&key.resource).copied() {
+                    Some(ResourceKind::Directory) => {
+                        retained_dirs.insert(key.resource);
+                    }
+                    Some(ResourceKind::File) | None => {
+                        retained_files.insert(key.resource);
+                    }
+                }
+            }
+        }
         if report_meta && meta_total > 0 {
             inner.update_domain_sync_progress(
                 DomainSyncProgress {
                     domain,
                     phase: DomainSyncPhase::SyncingMetadata,
-                    meta_done,
+                    meta_done: meta_done.min(meta_total),
                     meta_total,
                     files_done: 0,
                     files_total: 0,
                     bytes_done: 0,
                     bytes_total: 0,
                 },
-                false,
+                fetch_queue.is_empty() && outcome.deferred.is_empty(),
             );
         }
-    }
 
-    // Tier 2a: Remaining directory metadata concurrently before files.
-    let (dir_results, need_full_dirs) = run_metadata_batch(
-        inner,
-        epoch,
-        conn,
-        domain,
-        &tier2_dirs,
-        max_frame,
-        detect_stale_control,
-        report_meta.then_some((meta_total, &mut meta_done)),
-    )
-    .await?;
-    if need_full_dirs {
-        return Ok((changed, true));
-    }
-
-    let mut deferred_dir_events = Vec::new();
-    for (target, retained_meta) in dir_results {
-        if retained_meta {
-            changed = true;
+        deferred_facts = outcome.deferred;
+        for dep in outcome.missing_dependencies.into_iter().rev() {
+            if scheduled_keys.insert(dep) {
+                fetch_queue.push_front(dep);
+            }
         }
+    }
+
+    if !inner.is_current_epoch(epoch) {
+        return Ok((changed, false));
+    }
+
+    // Ensure resource seal proofs for newly synced / un-cached resources when the
+    // domain has seal boundaries before reading history or fetching file bodies.
+    if has_seal_boundaries {
+        let mut resources_needing_check = BTreeSet::new();
+        for item in &missing_items {
+            resources_needing_check.insert(item.key.resource);
+        }
+        resources_needing_check.extend(retained_dirs.iter().copied());
+        resources_needing_check.extend(retained_files.iter().copied());
+        for resource in resources_needing_check {
+            if !inner.is_current_epoch(epoch) {
+                return Ok((changed, false));
+            }
+            let target = ResourceRef { domain, resource };
+            if needs_resource_seal_proofs(inner, epoch, target)? {
+                match ensure_resource_seal_proofs(inner, epoch, conn, target, max_frame).await {
+                    Ok(()) => {}
+                    Err(err) if detect_stale_control && is_control_stale_err(&err) => {
+                        return Ok((changed, true));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+
+    // Emit directory/space events before body downloads so workspaces populate eagerly.
+    let mut deferred_dir_events = Vec::new();
+    for resource in &retained_dirs {
+        let target = ResourceRef {
+            domain,
+            resource: *resource,
+        };
         let is_space_root = inner
             .with_state(|state| {
                 if !state.sync_state.is_current_epoch(epoch) {
@@ -567,41 +710,11 @@ async fn sync_domain_entries_tiered<
             })
             .unwrap_or(false);
         if is_space_root {
-            if !emitted_space_roots.contains(&target.resource)
-                && maybe_handle_directory_meta_event(inner, epoch, domain, target, retained_meta)
-                    .await?
-            {
-                emitted_space_roots.insert(target.resource);
-            }
-        } else if retained_meta {
+            maybe_handle_directory_meta_event(inner, epoch, domain, target, true).await?;
+        } else {
             deferred_dir_events.push(target);
         }
     }
-
-    // Tier 2b: File metadata concurrently so file listings and sizes populate before bodies finish.
-    let (file_results, need_full_files) = run_metadata_batch(
-        inner,
-        epoch,
-        conn,
-        domain,
-        &tier2_files,
-        max_frame,
-        detect_stale_control,
-        report_meta.then_some((meta_total, &mut meta_done)),
-    )
-    .await?;
-    if need_full_files {
-        return Ok((changed, true));
-    }
-
-    let mut retained_files = BTreeSet::new();
-    for (target, retained_meta) in file_results {
-        if retained_meta {
-            changed = true;
-            retained_files.insert(target.resource);
-        }
-    }
-
     if !deferred_dir_events.is_empty() || !retained_files.is_empty() {
         flush_web_namespace(inner).await?;
         inner.with_state(|state| {
@@ -624,51 +737,87 @@ async fn sync_domain_entries_tiered<
         })?;
     }
 
-    // Tier 3: Concurrent encrypted file body downloads for missing versions.
-    let mut pending_bodies = Vec::new();
-    for (resource, _) in &tier2_files {
-        if !inner.is_current_epoch(epoch) || conn.is_closed() {
-            break;
+    // Stage 3: Fast body completeness check + batched FetchBodies
+    let mut all_file_resources = BTreeSet::new();
+    for item in local_index.items() {
+        if item.kind == ResourceKind::File {
+            all_file_resources.insert(item.key.resource);
         }
-        let target = ResourceRef {
-            domain,
-            resource: *resource,
-        };
-        let file_info = inner.with_state(|state| {
-            if !state.sync_state.is_current_epoch(epoch) {
-                return Ok(None);
-            }
-            let host = state.host_mut()?;
-            let Ok(history) = host.list_file_history(target) else {
-                return Ok(None);
-            };
-            let Some(version) = history.current else {
-                return Ok(None);
-            };
-            let total_length = history
-                .versions
-                .iter()
-                .find(|v| v.version == version)
-                .map(|v| v.total_length)
-                .unwrap_or(0);
-            Ok(Some((version, total_length)))
-        })?;
-        if let Some((version, total_length)) = file_info {
-            let complete = is_local_body_complete(inner, epoch, target, version).await?;
-            if !inner.is_current_epoch(epoch) {
-                return Ok((false, false));
-            }
-            if !complete {
-                pending_bodies.push((target, version, total_length));
-            }
+    }
+    all_file_resources.extend(retained_files.iter().copied());
+    for (resource, kind) in &kind_by_resource {
+        if *kind == ResourceKind::File {
+            all_file_resources.insert(*resource);
         }
     }
 
-    if !pending_bodies.is_empty() {
+    let Some(pending_bodies) = inner.with_state(|state| {
+        if !state.sync_state.is_current_epoch(epoch) {
+            return Ok(None);
+        }
+        let mut pending: Vec<(ResourceId, FactId, u64)> = Vec::new();
+        let RuntimeState {
+            host,
+            verified_complete_bodies,
+            ..
+        } = state;
+        let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+        host.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let retention = session.retention()?;
+            for &resource in &all_file_resources {
+                let target = ResourceRef { domain, resource };
+                let proofs = session.cached_resource_seal_proofs(target)?;
+                let Ok(read_handle) = kernel.open_read(caller, domain, resource, &proofs) else {
+                    continue;
+                };
+                let Ok(history) = kernel.file_history(&read_handle) else {
+                    continue;
+                };
+                let Some(current) = history.current() else {
+                    continue;
+                };
+                let cache_key = (domain, resource, current);
+                if verified_complete_bodies.contains(&cache_key) {
+                    continue;
+                }
+                let Ok(file_handle) = kernel.open_file_read(
+                    caller,
+                    replica_kernel::FileReadRequest {
+                        target,
+                        version: current,
+                        proofs: &proofs,
+                    },
+                ) else {
+                    continue;
+                };
+                let Ok(fv) = kernel.read_file_version(&file_handle) else {
+                    continue;
+                };
+                let root_id = fv.content.root_id();
+                if retention.has_complete_closure(root_id) {
+                    verified_complete_bodies.insert(cache_key);
+                    continue;
+                }
+                pending.push((resource, current, fv.content.length()));
+            }
+            Ok(())
+        })?;
+        Ok(Some(pending))
+    })?
+    else {
+        return Ok((changed, false));
+    };
+
+    if !pending_bodies.is_empty() && inner.is_current_epoch(epoch) && !conn.is_closed() {
         let files_total = pending_bodies.len() as u64;
         let bytes_total: u64 = pending_bodies
             .iter()
             .fold(0_u64, |acc, (_, _, len)| acc.saturating_add(*len));
+        let len_by_key: BTreeMap<(ResourceId, FactId), u64> = pending_bodies
+            .iter()
+            .map(|&(res, fact, len)| ((res, fact), len))
+            .collect();
         let mut files_done = 0_u64;
         let mut bytes_done = 0_u64;
         inner.update_domain_sync_progress(
@@ -684,51 +833,283 @@ async fn sync_domain_entries_tiered<
             },
             true,
         );
-        let mut iter = pending_bodies.into_iter();
-        let mut body_tasks: FuturesUnordered<
-            BoxedLocalFuture<'_, (u64, Result<bool, RuntimeError>)>,
-        > = FuturesUnordered::new();
-        while body_tasks.len() < MAX_CONCURRENT_BODY_STREAMS {
-            let Some((target, version, len)) = iter.next() else {
-                break;
-            };
-            body_tasks.push(Box::pin(async move {
-                let res = sync_file_body(inner, epoch, conn, target, version, max_frame).await;
-                (len, res)
-            }));
-        }
-        while let Some((len, res)) = body_tasks.next().await {
-            match res {
-                Ok(true) => changed = true,
-                Ok(false) => {}
-                Err(err @ RuntimeError::Repository(_)) => return Err(err),
-                Err(_) => {}
+
+        let Some(index): Option<DomainIndexKey> = inner.with_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
             }
-            files_done = files_done.saturating_add(1);
-            bytes_done = bytes_done.saturating_add(len);
-            inner.update_domain_sync_progress(
-                DomainSyncProgress {
-                    domain,
-                    phase: DomainSyncPhase::SyncingBodies,
-                    meta_done: meta_total,
-                    meta_total,
-                    files_done,
-                    files_total,
-                    bytes_done,
-                    bytes_total,
-                },
-                files_done == files_total,
-            );
-            if inner.is_current_epoch(epoch)
+            Ok(Some(state.host_mut()?.load_domain_index_key(domain)?))
+        })?
+        else {
+            return Ok((changed, false));
+        };
+
+        let mut remaining_targets: Vec<(ResourceId, FactId)> = pending_bodies
+            .iter()
+            .map(|&(res, fact, _)| (res, fact))
+            .collect();
+        let mut completed_versions: Vec<DomainSyncKey> = Vec::new();
+        let mut any_body_published = false;
+
+        let Some(mut body_intake): Option<DomainBodyIntake<'_>> = inner.with_state(|state| {
+            if !state.sync_state.is_current_epoch(epoch) {
+                return Ok(None);
+            }
+            Ok(Some(state.session()?.begin_domain_body_intake(domain)))
+        })?
+        else {
+            return Ok((changed, false));
+        };
+
+        let mut client = Some(client);
+
+        let body_loop_res: Result<bool, RuntimeError> = async {
+            while !remaining_targets.is_empty()
+                && inner.is_current_epoch(epoch)
                 && !conn.is_closed()
-                && let Some((target, version, len)) = iter.next()
             {
-                body_tasks.push(Box::pin(async move {
-                    let res = sync_file_body(inner, epoch, conn, target, version, max_frame).await;
-                    (len, res)
-                }));
+                let client_ref = client.as_ref().expect("active domain sync client");
+                let (cursors, already_complete) =
+                    with_web_object_prefetch_unflushed(inner, |state| {
+                        if !state.sync_state.is_current_epoch(epoch) {
+                            return Err(RuntimeError::Rule(
+                                replica_kernel::RuleError::StaleGeneration,
+                            ));
+                        }
+                        let RuntimeState {
+                            host,
+                            verified_complete_bodies,
+                            ..
+                        } = state;
+                        let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                        let mut out = None;
+                        host.with_session_and_objects(|session, objects, _| {
+                            out = Some(session.prepare_domain_body_cursors(
+                                objects,
+                                client_ref.session(),
+                                client_ref.observation(),
+                                &index,
+                                domain,
+                                &remaining_targets,
+                                BODY_BATCH_MAX_CURSORS,
+                                &mut body_intake,
+                            )?);
+                            Ok(())
+                        })?;
+                        let (cursors, already_complete) = out.unwrap();
+                        for key in &already_complete {
+                            verified_complete_bodies.insert((domain, key.resource, key.fact));
+                        }
+                        Ok((cursors, already_complete))
+                    })
+                    .await?;
+
+                if !already_complete.is_empty() {
+                    let done_set: BTreeSet<(ResourceId, FactId)> = already_complete
+                        .iter()
+                        .map(|k| (k.resource, k.fact))
+                        .collect();
+                    remaining_targets.retain(|pair| !done_set.contains(pair));
+                    for k in &already_complete {
+                        files_done = files_done.saturating_add(1);
+                        bytes_done = bytes_done.saturating_add(
+                            len_by_key.get(&(k.resource, k.fact)).copied().unwrap_or(0),
+                        );
+                    }
+                    inner.update_domain_sync_progress(
+                        DomainSyncProgress {
+                            domain,
+                            phase: DomainSyncPhase::SyncingBodies,
+                            meta_done: meta_total,
+                            meta_total,
+                            files_done: files_done.min(files_total),
+                            files_total,
+                            bytes_done,
+                            bytes_total,
+                        },
+                        remaining_targets.is_empty(),
+                    );
+                }
+
+                if cursors.is_empty() {
+                    break;
+                }
+
+                let req = DomainSyncRequest::FetchBodies {
+                    cursors,
+                    max_bytes: BODY_BATCH_MAX_BYTES,
+                    max_objects: BODY_BATCH_MAX_OBJECTS,
+                };
+                let active_client = client.take().expect("active domain sync client");
+                let Some((next_client, resp)) =
+                    exchange_domain_sync(inner, epoch, active_client, &req).await?
+                else {
+                    break;
+                };
+                client = Some(next_client);
+                let DomainSyncResponse::Bodies {
+                    chunks,
+                    completed: completed_by_peer,
+                    unavailable,
+                    truncated: _,
+                } = resp
+                else {
+                    return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+                };
+
+                let client_ref = client.as_ref().expect("active domain sync client");
+                let outcome = inner.with_state(|state| {
+                    if !state.sync_state.is_current_epoch(epoch) {
+                        return Err(RuntimeError::Rule(
+                            replica_kernel::RuleError::StaleGeneration,
+                        ));
+                    }
+                    state.invalidate_authoritative_peers();
+                    let RuntimeState {
+                        host,
+                        entropy,
+                        verified_complete_bodies,
+                        ..
+                    } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let mut out = None;
+                    host.with_session_and_objects(|session, objects, _| {
+                        let res = session.receive_domain_body_chunks(
+                            objects,
+                            client_ref.observation(),
+                            &mut body_intake,
+                            chunks,
+                            &completed_by_peer,
+                            entropy,
+                        )?;
+                        if !unavailable.is_empty() {
+                            session.drop_domain_body_slots(&mut body_intake, &unavailable)?;
+                        }
+                        if res.objects_published == 0
+                            && res.completed.is_empty()
+                            && !res.incomplete_claimed.is_empty()
+                        {
+                            session.drop_domain_body_slots(
+                                &mut body_intake,
+                                &res.incomplete_claimed,
+                            )?;
+                        }
+                        out = Some(res);
+                        Ok(())
+                    })?;
+                    let outcome = out.unwrap();
+                    for key in &outcome.completed {
+                        verified_complete_bodies.insert((domain, key.resource, key.fact));
+                    }
+                    Ok(outcome)
+                })?;
+
+                if outcome.objects_published > 0 || !outcome.completed.is_empty() {
+                    changed = true;
+                    any_body_published = true;
+                }
+                if !outcome.completed.is_empty() || !unavailable.is_empty() {
+                    let mut remove_set: BTreeSet<(ResourceId, FactId)> = BTreeSet::new();
+                    for k in &outcome.completed {
+                        remove_set.insert((k.resource, k.fact));
+                        completed_versions.push(*k);
+                        files_done = files_done.saturating_add(1);
+                        bytes_done = bytes_done.saturating_add(
+                            len_by_key.get(&(k.resource, k.fact)).copied().unwrap_or(0),
+                        );
+                    }
+                    for k in &unavailable {
+                        remove_set.insert((k.resource, k.fact));
+                        files_done = files_done.saturating_add(1);
+                    }
+                    remaining_targets.retain(|pair| !remove_set.contains(pair));
+                }
+                if outcome.objects_published == 0
+                    && outcome.completed.is_empty()
+                    && !outcome.incomplete_claimed.is_empty()
+                {
+                    let drop_claimed: BTreeSet<(ResourceId, FactId)> = outcome
+                        .incomplete_claimed
+                        .iter()
+                        .map(|k| (k.resource, k.fact))
+                        .collect();
+                    remaining_targets.retain(|pair| !drop_claimed.contains(pair));
+                }
+
+                inner.update_domain_sync_progress(
+                    DomainSyncProgress {
+                        domain,
+                        phase: DomainSyncPhase::SyncingBodies,
+                        meta_done: meta_total,
+                        meta_total,
+                        files_done: files_done.min(files_total),
+                        files_total,
+                        bytes_done,
+                        bytes_total,
+                    },
+                    remaining_targets.is_empty(),
+                );
+
+                if outcome.objects_published == 0
+                    && outcome.completed.is_empty()
+                    && unavailable.is_empty()
+                {
+                    break;
+                }
             }
+            Ok(false)
         }
+        .await;
+
+        let _ = inner.with_state(|state| {
+            let host = state.host_mut()?;
+            host.with_session_and_objects(|session, _, _| {
+                session.cancel_domain_body_intake(body_intake)?;
+                Ok(())
+            })?;
+            Ok(())
+        });
+
+        match body_loop_res {
+            Ok(_) => {}
+            Err(RuntimeError::Rule(replica_kernel::RuleError::StaleGeneration)) => {
+                if let Some(client) = client {
+                    let _ = client.finish();
+                }
+                return Ok((changed, false));
+            }
+            Err(err) if detect_stale_control && is_control_stale_err(&err) => {
+                if let Some(client) = client {
+                    let _ = client.finish();
+                }
+                return Ok((changed, true));
+            }
+            Err(err) => return Err(err),
+        }
+
+        if any_body_published && inner.is_current_epoch(epoch) {
+            flush_web_namespace(inner).await?;
+            inner.with_state(|state| {
+                if !state.sync_state.is_current_epoch(epoch) {
+                    return Ok(());
+                }
+                for key in completed_versions {
+                    state.emit(ProductEvent::ResourceUpdated {
+                        target: ResourceRef {
+                            domain,
+                            resource: key.resource,
+                        },
+                        version: Some(key.fact),
+                    });
+                }
+                Ok(())
+            })?;
+        }
+        if let Some(client) = client {
+            let _ = client.finish();
+        }
+    } else {
+        let _ = client.finish();
     }
 
     Ok((changed && inner.is_current_epoch(epoch), false))

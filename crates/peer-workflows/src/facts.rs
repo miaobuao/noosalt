@@ -107,6 +107,23 @@ pub(crate) fn open_original_with_guard(
     open_original_with_guard_inner(kernel, store, Arc::new(original.clone()), None, true, guard)
 }
 
+pub(crate) fn open_original_cached_with_guard(
+    kernel: &Kernel,
+    store: &EncryptedStore<impl Repository>,
+    original: &SignedResourceFact,
+    cache: &mut PhaseSecretCache,
+    guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+) -> Result<OpenedResourceFact, IntentError> {
+    open_original_with_guard_inner(
+        kernel,
+        store,
+        Arc::new(original.clone()),
+        Some(cache),
+        true,
+        guard,
+    )
+}
+
 fn open_original_with_guard_inner(
     kernel: &Kernel,
     store: &EncryptedStore<impl Repository>,

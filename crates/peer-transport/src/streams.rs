@@ -10,6 +10,7 @@ use crate::catalog::{DomainCatalogIncoming, UserCatalogIncoming};
 use crate::custody::CustodyIncoming;
 use crate::domain_control::DomainControlIncoming;
 use crate::domain_seal::DomainSealIncoming;
+use crate::domain_sync::DomainSyncIncoming;
 use crate::domain_user_control::DomainUserControlIncoming;
 use crate::framing::{StreamPair, read_frame, write_frame};
 use crate::key_shard::KeyShardIncoming;
@@ -110,6 +111,7 @@ pub enum ReplicaIncoming<'c> {
     UserCatalog(UserCatalogIncoming<'c>),
     DomainCatalog(DomainCatalogIncoming<'c>),
     KeyShard(KeyShardIncoming<'c>),
+    DomainSync(DomainSyncIncoming<'c>),
 }
 
 /// One accepted replication stream awaiting its untrusted selection frame. It
@@ -259,6 +261,16 @@ impl<'c> ReplicaStream<'c> {
                     Channel {
                         owner: self.owner,
                         scope: ReplicaStreamScope::KeyShard(domain),
+                        streams: self.streams,
+                    },
+                    domain,
+                )))
+            }
+            ReplicaStreamScope::DomainSync(domain) => {
+                Ok(ReplicaIncoming::DomainSync(DomainSyncIncoming::new(
+                    Channel {
+                        owner: self.owner,
+                        scope: ReplicaStreamScope::DomainSync(domain),
                         streams: self.streams,
                     },
                     domain,

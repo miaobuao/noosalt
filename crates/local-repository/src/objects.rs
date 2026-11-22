@@ -374,10 +374,7 @@ impl FileObjectRepository {
                     target,
                 });
             }
-            for file in open_files {
-                file.sync_all()
-                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            }
+            sync_files_batch(open_files)?;
         }
 
         if newly_staged.is_empty() {
@@ -596,6 +593,47 @@ fn directory_file(path: &Path) -> Result<DirectoryHandle, RepositoryError> {
 
 fn unavailable(_: std::io::Error) -> RepositoryError {
     RepositoryError::Unavailable
+}
+
+fn sync_files_batch(mut files: Vec<File>) -> Result<(), RepositoryError> {
+    if files.len() <= 1 {
+        for file in files {
+            file.sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+        return Ok(());
+    }
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let workers = files.len().min(16);
+    let mut buckets: Vec<Vec<File>> = (0..workers).map(|_| Vec::new()).collect();
+    for (idx, file) in files.drain(..).enumerate() {
+        buckets[idx % workers].push(file);
+    }
+    let first_bucket = buckets.remove(0);
+    let failed = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for bucket in buckets {
+            let failed_ref = &failed;
+            scope.spawn(move || {
+                for file in bucket {
+                    if file.sync_all().is_err() {
+                        failed_ref.store(true, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+        for file in first_bucket {
+            if file.sync_all().is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+        }
+    });
+    if failed.load(Ordering::Relaxed) {
+        return Err(RepositoryError::OutcomeUnknown);
+    }
+    Ok(())
 }
 
 #[cfg(all(test, target_os = "linux"))]

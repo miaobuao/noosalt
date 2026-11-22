@@ -143,7 +143,7 @@ impl<'c> DomainSealFetch<'c> {
         if !matches!(self.phase, FetchPhase::Unavailable) {
             self.phase = FetchPhase::Local;
         }
-        let step = session.advance_replica_domain_seal(
+        let step = session.advance_replica_domain_seal_batched(
             &mut self.round,
             owner.session(),
             owner.observation(),

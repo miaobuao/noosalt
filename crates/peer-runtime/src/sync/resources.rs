@@ -1,22 +1,10 @@
-use std::time::Duration;
-
-use futures_util::stream::{FuturesUnordered, StreamExt};
-use n0_future::time::sleep;
-use peer_transport::{
-    BodyFetchProgress, DeviceConnection, MetadataFetchProgress, ResourceSealFetchProgress,
-    TransportError,
-};
-use peer_workflows::ProductError;
-use protocol_types::replication::{ReplicaBodyScope, ReplicaBodySelection, ReplicaMetadataScope};
-use protocol_types::{AccessDomainId, FileVersionId, ResourceId, ResourceKind, ResourceRef};
+use peer_transport::{DeviceConnection, ResourceSealFetchProgress, TransportError};
+use protocol_types::replication::ReplicaMetadataScope;
+use protocol_types::{AccessDomainId, ResourceRef};
 use replica_kernel::RuleError;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
-use super::{BoxedLocalFuture, DomainSyncPhase, DomainSyncProgress, MAX_CONCURRENT_META_STREAMS};
-use crate::actor::{
-    RuntimeError, RuntimeInner, RuntimeState, flush_web_namespace,
-    with_web_object_prefetch_unflushed,
-};
+use crate::actor::{RuntimeError, RuntimeInner, RuntimeState, flush_web_namespace};
 use crate::cursor::ProductEvent;
 
 pub(super) fn is_control_stale_err(err: &RuntimeError) -> bool {
@@ -27,6 +15,23 @@ pub(super) fn is_control_stale_err(err: &RuntimeError) -> bool {
                 | RuleError::MissingControl(_)
                 | RuleError::WaitingSeal
                 | RuleError::WaitingKeys
+        ) | RuntimeError::Intent(peer_workflows::IntentError::Rule(
+            RuleError::NotAuthorized
+                | RuleError::MissingControl(_)
+                | RuleError::WaitingSeal
+                | RuleError::WaitingKeys
+        )) | RuntimeError::Product(
+            peer_workflows::ProductError::Rule(
+                RuleError::NotAuthorized
+                    | RuleError::MissingControl(_)
+                    | RuleError::WaitingSeal
+                    | RuleError::WaitingKeys
+            ) | peer_workflows::ProductError::Intent(peer_workflows::IntentError::Rule(
+                RuleError::NotAuthorized
+                    | RuleError::MissingControl(_)
+                    | RuleError::WaitingSeal
+                    | RuleError::WaitingKeys
+            ))
         ) | RuntimeError::Transport(TransportError::Rule(
             RuleError::NotAuthorized
                 | RuleError::MissingControl(_)
@@ -34,109 +39,6 @@ pub(super) fn is_control_stale_err(err: &RuntimeError) -> bool {
                 | RuleError::WaitingKeys
         ))
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) async fn run_metadata_batch<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    conn: &DeviceConnection,
-    domain: AccessDomainId,
-    entries: &[(ResourceId, ResourceKind)],
-    max_frame: usize,
-    detect_stale_control: bool,
-    mut meta_progress: Option<(u64, &mut u64)>,
-) -> Result<(Vec<(ResourceRef, bool)>, bool), RuntimeError> {
-    if entries.is_empty() {
-        return Ok((Vec::new(), false));
-    }
-    let mut results = Vec::with_capacity(entries.len());
-    let mut iter = entries.iter().copied();
-    let mut tasks: FuturesUnordered<
-        BoxedLocalFuture<'_, (ResourceRef, Result<bool, RuntimeError>)>,
-    > = FuturesUnordered::new();
-
-    while tasks.len() < MAX_CONCURRENT_META_STREAMS {
-        let Some((resource, kind)) = iter.next() else {
-            break;
-        };
-        let target = ResourceRef { domain, resource };
-        tasks.push(Box::pin(async move {
-            let res = sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await;
-            (target, res)
-        }));
-    }
-
-    while let Some((target, res)) = tasks.next().await {
-        match res {
-            Ok(retained) => results.push((target, retained)),
-            Err(err @ RuntimeError::Repository(_)) => return Err(err),
-            Err(err) if detect_stale_control && is_control_stale_err(&err) => {
-                return Ok((results, true));
-            }
-            Err(_) => results.push((target, false)),
-        }
-        if let Some((meta_total, meta_done)) = meta_progress.as_mut() {
-            **meta_done = meta_done.saturating_add(1);
-            if *meta_total > 0 {
-                inner.update_domain_sync_progress(
-                    DomainSyncProgress {
-                        domain,
-                        phase: DomainSyncPhase::SyncingMetadata,
-                        meta_done: **meta_done,
-                        meta_total: *meta_total,
-                        files_done: 0,
-                        files_total: 0,
-                        bytes_done: 0,
-                        bytes_total: 0,
-                    },
-                    **meta_done == *meta_total,
-                );
-            }
-        }
-        if inner.is_current_epoch(epoch)
-            && !conn.is_closed()
-            && let Some((resource, kind)) = iter.next()
-        {
-            let target = ResourceRef { domain, resource };
-            tasks.push(Box::pin(async move {
-                let res =
-                    sync_single_entry_metadata(inner, epoch, conn, target, kind, max_frame).await;
-                (target, res)
-            }));
-        }
-    }
-    Ok((results, false))
-}
-
-pub(super) async fn sync_single_entry_metadata<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    conn: &DeviceConnection,
-    target: ResourceRef,
-    kind: ResourceKind,
-    max_frame: usize,
-) -> Result<bool, RuntimeError> {
-    if !inner.is_current_epoch(epoch) || conn.is_closed() {
-        return Ok(false);
-    }
-    if needs_resource_seal_proofs(inner, epoch, target)? {
-        ensure_resource_seal_proofs(inner, epoch, conn, target, max_frame).await?;
-    }
-    sync_inventory_metadata(
-        inner,
-        epoch,
-        conn,
-        ReplicaMetadataScope::Inventory { target, kind },
-        max_frame,
-    )
-    .await
 }
 
 pub(super) async fn maybe_handle_directory_meta_event<
@@ -200,7 +102,7 @@ pub(super) async fn maybe_handle_directory_meta_event<
     Ok(space_found.is_some())
 }
 
-fn needs_resource_seal_proofs<R: InstallationRepository, O: ObjectRepository>(
+pub(super) fn needs_resource_seal_proofs<R: InstallationRepository, O: ObjectRepository>(
     inner: &RuntimeInner<R, O>,
     epoch: u64,
     target: ResourceRef,
@@ -221,7 +123,7 @@ fn needs_resource_seal_proofs<R: InstallationRepository, O: ObjectRepository>(
     })
 }
 
-async fn ensure_resource_seal_proofs<
+pub(super) async fn ensure_resource_seal_proofs<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 >(
@@ -331,16 +233,16 @@ async fn ensure_resource_seal_proofs<
                 return Ok(());
             };
             match progress {
-                MetadataFetchProgress::NeedsNetwork(_) => {
+                peer_transport::MetadataFetchProgress::NeedsNetwork(_) => {
                     facts_fetch = inner.epoch_transport(epoch, facts_fetch.exchange()).await?;
                 }
-                MetadataFetchProgress::Unavailable(_) => {
+                peer_transport::MetadataFetchProgress::Unavailable(_) => {
                     return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
                 }
-                MetadataFetchProgress::Complete => break,
-                MetadataFetchProgress::Compared
-                | MetadataFetchProgress::WaitingDependencies(_)
-                | MetadataFetchProgress::Retained(_) => {}
+                peer_transport::MetadataFetchProgress::Complete => break,
+                peer_transport::MetadataFetchProgress::Compared
+                | peer_transport::MetadataFetchProgress::WaitingDependencies(_)
+                | peer_transport::MetadataFetchProgress::Retained(_) => {}
             }
         }
         inner.with_state(|state| {
@@ -363,311 +265,6 @@ async fn ensure_resource_seal_proofs<
             Ok(session.cache_resource_seal_proofs(target.domain, &proofs, entropy)?)
         })?;
         Ok(())
-    })
-}
-
-async fn sync_inventory_metadata<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    conn: &DeviceConnection,
-    scope: ReplicaMetadataScope,
-    max_frame: usize,
-) -> Result<bool, RuntimeError> {
-    let target = scope.target();
-    let Some(opening) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        let kernel = state.session()?.kernel()?;
-        Ok(Some(conn.begin_metadata(kernel, scope, max_frame)?))
-    })?
-    else {
-        return Ok(false);
-    };
-    let client = inner.epoch_transport(epoch, opening.open()).await?;
-    let Some(mut fetch) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        let session = state.session()?;
-        let proofs = session.cached_resource_seal_proofs(target)?;
-        Ok(Some(client.begin_reconcile(session, &proofs)?))
-    })?
-    else {
-        return Ok(false);
-    };
-
-    let mut retained_any = false;
-    loop {
-        let Some(progress) = inner.with_state(|state| {
-            if !state.sync_state.is_current_epoch(epoch) {
-                return Ok(None);
-            }
-            state.invalidate_authoritative_peers();
-            let RuntimeState { host, entropy, .. } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let mut out = None;
-            host.with_session_and_objects(|session, _, _| {
-                out = Some(fetch.advance(session, entropy));
-                Ok(())
-            })?;
-            Ok(Some(out.unwrap()?))
-        })?
-        else {
-            return Ok(false);
-        };
-        match progress {
-            MetadataFetchProgress::NeedsNetwork(_) => {
-                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
-            }
-            MetadataFetchProgress::Retained(_) => {
-                retained_any = true;
-            }
-            MetadataFetchProgress::Unavailable(_) => {
-                return Err(RuntimeError::Transport(TransportError::UnexpectedEnd));
-            }
-            MetadataFetchProgress::Complete => break,
-            MetadataFetchProgress::Compared | MetadataFetchProgress::WaitingDependencies(_) => {}
-        }
-    }
-
-    let applied = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-        let host = state.host_mut()?;
-        host.with_session_and_objects(|session, _, _| {
-            fetch.finish(session).map_err(|err| match err {
-                TransportError::Rule(r) => ProductError::Rule(r),
-                TransportError::Service(i) => ProductError::Intent(i),
-                _ => ProductError::InvalidInput,
-            })?;
-            Ok(())
-        })?;
-        Ok(true)
     })?;
-    if !applied {
-        return Ok(false);
-    }
-    Ok(retained_any && inner.is_current_epoch(epoch))
-}
-
-pub(super) async fn is_local_body_complete<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    target: ResourceRef,
-    version: FileVersionId,
-) -> Result<bool, RuntimeError> {
-    if !inner.is_current_epoch(epoch) {
-        return Ok(false);
-    }
-    let cache_key = (target.domain, target.resource, version.fact_id());
-    if inner
-        .state
-        .lock()
-        .map_err(|_| RuntimeError::LockPoisoned)?
-        .verified_complete_bodies
-        .contains(&cache_key)
-    {
-        return Ok(true);
-    }
-    let Ok(Some(index)) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        Ok(Some(
-            state.host_mut()?.load_domain_index_key(target.domain)?,
-        ))
-    }) else {
-        return Ok(false);
-    };
-    let Ok(Some(mut check)) = with_web_object_prefetch_unflushed(inner, |state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        Ok(Some(
-            state
-                .host_mut()?
-                .begin_file_protection_check(target, version, &index)?,
-        ))
-    })
-    .await
-    else {
-        return Ok(false);
-    };
-    loop {
-        if !inner.is_current_epoch(epoch) {
-            let _ = inner.with_state(|state| {
-                if let Ok(host) = state.host_mut() {
-                    let _ = host.cancel_file_protection_check(check);
-                }
-                Ok(())
-            });
-            return Ok(false);
-        }
-        match with_web_object_prefetch_unflushed(inner, |state| {
-            if !state.sync_state.is_current_epoch(epoch) {
-                return Err(RuntimeError::Rule(RuleError::StaleGeneration));
-            }
-            Ok(state.host_mut()?.step_file_body_check(&mut check)?)
-        })
-        .await
-        {
-            Ok(Some(_)) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                tokio::task::yield_now().await;
-            }
-            Ok(None) => {
-                let recorded = inner
-                    .with_state(|state| {
-                        let current = state.sync_state.is_current_epoch(epoch);
-                        if let Ok(host) = state.host_mut() {
-                            let _ = host.cancel_file_protection_check(check);
-                        }
-                        if current {
-                            state.verified_complete_bodies.insert(cache_key);
-                        }
-                        Ok(current)
-                    })
-                    .unwrap_or(false);
-                return Ok(recorded);
-            }
-            Err(_) => {
-                let _ = inner.with_state(|state| {
-                    if let Ok(host) = state.host_mut() {
-                        let _ = host.cancel_file_protection_check(check);
-                    }
-                    Ok(())
-                });
-                return Ok(false);
-            }
-        }
-    }
-}
-
-pub(super) async fn sync_file_body<
-    R: InstallationRepository + Send + 'static,
-    O: ObjectRepository + Send + 'static,
->(
-    inner: &RuntimeInner<R, O>,
-    epoch: u64,
-    conn: &DeviceConnection,
-    target: ResourceRef,
-    version: FileVersionId,
-    max_frame: usize,
-) -> Result<bool, RuntimeError> {
-    let Some(index) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        Ok(Some(
-            state.host_mut()?.load_domain_index_key(target.domain)?,
-        ))
-    })?
-    else {
-        return Ok(false);
-    };
-    let scope = ReplicaBodyScope {
-        target,
-        version: version.fact_id(),
-        selection: ReplicaBodySelection::Full,
-    };
-    let Some(opening) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        let kernel = state.session()?.kernel()?;
-        Ok(Some(conn.begin_body(kernel, scope, max_frame)?))
-    })?
-    else {
-        return Ok(false);
-    };
-    let client = inner.epoch_transport(epoch, opening.open()).await?;
-    let Some(mut fetch) = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(None);
-        }
-        let host = state.host_mut()?;
-        let mut out = None;
-        host.with_session_and_objects(|session, objects, _| {
-            let proofs = session.cached_resource_seal_proofs(target)?;
-            out = Some(client.begin_fetch(session, objects, &index, &proofs));
-            Ok(())
-        })?;
-        Ok(Some(out.unwrap()?))
-    })?
-    else {
-        return Ok(false);
-    };
-
-    loop {
-        let progress = match with_web_object_prefetch_unflushed(inner, |state| {
-            if !state.sync_state.is_current_epoch(epoch) {
-                return Err(RuntimeError::Rule(RuleError::StaleGeneration));
-            }
-            state.invalidate_authoritative_peers();
-            let RuntimeState { host, entropy, .. } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let mut out = None;
-            host.with_session_and_objects(|session, objects, _| {
-                out = Some(fetch.advance(session, objects, entropy));
-                Ok(())
-            })?;
-            Ok(out.unwrap()?)
-        })
-        .await
-        {
-            Ok(progress) => progress,
-            Err(RuntimeError::Rule(RuleError::StaleGeneration)) => return Ok(false),
-            Err(err) => return Err(err),
-        };
-        match progress {
-            BodyFetchProgress::NeedsNetwork => {
-                fetch = inner.epoch_transport(epoch, fetch.exchange()).await?;
-            }
-            BodyFetchProgress::Complete => break,
-            BodyFetchProgress::Retained(_)
-            | BodyFetchProgress::Staged(_)
-            | BodyFetchProgress::Discarded(_) => {}
-            BodyFetchProgress::WaitingForShared => {
-                sleep(Duration::from_millis(2)).await;
-            }
-        }
-    }
-
-    let finished = inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-        let host = state.host_mut()?;
-        host.with_session_and_objects(|session, objects, _| {
-            fetch.finish(session, objects).map_err(|err| match err {
-                TransportError::Rule(r) => ProductError::Rule(r),
-                TransportError::Service(i) => ProductError::Intent(i),
-                _ => ProductError::InvalidInput,
-            })?;
-            Ok(())
-        })?;
-        Ok(true)
-    })?;
-    if !finished {
-        return Ok(false);
-    }
-    flush_web_namespace(inner).await?;
-    inner.with_state(|state| {
-        if !state.sync_state.is_current_epoch(epoch) {
-            return Ok(false);
-        }
-        state.emit(ProductEvent::ResourceUpdated {
-            target,
-            version: Some(version.fact_id()),
-        });
-        Ok(true)
-    })
+    Ok(())
 }

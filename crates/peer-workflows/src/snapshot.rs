@@ -59,6 +59,13 @@ impl KernelReplayEntry {
             SessionEvent::CommitBundle { admitted, .. } => {
                 out.extend(admitted.iter().map(|fact| Self::Admit(Arc::clone(fact))));
             }
+            SessionEvent::RetainReplicaBatch(facts) => {
+                out.extend(
+                    facts
+                        .iter()
+                        .map(|fact| Self::RetainHistory(Arc::clone(fact))),
+                );
+            }
             _ => {}
         }
     }

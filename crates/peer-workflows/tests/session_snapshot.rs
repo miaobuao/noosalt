@@ -19,7 +19,7 @@ use replica_kernel::repository::{
     Repository, RepositoryError, RepositoryTransaction, StoredRecord,
 };
 use replica_kernel::retention::{ObjectState, ProtectionReason, ProtectionRoot};
-use replica_kernel::{ControlEvidenceKey, ControlTransition, GrantAudience};
+use replica_kernel::{ControlEvidenceKey, ControlTransition, GrantAudience, Kernel};
 
 mod support;
 use support::*;
@@ -981,4 +981,195 @@ fn compact_snapshot_prunes_compacted_entries_and_reclaims_sqlite_space() {
             .phase,
         ObjectWorkPhase::Staged
     );
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn retain_replica_batch_roundtrips_across_tail_and_compact_snapshot_reopen() {
+    use protocol_types::replication::SessionRole;
+    use replica_kernel::files::{FileContentRef, FileVersion, ResourceFact, ResourceMetadata};
+    use replica_kernel::objects::{ManifestNode, ManifestPosition, seal_manifest};
+    use replica_kernel::replication::AuthenticatedConnection;
+
+    let alice = Actor::new(0xc1);
+    let bob = Actor::new(0xc2);
+    let mut entropy = Entropy(0xc3);
+    let (mut seed_session, manager) =
+        setup_repository(TestRepository::default(), &[&alice, &bob], 0xc4);
+    set_member_ready(
+        &mut seed_session,
+        &alice,
+        &manager,
+        bob.subject.user,
+        Some(Role::Viewer),
+        vec![],
+        0x61,
+    );
+
+    let sender_repo = seed_session.into_repository();
+    let receiver_repo = TestRepository {
+        records: Rc::new(RefCell::new(sender_repo.records.borrow().clone())),
+    };
+    let sender =
+        ResourceSession::open(sender_repo, STORE, store_key(), &mut Entropy(0xc5)).unwrap();
+    let mut receiver = ResourceSession::open(
+        receiver_repo.clone(),
+        STORE,
+        store_key(),
+        &mut Entropy(0xc6),
+    )
+    .unwrap();
+
+    let empty_root = seal_manifest(
+        DOMAIN,
+        &ManifestNode::EmptyRoot,
+        ManifestPosition::Root,
+        &mut entropy,
+    )
+    .unwrap();
+    let content = FileContentRef::new(empty_root.descriptor).unwrap();
+    let sk = sender.kernel().unwrap();
+    let policy = sk.authority(DOMAIN).unwrap().current_control().unwrap();
+    let author = alice.reference(sk);
+    let f1 = seal_fact(
+        sk,
+        &alice,
+        ResourceFact {
+            domain: DOMAIN,
+            resource: RESOURCE,
+            profile: PROFILE,
+            author,
+            policy,
+            parents: CanonicalSet::new(vec![]),
+            metadata: ResourceMetadata::File(FileVersion::genesis(
+                content.clone(),
+                ResourceWritePolicy::DomainEditors,
+            )),
+            write_grant: None,
+        },
+    );
+    let f2 = seal_fact(
+        sk,
+        &alice,
+        ResourceFact {
+            domain: DOMAIN,
+            resource: RESOURCE,
+            profile: PROFILE,
+            author,
+            policy,
+            parents: CanonicalSet::new(vec![f1.id()]),
+            metadata: ResourceMetadata::File(FileVersion::next(content.clone(), None)),
+            write_grant: None,
+        },
+    );
+    let f3 = seal_fact(
+        sk,
+        &alice,
+        ResourceFact {
+            domain: DOMAIN,
+            resource: RESOURCE,
+            profile: PROFILE,
+            author,
+            policy,
+            parents: CanonicalSet::new(vec![f2.id()]),
+            metadata: ResourceMetadata::File(FileVersion::next(content, None)),
+            write_grant: None,
+        },
+    );
+
+    let connect_pair = |a: &Kernel, b: &Kernel| {
+        let conn_a = AuthenticatedConnection::new(
+            alice.genesis.device.endpoint,
+            bob.genesis.device.endpoint,
+            SessionRole::Initiator,
+        );
+        let conn_b = AuthenticatedConnection::new(
+            bob.genesis.device.endpoint,
+            alice.genesis.device.endpoint,
+            SessionRole::Responder,
+        );
+        let mut e = Entropy(0x90);
+        let a_start = a
+            .begin_device_session(&alice.caller(a), &conn_a, PROFILE, bob.subject, &mut e)
+            .unwrap();
+        let b_start = b
+            .begin_device_session(&bob.caller(b), &conn_b, PROFILE, alice.subject, &mut e)
+            .unwrap();
+        let hello = a_start.hello().clone();
+        let a_pending = a
+            .prove_device_session(a_start, b_start.hello(), &alice.device)
+            .unwrap();
+        let b_pending = b
+            .prove_device_session(b_start, &hello, &bob.device)
+            .unwrap();
+        let proof = a_pending.proof().clone();
+        let a_sess = a
+            .finish_device_session(a_pending, b_pending.proof())
+            .unwrap();
+        let b_sess = b.finish_device_session(b_pending, &proof).unwrap();
+        ((conn_a, a_sess), (conn_b, b_sess))
+    };
+
+    // Retain out-of-order [f2, f1] in one RetainReplicaBatch, compact into snapshot.
+    let (_la, lb) = connect_pair(sender.kernel().unwrap(), receiver.kernel().unwrap());
+    let outcome = receiver
+        .receive_replica_candidates_batch(
+            &lb.1,
+            &lb.0,
+            DOMAIN,
+            vec![f2.original().clone(), f1.original().clone()],
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(outcome.retained.len(), 2);
+    assert!(outcome.deferred.is_empty());
+    assert!(outcome.missing_dependencies.is_empty());
+    assert!(receiver.compact_snapshot(&mut entropy).unwrap());
+    drop(lb);
+    drop(receiver);
+
+    // Reopen across snapshot, retain f3 in the post-compaction tail via RetainReplicaBatch.
+    let mut reopened = ResourceSession::open(
+        receiver_repo.clone(),
+        STORE,
+        store_key(),
+        &mut Entropy(0xc7),
+    )
+    .unwrap();
+    assert!(
+        reopened
+            .kernel()
+            .unwrap()
+            .has_resource_fact(DOMAIN, RESOURCE, f1.id())
+            .unwrap()
+    );
+    assert!(
+        reopened
+            .kernel()
+            .unwrap()
+            .has_resource_fact(DOMAIN, RESOURCE, f2.id())
+            .unwrap()
+    );
+
+    let (_la2, lb2) = connect_pair(sender.kernel().unwrap(), reopened.kernel().unwrap());
+    let outcome2 = reopened
+        .receive_replica_candidates_batch(
+            &lb2.1,
+            &lb2.0,
+            DOMAIN,
+            vec![f3.original().clone()],
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(outcome2.retained.len(), 1);
+    drop(lb2);
+    drop(reopened);
+
+    // Final reopen checks all 3 facts across snapshot + tail.
+    let final_session =
+        ResourceSession::open(receiver_repo, STORE, store_key(), &mut Entropy(0xc8)).unwrap();
+    let fk = final_session.kernel().unwrap();
+    for fact_id in [f1.id(), f2.id(), f3.id()] {
+        assert!(fk.has_resource_fact(DOMAIN, RESOURCE, fact_id).unwrap());
+    }
 }

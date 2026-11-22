@@ -12,6 +12,7 @@ mod convergence;
 mod custody;
 mod domain_control;
 mod domain_seal;
+mod domain_sync;
 mod domain_user_control;
 mod error;
 mod file_fetch;
@@ -54,6 +55,10 @@ pub use domain_control::{
 pub use domain_seal::{
     DomainSealClient, DomainSealFetch, DomainSealFetchProgress, DomainSealIncoming,
     DomainSealOpening, DomainSealReply, DomainSealRequest, DomainSealServer,
+};
+pub use domain_sync::{
+    DomainSyncClient, DomainSyncIncoming, DomainSyncIncomingRequest, DomainSyncOpening,
+    DomainSyncResponder, DomainSyncServer,
 };
 pub use domain_user_control::{
     DomainUserControlClient, DomainUserControlFetch, DomainUserControlFetchProgress,

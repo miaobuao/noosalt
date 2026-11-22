@@ -27,8 +27,6 @@ pub(crate) use peer::connect_device_session_for_test;
 pub(crate) use onboarding::{poll_enrollee_once, try_claim_invitation_entrypoints};
 
 const MAX_CONCURRENT_PEER_SYNCS: usize = 8;
-const MAX_CONCURRENT_META_STREAMS: usize = 8;
-const MAX_CONCURRENT_BODY_STREAMS: usize = 4;
 const PENDING_INVITATION_IDLE_CAP: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const INVITATION_MULTI_ENTRYPOINT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -77,11 +75,6 @@ pub(crate) fn parse_transport_addr(raw: &str) -> Option<TransportAddr> {
         None
     }
 }
-
-#[cfg(not(target_arch = "wasm32"))]
-type BoxedLocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-#[cfg(target_arch = "wasm32")]
-type BoxedLocalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 fn next_backoff_delay(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(6);

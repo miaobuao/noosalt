@@ -123,6 +123,7 @@ pub(crate) enum SessionEvent {
         objects: Vec<ObjectDescriptor>,
         admitted: Vec<Arc<SignedResourceFact>>,
     },
+    RetainReplicaBatch(Vec<Arc<SignedResourceFact>>),
 }
 
 impl SessionEvent {
@@ -344,6 +345,13 @@ impl SessionEvent {
                     Self::protect_original(&opened, retention)?;
                 }
             }
+            Self::RetainReplicaBatch(facts) => {
+                for fact in facts {
+                    let opened =
+                        crate::facts::open_original_arc_cached(kernel, store, fact, phase_cache)?;
+                    kernel.retain_history_candidate(&opened)?;
+                }
+            }
         }
         Ok(())
     }
@@ -476,6 +484,13 @@ impl WireValue for SessionEvent {
                     fact.encode(encoder);
                 }
             }
+            Self::RetainReplicaBatch(facts) => {
+                encoder.unsigned(27);
+                encoder.array(facts.len() as u64);
+                for fact in facts {
+                    fact.encode(encoder);
+                }
+            }
         }
     }
 
@@ -553,6 +568,21 @@ impl WireValue for SessionEvent {
                     return Err(DecodeError::InvalidValue);
                 }
                 Ok(Self::CommitBundle { objects, admitted })
+            }
+            27 => {
+                let len = decoder.array_len()?;
+                if len == 0 || len > decoder.remaining_len() as u64 {
+                    return Err(if len == 0 {
+                        DecodeError::InvalidValue
+                    } else {
+                        DecodeError::Truncated
+                    });
+                }
+                let mut facts = Vec::with_capacity(len.min(128) as usize);
+                for _ in 0..len {
+                    facts.push(Arc::new(SignedResourceFact::decode(decoder)?));
+                }
+                Ok(Self::RetainReplicaBatch(facts))
             }
             _ => Err(DecodeError::UnsupportedProfile),
         }

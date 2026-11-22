@@ -279,6 +279,7 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::InstallKeyShard { .. }
                     | SessionEvent::WriteResourceGrant(_)
                     | SessionEvent::CommitBundle { .. }
+                    | SessionEvent::RetainReplicaBatch(_)
             )
         {
             return Ok(());

@@ -28,6 +28,7 @@ pub struct ReplicaDomainSealRound {
     index: Option<HistorySealIndex>,
     missing: VecDeque<FactId>,
     staged: BTreeMap<FactId, OpenedResourceFact>,
+    phase_cache: crate::facts::PhaseSecretCache,
     requested: Option<ReplicaDomainSealRequest>,
 }
 
@@ -146,6 +147,7 @@ impl<R: Repository> ResourceSession<R> {
             index: None,
             missing: VecDeque::new(),
             staged: BTreeMap::new(),
+            phase_cache: crate::facts::PhaseSecretCache::new(),
             requested: None,
         })
     }
@@ -216,10 +218,11 @@ impl<R: Repository> ResourceSession<R> {
                     round.requested = None;
                     return Ok(ReplicaDomainSealRoundInput::RetainedFact);
                 }
-                let opened = crate::facts::open_original_with_guard(
+                let opened = crate::facts::open_original_cached_with_guard(
                     &self.kernel,
                     &self.store,
                     &original,
+                    &mut round.phase_cache,
                     &mut |kernel| {
                         kernel.check_replica_domain_seal_intake(
                             &round.intake,
@@ -281,6 +284,94 @@ impl<R: Repository> ResourceSession<R> {
             round.staged.remove(&id);
             return Ok(ReplicaDomainSealStep::RetainedFact(id));
         }
+        self.settle_replica_domain_seal(round, session, connection, entropy)
+    }
+
+    pub fn advance_replica_domain_seal_batched(
+        &mut self,
+        round: &mut ReplicaDomainSealRound,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaDomainSealStep, IntentError> {
+        self.check_replica_domain_seal_round(round, session, connection)?;
+        let domain = round.domain();
+        let control = round.control();
+        let Some(seal) = round.intake.expected_seal() else {
+            return Ok(ReplicaDomainSealStep::Complete);
+        };
+        if !seal.is_empty(domain) && round.index.is_none() {
+            round.requested = Some(ReplicaDomainSealRequest::Index(control));
+            return Ok(ReplicaDomainSealStep::FetchIndex(control));
+        }
+        if let Some(&fact) = round.missing.front() {
+            round.requested = Some(ReplicaDomainSealRequest::Fact { control, fact });
+            return Ok(ReplicaDomainSealStep::FetchFact { control, fact });
+        }
+        if !round.staged.is_empty() {
+            let ordered_ids = topo_sort_staged_facts(&round.staged)?;
+            self.kernel
+                .check_replica_domain_seal_intake(&round.intake, session, connection)?;
+            let mut originals = Vec::with_capacity(ordered_ids.len());
+            let mut last_id = None;
+            for id in &ordered_ids {
+                let opened = round
+                    .staged
+                    .get(id)
+                    .expect("topologically sorted staged fact exists");
+                match self.kernel.retain_history_candidate(opened) {
+                    Ok(retained_id) => {
+                        originals.push(opened.original_arc());
+                        last_id = Some(retained_id);
+                    }
+                    Err(err) => {
+                        if !originals.is_empty() {
+                            let _ = self.persist_event_with_guard(
+                                super::SessionEvent::RetainReplicaBatch(originals),
+                                Vec::new(),
+                                None,
+                                entropy,
+                                &mut |kernel| {
+                                    kernel.check_replica_domain_seal_intake(
+                                        &round.intake,
+                                        session,
+                                        connection,
+                                    )?;
+                                    Ok(())
+                                },
+                            );
+                        }
+                        return Err(err.into());
+                    }
+                }
+            }
+            self.persist_event_with_guard(
+                super::SessionEvent::RetainReplicaBatch(originals),
+                Vec::new(),
+                None,
+                entropy,
+                &mut |kernel| {
+                    kernel.check_replica_domain_seal_intake(&round.intake, session, connection)?;
+                    Ok(())
+                },
+            )?;
+            round.staged.clear();
+            return Ok(ReplicaDomainSealStep::RetainedFact(
+                last_id.expect("non-empty staged batch produced last_id"),
+            ));
+        }
+        self.settle_replica_domain_seal(round, session, connection, entropy)
+    }
+
+    fn settle_replica_domain_seal(
+        &mut self,
+        round: &mut ReplicaDomainSealRound,
+        session: &DeviceSession,
+        connection: &AuthenticatedConnection,
+        entropy: &mut impl EntropySource,
+    ) -> Result<ReplicaDomainSealStep, IntentError> {
+        let domain = round.domain();
+        let control = round.control();
         let empty = HistorySealIndex::empty(domain);
         let index = round.index.as_ref().unwrap_or(&empty);
         let transition = self
@@ -329,4 +420,49 @@ impl<R: Repository> ResourceSession<R> {
         authority.qualified_control()?;
         Ok(authority.seal_boundary_plan(through)?)
     }
+}
+
+fn topo_sort_staged_facts(
+    staged: &BTreeMap<FactId, OpenedResourceFact>,
+) -> Result<Vec<FactId>, IntentError> {
+    let mut in_degree: BTreeMap<FactId, usize> = BTreeMap::new();
+    let mut children: BTreeMap<FactId, Vec<FactId>> = BTreeMap::new();
+    for (&id, opened) in staged {
+        let mut deg = 0_usize;
+        for &parent in opened.body().parents.as_slice() {
+            if staged.contains_key(&parent) {
+                deg += 1;
+                children.entry(parent).or_default().push(id);
+            }
+        }
+        in_degree.insert(id, deg);
+    }
+
+    let mut queue = VecDeque::new();
+    for (&id, &deg) in &in_degree {
+        if deg == 0 {
+            queue.push_back(id);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(staged.len());
+    while let Some(id) = queue.pop_front() {
+        ordered.push(id);
+        if let Some(deps) = children.get(&id) {
+            for &child in deps {
+                let deg = in_degree
+                    .get_mut(&child)
+                    .expect("child of staged node exists in in_degree");
+                *deg -= 1;
+                if *deg == 0 {
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+
+    if ordered.len() != staged.len() {
+        return Err(RuleError::InvalidResourceMetadata.into());
+    }
+    Ok(ordered)
 }

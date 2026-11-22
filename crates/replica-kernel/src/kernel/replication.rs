@@ -33,6 +33,7 @@ pub use inventory::{
 mod body;
 pub use body::{ReplicaFileIntake, ReplicaFileView};
 mod catalog;
+mod domain_sync;
 mod management;
 mod pairing;
 mod public_read;

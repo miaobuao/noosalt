@@ -50,7 +50,8 @@ async fn accept_body(link: &DeviceConnection) -> Result<BodyIncoming<'_>, Transp
         | ReplicaIncoming::ManagementRequest(_)
         | ReplicaIncoming::UserCatalog(_)
         | ReplicaIncoming::DomainCatalog(_)
-        | ReplicaIncoming::KeyShard(_) => Err(TransportError::WrongProtocol),
+        | ReplicaIncoming::KeyShard(_)
+        | ReplicaIncoming::DomainSync(_) => Err(TransportError::WrongProtocol),
     }
 }
 
