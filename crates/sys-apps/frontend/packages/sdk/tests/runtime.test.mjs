@@ -345,6 +345,7 @@ test("attaches directly to window.top with one-shot webAttachNonce", async () =>
 
 test("native loopback transport uses binary framing, X-Noosalt-Token, replaceState, and authenticated WS events", async () => {
   const fetchCalls = [];
+  const mkdirParams = [];
   const wsSockets = [];
   const wsSent = [];
 
@@ -405,6 +406,32 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
         status: 200,
         headers: { "Content-Type": NOOSALT_FRAME_MIME },
       });
+    }
+    if (parsed.method === "vfs.mkdir") {
+      mkdirParams.push(parsed.params);
+      return new Response(JSON.stringify({ ok: true, result: null }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (parsed.method === "vfs.stat") {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          result: {
+            path: "/space/apps",
+            kind: "Directory",
+            size: 0,
+            readonly: false,
+            writePolicy: "managers_only",
+            creatorUserHex: "aa",
+          },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        },
+      );
     }
     if (parsed.method === "wm.setActiveWindow") {
       return new Response(JSON.stringify({ ok: true, result: null }), {
@@ -479,5 +506,14 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
   assert.equal(picked[1].name, "b.bin");
   assert.deepEqual(Array.from(picked[1].bytes), [3, 4, 5]);
 
+  await api.vfs.mkdir("/space/apps", { writePolicy: "managers_only" });
+  await api.vfs.mkdir("/space/default");
+  assert.deepEqual(mkdirParams, [
+    { path: "/space/apps", writePolicy: "managers_only" },
+    { path: "/space/default" },
+  ]);
+  const st = await api.vfs.stat("/space/apps");
+  assert.equal(st.writePolicy, "managers_only");
+  assert.equal(st.creatorUserHex, "aa");
   await api.wm.setActiveWindow(77);
 });

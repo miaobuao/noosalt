@@ -20,8 +20,8 @@ use crate::control::next;
 use crate::identity::VerifiedDevice;
 use crate::keys::{
     DomainIndexBinding, KeyDistribution, KeyDistributionPayload, KeyShardTree, PhaseAccessGrant,
-    PhaseAccessGrantSource, PhaseKeySource, PhaseMaterialEvidence, PhaseSecretBinding,
-    RecipientPlan,
+    PhaseAccessGrantSource, PhaseKeySource, PhaseMaterialEvidence, PhaseMaterialEvidenceKind,
+    PhaseSecretBinding, PublicReadKeyMaterial, RecipientPlan,
 };
 use crate::{RuleError, Subject};
 
@@ -36,7 +36,7 @@ struct ResolvedPhaseEnvelope<'a> {
 pub struct PreparedKeyDistribution {
     distribution: KeyDistribution,
     secret: PhaseSecret,
-    shards: KeyShardTree,
+    shards: Option<KeyShardTree>,
 }
 
 impl PreparedKeyDistribution {
@@ -48,8 +48,8 @@ impl PreparedKeyDistribution {
         &self.secret
     }
 
-    pub fn shards(&self) -> &KeyShardTree {
-        &self.shards
+    pub fn shards(&self) -> Option<&KeyShardTree> {
+        self.shards.as_ref()
     }
 }
 
@@ -147,6 +147,36 @@ impl Kernel {
         self.check_domain_index_key(domain, index)?;
         let base = authority.current_control()?;
         let phase = next(authority.current_phase()?)?;
+        if authority.visibility() == protocol_types::DomainVisibility::PublicRead {
+            let zero_root = ObjectId::from_bytes([0; 32]);
+            let context = KeyDistribution::context_for_parts(
+                domain, base, phase, profile, nonce, 0, 0, 0, zero_root,
+            );
+            let secret = PhaseSecret::generate(entropy)?;
+            let material = PublicReadKeyMaterial {
+                phase_secret: *secret.expose_secret(),
+                index_key: *index.expose_secret(),
+            };
+            let distribution = KeyDistribution {
+                domain,
+                base,
+                phase,
+                profile,
+                nonce,
+                member_count: 0,
+                recipient_count: 0,
+                shard_count: 0,
+                plan_root: zero_root,
+                shards_root: zero_root,
+                commitment: secret.commitment(&context),
+                payload: KeyDistributionPayload::PublicRead(Box::new(material)),
+            };
+            return Ok(PreparedKeyDistribution {
+                distribution,
+                secret,
+                shards: None,
+            });
+        }
         let members = authority.members()?;
         if members.is_empty() {
             return Err(RuleError::RecipientsMismatch);
@@ -261,7 +291,7 @@ impl Kernel {
         Ok(PreparedKeyDistribution {
             distribution,
             secret,
-            shards: tree,
+            shards: Some(tree),
         })
     }
 
@@ -360,6 +390,9 @@ impl Kernel {
     ) -> Result<PhaseAccessGrant, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(domain)?;
+        if authority.visibility() == protocol_types::DomainVisibility::PublicRead {
+            return Err(RuleError::InvalidChange);
+        }
         let caller_role = authority
             .member_roles()?
             .get(&caller.subject.user)
@@ -480,7 +513,8 @@ impl Kernel {
         let domain = handle.binding.context.domain;
         self.check_generations(handle.instance, domain, &handle.generations)?;
         self.current_subject(handle.caller)?;
-        self.authority(domain)?.can_read(handle.caller.user)?;
+        self.authority(domain)?
+            .can_read_content(handle.caller.user)?;
         Ok(&handle.binding)
     }
 
@@ -492,18 +526,78 @@ impl Kernel {
         let binding = self.phase_secret_binding(handle)?;
         let authority = self.authority(binding.context.domain)?;
         let source = authority.key_source()?;
+        if let Some(material) = source.distribution.public_read_material() {
+            if source.binding() != binding {
+                return Err(RuleError::WrongScope);
+            }
+            source.distribution.verify_public_read_material(
+                material,
+                authority.domain_index_binding().commitment,
+            )?;
+            return Ok(PhaseSecret::from_bytes(material.phase_secret));
+        }
         let resolved = self.resolve_phase_envelope(authority, source, handle.caller, false)?;
         PhaseMaterialEvidence {
             binding,
-            context: resolved.context,
-            recipient: recipient(&self.current_subject(handle.caller)?),
-            envelope: resolved.envelope,
+            kind: PhaseMaterialEvidenceKind::Envelope {
+                context: resolved.context,
+                recipient: recipient(&self.current_subject(handle.caller)?),
+                envelope: Box::new(resolved.envelope),
+            },
         }
         .decrypt(key)
     }
 
-    /// Receive only this current device's original signed phase envelope. The
-    /// selected head may still await metadata seals; no output handle is opened.
+    /// Open publicly disclosed phase key material for any `PublicRead` domain
+    /// at historical or live control `policy` without requiring domain membership.
+    pub fn open_public_read_phase_secret(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+        policy: DomainControlId,
+    ) -> Result<PhaseSecret, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        if authority.visibility() != protocol_types::DomainVisibility::PublicRead {
+            return Err(RuleError::InvalidChange);
+        }
+        authority.can_disclose_source(caller.subject.user, policy)?;
+        let source = authority.control_key_source(policy)?;
+        let material = source
+            .distribution
+            .public_read_material()
+            .ok_or(RuleError::InvalidChange)?;
+        source
+            .distribution
+            .verify_public_read_material(material, authority.domain_index_binding().commitment)?;
+        Ok(PhaseSecret::from_bytes(material.phase_secret))
+    }
+
+    /// Open publicly disclosed domain index key for any `PublicRead` domain
+    /// without requiring domain membership or an HPKE receiving key.
+    pub fn open_public_read_domain_index(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<DomainIndexKey, RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(domain)?;
+        if authority.visibility() != protocol_types::DomainVisibility::PublicRead {
+            return Err(RuleError::InvalidChange);
+        }
+        authority.can_read_content(caller.subject.user)?;
+        let source = authority.key_source()?;
+        let material = source
+            .distribution
+            .public_read_material()
+            .ok_or(RuleError::InvalidChange)?;
+        let index = DomainIndexKey::from_bytes(domain, material.index_key);
+        self.check_domain_index_key(domain, &index)?;
+        Ok(index)
+    }
+
+    /// Receive only this current device's original signed phase envelope or public-read material.
+    /// The selected head may still await metadata seals; no output handle is opened.
     pub fn phase_material_evidence(
         &self,
         caller: &Caller,
@@ -511,12 +605,10 @@ impl Kernel {
     ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(domain)?;
-        let (source, context, envelope) = self.phase_material_source(caller.subject, authority)?;
+        let (source, kind) = self.phase_material_source(caller.subject, authority)?;
         Ok(PhaseMaterialEvidence {
             binding: source.binding(),
-            context,
-            recipient: recipient(&self.current_subject(caller.subject)?),
-            envelope,
+            kind,
         })
     }
 
@@ -528,7 +620,7 @@ impl Kernel {
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
         let authority = self.authority(binding.context.domain)?;
-        let (source, _, _) = self.phase_material_source(subject, authority)?;
+        let (source, _) = self.phase_material_source(subject, authority)?;
         if source.binding() != binding {
             return Err(RuleError::WrongScope);
         }
@@ -539,18 +631,25 @@ impl Kernel {
         &self,
         subject: Subject,
         authority: &'a Authority,
-    ) -> Result<
-        (
-            &'a Arc<PhaseKeySource>,
-            &'a EnvelopeContextV1,
-            KeyEnvelopeV1,
-        ),
-        RuleError,
-    > {
-        self.current_subject(subject)?;
+    ) -> Result<(&'a Arc<PhaseKeySource>, PhaseMaterialEvidenceKind<'a>), RuleError> {
+        let device = self.current_subject(subject)?;
         let source = authority.material_key_source(subject.user)?;
+        if let Some(material) = source.distribution.public_read_material() {
+            source.distribution.verify_public_read_material(
+                material,
+                authority.domain_index_binding().commitment,
+            )?;
+            return Ok((source, PhaseMaterialEvidenceKind::PublicRead(material)));
+        }
         let resolved = self.resolve_phase_envelope(authority, source, subject, false)?;
-        Ok((source, resolved.context, resolved.envelope))
+        Ok((
+            source,
+            PhaseMaterialEvidenceKind::Envelope {
+                context: resolved.context,
+                recipient: recipient(&device),
+                envelope: Box::new(resolved.envelope),
+            },
+        ))
     }
 
     /// Receive an original distribution from an explicit live selected ancestor.
@@ -563,13 +662,10 @@ impl Kernel {
     ) -> Result<PhaseMaterialEvidence<'_>, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(domain)?;
-        let (source, context, envelope) =
-            self.phase_material_source_at(caller.subject, authority, policy)?;
+        let (source, kind) = self.phase_material_source_at(caller.subject, authority, policy)?;
         Ok(PhaseMaterialEvidence {
             binding: source.binding(),
-            context,
-            recipient: recipient(&self.current_subject(caller.subject)?),
-            envelope,
+            kind,
         })
     }
 
@@ -582,7 +678,7 @@ impl Kernel {
         binding: &PhaseSecretBinding,
     ) -> Result<(), RuleError> {
         let authority = self.authority(binding.context.domain)?;
-        let (source, _, _) = self.phase_material_source_at(subject, authority, policy)?;
+        let (source, _) = self.phase_material_source_at(subject, authority, policy)?;
         if source.binding() != binding {
             return Err(RuleError::WrongScope);
         }
@@ -594,18 +690,25 @@ impl Kernel {
         subject: Subject,
         authority: &'a Authority,
         policy: DomainControlId,
-    ) -> Result<
-        (
-            &'a Arc<PhaseKeySource>,
-            &'a EnvelopeContextV1,
-            KeyEnvelopeV1,
-        ),
-        RuleError,
-    > {
-        self.current_subject(subject)?;
+    ) -> Result<(&'a Arc<PhaseKeySource>, PhaseMaterialEvidenceKind<'a>), RuleError> {
+        let device = self.current_subject(subject)?;
         let source = authority.material_key_source_at(subject.user, policy)?;
+        if let Some(material) = source.distribution.public_read_material() {
+            source.distribution.verify_public_read_material(
+                material,
+                authority.domain_index_binding().commitment,
+            )?;
+            return Ok((source, PhaseMaterialEvidenceKind::PublicRead(material)));
+        }
         let resolved = self.resolve_phase_envelope(authority, source, subject, false)?;
-        Ok((source, resolved.context, resolved.envelope))
+        Ok((
+            source,
+            PhaseMaterialEvidenceKind::Envelope {
+                context: resolved.context,
+                recipient: recipient(&device),
+                envelope: Box::new(resolved.envelope),
+            },
+        ))
     }
 
     pub fn open_domain_index_handle(
@@ -615,7 +718,7 @@ impl Kernel {
     ) -> Result<DomainIndexHandle, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(domain)?;
-        authority.can_read(caller.subject.user)?;
+        authority.can_read_content(caller.subject.user)?;
         Ok(DomainIndexHandle {
             caller: caller.subject,
             instance: self.instance,
@@ -631,7 +734,7 @@ impl Kernel {
         self.check_generations(handle.instance, handle.binding.domain, &handle.generations)?;
         self.current_subject(handle.caller)?;
         self.authority(handle.binding.domain)?
-            .can_read(handle.caller.user)?;
+            .can_read_content(handle.caller.user)?;
         Ok(&handle.binding)
     }
 
@@ -645,6 +748,14 @@ impl Kernel {
         let binding = self.domain_index_binding(handle)?;
         let authority = self.authority(binding.domain)?;
         let source = self.current_phase_source(handle.caller, binding.domain)?;
+        if let Some(material) = source.distribution.public_read_material() {
+            source
+                .distribution
+                .verify_public_read_material(material, binding.commitment)?;
+            let index = DomainIndexKey::from_bytes(binding.domain, material.index_key);
+            self.check_domain_index_key(binding.domain, &index)?;
+            return Ok(index);
+        }
         let resolved = self.resolve_phase_envelope(authority, source, handle.caller, true)?;
         let (index_context, envelope) = resolved.index.ok_or(RuleError::NotAuthorized)?;
         let expected = recipient(&self.current_subject(handle.caller)?);
@@ -708,8 +819,15 @@ impl Kernel {
     ) -> Result<&Arc<PhaseKeySource>, RuleError> {
         self.current_subject(subject)?;
         let authority = self.authority(domain)?;
-        authority.can_read(subject.user)?;
+        authority.can_read_content(subject.user)?;
         let source = authority.key_source()?;
+        if let Some(material) = source.distribution.public_read_material() {
+            source.distribution.verify_public_read_material(
+                material,
+                authority.domain_index_binding().commitment,
+            )?;
+            return Ok(source);
+        }
         self.resolve_phase_envelope(authority, source, subject, true)?;
         Ok(source)
     }
@@ -757,6 +875,7 @@ impl Kernel {
                     }
                 }
             }
+            KeyDistributionPayload::PublicRead(_) => {}
         }
         for pg in authority.matching_phase_grants(source.binding().distribution) {
             if let Some(rev) = current_rev
@@ -915,15 +1034,20 @@ impl Kernel {
         distribution: &KeyDistribution,
     ) -> Result<(), RuleError> {
         let domain = authority.domain();
-        if distribution.domain != domain
-            || distribution.member_count == 0
-            || distribution.shard_count == 0
-            || distribution.member_count < distribution.shard_count
-        {
+        if distribution.domain != domain {
             return Err(RuleError::RecipientsMismatch);
         }
         match &distribution.payload {
             KeyDistributionPayload::Inline(shard) => {
+                if authority.visibility() != protocol_types::DomainVisibility::PrivateEncrypted {
+                    return Err(RuleError::InvalidChange);
+                }
+                if distribution.member_count == 0
+                    || distribution.shard_count == 0
+                    || distribution.member_count < distribution.shard_count
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
                 let members = authority.control_members_at(distribution.base)?;
                 if distribution.shard_count != 1
                     || shard.shard_index != 0
@@ -946,12 +1070,34 @@ impl Kernel {
                 }
             }
             KeyDistributionPayload::External => {
-                if distribution.shard_count < 2
+                if authority.visibility() != protocol_types::DomainVisibility::PrivateEncrypted {
+                    return Err(RuleError::InvalidChange);
+                }
+                if distribution.member_count == 0
+                    || distribution.shard_count < 2
+                    || distribution.member_count < distribution.shard_count
                     || distribution.member_count as usize
                         != authority.control_member_count_at(distribution.base)?
                 {
                     return Err(RuleError::RecipientsMismatch);
                 }
+            }
+            KeyDistributionPayload::PublicRead(material) => {
+                if authority.visibility() != protocol_types::DomainVisibility::PublicRead {
+                    return Err(RuleError::InvalidChange);
+                }
+                if distribution.member_count != 0
+                    || distribution.recipient_count != 0
+                    || distribution.shard_count != 0
+                    || distribution.plan_root != ObjectId::from_bytes([0; 32])
+                    || distribution.shards_root != ObjectId::from_bytes([0; 32])
+                {
+                    return Err(RuleError::RecipientsMismatch);
+                }
+                distribution.verify_public_read_material(
+                    material,
+                    authority.domain_index_binding().commitment,
+                )?;
             }
         }
         Ok(())
@@ -994,6 +1140,13 @@ impl Kernel {
                             &shard.recipients,
                         )?;
                     }
+                }
+                Ok(())
+            }
+            KeyDistributionPayload::PublicRead(_) => {
+                let authority = self.authority(domain)?;
+                if authority.visibility() != protocol_types::DomainVisibility::PublicRead {
+                    return Err(RuleError::InvalidChange);
                 }
                 Ok(())
             }

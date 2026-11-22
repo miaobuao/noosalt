@@ -2,9 +2,9 @@ use protocol_crypto::EntropySource;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::{CanonicalSet, LocalRecordId, OperationId};
-use replica_kernel::Subject;
 use replica_kernel::files::{ResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{Repository, StoredRecord};
+use replica_kernel::{SignedGrantV1, Subject};
 
 use crate::store::EncryptedStore;
 use crate::{FileWriteIntent, IntentError};
@@ -18,6 +18,7 @@ pub(crate) struct FileOperation {
     pub fact: Option<ResourceFact>,
     pub candidate: Option<SignedResourceFact>,
     pub committed: bool,
+    pub write_grant: Option<Box<SignedGrantV1>>,
 }
 
 impl FileOperation {
@@ -96,25 +97,33 @@ impl FileOperation {
             || fact.domain != target.domain
             || fact.resource != target.resource
             || version.content.domain() != target.domain
+            || fact.write_grant != self.write_grant
         {
             return false;
         }
         match &self.intent {
             FileWriteIntent::Create {
-                profile, content, ..
+                profile,
+                content,
+                write_policy,
+                ..
             } => {
                 fact.is_genesis()
                     && fact.profile == *profile
                     && version.content == *content
                     && version.adopted_from.is_none()
+                    && version.write_policy == Some(*write_policy)
             }
             FileWriteIntent::Save { base, content, .. } => {
                 fact.parents.as_slice() == [base.fact_id()]
                     && version.content == *content
                     && version.adopted_from.is_none()
+                    && version.write_policy.is_none()
             }
             FileWriteIntent::Restore { source, .. } => {
-                fact.parents.as_slice().len() == 1 && version.adopted_from == Some(source.fact_id())
+                fact.parents.as_slice().len() == 1
+                    && version.adopted_from == Some(source.fact_id())
+                    && version.write_policy.is_none()
             }
             FileWriteIntent::Merge {
                 parents, content, ..
@@ -130,6 +139,7 @@ impl FileOperation {
                     && fact.parents == expected
                     && version.content == *content
                     && version.adopted_from.is_none()
+                    && version.write_policy.is_none()
             }
         }
     }
@@ -137,7 +147,7 @@ impl FileOperation {
 
 impl WireValue for FileOperation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(7);
+        encoder.array(if self.write_grant.is_some() { 8 } else { 7 });
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
         self.id.encode(encoder);
@@ -151,10 +161,16 @@ impl WireValue for FileOperation {
             None => encoder.null(),
         }
         encoder.boolean(self.committed);
+        if let Some(grant) = &self.write_grant {
+            grant.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(7)?;
+        let len = decoder.array_len()?;
+        if !matches!(len, 7 | 8) {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         SchemaVersion::decode(decoder)?;
         let operation = Self {
             subject: Subject::decode(decoder)?,
@@ -163,6 +179,11 @@ impl WireValue for FileOperation {
             fact: decoder.optional()?,
             candidate: decoder.optional()?,
             committed: decoder.boolean()?,
+            write_grant: if len == 8 {
+                Some(Box::new(SignedGrantV1::decode(decoder)?))
+            } else {
+                None
+            },
         };
         if !operation.consistent() {
             return Err(DecodeError::InvalidValue);
@@ -232,6 +253,7 @@ mod tests {
                 target,
                 profile,
                 content: content.clone(),
+                write_policy: ResourceWritePolicy::DomainEditors,
             },
             fact: Some(ResourceFact {
                 domain: target.domain,
@@ -246,10 +268,13 @@ mod tests {
                 metadata: ResourceMetadata::File(FileVersion {
                     content,
                     adopted_from: None,
+                    write_policy: Some(ResourceWritePolicy::DomainEditors),
                 }),
+                write_grant: None,
             }),
             candidate: None,
             committed: false,
+            write_grant: None,
         }
     }
 

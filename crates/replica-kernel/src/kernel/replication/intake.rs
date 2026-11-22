@@ -150,7 +150,7 @@ impl Kernel {
         target: ResourceRef,
     ) -> Result<ReplicaIntake, RuleError> {
         let peer = self.check_device_session(session, connection)?;
-        self.authority(target.domain)?.can_read(peer.user)?;
+        self.authority(target.domain)?.can_read_content(peer.user)?;
         Ok(ReplicaIntake {
             session: Arc::downgrade(&session.guard),
             qualification: self.qualify_subject_read(
@@ -221,7 +221,7 @@ impl Kernel {
         let peer = self.check_bound_device_session(&session, connection)?;
         self.check_read_qualification(&intake.qualification)?;
         self.authority(intake.qualification.domain)?
-            .can_read(peer.user)?;
+            .can_read_content(peer.user)?;
         Ok(())
     }
 }

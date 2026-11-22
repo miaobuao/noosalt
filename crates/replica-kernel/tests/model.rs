@@ -37,3 +37,5 @@ mod scopes;
 mod sessions;
 #[path = "model/support.rs"]
 mod support;
+#[path = "model/write_policy.rs"]
+mod write_policy;

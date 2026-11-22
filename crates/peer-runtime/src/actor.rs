@@ -7,6 +7,7 @@ mod files;
 mod incoming;
 mod lifecycle;
 mod pairing;
+mod public_read;
 mod realtime;
 mod state;
 mod types;

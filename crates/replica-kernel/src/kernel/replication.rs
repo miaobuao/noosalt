@@ -35,6 +35,7 @@ pub use body::{ReplicaFileIntake, ReplicaFileView};
 mod catalog;
 mod management;
 mod pairing;
+mod public_read;
 mod user_control;
 pub use user_control::{ReplicaUserControlIntake, UserControlIntakeInvalidated};
 
@@ -133,7 +134,7 @@ impl Kernel {
     ) -> Result<ReplicaView, RuleError> {
         let peer = self.check_device_session(session, connection)?;
         self.authority(target.domain)?
-            .can_read(session.local_subject().user)?;
+            .can_read_content(session.local_subject().user)?;
         let read = self.open_subject_read(peer, target.domain, target.resource, proofs)?;
         Ok(ReplicaView {
             session: Arc::downgrade(&session.guard),

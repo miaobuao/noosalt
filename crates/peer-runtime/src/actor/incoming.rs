@@ -121,6 +121,10 @@ async fn handle_incoming_transport<
             let _ = handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await;
             None
         }
+        TransportProtocol::PublicRead => {
+            let _ = handle_incoming_public_read(&inner, transport, permit).await;
+            None
+        }
         TransportProtocol::Custom(_) => {
             let mut transport = transport;
             transport.close();
@@ -860,5 +864,43 @@ async fn serve_replica_stream<
             }
         }
     }
+    Ok(())
+}
+
+async fn handle_incoming_public_read<
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+>(
+    inner: &RuntimeInner<R, O>,
+    transport: TransportConnection,
+    permit: OwnedSemaphorePermit,
+) -> Result<(), TransportError> {
+    drop(permit);
+    let mut server = transport.accept_public_read()?;
+    let mut shutdown_rx = inner.subscribe_shutdown();
+    loop {
+        if *shutdown_rx.borrow() || inner.is_shutdown() {
+            break;
+        }
+        let next = tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            req = server.receive() => req?,
+        };
+        let Some(req) = next else {
+            break;
+        };
+        let resp = inner
+            .with_committed_session_and_objects(|session, objects, _| {
+                Ok(session.public_read_response(objects, &req)?)
+            })
+            .await?;
+        tokio::select! {
+            biased;
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            res = server.respond(&resp) => res?,
+        }
+    }
+    server.close();
     Ok(())
 }

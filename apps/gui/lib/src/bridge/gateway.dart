@@ -140,6 +140,7 @@ abstract interface class ClientGateway {
     required BigInt nodeId,
     required BigInt desktopPid,
     required String appId,
+    String? sourceSpaceHex,
   });
 
   Future<List<ProcessSummaryDto>> procList({
@@ -173,21 +174,25 @@ abstract interface class ClientGateway {
   Future<PackageSummaryDto> pkgInspectCatalog({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
   });
 
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
+    required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
   });
 
   Future<PackageUninstallOutcomeDto> pkgUninstall({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
   });
 
@@ -206,6 +211,7 @@ abstract interface class ClientGateway {
     required String path,
     required String action,
     required String targetAppId,
+    String? targetSourceSpaceHex,
     BindingScopeDto? saveBindingScope,
     BindingMatchKindDto? saveBindingMatchKind,
   });
@@ -230,6 +236,7 @@ abstract interface class ClientGateway {
     required BindingMatchKindDto matchKind,
     required String key,
     required String targetPackageId,
+    String? targetSourceSpaceHex,
     String? targetUnitId,
   });
 
@@ -266,10 +273,19 @@ abstract interface class ClientGateway {
     required List<int> data,
   });
 
+  Future<void> vfsWriteWithPolicy({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+    required VfsWritePolicyDto writePolicy,
+  });
+
   Future<void> vfsMkdir({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    VfsWritePolicyDto? writePolicy,
   });
 
   Future<void> vfsRemove({
@@ -705,11 +721,13 @@ class FrbClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt desktopPid,
     required String appId,
+    String? sourceSpaceHex,
   }) =>
       frb.procSpawnApp(
         nodeId: nodeId,
         desktopPid: desktopPid,
         appId: appId,
+        sourceSpaceHex: sourceSpaceHex,
       );
 
   @override
@@ -760,11 +778,13 @@ class FrbClientGateway implements ClientGateway {
   Future<PackageSummaryDto> pkgInspectCatalog({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
   }) =>
       frb.pkgInspectCatalog(
         nodeId: nodeId,
         pid: pid,
+        sourceSpaceHex: sourceSpaceHex,
         appId: appId,
       );
 
@@ -772,17 +792,21 @@ class FrbClientGateway implements ClientGateway {
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     required List<String> approvedCapabilities,
+    required PackageAvailabilityDto availability,
     required BigInt installedAtMs,
   }) =>
       frb.pkgInstallOrUpdate(
         nodeId: nodeId,
         pid: pid,
+        sourceSpaceHex: sourceSpaceHex,
         appId: appId,
         approvedMounts: approvedMounts,
         approvedCapabilities: approvedCapabilities,
+        availability: availability,
         installedAtMs: installedAtMs,
       );
 
@@ -790,9 +814,15 @@ class FrbClientGateway implements ClientGateway {
   Future<PackageUninstallOutcomeDto> pkgUninstall({
     required BigInt nodeId,
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
   }) =>
-      frb.pkgUninstall(nodeId: nodeId, pid: pid, appId: appId);
+      frb.pkgUninstall(
+        nodeId: nodeId,
+        pid: pid,
+        sourceSpaceHex: sourceSpaceHex,
+        appId: appId,
+      );
 
   @override
   Future<OpenResolutionDto> sysResolveOpen({
@@ -818,6 +848,7 @@ class FrbClientGateway implements ClientGateway {
     required String path,
     required String action,
     required String targetAppId,
+    String? targetSourceSpaceHex,
     BindingScopeDto? saveBindingScope,
     BindingMatchKindDto? saveBindingMatchKind,
   }) =>
@@ -828,6 +859,7 @@ class FrbClientGateway implements ClientGateway {
         path: path,
         action: action,
         targetAppId: targetAppId,
+        targetSourceSpaceHex: targetSourceSpaceHex,
         saveBindingScope: saveBindingScope,
         saveBindingMatchKind: saveBindingMatchKind,
       );
@@ -863,6 +895,7 @@ class FrbClientGateway implements ClientGateway {
     required BindingMatchKindDto matchKind,
     required String key,
     required String targetPackageId,
+    String? targetSourceSpaceHex,
     String? targetUnitId,
   }) =>
       frb.bindingsSet(
@@ -872,6 +905,7 @@ class FrbClientGateway implements ClientGateway {
         matchKind: matchKind,
         key: key,
         targetPackageId: targetPackageId,
+        targetSourceSpaceHex: targetSourceSpaceHex,
         targetUnitId: targetUnitId,
       );
 
@@ -925,12 +959,34 @@ class FrbClientGateway implements ClientGateway {
       frb.vfsWrite(nodeId: nodeId, pid: pid, path: path, data: data);
 
   @override
+  Future<void> vfsWriteWithPolicy({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    required List<int> data,
+    required VfsWritePolicyDto writePolicy,
+  }) =>
+      frb.vfsWriteWithPolicy(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        data: data,
+        writePolicy: writePolicy,
+      );
+
+  @override
   Future<void> vfsMkdir({
     required BigInt nodeId,
     required BigInt pid,
     required String path,
+    VfsWritePolicyDto? writePolicy,
   }) =>
-      frb.vfsMkdir(nodeId: nodeId, pid: pid, path: path);
+      frb.vfsMkdir(
+        nodeId: nodeId,
+        pid: pid,
+        path: path,
+        writePolicy: writePolicy,
+      );
 
   @override
   Future<void> vfsRemove({

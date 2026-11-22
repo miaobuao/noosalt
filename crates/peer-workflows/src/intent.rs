@@ -1,5 +1,7 @@
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
-use protocol_types::{CanonicalSet, FileVersionId, IntentDigest, ProtocolProfileId, ResourceRef};
+use protocol_types::{
+    CanonicalSet, FileVersionId, IntentDigest, ProtocolProfileId, ResourceRef, ResourceWritePolicy,
+};
 use replica_kernel::files::FileContentRef;
 use zeroize::Zeroizing;
 
@@ -11,6 +13,7 @@ pub enum FileWriteIntent {
         target: ResourceRef,
         profile: ProtocolProfileId,
         content: FileContentRef,
+        write_policy: ResourceWritePolicy,
     },
     Save {
         target: ResourceRef,
@@ -69,7 +72,8 @@ impl FileWriteIntent {
 impl WireValue for FileWriteIntent {
     fn encode(&self, encoder: &mut Encoder) {
         encoder.array(match self {
-            Self::Create { .. } | Self::Save { .. } | Self::Merge { .. } => 5,
+            Self::Create { .. } => 6,
+            Self::Save { .. } | Self::Merge { .. } => 5,
             Self::Restore { .. } => 4,
         });
         SchemaVersion.encode(encoder);
@@ -78,11 +82,13 @@ impl WireValue for FileWriteIntent {
                 target,
                 profile,
                 content,
+                write_policy,
             } => {
                 encoder.unsigned(0);
                 target.encode(encoder);
                 profile.encode(encoder);
                 content.encode(encoder);
+                write_policy.encode(encoder);
             }
             Self::Save {
                 target,
@@ -116,10 +122,11 @@ impl WireValue for FileWriteIntent {
         let fields = decoder.array_len()?;
         SchemaVersion::decode(decoder)?;
         let intent = match (fields, decoder.unsigned()?) {
-            (5, 0) => Self::Create {
+            (6, 0) => Self::Create {
                 target: ResourceRef::decode(decoder)?,
                 profile: ProtocolProfileId::decode(decoder)?,
                 content: FileContentRef::decode(decoder)?,
+                write_policy: ResourceWritePolicy::decode(decoder)?,
             },
             (5, 1) => Self::Save {
                 target: ResourceRef::decode(decoder)?,

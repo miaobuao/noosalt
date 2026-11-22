@@ -359,6 +359,9 @@ pub fn verify_historical_file_recovery(
         }
         used_phases.insert(source.distribution);
         let opened = OpenedResourceFact::open(original.clone(), phase_binding, phase_secret)?;
+        if let Some(grant) = opened.body().write_grant.as_deref() {
+            historical_device_in(&identities, grant.issuer)?;
+        }
         opened_facts.insert(opened.id(), (opened, writer));
     }
     if used_phases.len() != phase_map.len() {
@@ -955,15 +958,20 @@ fn validate_key_distribution_in(
     distribution: &KeyDistribution,
 ) -> Result<(), RuleError> {
     let domain = authority.domain();
-    if distribution.domain != domain
-        || distribution.member_count == 0
-        || distribution.shard_count == 0
-        || distribution.member_count < distribution.shard_count
-    {
+    if distribution.domain != domain {
         return Err(RuleError::RecipientsMismatch);
     }
     match &distribution.payload {
         crate::keys::KeyDistributionPayload::Inline(shard) => {
+            if authority.visibility() != protocol_types::DomainVisibility::PrivateEncrypted {
+                return Err(RuleError::InvalidChange);
+            }
+            if distribution.member_count == 0
+                || distribution.shard_count == 0
+                || distribution.member_count < distribution.shard_count
+            {
+                return Err(RuleError::RecipientsMismatch);
+            }
             let members = authority.control_members_at(distribution.base)?;
             if distribution.shard_count != 1
                 || shard.shard_index != 0
@@ -986,12 +994,34 @@ fn validate_key_distribution_in(
             }
         }
         crate::keys::KeyDistributionPayload::External => {
-            if distribution.shard_count < 2
+            if authority.visibility() != protocol_types::DomainVisibility::PrivateEncrypted {
+                return Err(RuleError::InvalidChange);
+            }
+            if distribution.member_count == 0
+                || distribution.shard_count < 2
+                || distribution.member_count < distribution.shard_count
                 || distribution.member_count as usize
                     != authority.control_member_count_at(distribution.base)?
             {
                 return Err(RuleError::RecipientsMismatch);
             }
+        }
+        crate::keys::KeyDistributionPayload::PublicRead(material) => {
+            if authority.visibility() != protocol_types::DomainVisibility::PublicRead {
+                return Err(RuleError::InvalidChange);
+            }
+            if distribution.member_count != 0
+                || distribution.recipient_count != 0
+                || distribution.shard_count != 0
+                || distribution.plan_root != ObjectId::from_bytes([0; 32])
+                || distribution.shards_root != ObjectId::from_bytes([0; 32])
+            {
+                return Err(RuleError::RecipientsMismatch);
+            }
+            distribution.verify_public_read_material(
+                material,
+                authority.domain_index_binding().commitment,
+            )?;
         }
     }
     Ok(())
@@ -1316,6 +1346,9 @@ fn validate_historical_on(
     let source = authority.control_phase_secret_source(context.policy)?;
     if source.context.profile != context.profile || fact.source() != source {
         return Err(RuleError::WrongScope);
+    }
+    if let Some(grant) = fact.body().write_grant.as_deref() {
+        historical_device_in(identities, grant.issuer)?;
     }
     files.validate(fact, &writer)
 }

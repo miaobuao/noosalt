@@ -7,6 +7,7 @@ pub(crate) struct TestSealBasis {
     policy: DomainControlId,
     phase: u64,
     policies: PersistentSet<DomainControlId>,
+    groups: PersistentMap<GroupId, DomainGroupState>,
     confirmations: Confirmations,
     history: SelectedHistory,
 }
@@ -31,6 +32,7 @@ impl TestSealBasis {
             policy,
             phase,
             policies: policies.into_iter().collect(),
+            groups: PersistentMap::new(),
             confirmations: Confirmations {
                 inner: Arc::new(ConfirmationsInner {
                     facts: sealed
@@ -58,6 +60,7 @@ impl TestSealBasis {
             policy: self.policy,
             phase: self.phase,
             policies: &self.policies,
+            groups: &self.groups,
             confirmations: &self.confirmations,
             history: &self.history,
         }

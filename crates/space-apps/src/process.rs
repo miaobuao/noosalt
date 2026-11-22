@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 
 use crate::bindings::{
     BindingEntry, BindingMatchKind, BindingScope, clear_binding, list_bindings,
-    normalize_binding_key, purge_global_bindings_for_package, purge_package_bindings_in_space,
+    normalize_binding_key, purge_all_space_bindings_for_package, purge_global_bindings_for_package,
     resolve_contract_binding, set_binding,
 };
 use crate::content_type::sniff_content_type;
@@ -30,10 +30,14 @@ use crate::manifest::{
     CONTRACT_SURFACE_DESKTOP, LaunchMode, PKG_DESKTOP, collect_tree_entries, guess_bundle_mime,
     load_safe_icon_data_url, validate_app_mount_point, validate_package_id,
 };
-use crate::open::{OpenDecisionKind, OpenResolution, OpenResolveRequest, resolve_open_candidates};
+use crate::open::{
+    OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
+    resolve_open_candidates,
+};
 use crate::package::{
-    PackageSummary, ResolvedRunnablePackage, inspect_catalog_package, install_or_update_package,
-    is_package_installed_in_any_space, list_catalog_packages, list_installed_packages,
+    PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, inspect_catalog_package,
+    install_or_update_package, is_package_installed_in_any_space, list_catalog_packages,
+    list_installed_packages, parse_space_id_hex, reconcile_personal_packages,
     resolve_runnable_package, uninstall_package,
 };
 
@@ -95,6 +99,8 @@ pub struct ProcessSummary {
     pub ppid: Option<u64>,
     pub kind: ProcessKind,
     pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub space_hex: String,
     pub built_in: bool,
@@ -114,6 +120,8 @@ pub struct LaunchedProcess {
     pub ppid: Option<u64>,
     pub kind: ProcessKind,
     pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
     pub accent: Option<String>,
@@ -186,6 +194,7 @@ where
     pub ppid: Option<u64>,
     pub kind: ProcessKind,
     pub space: SpaceId,
+    pub source_space: Option<SpaceId>,
     pub app_id: String,
     pub name: String,
     pub built_in: bool,
@@ -651,6 +660,21 @@ impl VfsBackend for NamespaceReadBridge {
     fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn write_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
     fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
@@ -769,6 +793,7 @@ where
                     ppid: p.ppid,
                     kind: p.kind,
                     app_id: p.app_id.clone(),
+                    source_space_hex: p.source_space.map(|s| hex::encode(s.as_bytes())),
                     name: p.name.clone(),
                     space_hex: space_hex.clone(),
                     built_in: p.built_in,
@@ -789,7 +814,7 @@ where
             .into_iter()
             .find(|s| s.space == space)
             .ok_or(VfsError::NotFound)?;
-        Ok(info.role != Role::Viewer)
+        Ok(matches!(info.role, Some(role) if role != Role::Viewer))
     }
 
     async fn build_and_register_process(
@@ -804,9 +829,10 @@ where
         let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
         let space_hex = hex::encode(space.as_bytes());
         let space_backend = Arc::new(SpaceBackend::new(self.runtime.clone(), space));
-        let var_backend = Arc::new(LocalFsBackend::for_app_var(
+        let var_backend = Arc::new(LocalFsBackend::for_app_var_scoped(
             self.runtime.clone(),
             space,
+            pkg.source_space_hex.as_deref(),
             &pkg.app_id,
         ));
         let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
@@ -883,6 +909,7 @@ where
             ppid,
             kind,
             space,
+            source_space: pkg.source_space,
             app_id: pkg.app_id.clone(),
             name: pkg.manifest.name.clone(),
             built_in: pkg.built_in,
@@ -908,6 +935,7 @@ where
             ppid,
             kind,
             app_id: pkg.app_id,
+            source_space_hex: pkg.source_space_hex,
             name: pkg.manifest.name,
             icon_data_url,
             accent: pkg.manifest.accent,
@@ -924,6 +952,11 @@ where
         Ok((proc_arc, launched))
     }
 
+    pub async fn sync_personal_state(&self) -> Result<(), VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await
+    }
+
     pub async fn spawn_desktop(
         &self,
         space: SpaceId,
@@ -931,32 +964,45 @@ where
     ) -> Result<LaunchedProcess, VfsError> {
         let can_write = self.space_is_writable(space).await?;
         let rescue_mode = target == TargetKind::SpaceRescue;
-        let chosen_id = if rescue_mode {
-            PKG_DESKTOP.to_owned()
+        let _guard = self.registry_lock.lock().await;
+        if !rescue_mode {
+            reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        }
+        let resolved = if rescue_mode {
+            resolve_runnable_package(&self.sys, &self.local_fs, space, None, PKG_DESKTOP, true)
+                .await?
         } else {
-            let bindings = list_bindings(&self.local_fs, space).await?;
+            let bindings = list_bindings(&self.runtime, &self.local_fs, space).await?;
             if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_DESKTOP) {
                 match resolve_runnable_package(
                     &self.sys,
                     &self.local_fs,
                     space,
+                    binding.target_source_space_hex.as_deref(),
                     &binding.target_package_id,
                     false,
                 )
                 .await
                 {
-                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => {
-                        binding.target_package_id.clone()
+                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => pkg,
+                    _ => {
+                        resolve_runnable_package(
+                            &self.sys,
+                            &self.local_fs,
+                            space,
+                            None,
+                            PKG_DESKTOP,
+                            false,
+                        )
+                        .await?
                     }
-                    _ => PKG_DESKTOP.to_owned(),
                 }
             } else {
-                PKG_DESKTOP.to_owned()
+                resolve_runnable_package(&self.sys, &self.local_fs, space, None, PKG_DESKTOP, false)
+                    .await?
             }
         };
-        let resolved =
-            resolve_runnable_package(&self.sys, &self.local_fs, space, &chosen_id, rescue_mode)
-                .await?;
+        drop(_guard);
         let (_, launched) = self
             .build_and_register_process(
                 space,
@@ -975,20 +1021,35 @@ where
         desktop_pid: u64,
         app_id: &str,
     ) -> Result<LaunchedProcess, VfsError> {
+        self.spawn_app_from(desktop_pid, None, app_id).await
+    }
+
+    pub async fn spawn_app_from(
+        &self,
+        desktop_pid: u64,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<LaunchedProcess, VfsError> {
         validate_package_id(app_id)?;
         if app_id == PKG_DESKTOP {
             return Err(VfsError::PermissionDenied);
         }
         let desktop = self.ensure_wm(desktop_pid)?;
         let can_write = self.space_is_writable(desktop.space).await?;
+        let _guard = self.registry_lock.lock().await;
+        if !desktop.safe_mode {
+            reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        }
         let resolved = resolve_runnable_package(
             &self.sys,
             &self.local_fs,
             desktop.space,
+            source_space_hex,
             app_id,
             desktop.safe_mode,
         )
         .await?;
+        drop(_guard);
         if resolved
             .manifest
             .provides_contract(CONTRACT_SURFACE_DESKTOP)
@@ -1013,11 +1074,20 @@ where
         self.list_processes(proc_ref.space)
     }
 
+    async fn list_installed_unlocked(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        list_installed_packages(&self.sys, &self.local_fs, space).await
+    }
+
     pub async fn list_installed_packages(
         &self,
         space: SpaceId,
     ) -> Result<Vec<PackageSummary>, VfsError> {
-        list_installed_packages(&self.sys, &self.local_fs, space).await
+        let _guard = self.registry_lock.lock().await;
+        self.list_installed_unlocked(space).await
     }
 
     pub async fn list_installed_packages_for_pid(
@@ -1032,6 +1102,8 @@ where
         &self,
         space: SpaceId,
     ) -> Result<Vec<PackageSummary>, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
         list_catalog_packages(&self.runtime, &self.sys, &self.local_fs, space).await
     }
 
@@ -1046,61 +1118,90 @@ where
     pub async fn inspect_catalog_package(
         &self,
         space: SpaceId,
+        source_space_hex: Option<&str>,
         app_id: &str,
     ) -> Result<PackageSummary, VfsError> {
-        inspect_catalog_package(&self.runtime, &self.sys, &self.local_fs, space, app_id).await
+        let _guard = self.registry_lock.lock().await;
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        inspect_catalog_package(
+            &self.runtime,
+            &self.sys,
+            &self.local_fs,
+            space,
+            source_space_hex,
+            app_id,
+        )
+        .await
     }
 
     pub async fn inspect_catalog_package_for_pid(
         &self,
         pid: u64,
+        source_space_hex: Option<&str>,
         app_id: &str,
     ) -> Result<PackageSummary, VfsError> {
         let proc_ref = self.ensure_pkg_read(pid)?;
-        self.inspect_catalog_package(proc_ref.space, app_id).await
+        self.inspect_catalog_package(proc_ref.space, source_space_hex, app_id)
+            .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn install_or_update_package(
         &self,
-        space: SpaceId,
+        target_space: SpaceId,
+        source_space: Option<SpaceId>,
         app_id: &str,
         approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
+        availability: PackageAvailabilityScope,
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
+        let src_space = source_space.unwrap_or(target_space);
         let _guard = self.registry_lock.lock().await;
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
         let summary = install_or_update_package(
             &self.runtime,
             &self.sys,
             &self.local_fs,
-            space,
+            target_space,
+            src_space,
             app_id,
             approved_mounts,
             approved_capabilities,
+            availability,
             installed_at_ms,
         )
         .await?;
-        let killed_pids = self.kill_processes_for_app_in_space(space, app_id)?;
+        let killed_pids = self.kill_processes_for_package(Some(src_space), app_id)?;
         Ok(PackageInstallOutcome {
             summary,
             killed_pids,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn install_or_update_package_for_pid(
         &self,
         pid: u64,
+        source_space_hex: Option<&str>,
         app_id: &str,
         approved_mounts: Vec<ApprovedMount>,
         approved_capabilities: Vec<String>,
+        availability: PackageAvailabilityScope,
         installed_at_ms: u64,
     ) -> Result<PackageInstallOutcome, VfsError> {
         let proc_ref = self.ensure_pkg_manage(pid)?;
+        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_space_id_hex(raw)?),
+            None => None,
+        };
         self.install_or_update_package(
             proc_ref.space,
+            source_space,
             app_id,
             approved_mounts,
             approved_capabilities,
+            availability,
             installed_at_ms,
         )
         .await
@@ -1108,18 +1209,34 @@ where
 
     pub async fn uninstall_package(
         &self,
-        space: SpaceId,
+        source_space: SpaceId,
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        let removed = uninstall_package(&self.local_fs, space, app_id).await?;
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        let removed =
+            uninstall_package(&self.runtime, &self.local_fs, source_space, app_id, 0).await?;
         let mut killed_pids = Vec::new();
         if removed {
-            purge_package_bindings_in_space(&self.local_fs, space, app_id).await?;
-            if !is_package_installed_in_any_space(&self.local_fs, app_id).await? {
-                purge_global_bindings_for_package(&self.local_fs, app_id).await?;
+            let source_hex = hex::encode(source_space.as_bytes());
+            purge_all_space_bindings_for_package(
+                &self.runtime,
+                &self.local_fs,
+                app_id,
+                Some(&source_hex),
+            )
+            .await?;
+            if !is_package_installed_in_any_space(&self.local_fs, Some(&source_hex), app_id).await?
+            {
+                purge_global_bindings_for_package(
+                    &self.runtime,
+                    &self.local_fs,
+                    app_id,
+                    Some(&source_hex),
+                )
+                .await?;
             }
-            killed_pids = self.kill_processes_for_app_in_space(space, app_id)?;
+            killed_pids = self.kill_processes_for_package(Some(source_space), app_id)?;
         }
         Ok(PackageUninstallOutcome {
             removed,
@@ -1130,15 +1247,20 @@ where
     pub async fn uninstall_package_for_pid(
         &self,
         pid: u64,
+        source_space_hex: Option<&str>,
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let proc_ref = self.ensure_pkg_manage(pid)?;
-        self.uninstall_package(proc_ref.space, app_id).await
+        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_space_id_hex(raw)?,
+            None => proc_ref.space,
+        };
+        self.uninstall_package(source_space, app_id).await
     }
 
-    fn kill_processes_for_app_in_space(
+    fn kill_processes_for_package(
         &self,
-        space: SpaceId,
+        source_space: Option<SpaceId>,
         app_id: &str,
     ) -> Result<Vec<u64>, VfsError> {
         let matching: Vec<u64> = {
@@ -1147,7 +1269,11 @@ where
                 .read()
                 .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
             map.values()
-                .filter(|p| p.space == space && p.app_id == app_id && p.app_id != PKG_DESKTOP)
+                .filter(|p| {
+                    p.app_id == app_id
+                        && p.app_id != PKG_DESKTOP
+                        && source_space.is_none_or(|src| p.source_space == Some(src))
+                })
                 .map(|p| p.pid)
                 .collect()
         };
@@ -1159,7 +1285,8 @@ where
     }
 
     pub async fn list_bindings(&self, space: SpaceId) -> Result<Vec<BindingEntry>, VfsError> {
-        list_bindings(&self.local_fs, space).await
+        let _guard = self.registry_lock.lock().await;
+        list_bindings(&self.runtime, &self.local_fs, space).await
     }
 
     pub async fn list_bindings_for_pid(&self, pid: u64) -> Result<Vec<BindingEntry>, VfsError> {
@@ -1167,9 +1294,10 @@ where
         if !(proc_ref.has_capability(CAP_BINDINGS_MANAGE) || proc_ref.has_capability(CAP_WM)) {
             return Err(VfsError::PermissionDenied);
         }
-        list_bindings(&self.local_fs, proc_ref.space).await
+        self.list_bindings(proc_ref.space).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn set_binding_for_pid(
         &self,
         pid: u64,
@@ -1177,15 +1305,41 @@ where
         match_kind: BindingMatchKind,
         key: &str,
         target_package_id: &str,
+        target_source_space_hex: Option<String>,
         target_unit_id: Option<String>,
     ) -> Result<(), VfsError> {
         let proc_ref = self.ensure_bindings_manage(pid)?;
         validate_package_id(target_package_id)?;
-        let installed = self.list_installed_packages(proc_ref.space).await?;
-        let pkg = installed
+        let _guard = self.registry_lock.lock().await;
+        let installed = self.list_installed_unlocked(proc_ref.space).await?;
+        let req_src = target_source_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches: Vec<&PackageSummary> = installed
             .iter()
-            .find(|p| p.app_id == target_package_id)
-            .ok_or(VfsError::NotFound)?;
+            .filter(|p| {
+                p.app_id == target_package_id
+                    && req_src.is_none_or(|s| p.source_space_hex.as_deref() == Some(s))
+            })
+            .collect();
+        let pkg = if matches.is_empty() {
+            return Err(VfsError::NotFound);
+        } else if req_src.is_some() || matches.len() == 1 {
+            matches[0]
+        } else {
+            let cur_hex = hex::encode(proc_ref.space.as_bytes());
+            if let Some(pref) = matches
+                .iter()
+                .find(|p| p.built_in || p.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+            {
+                *pref
+            } else {
+                return Err(VfsError::InvalidInput(format!(
+                    "ambiguous package id '{target_package_id}' across multiple source spaces; specify target_source_space_hex"
+                )));
+            }
+        };
         if match_kind == BindingMatchKind::Contract {
             let norm_contract = normalize_binding_key(BindingMatchKind::Contract, key);
             if !pkg.provides.iter().any(|p| p == &norm_contract) {
@@ -1202,14 +1356,16 @@ where
                 )));
             }
         }
-        let _guard = self.registry_lock.lock().await;
+        let resolved_src_hex = pkg.source_space_hex.clone();
         set_binding(
+            &self.runtime,
             &self.local_fs,
             proc_ref.space,
             scope,
             match_kind,
             key,
             target_package_id,
+            resolved_src_hex,
             target_unit_id,
         )
         .await
@@ -1223,7 +1379,7 @@ where
         key: &str,
     ) -> Result<(), VfsError> {
         let _guard = self.registry_lock.lock().await;
-        clear_binding(&self.local_fs, space, scope, match_kind, key).await
+        clear_binding(&self.runtime, &self.local_fs, space, scope, match_kind, key).await
     }
 
     pub async fn clear_binding_for_pid(
@@ -1328,8 +1484,8 @@ where
             };
             sniff_content_type(file_name, &prefix_bytes)
         };
-        let installed = self.list_installed_packages(caller.space).await?;
-        let bindings = list_bindings(&self.local_fs, caller.space).await?;
+        let installed = self.list_installed_unlocked(caller.space).await?;
+        let bindings = list_bindings(&self.runtime, &self.local_fs, caller.space).await?;
 
         let resolution = resolve_open_candidates(
             &installed,
@@ -1354,6 +1510,7 @@ where
         force_chooser: bool,
     ) -> Result<OpenResolution, VfsError> {
         let caller = self.process(caller_pid)?;
+        let _guard = self.registry_lock.lock().await;
         let (resolution, _, _, _) = self
             .resolve_open_inner(&caller, raw_path, raw_action, force_chooser)
             .await?;
@@ -1368,6 +1525,7 @@ where
         raw_path: &str,
         raw_action: &str,
         target_app_id: &str,
+        target_source_space_hex: Option<&str>,
         save_binding: Option<(BindingScope, BindingMatchKind)>,
     ) -> Result<CommittedOpen, VfsError> {
         let caller = self.process(caller_pid)?;
@@ -1385,19 +1543,41 @@ where
             return Err(VfsError::PermissionDenied);
         }
 
+        let _guard = self.registry_lock.lock().await;
         let (resolution, vfs_path, source, can_write) = self
             .resolve_open_inner(&caller, raw_path, raw_action, true)
             .await?;
         if resolution.decision == OpenDecisionKind::NoHandler {
             return Err(VfsError::NotFound);
         }
-        if !resolution
+        let req_src = target_source_space_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matching_cands: Vec<&OpenHandlerCandidate> = resolution
             .candidates
             .iter()
-            .any(|c| c.app_id == target_app_id)
-        {
+            .filter(|c| {
+                c.app_id == target_app_id
+                    && req_src.is_none_or(|s| c.source_space_hex.as_deref() == Some(s))
+            })
+            .collect();
+        let chosen_cand = if matching_cands.is_empty() {
             return Err(VfsError::PermissionDenied);
-        }
+        } else if req_src.is_some() || matching_cands.len() == 1 {
+            matching_cands[0].clone()
+        } else {
+            let cur_hex = hex::encode(caller.space.as_bytes());
+            if let Some(pref) = matching_cands
+                .iter()
+                .find(|c| c.built_in || c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+            {
+                (*pref).clone()
+            } else {
+                return Err(VfsError::InvalidInput(format!(
+                    "ambiguous handler '{target_app_id}' across multiple source spaces; specify target_source_space_hex"
+                )));
+            }
+        };
 
         if let Some((scope, match_kind)) = save_binding {
             let (actual_kind, key) = match match_kind {
@@ -1425,14 +1605,15 @@ where
                     ));
                 }
             };
-            let _guard = self.registry_lock.lock().await;
             set_binding(
+                &self.runtime,
                 &self.local_fs,
                 caller.space,
                 scope,
                 actual_kind,
                 &key,
                 target_app_id,
+                chosen_cand.source_space_hex.clone(),
                 None,
             )
             .await?;
@@ -1444,10 +1625,12 @@ where
             &self.sys,
             &self.local_fs,
             desktop.space,
+            chosen_cand.source_space_hex.as_deref(),
             target_app_id,
             desktop.safe_mode,
         )
         .await?;
+        drop(_guard);
         if resolved_pkg
             .manifest
             .provides_contract(CONTRACT_SURFACE_DESKTOP)
@@ -1455,6 +1638,7 @@ where
             return Err(VfsError::PermissionDenied);
         }
         let launch_mode = resolved_pkg.manifest.launch_mode;
+        let resolved_source_space = resolved_pkg.source_space;
 
         // Reuse existing window if same underlying ResourceRef is already open in target app on this Desktop,
         // or if target app is SingleInstance.
@@ -1476,6 +1660,7 @@ where
             if let Some((existing_proc, existing_target)) = self.find_existing_open_file(
                 desktop_pid,
                 target_app_id,
+                resolved_source_space,
                 target_ref,
                 space_path,
                 resolution.writable,
@@ -1490,7 +1675,8 @@ where
         }
 
         if launch_mode == LaunchMode::SingleInstance
-            && let Some(existing_proc) = self.find_running_child(desktop_pid, target_app_id)?
+            && let Some(existing_proc) =
+                self.find_running_child(desktop_pid, target_app_id, resolved_source_space)?
         {
             let target = bind_source_to_process(
                 &existing_proc,
@@ -1644,6 +1830,7 @@ where
         &self,
         desktop_pid: u64,
         app_id: &str,
+        source_space: Option<SpaceId>,
         target_ref: Option<ResourceRef>,
         space_path: &VfsPath,
         writable: bool,
@@ -1655,6 +1842,7 @@ where
         for proc_ref in map.values() {
             if proc_ref.ppid == Some(desktop_pid)
                 && proc_ref.app_id == app_id
+                && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
                 && let Ok(handles) = proc_ref.open_handles.read()
                 && let Some(found) = handles.iter().find(|h| {
@@ -1675,6 +1863,7 @@ where
         &self,
         desktop_pid: u64,
         app_id: &str,
+        source_space: Option<SpaceId>,
     ) -> Result<Option<Arc<AppProcess<R, O>>>, VfsError> {
         let map = self
             .processes
@@ -1683,6 +1872,7 @@ where
         for proc_ref in map.values() {
             if proc_ref.ppid == Some(desktop_pid)
                 && proc_ref.app_id == app_id
+                && proc_ref.source_space == source_space
                 && !proc_ref.namespace.is_invalidated()
             {
                 return Ok(Some(Arc::clone(proc_ref)));
@@ -1936,9 +2126,17 @@ mod tests {
             Some(VfsError::PermissionDenied)
         );
         assert_eq!(
-            pm.install_or_update_package_for_pid(files.pid, "u.test.md-custom", vec![], vec![], 1)
-                .await
-                .err(),
+            pm.install_or_update_package_for_pid(
+                files.pid,
+                None,
+                "u.test.md-custom",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                1,
+            )
+            .await
+            .err(),
             Some(VfsError::PermissionDenied)
         );
         assert_eq!(
@@ -1948,6 +2146,7 @@ mod tests {
                 BindingMatchKind::Extension,
                 ".md",
                 PKG_TEXT_EDITOR,
+                None,
                 None,
             )
             .await
@@ -2004,7 +2203,10 @@ mod tests {
             .unwrap();
         files_proc
             .namespace
-            .mkdir(&VfsPath::parse("/space/apps").unwrap())
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
             .await
             .unwrap();
         files_proc
@@ -2065,9 +2267,17 @@ mod tests {
             1
         );
         assert_eq!(
-            pm.install_or_update_package_for_pid(store.pid, PKG_MEMBERS, vec![], vec![], 999)
-                .await
-                .err(),
+            pm.install_or_update_package_for_pid(
+                store.pid,
+                None,
+                PKG_MEMBERS,
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                999,
+            )
+            .await
+            .err(),
             Some(VfsError::PermissionDenied)
         );
 
@@ -2087,7 +2297,15 @@ mod tests {
 
         // Install u.test.md-custom via App Store pid -> immutable /local snapshot!
         let inst = pm
-            .install_or_update_package_for_pid(store.pid, "u.test.md-custom", vec![], vec![], 1000)
+            .install_or_update_package_for_pid(
+                store.pid,
+                None,
+                "u.test.md-custom",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                1000,
+            )
             .await
             .unwrap();
         assert_eq!(inst.summary.install_status, PackageInstallStatus::Installed);
@@ -2102,7 +2320,7 @@ mod tests {
             .await
             .unwrap();
         let cat_tamper = pm
-            .inspect_catalog_package_for_pid(store.pid, "u.test.md-custom")
+            .inspect_catalog_package_for_pid(store.pid, None, "u.test.md-custom")
             .await
             .unwrap();
         assert_eq!(
@@ -2124,6 +2342,7 @@ mod tests {
                 "/space/docs/readme.md",
                 "edit",
                 "u.test.md-custom",
+                None,
                 Some((BindingScope::Space, BindingMatchKind::Extension)),
             )
             .await
@@ -2201,6 +2420,7 @@ mod tests {
                 "edit",
                 "u.test.md-custom",
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2230,7 +2450,7 @@ mod tests {
 
         // Uninstall kills running u.test.md-custom pid, purges Space bindings, and reverts .md open resolution.
         let uninst = pm
-            .uninstall_package_for_pid(store.pid, "u.test.md-custom")
+            .uninstall_package_for_pid(store.pid, None, "u.test.md-custom")
             .await
             .unwrap();
         assert!(uninst.removed);
@@ -2261,6 +2481,7 @@ mod tests {
             .unwrap();
         pm.install_or_update_package_for_pid(
             store.pid,
+            None,
             "u.test.custom-desktop",
             vec![],
             vec![
@@ -2268,6 +2489,7 @@ mod tests {
                 CAP_PKG_READ.to_owned(),
                 CAP_INTENT_OPEN.to_owned(),
             ],
+            PackageAvailabilityScope::SpaceScoped,
             2000,
         )
         .await
@@ -2286,6 +2508,7 @@ mod tests {
                 CONTRACT_SURFACE_DESKTOP,
                 PKG_MEMBERS,
                 None,
+                None,
             )
             .await
             .is_err()
@@ -2296,6 +2519,7 @@ mod tests {
             BindingMatchKind::Contract,
             CONTRACT_SURFACE_DESKTOP,
             "u.test.custom-desktop",
+            None,
             Some("main".to_owned()),
         )
         .await
@@ -2339,9 +2563,17 @@ mod tests {
             )
             .await
             .unwrap();
-        pm.install_or_update_package_for_pid(store.pid, "u.test.tool", vec![], vec![], 2500)
-            .await
-            .unwrap();
+        pm.install_or_update_package_for_pid(
+            store.pid,
+            None,
+            "u.test.tool",
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            2500,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             pm.spawn_app(rescue_desk.pid, "u.test.tool").await.err(),
             Some(VfsError::PermissionDenied)
@@ -2382,7 +2614,7 @@ mod tests {
 
         // Uninstalling u.test.custom-desktop kills custom_desk and cleans up space bindings.
         let uninst_desk = pm
-            .uninstall_package_for_pid(store.pid, "u.test.custom-desktop")
+            .uninstall_package_for_pid(store.pid, None, "u.test.custom-desktop")
             .await
             .unwrap();
         assert!(uninst_desk.killed_pids.contains(&custom_desk.pid));
@@ -2443,8 +2675,15 @@ mod tests {
         let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
         let files_proc = pm.process(files.pid).unwrap();
 
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
         for d in [
-            "/space/apps",
             "/space/apps/u.test.multi-ed",
             "/space/apps/u.test.multi-ed/assets",
             "/space/apps/u.test.multi-ed/src",
@@ -2526,7 +2765,15 @@ mod tests {
         assert_eq!(cat_item.accent.as_deref(), Some("#EC4899"));
 
         let installed = pm
-            .install_or_update_package(space, "u.test.multi-ed", vec![], vec![], 1234)
+            .install_or_update_package(
+                space,
+                None,
+                "u.test.multi-ed",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                1234,
+            )
             .await
             .unwrap();
         assert!(
@@ -2586,8 +2833,15 @@ mod tests {
         let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
         let files_proc = pm.process(files.pid).unwrap();
 
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
         for d in [
-            "/space/apps",
             "/space/apps/u.test.svc-app",
             "/space/apps/u.test.svc-app/assets",
             "/space/apps/u.test.weak-desk",
@@ -2662,6 +2916,7 @@ mod tests {
         assert_eq!(
             pm.install_or_update_package(
                 space,
+                None,
                 "u.test.svc-app",
                 vec![ApprovedMount {
                     mount_point: "/sys/evil".to_owned(),
@@ -2669,6 +2924,7 @@ mod tests {
                     writable: true,
                 }],
                 vec![],
+                PackageAvailabilityScope::SpaceScoped,
                 1000,
             )
             .await
@@ -2680,6 +2936,7 @@ mod tests {
         let outcome = pm
             .install_or_update_package(
                 space,
+                None,
                 "u.test.svc-app",
                 vec![
                     ApprovedMount {
@@ -2694,6 +2951,7 @@ mod tests {
                     },
                 ],
                 vec![],
+                PackageAvailabilityScope::SpaceScoped,
                 1001,
             )
             .await
@@ -2718,6 +2976,7 @@ mod tests {
         let broader = pm
             .install_or_update_package(
                 space,
+                None,
                 "u.test.svc-app",
                 vec![ApprovedMount {
                     mount_point: "/data".to_owned(),
@@ -2725,6 +2984,7 @@ mod tests {
                     writable: false,
                 }],
                 vec![],
+                PackageAvailabilityScope::SpaceScoped,
                 1002,
             )
             .await
@@ -2750,9 +3010,11 @@ mod tests {
             .unwrap();
         pm.install_or_update_package(
             space,
+            None,
             "u.test.weak-desk",
             vec![],
             vec![CAP_WM.to_owned(), CAP_INTENT_OPEN.to_owned()],
+            PackageAvailabilityScope::SpaceScoped,
             1003,
         )
         .await
@@ -2764,6 +3026,7 @@ mod tests {
             BindingMatchKind::Contract,
             CONTRACT_SURFACE_DESKTOP,
             "u.test.weak-desk",
+            None,
             Some("main".to_owned()),
         )
         .await
@@ -2784,6 +3047,7 @@ mod tests {
                 "/space/hello.txt",
                 "edit",
                 PKG_TEXT_EDITOR,
+                None,
                 Some((BindingScope::Space, BindingMatchKind::Extension)),
             )
             .await
@@ -2798,6 +3062,7 @@ mod tests {
                 "/space/hello.txt",
                 "edit",
                 PKG_TEXT_EDITOR,
+                None,
                 None,
             )
             .await
@@ -2825,6 +3090,8 @@ mod tests {
                         version_hex: None,
                         resource_hex: None,
                         entry_hex: None,
+                        write_policy: None,
+                        creator_user_hex: None,
                     })
                 })
             }
@@ -2917,6 +3184,554 @@ mod tests {
         assert_eq!(full_reads.load(Ordering::SeqCst), 0);
         assert_eq!(range_reads.load(Ordering::SeqCst), 1);
         assert_eq!(max_range_len.load(Ordering::SeqCst), 4096);
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn space_apps_requires_managers_only_recursively_for_catalog_inspect_and_install() {
+        let (_dir, rt, space) = spawn_rt("apps-policy-guard").await;
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        // 1. Default (DomainEditors) /space/apps must never expose or install custom apps.
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps").unwrap())
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.editors-app").unwrap())
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.editors-app/manifest.json").unwrap(),
+                br#"{"schema_version":1,"id":"u.test.editors-app","name":"Editors App","version":"1","entry":"index.html"}"#,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.editors-app/index.html").unwrap(),
+                b"<h1>Editors</h1>",
+            )
+            .await
+            .unwrap();
+
+        let catalog = pm.list_catalog_packages(space).await.unwrap();
+        assert!(!catalog.iter().any(|p| p.app_id == "u.test.editors-app"));
+        assert_eq!(
+            pm.inspect_catalog_package(space, None, "u.test.editors-app")
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            pm.install_or_update_package(
+                space,
+                None,
+                "u.test.editors-app",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                100,
+            )
+            .await
+            .err(),
+            Some(VfsError::PermissionDenied)
+        );
+
+        // 2. Second Space with ManagersOnly /space/apps + ManagersOnly package root + AuthorOnly nested file must also fail closed.
+        let (_dir2, rt2, space2) = spawn_rt("apps-nested-policy-guard").await;
+        let pm2 = ProcessManager::new(rt2.clone(), mock_sys_tree());
+        let desk2 = pm2
+            .spawn_desktop(space2, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files2 = pm2.spawn_app(desk2.pid, PKG_FILES).await.unwrap();
+        let files2_proc = pm2.process(files2.pid).unwrap();
+        files2_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files2_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.mixed").unwrap())
+            .await
+            .unwrap();
+        files2_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.mixed/manifest.json").unwrap(),
+                br#"{"schema_version":1,"id":"u.test.mixed","name":"Mixed","version":"1","entry":"index.html"}"#,
+            )
+            .await
+            .unwrap();
+        files2_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.mixed/index.html").unwrap(),
+                b"<h1>Mixed</h1>",
+            )
+            .await
+            .unwrap();
+        files2_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.mixed/src").unwrap())
+            .await
+            .unwrap();
+        files2_proc
+            .namespace
+            .write_with_policy(
+                &VfsPath::parse("/space/apps/u.test.mixed/src/sneaky.js").unwrap(),
+                b"console.log(1);",
+                space_vfs::VfsWritePolicy::AuthorOnly,
+            )
+            .await
+            .unwrap();
+
+        let catalog2 = pm2.list_catalog_packages(space2).await.unwrap();
+        assert!(!catalog2.iter().any(|p| p.app_id == "u.test.mixed"));
+        assert_eq!(
+            pm2.inspect_catalog_package(space2, None, "u.test.mixed")
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            pm2.install_or_update_package(
+                space2,
+                None,
+                "u.test.mixed",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                101,
+            )
+            .await
+            .err(),
+            Some(VfsError::PermissionDenied)
+        );
+
+        rt2.shutdown().await;
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cross_space_global_app_executes_in_target_space_with_single_file_isolation() {
+        let (_dir, rt, space_a) = spawn_rt("cross-space-isolation").await;
+        let space_a_hex = hex::encode(space_a.as_bytes());
+        let space_b = SpaceId::from_bytes([0xe1; 32]);
+        rt.create_space(
+            OperationId::from_bytes([0xd1; 32]),
+            space_b,
+            EntryName::new("SpaceB").unwrap(),
+        )
+        .unwrap();
+        let space_b_hex = hex::encode(space_b.as_bytes());
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk_a = pm
+            .spawn_desktop(space_a, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files_a = pm.spawn_app(desk_a.pid, PKG_FILES).await.unwrap();
+        let files_a_proc = pm.process(files_a.pid).unwrap();
+        files_a_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/secret_a").unwrap())
+            .await
+            .unwrap();
+        files_a_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/secret_a/token.txt").unwrap(),
+                b"space-a-secret",
+            )
+            .await
+            .unwrap();
+        files_a_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_a_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.cross-viewer").unwrap())
+            .await
+            .unwrap();
+        files_a_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.cross-viewer/manifest.json").unwrap(),
+                br#"{"schema_version":1,"id":"u.test.cross-viewer","name":"Cross Viewer","version":"1","entry":"index.html","requested_mounts":[{"mount_point":"/space-data","space_subpath":"/","writable":false}],"file_handlers":[{"id":"edit-md","extensions":[".md"],"actions":["edit","view"]}]}"#,
+            )
+            .await
+            .unwrap();
+        files_a_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.cross-viewer/index.html").unwrap(),
+                b"<h1>Cross</h1>",
+            )
+            .await
+            .unwrap();
+
+        // Install from Space A as Global WITH /space-data mount on Space A.
+        let inst = pm
+            .install_or_update_package(
+                space_a,
+                Some(space_a),
+                "u.test.cross-viewer",
+                vec![ApprovedMount {
+                    mount_point: "/space-data".to_owned(),
+                    space_subpath: "/".to_owned(),
+                    writable: false,
+                }],
+                vec![],
+                PackageAvailabilityScope::Global,
+                1000,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inst.summary.availability, PackageAvailabilityScope::Global);
+        assert_eq!(
+            inst.summary.source_space_hex.as_deref(),
+            Some(space_a_hex.as_str())
+        );
+        assert_eq!(inst.summary.approved_mounts.len(), 1);
+
+        // Space B sees u.test.cross-viewer in installed list, with NO Space A or Space B mounts approved!
+        let installed_b = pm.list_installed_packages(space_b).await.unwrap();
+        let pkg_b = installed_b
+            .iter()
+            .find(|p| p.app_id == "u.test.cross-viewer")
+            .unwrap();
+        assert!(pkg_b.approved_mounts.is_empty());
+
+        let desk_b = pm
+            .spawn_desktop(space_b, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files_b = pm.spawn_app(desk_b.pid, PKG_FILES).await.unwrap();
+        let files_b_proc = pm.process(files_b.pid).unwrap();
+        files_b_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/docs").unwrap())
+            .await
+            .unwrap();
+        files_b_proc
+            .namespace
+            .write(&VfsPath::parse("/space/docs/readme.md").unwrap(), b"b-doc")
+            .await
+            .unwrap();
+        files_b_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/docs/sibling.txt").unwrap(),
+                b"b-secret",
+            )
+            .await
+            .unwrap();
+
+        let committed = pm
+            .commit_open(
+                files_b.pid,
+                desk_b.pid,
+                "/space/docs/readme.md",
+                "edit",
+                "u.test.cross-viewer",
+                Some(&space_a_hex),
+                None,
+            )
+            .await
+            .unwrap();
+        let viewer_proc = pm.process(committed.pid).unwrap();
+        assert_eq!(viewer_proc.space, space_b);
+        assert_eq!(viewer_proc.source_space, Some(space_a));
+
+        // Reads & writes opened Space B file via /open/h* handle.
+        let handle_path = VfsPath::parse(&committed.target.path).unwrap();
+        assert_eq!(
+            viewer_proc.namespace.read(&handle_path).await.unwrap(),
+            b"b-doc"
+        );
+        viewer_proc
+            .namespace
+            .write(&handle_path, b"b-doc-edited")
+            .await
+            .unwrap();
+        assert_eq!(
+            files_b_proc
+                .namespace
+                .read(&VfsPath::parse("/space/docs/readme.md").unwrap())
+                .await
+                .unwrap(),
+            b"b-doc-edited"
+        );
+
+        // Zero directory leak into Space A, Space B siblings, or /spaces!
+        for forbidden in [
+            "/space-data/secret_a/token.txt",
+            "/space/secret_a/token.txt",
+            "/space/docs/sibling.txt",
+            "/spaces",
+            &format!("/spaces/{space_a_hex}/secret_a/token.txt"),
+            &format!("/spaces/{space_b_hex}/docs/sibling.txt"),
+        ] {
+            assert_eq!(
+                viewer_proc
+                    .namespace
+                    .read(&VfsPath::parse(forbidden).unwrap())
+                    .await
+                    .err(),
+                Some(VfsError::NotFound),
+                "path '{forbidden}' must not be reachable inside cross-space child sandbox"
+            );
+        }
+
+        // Uninstalling from source Space A immediately kills the running process in Space B!
+        let uninst = pm
+            .uninstall_package(space_a, "u.test.cross-viewer")
+            .await
+            .unwrap();
+        assert!(uninst.removed);
+        assert!(uninst.killed_pids.contains(&committed.pid));
+        assert_eq!(
+            pm.process(committed.pid).err(),
+            Some(VfsError::SessionInvalidated)
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn duplicate_global_app_ids_have_distinct_var_and_require_source_space_disambiguation() {
+        let (_dir, rt, space_a1) = spawn_rt("dup-global-app-ids").await;
+        let hex_a1 = hex::encode(space_a1.as_bytes());
+        let space_a2 = SpaceId::from_bytes([0xe2; 32]);
+        rt.create_space(
+            OperationId::from_bytes([0xd2; 32]),
+            space_a2,
+            EntryName::new("SpaceA2").unwrap(),
+        )
+        .unwrap();
+        let hex_a2 = hex::encode(space_a2.as_bytes());
+        let space_b = SpaceId::from_bytes([0xe3; 32]);
+        rt.create_space(
+            OperationId::from_bytes([0xd3; 32]),
+            space_b,
+            EntryName::new("SpaceB").unwrap(),
+        )
+        .unwrap();
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        for (sp, label) in [(space_a1, "V-A1"), (space_a2, "V-A2")] {
+            let desk = pm
+                .spawn_desktop(sp, TargetKind::SpaceGraphical)
+                .await
+                .unwrap();
+            let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+            let proc_ref = pm.process(files.pid).unwrap();
+            proc_ref
+                .namespace
+                .mkdir_with_policy(
+                    &VfsPath::parse("/space/apps").unwrap(),
+                    space_vfs::VfsWritePolicy::ManagersOnly,
+                )
+                .await
+                .unwrap();
+            proc_ref
+                .namespace
+                .mkdir(&VfsPath::parse("/space/apps/u.test.dup").unwrap())
+                .await
+                .unwrap();
+            proc_ref
+                .namespace
+                .write(
+                    &VfsPath::parse("/space/apps/u.test.dup/manifest.json").unwrap(),
+                    br#"{"schema_version":1,"id":"u.test.dup","name":"Dup","version":"1","entry":"index.html","file_handlers":[{"id":"edit-txt","extensions":[".txt"],"actions":["edit"]}]}"#,
+                )
+                .await
+                .unwrap();
+            proc_ref
+                .namespace
+                .write(
+                    &VfsPath::parse("/space/apps/u.test.dup/index.html").unwrap(),
+                    format!("<h1>{label}</h1>").as_bytes(),
+                )
+                .await
+                .unwrap();
+            pm.install_or_update_package(
+                sp,
+                Some(sp),
+                "u.test.dup",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::Global,
+                100,
+            )
+            .await
+            .unwrap();
+        }
+
+        let desk_b = pm
+            .spawn_desktop(space_b, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files_b = pm.spawn_app(desk_b.pid, PKG_FILES).await.unwrap();
+        let files_b_proc = pm.process(files_b.pid).unwrap();
+        files_b_proc
+            .namespace
+            .write(&VfsPath::parse("/space/doc.txt").unwrap(), b"hello")
+            .await
+            .unwrap();
+
+        // Ambiguous launch/commit_open without source_space_hex fails closed!
+        assert!(matches!(
+            pm.spawn_app_from(desk_b.pid, None, "u.test.dup").await,
+            Err(VfsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            pm.commit_open(
+                files_b.pid,
+                desk_b.pid,
+                "/space/doc.txt",
+                "edit",
+                "u.test.dup",
+                None,
+                None,
+            )
+            .await,
+            Err(VfsError::InvalidInput(_))
+        ));
+
+        // Explicit source_space_hex disambiguates both launch and /var storage!
+        let p1 = pm
+            .spawn_app_from(desk_b.pid, Some(&hex_a1), "u.test.dup")
+            .await
+            .unwrap();
+        let p2 = pm
+            .spawn_app_from(desk_b.pid, Some(&hex_a2), "u.test.dup")
+            .await
+            .unwrap();
+        assert_eq!(p1.entry_html, "<h1>V-A1</h1>");
+        assert_eq!(p2.entry_html, "<h1>V-A2</h1>");
+
+        let proc1 = pm.process(p1.pid).unwrap();
+        let proc2 = pm.process(p2.pid).unwrap();
+        proc1
+            .namespace
+            .write(&VfsPath::parse("/var/state.txt").unwrap(), b"state-a1")
+            .await
+            .unwrap();
+        proc2
+            .namespace
+            .write(&VfsPath::parse("/var/state.txt").unwrap(), b"state-a2")
+            .await
+            .unwrap();
+        assert_eq!(
+            proc1
+                .namespace
+                .read(&VfsPath::parse("/var/state.txt").unwrap())
+                .await
+                .unwrap(),
+            b"state-a1"
+        );
+        assert_eq!(
+            proc2
+                .namespace
+                .read(&VfsPath::parse("/var/state.txt").unwrap())
+                .await
+                .unwrap(),
+            b"state-a2"
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rejects_spaces_mount_point_in_manifest_and_grant_process_mount() {
+        let (_dir, rt, space) = spawn_rt("reject-spaces-mount").await;
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.spaces-mount").unwrap())
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.spaces-mount/manifest.json").unwrap(),
+                br#"{"schema_version":1,"id":"u.test.spaces-mount","name":"Bad","version":"1","entry":"index.html","requested_mounts":[{"mount_point":"/spaces/leak","space_subpath":"/","writable":false}]}"#,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.spaces-mount/index.html").unwrap(),
+                b"<h1>Bad</h1>",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            pm.install_or_update_package(
+                space,
+                None,
+                "u.test.spaces-mount",
+                vec![],
+                vec![],
+                PackageAvailabilityScope::SpaceScoped,
+                100,
+            )
+            .await
+            .err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            pm.grant_process_mount(files.pid, "/spaces", "/", false)
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            pm.grant_process_mount(files.pid, "/spaces/other", "/", false)
+                .await
+                .err(),
+            Some(VfsError::PermissionDenied)
+        );
 
         rt.shutdown().await;
     }

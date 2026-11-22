@@ -728,7 +728,7 @@ fn collect_desired_topics<R: InstallationRepository, O: ObjectRepository>(
             let Ok(authority) = kernel.authority(domain) else {
                 continue;
             };
-            if authority.can_read(local_subj.user).is_err() {
+            if authority.can_read_content(local_subj.user).is_err() {
                 continue;
             }
             let Ok(handle) = kernel.open_phase_secret_handle(caller, domain) else {

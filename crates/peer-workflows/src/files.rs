@@ -5,7 +5,7 @@ use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::{CanonicalSet, FactId, IntentDigest, LocalRecordId, OperationId};
 use replica_kernel::files::{FileVersion, FileVersionProposal, ResourceFact, ResourceMetadata};
 use replica_kernel::repository::{Repository, StoredRecord};
-use replica_kernel::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError};
+use replica_kernel::{Caller, FileWritePlan, Kernel, PreparedAdmission, RuleError, SignedGrantV1};
 
 use crate::operation::FileOperation;
 use crate::store::EncryptedStore;
@@ -82,18 +82,35 @@ impl FileIntentService {
         intent: FileWriteIntent,
         entropy: &mut impl EntropySource,
     ) -> Result<FileOperationStatus, IntentError> {
+        self.submit_with_grant(session, caller, id, intent, None, entropy)
+    }
+
+    pub fn submit_with_grant(
+        &mut self,
+        session: &mut ResourceSession<impl Repository>,
+        caller: &Caller,
+        id: OperationId,
+        intent: FileWriteIntent,
+        write_grant: Option<Box<SignedGrantV1>>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileOperationStatus, IntentError> {
         let (kernel, store) = session.parts_mut()?;
         let subject = kernel.caller_subject(caller)?;
         let key = FileOperation::key(store, subject, id)?;
         if let Some((operation, record)) = FileOperation::load(store, key, subject, id)? {
-            Self::check_access(kernel, caller, &operation.intent)?;
+            Self::check_access(
+                kernel,
+                caller,
+                &operation.intent,
+                operation.write_grant.as_deref(),
+            )?;
             Self::check_result(kernel, caller, &operation)?;
-            if operation.intent != intent {
+            if operation.intent != intent || operation.write_grant != write_grant {
                 return Err(IntentError::OperationConflict);
             }
             return Ok(operation.status(record.revision));
         }
-        Self::check_access(kernel, caller, &intent)?;
+        Self::check_access(kernel, caller, &intent, write_grant.as_deref())?;
         let operation = FileOperation {
             subject,
             id,
@@ -101,6 +118,7 @@ impl FileIntentService {
             fact: None,
             candidate: None,
             committed: false,
+            write_grant,
         };
         operation.persist(store, key, None, entropy)?;
         Ok(operation.status(RecordRevision::FIRST))
@@ -114,7 +132,12 @@ impl FileIntentService {
     ) -> Result<FileOperationStatus, IntentError> {
         let (kernel, _) = session.parts()?;
         let (operation, record) = self.load(session, caller, id)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Ok(operation.status(record.revision))
     }
 
@@ -132,11 +155,20 @@ impl FileIntentService {
         let key = FileOperation::key(store, subject, id)?;
         let (mut operation, record) =
             FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Self::check_result(kernel, caller, &operation)?;
         if operation.fact.is_none() {
             let proposal = Self::resolve(kernel, caller, &operation.intent)?;
-            let plan = kernel.plan_file_version(caller, &proposal)?;
+            let plan = kernel.plan_file_version_with_grant(
+                caller,
+                &proposal,
+                operation.write_grant.clone(),
+            )?;
             operation.fact = Some(plan.fact().clone());
             operation.persist(store, key, Some(record.revision), entropy)?;
             self.plans.insert(key, plan);
@@ -155,7 +187,12 @@ impl FileIntentService {
     ) -> Result<ResourceFact, IntentError> {
         let (kernel, _) = session.parts()?;
         let (operation, _) = self.load(session, caller, id)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         operation.fact.ok_or(IntentError::UnplannedOperation)
     }
 
@@ -179,7 +216,11 @@ impl FileIntentService {
             .fact
             .as_ref()
             .ok_or(IntentError::UnplannedOperation)?;
-        kernel.check_file_fact_context(caller, &fixed.context())?;
+        kernel.check_file_fact_context_with_grant(
+            caller,
+            &fixed.context(),
+            operation.write_grant.as_deref(),
+        )?;
         let secret = crate::facts::load_fact_secret(kernel, store, &fixed.context())?;
         let prepared =
             kernel.prepare_fixed_file_admission(caller, fixed, &secret, signer, entropy)?;
@@ -212,7 +253,11 @@ impl FileIntentService {
             .candidate
             .as_ref()
             .ok_or(IntentError::UnpreparedOperation)?;
-        kernel.check_file_fact_context(caller, &candidate.encrypted.header.context)?;
+        kernel.check_file_fact_context_with_grant(
+            caller,
+            &candidate.encrypted.header.context,
+            operation.write_grant.as_deref(),
+        )?;
         let opened = crate::facts::open_original(kernel, store, candidate)?;
         if operation.fact.as_ref() != Some(opened.body()) {
             return Err(IntentError::InvalidOperation);
@@ -232,7 +277,12 @@ impl FileIntentService {
     ) -> Result<FileOperationStatus, IntentError> {
         let (mut operation, record) = self.load(session, caller, id)?;
         let (kernel, store) = session.parts()?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         if operation.fact.as_ref() != Some(prepared.fact().body()) {
             return Err(IntentError::InvalidOperation);
         }
@@ -272,7 +322,12 @@ impl FileIntentService {
         let key = FileOperation::key(store, subject, id)?;
         let (operation, record) =
             FileOperation::load(store, key, subject, id)?.ok_or(IntentError::UnknownOperation)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Self::check_result(kernel, caller, &operation)?;
         Ok((operation, record))
     }
@@ -305,14 +360,14 @@ impl FileIntentService {
         let target = intent.target();
         let (profile, parents, version) = match intent {
             FileWriteIntent::Create {
-                profile, content, ..
+                profile,
+                content,
+                write_policy,
+                ..
             } => (
                 *profile,
                 Vec::new(),
-                FileVersion {
-                    content: content.clone(),
-                    adopted_from: None,
-                },
+                FileVersion::genesis(content.clone(), *write_policy),
             ),
             FileWriteIntent::Save { base, content, .. } => {
                 let handle = kernel.open_read(caller, target.domain, target.resource, &[])?;
@@ -323,10 +378,7 @@ impl FileIntentService {
                 (
                     base.body().profile,
                     vec![base.id()],
-                    FileVersion {
-                        content: content.clone(),
-                        adopted_from: None,
-                    },
+                    FileVersion::next(content.clone(), None),
                 )
             }
             FileWriteIntent::Restore { source, .. } => {
@@ -341,6 +393,8 @@ impl FileIntentService {
                     .ok_or(RuleError::MissingResource(target))?;
                 let mut version = version.clone();
                 version.adopted_from = Some(source.id());
+                // Restoring a genesis version into a non-genesis fact must drop its genesis policy.
+                version.write_policy = None;
                 (source.body().profile, vec![current], version)
             }
             FileWriteIntent::Merge {
@@ -367,10 +421,7 @@ impl FileIntentService {
                 (
                     expected_profile.ok_or(RuleError::InvalidResourceMetadata)?,
                     parent_ids,
-                    FileVersion {
-                        content: content.clone(),
-                        adopted_from: None,
-                    },
+                    FileVersion::next(content.clone(), None),
                 )
             }
         };
@@ -386,8 +437,12 @@ impl FileIntentService {
         kernel: &Kernel,
         caller: &Caller,
         intent: &FileWriteIntent,
+        write_grant: Option<&SignedGrantV1>,
     ) -> Result<(), RuleError> {
         let target = intent.target();
+        if let Some(grant) = write_grant {
+            kernel.check_write_resource_grant(caller, target, grant)?;
+        }
         kernel.open_read(caller, target.domain, target.resource, &[])?;
         if !intent.valid_binding() {
             return Err(RuleError::InvalidResourceMetadata);

@@ -336,6 +336,116 @@ impl<R: Repository> ResourceSession<R> {
                     active_request = OutboxRequest::Domain(Box::new(rebased));
                 }
             }
+            OutboxIntent::DomainSetGroupMember {
+                domain,
+                group,
+                user,
+                active,
+            } => {
+                let OutboxRequest::Domain(stored) = &entry.request else {
+                    return Err(IntentError::InvalidOutboxOperation);
+                };
+                let (authorized, head, term, seal) = {
+                    let authority = self.kernel.authority(*domain)?;
+                    let caller_ok = authority
+                        .member_role(entry.requester.user)?
+                        .is_some_and(|cr| cr.is_manager_or_owner());
+                    let member_ok = !*active || authority.member_role(*user)?.is_some();
+                    let ok = caller_ok
+                        && member_ok
+                        && authority.is_group_member(*group, *user)? != *active;
+                    let seal = self.kernel.current_seal_index(caller, *domain)?;
+                    (
+                        ok,
+                        authority.current_control()?,
+                        authority.manager()?.term,
+                        seal,
+                    )
+                };
+                if !authorized {
+                    self.mark_outbox_failed_closed(id, entropy)?;
+                    return Err(IntentError::OutboxRejected);
+                }
+                if entry.phase == OutboxPhase::NeedsResync
+                    || stored.body.predecessor != head
+                    || stored.body.term != term
+                    || stored.body.requester != requester_ref
+                    || stored.body.action.seal != seal.commitment()
+                {
+                    let rebased = self.sign_domain_proposal_request(
+                        entry.requester,
+                        *domain,
+                        head,
+                        term,
+                        requester_ref,
+                        entry.nonce,
+                        DomainProposal {
+                            change: DomainChange::SetGroupMember {
+                                group: *group,
+                                user: *user,
+                                active: *active,
+                            },
+                            seal: seal.commitment(),
+                        },
+                    )?;
+                    let event = OutboxEvent::Rebase {
+                        id,
+                        request: OutboxRequest::Domain(Box::new(rebased.clone())),
+                    };
+                    self.outbox.apply(&event, &self.kernel)?;
+                    self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+                    active_request = OutboxRequest::Domain(Box::new(rebased));
+                }
+            }
+            OutboxIntent::DomainRevokeWriteGrant { domain, grant } => {
+                let OutboxRequest::Domain(stored) = &entry.request else {
+                    return Err(IntentError::InvalidOutboxOperation);
+                };
+                let (authorized, head, term, seal) = {
+                    let authority = self.kernel.authority(*domain)?;
+                    let caller_ok = authority
+                        .member_role(entry.requester.user)?
+                        .is_some_and(|cr| cr.is_manager_or_owner());
+                    let ok = caller_ok && !authority.is_write_grant_revoked(*grant)?;
+                    let seal = self.kernel.current_seal_index(caller, *domain)?;
+                    (
+                        ok,
+                        authority.current_control()?,
+                        authority.manager()?.term,
+                        seal,
+                    )
+                };
+                if !authorized {
+                    self.mark_outbox_failed_closed(id, entropy)?;
+                    return Err(IntentError::OutboxRejected);
+                }
+                if entry.phase == OutboxPhase::NeedsResync
+                    || stored.body.predecessor != head
+                    || stored.body.term != term
+                    || stored.body.requester != requester_ref
+                    || stored.body.action.seal != seal.commitment()
+                {
+                    let rebased = self.sign_domain_proposal_request(
+                        entry.requester,
+                        *domain,
+                        head,
+                        term,
+                        requester_ref,
+                        entry.nonce,
+                        DomainProposal {
+                            change: DomainChange::RevokeWriteGrant { grant: *grant },
+                            seal: seal.commitment(),
+                        },
+                    )?;
+                    let event = OutboxEvent::Rebase {
+                        id,
+                        request: OutboxRequest::Domain(Box::new(rebased.clone())),
+                    };
+                    self.outbox.apply(&event, &self.kernel)?;
+                    self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+                    active_request = OutboxRequest::Domain(Box::new(rebased));
+                }
+            }
         }
 
         match (&entry.intent, active_request) {
@@ -408,13 +518,16 @@ impl<R: Repository> ResourceSession<R> {
                     grant_prior_history: include_history,
                 }))
             }
-            (OutboxIntent::DomainRevokeGrant { .. }, OutboxRequest::Domain(request)) => {
-                Ok(Some(ManagementSubmitRequest::Domain {
-                    request,
-                    user_controls: Vec::new(),
-                    grant_prior_history: false,
-                }))
-            }
+            (
+                OutboxIntent::DomainRevokeGrant { .. }
+                | OutboxIntent::DomainSetGroupMember { .. }
+                | OutboxIntent::DomainRevokeWriteGrant { .. },
+                OutboxRequest::Domain(request),
+            ) => Ok(Some(ManagementSubmitRequest::Domain {
+                request,
+                user_controls: Vec::new(),
+                grant_prior_history: false,
+            })),
             _ => Err(IntentError::InvalidOutboxOperation),
         }
     }
@@ -593,7 +706,10 @@ impl<R: Repository> ResourceSession<R> {
                             }
                         }
                     }
-                    DomainChange::Seal | DomainChange::RevokeGrant { .. } => {}
+                    DomainChange::Seal
+                    | DomainChange::RevokeGrant { .. }
+                    | DomainChange::SetGroupMember { .. }
+                    | DomainChange::RevokeWriteGrant { .. } => {}
                     _ => return Ok(ManagementSubmitResponse::Rejected),
                 }
                 if request.body.predecessor != head || request.body.term != term {

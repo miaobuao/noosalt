@@ -19,6 +19,7 @@ export function App() {
   const [activeTab, setActiveTab] = createSignal<"packages" | "defaults">("packages");
   const [catalog, setCatalog] = createSignal<PackageSummary[]>([]);
   const [bindings, setBindings] = createSignal<BindingEntry[]>([]);
+  const [currentSpaceHex, setCurrentSpaceHex] = createSignal<string>("");
   const [busy, setBusy] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
 
@@ -45,6 +46,9 @@ export function App() {
   });
   const activeDesktopPackageId = createMemo(
     () => desktopBinding()?.targetPackageId || PKG_DESKTOP,
+  );
+  const activeDesktopSourceSpaceHex = createMemo(
+    () => desktopBinding()?.targetSourceSpaceHex ?? null,
   );
   const hasExplicitSpaceDesktopBinding = createMemo(() =>
     bindings().some(
@@ -84,6 +88,7 @@ export function App() {
 
   onMount(() => {
     const offSpace = noosalt.onSpaceChange(() => {
+      setCurrentSpaceHex(noosalt.env().spaceHex || "");
       refreshAll().catch(() => {});
     });
     const offPkg = noosalt.onPackagesChange(() => {
@@ -94,6 +99,7 @@ export function App() {
       offPkg();
     });
     noosalt.ready().then(() => {
+      setCurrentSpaceHex(noosalt.env().spaceHex || "");
       refreshAll().catch(() => {});
     });
   });
@@ -154,24 +160,46 @@ export function App() {
                     pkg={pkg}
                     busy={busy()}
                     dict={dict()}
+                    currentSpaceHex={currentSpaceHex()}
                     activeDesktopPackageId={activeDesktopPackageId()}
+                    activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
                     hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
-                    onInstall={(id) => {
-                      void runAction(() => noosalt.pkg.install(id));
+                    onInstall={(id, sourceSpaceHex) => {
+                      void runAction(() =>
+                        noosalt.pkg.install(
+                          id,
+                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                        ),
+                      );
                     }}
-                    onUpdate={(id) => {
-                      void runAction(() => noosalt.pkg.update(id));
+                    onUpdate={(id, sourceSpaceHex) => {
+                      void runAction(() =>
+                        noosalt.pkg.update(
+                          id,
+                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                        ),
+                      );
                     }}
-                    onUninstall={(id) => {
-                      void runAction(() => noosalt.pkg.uninstall(id));
+                    onUninstall={(id, sourceSpaceHex) => {
+                      void runAction(() =>
+                        noosalt.pkg.uninstall(
+                          id,
+                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                        ),
+                      );
                     }}
-                    onSetDesktop={(targetPackageId, targetUnitId) => {
+                    onSetDesktop={(
+                      targetPackageId,
+                      targetSourceSpaceHex,
+                      targetUnitId,
+                    ) => {
                       void runAction(() =>
                         noosalt.bindings.set({
                           scope: "Space",
                           matchKind: "Contract",
                           key: CONTRACT_SURFACE_DESKTOP,
                           targetPackageId,
+                          targetSourceSpaceHex,
                           targetUnitId,
                         }),
                       );
@@ -201,24 +229,46 @@ export function App() {
                   pkg={pkg}
                   busy={busy()}
                   dict={dict()}
+                  currentSpaceHex={currentSpaceHex()}
                   activeDesktopPackageId={activeDesktopPackageId()}
+                  activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
                   hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
-                  onInstall={(id) => {
-                    void runAction(() => noosalt.pkg.install(id));
+                  onInstall={(id, sourceSpaceHex) => {
+                    void runAction(() =>
+                      noosalt.pkg.install(
+                        id,
+                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                      ),
+                    );
                   }}
-                  onUpdate={(id) => {
-                    void runAction(() => noosalt.pkg.update(id));
+                  onUpdate={(id, sourceSpaceHex) => {
+                    void runAction(() =>
+                      noosalt.pkg.update(
+                        id,
+                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                      ),
+                    );
                   }}
-                  onUninstall={(id) => {
-                    void runAction(() => noosalt.pkg.uninstall(id));
+                  onUninstall={(id, sourceSpaceHex) => {
+                    void runAction(() =>
+                      noosalt.pkg.uninstall(
+                        id,
+                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
+                      ),
+                    );
                   }}
-                  onSetDesktop={(targetPackageId, targetUnitId) => {
+                  onSetDesktop={(
+                    targetPackageId,
+                    targetSourceSpaceHex,
+                    targetUnitId,
+                  ) => {
                     void runAction(() =>
                       noosalt.bindings.set({
                         scope: "Space",
                         matchKind: "Contract",
                         key: CONTRACT_SURFACE_DESKTOP,
                         targetPackageId,
+                        targetSourceSpaceHex,
                         targetUnitId,
                       }),
                     );

@@ -26,9 +26,9 @@ use peer_workflows::{
 #[cfg(not(target_arch = "wasm32"))]
 use platform_keyhost::FileRecoveryMaterialHost;
 use platform_keyhost::HandoverRecoveryMaterialHost;
-use protocol_types::EndpointId;
 #[cfg(not(target_arch = "wasm32"))]
 use protocol_types::OperationId;
+use protocol_types::{EndpointId, EntryName};
 #[cfg(target_arch = "wasm32")]
 use replica_kernel::repository::InstallationRepository;
 use space_apps::{ProcessManager, SpaceIconCache};
@@ -182,7 +182,7 @@ pub async fn init_node(
                 .into_repository();
             let objects_path = dir.join("objects");
 
-            let host = match source {
+            let mut host = match source {
                 InitRecoverySource::File(rec_path) => {
                     if let Some(parent) = rec_path.parent()
                         && !parent.as_os_str().is_empty()
@@ -237,6 +237,14 @@ pub async fn init_node(
                 }
             };
 
+            host.ensure_personal_space(
+                CLIENT_PROTOCOL_PROFILE,
+                EntryName::new("Personal").expect("valid constant personal space name"),
+                &mut entropy,
+            )
+            .map_err(|e| {
+                ClientError::from_runtime("ensure personal space", &RuntimeError::Product(e))
+            })?;
             let status = host.status();
             let subject = status
                 .subject
@@ -306,7 +314,7 @@ pub async fn init_node(
                     profile: rec_host.profile(),
                 };
                 provision_web_startup(&lease, &directory, || {
-                    let host = Host::create_installation(
+                    let mut host = Host::create_installation(
                         repo,
                         |store| WebObjectRepository::create(&data_dir, store),
                         &mut key_host,
@@ -318,6 +326,17 @@ pub async fn init_node(
                     )
                     .map_err(|e| {
                         ClientError::from_runtime("create installation", &RuntimeError::Product(e))
+                    })?;
+                    host.ensure_personal_space(
+                        CLIENT_PROTOCOL_PROFILE,
+                        EntryName::new("Personal").expect("valid constant personal space name"),
+                        &mut entropy,
+                    )
+                    .map_err(|e| {
+                        ClientError::from_runtime(
+                            "ensure personal space",
+                            &RuntimeError::Product(e),
+                        )
                     })?;
                     let status = host.status();
                     let subject = status

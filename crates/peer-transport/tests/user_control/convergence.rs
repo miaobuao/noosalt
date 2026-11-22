@@ -874,7 +874,9 @@ async fn convergence_discovers_sealed_space_root_and_header_without_extra_stream
                 metadata: ResourceMetadata::Directory(DirectoryChange::InitializeSpace {
                     space,
                     name: space_name.clone(),
+                    write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                 }),
+                write_grant: None,
             };
             let secret = kernel
                 .open_current_phase_secret(&caller, domain, &alice.receiving)

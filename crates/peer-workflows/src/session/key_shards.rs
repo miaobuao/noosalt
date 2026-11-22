@@ -28,8 +28,11 @@ impl<R: Repository> ResourceSession<R> {
         if !prepared.distribution().is_external() {
             return Ok(());
         }
+        let Some(tree) = prepared.shards() else {
+            return Err(RuleError::RecipientsMismatch.into());
+        };
         let distribution_id = prepared.distribution().id();
-        let writes = prepare_tree_writes(&self.store, distribution_id, prepared.shards(), entropy)?;
+        let writes = prepare_tree_writes(&self.store, distribution_id, tree, entropy)?;
         if !writes.is_empty()
             && let Err(error) = self.store.commit(writes)
         {

@@ -30,6 +30,7 @@ mod pairing;
 mod private_keys;
 pub mod product;
 mod protection;
+mod public_read;
 mod reading;
 mod recovery_target;
 mod replication;
@@ -41,6 +42,7 @@ mod snapshot;
 mod startup;
 mod store;
 mod work;
+mod write_grants;
 
 pub use control_evidence::{ControlEvidence, ControlEvidenceKey};
 pub use crypto_ready::{CryptoReady, CryptoReadyBinding};
@@ -91,6 +93,10 @@ pub use protection::{
     CustodyTaskKey, CustodyTaskKind, FileProtectionPhase, FileProtectionStatus, PendingCustodyTask,
     ProtectionChanged, RecoveryTargetPhase, RecoveryTargetSpec, RecoveryTargetStatus,
 };
+pub use protocol_types::replication::PublicReadAnchorV1;
+pub use public_read::{
+    PUBLIC_READ_MIRROR_MAGIC, PublicReadMirrorBundleV1, PublicReadMirrorManifestV1,
+};
 pub use reading::{
     FileBodyCheck, FilePhaseRecoveryMaterial, FileReadCheckpoint, FileReadStep, FileReadStream,
     ValidatedFileContentClosure, ValidatedFileRecoveryClosure, ValidatedFileRecoveryMaterial,
@@ -132,3 +138,4 @@ pub use work::{
     ChunkWorkInput, ChunkWorkPiece, ManifestWorkInput, ManifestWorkPiece, ObjectWorkInput,
     ObjectWorkPhase, ObjectWorkStatus,
 };
+pub use write_grants::WriteResourceGrantSummary;

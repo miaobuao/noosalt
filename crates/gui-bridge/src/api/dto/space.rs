@@ -86,6 +86,7 @@ pub struct SpaceSummaryDto {
     pub role: MemberRoleDto,
     pub member_count: u64,
     pub crypto_ready: bool,
+    pub is_personal: bool,
     pub icon_data_url: Option<String>,
 }
 
@@ -100,6 +101,7 @@ impl From<model::SpaceInfo> for SpaceSummaryDto {
             role: v.role.into(),
             member_count: v.member_count,
             crypto_ready: v.crypto_ready,
+            is_personal: v.is_personal,
             icon_data_url: v.icon_data_url,
         }
     }

@@ -772,6 +772,7 @@ fn recovery_bundle_cold_opens_checks_body_inventory_restores_ranges_and_rejects_
         ResourceMetadata::File(FileVersion {
             content: empty_content,
             adopted_from: None,
+            write_policy: Some(ResourceWritePolicy::DomainEditors),
         }),
     );
     kernel.retain_history_candidate(&fact_empty).unwrap();
@@ -813,6 +814,7 @@ fn recovery_bundle_cold_opens_checks_body_inventory_restores_ranges_and_rejects_
         ResourceMetadata::File(FileVersion {
             content: multi_content,
             adopted_from: None,
+            write_policy: None,
         }),
     );
     kernel.retain_history_candidate(&fact_multi).unwrap();

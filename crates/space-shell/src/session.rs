@@ -45,7 +45,7 @@ pub struct TerminalCommandRecord {
 }
 
 pub fn build_noosalt_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> BashBuilder {
-    let backend = SpaceNamespaceBackend::new(ns);
+    let backend = SpaceNamespaceBackend::new(Arc::clone(&ns));
     let fs: Arc<dyn bashkit::FileSystem> = Arc::new(PosixFs::new(backend));
     let cwd = initial_cwd
         .map(|p| PathBuf::from(p.as_str()))
@@ -65,7 +65,7 @@ pub fn build_noosalt_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> 
         .hostname("noosalt")
         .limits(limits)
         .builtin("crdt", Box::new(CrdtBuiltin))
-        .builtin("app-copy", Box::new(AppCopyBuiltin))
+        .builtin("app-copy", Box::new(AppCopyBuiltin::new(ns)))
 }
 
 fn single_quote(s: &str) -> String {

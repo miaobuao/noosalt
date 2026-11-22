@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use protocol_types::seal::ResourceSealProof;
 use protocol_types::{
     AccessDomainId, CanonicalSet, DomainControlId, FactId, ResourceId, ResourceKind, ResourceRef,
+    ResourceWritePolicy, UserId,
 };
 
 use super::{Caller, Generations, Kernel};
@@ -153,7 +154,7 @@ impl Kernel {
     ) -> Result<DomainQualification, RuleError> {
         self.current_subject(subject)?;
         let authority = self.authority(domain)?;
-        authority.can_read(subject.user)?;
+        authority.can_read_content(subject.user)?;
         Ok(DomainQualification {
             caller: subject,
             instance: self.instance,
@@ -252,6 +253,33 @@ impl Kernel {
         Ok(Some(kind))
     }
 
+    /// Authenticated genesis write policy and creator for an eligible resource.
+    /// Does not expose undisclosed or unsealed forks.
+    pub fn resource_write_policy(
+        &self,
+        handle: &ReadHandle,
+    ) -> Result<Option<(ResourceWritePolicy, UserId)>, RuleError> {
+        let authority = self.check_read_handle(handle)?;
+        let current_author = |subject| self.current_subject(subject).is_ok();
+        let Some((genesis, _)) = self.files.eligible_genesis_kind(
+            handle.qualification.resource,
+            &handle.basis(authority, &current_author)?,
+        )?
+        else {
+            return Ok(None);
+        };
+        let fact = self
+            .files
+            .fact(genesis)
+            .ok_or(RuleError::MissingFact(genesis))?;
+        authority.can_disclose_source(handle.qualification.caller.user, fact.body().policy)?;
+        let policy = fact
+            .body()
+            .genesis_write_policy()
+            .ok_or(RuleError::InvalidResourceMetadata)?;
+        Ok(Some((policy, fact.body().author.subject.user)))
+    }
+
     /// Look up the domain's authenticated Space root directory if initialized.
     pub fn space_root(
         &self,
@@ -259,7 +287,8 @@ impl Kernel {
         domain: AccessDomainId,
     ) -> Result<Option<ResourceRef>, RuleError> {
         self.check_caller(caller)?;
-        self.authority(domain)?.can_read(caller.subject.user)?;
+        self.authority(domain)?
+            .can_read_content(caller.subject.user)?;
         let Some(resource) = self.files.space_root(domain) else {
             return Ok(None);
         };
@@ -318,7 +347,7 @@ impl Kernel {
         )?;
         self.current_subject(qualification.caller)?;
         let authority = self.authority(qualification.domain)?;
-        authority.can_read(qualification.caller.user)?;
+        authority.can_read_content(qualification.caller.user)?;
         Ok(authority)
     }
 }

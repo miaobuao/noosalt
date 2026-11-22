@@ -29,6 +29,7 @@ use crate::seal_cache::{CachedResourceSealProof, ResourceSealProofIndex};
 use crate::snapshot::KernelReplayEntry;
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
+use crate::write_grants::WriteResourceGrantIndex;
 use crate::{IntentError, ProtectedStoreKey, SessionCreation};
 
 mod body_work;
@@ -52,6 +53,7 @@ mod private_keys;
 pub use private_keys::LocalUserKeys;
 mod domain_seal;
 mod protection;
+mod public_read;
 mod recovery;
 mod replication;
 mod rotation;
@@ -61,6 +63,7 @@ pub use domain_seal::{ReplicaDomainSealRound, ReplicaDomainSealRoundInput, Repli
 mod convergence;
 pub use convergence::DomainMaterialReconciliation;
 mod work;
+mod write_grants;
 
 /// One unlocked host owns control, workflows and the repository writer. No
 /// kernel output escapes an uncertain transaction or incomplete control replay.
@@ -79,6 +82,7 @@ pub struct ResourceSession<R: Repository> {
     invitations: InvitationIndex,
     seal_cache: ResourceSealProofIndex,
     key_shards: InstalledKeyShardIndex,
+    write_grants: WriteResourceGrantIndex,
     pub(crate) body_demands: BodyDemands,
     fetch_changes: FetchChanges,
     protection_changes: ProtectionChanges,

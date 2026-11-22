@@ -199,6 +199,7 @@ class HostRpcDispatcher {
       'pid': proc.pid.toInt(),
       'ppid': proc.ppid?.toInt(),
       'appId': proc.appId,
+      'sourceSpaceHex': proc.sourceSpaceHex,
       'name': proc.name,
       'iconDataUrl': proc.iconDataUrl,
       'accent': proc.accent,
@@ -222,6 +223,7 @@ class HostRpcDispatcher {
     'ppid': p.ppid?.toInt(),
     'kind': _processKindWire(p.kind),
     'appId': p.appId,
+    'sourceSpaceHex': p.sourceSpaceHex,
     'name': p.name,
     'iconDataUrl': p.iconDataUrl,
     'accent': p.accent,
@@ -277,6 +279,11 @@ class HostRpcDispatcher {
         await transportDelegate.onProcessKilled(pid);
       } catch (_) {}
     }
+  }
+
+  String? _optionalTrimmedString(Object? raw) {
+    final s = raw?.toString().trim();
+    return (s == null || s.isEmpty) ? null : s;
   }
 
   BigInt? _parseOptionalBigInt(Object? raw) {
@@ -404,6 +411,7 @@ class HostRpcDispatcher {
 
   Map<String, Object?> _packageSummaryToMap(PackageSummaryDto p) => {
     'appId': p.appId,
+    'sourceSpaceHex': p.sourceSpaceHex,
     'name': p.name,
     'version': p.version,
     'entry': p.entry,
@@ -413,6 +421,8 @@ class HostRpcDispatcher {
     'uiKit': p.uiKit,
     'launchMode': _launchModeWire(p.launchMode),
     'builtIn': p.builtIn,
+    'availability':
+        p.availability == PackageAvailabilityDto.global ? 'Global' : 'SpaceScoped',
     'sourcePath': p.sourcePath,
     'installStatus': _installStatusWire(p.installStatus),
     'installedHashHex': p.installedHashHex,
@@ -469,6 +479,7 @@ class HostRpcDispatcher {
     'ppid': p.ppid?.toInt(),
     'kind': _processKindWire(p.kind),
     'appId': p.appId,
+    'sourceSpaceHex': p.sourceSpaceHex,
     'name': p.name,
     'spaceHex': p.spaceHex,
     'builtIn': p.builtIn,
@@ -539,6 +550,7 @@ class HostRpcDispatcher {
     ppid: cur.ppid,
     kind: cur.kind,
     appId: cur.appId,
+    sourceSpaceHex: cur.sourceSpaceHex,
     name: cur.name,
     iconDataUrl: cur.iconDataUrl,
     accent: cur.accent,
@@ -581,6 +593,10 @@ class HostRpcDispatcher {
     read: (path) => controller.vfsRead(pid, path, nodeId: nodeId),
     write: (path, data) => controller.vfsWrite(pid, path, data, nodeId: nodeId),
     mkdir: (path) => controller.vfsMkdir(pid, path, nodeId: nodeId),
+    mkdirWithPolicy: (path, policy) =>
+        controller.vfsMkdir(pid, path, writePolicy: policy, nodeId: nodeId),
+    writeWithPolicy: (path, data, policy) =>
+        controller.vfsWriteWithPolicy(pid, path, data, policy, nodeId: nodeId),
     remove: (path) => controller.vfsRemove(pid, path, nodeId: nodeId),
     rename: (from, to) => controller.vfsRename(pid, from, to, nodeId: nodeId),
   );
@@ -614,9 +630,11 @@ class HostRpcDispatcher {
       case 'proc.spawn':
         _requireDesktopWm(callerPid, targetApp);
         final appId = params['appId']?.toString() ?? '';
+        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
         final launched = await controller.procSpawnApp(
           desktopPid: desk.pid,
           appId: appId,
+          sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         _childProcs[launched.pid] = launched;
@@ -721,9 +739,11 @@ class HostRpcDispatcher {
       case 'pkg.inspect':
         _requireAnyCapability(targetApp, const [capPkgRead, capPkgManage]);
         final appId = params['appId']?.toString() ?? '';
+        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
         final summary = await controller.pkgInspectCatalog(
           pid,
           appId,
+          sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         return _packageSummaryToMap(summary);
@@ -732,9 +752,11 @@ class HostRpcDispatcher {
       case 'pkg.update':
         _requireCapability(targetApp, capPkgManage);
         final appId = params['appId']?.toString() ?? '';
+        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
         final summary = await controller.pkgInspectCatalog(
           pid,
           appId,
+          sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         final approval = await uiDelegate.showPackageApproval(
@@ -748,9 +770,11 @@ class HostRpcDispatcher {
         }
         final outcome = await controller.pkgInstallOrUpdate(
           pid: pid,
+          sourceSpaceHex: sourceSpaceHex,
           appId: appId,
           approvedMounts: approval.mounts,
           approvedCapabilities: approval.capabilities,
+          availability: approval.availability,
           installedAtMs: DateTime.now().millisecondsSinceEpoch,
           nodeId: nodeId,
         );
@@ -763,9 +787,11 @@ class HostRpcDispatcher {
       case 'pkg.uninstall':
         _requireCapability(targetApp, capPkgManage);
         final appId = params['appId']?.toString() ?? '';
+        final sourceSpaceHex = _optionalTrimmedString(params['sourceSpaceHex']);
         final outcome = await controller.pkgUninstall(
           pid,
           appId,
+          sourceSpaceHex: sourceSpaceHex,
           nodeId: nodeId,
         );
         await _handleKilledPids(outcome.killedPids);
@@ -784,6 +810,7 @@ class HostRpcDispatcher {
                 'matchKind': _bindingMatchKindWire(b.matchKind),
                 'key': b.key,
                 'targetPackageId': b.targetPackageId,
+                'targetSourceSpaceHex': b.targetSourceSpaceHex,
                 'targetUnitId': b.targetUnitId,
               },
             )
@@ -799,6 +826,9 @@ class HostRpcDispatcher {
           ),
           key: params['key']?.toString() ?? '',
           targetPackageId: params['targetPackageId']?.toString() ?? '',
+          targetSourceSpaceHex: _optionalTrimmedString(
+            params['targetSourceSpaceHex'],
+          ),
           targetUnitId: params['targetUnitId']?.toString(),
           nodeId: nodeId,
         );
@@ -850,11 +880,13 @@ class HostRpcDispatcher {
           };
         }
         final String targetAppId;
+        final String? targetSourceSpaceHex;
         BindingScopeDto? saveScope;
         BindingMatchKindDto? saveMatchKind;
         if (res.decision == OpenDecisionDto.autoLaunch &&
             res.autoAppId != null) {
           targetAppId = res.autoAppId!;
+          targetSourceSpaceHex = res.autoSourceSpaceHex;
         } else {
           final choice = await uiDelegate.showOpenWithChooser(res);
           if (choice == null) {
@@ -864,6 +896,7 @@ class HostRpcDispatcher {
             };
           }
           targetAppId = choice.appId;
+          targetSourceSpaceHex = choice.sourceSpaceHex;
           saveScope = choice.saveScope;
           saveMatchKind = choice.saveMatchKind;
         }
@@ -873,6 +906,7 @@ class HostRpcDispatcher {
           path: res.path,
           action: res.action,
           targetAppId: targetAppId,
+          targetSourceSpaceHex: targetSourceSpaceHex,
           saveBindingScope: saveScope,
           saveBindingMatchKind: saveMatchKind,
           nodeId: nodeId,
@@ -1022,6 +1056,8 @@ class HostRpcDispatcher {
           'versionHex': st.versionHex,
           'resourceHex': st.resourceHex,
           'entryHex': st.entryHex,
+          'writePolicy': vfsWritePolicyWire(st.writePolicy),
+          'creatorUserHex': st.creatorUserHex,
         };
 
       case 'vfs.readdir':
@@ -1039,6 +1075,8 @@ class HostRpcDispatcher {
                 'readonly': e.readonly,
                 'resourceHex': e.resourceHex,
                 'entryHex': e.entryHex,
+                'writePolicy': vfsWritePolicyWire(e.writePolicy),
+                'creatorUserHex': e.creatorUserHex,
               },
             )
             .toList();
@@ -1146,7 +1184,22 @@ class HostRpcDispatcher {
         );
 
       case 'vfs.mkdir':
-        await controller.vfsMkdir(pid, _requirePathParam(params), nodeId: nodeId);
+        final rawPolicy = params['writePolicy'];
+        final VfsWritePolicyDto? writePolicy;
+        if (rawPolicy == null) {
+          writePolicy = null;
+        } else if (rawPolicy is String) {
+          final trimmed = rawPolicy.trim();
+          writePolicy = trimmed.isEmpty ? null : parseVfsWritePolicy(trimmed);
+        } else {
+          throw ArgumentError('invalid writePolicy: $rawPolicy');
+        }
+        await controller.vfsMkdir(
+          pid,
+          _requirePathParam(params),
+          writePolicy: writePolicy,
+          nodeId: nodeId,
+        );
         return null;
 
       case 'vfs.remove':
@@ -1412,6 +1465,12 @@ class HostRpcDispatcher {
 
       case 'members.createInvite':
         _requireCapability(targetApp, capMembersManage);
+        if (_space.isPersonal) {
+          throw const HostRpcException(
+            ClientErrorCodeDto.permissionDenied,
+            'personal space cannot invite external members',
+          );
+        }
         final requestedRole = _parseInviteRole(
           params['role']?.toString() ?? 'Editor',
         );

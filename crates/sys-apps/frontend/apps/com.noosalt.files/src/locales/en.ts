@@ -46,6 +46,12 @@ export const filesEn = {
   noHandlerBody: (mime?: string | null) =>
     `No installed app handles "${mime || "unknown"}" files. Install a compatible app from the App Store.`,
   opFailed: "Operation failed",
+  folderAccessLabel: "Edit permission",
+  policyEditors: "All members (default)",
+  policyAuthor: "Author only",
+  policyManagers: "Managers only",
+  policyBadgeManagers: "Managers only",
+  policyBadgeAuthor: "Author only",
 };
 
 export type FilesDict = typeof filesEn;

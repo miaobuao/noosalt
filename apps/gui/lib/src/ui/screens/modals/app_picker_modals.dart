@@ -7,11 +7,13 @@ import '../../widgets/workspace_primitives.dart';
 
 class OpenWithChoiceResult {
   final String appId;
+  final String? sourceSpaceHex;
   final BindingScopeDto? saveScope;
   final BindingMatchKindDto? saveMatchKind;
 
   const OpenWithChoiceResult({
     required this.appId,
+    this.sourceSpaceHex,
     this.saveScope,
     this.saveMatchKind,
   });
@@ -19,19 +21,31 @@ class OpenWithChoiceResult {
 
 Future<OpenWithChoiceResult?> showOpenWithChooserModal(
   BuildContext context,
-  OpenResolutionDto resolution,
-) {
+  OpenResolutionDto resolution, {
+  String? currentSpaceHex,
+  Map<String, String> spaceNames = const {},
+}) {
   return showDialog<OpenWithChoiceResult>(
     context: context,
     barrierDismissible: false,
-    builder: (ctx) => _OpenWithChooserDialog(resolution: resolution),
+    builder: (ctx) => _OpenWithChooserDialog(
+      resolution: resolution,
+      currentSpaceHex: currentSpaceHex,
+      spaceNames: spaceNames,
+    ),
   );
 }
 
 class _OpenWithChooserDialog extends StatefulWidget {
   final OpenResolutionDto resolution;
+  final String? currentSpaceHex;
+  final Map<String, String> spaceNames;
 
-  const _OpenWithChooserDialog({required this.resolution});
+  const _OpenWithChooserDialog({
+    required this.resolution,
+    this.currentSpaceHex,
+    this.spaceNames = const {},
+  });
 
   @override
   State<_OpenWithChooserDialog> createState() => _OpenWithChooserDialogState();
@@ -39,24 +53,55 @@ class _OpenWithChooserDialog extends StatefulWidget {
 
 class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
   late String _selectedAppId;
+  String? _selectedSourceSpaceHex;
   BindingScopeDto _scope = BindingScopeDto.space;
 
   @override
   void initState() {
     super.initState();
     final prefApp = widget.resolution.activePrefAppId;
-    final hasPref = prefApp != null &&
-        widget.resolution.candidates.any((c) => c.appId == prefApp);
-    if (hasPref) {
-      _selectedAppId = prefApp;
+    final prefSrc = widget.resolution.activePrefSourceSpaceHex;
+    OpenHandlerCandidateDto? matchedPref;
+    if (prefApp != null) {
+      for (final c in widget.resolution.candidates) {
+        if (c.appId == prefApp &&
+            (prefSrc == null || c.sourceSpaceHex == prefSrc)) {
+          matchedPref = c;
+          break;
+        }
+      }
+    }
+    if (matchedPref != null) {
+      _selectedAppId = matchedPref.appId;
+      _selectedSourceSpaceHex = matchedPref.sourceSpaceHex;
     } else if (widget.resolution.candidates.isNotEmpty) {
       _selectedAppId = widget.resolution.candidates.first.appId;
+      _selectedSourceSpaceHex =
+          widget.resolution.candidates.first.sourceSpaceHex;
     } else {
       _selectedAppId = '';
+      _selectedSourceSpaceHex = null;
     }
     if (widget.resolution.activePrefScope != null) {
       _scope = widget.resolution.activePrefScope!;
     }
+  }
+
+  bool _isSelectedCandidate(OpenHandlerCandidateDto c) =>
+      _selectedAppId == c.appId && _selectedSourceSpaceHex == c.sourceSpaceHex;
+
+  bool _isCrossSpaceCandidate(OpenHandlerCandidateDto c) =>
+      c.sourceSpaceHex != null &&
+      c.sourceSpaceHex!.isNotEmpty &&
+      widget.currentSpaceHex != null &&
+      c.sourceSpaceHex != widget.currentSpaceHex;
+
+  String _sourceLabel(AppLocalizations l10n, String sourceHex) {
+    final spaceName = widget.spaceNames[sourceHex];
+    final label = (spaceName != null && spaceName.isNotEmpty)
+        ? spaceName
+        : formatShortHex(sourceHex, head: 6, tail: 6);
+    return l10n.openWithSourceSpaceBadge(label);
   }
 
   @override
@@ -161,18 +206,22 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                       for (final c in widget.resolution.candidates)
                         Semantics(
                           button: true,
-                          selected: _selectedAppId == c.appId,
+                          selected: _isSelectedCandidate(c),
                           child: ListTile(
-                            key: ValueKey('open_with_candidate_${c.appId}'),
+                            key: ValueKey(
+                              c.sourceSpaceHex == null
+                                  ? 'open_with_candidate_${c.appId}'
+                                  : 'open_with_candidate_${c.appId}_${c.sourceSpaceHex}',
+                            ),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(16),
                             ),
-                            selected: _selectedAppId == c.appId,
+                            selected: _isSelectedCandidate(c),
                             leading: Icon(
-                              _selectedAppId == c.appId
+                              _isSelectedCandidate(c)
                                   ? Icons.radio_button_checked_rounded
                                   : Icons.radio_button_off_rounded,
-                              color: _selectedAppId == c.appId
+                              color: _isSelectedCandidate(c)
                                   ? cs.primary
                                   : cs.onSurfaceVariant,
                             ),
@@ -203,29 +252,68 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                                     vertical: 2,
                                   ),
                                   decoration: BoxDecoration(
-                                    color: cs.secondaryContainer,
+                                    color: _isCrossSpaceCandidate(c)
+                                        ? cs.tertiaryContainer
+                                        : cs.secondaryContainer,
                                     borderRadius: BorderRadius.circular(999),
                                   ),
                                   child: Text(
-                                    c.builtIn
-                                        ? l10n.installStatusBuiltIn
-                                        : l10n.installStatusInstalled,
+                                    _isCrossSpaceCandidate(c)
+                                        ? _sourceLabel(l10n, c.sourceSpaceHex!)
+                                        : (c.builtIn
+                                            ? l10n.installStatusBuiltIn
+                                            : l10n.installStatusInstalled),
                                     style: TextStyle(
                                       fontSize: 11,
                                       fontWeight: FontWeight.w600,
-                                      color: cs.onSecondaryContainer,
+                                      color: _isCrossSpaceCandidate(c)
+                                          ? cs.onTertiaryContainer
+                                          : cs.onSecondaryContainer,
                                     ),
                                   ),
                                 ),
                               ],
                             ),
-                            onTap: () =>
-                                setState(() => _selectedAppId = c.appId),
+                            onTap: () => setState(() {
+                              _selectedAppId = c.appId;
+                              _selectedSourceSpaceHex = c.sourceSpaceHex;
+                            }),
                           ),
                         ),
                     ],
                   ),
                 ),
+                if (widget.resolution.candidates.any(
+                  (c) => _isSelectedCandidate(c) && _isCrossSpaceCandidate(c),
+                )) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                      color: cs.tertiaryContainer.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.shield_outlined,
+                          size: 16,
+                          color: cs.onTertiaryContainer,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            l10n.openWithCrossSpaceWarning,
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: cs.onTertiaryContainer,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 14),
                 SegmentedButton<BindingScopeDto>(
                   showSelectedIcon: false,
@@ -260,7 +348,10 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                       onPressed: !hasSelection
                           ? null
                           : () => Navigator.of(context).pop(
-                                OpenWithChoiceResult(appId: _selectedAppId),
+                                OpenWithChoiceResult(
+                                  appId: _selectedAppId,
+                                  sourceSpaceHex: _selectedSourceSpaceHex,
+                                ),
                               ),
                       child: Text(l10n.openWithJustOnce),
                     ),
@@ -271,6 +362,7 @@ class _OpenWithChooserDialogState extends State<_OpenWithChooserDialog> {
                           : () => Navigator.of(context).pop(
                                 OpenWithChoiceResult(
                                   appId: _selectedAppId,
+                                  sourceSpaceHex: _selectedSourceSpaceHex,
                                   saveScope: _scope,
                                   saveMatchKind:
                                       widget.resolution.extension_.isNotEmpty

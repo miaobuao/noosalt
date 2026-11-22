@@ -20,6 +20,9 @@ fn target() -> ResourceRef {
 }
 
 fn proposal(parents: Vec<FactId>, root: u8) -> FileVersionProposal {
+    let write_policy = parents
+        .is_empty()
+        .then_some(ResourceWritePolicy::DomainEditors);
     FileVersionProposal {
         target: target(),
         profile: PROFILE,
@@ -27,6 +30,7 @@ fn proposal(parents: Vec<FactId>, root: u8) -> FileVersionProposal {
         version: FileVersion {
             content: content(ObjectId::from_bytes([root; 32]), 0),
             adopted_from: None,
+            write_policy,
         },
     }
 }
@@ -35,6 +39,7 @@ fn adoption(source: &OpenedResourceFact, parent: FactId) -> FileVersionProposal 
     let mut result = proposal(vec![parent], 0);
     result.version = file_version(source).clone();
     result.version.adopted_from = Some(source.id());
+    result.version.write_policy = None;
     result
 }
 
@@ -199,7 +204,9 @@ fn proposals_reject_invalid_binding_audit_content_and_excluded_sources() {
         &alice,
         ResourceId::from_bytes([5; 32]),
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
     );
     kernel.retain_history_candidate(&directory).unwrap();
     let mut wrong_kind = proposal(vec![directory.id()], 1);

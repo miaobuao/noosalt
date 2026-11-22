@@ -47,11 +47,13 @@ fn verified_confirmations_follow_selected_ancestry_and_do_not_grow_on_reconfirma
     let recovered = history.successor(control(4097)).unwrap();
     history.insert(control(4098), recovered);
     let policies = PersistentSet::new();
+    let groups = PersistentMap::new();
     let basis = |policy| DomainSealBasis {
         domain,
         policy,
         phase: 1,
         policies: &policies,
+        groups: &groups,
         confirmations: &confirmations,
         history: &history,
     };

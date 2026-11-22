@@ -365,6 +365,7 @@ async fn quic_custody_upload_live_check_and_cold_disaster_recovery_from_phrase_a
             FileWriteIntent::Create {
                 target: target(),
                 profile: PROFILE,
+                write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                 content: body.content.clone(),
             },
             &mut entropy,
@@ -699,6 +700,7 @@ async fn quic_physical_loss_degrades_owner_status_and_revoked_custody_serves_onl
             FileWriteIntent::Create {
                 target: target(),
                 profile: PROFILE,
+                write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                 content: body.content.clone(),
             },
             &mut entropy,
@@ -1066,6 +1068,7 @@ fn prepare_file_for_custody(
         FileWriteIntent::Create {
             target: target_ref,
             profile: PROFILE,
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content: body.content.clone(),
         },
         &mut entropy,

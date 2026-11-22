@@ -109,15 +109,30 @@ cat /space/docs/list.txt /space/docs/out.txt
         let shallow_doc = CrdtDoc::from_snapshot(&shallow_bytes).unwrap();
         assert!(shallow_doc.is_shallow());
 
-        // `app-copy` allows reverse-DNS and rejects com.noosalt.* or short IDs.
+        // `app-copy` allows reverse-DNS, stamps ManagersOnly on /space/apps, and rejects com.noosalt.* or short IDs.
         let cp_ok = sh
             .execute(
                 None,
-                "mkdir -p /space/apps && app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/manifest.json",
+                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo && cat /space/apps/u.alice.demo/manifest.json",
             )
             .await;
         assert_eq!(cp_ok.exit_code, 0, "stderr: {}", cp_ok.stderr);
         assert!(cp_ok.stdout.contains("\"u.alice.demo\""));
+        for p in [
+            "/space/apps",
+            "/space/apps/u.alice.demo",
+            "/space/apps/u.alice.demo/manifest.json",
+            "/space/apps/u.alice.demo/index.html",
+        ] {
+            assert_eq!(
+                ns.stat(&VfsPath::parse(p).unwrap())
+                    .await
+                    .unwrap()
+                    .write_policy,
+                Some(space_vfs::VfsWritePolicy::ManagersOnly),
+                "expected managers_only at {p}"
+            );
+        }
 
         let cp_reserved = sh
             .execute(
@@ -177,7 +192,7 @@ cat /space/docs/list.txt /space/docs/out.txt
         let setup = sh
             .execute(
                 None,
-                "mkdir -p /space/apps && app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo",
+                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.demo",
             )
             .await;
         assert_eq!(setup.exit_code, 0, "stderr: {}", setup.stderr);
@@ -233,5 +248,116 @@ cat /space/docs/list.txt /space/docs/out.txt
             .await;
         assert_ne!(bad_json.exit_code, 0);
         assert!(bad_json.stderr.contains("invalid manifest.json"));
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn app_copy_rejects_non_managers_only_space_apps_and_permission_denied() {
+        use space_vfs::{ScopedFuture, VfsBackend, VfsDirEntry, VfsStat, VfsWritePolicy};
+
+        // 1. Pre-existing /space/apps with DomainEditors must fail closed.
+        let ns = test_namespace();
+        ns.mkdir(&VfsPath::parse("/space/apps").unwrap())
+            .await
+            .unwrap();
+        let mut sh = ShellSession::new(Arc::clone(&ns));
+        let rejected = sh
+            .execute(
+                None,
+                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.denied",
+            )
+            .await;
+        assert_ne!(rejected.exit_code, 0);
+        assert!(rejected.stderr.contains("managers_only"));
+
+        // 2. Backend returning PermissionDenied (e.g. non-Manager writing /space/apps) propagates non-zero error.
+        struct DenyManagersOnlyBackend(Arc<MemoryBackend>);
+        impl VfsBackend for DenyManagersOnlyBackend {
+            fn stat<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<VfsStat, VfsError>> {
+                self.0.stat(path)
+            }
+            fn readdir<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<Vec<VfsDirEntry>, VfsError>> {
+                self.0.readdir(path)
+            }
+            fn read<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+                self.0.read(path)
+            }
+            fn write<'a>(
+                &'a self,
+                _path: &'a VfsPath,
+                _data: &'a [u8],
+            ) -> ScopedFuture<'a, Result<(), VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+            fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+            fn mkdir_with_policy<'a>(
+                &'a self,
+                _path: &'a VfsPath,
+                _policy: VfsWritePolicy,
+            ) -> ScopedFuture<'a, Result<(), VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+            fn write_with_policy<'a>(
+                &'a self,
+                _path: &'a VfsPath,
+                _data: &'a [u8],
+                _policy: VfsWritePolicy,
+            ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+            fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+            fn rename<'a>(
+                &'a self,
+                _from: &'a VfsPath,
+                _to: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<(), VfsError>> {
+                Box::pin(async { Err(VfsError::PermissionDenied) })
+            }
+        }
+
+        let sys = Arc::new(
+            StaticTreeBackend::from_assets(&[
+                (
+                    "/apps/com.noosalt.demo/manifest.json",
+                    br#"{"schema_version":1,"id":"com.noosalt.demo","name":"Demo","version":"1","entry":"index.html"}"# as &[u8],
+                ),
+                ("/apps/com.noosalt.demo/index.html", b"<h1>Demo</h1>" as &[u8]),
+            ])
+            .unwrap(),
+        );
+        let locked_ns = Arc::new(Namespace::new());
+        locked_ns
+            .bind(VfsPath::parse("/sys").unwrap(), sys, false, "sys")
+            .unwrap();
+        locked_ns
+            .bind(
+                VfsPath::parse("/space").unwrap(),
+                Arc::new(DenyManagersOnlyBackend(Arc::new(MemoryBackend::new()))),
+                true,
+                "space",
+            )
+            .unwrap();
+        let mut sh2 = ShellSession::new(locked_ns);
+        let denied = sh2
+            .execute(
+                None,
+                "app-copy /sys/apps/com.noosalt.demo /space/apps/u.editor.denied",
+            )
+            .await;
+        assert_ne!(denied.exit_code, 0);
+        assert!(denied.stderr.contains("permission denied"));
     }
 }

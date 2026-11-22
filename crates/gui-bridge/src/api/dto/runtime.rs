@@ -184,9 +184,35 @@ impl From<model::UnitSummaryInfo> for UnitSummaryDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PackageAvailabilityDto {
+    Global,
+    #[default]
+    SpaceScoped,
+}
+
+impl From<model::PackageAvailabilityKind> for PackageAvailabilityDto {
+    fn from(v: model::PackageAvailabilityKind) -> Self {
+        match v {
+            model::PackageAvailabilityKind::Global => Self::Global,
+            model::PackageAvailabilityKind::SpaceScoped => Self::SpaceScoped,
+        }
+    }
+}
+
+impl From<PackageAvailabilityDto> for model::PackageAvailabilityKind {
+    fn from(v: PackageAvailabilityDto) -> Self {
+        match v {
+            PackageAvailabilityDto::Global => Self::Global,
+            PackageAvailabilityDto::SpaceScoped => Self::SpaceScoped,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageSummaryDto {
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub version: String,
     pub entry: String,
@@ -196,6 +222,7 @@ pub struct PackageSummaryDto {
     pub ui_kit: bool,
     pub launch_mode: LaunchModeDto,
     pub built_in: bool,
+    pub availability: PackageAvailabilityDto,
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
     pub installed_hash_hex: Option<String>,
@@ -214,6 +241,7 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
     fn from(v: model::PackageSummaryInfo) -> Self {
         Self {
             app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
             name: v.name,
             version: v.version,
             entry: v.entry,
@@ -223,6 +251,7 @@ impl From<model::PackageSummaryInfo> for PackageSummaryDto {
             ui_kit: v.ui_kit,
             launch_mode: v.launch_mode.into(),
             built_in: v.built_in,
+            availability: v.availability.into(),
             source_path: v.source_path,
             install_status: v.install_status.into(),
             installed_hash_hex: v.installed_hash_hex,
@@ -270,6 +299,7 @@ pub struct ProcessSummaryDto {
     pub ppid: Option<u64>,
     pub kind: ProcessKindDto,
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub space_hex: String,
     pub built_in: bool,
@@ -283,6 +313,7 @@ impl From<model::ProcessSummaryInfo> for ProcessSummaryDto {
             ppid: v.ppid,
             kind: v.kind.into(),
             app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
             name: v.name,
             space_hex: v.space_hex,
             built_in: v.built_in,
@@ -314,6 +345,7 @@ pub struct LaunchedProcessDto {
     pub ppid: Option<u64>,
     pub kind: ProcessKindDto,
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
     pub accent: Option<String>,
@@ -335,6 +367,7 @@ impl From<model::LaunchedProcessInfo> for LaunchedProcessDto {
             ppid: v.ppid,
             kind: v.kind.into(),
             app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
             name: v.name,
             icon_data_url: v.icon_data_url,
             accent: v.accent,
@@ -411,6 +444,7 @@ pub struct BindingEntryDto {
     pub match_kind: BindingMatchKindDto,
     pub key: String,
     pub target_package_id: String,
+    pub target_source_space_hex: Option<String>,
     pub target_unit_id: Option<String>,
 }
 
@@ -421,6 +455,7 @@ impl From<model::BindingEntryInfo> for BindingEntryDto {
             match_kind: v.match_kind.into(),
             key: v.key,
             target_package_id: v.target_package_id,
+            target_source_space_hex: v.target_source_space_hex,
             target_unit_id: v.target_unit_id,
         }
     }
@@ -446,6 +481,7 @@ impl From<model::OpenHandlerMatchTierKind> for OpenHandlerMatchTierDto {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenHandlerCandidateDto {
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
     pub accent: Option<String>,
@@ -459,6 +495,7 @@ impl From<model::OpenHandlerCandidateInfo> for OpenHandlerCandidateDto {
     fn from(v: model::OpenHandlerCandidateInfo) -> Self {
         Self {
             app_id: v.app_id,
+            source_space_hex: v.source_space_hex,
             name: v.name,
             icon_data_url: v.icon_data_url,
             accent: v.accent,
@@ -497,8 +534,10 @@ pub struct OpenResolutionDto {
     pub writable: bool,
     pub decision: OpenDecisionDto,
     pub auto_app_id: Option<String>,
+    pub auto_source_space_hex: Option<String>,
     pub active_pref_scope: Option<BindingScopeDto>,
     pub active_pref_app_id: Option<String>,
+    pub active_pref_source_space_hex: Option<String>,
     pub candidates: Vec<OpenHandlerCandidateDto>,
 }
 
@@ -513,8 +552,10 @@ impl From<model::OpenResolutionInfo> for OpenResolutionDto {
             writable: v.writable,
             decision: v.decision.into(),
             auto_app_id: v.auto_app_id,
+            auto_source_space_hex: v.auto_source_space_hex,
             active_pref_scope: v.active_pref_scope.map(Into::into),
             active_pref_app_id: v.active_pref_app_id,
+            active_pref_source_space_hex: v.active_pref_source_space_hex,
             candidates: v.candidates.into_iter().map(Into::into).collect(),
         }
     }

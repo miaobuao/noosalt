@@ -3,12 +3,12 @@ use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireVa
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::{
     CanonicalSet, EntryId, EntryName, FactId, IntentDigest, LocalRecordId, OperationId,
-    ProtocolProfileId, ResourceRef, SpaceId,
+    ProtocolProfileId, ResourceRef, ResourceWritePolicy, SpaceId,
 };
 use replica_kernel::Subject;
 use replica_kernel::files::{DirectoryChange, ResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{Repository, StoredRecord};
-use replica_kernel::{Caller, Kernel, RuleError};
+use replica_kernel::{Caller, Kernel, RuleError, SignedGrantV1};
 use zeroize::Zeroizing;
 
 use crate::store::EncryptedStore;
@@ -43,11 +43,13 @@ pub enum DirectoryWriteIntent {
     Initialize {
         target: ResourceRef,
         profile: ProtocolProfileId,
+        write_policy: ResourceWritePolicy,
     },
     InitializeSpace {
         space: SpaceId,
         profile: ProtocolProfileId,
         name: EntryName,
+        write_policy: ResourceWritePolicy,
     },
     RenameSpace {
         space: SpaceId,
@@ -119,24 +121,31 @@ impl DirectoryWriteIntent {
 impl WireValue for DirectoryWriteIntent {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Initialize { target, profile } => {
-                encoder.array(4);
+            Self::Initialize {
+                target,
+                profile,
+                write_policy,
+            } => {
+                encoder.array(5);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(0);
                 target.encode(encoder);
                 profile.encode(encoder);
+                write_policy.encode(encoder);
             }
             Self::InitializeSpace {
                 space,
                 profile,
                 name,
+                write_policy,
             } => {
-                encoder.array(5);
+                encoder.array(6);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 space.encode(encoder);
                 profile.encode(encoder);
                 name.encode(encoder);
+                write_policy.encode(encoder);
             }
             Self::RenameSpace {
                 space,
@@ -219,14 +228,16 @@ impl WireValue for DirectoryWriteIntent {
         let fields = decoder.array_len()?;
         SchemaVersion::decode(decoder)?;
         let intent = match (fields, decoder.unsigned()?) {
-            (4, 0) => Self::Initialize {
+            (5, 0) => Self::Initialize {
                 target: ResourceRef::decode(decoder)?,
                 profile: ProtocolProfileId::decode(decoder)?,
+                write_policy: ResourceWritePolicy::decode(decoder)?,
             },
-            (5, 1) => Self::InitializeSpace {
+            (6, 1) => Self::InitializeSpace {
                 space: SpaceId::decode(decoder)?,
                 profile: ProtocolProfileId::decode(decoder)?,
                 name: EntryName::decode(decoder)?,
+                write_policy: ResourceWritePolicy::decode(decoder)?,
             },
             (5, 2) => Self::RenameSpace {
                 space: SpaceId::decode(decoder)?,
@@ -287,6 +298,7 @@ struct DirectoryOperation {
     fact: Option<ResourceFact>,
     candidate: Option<SignedResourceFact>,
     committed: bool,
+    write_grant: Option<Box<SignedGrantV1>>,
 }
 
 impl DirectoryOperation {
@@ -379,28 +391,39 @@ impl DirectoryOperation {
         if fact.author.subject != self.subject
             || fact.domain != target.domain
             || fact.resource != target.resource
+            || fact.write_grant != self.write_grant
         {
             return false;
         }
         match (&self.intent, change) {
-            (DirectoryWriteIntent::Initialize { profile, .. }, DirectoryChange::Initialize) => {
-                fact.is_genesis() && fact.profile == *profile
-            }
+            (
+                DirectoryWriteIntent::Initialize {
+                    profile,
+                    write_policy,
+                    ..
+                },
+                DirectoryChange::Initialize {
+                    write_policy: fact_policy,
+                },
+            ) => fact.is_genesis() && fact.profile == *profile && fact_policy == write_policy,
             (
                 DirectoryWriteIntent::InitializeSpace {
                     space,
                     profile,
                     name,
+                    write_policy,
                 },
                 DirectoryChange::InitializeSpace {
                     space: fact_space,
                     name: fact_name,
+                    write_policy: fact_policy,
                 },
             ) => {
                 fact.is_genesis()
                     && fact.profile == *profile
                     && fact_space == space
                     && fact_name == name
+                    && fact_policy == write_policy
             }
             (
                 DirectoryWriteIntent::RenameSpace { name, observed, .. },
@@ -466,7 +489,7 @@ impl DirectoryOperation {
 
 impl WireValue for DirectoryOperation {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(7);
+        encoder.array(if self.write_grant.is_some() { 8 } else { 7 });
         SchemaVersion.encode(encoder);
         self.subject.encode(encoder);
         self.id.encode(encoder);
@@ -480,10 +503,16 @@ impl WireValue for DirectoryOperation {
             None => encoder.null(),
         }
         encoder.boolean(self.committed);
+        if let Some(grant) = &self.write_grant {
+            grant.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(7)?;
+        let len = decoder.array_len()?;
+        if !matches!(len, 7 | 8) {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         SchemaVersion::decode(decoder)?;
         let operation = Self {
             subject: Subject::decode(decoder)?,
@@ -492,6 +521,11 @@ impl WireValue for DirectoryOperation {
             fact: decoder.optional()?,
             candidate: decoder.optional()?,
             committed: decoder.boolean()?,
+            write_grant: if len == 8 {
+                Some(Box::new(SignedGrantV1::decode(decoder)?))
+            } else {
+                None
+            },
         };
         if !operation.consistent() {
             return Err(DecodeError::InvalidValue);
@@ -517,18 +551,35 @@ impl DirectoryIntentService {
         intent: DirectoryWriteIntent,
         entropy: &mut impl EntropySource,
     ) -> Result<DirectoryOperationStatus, IntentError> {
+        self.submit_with_grant(session, caller, id, intent, None, entropy)
+    }
+
+    pub fn submit_with_grant(
+        &self,
+        session: &mut ResourceSession<impl Repository>,
+        caller: &Caller,
+        id: OperationId,
+        intent: DirectoryWriteIntent,
+        write_grant: Option<Box<SignedGrantV1>>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DirectoryOperationStatus, IntentError> {
         let (kernel, store) = session.parts_mut()?;
         let subject = kernel.caller_subject(caller)?;
         let key = DirectoryOperation::key(store, subject, id)?;
         if let Some((operation, record)) = DirectoryOperation::load(store, key, subject, id)? {
-            Self::check_access(kernel, caller, &operation.intent)?;
+            Self::check_access(
+                kernel,
+                caller,
+                &operation.intent,
+                operation.write_grant.as_deref(),
+            )?;
             Self::check_result(kernel, caller, &operation)?;
-            if operation.intent != intent {
+            if operation.intent != intent || operation.write_grant != write_grant {
                 return Err(IntentError::OperationConflict);
             }
             return Ok(operation.status(record.revision));
         }
-        Self::check_access(kernel, caller, &intent)?;
+        Self::check_access(kernel, caller, &intent, write_grant.as_deref())?;
         let operation = DirectoryOperation {
             subject,
             id,
@@ -536,6 +587,7 @@ impl DirectoryIntentService {
             fact: None,
             candidate: None,
             committed: false,
+            write_grant,
         };
         let write = store.prepare_write(
             key,
@@ -556,7 +608,12 @@ impl DirectoryIntentService {
     ) -> Result<DirectoryOperationStatus, IntentError> {
         let (kernel, _) = session.parts()?;
         let (operation, record) = self.load(session, caller, id)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Ok(operation.status(record.revision))
     }
 
@@ -572,14 +629,26 @@ impl DirectoryIntentService {
         let key = DirectoryOperation::key(store, subject, id)?;
         let (mut operation, record) = DirectoryOperation::load(store, key, subject, id)?
             .ok_or(IntentError::UnknownOperation)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Self::check_result(kernel, caller, &operation)?;
         if operation.fact.is_some() {
             return Ok(operation.status(record.revision));
         }
         let target = operation.intent.target();
         let (profile, parents, change) = Self::resolve(kernel, caller, &operation.intent, entropy)?;
-        let plan = kernel.plan_directory_change(caller, target, profile, parents, change)?;
+        let plan = kernel.plan_directory_change_with_grant(
+            caller,
+            target,
+            profile,
+            parents,
+            change,
+            operation.write_grant.clone(),
+        )?;
         operation.fact = Some(plan.fact().clone());
         let write = store.prepare_write(
             key,
@@ -610,7 +679,11 @@ impl DirectoryIntentService {
             .ok_or(IntentError::UnplannedOperation)?
             .clone();
         let (kernel, store) = session.parts()?;
-        kernel.check_directory_fact_context(caller, &fixed.context())?;
+        kernel.check_directory_fact_context_with_grant(
+            caller,
+            &fixed.context(),
+            operation.write_grant.as_deref(),
+        )?;
         let secret = crate::facts::load_fact_secret(kernel, store, &fixed.context())?;
         let signer = session.local_device_key(operation.subject)?;
         let prepared =
@@ -638,7 +711,19 @@ impl DirectoryIntentService {
         intent: DirectoryWriteIntent,
         entropy: &mut impl EntropySource,
     ) -> Result<DirectoryOperationStatus, IntentError> {
-        self.submit(session, caller, id, intent, entropy)?;
+        self.execute_with_stored_keys_with_grant(session, caller, id, intent, None, entropy)
+    }
+
+    pub fn execute_with_stored_keys_with_grant(
+        &self,
+        session: &mut ResourceSession<impl Repository>,
+        caller: &Caller,
+        id: OperationId,
+        intent: DirectoryWriteIntent,
+        write_grant: Option<Box<SignedGrantV1>>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DirectoryOperationStatus, IntentError> {
+        self.submit_with_grant(session, caller, id, intent, write_grant, entropy)?;
         self.prepare(session, caller, id, entropy)?;
         self.commit_with_stored_keys(session, caller, id, entropy)
     }
@@ -654,7 +739,12 @@ impl DirectoryIntentService {
         let key = DirectoryOperation::key(store, subject, id)?;
         let (operation, record) = DirectoryOperation::load(store, key, subject, id)?
             .ok_or(IntentError::UnknownOperation)?;
-        Self::check_access(kernel, caller, &operation.intent)?;
+        Self::check_access(
+            kernel,
+            caller,
+            &operation.intent,
+            operation.write_grant.as_deref(),
+        )?;
         Self::check_result(kernel, caller, &operation)?;
         Ok((operation, record))
     }
@@ -683,11 +773,17 @@ impl DirectoryIntentService {
         kernel: &Kernel,
         caller: &Caller,
         intent: &DirectoryWriteIntent,
+        write_grant: Option<&SignedGrantV1>,
     ) -> Result<(), RuleError> {
         let target = intent.target();
-        kernel
+        if kernel
             .authority(target.domain)?
-            .can_edit(caller.subject().user)?;
+            .can_edit(caller.subject().user)
+            .is_err()
+        {
+            let grant = write_grant.ok_or(RuleError::NotAuthorized)?;
+            kernel.check_write_resource_grant(caller, target, grant)?;
+        }
         kernel.open_read(caller, target.domain, target.resource, &[])?;
         if !intent.valid_binding() {
             return Err(RuleError::InvalidDirectoryMetadata);
@@ -702,17 +798,25 @@ impl DirectoryIntentService {
         entropy: &mut impl EntropySource,
     ) -> Result<(ProtocolProfileId, CanonicalSet<FactId>, DirectoryChange), IntentError> {
         let target = intent.target();
-        if let DirectoryWriteIntent::Initialize { profile, .. } = intent {
+        if let DirectoryWriteIntent::Initialize {
+            profile,
+            write_policy,
+            ..
+        } = intent
+        {
             return Ok((
                 *profile,
                 CanonicalSet::new(Vec::new()),
-                DirectoryChange::Initialize,
+                DirectoryChange::Initialize {
+                    write_policy: *write_policy,
+                },
             ));
         }
         if let DirectoryWriteIntent::InitializeSpace {
             space,
             profile,
             name,
+            write_policy,
         } = intent
         {
             return Ok((
@@ -721,6 +825,7 @@ impl DirectoryIntentService {
                 DirectoryChange::InitializeSpace {
                     space: *space,
                     name: name.clone(),
+                    write_policy: *write_policy,
                 },
             ));
         }

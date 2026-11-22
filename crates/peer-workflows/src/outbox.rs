@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::control::ControlScope;
 use protocol_types::{
-    AccessDomainId, DeviceRef, IdentityProfileId, IntentNonce, InvitationId, OperationId,
+    AccessDomainId, DeviceRef, GroupId, IdentityProfileId, IntentNonce, InvitationId, OperationId,
     ProtocolProfileId, UserId,
 };
 use replica_kernel::SignedGrantV1;
@@ -39,6 +39,16 @@ pub enum OutboxIntent {
         domain: AccessDomainId,
         grant_id: InvitationId,
     },
+    DomainSetGroupMember {
+        domain: AccessDomainId,
+        group: GroupId,
+        user: UserId,
+        active: bool,
+    },
+    DomainRevokeWriteGrant {
+        domain: AccessDomainId,
+        grant: InvitationId,
+    },
 }
 
 impl OutboxIntent {
@@ -48,7 +58,9 @@ impl OutboxIntent {
             Self::DomainMember { domain, .. }
             | Self::DomainSeal { domain }
             | Self::DomainGrantAdmission { domain, .. }
-            | Self::DomainRevokeGrant { domain, .. } => ControlScope::Domain(*domain),
+            | Self::DomainRevokeGrant { domain, .. }
+            | Self::DomainSetGroupMember { domain, .. }
+            | Self::DomainRevokeWriteGrant { domain, .. } => ControlScope::Domain(*domain),
         }
     }
 
@@ -58,7 +70,9 @@ impl OutboxIntent {
             Self::DomainMember { domain, .. }
             | Self::DomainSeal { domain }
             | Self::DomainGrantAdmission { domain, .. }
-            | Self::DomainRevokeGrant { domain, .. } => ControlScope::Domain(*domain),
+            | Self::DomainRevokeGrant { domain, .. }
+            | Self::DomainSetGroupMember { domain, .. }
+            | Self::DomainRevokeWriteGrant { domain, .. } => ControlScope::Domain(*domain),
         }
     }
 
@@ -127,6 +141,31 @@ impl OutboxIntent {
                 }
                 authority.is_grant_revoked(*grant_id).unwrap_or(false)
             }
+            Self::DomainSetGroupMember {
+                domain,
+                group,
+                user,
+                active,
+            } => {
+                let Ok(authority) = kernel.authority(*domain) else {
+                    return false;
+                };
+                if authority.status() != ControlStatus::Ready {
+                    return false;
+                }
+                authority
+                    .is_group_member(*group, *user)
+                    .is_ok_and(|cur| cur == *active)
+            }
+            Self::DomainRevokeWriteGrant { domain, grant } => {
+                let Ok(authority) = kernel.authority(*domain) else {
+                    return false;
+                };
+                if authority.status() != ControlStatus::Ready {
+                    return false;
+                }
+                authority.is_write_grant_revoked(*grant).unwrap_or(false)
+            }
         }
     }
 }
@@ -187,6 +226,27 @@ impl WireValue for OutboxIntent {
                 domain.encode(encoder);
                 grant_id.encode(encoder);
             }
+            Self::DomainSetGroupMember {
+                domain,
+                group,
+                user,
+                active,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(5);
+                domain.encode(encoder);
+                group.encode(encoder);
+                user.encode(encoder);
+                encoder.boolean(*active);
+            }
+            Self::DomainRevokeWriteGrant { domain, grant } => {
+                encoder.array(4);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(6);
+                domain.encode(encoder);
+                grant.encode(encoder);
+            }
         }
     }
 
@@ -227,6 +287,16 @@ impl WireValue for OutboxIntent {
             (4, 4) => Ok(Self::DomainRevokeGrant {
                 domain: AccessDomainId::decode(decoder)?,
                 grant_id: InvitationId::decode(decoder)?,
+            }),
+            (6, 5) => Ok(Self::DomainSetGroupMember {
+                domain: AccessDomainId::decode(decoder)?,
+                group: GroupId::decode(decoder)?,
+                user: UserId::decode(decoder)?,
+                active: decoder.boolean()?,
+            }),
+            (4, 6) => Ok(Self::DomainRevokeWriteGrant {
+                domain: AccessDomainId::decode(decoder)?,
+                grant: InvitationId::decode(decoder)?,
             }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
@@ -613,6 +683,28 @@ impl ManagementOutboxIndex {
                     == DomainChange::RevokeGrant {
                         grant_id: *grant_id,
                     } =>
+            {
+                Ok(())
+            }
+            (
+                OutboxIntent::DomainSetGroupMember {
+                    group,
+                    user,
+                    active,
+                    ..
+                },
+                OutboxRequest::Domain(req),
+            ) if req.body.action.change
+                == DomainChange::SetGroupMember {
+                    group: *group,
+                    user: *user,
+                    active: *active,
+                } =>
+            {
+                Ok(())
+            }
+            (OutboxIntent::DomainRevokeWriteGrant { grant, .. }, OutboxRequest::Domain(req))
+                if req.body.action.change == DomainChange::RevokeWriteGrant { grant: *grant } =>
             {
                 Ok(())
             }

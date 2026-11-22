@@ -51,6 +51,7 @@ pub(super) fn commit(
         FileWriteIntent::Create {
             target: TARGET,
             profile: PROFILE,
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content: FileContentRef::new(root.descriptor)?,
         },
         &mut entropy,

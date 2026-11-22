@@ -25,6 +25,15 @@ export interface FileRowProps {
 
 export function FileRow(props: FileRowProps) {
   const isDir = () => props.item.kind === "Directory";
+  const policyLabel = () => {
+    if (props.item.writePolicy === "managers_only") {
+      return props.dict.policyBadgeManagers;
+    }
+    if (props.item.writePolicy === "author_only") {
+      return props.dict.policyBadgeAuthor;
+    }
+    return null;
+  };
 
   return (
     <div
@@ -50,6 +59,49 @@ export function FileRow(props: FileRowProps) {
         />
         <span class="ns-truncate">{props.item.name}</span>
       </button>
+
+      <Show when={policyLabel()}>
+        {(label) => (
+          <span
+            class={`policy-badge policy-${props.item.writePolicy}`}
+            title={label()}
+            aria-label={label()}
+          >
+            <Show
+              when={props.item.writePolicy === "managers_only"}
+              fallback={
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
+                  <circle cx="12" cy="7" r="4" />
+                </svg>
+              }
+            >
+              <svg
+                width="12"
+                height="12"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+            </Show>
+          </span>
+        )}
+      </Show>
 
       <Show when={!isDir() && typeof props.item.size === "number"}>
         <span

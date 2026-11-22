@@ -1,7 +1,7 @@
 use protocol_crypto::EntropySource;
 use protocol_types::{
-    AccessDomainId, DomainControlId, IntentNonce, InvitationId, OperationId, ProtocolProfileId,
-    UserId,
+    AccessDomainId, DomainControlId, GroupId, IntentNonce, InvitationId, OperationId,
+    ProtocolProfileId, UserId,
 };
 use replica_kernel::authority::{DomainChange, DomainProposal, Role};
 use replica_kernel::identity::DeviceChanges;
@@ -547,6 +547,197 @@ impl<R: Repository> ResourceSession<R> {
             nonce,
             DomainProposal {
                 change: DomainChange::RevokeGrant { grant_id },
+                seal: seal.commitment(),
+            },
+        )?;
+        if manager_host == subject {
+            let record = self.issue_domain_control_with_stored_key(caller, request, entropy)?;
+            let control = DomainControlId::from_object_id(record.object_id());
+            if !self
+                .kernel()?
+                .authority(domain)?
+                .is_control_ready(control)?
+            {
+                self.finish_domain(domain, control, &seal, entropy)?;
+            }
+            return Ok(OutboxExecution::Executed(record));
+        }
+
+        let event = OutboxEvent::Enqueue {
+            id,
+            requester: subject,
+            intent: Box::new(intent),
+            nonce,
+            request: OutboxRequest::Domain(Box::new(request)),
+        };
+        self.outbox.apply(&event, &self.kernel)?;
+        self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+        Ok(OutboxExecution::Queued(
+            self.outbox.status(id).expect("enqueued outbox entry"),
+        ))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn execute_or_enqueue_domain_group_member(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        domain: AccessDomainId,
+        group: GroupId,
+        user: UserId,
+        active: bool,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<OutboxExecution<ControlRecord<DomainProposal>>, IntentError> {
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let subject = self.kernel()?.caller_subject(caller)?;
+        let intent = OutboxIntent::DomainSetGroupMember {
+            domain,
+            group,
+            user,
+            active,
+        };
+        if let Some(existing) = self.outbox.get(id) {
+            if existing.intent != intent || existing.nonce != nonce || existing.requester != subject
+            {
+                return Err(IntentError::OutboxOperationConflict);
+            }
+            return match existing.phase {
+                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+                _ => Ok(OutboxExecution::Queued(existing.status())),
+            };
+        }
+
+        let (predecessor, term, manager_host, requester_ref, seal) = {
+            let kernel = self.kernel()?;
+            let authority = kernel.authority(domain)?;
+            let caller_role = authority
+                .member_role(subject.user)?
+                .ok_or(RuleError::NotAuthorized)?;
+            if !caller_role.is_manager_or_owner() {
+                return Err(RuleError::NotAuthorized.into());
+            }
+            if active && authority.member_role(user)?.is_none() {
+                return Err(RuleError::NotAuthorized.into());
+            }
+            if authority.is_group_member(group, user)? == active {
+                return Err(RuleError::InvalidChange.into());
+            }
+            (
+                authority.current_control()?,
+                authority.manager()?.term,
+                authority.manager()?.host,
+                kernel
+                    .identity(subject.user)?
+                    .current_device(subject.device)?
+                    .reference(),
+                kernel.current_seal_index(caller, domain)?,
+            )
+        };
+
+        let request = self.sign_domain_proposal_request(
+            subject,
+            domain,
+            predecessor,
+            term,
+            requester_ref,
+            nonce,
+            DomainProposal {
+                change: DomainChange::SetGroupMember {
+                    group,
+                    user,
+                    active,
+                },
+                seal: seal.commitment(),
+            },
+        )?;
+        if manager_host == subject {
+            let record = self.issue_domain_control_with_stored_key(caller, request, entropy)?;
+            let control = DomainControlId::from_object_id(record.object_id());
+            if !self
+                .kernel()?
+                .authority(domain)?
+                .is_control_ready(control)?
+            {
+                self.finish_domain(domain, control, &seal, entropy)?;
+            }
+            return Ok(OutboxExecution::Executed(record));
+        }
+
+        let event = OutboxEvent::Enqueue {
+            id,
+            requester: subject,
+            intent: Box::new(intent),
+            nonce,
+            request: OutboxRequest::Domain(Box::new(request)),
+        };
+        self.outbox.apply(&event, &self.kernel)?;
+        self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
+        Ok(OutboxExecution::Queued(
+            self.outbox.status(id).expect("enqueued outbox entry"),
+        ))
+    }
+
+    pub fn execute_or_enqueue_domain_revoke_write_grant(
+        &mut self,
+        caller: &Caller,
+        id: OperationId,
+        domain: AccessDomainId,
+        grant: InvitationId,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<OutboxExecution<ControlRecord<DomainProposal>>, IntentError> {
+        if self.locked {
+            return Err(RuleError::Locked.into());
+        }
+        let subject = self.kernel()?.caller_subject(caller)?;
+        let intent = OutboxIntent::DomainRevokeWriteGrant { domain, grant };
+        if let Some(existing) = self.outbox.get(id) {
+            if existing.intent != intent || existing.nonce != nonce || existing.requester != subject
+            {
+                return Err(IntentError::OutboxOperationConflict);
+            }
+            return match existing.phase {
+                OutboxPhase::FailedClosed => Err(IntentError::OutboxRejected),
+                _ => Ok(OutboxExecution::Queued(existing.status())),
+            };
+        }
+
+        let (predecessor, term, manager_host, requester_ref, seal) = {
+            let kernel = self.kernel()?;
+            let authority = kernel.authority(domain)?;
+            let caller_role = authority
+                .member_role(subject.user)?
+                .ok_or(RuleError::NotAuthorized)?;
+            if !caller_role.is_manager_or_owner() {
+                return Err(RuleError::NotAuthorized.into());
+            }
+            if authority.is_write_grant_revoked(grant)? {
+                return Err(RuleError::InvalidChange.into());
+            }
+            (
+                authority.current_control()?,
+                authority.manager()?.term,
+                authority.manager()?.host,
+                kernel
+                    .identity(subject.user)?
+                    .current_device(subject.device)?
+                    .reference(),
+                kernel.current_seal_index(caller, domain)?,
+            )
+        };
+
+        let request = self.sign_domain_proposal_request(
+            subject,
+            domain,
+            predecessor,
+            term,
+            requester_ref,
+            nonce,
+            DomainProposal {
+                change: DomainChange::RevokeWriteGrant { grant },
                 seal: seal.commitment(),
             },
         )?;

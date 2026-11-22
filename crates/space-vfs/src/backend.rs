@@ -27,6 +27,76 @@ pub enum VfsCapability {
     List,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum VfsWritePolicy {
+    ManagersOnly,
+    AuthorOnly,
+    #[default]
+    DomainEditors,
+    Group([u8; 32]),
+}
+
+impl VfsWritePolicy {
+    pub fn format_group_hex(group: &[u8; 32]) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in group {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub fn parse_group_hex(hex: &str) -> Option<[u8; 32]> {
+        let hex = hex.trim();
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (i, slot) in bytes.iter_mut().enumerate() {
+            let pair = hex.get(i * 2..i * 2 + 2)?;
+            *slot = u8::from_str_radix(pair, 16).ok()?;
+        }
+        Some(bytes)
+    }
+
+    pub fn to_wire(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::ManagersOnly => std::borrow::Cow::Borrowed("managers_only"),
+            Self::AuthorOnly => std::borrow::Cow::Borrowed("author_only"),
+            Self::DomainEditors => std::borrow::Cow::Borrowed("domain_editors"),
+            Self::Group(group) => {
+                std::borrow::Cow::Owned(format!("group:{}", Self::format_group_hex(group)))
+            }
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "managers_only" | "ManagersOnly" => Some(Self::ManagersOnly),
+            "author_only" | "AuthorOnly" => Some(Self::AuthorOnly),
+            "domain_editors" | "DomainEditors" => Some(Self::DomainEditors),
+            other => other
+                .strip_prefix("group:")
+                .and_then(Self::parse_group_hex)
+                .map(Self::Group),
+        }
+    }
+}
+
+impl Serialize for VfsWritePolicy {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for VfsWritePolicy {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::from_wire(&raw)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid write_policy: {raw}")))
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VfsStat {
     pub path: VfsPath,
@@ -36,6 +106,10 @@ pub struct VfsStat {
     pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<VfsWritePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -46,6 +120,10 @@ pub struct VfsDirEntry {
     pub readonly: bool,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_policy: Option<VfsWritePolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -171,5 +249,24 @@ pub trait VfsBackend: Send + Sync {
             self.write(path, data).await?;
             Ok(None)
         })
+    }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _data: &'a [u8],
+        _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
     }
 }

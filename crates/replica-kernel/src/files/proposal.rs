@@ -1,6 +1,7 @@
-use protocol_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceRef};
+use protocol_types::{CanonicalSet, FactId, ProtocolProfileId, ResourceRef, UserId};
 
 use crate::RuleError;
+use crate::authority::Role;
 
 use super::{
     FileVersion, LinearFileHistory, OpenedResourceFact, ResourceHistory, ResourceHistoryBasis,
@@ -22,6 +23,9 @@ impl ResourceHistory {
         &self,
         proposal: &FileVersionProposal,
         basis: ResourceHistoryBasis<'_>,
+        author_user: UserId,
+        author_role: Role,
+        has_valid_write_grant: bool,
     ) -> Result<(), RuleError> {
         if proposal.target.domain != basis.domain || proposal.target.resource != basis.resource {
             return Err(RuleError::WrongScope);
@@ -29,15 +33,24 @@ impl ResourceHistory {
         if proposal.version.content.domain() != proposal.target.domain {
             return Err(RuleError::InvalidResourceMetadata);
         }
+        let metadata = ResourceMetadata::File(proposal.version.clone());
+        let groups = basis.groups();
+        let in_write_group =
+            |policy| ResourceHistoryBasis::group_contains(groups, author_user, policy);
         if proposal.parents.as_slice().is_empty() {
             if self.contains_resource(proposal.target.domain, proposal.target.resource) {
                 return Err(RuleError::ResourceAlreadyExists);
             }
-            return if proposal.version.adopted_from.is_none() {
-                Ok(())
-            } else {
-                Err(RuleError::InvalidResourceMetadata)
-            };
+            return self.authorize_metadata_write(
+                true,
+                &metadata,
+                author_user,
+                author_role,
+                None,
+                None,
+                &in_write_group,
+                has_valid_write_grant,
+            );
         }
         let history = self.linear_history(proposal.target.resource, basis)?;
         for parent in proposal.parents.as_slice() {
@@ -46,6 +59,17 @@ impl ResourceHistory {
                 return Err(RuleError::InvalidResourceMetadata);
             }
         }
+        let genesis = self.facts[&proposal.parents.as_slice()[0]].genesis;
+        self.authorize_metadata_write(
+            false,
+            &metadata,
+            author_user,
+            author_role,
+            Some(genesis),
+            None,
+            &in_write_group,
+            has_valid_write_grant,
+        )?;
         if let Some(id) = proposal.version.adopted_from {
             let source = self.proposal_source(proposal.target, id, &history)?;
             let ResourceMetadata::File(version) = &source.body().metadata else {

@@ -1,5 +1,5 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { noosalt, type VfsDirEntry } from "@noosalt/sdk";
+import { noosalt, type VfsDirEntry, type VfsWritePolicy } from "@noosalt/sdk";
 import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
 import { EmptyState, PromptModal } from "@noosalt/ui";
 import { Breadcrumbs } from "./components/Breadcrumbs";
@@ -61,6 +61,15 @@ export function App() {
   const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
   const [quickLook, setQuickLook] = createSignal<QuickLookTarget | null>(null);
   const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
+  const [cwdPolicy, setCwdPolicy] = createSignal<VfsWritePolicy>("domain_editors");
+  const [newFolderPolicy, setNewFolderPolicy] =
+    createSignal<VfsWritePolicy>("domain_editors");
+  const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
+
+  const canChooseManagersOnly = createMemo(() => {
+    const role = meta().env?.spaceRole;
+    return role === "Owner" || role === "Manager";
+  });
 
   const canWrite = createMemo(() => {
     const m = meta();
@@ -128,13 +137,21 @@ export function App() {
 
   async function refreshDir() {
     try {
-      const list = await noosalt.vfs.readdir(cwd());
+      const [list, st] = await Promise.all([
+        noosalt.vfs.readdir(cwd()),
+        noosalt.vfs.stat(cwd()).catch(() => null),
+      ]);
       setEntries(list);
+      setCwdPolicy(st?.writePolicy || "domain_editors");
     } catch {
       const root = spaceRoot();
       setCwd(root);
-      const list = await noosalt.vfs.readdir(root);
+      const [list, st] = await Promise.all([
+        noosalt.vfs.readdir(root),
+        noosalt.vfs.stat(root).catch(() => null),
+      ]);
       setEntries(list);
+      setCwdPolicy(st?.writePolicy || "domain_editors");
     }
   }
 
@@ -187,16 +204,30 @@ export function App() {
   }
 
   async function promptNewFolder() {
-    const res = await showModal({
-      title: dict().newFolder,
-      hasInput: true,
-      placeholder: dict().folderNamePlaceholder,
-      confirmLabel: dict().create,
-    });
+    const cur = cwdPolicy();
+    const initialPolicy: VfsWritePolicy =
+      cur === "managers_only" && !canChooseManagersOnly()
+        ? "domain_editors"
+        : cur;
+    setNewFolderPolicy(initialPolicy);
+    setShowFolderPolicy(true);
+    let res: string | boolean | null = null;
+    try {
+      res = await showModal({
+        title: dict().newFolder,
+        hasInput: true,
+        placeholder: dict().folderNamePlaceholder,
+        confirmLabel: dict().create,
+      });
+    } finally {
+      setShowFolderPolicy(false);
+    }
     const name = typeof res === "string" ? res : "";
     if (!name) return;
     try {
-      await noosalt.vfs.mkdir(joinPath(cwd(), name));
+      await noosalt.vfs.mkdir(joinPath(cwd(), name), {
+        writePolicy: newFolderPolicy(),
+      });
       await refreshDir();
     } catch (err) {
       await showError(err);
@@ -696,7 +727,32 @@ export function App() {
           singleAction={modal()?.singleAction}
           selectStem={modal()?.selectStem}
           onResult={(v) => modal()?.resolve(v)}
-        />
+        >
+          <Show when={showFolderPolicy()}>
+            <div class="folder-policy-field">
+              <label
+                class="folder-policy-label"
+                for="folderWritePolicySelect"
+              >
+                {dict().folderAccessLabel}
+              </label>
+              <select
+                id="folderWritePolicySelect"
+                class="ns-input folder-policy-select"
+                value={newFolderPolicy()}
+                onChange={(e) =>
+                  setNewFolderPolicy(e.currentTarget.value as VfsWritePolicy)
+                }
+              >
+                <option value="domain_editors">{dict().policyEditors}</option>
+                <option value="author_only">{dict().policyAuthor}</option>
+                <Show when={canChooseManagersOnly()}>
+                  <option value="managers_only">{dict().policyManagers}</option>
+                </Show>
+              </select>
+            </div>
+          </Show>
+        </PromptModal>
       </div>
     </>
   );

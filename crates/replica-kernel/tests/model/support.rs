@@ -421,6 +421,9 @@ pub fn user_record(
 }
 
 pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> OpenedResourceFact {
+    let write_policy = parents
+        .is_empty()
+        .then_some(ResourceWritePolicy::DomainEditors);
     resource_fact(
         kernel,
         actor,
@@ -429,6 +432,7 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> O
         ResourceMetadata::File(FileVersion {
             content: content(ObjectId::from_bytes([root; 32]), u64::MAX),
             adopted_from: None,
+            write_policy,
         }),
     )
 }
@@ -474,6 +478,7 @@ pub fn resource_fact(
             policy: kernel.authority(DOMAIN).unwrap().current_control().unwrap(),
             parents: CanonicalSet::new(parents),
             metadata,
+            write_grant: None,
         },
         &actor.device,
     )

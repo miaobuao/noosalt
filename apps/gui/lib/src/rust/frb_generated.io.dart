@@ -107,6 +107,9 @@ abstract class GuiBridgeLibApiImplPlatform
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
 
   @protected
+  VfsWritePolicyDto dco_decode_box_autoadd_vfs_write_policy_dto(dynamic raw);
+
+  @protected
   BundleKindDto dco_decode_bundle_kind_dto(dynamic raw);
 
   @protected
@@ -344,6 +347,14 @@ abstract class GuiBridgeLibApiImplPlatform
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
+  VfsWritePolicyDto? dco_decode_opt_box_autoadd_vfs_write_policy_dto(
+    dynamic raw,
+  );
+
+  @protected
+  PackageAvailabilityDto dco_decode_package_availability_dto(dynamic raw);
+
+  @protected
   PackageInstallOutcomeDto dco_decode_package_install_outcome_dto(dynamic raw);
 
   @protected
@@ -444,6 +455,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsStatDto dco_decode_vfs_stat_dto(dynamic raw);
+
+  @protected
+  VfsWritePolicyDto dco_decode_vfs_write_policy_dto(dynamic raw);
+
+  @protected
+  VfsWritePolicyKindDto dco_decode_vfs_write_policy_kind_dto(dynamic raw);
 
   @protected
   WatchBatchDto dco_decode_watch_batch_dto(dynamic raw);
@@ -553,6 +570,11 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   BigInt sse_decode_box_autoadd_u_64(SseDeserializer deserializer);
+
+  @protected
+  VfsWritePolicyDto sse_decode_box_autoadd_vfs_write_policy_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   BundleKindDto sse_decode_bundle_kind_dto(SseDeserializer deserializer);
@@ -862,6 +884,16 @@ abstract class GuiBridgeLibApiImplPlatform
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
+  VfsWritePolicyDto? sse_decode_opt_box_autoadd_vfs_write_policy_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PackageAvailabilityDto sse_decode_package_availability_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   PackageInstallOutcomeDto sse_decode_package_install_outcome_dto(
     SseDeserializer deserializer,
   );
@@ -980,6 +1012,16 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   VfsStatDto sse_decode_vfs_stat_dto(SseDeserializer deserializer);
+
+  @protected
+  VfsWritePolicyDto sse_decode_vfs_write_policy_dto(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  VfsWritePolicyKindDto sse_decode_vfs_write_policy_kind_dto(
+    SseDeserializer deserializer,
+  );
 
   @protected
   WatchBatchDto sse_decode_watch_batch_dto(SseDeserializer deserializer);
@@ -1120,6 +1162,12 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_box_autoadd_u_64(BigInt self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_box_autoadd_vfs_write_policy_dto(
+    VfsWritePolicyDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_bundle_kind_dto(BundleKindDto self, SseSerializer serializer);
@@ -1512,6 +1560,18 @@ abstract class GuiBridgeLibApiImplPlatform
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
+  void sse_encode_opt_box_autoadd_vfs_write_policy_dto(
+    VfsWritePolicyDto? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_package_availability_dto(
+    PackageAvailabilityDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_package_install_outcome_dto(
     PackageInstallOutcomeDto self,
     SseSerializer serializer,
@@ -1675,6 +1735,18 @@ abstract class GuiBridgeLibApiImplPlatform
 
   @protected
   void sse_encode_vfs_stat_dto(VfsStatDto self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_vfs_write_policy_dto(
+    VfsWritePolicyDto self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_vfs_write_policy_kind_dto(
+    VfsWritePolicyKindDto self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_watch_batch_dto(WatchBatchDto self, SseSerializer serializer);

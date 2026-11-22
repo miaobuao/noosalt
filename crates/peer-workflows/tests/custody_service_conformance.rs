@@ -90,6 +90,7 @@ fn make_empty_root_or_chunk(
             FileWriteIntent::Create {
                 target: target(),
                 profile: PROFILE,
+                write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                 content,
             },
             entropy,

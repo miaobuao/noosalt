@@ -103,6 +103,7 @@ fn genesis() -> DomainGenesis {
         manager: appointment(),
         host: reference(),
         index_commitment: DomainIndexCommitment::from_bytes([31; 32]),
+        visibility: protocol_types::DomainVisibility::PrivateEncrypted,
         nonce: distribution().nonce,
         signature: Ed25519Signature::from_bytes([27; 64]),
     }
@@ -415,6 +416,50 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         DomainChange::RevokeGrant {
             grant_id: InvitationId::from_bytes([29; 32]),
         },
+        DomainChange::SetGroupMember {
+            group: protocol_types::GroupId::from_bytes([30; 32]),
+            user: subject().user,
+            active: true,
+        },
+        DomainChange::RevokeWriteGrant {
+            grant: InvitationId::from_bytes([31; 32]),
+        },
+        DomainChange::RotateSecret {
+            distribution: Box::new({
+                let zero = ObjectId::from_bytes([0; 32]);
+                let context = KeyDistribution::context_for_parts(
+                    distribution().domain,
+                    distribution().base,
+                    distribution().phase,
+                    distribution().profile,
+                    distribution().nonce,
+                    0,
+                    0,
+                    0,
+                    zero,
+                );
+                let phase_secret = protocol_crypto::PhaseSecret::from_bytes([0x41; 32]);
+                KeyDistribution {
+                    domain: distribution().domain,
+                    base: distribution().base,
+                    phase: distribution().phase,
+                    profile: distribution().profile,
+                    nonce: distribution().nonce,
+                    member_count: 0,
+                    recipient_count: 0,
+                    shard_count: 0,
+                    plan_root: zero,
+                    shards_root: zero,
+                    commitment: phase_secret.commitment(&context),
+                    payload: KeyDistributionPayload::PublicRead(Box::new(
+                        replica_kernel::PublicReadKeyMaterial {
+                            phase_secret: [0x41; 32],
+                            index_key: [0x42; 32],
+                        },
+                    )),
+                }
+            }),
+        },
     ] {
         roundtrip(record(change));
     }
@@ -456,6 +501,31 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         signature: Ed25519Signature::from_bytes([26; 64]),
     });
     roundtrip(genesis());
+    let mut public_genesis = genesis();
+    public_genesis.visibility = protocol_types::DomainVisibility::PublicRead;
+    roundtrip(public_genesis);
+    // Non-canonical len=8 DomainGenesis carrying PrivateEncrypted must be rejected.
+    {
+        let g = genesis();
+        let mut inner = Encoder::default();
+        inner.array(8);
+        protocol_types::codec::SchemaVersion.encode(&mut inner);
+        g.domain.encode(&mut inner);
+        g.owner.encode(&mut inner);
+        g.manager.encode(&mut inner);
+        g.host.encode(&mut inner);
+        g.index_commitment.encode(&mut inner);
+        g.nonce.encode(&mut inner);
+        protocol_types::DomainVisibility::PrivateEncrypted.encode(&mut inner);
+        let mut outer = Encoder::default();
+        outer.array(2);
+        outer.bytes(&inner.into_bytes());
+        g.signature.encode(&mut outer);
+        assert_eq!(
+            DomainGenesis::from_canonical_bytes(&outer.into_bytes()),
+            Err(DecodeError::NonCanonical)
+        );
+    }
     roundtrip(DomainRecovery {
         domain: distribution().domain,
         owner: subject().user,
@@ -465,6 +535,12 @@ fn every_control_variant_roundtrips_without_normalizing_signed_fields() {
         host: reference(),
         nonce: distribution().nonce,
         signature: Ed25519Signature::from_bytes([28; 64]),
+    });
+    roundtrip(replica_kernel::GrantAction::WriteResource {
+        domain: distribution().domain,
+        domain_genesis: distribution().base,
+        resource: ResourceId::from_bytes([35; 32]),
+        grantee: subject().user,
     });
     let invalid = DeviceChanges {
         enroll: vec![registration(), registration()],

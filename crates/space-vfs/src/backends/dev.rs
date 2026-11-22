@@ -34,6 +34,8 @@ impl VfsBackend for DevBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 }),
                 "/null" => Ok(VfsStat {
                     path: path.clone(),
@@ -43,6 +45,8 @@ impl VfsBackend for DevBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 }),
                 "/random" => Ok(VfsStat {
                     path: path.clone(),
@@ -52,6 +56,8 @@ impl VfsBackend for DevBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 }),
                 "/session" => Ok(VfsStat {
                     path: path.clone(),
@@ -61,6 +67,8 @@ impl VfsBackend for DevBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 }),
                 _ => Err(VfsError::NotFound),
             }
@@ -87,6 +95,8 @@ impl VfsBackend for DevBackend {
                     readonly: false,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 },
                 VfsDirEntry {
                     name: "random".to_owned(),
@@ -95,6 +105,8 @@ impl VfsBackend for DevBackend {
                     readonly: true,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 },
                 VfsDirEntry {
                     name: "session".to_owned(),
@@ -103,6 +115,8 @@ impl VfsBackend for DevBackend {
                     readonly: true,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 },
             ])
         })

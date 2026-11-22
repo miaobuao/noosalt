@@ -1,5 +1,6 @@
 use protocol_crypto::{DomainIndexKey, EntropySource};
 use protocol_types::OperationId;
+use replica_kernel::SignedGrantV1;
 use replica_kernel::repository::{ObjectRepository, Repository};
 use replica_kernel::{Caller, LocalWorkHandle};
 
@@ -29,6 +30,20 @@ impl FileIntentService {
         assembly: FileEditAssembly,
         entropy: &mut impl EntropySource,
     ) -> Result<FileEditSubmission, IntentError> {
+        self.submit_file_edit_with_grant(session, objects, caller, handle, assembly, None, entropy)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn submit_file_edit_with_grant(
+        &mut self,
+        session: &mut ResourceSession<impl Repository>,
+        objects: &impl ObjectRepository,
+        caller: &Caller,
+        handle: &LocalWorkHandle,
+        assembly: FileEditAssembly,
+        write_grant: Option<Box<SignedGrantV1>>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileEditSubmission, IntentError> {
         let id = OperationId::for_file_edit(assembly.id());
         let result = session.finish_file_edit(objects, caller, handle, assembly)?;
         let FileImportOrigin::ByteRange { base, .. } = result.status.origin else {
@@ -39,7 +54,8 @@ impl FileIntentService {
             base,
             content: FileContentRef::new(result.root)?,
         };
-        let operation = self.submit(session, caller, id, intent, entropy)?;
+        let operation =
+            self.submit_with_grant(session, caller, id, intent, write_grant, entropy)?;
         Ok(FileEditSubmission {
             operation,
             index: result.index,

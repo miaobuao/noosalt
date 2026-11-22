@@ -67,15 +67,28 @@ where
         space: SpaceId,
         app_id: impl AsRef<str>,
     ) -> Self {
-        Self::new(
-            runtime,
-            LocalRecordPurpose::AppVarEntry,
-            format!(
+        Self::for_app_var_scoped(runtime, space, None, app_id)
+    }
+
+    pub fn for_app_var_scoped(
+        runtime: RuntimeHandle<R, O>,
+        space: SpaceId,
+        source_space_hex: Option<&str>,
+        app_id: impl AsRef<str>,
+    ) -> Self {
+        let key_prefix = match source_space_hex {
+            Some(src) => format!(
+                "noosalt-var-v1:{}:{src}:{}",
+                hex::encode(space.as_bytes()),
+                app_id.as_ref()
+            ),
+            None => format!(
                 "noosalt-var-v1:{}:{}",
                 hex::encode(space.as_bytes()),
                 app_id.as_ref()
             ),
-        )
+        };
+        Self::new(runtime, LocalRecordPurpose::AppVarEntry, key_prefix)
     }
 
     fn index_record_key(&self) -> Vec<u8> {
@@ -201,6 +214,8 @@ where
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 });
             }
             let index = self.load_index().await?;
@@ -213,6 +228,8 @@ where
                 version_hex: None,
                 resource_hex: None,
                 entry_hex: None,
+                write_policy: None,
+                creator_user_hex: None,
             })
         })
     }
@@ -244,6 +261,8 @@ where
                         readonly: false,
                         resource_hex: None,
                         entry_hex: None,
+                        write_policy: None,
+                        creator_user_hex: None,
                     });
                 }
             }

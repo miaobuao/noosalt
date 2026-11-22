@@ -37,6 +37,8 @@ pub use pairing::{
     PairingOfferV1, PairingPollRequest, PairingPollResponse, PairingTranscript,
     prove_pairing_enrollee, verify_pairing_approver_proof,
 };
+mod public_read;
+pub use public_read::PublicReadResponse;
 mod user_control;
 pub use user_control::{
     RecoveryUserControlResponse, ReplicaDomainUserControlResponse, ReplicaUserControlResponse,

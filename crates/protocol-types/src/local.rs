@@ -84,6 +84,8 @@ pub enum LocalRecordPurpose {
     SessionSnapshot,
     /// Content-addressed sharded key distribution tree manifest, leaf shard, or verified proof.
     KeyDistributionShard,
+    /// Encrypted local store of off-chain single-resource write delegation grants.
+    WriteResourceGrant,
 }
 
 impl WireValue for LocalRecordPurpose {
@@ -115,6 +117,7 @@ impl WireValue for LocalRecordPurpose {
             Self::LocalFsEntry => 23,
             Self::SessionSnapshot => 24,
             Self::KeyDistributionShard => 25,
+            Self::WriteResourceGrant => 26,
         });
     }
 
@@ -146,6 +149,7 @@ impl WireValue for LocalRecordPurpose {
             23 => Ok(Self::LocalFsEntry),
             24 => Ok(Self::SessionSnapshot),
             25 => Ok(Self::KeyDistributionShard),
+            26 => Ok(Self::WriteResourceGrant),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -316,6 +320,19 @@ mod tests {
             LocalRecordPurpose::from_canonical_bytes(&[0x18, 25]),
             Ok(LocalRecordPurpose::KeyDistributionShard)
         );
-        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 26]).is_err());
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn write_resource_grant_purpose_has_canonical_tag_26() {
+        assert_eq!(
+            LocalRecordPurpose::WriteResourceGrant.to_canonical_bytes(),
+            [0x18, 26]
+        );
+        assert_eq!(
+            LocalRecordPurpose::from_canonical_bytes(&[0x18, 26]),
+            Ok(LocalRecordPurpose::WriteResourceGrant)
+        );
+        assert!(LocalRecordPurpose::from_canonical_bytes(&[0x18, 27]).is_err());
     }
 }

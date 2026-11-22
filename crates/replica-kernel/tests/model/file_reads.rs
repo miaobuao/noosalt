@@ -229,7 +229,9 @@ fn retained_metadata_is_not_a_capability_for_excluded_or_causally_ineligible_fil
         &alice,
         elsewhere.resource,
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
     );
     kernel.retain_history_candidate(&directory).unwrap();
     assert!(matches!(

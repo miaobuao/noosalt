@@ -1,4 +1,4 @@
-import { Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
 
 export interface PromptModalProps {
   open: boolean;
@@ -12,6 +12,7 @@ export interface PromptModalProps {
   destructive?: boolean;
   singleAction?: boolean;
   selectStem?: boolean;
+  children?: JSX.Element;
   onResult: (value: string | boolean | null) => void;
 }
 
@@ -78,6 +79,9 @@ export function PromptModal(props: PromptModalProps) {
                 }
               }}
             />
+          </Show>
+          <Show when={props.children}>
+            <div class="ns-modal-extra">{props.children}</div>
           </Show>
           <div class="ns-modal-actions">
             <Show when={!props.singleAction}>

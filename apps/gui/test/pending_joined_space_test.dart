@@ -316,6 +316,7 @@ void main() {
           role: MemberRoleDto.editor,
           memberCount: BigInt.two,
           cryptoReady: true,
+          isPersonal: false,
         ),
       ];
       gateway.currentPending = const [];
@@ -473,6 +474,7 @@ void main() {
           role: MemberRoleDto.editor,
           memberCount: BigInt.two,
           cryptoReady: true,
+          isPersonal: false,
         ),
       ];
       gateway.currentPending = const [];
@@ -527,6 +529,7 @@ void main() {
             role: MemberRoleDto.owner,
             memberCount: BigInt.one,
             cryptoReady: true,
+            isPersonal: false,
           ),
         ];
       final controller = WorkspaceController(

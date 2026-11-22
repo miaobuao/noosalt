@@ -238,7 +238,7 @@ impl Kernel {
         let local = self.caller_subject(caller)?;
         let mut users = BTreeSet::from([local.user]);
         for authority in self.domains.values() {
-            if authority.can_read(local.user).is_ok()
+            if authority.can_read_content(local.user).is_ok()
                 && let Ok(members) = authority.members()
             {
                 users.extend(members);
@@ -408,7 +408,9 @@ impl Kernel {
                 | DomainChange::GrantHistory { .. }
                 | DomainChange::Handoff { .. }
                 | DomainChange::TransferOwnership { .. }
-                | DomainChange::RevokeGrant { .. } => {}
+                | DomainChange::RevokeGrant { .. }
+                | DomainChange::SetGroupMember { .. }
+                | DomainChange::RevokeWriteGrant { .. } => {}
             }
         }
         Ok(id)
@@ -599,6 +601,69 @@ impl Kernel {
         })
     }
 
+    pub(super) fn verify_live_write_grant(
+        &self,
+        authority: &Authority,
+        domain: AccessDomainId,
+        resource: ResourceId,
+        writer: UserId,
+        grant: &crate::grants::SignedGrantV1,
+    ) -> Result<(), RuleError> {
+        grant.verify_signature()?;
+        let Some(action) = grant.write_resource() else {
+            return Err(RuleError::InvalidChange);
+        };
+        if action.domain != domain
+            || action.domain_genesis != authority.domain_index_binding().genesis
+            || action.resource != resource
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if action.grantee != writer {
+            return Err(RuleError::WrongSubject);
+        }
+        if authority.is_write_grant_revoked(grant.grant_id)? {
+            return Err(RuleError::NotAuthorized);
+        }
+        self.identity(grant.issuer.subject.user)?
+            .current_device(grant.issuer.subject.device)?;
+        if !authority
+            .current_role(grant.issuer.subject.user)?
+            .is_manager_or_owner()
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(())
+    }
+
+    fn authorize_live_validated_fact(
+        &self,
+        authority: &Authority,
+        validated: &ValidatedResourceFact,
+        current_role: crate::authority::Role,
+        has_live_write_grant: bool,
+    ) -> Result<(), RuleError> {
+        let genesis_policy = self.files.validated_genesis_policy(validated)?;
+        if !has_live_write_grant
+            && let protocol_types::ResourceWritePolicy::Group(group) = genesis_policy
+        {
+            authority.check_group_write_barrier(group, validated.fact().body().policy)?;
+        }
+        let writer_user = validated.fact().body().author.subject.user;
+        let in_write_group = |policy: protocol_types::ResourceWritePolicy| match policy {
+            protocol_types::ResourceWritePolicy::Group(group) => authority
+                .is_group_member(group, writer_user)
+                .unwrap_or(false),
+            _ => false,
+        };
+        self.files.authorize_validated_role(
+            validated,
+            current_role,
+            &in_write_group,
+            has_live_write_grant,
+        )
+    }
+
     fn validate_current_admission(
         &self,
         fact: &OpenedResourceFact,
@@ -613,13 +678,34 @@ impl Kernel {
             return Err(RuleError::WrongScope);
         }
         self.current_phase_source(fact.body().author.subject, fact.body().domain)?;
-        authority.can_edit(fact.body().author.subject.user)?;
+        let current_role = authority.current_role(fact.body().author.subject.user)?;
+        let has_live_write_grant = if let Some(grant) = fact.body().write_grant.as_deref() {
+            self.verify_live_write_grant(
+                authority,
+                fact.body().domain,
+                fact.body().resource,
+                fact.body().author.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
+        if !has_live_write_grant && !current_role.can_edit() {
+            return Err(RuleError::NotAuthorized);
+        }
         let authorization = authority
             .historical_writer(fact.body().policy, &self.current_bound(fact.body().author)?)?;
         if authorization.phase != authority.current_phase()? {
             return Err(RuleError::ClosedPhase);
         }
         let validated = self.files.validate(fact, &authorization)?;
+        self.authorize_live_validated_fact(
+            authority,
+            &validated,
+            current_role,
+            has_live_write_grant,
+        )?;
         let current_author = |subject| self.current_subject(subject).is_ok();
         self.files.validate_current_ancestry(
             fact,
@@ -653,8 +739,27 @@ impl Kernel {
             &prepared.generations,
         )?;
         self.current_subject(prepared.caller)?;
-        self.authority(prepared.fact().body().domain)?
-            .can_edit(prepared.caller.user)?;
+        let authority = self.authority(prepared.fact().body().domain)?;
+        let current_role = authority.current_role(prepared.caller.user)?;
+        let has_live_write_grant =
+            if let Some(grant) = prepared.fact().body().write_grant.as_deref() {
+                self.verify_live_write_grant(
+                    authority,
+                    prepared.fact().body().domain,
+                    prepared.fact().body().resource,
+                    prepared.fact().body().author.subject.user,
+                    grant,
+                )?;
+                true
+            } else {
+                false
+            };
+        self.authorize_live_validated_fact(
+            authority,
+            &prepared.validated,
+            current_role,
+            has_live_write_grant,
+        )?;
         Ok(())
     }
 
@@ -663,6 +768,23 @@ impl Kernel {
         let id = prepared.fact().id();
         self.files.retain(prepared.validated);
         Ok(id)
+    }
+
+    pub fn check_write_resource_grant(
+        &self,
+        caller: &Caller,
+        target: protocol_types::ResourceRef,
+        grant: &crate::grants::SignedGrantV1,
+    ) -> Result<(), RuleError> {
+        self.check_caller(caller)?;
+        let authority = self.authority(target.domain)?;
+        self.verify_live_write_grant(
+            authority,
+            target.domain,
+            target.resource,
+            caller.subject.user,
+            grant,
+        )
     }
 
     fn current_subject(&self, subject: Subject) -> Result<VerifiedDevice, RuleError> {

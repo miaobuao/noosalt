@@ -16,7 +16,9 @@ fn inline_shard(dist: &KeyDistribution) -> &KeyEnvelopeShardV1 {
 fn inline_shard_mut(dist: &mut KeyDistribution) -> &mut KeyEnvelopeShardV1 {
     match &mut dist.payload {
         KeyDistributionPayload::Inline(shard) => shard,
-        KeyDistributionPayload::External => panic!("expected inline shard"),
+        KeyDistributionPayload::External | KeyDistributionPayload::PublicRead(_) => {
+            panic!("expected inline shard")
+        }
     }
 }
 use replica_kernel::*;

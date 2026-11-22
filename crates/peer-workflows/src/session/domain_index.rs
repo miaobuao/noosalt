@@ -41,6 +41,17 @@ impl<R: Repository> ResourceSession<R> {
         entropy: &mut impl EntropySource,
     ) -> Result<DomainIndexStatus, IntentError> {
         self.kernel()?.open_phase_secret_handle(caller, domain)?;
+        let is_public_read = self.kernel()?.authority(domain)?.visibility()
+            == protocol_types::DomainVisibility::PublicRead;
+        if is_public_read {
+            return self.cache_current_domain_index_key_with_guard(
+                caller,
+                domain,
+                None,
+                entropy,
+                &mut |_| Ok(()),
+            );
+        }
         let receiving = self.local_receiving_key(caller)?;
         self.cache_current_domain_index_key(caller, domain, &receiving, entropy)
     }
@@ -156,7 +167,7 @@ impl<R: Repository> ResourceSession<R> {
         self.cache_current_domain_index_key_with_guard(
             caller,
             domain,
-            receiving,
+            Some(receiving),
             entropy,
             &mut |_| Ok(()),
         )
@@ -166,7 +177,7 @@ impl<R: Repository> ResourceSession<R> {
         &mut self,
         caller: &Caller,
         domain: AccessDomainId,
-        receiving: &HpkeReceivingKey,
+        receiving: Option<&HpkeReceivingKey>,
         entropy: &mut impl EntropySource,
         guard: &mut impl FnMut(&replica_kernel::Kernel) -> Result<(), IntentError>,
     ) -> Result<DomainIndexStatus, IntentError> {
@@ -174,7 +185,14 @@ impl<R: Repository> ResourceSession<R> {
         guard(kernel)?;
         let handle = kernel.open_domain_index_handle(caller, domain)?;
         let binding = kernel.domain_index_binding(&handle)?.clone();
-        let index = kernel.decrypt_domain_index_key(&handle, receiving)?;
+        let index = if kernel.authority(domain)?.visibility()
+            == protocol_types::DomainVisibility::PublicRead
+        {
+            kernel.open_public_read_domain_index(caller, domain)?
+        } else {
+            let receiving = receiving.ok_or(RuleError::NotAuthorized)?;
+            kernel.decrypt_domain_index_key(&handle, receiving)?
+        };
         let phase = kernel.open_phase_secret_handle(caller, domain)?;
         let source = kernel.phase_secret_binding(&phase)?.clone();
         let status = DomainIndexStatus {

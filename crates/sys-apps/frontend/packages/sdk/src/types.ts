@@ -3,6 +3,7 @@ export type LaunchMode = "single_instance" | "multi_instance";
 export type ProcessKind = "Gui" | "Service";
 export type UnitKind = "Surface" | "Service" | "Oneshot";
 export type UnitActivation = "Manual" | "OnDemand" | "Eager";
+export type PackageAvailabilityScope = "Global" | "SpaceScoped";
 export type PackageInstallStatus =
   | "BuiltIn"
   | "NotInstalled"
@@ -94,6 +95,7 @@ export interface OpenTarget {
 
 export interface PackageSummary {
   appId: string;
+  sourceSpaceHex?: string | null;
   name: string;
   version: string;
   entry: string;
@@ -103,6 +105,7 @@ export interface PackageSummary {
   uiKit: boolean;
   launchMode: LaunchMode;
   builtIn: boolean;
+  availability?: PackageAvailabilityScope;
   sourcePath: string;
   installStatus: PackageInstallStatus;
   installedHashHex?: string | null;
@@ -122,6 +125,7 @@ export interface LaunchedProcess {
   ppid: number | null;
   kind: ProcessKind;
   appId: string;
+  sourceSpaceHex?: string | null;
   name: string;
   iconDataUrl?: string | null;
   accent?: string | null;
@@ -165,10 +169,21 @@ export interface ProcessSummary {
   ppid: number | null;
   kind: ProcessKind;
   appId: string;
+  sourceSpaceHex?: string | null;
   name: string;
   spaceHex: string;
   builtIn: boolean;
   activeTarget: OpenTarget | null;
+}
+
+export type VfsWritePolicy =
+  | "managers_only"
+  | "author_only"
+  | "domain_editors"
+  | `group:${string}`;
+
+export interface VfsMkdirOptions extends CallOptions {
+  writePolicy?: VfsWritePolicy;
 }
 
 export interface VfsDirEntry {
@@ -178,6 +193,8 @@ export interface VfsDirEntry {
   readonly: boolean;
   resourceHex?: string | null;
   entryHex?: string | null;
+  writePolicy?: VfsWritePolicy | null;
+  creatorUserHex?: string | null;
 }
 
 export interface VfsStat {
@@ -188,6 +205,8 @@ export interface VfsStat {
   versionHex?: string | null;
   resourceHex?: string | null;
   entryHex?: string | null;
+  writePolicy?: VfsWritePolicy | null;
+  creatorUserHex?: string | null;
 }
 
 export interface VfsReadChunk {
@@ -214,6 +233,7 @@ export interface BindingEntry {
   matchKind: BindingMatchKind;
   key: string;
   targetPackageId: string;
+  targetSourceSpaceHex?: string | null;
   targetUnitId?: string | null;
 }
 
@@ -327,6 +347,7 @@ export interface SessionMeta {
   pid?: number;
   ppid?: number | null;
   appId?: string;
+  sourceSpaceHex?: string | null;
   name?: string;
   iconDataUrl?: string | null;
   accent?: string | null;
@@ -337,6 +358,10 @@ export interface SessionMeta {
   launchTarget?: OpenTarget | null;
   env?: AppEnv;
   tokens?: Record<string, string>;
+}
+
+export interface PackageCallOptions extends CallOptions {
+  sourceSpaceHex?: string | null;
 }
 
 export interface NoosaltApi {
@@ -392,7 +417,7 @@ export interface NoosaltApi {
       content: Uint8Array | string,
       opts?: CallOptions,
     ) => Promise<string | null>;
-    mkdir: (path: string, opts?: CallOptions) => Promise<void>;
+    mkdir: (path: string, opts?: VfsMkdirOptions) => Promise<void>;
     remove: (path: string, opts?: CallOptions) => Promise<void>;
     rename: (from: string, to: string, opts?: CallOptions) => Promise<void>;
     mounts: (opts?: CallOptions) => Promise<VfsMountInfo[]>;
@@ -443,18 +468,18 @@ export interface NoosaltApi {
   pkg: {
     listInstalled: (opts?: CallOptions) => Promise<PackageSummary[]>;
     listCatalog: (opts?: CallOptions) => Promise<PackageSummary[]>;
-    inspect: (appId: string, opts?: CallOptions) => Promise<PackageSummary>;
+    inspect: (appId: string, opts?: PackageCallOptions) => Promise<PackageSummary>;
     install: (
       appId: string,
-      opts?: CallOptions,
+      opts?: PackageCallOptions,
     ) => Promise<{ cancelled?: boolean; summary?: PackageSummary; killedPids?: number[] }>;
     update: (
       appId: string,
-      opts?: CallOptions,
+      opts?: PackageCallOptions,
     ) => Promise<{ cancelled?: boolean; summary?: PackageSummary; killedPids?: number[] }>;
     uninstall: (
       appId: string,
-      opts?: CallOptions,
+      opts?: PackageCallOptions,
     ) => Promise<{ removed: boolean; killedPids: number[] }>;
   };
   bindings: {
@@ -465,6 +490,7 @@ export interface NoosaltApi {
         matchKind: BindingMatchKind;
         key: string;
         targetPackageId: string;
+        targetSourceSpaceHex?: string | null;
         targetUnitId?: string | null;
       },
       opts?: CallOptions,
@@ -477,7 +503,10 @@ export interface NoosaltApi {
     ) => Promise<void>;
   };
   proc: {
-    spawn: (appId: string, opts?: Record<string, unknown>) => Promise<LaunchedProcess>;
+    spawn: (
+      appId: string,
+      opts?: ({ sourceSpaceHex?: string | null } & Record<string, unknown>) & CallOptions,
+    ) => Promise<LaunchedProcess>;
     list: (opts?: CallOptions) => Promise<ProcessSummary[]>;
     kill: (pid: number, opts?: CallOptions) => Promise<number[]>;
   };

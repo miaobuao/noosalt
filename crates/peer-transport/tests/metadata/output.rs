@@ -122,7 +122,9 @@ async fn assert_output_boundary(exact: bool, fault: OutputFault, block_first: bo
                     sender.kernel().unwrap(),
                     &actors[0],
                     vec![],
-                    ResourceMetadata::Directory(DirectoryChange::Initialize),
+                    ResourceMetadata::Directory(DirectoryChange::Initialize {
+                        write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
+                    }),
                     0x77,
                 );
                 sender

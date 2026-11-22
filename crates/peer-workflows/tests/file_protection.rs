@@ -95,6 +95,7 @@ fn commit_and_check_closure(
             FileWriteIntent::Create {
                 target: target(),
                 profile: PROFILE,
+                write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                 content,
             },
             entropy,

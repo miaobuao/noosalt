@@ -72,6 +72,7 @@ impl Body {
         actor: &Actor,
         parents: Vec<protocol_types::FactId>,
     ) -> OpenedResourceFact {
+        let is_genesis = parents.is_empty();
         let fact = seal(
             session.kernel().unwrap(),
             actor,
@@ -79,6 +80,8 @@ impl Body {
             ResourceMetadata::File(FileVersion {
                 content: self.content.clone(),
                 adopted_from: None,
+                write_policy: is_genesis
+                    .then_some(protocol_types::ResourceWritePolicy::DomainEditors),
             }),
             0x71,
         );

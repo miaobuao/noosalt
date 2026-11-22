@@ -271,6 +271,7 @@ fn cold_host_restores_signing_receiving_and_management_without_external_private_
                 FileWriteIntent::Create {
                     target: target(),
                     profile: PROFILE,
+                    write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                     content: FileContentRef::new(root.descriptor)?,
                 },
                 &mut entropy,

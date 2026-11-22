@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use protocol_crypto::EntropySource;
 use protocol_types::{
     CanonicalSet, EntryId, EntryName, FactId, OperationId, ProtocolProfileId, ResourceKind,
-    ResourceRef, SpaceId,
+    ResourceRef, ResourceWritePolicy, SpaceId, UserId,
 };
 use replica_kernel::files::DirectoryView;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, Repository};
@@ -11,7 +11,7 @@ use replica_kernel::{Caller, RuleError};
 
 use crate::ResourceSession;
 use crate::directories::DirectoryWriteIntent;
-use crate::{DirectoryEditBasis, IntentError};
+use crate::{DirectoryEditBasis, DirectoryIntentService, IntentError};
 
 use super::workflow::{MoveEntryWorkflow, ProductOperation, ProductWorkflowState};
 use super::{Host, ProductError};
@@ -33,8 +33,10 @@ pub struct SpaceHeaderSummary {
 pub struct DirectoryEntrySummary {
     pub id: EntryId,
     pub creation: FactId,
+    pub creator: UserId,
     pub target: ResourceRef,
     pub kind: Option<ResourceKind>,
+    pub write_policy: Option<ResourceWritePolicy>,
     pub names: Vec<DirectoryNameVersion>,
     pub removed_names: Vec<DirectoryNameVersion>,
 }
@@ -52,6 +54,8 @@ impl DirectoryEntrySummary {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DirectoryListing {
     pub directory: ResourceRef,
+    pub write_policy: ResourceWritePolicy,
+    pub creator: Option<UserId>,
     pub space: Option<SpaceHeaderSummary>,
     pub tips: CanonicalSet<FactId>,
     pub entries: Vec<DirectoryEntrySummary>,
@@ -65,14 +69,33 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         profile: ProtocolProfileId,
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, ProductError> {
+        self.create_directory_with_policy(
+            operation,
+            directory,
+            profile,
+            ResourceWritePolicy::DomainEditors,
+            entropy,
+        )
+    }
+
+    pub fn create_directory_with_policy(
+        &mut self,
+        operation: OperationId,
+        directory: ResourceRef,
+        profile: ProtocolProfileId,
+        write_policy: ResourceWritePolicy,
+        entropy: &mut impl EntropySource,
+    ) -> Result<FactId, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
                 DirectoryWriteIntent::Initialize {
                     target: directory,
                     profile,
+                    write_policy,
                 },
                 entropy,
             )?;
@@ -93,25 +116,53 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         profile: ProtocolProfileId,
         entropy: &mut impl EntropySource,
     ) -> Result<(EntryId, FactId, FactId), ProductError> {
+        self.create_mounted_directory_with_policy(
+            create_operation,
+            mount_operation,
+            parent,
+            name,
+            child,
+            profile,
+            None,
+            entropy,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn create_mounted_directory_with_policy(
+        &mut self,
+        create_operation: OperationId,
+        mount_operation: OperationId,
+        parent: ResourceRef,
+        name: EntryName,
+        child: ResourceRef,
+        profile: ProtocolProfileId,
+        write_policy: Option<ResourceWritePolicy>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<(EntryId, FactId, FactId), ProductError> {
         if child.domain != parent.domain || child == parent {
             return Err(ProductError::InvalidInput);
         }
         self.with_services(|session, _, caller, _, directories| {
-            validate_writable_parent_directory(session, caller, parent)?;
-            let create_status = directories.execute_with_stored_keys(
+            let parent_policy = validate_writable_parent_directory(session, caller, parent)?;
+            let child_policy = write_policy.unwrap_or(parent_policy);
+            let create_status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 create_operation,
                 DirectoryWriteIntent::Initialize {
                     target: child,
                     profile,
+                    write_policy: child_policy,
                 },
                 entropy,
             )?;
             let child_fact = create_status
                 .metadata
                 .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
-            let mount_status = directories.execute_with_stored_keys(
+            let mount_status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 mount_operation,
@@ -155,11 +206,11 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             });
             let kernel = session.kernel()?;
             let mut domain_contexts = BTreeMap::new();
-            let mut target_kinds = BTreeMap::new();
+            let mut target_metas = BTreeMap::new();
             let mut entries = Vec::with_capacity(view.entries().len());
             for entry in view.entries() {
                 let target = entry.target();
-                let kind = *target_kinds
+                let (kind, write_policy) = *target_metas
                     .entry((target.domain, target.resource))
                     .or_insert_with(|| {
                         let ctx = domain_contexts.entry(target.domain).or_insert_with(|| {
@@ -169,16 +220,25 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                             .as_ref()
                             .map(|c| c.cached_for_resource(target.resource))
                             .unwrap_or_default();
-                        kernel
-                            .open_read(caller, target.domain, target.resource, &proofs)
-                            .ok()
-                            .and_then(|handle| kernel.resource_kind(&handle).ok().flatten())
+                        match kernel.open_read(caller, target.domain, target.resource, &proofs) {
+                            Ok(handle) => (
+                                kernel.resource_kind(&handle).ok().flatten(),
+                                kernel
+                                    .resource_write_policy(&handle)
+                                    .ok()
+                                    .flatten()
+                                    .map(|(policy, _)| policy),
+                            ),
+                            Err(_) => (None, None),
+                        }
                     });
                 entries.push(DirectoryEntrySummary {
                     id: entry.id(),
                     creation: entry.creation(),
+                    creator: entry.creator(),
                     target,
                     kind,
+                    write_policy,
                     names: entry
                         .versions()
                         .iter()
@@ -199,6 +259,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             }
             Ok(DirectoryListing {
                 directory,
+                write_policy: view.write_policy(),
+                creator: view.creator(),
                 space,
                 tips,
                 entries,
@@ -215,7 +277,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<(EntryId, FactId), ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -246,7 +309,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -274,7 +338,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -300,7 +365,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -326,7 +392,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<FactId, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -352,7 +419,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<(EntryId, FactId), ProductError> {
         self.with_services(|session, _, caller, _, directories| {
-            let status = directories.execute_with_stored_keys(
+            let status = execute_dir_with_grant(
+                directories,
                 session,
                 caller,
                 operation,
@@ -409,12 +477,26 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         let destination_proofs =
                             session.cached_resource_seal_proofs(destination_directory)?;
                         let kernel = session.kernel()?;
-                        kernel
+                        if kernel
                             .authority(source_directory.domain)?
-                            .can_edit(subject.user)?;
-                        kernel
+                            .can_edit(subject.user)
+                            .is_err()
+                            && session
+                                .resolve_write_grant_for(caller, source_directory)?
+                                .is_none()
+                        {
+                            return Err(RuleError::NotAuthorized.into());
+                        }
+                        if kernel
                             .authority(destination_directory.domain)?
-                            .can_edit(subject.user)?;
+                            .can_edit(subject.user)
+                            .is_err()
+                            && session
+                                .resolve_write_grant_for(caller, destination_directory)?
+                                .is_none()
+                        {
+                            return Err(RuleError::NotAuthorized.into());
+                        }
                         kernel.open_read(
                             caller,
                             destination_directory.domain,
@@ -473,7 +555,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             };
 
             if state.create_fact.is_none() {
-                let status = directories.execute_with_stored_keys(
+                let status = execute_dir_with_grant(
+                    directories,
                     session,
                     caller,
                     OperationId::for_workflow_step(operation, 0),
@@ -514,7 +597,8 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let remove_fact = if let Some(remove_fact) = state.remove_fact {
                 remove_fact
             } else {
-                let status = directories.execute_with_stored_keys(
+                let status = execute_dir_with_grant(
+                    directories,
                     session,
                     caller,
                     OperationId::for_workflow_step(operation, 1),
@@ -540,22 +624,60 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     }
 }
 
+fn execute_dir_with_grant<R: Repository>(
+    directories: &DirectoryIntentService,
+    session: &mut ResourceSession<R>,
+    caller: &Caller,
+    operation: OperationId,
+    intent: DirectoryWriteIntent,
+    entropy: &mut impl EntropySource,
+) -> Result<crate::DirectoryOperationStatus, ProductError> {
+    let write_grant = session
+        .resolve_needed_write_grant(caller, intent.target())?
+        .map(Box::new);
+    Ok(directories.execute_with_stored_keys_with_grant(
+        session,
+        caller,
+        operation,
+        intent,
+        write_grant,
+        entropy,
+    )?)
+}
+
 pub(super) fn validate_writable_parent_directory<R: Repository>(
     session: &ResourceSession<R>,
     caller: &Caller,
     parent: ResourceRef,
-) -> Result<(), ProductError> {
+) -> Result<ResourceWritePolicy, ProductError> {
     let kernel = session.kernel()?;
     let subject = kernel.caller_subject(caller)?;
-    kernel.authority(parent.domain)?.can_edit(subject.user)?;
+    let authority = kernel.authority(parent.domain)?;
+    let role = authority.member_role(subject.user)?;
     let _ = kernel.open_phase_secret_handle(caller, parent.domain)?;
     let _ = session.local_device_key(subject)?;
     let handle = kernel.open_read(caller, parent.domain, parent.resource, &[])?;
-    let (_, tips) = kernel.directory_snapshot(&handle)?;
+    let (view, tips) = kernel.directory_snapshot(&handle)?;
     if tips.as_slice().is_empty() {
         return Err(RuleError::InvalidDirectoryMetadata.into());
     }
-    Ok(())
+    let policy = view.write_policy();
+    let direct_allowed = match role {
+        Some(role) if role.is_manager_or_owner() => true,
+        Some(role) if role.can_edit() => match policy {
+            ResourceWritePolicy::DomainEditors | ResourceWritePolicy::AuthorOnly => true,
+            ResourceWritePolicy::ManagersOnly => false,
+            ResourceWritePolicy::Group(group) => authority
+                .groups()?
+                .get(&group)
+                .is_some_and(|members| members.contains(&subject.user)),
+        },
+        _ => false,
+    };
+    if !direct_allowed && session.resolve_write_grant_for(caller, parent)?.is_none() {
+        return Err(RuleError::NotAuthorized.into());
+    }
+    Ok(policy)
 }
 
 fn snapshot<R: Repository>(

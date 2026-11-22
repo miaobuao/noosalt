@@ -64,6 +64,7 @@ fn plan(
     let request = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
         content,
     };
     service

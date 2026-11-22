@@ -60,6 +60,7 @@ fn fact(metadata: ResourceMetadata) -> SignedResourceFact {
         policy: DomainControlId::from_object_id(ObjectId::from_bytes([7; 32])),
         parents: CanonicalSet::new(vec![fact_id(9), fact_id(8)]),
         metadata,
+        write_grant: None,
     };
     let encrypted = seal_fact_metadata(
         &PhaseSecret::from_bytes([0x70; 32]),
@@ -153,12 +154,16 @@ fn metadata() -> [ResourceMetadata; 8] {
         ResourceMetadata::File(FileVersion {
             content: content(0),
             adopted_from: None,
+            write_policy: Some(ResourceWritePolicy::ManagersOnly),
         }),
         ResourceMetadata::File(FileVersion {
             content: content(u64::MAX),
             adopted_from: Some(fact_id(11)),
+            write_policy: None,
         }),
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::AuthorOnly,
+        }),
         ResourceMetadata::Directory(DirectoryChange::Create {
             entry,
             name: name.clone(),
@@ -179,6 +184,7 @@ fn metadata() -> [ResourceMetadata; 8] {
         ResourceMetadata::Directory(DirectoryChange::InitializeSpace {
             space,
             name: space_name.clone(),
+            write_policy: ResourceWritePolicy::DomainEditors,
         }),
         ResourceMetadata::Directory(DirectoryChange::RenameSpace {
             observed,
@@ -258,7 +264,12 @@ fn nested_records_reject_unknown_shapes_noncanonical_sets_and_names() {
     ] {
         assert_eq!(ResourceMetadata::from_canonical_bytes(bytes), Err(error));
     }
-    for bytes in [&[0x81, 6][..], &[0x82, 0, 0][..], &[0x82, 4, 0][..]] {
+    for bytes in [
+        &[0x81, 6][..],
+        &[0x81, 0][..],
+        &[0x82, 0, 3][..],
+        &[0x82, 4, 0][..],
+    ] {
         assert_eq!(
             DirectoryChange::from_canonical_bytes(bytes),
             Err(DecodeError::UnsupportedProfile)

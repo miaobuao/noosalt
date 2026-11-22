@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_crypto::{DomainIndexKey, EntropySource, ManagementSigningKey};
 use protocol_types::control::ControlScope;
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
-    AccessDomainId, DomainControlId, EntryName, FactId, IntentNonce, OperationId,
-    ProtocolProfileId, ResourceId, SpaceId, UserId,
+    AccessDomainId, DomainControlId, DomainVisibility, EntryName, FactId, GroupId, IntentNonce,
+    InvitationId, OperationId, ProtocolProfileId, ResourceId, ResourceWritePolicy, SpaceId, UserId,
 };
 use replica_kernel::authority::{DomainChange, DomainGenesis, DomainProposal, Role};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, Repository};
@@ -29,10 +29,12 @@ use super::{Host, ProductError, random};
 pub struct DomainSummary {
     pub domain: AccessDomainId,
     pub owner: UserId,
-    pub role: Role,
+    pub visibility: DomainVisibility,
+    pub role: Option<Role>,
     pub phase: u64,
     pub status: ControlStatus,
     pub members: BTreeMap<UserId, Role>,
+    pub groups: BTreeMap<GroupId, BTreeSet<UserId>>,
     pub pending_seal_facts: usize,
     pub crypto_ready: bool,
 }
@@ -44,9 +46,11 @@ pub struct SpaceSummary {
     pub root_directory: ResourceId,
     pub names: Vec<DirectoryNameVersion>,
     pub owner: UserId,
-    pub role: Role,
+    pub visibility: DomainVisibility,
+    pub role: Option<Role>,
     pub member_count: usize,
     pub crypto_ready: bool,
+    pub is_personal: bool,
 }
 
 impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
@@ -58,6 +62,25 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         name: EntryName,
         entropy: &mut impl EntropySource,
     ) -> Result<SpaceSummary, ProductError> {
+        self.create_space_with_visibility(
+            operation,
+            space,
+            profile,
+            name,
+            DomainVisibility::PrivateEncrypted,
+            entropy,
+        )
+    }
+
+    pub fn create_space_with_visibility(
+        &mut self,
+        operation: OperationId,
+        space: SpaceId,
+        profile: ProtocolProfileId,
+        name: EntryName,
+        visibility: DomainVisibility,
+        entropy: &mut impl EntropySource,
+    ) -> Result<SpaceSummary, ProductError> {
         self.with_services(|session, _, caller, _, directories| {
             let subject = session.kernel()?.caller_subject(caller)?;
             let (mut workflow, mut record) =
@@ -66,7 +89,11 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         let ProductWorkflowState::CreateSpace(ref state) = op.state else {
                             return Err(IntentError::OperationConflict.into());
                         };
-                        if state.space != space || state.profile != profile || state.name != name {
+                        if state.space != space
+                            || state.profile != profile
+                            || state.visibility != visibility
+                            || state.name != name
+                        {
                             return Err(IntentError::OperationConflict.into());
                         }
                         if state.completed {
@@ -81,6 +108,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                             state: ProductWorkflowState::CreateSpace(CreateSpaceWorkflow {
                                 space,
                                 profile,
+                                visibility,
                                 name: name.clone(),
                                 domain_nonce: IntentNonce::from_bytes(random(entropy)?),
                                 rotate_nonce: IntentNonce::from_bytes(random(entropy)?),
@@ -105,6 +133,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 caller,
                 default_domain,
                 profile,
+                state.visibility,
                 state.domain_nonce,
                 state.rotate_nonce,
                 OperationId::for_workflow_step(operation, 0),
@@ -119,6 +148,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     space,
                     profile,
                     name,
+                    write_policy: ResourceWritePolicy::DomainEditors,
                 },
                 entropy,
             )?;
@@ -165,6 +195,33 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    pub fn ensure_personal_space(
+        &mut self,
+        profile: ProtocolProfileId,
+        name: EntryName,
+        entropy: &mut impl EntropySource,
+    ) -> Result<SpaceSummary, ProductError> {
+        let user = self.caller()?.subject().user;
+        let space = SpaceId::personal(user);
+        match self.space_summary(space) {
+            Ok(summary) => return Ok(summary),
+            Err(ProductError::Rule(
+                RuleError::MissingControl(_)
+                | RuleError::NotAuthorized
+                | RuleError::MissingResource(_),
+            ))
+            | Err(ProductError::MissingEntry) => {}
+            Err(err) => return Err(err),
+        }
+        self.create_space(
+            OperationId::for_personal_space(user),
+            space,
+            profile,
+            name,
+            entropy,
+        )
+    }
+
     pub fn list_spaces(&mut self) -> Result<Vec<SpaceSummary>, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
             let domains = session.kernel()?.domain_ids();
@@ -198,6 +255,23 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         profile: ProtocolProfileId,
         entropy: &mut impl EntropySource,
     ) -> Result<DomainSummary, ProductError> {
+        self.create_domain_with_visibility(
+            operation,
+            domain,
+            profile,
+            DomainVisibility::PrivateEncrypted,
+            entropy,
+        )
+    }
+
+    pub fn create_domain_with_visibility(
+        &mut self,
+        operation: OperationId,
+        domain: AccessDomainId,
+        profile: ProtocolProfileId,
+        visibility: DomainVisibility,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainSummary, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
             let subject = session.kernel()?.caller_subject(caller)?;
             let (mut workflow, mut record) =
@@ -206,7 +280,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         let ProductWorkflowState::CreateDomain(ref state) = op.state else {
                             return Err(IntentError::OperationConflict.into());
                         };
-                        if state.domain != domain || state.profile != profile {
+                        if state.domain != domain
+                            || state.profile != profile
+                            || state.visibility != visibility
+                        {
                             return Err(IntentError::OperationConflict.into());
                         }
                         if state.completed {
@@ -221,6 +298,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                             state: ProductWorkflowState::CreateDomain(CreateDomainWorkflow {
                                 domain,
                                 profile,
+                                visibility,
                                 domain_nonce: IntentNonce::from_bytes(random(entropy)?),
                                 rotate_nonce: IntentNonce::from_bytes(random(entropy)?),
                                 completed: false,
@@ -240,6 +318,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 caller,
                 domain,
                 profile,
+                state.visibility,
                 state.domain_nonce,
                 state.rotate_nonce,
                 OperationId::for_workflow_step(operation, 0),
@@ -271,11 +350,214 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let kernel = session.kernel()?;
             let subject = kernel.caller_subject(caller)?;
             let authority = kernel.authority(domain)?;
-            authority.can_read(subject.user)?;
+            authority.can_read_content(subject.user)?;
             let owner = authority.owner()?;
             let members = authority.member_roles()?;
             Ok((owner, members))
         })
+    }
+
+    pub fn domain_groups(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<BTreeMap<GroupId, BTreeSet<UserId>>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let subject = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read_content(subject.user)?;
+            Ok(authority.groups()?)
+        })
+    }
+
+    pub fn domain_revoked_write_grants(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<BTreeSet<InvitationId>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let subject = kernel.caller_subject(caller)?;
+            let authority = kernel.authority(domain)?;
+            authority.can_read_content(subject.user)?;
+            Ok(authority.revoked_write_grants()?)
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn set_domain_group_member(
+        &mut self,
+        operation: OperationId,
+        domain: AccessDomainId,
+        group: GroupId,
+        user: UserId,
+        active: bool,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<crate::OutboxExecution<ControlRecord<DomainProposal>>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.execute_or_enqueue_domain_group_member(
+                caller, operation, domain, group, user, active, nonce, entropy,
+            )?)
+        })
+    }
+
+    pub fn revoke_write_resource_grant(
+        &mut self,
+        operation: OperationId,
+        domain: AccessDomainId,
+        grant: InvitationId,
+        nonce: IntentNonce,
+        entropy: &mut impl EntropySource,
+    ) -> Result<crate::OutboxExecution<ControlRecord<DomainProposal>>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.execute_or_enqueue_domain_revoke_write_grant(
+                caller, operation, domain, grant, nonce, entropy,
+            )?)
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn issue_write_resource_grant(
+        &mut self,
+        domain: AccessDomainId,
+        resource: protocol_types::ResourceId,
+        grantee: UserId,
+        grant_id: InvitationId,
+        profile: ProtocolProfileId,
+        expires_at_unix_secs: Option<u64>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<replica_kernel::SignedGrantV1, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.issue_write_resource_grant(
+                caller,
+                domain,
+                resource,
+                grantee,
+                grant_id,
+                profile,
+                expires_at_unix_secs,
+                entropy,
+            )?)
+        })
+    }
+
+    pub fn import_write_resource_grant(
+        &mut self,
+        grant: replica_kernel::SignedGrantV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<crate::WriteResourceGrantSummary, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.import_write_resource_grant(caller, grant, entropy)?)
+        })
+    }
+
+    pub fn list_write_resource_grants(
+        &mut self,
+        domain: AccessDomainId,
+        now_unix_secs: u64,
+    ) -> Result<Vec<crate::WriteResourceGrantSummary>, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.list_write_resource_grants(caller, domain, now_unix_secs)?)
+        })
+    }
+
+    pub fn public_read_anchor(
+        &mut self,
+        domain: AccessDomainId,
+        publisher: protocol_types::EndpointId,
+    ) -> Result<crate::PublicReadAnchorV1, ProductError> {
+        self.with_session_and_objects(|session, _, caller| {
+            Ok(session.public_read_anchor(caller, domain, publisher)?)
+        })
+    }
+
+    pub fn export_public_read_mirror(
+        &mut self,
+        domain: AccessDomainId,
+    ) -> Result<crate::PublicReadMirrorBundleV1, ProductError> {
+        self.with_session_and_objects(|session, objects, _| {
+            Ok(session.export_public_read_mirror(objects, domain)?)
+        })
+    }
+
+    pub fn import_public_read_mirror(
+        &mut self,
+        anchor: &crate::PublicReadAnchorV1,
+        bundle: &crate::PublicReadMirrorBundleV1,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainSummary, ProductError> {
+        self.with_session_and_objects(|session, objects, caller| {
+            session.import_public_read_mirror(objects, caller, anchor, bundle, entropy)?;
+            build_domain_summary(session, caller, anchor.domain)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn export_public_read_mirror_dir(
+        &mut self,
+        domain: AccessDomainId,
+        dir: &std::path::Path,
+    ) -> Result<crate::PublicReadMirrorManifestV1, ProductError> {
+        use protocol_types::codec::WireValue;
+        use std::io::Write;
+
+        let bundle = self.export_public_read_mirror(domain)?;
+        let manifest = bundle.manifest.clone();
+        std::fs::create_dir_all(dir)?;
+        for (name, bytes) in [
+            ("manifest.cbor", manifest.to_canonical_bytes()),
+            ("bundle.cbor", bundle.to_canonical_bytes()),
+        ] {
+            let final_path = dir.join(name);
+            let tmp_path = dir.join(format!("{name}.tmp"));
+            if final_path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(ProductError::InvalidInput);
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&tmp_path)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&tmp_path, &final_path)?;
+        }
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(manifest)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn import_public_read_mirror_dir(
+        &mut self,
+        anchor: &crate::PublicReadAnchorV1,
+        dir: &std::path::Path,
+        entropy: &mut impl EntropySource,
+    ) -> Result<DomainSummary, ProductError> {
+        use protocol_types::codec::WireValue;
+
+        let manifest_path = dir.join("manifest.cbor");
+        let bundle_path = dir.join("bundle.cbor");
+        for path in [&manifest_path, &bundle_path] {
+            if path
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return Err(ProductError::InvalidInput);
+            }
+        }
+        let manifest_bytes = std::fs::read(&manifest_path)?;
+        let bundle_bytes = std::fs::read(&bundle_path)?;
+        let manifest = crate::PublicReadMirrorManifestV1::from_canonical_bytes(&manifest_bytes)
+            .map_err(|e| ProductError::Intent(IntentError::Decode(e)))?;
+        let bundle = crate::PublicReadMirrorBundleV1::from_canonical_bytes(&bundle_bytes)
+            .map_err(|e| ProductError::Intent(IntentError::Decode(e)))?;
+        if bundle.manifest != manifest {
+            return Err(ProductError::InvalidInput);
+        }
+        self.import_public_read_mirror(anchor, &bundle, entropy)
     }
 
     pub fn list_domains(&mut self) -> Result<Vec<DomainSummary>, ProductError> {
@@ -384,12 +666,16 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let kernel = session.kernel()?;
             let local = kernel.caller_subject(caller)?;
             let authority = kernel.authority(domain)?;
-            authority.can_read(local.user)?;
-            let role = authority
-                .member_role(peer.user)?
-                .ok_or(RuleError::NotAuthorized)?;
-            if require_write && role == Role::Viewer {
-                return Err(RuleError::NotAuthorized.into());
+            authority.can_read_content(local.user)?;
+            if require_write {
+                let role = authority
+                    .member_role(peer.user)?
+                    .ok_or(RuleError::NotAuthorized)?;
+                if role == Role::Viewer {
+                    return Err(RuleError::NotAuthorized.into());
+                }
+            } else if authority.visibility() != DomainVisibility::PublicRead {
+                authority.can_read(peer.user)?;
             }
             let _ = kernel.identity(peer.user)?.current_device(peer.device)?;
             let handle = kernel.open_phase_secret_handle(caller, domain)?;
@@ -407,7 +693,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let kernel = session.kernel()?;
             let local = kernel.caller_subject(caller)?;
             let authority = kernel.authority(domain)?;
-            authority.can_read(local.user)?;
+            authority.can_read_content(local.user)?;
             let members = authority.member_roles()?;
             let mut out = Vec::new();
             for user in members.keys() {
@@ -429,6 +715,7 @@ pub(crate) fn ensure_domain_created<R: Repository>(
     session: &mut ResourceSession<R>,
     caller: &Caller,
     domain: AccessDomainId,
+    visibility: DomainVisibility,
     domain_nonce: IntentNonce,
     entropy: &mut impl EntropySource,
 ) -> Result<(), ProductError> {
@@ -443,16 +730,19 @@ pub(crate) fn ensure_domain_created<R: Repository>(
             .current_device(subject.device)?
             .reference();
         let signer = session.local_device_key(subject)?;
-        let genesis = DomainGenesis::sign(
+        let genesis = DomainGenesis::sign_with_visibility(
             domain,
             owner_ref,
             appointment,
             owner_ref,
             index.commitment(),
+            visibility,
             domain_nonce,
             &signer,
         )?;
         session.create_domain_with_management(caller, &genesis, &index, &management, entropy)?;
+    } else if session.kernel()?.authority(domain)?.visibility() != visibility {
+        return Err(IntentError::OperationConflict.into());
     }
     Ok(())
 }
@@ -463,12 +753,13 @@ pub(crate) fn ensure_domain_and_phase_ready<R: Repository>(
     caller: &Caller,
     domain: AccessDomainId,
     profile: ProtocolProfileId,
+    visibility: DomainVisibility,
     domain_nonce: IntentNonce,
     rotate_nonce: IntentNonce,
     rotate_op: OperationId,
     entropy: &mut impl EntropySource,
 ) -> Result<(), ProductError> {
-    ensure_domain_created(session, caller, domain, domain_nonce, entropy)?;
+    ensure_domain_created(session, caller, domain, visibility, domain_nonce, entropy)?;
     if session.open_crypto_ready(caller, domain).is_err() {
         if session.domain_rotation_status(caller, rotate_op).is_ok() {
             match session.advance_domain_rotation_with_stored_keys(caller, rotate_op, entropy) {
@@ -686,10 +977,12 @@ pub(crate) fn build_domain_summary<R: Repository>(
     let kernel = session.kernel()?;
     let subject = kernel.caller_subject(caller)?;
     let authority = kernel.authority(domain)?;
-    authority.can_read(subject.user)?;
+    authority.can_read_content(subject.user)?;
     let members = authority.member_roles()?;
+    let groups = authority.groups()?;
     let owner = authority.owner()?;
-    let role = *members.get(&subject.user).ok_or(RuleError::NotAuthorized)?;
+    let visibility = authority.visibility();
+    let role = members.get(&subject.user).copied();
     let phase = authority.qualified_phase()?;
     let status = authority.status();
     let pending_seal_facts = match kernel.current_seal_index(caller, domain) {
@@ -698,17 +991,19 @@ pub(crate) fn build_domain_summary<R: Repository>(
             .values()
             .map(|set| set.as_slice().len())
             .sum(),
-        Err(RuleError::WaitingSeal) => 0,
+        Err(RuleError::WaitingSeal | RuleError::NotAuthorized) => 0,
         Err(error) => return Err(error.into()),
     };
     let crypto_ready = session.open_crypto_ready(caller, domain).is_ok();
     Ok(DomainSummary {
         domain,
         owner,
+        visibility,
         role,
         phase,
         status,
         members,
+        groups,
         pending_seal_facts,
         crypto_ready,
     })
@@ -738,17 +1033,16 @@ fn space_summary_from_view<R: Repository>(
     domain: AccessDomainId,
     header: &replica_kernel::files::SpaceHeader,
 ) -> Result<SpaceSummary, ProductError> {
-    let (owner, role, member_count) = {
+    let (local_user, owner, visibility, role, member_count) = {
         let kernel = session.kernel()?;
         let subject = kernel.caller_subject(caller)?;
         let authority = kernel.authority(domain)?;
-        authority.can_read(subject.user)?;
+        authority.can_read_content(subject.user)?;
         let owner = authority.owner()?;
-        let role = authority
-            .member_role(subject.user)?
-            .ok_or(RuleError::NotAuthorized)?;
+        let visibility = authority.visibility();
+        let role = authority.member_role(subject.user)?;
         let member_count = authority.member_count()?;
-        (owner, role, member_count)
+        (subject.user, owner, visibility, role, member_count)
     };
     let crypto_ready = session.open_crypto_ready(caller, domain).is_ok();
     let names = header
@@ -759,14 +1053,17 @@ fn space_summary_from_view<R: Repository>(
             name: name.clone(),
         })
         .collect();
+    let space = header.space();
     Ok(SpaceSummary {
-        space: header.space(),
+        space,
         default_domain: domain,
-        root_directory: header.space().root_directory(),
+        root_directory: space.root_directory(),
         names,
         owner,
+        visibility,
         role,
         member_count,
         crypto_ready,
+        is_personal: space == SpaceId::personal(local_user) && owner == local_user,
     })
 }

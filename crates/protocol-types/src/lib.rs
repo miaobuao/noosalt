@@ -19,7 +19,9 @@ mod sparse;
 
 pub use identity::{DeviceRef, Subject};
 pub use ids::*;
-pub use resource::{EntryName, InvalidEntryName, ResourceKind, ResourceRef};
+pub use resource::{
+    DomainVisibility, EntryName, InvalidEntryName, ResourceKind, ResourceRef, ResourceWritePolicy,
+};
 pub use set::CanonicalSet;
 pub use signature::Ed25519Signature;
 

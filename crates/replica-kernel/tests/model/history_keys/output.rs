@@ -32,7 +32,9 @@ fn retained_setup(
         alice,
         DIRECTORY,
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
     );
     let entry = resource_fact(
         &kernel,
@@ -84,7 +86,10 @@ fn membership_and_new_keys_do_not_disclose_retained_old_metadata_before_its_gran
         &alice,
         FRESH,
         vec![],
-        latest.body().metadata.clone(),
+        ResourceMetadata::File(replica_kernel::files::FileVersion {
+            write_policy: Some(ResourceWritePolicy::DomainEditors),
+            ..file_version(&latest).clone()
+        }),
     );
     for fact in [&latest, &removed, &fresh] {
         kernel.retain_history_candidate(fact).unwrap();

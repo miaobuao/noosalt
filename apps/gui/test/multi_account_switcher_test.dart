@@ -425,6 +425,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
       role: cur.role,
       memberCount: cur.memberCount,
       cryptoReady: cur.cryptoReady,
+      isPersonal: cur.isPersonal,
       iconDataUrl: 'data:$mime;base64,${base64Encode(bytes)}',
     );
     acct.spaces = [
@@ -452,6 +453,7 @@ class _MultiAccountFakeGateway implements ClientGateway {
       role: cur.role,
       memberCount: cur.memberCount,
       cryptoReady: cur.cryptoReady,
+      isPersonal: cur.isPersonal,
       iconDataUrl: null,
     );
     acct.spaces = [
@@ -489,6 +491,7 @@ void main() {
             role: MemberRoleDto.owner,
             memberCount: BigInt.one,
             cryptoReady: true,
+            isPersonal: false,
           ),
         ],
         pairings: pairings,
@@ -520,6 +523,7 @@ void main() {
             role: MemberRoleDto.owner,
             memberCount: BigInt.one,
             cryptoReady: true,
+            isPersonal: false,
           ),
         ],
         pairings: pairings,
@@ -981,6 +985,7 @@ void main() {
           role: MemberRoleDto.viewer,
           memberCount: BigInt.two,
           cryptoReady: true,
+          isPersonal: false,
         ),
       ];
       final gateway = _MultiAccountFakeGateway(

@@ -18,6 +18,7 @@ use crate::pairing::PairingIndex;
 use crate::protection::ProtectionIndex;
 use crate::seal_cache::ResourceSealProofIndex;
 use crate::work::WorkIndex;
+use crate::write_grants::WriteResourceGrantIndex;
 
 pub(crate) const SNAPSHOT_LOCATOR: &[u8] = b"session-snapshot-v1";
 pub(crate) const SESSION_SNAPSHOT_INTERVAL: u64 = 256;
@@ -137,6 +138,7 @@ pub(crate) struct SessionSnapshotV1 {
     pub invitations: InvitationIndex,
     pub seal_cache: ResourceSealProofIndex,
     pub key_shards: InstalledKeyShardIndex,
+    pub write_grants: WriteResourceGrantIndex,
 }
 
 /// Borrowed view used to encode `SessionSnapshotV1` directly from live session
@@ -161,6 +163,7 @@ pub(crate) struct SessionSnapshotRef<'a> {
     pub invitations: &'a InvitationIndex,
     pub seal_cache: &'a ResourceSealProofIndex,
     pub key_shards: &'a InstalledKeyShardIndex,
+    pub write_grants: &'a WriteResourceGrantIndex,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -185,8 +188,9 @@ fn encode_snapshot_fields(
     invitations: &InvitationIndex,
     seal_cache: &ResourceSealProofIndex,
     key_shards: &InstalledKeyShardIndex,
+    write_grants: &WriteResourceGrantIndex,
 ) {
-    encoder.array(20);
+    encoder.array(if write_grants.is_empty() { 20 } else { 21 });
     SchemaVersion.encode(encoder);
     encoder.unsigned(sequence);
     tail.encode(encoder);
@@ -225,6 +229,9 @@ fn encode_snapshot_fields(
     invitations.encode_snapshot(encoder);
     seal_cache.encode_snapshot(encoder);
     key_shards.encode_snapshot(encoder);
+    if !write_grants.is_empty() {
+        write_grants.encode_snapshot(encoder);
+    }
 }
 
 impl WireValue for SessionSnapshotRef<'_> {
@@ -250,6 +257,7 @@ impl WireValue for SessionSnapshotRef<'_> {
             self.invitations,
             self.seal_cache,
             self.key_shards,
+            self.write_grants,
         );
     }
 
@@ -281,11 +289,15 @@ impl WireValue for SessionSnapshotV1 {
             &self.invitations,
             &self.seal_cache,
             &self.key_shards,
+            &self.write_grants,
         );
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(20)?;
+        let len = decoder.array_len()?;
+        if !matches!(len, 20 | 21) {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         SchemaVersion::decode(decoder)?;
         let sequence = decoder.unsigned()?;
         if sequence == 0 {
@@ -343,6 +355,15 @@ impl WireValue for SessionSnapshotV1 {
         let invitations = InvitationIndex::decode_snapshot(decoder)?;
         let seal_cache = ResourceSealProofIndex::decode_snapshot(decoder)?;
         let key_shards = InstalledKeyShardIndex::decode_snapshot(decoder)?;
+        let write_grants = if len == 21 {
+            let index = WriteResourceGrantIndex::decode_snapshot(decoder)?;
+            if index.is_empty() {
+                return Err(DecodeError::NonCanonical);
+            }
+            index
+        } else {
+            WriteResourceGrantIndex::default()
+        };
         Ok(Self {
             sequence,
             tail,
@@ -363,6 +384,7 @@ impl WireValue for SessionSnapshotV1 {
             invitations,
             seal_cache,
             key_shards,
+            write_grants,
         })
     }
 }

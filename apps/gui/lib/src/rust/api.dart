@@ -219,14 +219,19 @@ Future<LaunchedProcessDto> procSpawnDesktop({
   target: target,
 );
 
+Future<void> syncPersonalState({required BigInt nodeId}) =>
+    GuiBridgeLib.instance.api.crateApiSyncPersonalState(nodeId: nodeId);
+
 Future<LaunchedProcessDto> procSpawnApp({
   required BigInt nodeId,
   required BigInt desktopPid,
   required String appId,
+  String? sourceSpaceHex,
 }) => GuiBridgeLib.instance.api.crateApiProcSpawnApp(
   nodeId: nodeId,
   desktopPid: desktopPid,
   appId: appId,
+  sourceSpaceHex: sourceSpaceHex,
 );
 
 Future<List<ProcessSummaryDto>> procList({
@@ -268,36 +273,44 @@ Future<List<PackageSummaryDto>> pkgListCatalog({
 Future<PackageSummaryDto> pkgInspectCatalog({
   required BigInt nodeId,
   required BigInt pid,
+  String? sourceSpaceHex,
   required String appId,
 }) => GuiBridgeLib.instance.api.crateApiPkgInspectCatalog(
   nodeId: nodeId,
   pid: pid,
+  sourceSpaceHex: sourceSpaceHex,
   appId: appId,
 );
 
 Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
   required BigInt nodeId,
   required BigInt pid,
+  String? sourceSpaceHex,
   required String appId,
   required List<AppMountSpecDto> approvedMounts,
   required List<String> approvedCapabilities,
+  required PackageAvailabilityDto availability,
   required BigInt installedAtMs,
 }) => GuiBridgeLib.instance.api.crateApiPkgInstallOrUpdate(
   nodeId: nodeId,
   pid: pid,
+  sourceSpaceHex: sourceSpaceHex,
   appId: appId,
   approvedMounts: approvedMounts,
   approvedCapabilities: approvedCapabilities,
+  availability: availability,
   installedAtMs: installedAtMs,
 );
 
 Future<PackageUninstallOutcomeDto> pkgUninstall({
   required BigInt nodeId,
   required BigInt pid,
+  String? sourceSpaceHex,
   required String appId,
 }) => GuiBridgeLib.instance.api.crateApiPkgUninstall(
   nodeId: nodeId,
   pid: pid,
+  sourceSpaceHex: sourceSpaceHex,
   appId: appId,
 );
 
@@ -322,6 +335,7 @@ Future<CommittedOpenDto> sysCommitOpen({
   required String path,
   required String action,
   required String targetAppId,
+  String? targetSourceSpaceHex,
   BindingScopeDto? saveBindingScope,
   BindingMatchKindDto? saveBindingMatchKind,
 }) => GuiBridgeLib.instance.api.crateApiSysCommitOpen(
@@ -331,6 +345,7 @@ Future<CommittedOpenDto> sysCommitOpen({
   path: path,
   action: action,
   targetAppId: targetAppId,
+  targetSourceSpaceHex: targetSourceSpaceHex,
   saveBindingScope: saveBindingScope,
   saveBindingMatchKind: saveBindingMatchKind,
 );
@@ -361,6 +376,7 @@ Future<void> bindingsSet({
   required BindingMatchKindDto matchKind,
   required String key,
   required String targetPackageId,
+  String? targetSourceSpaceHex,
   String? targetUnitId,
 }) => GuiBridgeLib.instance.api.crateApiBindingsSet(
   nodeId: nodeId,
@@ -369,6 +385,7 @@ Future<void> bindingsSet({
   matchKind: matchKind,
   key: key,
   targetPackageId: targetPackageId,
+  targetSourceSpaceHex: targetSourceSpaceHex,
   targetUnitId: targetUnitId,
 );
 
@@ -428,14 +445,30 @@ Future<void> vfsWrite({
   data: data,
 );
 
+Future<void> vfsWriteWithPolicy({
+  required BigInt nodeId,
+  required BigInt pid,
+  required String path,
+  required List<int> data,
+  required VfsWritePolicyDto writePolicy,
+}) => GuiBridgeLib.instance.api.crateApiVfsWriteWithPolicy(
+  nodeId: nodeId,
+  pid: pid,
+  path: path,
+  data: data,
+  writePolicy: writePolicy,
+);
+
 Future<void> vfsMkdir({
   required BigInt nodeId,
   required BigInt pid,
   required String path,
+  VfsWritePolicyDto? writePolicy,
 }) => GuiBridgeLib.instance.api.crateApiVfsMkdir(
   nodeId: nodeId,
   pid: pid,
   path: path,
+  writePolicy: writePolicy,
 );
 
 Future<void> vfsRemove({

@@ -4,8 +4,8 @@ use protocol_crypto::EntropySource;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::{
-    AccessDomainId, EntryId, EntryName, FactId, FileVersionId, IntentNonce, LocalRecordId,
-    OperationId, ProtocolProfileId, ResourceId, ResourceRef, SpaceId, UserId,
+    AccessDomainId, DomainVisibility, EntryId, EntryName, FactId, FileVersionId, IntentNonce,
+    LocalRecordId, OperationId, ProtocolProfileId, ResourceId, ResourceRef, SpaceId, UserId,
 };
 use replica_kernel::Subject;
 use replica_kernel::authority::Role;
@@ -21,6 +21,7 @@ use super::ProductError;
 pub(crate) struct CreateDomainWorkflow {
     pub domain: AccessDomainId,
     pub profile: ProtocolProfileId,
+    pub visibility: DomainVisibility,
     pub domain_nonce: IntentNonce,
     pub rotate_nonce: IntentNonce,
     pub completed: bool,
@@ -30,6 +31,7 @@ pub(crate) struct CreateDomainWorkflow {
 pub(crate) struct CreateSpaceWorkflow {
     pub space: SpaceId,
     pub profile: ProtocolProfileId,
+    pub visibility: DomainVisibility,
     pub name: EntryName,
     pub domain_nonce: IntentNonce,
     pub rotate_nonce: IntentNonce,
@@ -199,16 +201,27 @@ impl WireValue for ProductWorkflowState {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::CreateDomain(state) => {
-                encoder.array(6);
+                encoder.array(if state.visibility == DomainVisibility::PublicRead {
+                    7
+                } else {
+                    6
+                });
                 encoder.unsigned(0);
                 state.domain.encode(encoder);
                 state.profile.encode(encoder);
                 state.domain_nonce.encode(encoder);
                 state.rotate_nonce.encode(encoder);
                 encoder.boolean(state.completed);
+                if state.visibility == DomainVisibility::PublicRead {
+                    state.visibility.encode(encoder);
+                }
             }
             Self::CreateSpace(state) => {
-                encoder.array(8);
+                encoder.array(if state.visibility == DomainVisibility::PublicRead {
+                    9
+                } else {
+                    8
+                });
                 encoder.unsigned(1);
                 state.space.encode(encoder);
                 state.profile.encode(encoder);
@@ -217,6 +230,9 @@ impl WireValue for ProductWorkflowState {
                 state.rotate_nonce.encode(encoder);
                 state.seal_nonce.encode(encoder);
                 encoder.boolean(state.completed);
+                if state.visibility == DomainVisibility::PublicRead {
+                    state.visibility.encode(encoder);
+                }
             }
             Self::MoveEntry(state) => {
                 encoder.array(11);
@@ -289,22 +305,58 @@ impl WireValue for ProductWorkflowState {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let fields = decoder.array_len()?;
         match (fields, decoder.unsigned()?) {
-            (6, 0) => Ok(Self::CreateDomain(CreateDomainWorkflow {
-                domain: AccessDomainId::decode(decoder)?,
-                profile: ProtocolProfileId::decode(decoder)?,
-                domain_nonce: IntentNonce::decode(decoder)?,
-                rotate_nonce: IntentNonce::decode(decoder)?,
-                completed: decoder.boolean()?,
-            })),
-            (8, 1) => Ok(Self::CreateSpace(CreateSpaceWorkflow {
-                space: SpaceId::decode(decoder)?,
-                profile: ProtocolProfileId::decode(decoder)?,
-                name: EntryName::decode(decoder)?,
-                domain_nonce: IntentNonce::decode(decoder)?,
-                rotate_nonce: IntentNonce::decode(decoder)?,
-                seal_nonce: IntentNonce::decode(decoder)?,
-                completed: decoder.boolean()?,
-            })),
+            (6 | 7, 0) => {
+                let domain = AccessDomainId::decode(decoder)?;
+                let profile = ProtocolProfileId::decode(decoder)?;
+                let domain_nonce = IntentNonce::decode(decoder)?;
+                let rotate_nonce = IntentNonce::decode(decoder)?;
+                let completed = decoder.boolean()?;
+                let visibility = if fields == 7 {
+                    let v = DomainVisibility::decode(decoder)?;
+                    if v != DomainVisibility::PublicRead {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    v
+                } else {
+                    DomainVisibility::PrivateEncrypted
+                };
+                Ok(Self::CreateDomain(CreateDomainWorkflow {
+                    domain,
+                    profile,
+                    visibility,
+                    domain_nonce,
+                    rotate_nonce,
+                    completed,
+                }))
+            }
+            (8 | 9, 1) => {
+                let space = SpaceId::decode(decoder)?;
+                let profile = ProtocolProfileId::decode(decoder)?;
+                let name = EntryName::decode(decoder)?;
+                let domain_nonce = IntentNonce::decode(decoder)?;
+                let rotate_nonce = IntentNonce::decode(decoder)?;
+                let seal_nonce = IntentNonce::decode(decoder)?;
+                let completed = decoder.boolean()?;
+                let visibility = if fields == 9 {
+                    let v = DomainVisibility::decode(decoder)?;
+                    if v != DomainVisibility::PublicRead {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    v
+                } else {
+                    DomainVisibility::PrivateEncrypted
+                };
+                Ok(Self::CreateSpace(CreateSpaceWorkflow {
+                    space,
+                    profile,
+                    visibility,
+                    name,
+                    domain_nonce,
+                    rotate_nonce,
+                    seal_nonce,
+                    completed,
+                }))
+            }
             (11, 2) => Ok(Self::MoveEntry(Box::new(MoveEntryWorkflow {
                 source_directory: ResourceRef::decode(decoder)?,
                 entry: EntryId::decode(decoder)?,

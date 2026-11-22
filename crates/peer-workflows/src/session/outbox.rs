@@ -144,6 +144,27 @@ impl<R: Repository> ResourceSession<R> {
                         caller_ok && !auth.is_grant_revoked(*grant_id).unwrap_or(true)
                     })
                 }
+                OutboxIntent::DomainSetGroupMember {
+                    domain,
+                    user,
+                    active,
+                    ..
+                } => self.kernel.authority(*domain).is_ok_and(|auth| {
+                    let caller_ok = auth
+                        .member_role(entry.requester.user)
+                        .is_ok_and(|role| role.is_some_and(|cr| cr.is_manager_or_owner()));
+                    let member_ok =
+                        !*active || auth.member_role(*user).is_ok_and(|role| role.is_some());
+                    caller_ok && member_ok
+                }),
+                OutboxIntent::DomainRevokeWriteGrant { domain, grant } => {
+                    self.kernel.authority(*domain).is_ok_and(|auth| {
+                        let caller_ok = auth
+                            .member_role(entry.requester.user)
+                            .is_ok_and(|role| role.is_some_and(|cr| cr.is_manager_or_owner()));
+                        caller_ok && !auth.is_write_grant_revoked(*grant).unwrap_or(true)
+                    })
+                }
             };
             if !device_ok || !scope_ok {
                 self.mark_outbox_failed_closed(id, entropy)?;

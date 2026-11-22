@@ -351,13 +351,23 @@ class DesktopSurfaceState extends State<DesktopSurface>
     }
   }
 
+  Map<String, String> _spaceNamesMap() => <String, String>{
+    for (final s in widget.controller.spaces) s.spaceHex: s.name,
+  };
+
   @override
   Future<PackageApprovalResult?> showPackageApproval(
     PackageSummaryDto summary, {
     required bool isUpdate,
   }) => _withModalOverlay(() async {
     if (!mounted) return null;
-    return showPackageApprovalModal(context, summary, isUpdate: isUpdate);
+    return showPackageApprovalModal(
+      context,
+      summary,
+      isUpdate: isUpdate,
+      currentSpaceHex: widget.space.spaceHex,
+      spaceNames: _spaceNamesMap(),
+    );
   });
 
   @override
@@ -365,7 +375,12 @@ class DesktopSurfaceState extends State<DesktopSurface>
     OpenResolutionDto resolution,
   ) => _withModalOverlay(() async {
     if (!mounted) return null;
-    return showOpenWithChooserModal(context, resolution);
+    return showOpenWithChooserModal(
+      context,
+      resolution,
+      currentSpaceHex: widget.space.spaceHex,
+      spaceNames: _spaceNamesMap(),
+    );
   });
 
   @override

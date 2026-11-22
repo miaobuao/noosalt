@@ -446,6 +446,7 @@ pub fn user_record(
 }
 
 pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> OpenedResourceFact {
+    let is_genesis = parents.is_empty();
     seal_fact(
         kernel,
         actor,
@@ -459,7 +460,9 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, root: u8) -> O
             metadata: ResourceMetadata::File(FileVersion {
                 content: content(ObjectId::from_bytes([root; 32]), u64::MAX),
                 adopted_from: None,
+                write_policy: is_genesis.then_some(ResourceWritePolicy::DomainEditors),
             }),
+            write_grant: None,
         },
     )
 }

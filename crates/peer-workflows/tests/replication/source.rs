@@ -337,7 +337,10 @@ fn fixed_sources_hide_later_private_foreign_and_unknown_originals_behind_one_res
                 .current_control()
                 .unwrap(),
             parents: CanonicalSet::new(vec![]),
-            metadata: ResourceMetadata::Directory(DirectoryChange::Initialize),
+            metadata: ResourceMetadata::Directory(DirectoryChange::Initialize {
+                write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
+            }),
+            write_grant: None,
         },
     );
     sender

@@ -1242,3 +1242,214 @@ fn sqlite_and_file_objects_reopen_locked_and_preserve_spaces_and_files() {
         Some(b"v2-revived".to_vec())
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn write_policy_inheritance_restore_and_listing_metadata() {
+    let (mut host, _, _, _) = new_in_memory_host(71);
+    let alice = host.status().subject.unwrap().user;
+    let mut entropy = CounterEntropy::new(710);
+    let space = SpaceId::from_bytes([0x61; 32]);
+
+    host.create_space(
+        op(1),
+        space,
+        PROFILE,
+        EntryName::new("Policy Space").unwrap(),
+        &mut entropy,
+    )
+    .unwrap();
+
+    let root_listing = host.list_directory(space.root_ref()).unwrap();
+    assert_eq!(
+        root_listing.write_policy,
+        protocol_types::ResourceWritePolicy::DomainEditors
+    );
+    assert_eq!(root_listing.creator, Some(alice));
+
+    let author_dir = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x62; 32]),
+    };
+    host.create_mounted_directory_with_policy(
+        op(2),
+        op(3),
+        space.root_ref(),
+        EntryName::new("notes").unwrap(),
+        author_dir,
+        PROFILE,
+        Some(protocol_types::ResourceWritePolicy::AuthorOnly),
+        &mut entropy,
+    )
+    .unwrap();
+
+    let nested_dir = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x63; 32]),
+    };
+    host.create_mounted_directory_with_policy(
+        op(4),
+        op(5),
+        author_dir,
+        EntryName::new("nested").unwrap(),
+        nested_dir,
+        PROFILE,
+        None,
+        &mut entropy,
+    )
+    .unwrap();
+
+    let managers_dir = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x64; 32]),
+    };
+    host.create_mounted_directory_with_policy(
+        op(6),
+        op(7),
+        space.root_ref(),
+        EntryName::new("apps").unwrap(),
+        managers_dir,
+        PROFILE,
+        Some(protocol_types::ResourceWritePolicy::ManagersOnly),
+        &mut entropy,
+    )
+    .unwrap();
+
+    let root_listing = host.list_directory(space.root_ref()).unwrap();
+    let notes_entry = root_listing
+        .entries
+        .iter()
+        .find(|entry| entry.names.iter().any(|n| n.name.as_str() == "notes"))
+        .unwrap();
+    assert_eq!(
+        notes_entry.write_policy,
+        Some(protocol_types::ResourceWritePolicy::AuthorOnly)
+    );
+    assert_eq!(notes_entry.creator, alice);
+
+    let apps_entry = root_listing
+        .entries
+        .iter()
+        .find(|entry| entry.names.iter().any(|n| n.name.as_str() == "apps"))
+        .unwrap();
+    assert_eq!(
+        apps_entry.write_policy,
+        Some(protocol_types::ResourceWritePolicy::ManagersOnly)
+    );
+    assert_eq!(apps_entry.creator, alice);
+
+    let nested_listing = host.list_directory(nested_dir).unwrap();
+    assert_eq!(
+        nested_listing.write_policy,
+        protocol_types::ResourceWritePolicy::AuthorOnly
+    );
+    assert_eq!(nested_listing.creator, Some(alice));
+
+    let doc = ResourceRef {
+        domain: space.default_domain(),
+        resource: ResourceId::from_bytes([0x65; 32]),
+    };
+    let (v1, _, _) = host
+        .create_mounted_file_with_policy(
+            import_id(1),
+            op(8),
+            nested_dir,
+            EntryName::new("draft.txt").unwrap(),
+            doc,
+            PROFILE,
+            None,
+            b"v1",
+            &mut entropy,
+        )
+        .unwrap();
+    let v2 = host
+        .save_file(import_id(2), doc, v1.version, b"v2", &mut entropy)
+        .unwrap();
+    let v3 = host
+        .restore_file_version(op(9), doc, v1.version, &mut entropy)
+        .unwrap();
+    let history = host.list_file_history(doc).unwrap();
+    assert_eq!(history.versions.len(), 3);
+    assert_eq!(history.versions[2].version, v3.version);
+    assert_eq!(history.versions[2].adopted_from, Some(v1.version.fact_id()));
+    assert_eq!(host.read_file(doc).unwrap().bytes, b"v1");
+    let _ = v2;
+
+    let nested_after = host.list_directory(nested_dir).unwrap();
+    let doc_entry = nested_after
+        .entries
+        .iter()
+        .find(|entry| entry.names.iter().any(|n| n.name.as_str() == "draft.txt"))
+        .unwrap();
+    assert_eq!(
+        doc_entry.write_policy,
+        Some(protocol_types::ResourceWritePolicy::AuthorOnly)
+    );
+    assert_eq!(doc_entry.creator, alice);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn personal_space_is_idempotent_and_rejects_external_invites() {
+    let (mut host, _, _, _) = new_in_memory_host(72);
+    let alice = host.status().subject.unwrap().user;
+    let bob = protocol_types::UserId::from_bytes([0x77; 32]);
+    let mut entropy = CounterEntropy::new(720);
+
+    let first = host
+        .ensure_personal_space(PROFILE, EntryName::new("Personal").unwrap(), &mut entropy)
+        .unwrap();
+    assert!(first.is_personal);
+    assert_eq!(first.space, SpaceId::personal(alice));
+
+    let second = host
+        .ensure_personal_space(PROFILE, EntryName::new("Renamed").unwrap(), &mut entropy)
+        .unwrap();
+    assert_eq!(second.space, first.space);
+    assert!(second.is_personal);
+
+    let invite_space = host.create_space_invitation(
+        PROFILE,
+        first.space,
+        Role::Editor,
+        true,
+        replica_kernel::GrantAudience::Open { max_uses: Some(1) },
+        None,
+        EndpointId::from_bytes([0x88; 32]),
+        &mut entropy,
+    );
+    assert!(matches!(
+        invite_space,
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+
+    let invite_domain = host.create_domain_invitation(
+        PROFILE,
+        first.default_domain,
+        Role::Editor,
+        true,
+        replica_kernel::GrantAudience::Targeted(bob),
+        None,
+        EndpointId::from_bytes([0x88; 32]),
+        &mut entropy,
+    );
+    assert!(matches!(
+        invite_domain,
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+
+    let admit = host.propose_domain_member(
+        op(55),
+        first.default_domain,
+        PROFILE,
+        bob,
+        Some(Role::Editor),
+        true,
+        IntentNonce::from_bytes([0x55; 32]),
+        &mut entropy,
+    );
+    assert!(matches!(
+        admit,
+        Err(ProductError::Rule(RuleError::NotAuthorized))
+    ));
+}

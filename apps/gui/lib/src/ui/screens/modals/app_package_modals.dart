@@ -21,11 +21,13 @@ String localizePackageInstallStatus(
 class PackageApprovalResult {
   final List<AppMountSpecDto> mounts;
   final List<String> capabilities;
+  final PackageAvailabilityDto availability;
   final bool useBuiltInFallback;
 
   const PackageApprovalResult({
     this.mounts = const [],
     this.capabilities = const [],
+    this.availability = PackageAvailabilityDto.spaceScoped,
     this.useBuiltInFallback = false,
   });
 }
@@ -59,6 +61,8 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
   PackageSummaryDto summary, {
   bool isUpdate = false,
   bool allowBuiltInFallback = false,
+  String? currentSpaceHex,
+  Map<String, String> spaceNames = const {},
 }) {
   return showDialog<PackageApprovalResult>(
     context: context,
@@ -68,6 +72,8 @@ Future<PackageApprovalResult?> showPackageApprovalModal(
       isUpdate: isUpdate ||
           summary.installStatus == PackageInstallStatusDto.updateAvailable,
       allowBuiltInFallback: allowBuiltInFallback,
+      currentSpaceHex: currentSpaceHex,
+      spaceNames: spaceNames,
     ),
   );
 }
@@ -76,11 +82,15 @@ class _PackageApprovalDialog extends StatefulWidget {
   final PackageSummaryDto summary;
   final bool isUpdate;
   final bool allowBuiltInFallback;
+  final String? currentSpaceHex;
+  final Map<String, String> spaceNames;
 
   const _PackageApprovalDialog({
     required this.summary,
     required this.isUpdate,
     required this.allowBuiltInFallback,
+    this.currentSpaceHex,
+    this.spaceNames = const {},
   });
 
   @override
@@ -90,6 +100,7 @@ class _PackageApprovalDialog extends StatefulWidget {
 class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
   late final List<bool> _selectedMounts;
   late final List<bool> _selectedCapabilities;
+  late PackageAvailabilityDto _availability;
   bool _showTechnicalDetails = false;
 
   @override
@@ -103,6 +114,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
       widget.summary.requestedCapabilities.length,
       true,
     );
+    _availability = widget.summary.availability;
   }
 
   String _friendlyFolderLabel(AppLocalizations l10n, String spaceSubpath) {
@@ -216,11 +228,66 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                               height: 1.45,
                             ),
                           ),
+                          if (widget.summary.sourceSpaceHex != null &&
+                              widget.summary.sourceSpaceHex!.isNotEmpty &&
+                              widget.currentSpaceHex != null &&
+                              widget.summary.sourceSpaceHex !=
+                                  widget.currentSpaceHex) ...[
+                            const SizedBox(height: 8),
+                            Chip(
+                              visualDensity: VisualDensity.compact,
+                              label: Text(
+                                l10n.openWithSourceSpaceBadge(
+                                  widget.spaceNames[
+                                          widget.summary.sourceSpaceHex!] ??
+                                      formatShortHex(
+                                        widget.summary.sourceSpaceHex!,
+                                        head: 6,
+                                        tail: 6,
+                                      ),
+                                ),
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
                   ],
                 ),
+                if (!widget.summary.builtIn &&
+                    !widget.allowBuiltInFallback) ...[
+                  const SizedBox(height: 16),
+                  Text(
+                    l10n.packageAvailabilityLabel,
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  SegmentedButton<PackageAvailabilityDto>(
+                    key: const ValueKey('pkg_availability_selector'),
+                    showSelectedIcon: false,
+                    segments: [
+                      ButtonSegment<PackageAvailabilityDto>(
+                        value: PackageAvailabilityDto.spaceScoped,
+                        label: Text(l10n.packageAvailabilitySpaceScoped),
+                      ),
+                      ButtonSegment<PackageAvailabilityDto>(
+                        value: PackageAvailabilityDto.global,
+                        label: Text(l10n.packageAvailabilityGlobal),
+                      ),
+                    ],
+                    selected: {_availability},
+                    onSelectionChanged: (s) =>
+                        setState(() => _availability = s.first),
+                  ),
+                ],
                 if (widget.summary.requestedMounts.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   Text(
@@ -511,6 +578,7 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                           PackageApprovalResult(
                             mounts: grantedMounts,
                             capabilities: grantedCaps,
+                            availability: _availability,
                           ),
                         );
                       },

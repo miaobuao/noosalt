@@ -96,10 +96,13 @@ impl<R: Repository> ResourceSession<R> {
                     entropy,
                 )?;
                 if prepared.distribution().is_external() {
+                    let Some(tree) = prepared.shards() else {
+                        return Err(RuleError::RecipientsMismatch.into());
+                    };
                     extra_writes.extend(crate::key_shards::prepare_tree_writes(
                         store,
                         prepared.distribution().id(),
-                        prepared.shards(),
+                        tree,
                         entropy,
                     )?);
                 }

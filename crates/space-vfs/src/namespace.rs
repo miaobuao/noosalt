@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -208,6 +209,8 @@ impl Namespace {
                 readonly: !writable,
                 resource_hex: None,
                 entry_hex: None,
+                write_policy: None,
+                creator_user_hex: None,
             })
             .collect())
     }
@@ -222,6 +225,8 @@ impl Namespace {
                 version_hex: None,
                 resource_hex: None,
                 entry_hex: None,
+                write_policy: None,
+                creator_user_hex: None,
             }),
             ResolvedTarget::Mounted {
                 rel_path,
@@ -347,6 +352,49 @@ impl Namespace {
                     return Err(VfsError::ReadOnly);
                 }
                 backend.mkdir(&rel_path).await
+            }
+        }
+    }
+
+    pub async fn mkdir_with_policy(
+        &self,
+        path: &VfsPath,
+        policy: VfsWritePolicy,
+    ) -> Result<(), VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend.mkdir_with_policy(&rel_path, policy).await
+            }
+        }
+    }
+
+    pub async fn write_with_policy(
+        &self,
+        path: &VfsPath,
+        data: &[u8],
+        policy: VfsWritePolicy,
+    ) -> Result<Option<String>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend.write_with_policy(&rel_path, data, policy).await
             }
         }
     }

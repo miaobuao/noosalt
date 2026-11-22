@@ -154,7 +154,7 @@ async fn sync_domain_with_peer_inner<
                     && session
                         .kernel()?
                         .authority(domain)?
-                        .can_read(caller.subject().user)
+                        .can_read_content(caller.subject().user)
                         .is_ok()
                     && let Ok(deferred) = work.defer_seal()
                 {
@@ -165,7 +165,7 @@ async fn sync_domain_with_peer_inner<
                     && session
                         .kernel()?
                         .authority(domain)?
-                        .can_read(caller.subject().user)
+                        .can_read_content(caller.subject().user)
                         .is_ok()
                     && let Ok(deferred) = work.defer_seal()
                 {
@@ -234,7 +234,7 @@ async fn sync_domain_with_peer_inner<
         let caller = host.caller()?;
         let kernel = host.host().session()?.kernel()?;
         let auth = kernel.authority(domain)?;
-        let can_read = auth.can_read(caller.subject().user).is_ok();
+        let can_read = auth.can_read_content(caller.subject().user).is_ok();
         let snap = Some((auth.qualified_control().ok(), auth.generation()));
         let from_kernel = kernel
             .space_root(caller, domain)
@@ -391,7 +391,7 @@ pub(super) async fn sync_domain_resources_only<
         let kernel = host.host().session()?.kernel()?;
         let can_read = kernel
             .authority(domain)
-            .and_then(|auth| auth.can_read(caller.subject().user))
+            .and_then(|auth| auth.can_read_content(caller.subject().user))
             .is_ok();
         let from_kernel = kernel
             .space_root(caller, domain)

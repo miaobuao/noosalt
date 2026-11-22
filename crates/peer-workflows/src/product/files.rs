@@ -6,7 +6,8 @@ use protocol_crypto::{DomainIndexKey, EntropySource};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
     AccessDomainId, CanonicalSet, EntryId, EntryName, FactId, FileImportId, FileVersionId,
-    IntentNonce, OperationId, ProtocolProfileId, ResourceId, ResourceRef, UserId,
+    IntentNonce, OperationId, ProtocolProfileId, ResourceId, ResourceRef, ResourceWritePolicy,
+    UserId,
 };
 use replica_kernel::authority::Role;
 use replica_kernel::files::{FileContentRef, ResourceMetadata};
@@ -156,6 +157,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         target: result.status.target,
                         profile,
                         content,
+                        write_policy: ResourceWritePolicy::DomainEditors,
                     }
                 }
                 (
@@ -204,11 +206,39 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<(FileSaveReceipt, EntryId, FactId), ProductError> {
+        self.create_mounted_file_with_policy(
+            import,
+            mount_operation,
+            parent,
+            name,
+            target,
+            profile,
+            None,
+            bytes,
+            entropy,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn create_mounted_file_with_policy(
+        &mut self,
+        import: FileImportId,
+        mount_operation: OperationId,
+        parent: ResourceRef,
+        name: EntryName,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        write_policy: Option<ResourceWritePolicy>,
+        bytes: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<(FileSaveReceipt, EntryId, FactId), ProductError> {
         if target.domain != parent.domain || target == parent {
             return Err(ProductError::InvalidInput);
         }
         self.with_services(|session, objects, caller, files, directories| {
-            super::directories::validate_writable_parent_directory(session, caller, parent)?;
+            let parent_policy =
+                super::directories::validate_writable_parent_directory(session, caller, parent)?;
+            let child_policy = write_policy.unwrap_or(parent_policy);
             let receipt = write_whole_file_in_services(
                 session,
                 objects,
@@ -218,10 +248,14 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 target,
                 Some(profile),
                 None,
+                Some(child_policy),
                 bytes,
                 entropy,
             )?;
-            let mount_status = directories.execute_with_stored_keys(
+            let mount_grant = session
+                .resolve_needed_write_grant(caller, parent)?
+                .map(Box::new);
+            let mount_status = directories.execute_with_stored_keys_with_grant(
                 session,
                 caller,
                 mount_operation,
@@ -230,6 +264,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     name,
                     target,
                 },
+                mount_grant,
                 entropy,
             )?;
             let entry = mount_status
@@ -250,7 +285,34 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
-        self.write_whole_file(import, target, Some(profile), None, bytes, entropy)
+        self.create_file_with_policy(
+            import,
+            target,
+            profile,
+            ResourceWritePolicy::DomainEditors,
+            bytes,
+            entropy,
+        )
+    }
+
+    pub fn create_file_with_policy(
+        &mut self,
+        import: FileImportId,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        write_policy: ResourceWritePolicy,
+        bytes: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<FileSaveReceipt, ProductError> {
+        self.write_whole_file(
+            import,
+            target,
+            Some(profile),
+            None,
+            Some(write_policy),
+            bytes,
+            entropy,
+        )
     }
 
     pub fn save_file(
@@ -261,7 +323,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
-        self.write_whole_file(import, target, None, Some(base), bytes, entropy)
+        self.write_whole_file(import, target, None, Some(base), None, bytes, entropy)
     }
 
     pub fn merge_file(
@@ -313,18 +375,30 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn write_whole_file(
         &mut self,
         import: FileImportId,
         target: ResourceRef,
         profile: Option<ProtocolProfileId>,
         base: Option<FileVersionId>,
+        create_policy: Option<ResourceWritePolicy>,
         bytes: &[u8],
         entropy: &mut impl EntropySource,
     ) -> Result<FileSaveReceipt, ProductError> {
         self.with_services(|session, objects, caller, files, _| {
             write_whole_file_in_services(
-                session, objects, caller, files, import, target, profile, base, bytes, entropy,
+                session,
+                objects,
+                caller,
+                files,
+                import,
+                target,
+                profile,
+                base,
+                create_policy,
+                bytes,
+                entropy,
             )
         })
     }
@@ -375,8 +449,18 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                     }
                 }
             }
-            let submission =
-                files.submit_file_edit(session, objects, caller, &work, assembly, entropy)?;
+            let write_grant = session
+                .resolve_needed_write_grant(caller, target)?
+                .map(Box::new);
+            let submission = files.submit_file_edit_with_grant(
+                session,
+                objects,
+                caller,
+                &work,
+                assembly,
+                write_grant,
+                entropy,
+            )?;
             finish_file_intent_status(
                 session,
                 objects,
@@ -748,7 +832,14 @@ fn share_file_isolated_inner<R: Repository>(
     };
 
     // Step A: create new isolated domain at phase 0 if not yet created.
-    ensure_domain_created(session, caller, new_domain, state.domain_nonce, entropy)?;
+    ensure_domain_created(
+        session,
+        caller,
+        new_domain,
+        protocol_types::DomainVisibility::PrivateEncrypted,
+        state.domain_nonce,
+        entropy,
+    )?;
 
     // Step B: add non-owner recipients while the domain still awaits its phase-1
     // key distribution so phase 1 excludes source history and reaches all recipients.
@@ -791,6 +882,7 @@ fn share_file_isolated_inner<R: Repository>(
         caller,
         new_domain,
         profile,
+        protocol_types::DomainVisibility::PrivateEncrypted,
         state.domain_nonce,
         state.rotate_nonce,
         OperationId::for_workflow_step(operation, 0),
@@ -833,6 +925,7 @@ fn share_file_isolated_inner<R: Repository>(
                     target: new_target,
                     profile,
                     content: FileContentRef::new(Arc::new(result.root))?,
+                    write_policy: ResourceWritePolicy::DomainEditors,
                 };
                 let receipt = commit_file_intent(
                     session, objects, caller, files, file_op_id, intent, entropy,
@@ -859,7 +952,10 @@ fn share_file_isolated_inner<R: Repository>(
         if let Some(entry) = state.mounted_entry {
             Some(entry)
         } else {
-            let status = directories.execute_with_stored_keys(
+            let mount_grant = session
+                .resolve_needed_write_grant(caller, dir)?
+                .map(Box::new);
+            let status = directories.execute_with_stored_keys_with_grant(
                 session,
                 caller,
                 OperationId::for_workflow_step(operation, 1),
@@ -868,6 +964,7 @@ fn share_file_isolated_inner<R: Repository>(
                     name,
                     target: new_target,
                 },
+                mount_grant,
                 entropy,
             )?;
             let mounted = (
@@ -1128,6 +1225,7 @@ fn write_whole_file_in_services<R: Repository>(
     target: ResourceRef,
     profile: Option<ProtocolProfileId>,
     base: Option<FileVersionId>,
+    create_policy: Option<ResourceWritePolicy>,
     bytes: &[u8],
     entropy: &mut impl EntropySource,
 ) -> Result<FileSaveReceipt, ProductError> {
@@ -1153,6 +1251,7 @@ fn write_whole_file_in_services<R: Repository>(
             target,
             profile,
             content,
+            write_policy: create_policy.unwrap_or(ResourceWritePolicy::DomainEditors),
         },
         (None, Some(base)) => FileWriteIntent::Save {
             target,
@@ -1182,7 +1281,11 @@ fn commit_file_intent<R: Repository>(
     entropy: &mut impl EntropySource,
 ) -> Result<FileSaveReceipt, ProductError> {
     let target = intent.target();
-    let status = files.submit(session, caller, operation, intent, entropy)?;
+    let write_grant = session
+        .resolve_needed_write_grant(caller, target)?
+        .map(Box::new);
+    let status =
+        files.submit_with_grant(session, caller, operation, intent, write_grant, entropy)?;
     finish_file_intent_status(session, objects, caller, files, status, target, entropy)
 }
 

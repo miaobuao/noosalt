@@ -36,9 +36,10 @@ fn build_space_info_base(
         root_resource_hex: hex::encode(s.root_directory.as_bytes()),
         name,
         owner_hex: hex::encode(s.owner.as_bytes()),
-        role: map_role(s.role),
+        role: map_role(s.role.unwrap_or(Role::Viewer)),
         member_count: s.member_count as u64,
         crypto_ready: s.crypto_ready,
+        is_personal: s.is_personal,
         icon_data_url,
     }
 }
@@ -60,6 +61,7 @@ pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
             };
             out.push(build_space_info_base(s, icon_data_url));
         }
+        out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
         Ok(out)
     })
     .await
@@ -75,9 +77,10 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
         let s = handle
             .create_space(op, space, entry_name)
             .map_err(|e| ClientError::from_runtime("create space", &e))?;
-        flush_if_web_for_handle(&dir, &handle).await?;
         let mut info = build_space_info_base(s, None);
         info.name = name;
+        let _ = space_apps::record_space_bookmark(&handle, space, &info.name, 0).await;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(info)
     })
     .await
@@ -96,7 +99,7 @@ async fn require_space_icon_maintainer(
         .into_iter()
         .find(|s| s.space == space)
         .ok_or_else(|| ClientError::not_found(format!("unknown space '{space_hex}'")))?;
-    if !matches!(summary.role, Role::Owner | Role::Manager { .. }) {
+    if !matches!(summary.role, Some(Role::Owner | Role::Manager { .. })) {
         return Err(ClientError::new(
             ClientErrorCode::PermissionDenied,
             "only space owners and managers can change the space icon",

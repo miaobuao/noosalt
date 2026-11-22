@@ -328,6 +328,13 @@ impl<'a> Decoder<'a> {
         self.remaining.len()
     }
 
+    pub fn peek_byte(&self) -> Result<u8, DecodeError> {
+        self.remaining
+            .first()
+            .copied()
+            .ok_or(DecodeError::Truncated)
+    }
+
     pub fn finish(self) -> Result<(), DecodeError> {
         if self.remaining.is_empty() {
             Ok(())

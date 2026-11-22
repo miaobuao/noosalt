@@ -15,6 +15,8 @@ mod key_shard;
 pub use key_shard::ReplicaKeyShardRequest;
 mod metadata;
 pub use metadata::{ReplicaMetadataRequest, ReplicaMetadataResponse};
+mod public_read;
+pub use public_read::{PublicReadAnchorV1, PublicReadRequest};
 mod scope;
 pub use scope::{
     ReplicaBodyScope, ReplicaCustodyScope, ReplicaMetadataScope, ReplicaResourceSealScope,

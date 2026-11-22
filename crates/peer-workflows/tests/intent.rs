@@ -35,6 +35,7 @@ fn intents() -> [FileWriteIntent; 3] {
         FileWriteIntent::Create {
             target,
             profile: ProtocolProfileId::from_bytes([3; 32]),
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content: content.clone(),
         },
         FileWriteIntent::Save {
@@ -56,7 +57,7 @@ fn file_intents_have_frozen_bytes_and_distinct_request_digests() {
     for (request, (vector, digest)) in requests.iter().zip([
         (
             include_str!("vectors/create_file_intent.v1.hex"),
-            "467db47fafab1f9694a460a177e41c247f72a08e1ab4013df5db4611f56722b5",
+            "09dc8bfcb46404b81b7d60ec5d91b801332450c0bd2b49b3415e339d7eaf09a2",
         ),
         (
             include_str!("vectors/save_file_intent.v1.hex"),
@@ -113,7 +114,7 @@ fn intent_decoding_rejects_truncation_unknown_versions_shapes_and_noncanonical_i
             FileWriteIntent::from_canonical_bytes(&trailing),
             Err(DecodeError::TrailingData)
         );
-        for (offset, value) in [(0, 0x86), (1, 2), (2, 4)] {
+        for (offset, value) in [(0, 0x87), (1, 2), (2, 4)] {
             let mut invalid = bytes.clone();
             invalid[offset] = value;
             assert_eq!(

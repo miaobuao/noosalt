@@ -110,6 +110,11 @@ class _BrowserWebShellService implements WebShellService {
         'kind': _vfsKindWire(st.kind),
         'size': st.size.toInt(),
         'readonly': st.readonly,
+        'versionHex': st.versionHex,
+        'resourceHex': st.resourceHex,
+        'entryHex': st.entryHex,
+        'writePolicy': vfsWritePolicyWire(st.writePolicy),
+        'creatorUserHex': st.creatorUserHex,
       }.jsify();
     })).toJS;
 
@@ -122,6 +127,10 @@ class _BrowserWebShellService implements WebShellService {
               'kind': _vfsKindWire(e.kind),
               'size': e.size.toInt(),
               'readonly': e.readonly,
+              'resourceHex': e.resourceHex,
+              'entryHex': e.entryHex,
+              'writePolicy': vfsWritePolicyWire(e.writePolicy),
+              'creatorUserHex': e.creatorUserHex,
             },
           )
           .toList()
@@ -143,6 +152,26 @@ class _BrowserWebShellService implements WebShellService {
       await bridge.mkdir(path);
       return null;
     })).toJS;
+
+    obj['mkdirWithPolicy'] = ((String path, String policyRaw) => _asyncJsPromise(
+      () async {
+        await bridge.mkdirWithPolicy(path, parseVfsWritePolicy(policyRaw));
+        return null;
+      },
+    )).toJS;
+
+    obj['writeWithPolicy'] =
+        ((String path, JSAny? data, String policyRaw) => _asyncJsPromise(
+          () async {
+            final bytes = _toUint8List(data);
+            await bridge.writeWithPolicy(
+              path,
+              bytes,
+              parseVfsWritePolicy(policyRaw),
+            );
+            return null;
+          },
+        )).toJS;
 
     obj['remove'] = ((String path) => _asyncJsPromise(() async {
       await bridge.remove(path);

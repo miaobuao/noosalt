@@ -74,6 +74,9 @@ fn retain(
     content: FileContentRef,
 ) -> OpenedResourceFact {
     let kernel = session.kernel().unwrap();
+    let write_policy = parents
+        .is_empty()
+        .then_some(protocol_types::ResourceWritePolicy::DomainEditors);
     let fact = seal_fact(
         kernel,
         author,
@@ -87,7 +90,9 @@ fn retain(
             metadata: ResourceMetadata::File(FileVersion {
                 content,
                 adopted_from: None,
+                write_policy,
             }),
+            write_grant: None,
         },
     );
     session

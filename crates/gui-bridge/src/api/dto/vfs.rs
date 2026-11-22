@@ -38,6 +38,71 @@ impl From<model::VfsNodeKind> for VfsNodeKindDto {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsWritePolicyKindDto {
+    ManagersOnly,
+    AuthorOnly,
+    DomainEditors,
+    Group,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VfsWritePolicyDto {
+    pub kind: VfsWritePolicyKindDto,
+    pub group_id: Option<String>,
+}
+
+impl From<model::VfsWritePolicy> for VfsWritePolicyDto {
+    fn from(v: model::VfsWritePolicy) -> Self {
+        match v {
+            model::VfsWritePolicy::ManagersOnly => Self {
+                kind: VfsWritePolicyKindDto::ManagersOnly,
+                group_id: None,
+            },
+            model::VfsWritePolicy::AuthorOnly => Self {
+                kind: VfsWritePolicyKindDto::AuthorOnly,
+                group_id: None,
+            },
+            model::VfsWritePolicy::DomainEditors => Self {
+                kind: VfsWritePolicyKindDto::DomainEditors,
+                group_id: None,
+            },
+            model::VfsWritePolicy::Group(group) => Self {
+                kind: VfsWritePolicyKindDto::Group,
+                group_id: Some(model::VfsWritePolicy::format_group_hex(&group)),
+            },
+        }
+    }
+}
+
+impl TryFrom<VfsWritePolicyDto> for model::VfsWritePolicy {
+    type Error = crate::api::dto::ClientErrorDto;
+
+    fn try_from(v: VfsWritePolicyDto) -> Result<Self, Self::Error> {
+        let invalid = |message: &str| crate::api::dto::ClientErrorDto {
+            code: crate::api::dto::ClientErrorCodeDto::InvalidInput,
+            message: message.to_owned(),
+        };
+        match (v.kind, v.group_id) {
+            (VfsWritePolicyKindDto::ManagersOnly, None) => Ok(Self::ManagersOnly),
+            (VfsWritePolicyKindDto::AuthorOnly, None) => Ok(Self::AuthorOnly),
+            (VfsWritePolicyKindDto::DomainEditors, None) => Ok(Self::DomainEditors),
+            (
+                VfsWritePolicyKindDto::ManagersOnly
+                | VfsWritePolicyKindDto::AuthorOnly
+                | VfsWritePolicyKindDto::DomainEditors,
+                Some(_),
+            ) => Err(invalid("group_id is only valid for Group write policy")),
+            (VfsWritePolicyKindDto::Group, None) => {
+                Err(invalid("group_id is required for Group write policy"))
+            }
+            (VfsWritePolicyKindDto::Group, Some(group_id)) => Self::parse_group_hex(&group_id)
+                .map(Self::Group)
+                .ok_or_else(|| invalid("group_id must be 64 valid hex characters")),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VfsStatDto {
     pub path: String,
@@ -47,6 +112,8 @@ pub struct VfsStatDto {
     pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    pub write_policy: Option<VfsWritePolicyDto>,
+    pub creator_user_hex: Option<String>,
 }
 
 impl From<model::VfsStatInfo> for VfsStatDto {
@@ -59,6 +126,8 @@ impl From<model::VfsStatInfo> for VfsStatDto {
             version_hex: v.version_hex,
             resource_hex: v.resource_hex,
             entry_hex: v.entry_hex,
+            write_policy: v.write_policy.map(Into::into),
+            creator_user_hex: v.creator_user_hex,
         }
     }
 }
@@ -71,6 +140,8 @@ pub struct VfsDirEntryDto {
     pub readonly: bool,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    pub write_policy: Option<VfsWritePolicyDto>,
+    pub creator_user_hex: Option<String>,
 }
 
 impl From<model::VfsDirEntryInfo> for VfsDirEntryDto {
@@ -82,6 +153,8 @@ impl From<model::VfsDirEntryInfo> for VfsDirEntryDto {
             readonly: v.readonly,
             resource_hex: v.resource_hex,
             entry_hex: v.entry_hex,
+            write_policy: v.write_policy.map(Into::into),
+            creator_user_hex: v.creator_user_hex,
         }
     }
 }

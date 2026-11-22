@@ -762,17 +762,20 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await filesFrame.locator("#entries").getByRole("button", { name: "scratch.txt", exact: true }).waitFor({ timeout: 15000 });
 
     // 5. Dogfood multi-file custom app creation inside /space/apps/org.example.custom-editor via Files + Text Editor.
-    const createSubdir = async (dirName) => {
+    const createSubdir = async (dirName, writePolicy) => {
       await filesFrame.locator("#newFolderBtn").click();
       const dirInput = filesFrame.locator('.ns-modal input[type="text"]');
       await dirInput.waitFor({ timeout: 15000 });
       await dirInput.fill(dirName);
+      if (writePolicy) {
+        await filesFrame.locator("#folderWritePolicySelect").selectOption(writePolicy);
+      }
       await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
       const dirBtn = filesFrame.locator("#entries").getByRole("button", { name: dirName, exact: true }).first();
       await dirBtn.waitFor({ timeout: 15000 });
       await dirBtn.click();
     };
-    await createSubdir("apps");
+    await createSubdir("apps", "managers_only");
     await createSubdir("org.example.custom-editor");
 
     const createAndSaveFileInCwd = async (name, bodyText) => {

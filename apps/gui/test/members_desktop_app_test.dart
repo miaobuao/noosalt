@@ -124,6 +124,7 @@ class _RecordingClientGateway implements ClientGateway {
     role: MemberRoleDto.owner,
     memberCount: BigInt.two,
     cryptoReady: true,
+    isPersonal: false,
   );
 
   @override
@@ -336,6 +337,7 @@ class _RecordingClientGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt desktopPid,
     required String appId,
+    String? sourceSpaceHex,
   }) async {
     final pid = _nextPid;
     _nextPid += BigInt.one;

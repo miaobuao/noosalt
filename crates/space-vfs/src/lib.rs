@@ -9,7 +9,7 @@ pub mod path;
 
 pub use backend::{
     ScopedFuture, VfsBackend, VfsCapability, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
-    VfsNodeKind, VfsReadChunk, VfsStat,
+    VfsNodeKind, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
 pub use backends::{DevBackend, MemoryBackend, StaticTreeBackend};
 pub use layers::{ReadOnlyBackend, SingleFileBackend, SubtreeBackend};

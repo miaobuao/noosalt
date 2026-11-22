@@ -28,6 +28,84 @@ impl WireValue for ResourceKind {
     }
 }
 
+/// Visibility model anchored immutably at `AccessDomain` genesis.
+/// Only governs read key distribution; resource writes always require an
+/// authenticated signer authorized by domain control and write policy.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum DomainVisibility {
+    /// Members-only read secrecy via encrypted phase/index key envelopes (default).
+    #[default]
+    PrivateEncrypted,
+    /// Encrypted envelopes with publicly disclosed key material for non-member reads.
+    PublicRead,
+}
+
+impl WireValue for DomainVisibility {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.unsigned(match self {
+            Self::PrivateEncrypted => 0,
+            Self::PublicRead => 1,
+        });
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match decoder.unsigned()? {
+            0 => Ok(Self::PrivateEncrypted),
+            1 => Ok(Self::PublicRead),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
+/// Cryptographic write policy anchored immutably at resource genesis.
+/// Governs write authorization within an `AccessDomain`; read secrecy
+/// remains strictly bounded by `AccessDomain`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum ResourceWritePolicy {
+    /// Only domain `Owner` or `Manager` may create or modify this resource.
+    ManagersOnly,
+    /// Files: only genesis creator or `Owner`/`Manager` may write new versions.
+    /// Directories: any `Editor`+ may `Create` entries, but only an entry's
+    /// creator or `Owner`/`Manager` may `Rename` or `Remove` that entry.
+    AuthorOnly,
+    /// Any `Editor`+ in the domain may write (default).
+    #[default]
+    DomainEditors,
+    /// Only active members of `GroupId` (or `Owner`/`Manager`) may write.
+    Group(crate::GroupId),
+}
+
+impl WireValue for ResourceWritePolicy {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::ManagersOnly => encoder.unsigned(0),
+            Self::AuthorOnly => encoder.unsigned(1),
+            Self::DomainEditors => encoder.unsigned(2),
+            Self::Group(group) => {
+                encoder.array(2);
+                encoder.unsigned(3);
+                group.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        if decoder.peek_byte()? >> 5 == 4 {
+            decoder.array(2)?;
+            if decoder.unsigned()? != 3 {
+                return Err(DecodeError::UnsupportedProfile);
+            }
+            return Ok(Self::Group(crate::GroupId::decode(decoder)?));
+        }
+        match decoder.unsigned()? {
+            0 => Ok(Self::ManagersOnly),
+            1 => Ok(Self::AuthorOnly),
+            2 => Ok(Self::DomainEditors),
+            _ => Err(DecodeError::UnsupportedProfile),
+        }
+    }
+}
+
 /// A location-independent reference, never evidence of access to its target.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResourceRef {

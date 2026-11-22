@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use client_core::host;
 use client_core::{
-    BindingMatchKindInfo, BindingScopeKind, ClientErrorCode, DirectoryEntryInfo, EntryKind,
-    FileContent, LockState, MemberRole, OpenDecisionKind, PackageInstallStatusKind,
-    ShellPtyStatusKind, SpaceInfo, TargetKindInfo,
+    AppMountSpec, BindingMatchKindInfo, BindingScopeKind, ClientErrorCode, DirectoryEntryInfo,
+    EntryKind, FileContent, LockState, MemberRole, OpenDecisionKind, PackageAvailabilityKind,
+    PackageInstallStatusKind, ShellPtyStatusKind, SpaceInfo, TargetKindInfo, VfsWritePolicy,
 };
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -824,19 +824,20 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             .expect("list installed");
         assert_eq!(installed_init.len(), 6);
 
-        let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned())
+        let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned(), None)
             .await
             .expect("spawn files");
         assert_eq!(files.ppid, Some(desk.pid));
-        let store = host::proc_spawn_app(node, desk.pid, "com.noosalt.app-store".to_owned())
-            .await
-            .expect("spawn app-store");
+        let store =
+            host::proc_spawn_app(node, desk.pid, "com.noosalt.app-store".to_owned(), None)
+                .await
+                .expect("spawn app-store");
         let denied_pkg = host::pkg_list_installed(node, files.pid)
             .await
             .unwrap_err();
         assert_eq!(denied_pkg.code, ClientErrorCode::PermissionDenied);
 
-        host::vfs_mkdir(node, files.pid, "/space/docs".to_owned())
+        host::vfs_mkdir(node, files.pid, "/space/docs".to_owned(), None)
             .await
             .expect("mkdir docs");
         host::vfs_write(
@@ -855,12 +856,22 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         )
         .await
         .expect("write secret");
-        host::vfs_mkdir(node, files.pid, "/space/apps".to_owned())
-            .await
-            .expect("mkdir apps");
-        host::vfs_mkdir(node, files.pid, "/space/apps/u.test.custom-editor".to_owned())
-            .await
-            .expect("mkdir custom-editor");
+        host::vfs_mkdir(
+            node,
+            files.pid,
+            "/space/apps".to_owned(),
+            Some(VfsWritePolicy::ManagersOnly),
+        )
+        .await
+        .expect("mkdir apps");
+        host::vfs_mkdir(
+            node,
+            files.pid,
+            "/space/apps/u.test.custom-editor".to_owned(),
+            None,
+        )
+        .await
+        .expect("mkdir custom-editor");
         host::vfs_write(
             node,
             files.pid,
@@ -880,7 +891,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
 
         // Uninstalled Space package is NotInstalled in catalog and cannot hijack sys.open.
         let cat_before =
-            host::pkg_inspect_catalog(node, store.pid, "u.test.custom-editor".to_owned())
+            host::pkg_inspect_catalog(node, store.pid, None, "u.test.custom-editor".to_owned())
                 .await
                 .expect("inspect catalog");
         assert_eq!(
@@ -907,9 +918,11 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let impersonation_err = host::pkg_install_or_update(
             node,
             store.pid,
+            None,
             "com.noosalt.members".to_owned(),
             vec![],
             vec![],
+            PackageAvailabilityKind::SpaceScoped,
             41_000,
         )
         .await
@@ -920,9 +933,11 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let inst = host::pkg_install_or_update(
             node,
             store.pid,
+            None,
             "u.test.custom-editor".to_owned(),
             vec![],
             vec![],
+            PackageAvailabilityKind::SpaceScoped,
             42_000,
         )
         .await
@@ -939,7 +954,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .await
         .expect("tamper source");
         let after_tamper =
-            host::pkg_inspect_catalog(node, store.pid, "u.test.custom-editor".to_owned())
+            host::pkg_inspect_catalog(node, store.pid, None, "u.test.custom-editor".to_owned())
                 .await
                 .expect("inspect after tamper");
         assert_eq!(
@@ -967,6 +982,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
             "/space/docs/readme.md".to_owned(),
             "edit".to_owned(),
             "u.test.custom-editor".to_owned(),
+            None,
             Some(BindingScopeKind::Space),
             Some(BindingMatchKindInfo::Extension),
         )
@@ -1054,9 +1070,10 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         assert_eq!(cas_conflict.code, ClientErrorCode::Conflict);
 
         // Save As from blank text-editor writes file and grants single-file handle.
-        let blank_ed = host::proc_spawn_app(node, desk.pid, "com.noosalt.text-editor".to_owned())
-            .await
-            .expect("spawn blank editor");
+        let blank_ed =
+            host::proc_spawn_app(node, desk.pid, "com.noosalt.text-editor".to_owned(), None)
+                .await
+                .expect("spawn blank editor");
         let saved_target = host::sys_commit_save_as(
             node,
             blank_ed.pid,
@@ -1127,7 +1144,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         );
 
         // Real bashkit shell + interactive PTY via com.noosalt.terminal.
-        let term = host::proc_spawn_app(node, desk.pid, "com.noosalt.terminal".to_owned())
+        let term = host::proc_spawn_app(node, desk.pid, "com.noosalt.terminal".to_owned(), None)
             .await
             .expect("spawn terminal");
         let sh_out = host::shell_exec(
@@ -1187,9 +1204,10 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .unwrap_err();
         assert_eq!(denied_inv.code, ClientErrorCode::PermissionDenied);
 
-        let members_app = host::proc_spawn_app(node, desk.pid, "com.noosalt.members".to_owned())
-            .await
-            .expect("spawn members app");
+        let members_app =
+            host::proc_spawn_app(node, desk.pid, "com.noosalt.members".to_owned(), None)
+                .await
+                .expect("spawn members app");
         let members_listed = host::members_list(node, members_app.pid)
             .await
             .expect("members list via process");
@@ -1235,17 +1253,20 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .await
         .expect("spawn rescue desktop");
         assert!(rescue_desk.built_in);
-        let rescue_blocked =
-            host::proc_spawn_app(node, rescue_desk.pid, "u.test.custom-editor".to_owned())
-                .await
-                .unwrap_err();
+        let rescue_blocked = host::proc_spawn_app(
+            node,
+            rescue_desk.pid,
+            "u.test.custom-editor".to_owned(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(rescue_blocked.code, ClientErrorCode::PermissionDenied);
 
         // Uninstall kills custom-editor process and clears Space bindings; lock invalidates all.
-        let uninst =
-            host::pkg_uninstall(node, store.pid, "u.test.custom-editor".to_owned())
-                .await
-                .expect("uninstall");
+        let uninst = host::pkg_uninstall(node, store.pid, None, "u.test.custom-editor".to_owned())
+            .await
+            .expect("uninstall");
         assert!(uninst.removed);
         assert!(uninst.killed_pids.contains(&launched.pid));
         assert!(
@@ -1554,5 +1575,997 @@ fn cold_recovery_handover_and_retire_e2e() {
 
         host::close_node(alice1).await.expect("close alice1");
         host::close_node(alice2).await.expect("close alice2");
+    });
+}
+
+#[test]
+fn vfs_write_policy_e2e_enforcement() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build test tokio runtime");
+
+    rt.block_on(async {
+        let root = TempDirGuard::new("vfs-write-policy");
+        let a_dir = root.0.join("alice");
+        let b_dir = root.0.join("bob");
+        let a_key = a_dir.join("store.key").to_string_lossy().into_owned();
+        let b_key = b_dir.join("store.key").to_string_lossy().into_owned();
+
+        let a_init = host::init_node(
+            a_dir.to_string_lossy().into_owned(),
+            Some(a_key.clone()),
+            Some(root.0.join("alice.card").to_string_lossy().into_owned()),
+            None,
+        )
+        .await
+        .expect("init alice");
+        let b_init = host::init_node(
+            b_dir.to_string_lossy().into_owned(),
+            Some(b_key.clone()),
+            Some(root.0.join("bob.card").to_string_lossy().into_owned()),
+            None,
+        )
+        .await
+        .expect("init bob");
+
+        let alice = host::open_node(
+            a_dir.to_string_lossy().into_owned(),
+            Some(a_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open alice");
+        let bob = host::open_node(
+            b_dir.to_string_lossy().into_owned(),
+            Some(b_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open bob");
+
+        let space = host::create_space(alice, "Policy E2E".to_owned())
+            .await
+            .expect("create space");
+        let a_desk = host::proc_spawn_desktop(
+            alice,
+            space.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn alice desktop");
+        let a_files = host::proc_spawn_app(alice, a_desk.pid, "com.noosalt.files".to_owned(), None)
+            .await
+            .expect("spawn alice files");
+
+        host::vfs_mkdir(
+            alice,
+            a_files.pid,
+            "/space/apps".to_owned(),
+            Some(VfsWritePolicy::ManagersOnly),
+        )
+        .await
+        .expect("mkdir /space/apps ManagersOnly");
+        host::vfs_mkdir(alice, a_files.pid, "/space/apps/u.test.ed".to_owned(), None)
+            .await
+            .expect("mkdir app inheriting ManagersOnly");
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.ed/index.html".to_owned(),
+            b"<h1>V1</h1>".to_vec(),
+        )
+        .await
+        .expect("write app index");
+        host::vfs_write_with_policy(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.ed/extra.txt".to_owned(),
+            b"ok".to_vec(),
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .expect("write_with_policy ManagersOnly");
+
+        host::vfs_mkdir(
+            alice,
+            a_files.pid,
+            "/space/author_dir".to_owned(),
+            Some(VfsWritePolicy::AuthorOnly),
+        )
+        .await
+        .expect("mkdir /space/author_dir AuthorOnly");
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/author_dir/alice.txt".to_owned(),
+            b"alice only".to_vec(),
+        )
+        .await
+        .expect("write alice author_only note");
+
+        let app_idx_stat = host::vfs_stat(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.ed/index.html".to_owned(),
+        )
+        .await
+        .expect("stat app index");
+        assert_eq!(
+            app_idx_stat.write_policy,
+            Some(VfsWritePolicy::ManagersOnly)
+        );
+        assert_eq!(
+            app_idx_stat.creator_user_hex.as_deref(),
+            Some(a_init.user_hex.as_str())
+        );
+
+        let alice_note_stat =
+            host::vfs_stat(alice, a_files.pid, "/space/author_dir/alice.txt".to_owned())
+                .await
+                .expect("stat alice note");
+        assert_eq!(
+            alice_note_stat.write_policy,
+            Some(VfsWritePolicy::AuthorOnly)
+        );
+        assert_eq!(
+            alice_note_stat.creator_user_hex.as_deref(),
+            Some(a_init.user_hex.as_str())
+        );
+
+        let mismatch_err = host::vfs_write_with_policy(
+            alice,
+            a_files.pid,
+            "/space/author_dir/alice.txt".to_owned(),
+            b"mutated".to_vec(),
+            VfsWritePolicy::DomainEditors,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mismatch_err.code, ClientErrorCode::PermissionDenied);
+
+        let invite = host::create_space_invitation(
+            alice,
+            space.space_hex.clone(),
+            MemberRole::Editor,
+            Some(b_init.user_hex.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("invite bob as Editor");
+        host::claim_invitation(bob, invite.bundle_hex)
+            .await
+            .expect("bob claim");
+
+        let _ = poll_until(
+            Duration::from_secs(15),
+            || async {
+                let ready = host::list_spaces(bob)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .any(|s| s.space_hex == space.space_hex && s.crypto_ready);
+                if !ready {
+                    return None;
+                }
+                let root_entries = host::list_directory(bob, space.space_hex.clone(), Vec::new())
+                    .await
+                    .ok()?;
+                let apps_ok = root_entries.iter().any(|e| e.name == "apps");
+                let author_ok = root_entries.iter().any(|e| e.name == "author_dir");
+                if !(apps_ok && author_ok) {
+                    return None;
+                }
+                let app_files = host::list_directory(
+                    bob,
+                    space.space_hex.clone(),
+                    vec!["apps".to_owned(), "u.test.ed".to_owned()],
+                )
+                .await
+                .ok()?;
+                let auth_files = host::list_directory(
+                    bob,
+                    space.space_hex.clone(),
+                    vec!["author_dir".to_owned()],
+                )
+                .await
+                .ok()?;
+                if app_files.iter().any(|e| e.name == "index.html")
+                    && auth_files.iter().any(|e| e.name == "alice.txt")
+                {
+                    Some(())
+                } else {
+                    None
+                }
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice).await;
+                    let _ = host::trigger_sync(bob).await;
+                })
+            },
+        )
+        .await;
+
+        let b_desk =
+            host::proc_spawn_desktop(bob, space.space_hex.clone(), TargetKindInfo::SpaceGraphical)
+                .await
+                .expect("spawn bob desktop");
+        let b_files = host::proc_spawn_app(bob, b_desk.pid, "com.noosalt.files".to_owned(), None)
+            .await
+            .expect("spawn bob files");
+
+        // Editor cannot create subdirs under ManagersOnly /space/apps or tamper with app files.
+        let bob_mkdir_apps = host::vfs_mkdir(
+            bob,
+            b_files.pid,
+            "/space/apps/u.bob.hijack".to_owned(),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bob_mkdir_apps.code, ClientErrorCode::PermissionDenied);
+
+        let bob_tamper_app = host::vfs_write(
+            bob,
+            b_files.pid,
+            "/space/apps/u.test.ed/index.html".to_owned(),
+            b"<h1>Hacked</h1>".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bob_tamper_app.code, ClientErrorCode::PermissionDenied);
+
+        // Editor cannot overwrite Alice's AuthorOnly file.
+        let bob_tamper_note = host::vfs_write(
+            bob,
+            b_files.pid,
+            "/space/author_dir/alice.txt".to_owned(),
+            b"hijacked".to_vec(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bob_tamper_note.code, ClientErrorCode::PermissionDenied);
+
+        // Editor CAN create and update his own file inside AuthorOnly dir; Owner cannot overwrite it.
+        host::vfs_write(
+            bob,
+            b_files.pid,
+            "/space/author_dir/bob.txt".to_owned(),
+            b"bob note".to_vec(),
+        )
+        .await
+        .expect("bob create own author_only note");
+        let bob_stat = host::vfs_stat(bob, b_files.pid, "/space/author_dir/bob.txt".to_owned())
+            .await
+            .expect("stat bob note");
+        assert_eq!(bob_stat.write_policy, Some(VfsWritePolicy::AuthorOnly));
+        assert_eq!(
+            bob_stat.creator_user_hex.as_deref(),
+            Some(b_init.user_hex.as_str())
+        );
+
+        let bob_rm_alice =
+            host::vfs_remove(bob, b_files.pid, "/space/author_dir/alice.txt".to_owned())
+                .await
+                .unwrap_err();
+        assert_eq!(bob_rm_alice.code, ClientErrorCode::PermissionDenied);
+
+        let _ = poll_until(
+            Duration::from_secs(15),
+            || async {
+                let auth_files = host::list_directory(
+                    alice,
+                    space.space_hex.clone(),
+                    vec!["author_dir".to_owned()],
+                )
+                .await
+                .ok()?;
+                auth_files.iter().any(|e| e.name == "bob.txt").then_some(())
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice).await;
+                    let _ = host::trigger_sync(bob).await;
+                })
+            },
+        )
+        .await;
+
+        // Owner/Manager retain moderation authority over AuthorOnly entries while non-creator Editors cannot.
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/author_dir/bob.txt".to_owned(),
+            b"owner moderated".to_vec(),
+        )
+        .await
+        .expect("owner may moderate author_only file");
+
+        host::close_node(alice).await.expect("close alice");
+        host::close_node(bob).await.expect("close bob");
+    });
+}
+
+#[test]
+fn cross_space_viewer_install_open_and_isolation_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build test tokio runtime");
+
+    rt.block_on(async {
+        let root = TempDirGuard::new("cross-space-e2e");
+        let a_dir = root.0.join("alice");
+        let b_dir = root.0.join("bob");
+        let a_key = a_dir.join("store.key").to_string_lossy().into_owned();
+        let b_key = b_dir.join("store.key").to_string_lossy().into_owned();
+        let a_rec = root.0.join("alice-rec.card").to_string_lossy().into_owned();
+        let b_rec = root.0.join("bob-rec.card").to_string_lossy().into_owned();
+
+        host::init_node(
+            a_dir.to_string_lossy().into_owned(),
+            Some(a_key.clone()),
+            Some(a_rec),
+            None,
+        )
+        .await
+        .expect("init alice");
+        let alice = host::open_node(
+            a_dir.to_string_lossy().into_owned(),
+            Some(a_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open alice");
+
+        let a_spaces = host::list_spaces(alice).await.expect("list alice spaces");
+        assert_eq!(a_spaces.len(), 1);
+        assert!(a_spaces[0].is_personal);
+        assert_eq!(a_spaces[0].name, "Personal");
+
+        // Personal Space rejects external invitations.
+        let invite_personal_err = host::create_space_invitation(
+            alice,
+            a_spaces[0].space_hex.clone(),
+            MemberRole::Editor,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(invite_personal_err.code, ClientErrorCode::PermissionDenied);
+
+        let space_a = host::create_space(alice, "Tool Source".to_owned())
+            .await
+            .expect("create space A");
+
+        let a_desk = host::proc_spawn_desktop(
+            alice,
+            space_a.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn desktop A");
+        let a_files = host::proc_spawn_app(alice, a_desk.pid, "com.noosalt.files".to_owned(), None)
+            .await
+            .expect("spawn files A");
+
+        host::vfs_mkdir(alice, a_files.pid, "/space/secret_a".to_owned(), None)
+            .await
+            .expect("mkdir secret_a");
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/secret_a/token.txt".to_owned(),
+            b"secret-a-token".to_vec(),
+        )
+        .await
+        .expect("write secret A");
+
+        host::vfs_mkdir(
+            alice,
+            a_files.pid,
+            "/space/apps".to_owned(),
+            Some(VfsWritePolicy::ManagersOnly),
+        )
+        .await
+        .expect("mkdir /space/apps");
+        host::vfs_mkdir(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.cross-viewer".to_owned(),
+            None,
+        )
+        .await
+        .expect("mkdir cross-viewer");
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.cross-viewer/manifest.json".to_owned(),
+            br#"{"schema_version":1,"id":"u.test.cross-viewer","name":"Cross Viewer","version":"1","entry":"index.html","requested_mounts":[{"mount_point":"/space-data","space_subpath":"/","writable":false}],"file_handlers":[{"id":"edit-md","extensions":[".md"],"actions":["edit","view"]}]}"#.to_vec(),
+        )
+        .await
+        .expect("write manifest");
+        host::vfs_write(
+            alice,
+            a_files.pid,
+            "/space/apps/u.test.cross-viewer/index.html".to_owned(),
+            b"<h1>Cross Viewer</h1>".to_vec(),
+        )
+        .await
+        .expect("write index.html");
+
+        // Initialize Bob and invite him to Space A as a read-only Viewer.
+        let b_init = host::init_node(
+            b_dir.to_string_lossy().into_owned(),
+            Some(b_key.clone()),
+            Some(b_rec),
+            None,
+        )
+        .await
+        .expect("init bob");
+        let bob = host::open_node(
+            b_dir.to_string_lossy().into_owned(),
+            Some(b_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open bob");
+
+        let invite = host::create_space_invitation(
+            alice,
+            space_a.space_hex.clone(),
+            MemberRole::Viewer,
+            Some(b_init.user_hex),
+            None,
+            None,
+        )
+        .await
+        .expect("invite bob as Viewer to Space A");
+        host::claim_invitation(bob, invite.bundle_hex)
+            .await
+            .expect("bob claim invite");
+
+        let b_space_a: SpaceInfo = poll_until(
+            Duration::from_secs(15),
+            || {
+                let s_hex = space_a.space_hex.clone();
+                async move {
+                    host::list_spaces(bob)
+                        .await
+                        .ok()?
+                        .into_iter()
+                        .find(|s| s.space_hex == s_hex && s.crypto_ready)
+                }
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice).await;
+                    let _ = host::trigger_sync(bob).await;
+                })
+            },
+        )
+        .await;
+        assert_eq!(b_space_a.role, MemberRole::Viewer);
+
+        let b_desk_a = host::proc_spawn_desktop(
+            bob,
+            space_a.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn bob desktop on A");
+        let b_store_a =
+            host::proc_spawn_app(bob, b_desk_a.pid, "com.noosalt.app-store".to_owned(), None)
+                .await
+                .expect("spawn bob store on A");
+
+        // Wait for app files in Space A to sync to Bob before installing from read-only Space A.
+        let _ = poll_until(
+            Duration::from_secs(15),
+            || {
+                let s_hex = space_a.space_hex.clone();
+                async move {
+                    let pkg = host::pkg_inspect_catalog(
+                        bob,
+                        b_store_a.pid,
+                        Some(s_hex),
+                        "u.test.cross-viewer".to_owned(),
+                    )
+                    .await
+                    .ok()?;
+                    (pkg.install_status == PackageInstallStatusKind::NotInstalled).then_some(())
+                }
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice).await;
+                    let _ = host::trigger_sync(bob).await;
+                })
+            },
+        )
+        .await;
+
+        let installed = host::pkg_install_or_update(
+            bob,
+            b_store_a.pid,
+            Some(space_a.space_hex.clone()),
+            "u.test.cross-viewer".to_owned(),
+            vec![AppMountSpec {
+                mount_point: "/space-data".to_owned(),
+                space_subpath: "/".to_owned(),
+                writable: false,
+            }],
+            vec![],
+            PackageAvailabilityKind::Global,
+            50_000,
+        )
+        .await
+        .expect("Viewer Bob installs Global cross-viewer from read-only Space A");
+        assert_eq!(installed.summary.availability, PackageAvailabilityKind::Global);
+        assert_eq!(
+            installed.summary.source_space_hex.as_deref(),
+            Some(space_a.space_hex.as_str())
+        );
+
+        // Bob creates his own writable Space B: sees Global tool with zero Space A / B directory mounts.
+        let space_b = host::create_space(bob, "Docs Target".to_owned())
+            .await
+            .expect("bob create space B");
+        let b_desk_b = host::proc_spawn_desktop(
+            bob,
+            space_b.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn bob desktop on B");
+        let b_files_b = host::proc_spawn_app(bob, b_desk_b.pid, "com.noosalt.files".to_owned(), None)
+            .await
+            .expect("spawn bob files on B");
+        let b_store_b =
+            host::proc_spawn_app(bob, b_desk_b.pid, "com.noosalt.app-store".to_owned(), None)
+                .await
+                .expect("spawn bob store on B");
+
+        let b_installed = host::pkg_list_installed(bob, b_store_b.pid)
+            .await
+            .expect("list installed in B");
+        let b_viewer = b_installed
+            .iter()
+            .find(|p| p.app_id == "u.test.cross-viewer")
+            .expect("cross-viewer visible in B");
+        assert!(b_viewer.approved_mounts.is_empty());
+
+        host::vfs_mkdir(bob, b_files_b.pid, "/space/docs".to_owned(), None)
+            .await
+            .expect("mkdir docs in B");
+        host::vfs_write(
+            bob,
+            b_files_b.pid,
+            "/space/docs/readme.md".to_owned(),
+            b"hello cross".to_vec(),
+        )
+        .await
+        .expect("write readme in B");
+        host::vfs_write(
+            bob,
+            b_files_b.pid,
+            "/space/docs/sibling.txt".to_owned(),
+            b"b-sibling".to_vec(),
+        )
+        .await
+        .expect("write sibling in B");
+
+        let resolution = host::sys_resolve_open(
+            bob,
+            b_files_b.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            false,
+        )
+        .await
+        .expect("resolve open in B");
+        let cand = resolution
+            .candidates
+            .iter()
+            .find(|c| c.app_id == "u.test.cross-viewer")
+            .expect("cross-viewer candidate in B");
+        assert_eq!(
+            cand.source_space_hex.as_deref(),
+            Some(space_a.space_hex.as_str())
+        );
+
+        let committed = host::sys_commit_open(
+            bob,
+            b_files_b.pid,
+            b_desk_b.pid,
+            "/space/docs/readme.md".to_owned(),
+            "edit".to_owned(),
+            "u.test.cross-viewer".to_owned(),
+            Some(space_a.space_hex.clone()),
+            None,
+            None,
+        )
+        .await
+        .expect("commit cross-space open");
+        assert_eq!(
+            host::vfs_read(bob, committed.pid, committed.target.path.clone())
+                .await
+                .expect("viewer read open handle"),
+            b"hello cross"
+        );
+        host::vfs_write(
+            bob,
+            committed.pid,
+            committed.target.path.clone(),
+            b"updated cross".to_vec(),
+        )
+        .await
+        .expect("viewer write open handle");
+        assert_eq!(
+            host::vfs_read(bob, b_files_b.pid, "/space/docs/readme.md".to_owned())
+                .await
+                .expect("files B observes write"),
+            b"updated cross"
+        );
+
+        for forbidden in [
+            "/space/docs/sibling.txt".to_owned(),
+            "/space-data/secret_a/token.txt".to_owned(),
+            "/space/secret_a/token.txt".to_owned(),
+            "/spaces".to_owned(),
+            format!("/spaces/{}/secret_a/token.txt", space_a.space_hex),
+        ] {
+            let err = host::vfs_read(bob, committed.pid, forbidden.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ClientErrorCode::NotFound,
+                "forbidden path '{forbidden}' leaked into cross-space sandbox"
+            );
+        }
+
+        // Uninstalling from Space A immediately kills the running cross-space process in Space B.
+        let uninst = host::pkg_uninstall(
+            bob,
+            b_store_b.pid,
+            Some(space_a.space_hex.clone()),
+            "u.test.cross-viewer".to_owned(),
+        )
+        .await
+        .expect("uninstall cross-viewer");
+        assert!(uninst.removed);
+        assert!(uninst.killed_pids.contains(&committed.pid));
+        let killed_err = host::vfs_read(bob, committed.pid, committed.target.path.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(killed_err.code, ClientErrorCode::SessionInvalidated);
+
+        host::close_node(bob).await.expect("close bob");
+        host::close_node(alice).await.expect("close alice");
+    });
+}
+
+#[test]
+fn personal_space_multi_device_pairing_and_cold_recovery_e2e() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .expect("build test tokio runtime");
+
+    rt.block_on(async {
+        let root = TempDirGuard::new("personal-sync-e2e");
+        let a1_dir = root.0.join("alice1");
+        let a2_dir = root.0.join("alice2");
+        let a3_dir = root.0.join("alice3");
+        let a1_key = a1_dir.join("store.key").to_string_lossy().into_owned();
+        let a2_key = a2_dir.join("store.key").to_string_lossy().into_owned();
+        let a3_key = a3_dir.join("store.key").to_string_lossy().into_owned();
+
+        let card = host::prepare_encrypted_recovery_card(
+            "personal-sync-pass-123".to_owned(),
+            None,
+        )
+        .await
+        .expect("prepare card");
+
+        let alice1 = host::open_node(
+            a1_dir.to_string_lossy().into_owned(),
+            Some(a1_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open alice1");
+        let a1_init = host::initialize_node_identity_from_prepared(alice1, card.preparation_id)
+            .await
+            .expect("init alice1");
+
+        let a1_spaces = host::list_spaces(alice1).await.expect("list spaces 1");
+        assert_eq!(a1_spaces.len(), 1);
+        let personal = &a1_spaces[0];
+        assert!(personal.is_personal);
+
+        // Publish & Global-install a ManagersOnly app on alice1 in Source Apps + set Global binding.
+        let space_a = host::create_space(alice1, "Source Apps".to_owned())
+            .await
+            .expect("create space A");
+        let desk1 = host::proc_spawn_desktop(
+            alice1,
+            space_a.space_hex.clone(),
+            TargetKindInfo::SpaceGraphical,
+        )
+        .await
+        .expect("spawn desktop 1");
+        let files1 = host::proc_spawn_app(alice1, desk1.pid, "com.noosalt.files".to_owned(), None)
+            .await
+            .expect("spawn files 1");
+        let store1 =
+            host::proc_spawn_app(alice1, desk1.pid, "com.noosalt.app-store".to_owned(), None)
+                .await
+                .expect("spawn store 1");
+
+        host::vfs_mkdir(
+            alice1,
+            files1.pid,
+            "/space/apps".to_owned(),
+            Some(VfsWritePolicy::ManagersOnly),
+        )
+        .await
+        .expect("mkdir /space/apps");
+        host::vfs_mkdir(
+            alice1,
+            files1.pid,
+            "/space/apps/u.test.global-synced".to_owned(),
+            None,
+        )
+        .await
+        .expect("mkdir global-synced");
+        host::vfs_write(
+            alice1,
+            files1.pid,
+            "/space/apps/u.test.global-synced/manifest.json".to_owned(),
+            br#"{"schema_version":1,"id":"u.test.global-synced","name":"Global Synced","version":"1","entry":"index.html","file_handlers":[{"id":"edit-md","extensions":[".md"],"actions":["edit"]}]}"#.to_vec(),
+        )
+        .await
+        .expect("write manifest");
+        host::vfs_write(
+            alice1,
+            files1.pid,
+            "/space/apps/u.test.global-synced/index.html".to_owned(),
+            b"<h1>Synced V1</h1>".to_vec(),
+        )
+        .await
+        .expect("write index.html");
+
+        host::pkg_install_or_update(
+            alice1,
+            store1.pid,
+            Some(space_a.space_hex.clone()),
+            "u.test.global-synced".to_owned(),
+            vec![],
+            vec![],
+            PackageAvailabilityKind::Global,
+            60_000,
+        )
+        .await
+        .expect("install global-synced on alice1");
+        host::bindings_set(
+            alice1,
+            store1.pid,
+            BindingScopeKind::Global,
+            BindingMatchKindInfo::Extension,
+            ".md".to_owned(),
+            "u.test.global-synced".to_owned(),
+            Some(space_a.space_hex.clone()),
+            None,
+        )
+        .await
+        .expect("set global .md binding on alice1");
+
+        // Device 2: join via pairing -> converges to the same Personal Space + synced app & binding.
+        let offer = host::create_pairing_offer(alice1)
+            .await
+            .expect("create pairing offer");
+        let alice2 = host::open_node(
+            a2_dir.to_string_lossy().into_owned(),
+            Some(a2_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open blank alice2");
+        host::join_pairing(alice2, offer.bundle_hex)
+            .await
+            .expect("join pairing");
+        let pending = poll_until(
+            Duration::from_secs(15),
+            || async {
+                host::list_pairings(alice1)
+                    .await
+                    .ok()?
+                    .into_iter()
+                    .find(|p| p.ceremony_hex == offer.ceremony_hex && p.verified)
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+        host::approve_pairing(alice1, pending.ceremony_hex)
+            .await
+            .expect("approve pairing");
+
+        let a2_personal_hex = personal.space_hex.clone();
+        let a2_source_hex = space_a.space_hex.clone();
+        let a2_user_hex = a1_init.user_hex.clone();
+        let (a2_desk_pid, a2_store_pid) = poll_until(
+            Duration::from_secs(15),
+            || {
+                let p_hex = a2_personal_hex.clone();
+                let s_hex = a2_source_hex.clone();
+                let u_hex = a2_user_hex.clone();
+                async move {
+                    let st = host::node_status(alice2).await.ok()?;
+                    if st.user_hex.as_deref() != Some(u_hex.as_str()) {
+                        return None;
+                    }
+                    let spaces = host::list_spaces(alice2).await.ok()?;
+                    let personal_ok = spaces
+                        .iter()
+                        .filter(|s| s.is_personal)
+                        .collect::<Vec<_>>();
+                    if personal_ok.len() != 1 || personal_ok[0].space_hex != p_hex || !personal_ok[0].crypto_ready {
+                        return None;
+                    }
+                    if !spaces.iter().any(|s| s.space_hex == s_hex && s.crypto_ready) {
+                        return None;
+                    }
+                    host::sync_personal_state(alice2).await.ok()?;
+                    let desk2 = host::proc_spawn_desktop(
+                        alice2,
+                        s_hex.clone(),
+                        TargetKindInfo::SpaceGraphical,
+                    )
+                    .await
+                    .ok()?;
+                    let store2 =
+                        host::proc_spawn_app(alice2, desk2.pid, "com.noosalt.app-store".to_owned(), None)
+                            .await
+                            .ok()?;
+                    let pkgs = host::pkg_list_installed(alice2, store2.pid).await.ok()?;
+                    let bindings = host::bindings_list(alice2, store2.pid).await.ok()?;
+                    let has_pkg = pkgs.iter().any(|p| p.app_id == "u.test.global-synced");
+                    let has_bind = bindings.iter().any(|b| {
+                        b.scope == BindingScopeKind::Global
+                            && b.target_package_id == "u.test.global-synced"
+                            && b.target_source_space_hex.as_deref() == Some(s_hex.as_str())
+                    });
+                    if has_pkg && has_bind {
+                        Some((desk2.pid, store2.pid))
+                    } else {
+                        let _ = host::proc_kill(alice2, desk2.pid).await;
+                        None
+                    }
+                }
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice2).await;
+                })
+            },
+        )
+        .await;
+        let launched_on_2 = host::proc_spawn_app(
+            alice2,
+            a2_desk_pid,
+            "u.test.global-synced".to_owned(),
+            Some(space_a.space_hex.clone()),
+        )
+        .await
+        .expect("spawn reconciled app on alice2");
+        assert_eq!(launched_on_2.entry_html, "<h1>Synced V1</h1>");
+        let _ = a2_store_pid;
+
+        // Device 3: cold recovery -> converges to same deterministic Personal Space & synced app.
+        let assist_bundle = host::create_recovery_assist_bundle(alice1)
+            .await
+            .expect("create assist bundle");
+        let alice3 = host::open_node(
+            a3_dir.to_string_lossy().into_owned(),
+            Some(a3_key),
+            None,
+            true,
+        )
+        .await
+        .expect("open blank alice3");
+        let a3_init = host::recover_node_identity(
+            alice3,
+            card.card_armor.into_bytes(),
+            "personal-sync-pass-123".to_owned(),
+            assist_bundle,
+        )
+        .await
+        .expect("recover alice3");
+        assert_eq!(a3_init.user_hex, a1_init.user_hex);
+
+        let a3_desk_pid = poll_until(
+            Duration::from_secs(15),
+            || {
+                let p_hex = personal.space_hex.clone();
+                let s_hex = space_a.space_hex.clone();
+                async move {
+                    let spaces = host::list_spaces(alice3).await.ok()?;
+                    let personal_ok = spaces
+                        .iter()
+                        .filter(|s| s.is_personal)
+                        .collect::<Vec<_>>();
+                    if personal_ok.len() != 1 || personal_ok[0].space_hex != p_hex || !personal_ok[0].crypto_ready {
+                        return None;
+                    }
+                    if !spaces.iter().any(|s| s.space_hex == s_hex && s.crypto_ready) {
+                        return None;
+                    }
+                    host::sync_personal_state(alice3).await.ok()?;
+                    let desk3 = host::proc_spawn_desktop(
+                        alice3,
+                        s_hex.clone(),
+                        TargetKindInfo::SpaceGraphical,
+                    )
+                    .await
+                    .ok()?;
+                    let store3 =
+                        host::proc_spawn_app(alice3, desk3.pid, "com.noosalt.app-store".to_owned(), None)
+                            .await
+                            .ok()?;
+                    let pkgs = host::pkg_list_installed(alice3, store3.pid).await.ok()?;
+                    let bindings = host::bindings_list(alice3, store3.pid).await.ok()?;
+                    let has_pkg = pkgs.iter().any(|p| p.app_id == "u.test.global-synced");
+                    let has_bind = bindings.iter().any(|b| {
+                        b.scope == BindingScopeKind::Global
+                            && b.target_package_id == "u.test.global-synced"
+                            && b.target_source_space_hex.as_deref() == Some(s_hex.as_str())
+                    });
+                    if has_pkg && has_bind {
+                        Some(desk3.pid)
+                    } else {
+                        let _ = host::proc_kill(alice3, desk3.pid).await;
+                        None
+                    }
+                }
+            },
+            || {
+                Box::pin(async move {
+                    let _ = host::trigger_sync(alice1).await;
+                    let _ = host::trigger_sync(alice3).await;
+                })
+            },
+        )
+        .await;
+        let launched_on_3 = host::proc_spawn_app(
+            alice3,
+            a3_desk_pid,
+            "u.test.global-synced".to_owned(),
+            Some(space_a.space_hex.clone()),
+        )
+        .await
+        .expect("spawn reconciled app on alice3");
+        assert_eq!(launched_on_3.entry_html, "<h1>Synced V1</h1>");
+
+        host::close_node(alice3).await.expect("close alice3");
+        host::close_node(alice2).await.expect("close alice2");
+        host::close_node(alice1).await.expect("close alice1");
     });
 }

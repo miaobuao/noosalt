@@ -24,17 +24,28 @@ export interface PackageCardProps {
   pkg: PackageSummary;
   busy: boolean;
   dict: StoreDict;
+  currentSpaceHex?: string | null;
   activeDesktopPackageId?: string | null;
+  activeDesktopSourceSpaceHex?: string | null;
   hasExplicitDesktopBinding?: boolean;
-  onInstall: (appId: string) => void;
-  onUpdate: (appId: string) => void;
-  onUninstall: (appId: string) => void;
-  onSetDesktop?: (appId: string, unitId: string | null) => void;
+  onInstall: (appId: string, sourceSpaceHex: string | null) => void;
+  onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
+  onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
+  onSetDesktop?: (
+    appId: string,
+    sourceSpaceHex: string | null,
+    unitId: string | null,
+  ) => void;
   onResetDesktop?: () => void;
 }
 
 export function PackageCard(props: PackageCardProps) {
   const pillInfo = () => statusPill(props.dict, props.pkg.installStatus);
+  const srcSpaceHex = () => props.pkg.sourceSpaceHex ?? null;
+  const isCrossSpace = () =>
+    !!props.pkg.sourceSpaceHex &&
+    !!props.currentSpaceHex &&
+    props.pkg.sourceSpaceHex !== props.currentSpaceHex;
   const desktopUnit = () =>
     (props.pkg.units || []).find((u) =>
       (u.provides || []).includes(CONTRACT_SURFACE_DESKTOP),
@@ -48,10 +59,18 @@ export function PackageCard(props: PackageCardProps) {
       props.pkg.installStatus === "Installed" ||
       props.pkg.installStatus === "UpdateAvailable");
   const isActiveDesktop = () =>
-    providesDesktop() && props.activeDesktopPackageId === props.pkg.appId;
+    providesDesktop() &&
+    props.activeDesktopPackageId === props.pkg.appId &&
+    (!srcSpaceHex() ||
+      !props.activeDesktopSourceSpaceHex ||
+      props.activeDesktopSourceSpaceHex === srcSpaceHex());
 
   return (
-    <div class="pkg-card" data-pkg-id={props.pkg.appId}>
+    <div
+      class="pkg-card"
+      data-pkg-id={props.pkg.appId}
+      data-source-space={props.pkg.sourceSpaceHex || undefined}
+    >
       <div class="pkg-head">
         <div class="pkg-identity">
           <AppIcon
@@ -80,6 +99,8 @@ export function PackageCard(props: PackageCardProps) {
       <Show
         when={
           isActiveDesktop() ||
+          props.pkg.availability === "Global" ||
+          isCrossSpace() ||
           (props.pkg.fileHandlers && props.pkg.fileHandlers.length > 0) ||
           (props.pkg.services && props.pkg.services.length > 0)
         }
@@ -87,6 +108,12 @@ export function PackageCard(props: PackageCardProps) {
         <div class="pkg-tags">
           <Show when={isActiveDesktop()}>
             <span class="ns-pill ns-pill-primary">{props.dict.activeDesktop}</span>
+          </Show>
+          <Show when={!props.pkg.builtIn && props.pkg.availability === "Global"}>
+            <span class="ns-pill ns-pill-primary">{props.dict.availabilityGlobal}</span>
+          </Show>
+          <Show when={isCrossSpace()}>
+            <span class="ns-pill">{props.dict.crossSpaceOrigin(props.pkg.sourceSpaceHex!)}</span>
           </Show>
           <Show when={props.pkg.fileHandlers && props.pkg.fileHandlers.length > 0}>
             <span class="ns-pill">
@@ -119,7 +146,11 @@ export function PackageCard(props: PackageCardProps) {
               data-pkg-set-desktop={props.pkg.appId}
               disabled={props.busy}
               onClick={() =>
-                props.onSetDesktop?.(props.pkg.appId, desktopUnit()?.id ?? null)
+                props.onSetDesktop?.(
+                  props.pkg.appId,
+                  srcSpaceHex(),
+                  desktopUnit()?.id ?? null,
+                )
               }
             >
               {props.dict.useAsDesktop}
@@ -149,7 +180,7 @@ export function PackageCard(props: PackageCardProps) {
               class="ns-btn ns-btn-primary"
               data-pkg-install={props.pkg.appId}
               disabled={props.busy}
-              onClick={() => props.onInstall(props.pkg.appId)}
+              onClick={() => props.onInstall(props.pkg.appId, srcSpaceHex())}
             >
               {props.dict.install}
             </button>
@@ -165,7 +196,7 @@ export function PackageCard(props: PackageCardProps) {
               class="ns-btn ns-btn-outlined"
               data-pkg-uninstall={props.pkg.appId}
               disabled={props.busy}
-              onClick={() => props.onUninstall(props.pkg.appId)}
+              onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
             >
               {props.dict.uninstall}
             </button>
@@ -176,7 +207,7 @@ export function PackageCard(props: PackageCardProps) {
               class="ns-btn ns-btn-primary"
               data-pkg-update={props.pkg.appId}
               disabled={props.busy}
-              onClick={() => props.onUpdate(props.pkg.appId)}
+              onClick={() => props.onUpdate(props.pkg.appId, srcSpaceHex())}
             >
               {props.dict.update}
             </button>

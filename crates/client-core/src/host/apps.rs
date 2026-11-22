@@ -8,7 +8,7 @@ use space_vfs::VfsPath;
 use super::helpers::{
     map_binding_match_kind, map_binding_scope, map_launched_process, map_mounts, map_open_target,
     map_package_summary, map_process_kind, map_target_kind, map_vfs_error, parse_hex_32,
-    unmap_binding_match_kind, unmap_binding_scope,
+    unmap_binding_match_kind, unmap_binding_scope, unmap_package_availability,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use super::state::get_node_shell_state;
@@ -59,15 +59,28 @@ pub async fn proc_spawn_desktop(
     .await
 }
 
+pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
+        pm.sync_personal_state()
+            .await
+            .map_err(|e| map_vfs_error("sync personal state", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
 pub async fn proc_spawn_app(
     node_id: u64,
     desktop_pid: u64,
     app_id: String,
+    source_space_hex: Option<String>,
 ) -> Result<LaunchedProcessInfo, ClientError> {
     run_on_runtime(async move {
         let (_, _, pm) = get_node_vfs(node_id)?;
         let launched = pm
-            .spawn_app(desktop_pid, &app_id)
+            .spawn_app_from(desktop_pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| map_vfs_error("spawn app", e))?;
         Ok(map_launched_process(launched))
@@ -88,6 +101,7 @@ pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryInfo>
                 ppid: p.ppid,
                 kind: map_process_kind(p.kind),
                 app_id: p.app_id,
+                source_space_hex: p.source_space_hex,
                 name: p.name,
                 space_hex: p.space_hex,
                 built_in: p.built_in,
@@ -167,12 +181,13 @@ pub async fn pkg_list_catalog(
 pub async fn pkg_inspect_catalog(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
 ) -> Result<PackageSummaryInfo, ClientError> {
     run_on_runtime(async move {
         let (_, _, pm) = get_node_vfs(node_id)?;
         let pkg = pm
-            .inspect_catalog_package_for_pid(pid, &app_id)
+            .inspect_catalog_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| map_vfs_error("inspect package", e))?;
         Ok(map_package_summary(pkg))
@@ -184,9 +199,11 @@ pub async fn pkg_inspect_catalog(
 pub async fn pkg_install_or_update(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
     approved_mounts: Vec<AppMountSpec>,
     approved_capabilities: Vec<String>,
+    availability: PackageAvailabilityKind,
     installed_at_ms: u64,
 ) -> Result<PackageInstallOutcomeInfo, ClientError> {
     run_on_runtime(async move {
@@ -202,9 +219,11 @@ pub async fn pkg_install_or_update(
         let outcome = pm
             .install_or_update_package_for_pid(
                 pid,
+                source_space_hex.as_deref(),
                 &app_id,
                 mounts,
                 approved_capabilities,
+                unmap_package_availability(availability),
                 installed_at_ms,
             )
             .await
@@ -227,12 +246,13 @@ pub async fn pkg_install_or_update(
 pub async fn pkg_uninstall(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
 ) -> Result<PackageUninstallOutcomeInfo, ClientError> {
     run_on_runtime(async move {
         let (dir, handle, pm) = get_node_vfs(node_id)?;
         let outcome = pm
-            .uninstall_package_for_pid(pid, &app_id)
+            .uninstall_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| map_vfs_error("uninstall package", e))?;
         #[cfg(not(target_arch = "wasm32"))]
@@ -276,13 +296,16 @@ pub async fn sys_resolve_open(
                 CoreOpenDecision::NoHandler => OpenDecisionKind::NoHandler,
             },
             auto_app_id: res.auto_app_id,
+            auto_source_space_hex: res.auto_source_space_hex,
             active_pref_scope: res.active_pref_scope.map(map_binding_scope),
             active_pref_app_id: res.active_pref_app_id,
+            active_pref_source_space_hex: res.active_pref_source_space_hex,
             candidates: res
                 .candidates
                 .into_iter()
                 .map(|c| OpenHandlerCandidateInfo {
                     app_id: c.app_id,
+                    source_space_hex: c.source_space_hex,
                     name: c.name,
                     icon_data_url: c.icon_data_url,
                     accent: c.accent,
@@ -309,6 +332,7 @@ pub async fn sys_commit_open(
     path: String,
     action: String,
     target_app_id: String,
+    target_source_space_hex: Option<String>,
     save_binding_scope: Option<BindingScopeKind>,
     save_binding_match_kind: Option<BindingMatchKindInfo>,
 ) -> Result<CommittedOpenInfo, ClientError> {
@@ -326,6 +350,7 @@ pub async fn sys_commit_open(
                 &path,
                 &action,
                 &target_app_id,
+                target_source_space_hex.as_deref(),
                 save_binding,
             )
             .await
@@ -376,6 +401,7 @@ pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryInf
                 match_kind: map_binding_match_kind(b.match_kind),
                 key: b.key,
                 target_package_id: b.target_package_id,
+                target_source_space_hex: b.target_source_space_hex,
                 target_unit_id: b.target_unit_id,
             })
             .collect())
@@ -391,6 +417,7 @@ pub async fn bindings_set(
     match_kind: BindingMatchKindInfo,
     key: String,
     target_package_id: String,
+    target_source_space_hex: Option<String>,
     target_unit_id: Option<String>,
 ) -> Result<(), ClientError> {
     run_on_runtime(async move {
@@ -401,6 +428,7 @@ pub async fn bindings_set(
             unmap_binding_match_kind(match_kind),
             &key,
             &target_package_id,
+            target_source_space_hex,
             target_unit_id,
         )
         .await

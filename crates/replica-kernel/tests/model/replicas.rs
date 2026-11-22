@@ -155,7 +155,9 @@ fn resource_replication_exports_exact_ciphertext_and_canonical_inventory_not_wor
             metadata: ResourceMetadata::File(FileVersion {
                 content: content_in(private_domain, ObjectId::from_bytes([7; 32]), 7),
                 adopted_from: None,
+                write_policy: Some(ResourceWritePolicy::DomainEditors),
             }),
+            write_grant: None,
         },
         &alice.device,
     );
@@ -560,7 +562,9 @@ fn directory_inventory_and_ciphertext_do_not_grant_its_referenced_file() {
         &alice,
         DIRECTORY,
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
     );
     kernel.retain_history_candidate(&init).unwrap();
     kernel.retain_history_candidate(&file).unwrap();

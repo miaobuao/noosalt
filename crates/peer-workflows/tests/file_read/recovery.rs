@@ -885,8 +885,10 @@ fn recovery_closure_verifies_cold_across_co_sealed_siblings_other_resource_seals
                     replica_kernel::files::FileVersion {
                         content: base_body.content.clone(),
                         adopted_from: None,
+                        write_policy: Some(protocol_types::ResourceWritePolicy::DomainEditors),
                     },
                 ),
+                write_grant: None,
             },
         )
     };

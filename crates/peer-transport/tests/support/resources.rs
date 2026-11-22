@@ -272,6 +272,7 @@ pub fn seal(
         policy,
         parents: CanonicalSet::new(parents),
         metadata,
+        write_grant: None,
     };
     let secret = kernel
         .open_current_phase_secret(&actor.caller(kernel), DOMAIN, &actor.receiving)
@@ -304,6 +305,7 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, seed: u8) -> O
         .unwrap(),
     )
     .unwrap();
+    let is_genesis = parents.is_empty();
     seal(
         kernel,
         actor,
@@ -311,6 +313,7 @@ pub fn file(kernel: &Kernel, actor: &Actor, parents: Vec<FactId>, seed: u8) -> O
         ResourceMetadata::File(FileVersion {
             content,
             adopted_from: None,
+            write_policy: is_genesis.then_some(protocol_types::ResourceWritePolicy::DomainEditors),
         }),
         seed,
     )
@@ -321,7 +324,9 @@ pub fn large_directory(session: &mut Session, actor: &Actor) -> OpenedResourceFa
         session.kernel().unwrap(),
         actor,
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
+        }),
         0x71,
     );
     session

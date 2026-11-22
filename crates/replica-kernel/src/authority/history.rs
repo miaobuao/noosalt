@@ -206,9 +206,14 @@ impl Authority {
         user: UserId,
         policy: DomainControlId,
     ) -> Result<(), RuleError> {
-        self.can_read(user)?;
+        self.can_read_content(user)?;
         let entry = self.journal.get(policy.object_id())?;
         let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
+        if self.visibility == protocol_types::DomainVisibility::PublicRead
+            && source.distribution.is_public_read()
+        {
+            return Ok(());
+        }
         let dist = source.binding().distribution;
         if self
             .has_member_at(source.distribution.base, user)
@@ -216,6 +221,23 @@ impl Authority {
             || self.history_readers.contains(&(dist, user))
             || self.phase_grant_readers.contains(&(dist, user))
         {
+            Ok(())
+        } else {
+            Err(RuleError::NotAuthorized)
+        }
+    }
+
+    pub(crate) fn can_disclose_public_read_source(
+        &self,
+        policy: DomainControlId,
+    ) -> Result<(), RuleError> {
+        let head = self.qualified_head()?;
+        if head.state.visibility != protocol_types::DomainVisibility::PublicRead {
+            return Err(RuleError::NotAuthorized);
+        }
+        let entry = self.journal.get(policy.object_id())?;
+        let source = entry.state.keys.as_ref().ok_or(RuleError::WaitingKeys)?;
+        if source.distribution.is_public_read() {
             Ok(())
         } else {
             Err(RuleError::NotAuthorized)

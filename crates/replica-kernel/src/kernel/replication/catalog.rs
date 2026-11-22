@@ -55,7 +55,7 @@ impl Kernel {
                 continue;
             }
             let authority = self.authority(domain)?;
-            if authority.can_read(user).is_ok() {
+            if authority.can_read_content(user).is_ok() {
                 if domains.len() == limit {
                     has_more = true;
                     break;
@@ -76,8 +76,8 @@ impl Kernel {
     ) -> Result<Subject, RuleError> {
         let peer = self.check_device_session(session, connection)?;
         let authority = self.authority(domain)?;
-        authority.can_read(session.local_subject().user)?;
-        authority.can_read(peer.user)?;
+        authority.can_read_content(session.local_subject().user)?;
+        authority.can_read_content(peer.user)?;
         Ok(peer)
     }
 

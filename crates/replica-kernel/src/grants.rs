@@ -91,6 +91,13 @@ pub enum GrantAction {
         include_history: bool,
         audience: GrantAudience,
     },
+    /// Scoped write delegation for one specific `resource` in `domain`.
+    WriteResource {
+        domain: AccessDomainId,
+        domain_genesis: DomainControlId,
+        resource: protocol_types::ResourceId,
+        grantee: UserId,
+    },
 }
 
 impl GrantAction {
@@ -114,6 +121,7 @@ impl GrantAction {
                 }
                 Ok(())
             }
+            Self::WriteResource { .. } => Ok(()),
         }
     }
 }
@@ -141,6 +149,20 @@ impl WireValue for GrantAction {
                 role.encode(encoder);
                 encoder.boolean(*include_history);
                 audience.encode(encoder);
+            }
+            Self::WriteResource {
+                domain,
+                domain_genesis,
+                resource,
+                grantee,
+            } => {
+                encoder.array(6);
+                SchemaVersion.encode(encoder);
+                encoder.unsigned(1);
+                domain.encode(encoder);
+                domain_genesis.encode(encoder);
+                resource.encode(encoder);
+                grantee.encode(encoder);
             }
         }
     }
@@ -171,6 +193,12 @@ impl WireValue for GrantAction {
                     audience,
                 })
             }
+            (6, 1) => Ok(Self::WriteResource {
+                domain: AccessDomainId::decode(decoder)?,
+                domain_genesis: DomainControlId::decode(decoder)?,
+                resource: protocol_types::ResourceId::decode(decoder)?,
+                grantee: UserId::decode(decoder)?,
+            }),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -185,6 +213,15 @@ pub struct AdmitMemberAction<'a> {
     pub role: Role,
     pub include_history: bool,
     pub audience: &'a GrantAudience,
+}
+
+/// Value view of `GrantAction::WriteResource` fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WriteResourceAction {
+    pub domain: AccessDomainId,
+    pub domain_genesis: DomainControlId,
+    pub resource: protocol_types::ResourceId,
+    pub grantee: UserId,
 }
 
 /// Delegated, self-authenticating capability token signed by an authorized issuer device.
@@ -261,6 +298,35 @@ impl SignedGrantV1 {
         Ok(())
     }
 
+    #[expect(clippy::too_many_arguments)]
+    pub fn sign_write_resource(
+        grant_id: InvitationId,
+        protocol_profile: ProtocolProfileId,
+        issuer: DeviceRef,
+        ticket_public_key: [u8; 32],
+        expires_at_unix_secs: Option<u64>,
+        domain: AccessDomainId,
+        domain_genesis: DomainControlId,
+        resource: protocol_types::ResourceId,
+        grantee: UserId,
+        signer: &impl DeviceSigner,
+    ) -> Result<Self, RuleError> {
+        Self::sign(
+            grant_id,
+            protocol_profile,
+            issuer,
+            ticket_public_key,
+            expires_at_unix_secs,
+            GrantAction::WriteResource {
+                domain,
+                domain_genesis,
+                resource,
+                grantee,
+            },
+            signer,
+        )
+    }
+
     pub fn admit_member(&self) -> Option<AdmitMemberAction<'_>> {
         match &self.action {
             GrantAction::AdmitMember {
@@ -278,6 +344,24 @@ impl SignedGrantV1 {
                 include_history: *include_history,
                 audience,
             }),
+            GrantAction::WriteResource { .. } => None,
+        }
+    }
+
+    pub fn write_resource(&self) -> Option<WriteResourceAction> {
+        match &self.action {
+            GrantAction::WriteResource {
+                domain,
+                domain_genesis,
+                resource,
+                grantee,
+            } => Some(WriteResourceAction {
+                domain: *domain,
+                domain_genesis: *domain_genesis,
+                resource: *resource,
+                grantee: *grantee,
+            }),
+            GrantAction::AdmitMember { .. } => None,
         }
     }
 }

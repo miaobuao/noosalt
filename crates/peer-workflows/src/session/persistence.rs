@@ -157,6 +157,7 @@ impl<R: Repository> ResourceSession<R> {
             invitations: &self.invitations,
             seal_cache: &self.seal_cache,
             key_shards: &self.key_shards,
+            write_grants: &self.write_grants,
         };
         let key = self
             .store
@@ -253,6 +254,7 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::Invitation(_)
                     | SessionEvent::CacheResourceSealProof(_)
                     | SessionEvent::InstallKeyShard { .. }
+                    | SessionEvent::WriteResourceGrant(_)
             )
         {
             return Ok(());

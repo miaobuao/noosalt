@@ -48,4 +48,10 @@ export const filesZh: FilesDict = {
   noHandlerBody: (mime?: string | null) =>
     `暂无已安装应用可处理「${mime || "未知类型"}」文件，请先从应用商店安装对应应用。`,
   opFailed: "操作失败",
+  folderAccessLabel: "编辑权限",
+  policyEditors: "所有成员（默认）",
+  policyAuthor: "仅创建者本人",
+  policyManagers: "仅管理员",
+  policyBadgeManagers: "仅管理员",
+  policyBadgeAuthor: "仅作者本人",
 };

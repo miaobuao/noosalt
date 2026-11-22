@@ -1,12 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
-use crate::{ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat};
+use crate::{
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat, VfsWritePolicy,
+};
 
 #[derive(Clone, Debug)]
 enum MemNode {
-    Dir,
-    File(Vec<u8>),
+    Dir {
+        write_policy: VfsWritePolicy,
+    },
+    File {
+        bytes: Vec<u8>,
+        write_policy: VfsWritePolicy,
+    },
+}
+
+impl MemNode {
+    fn write_policy(&self) -> VfsWritePolicy {
+        match self {
+            Self::Dir { write_policy } | Self::File { write_policy, .. } => *write_policy,
+        }
+    }
 }
 
 /// Thread-safe in-memory VFS backend for `/out` sandboxed builds and tests.
@@ -23,7 +38,12 @@ impl Default for MemoryBackend {
 impl MemoryBackend {
     pub fn new() -> Self {
         let mut map = BTreeMap::new();
-        map.insert(VfsPath::root(), MemNode::Dir);
+        map.insert(
+            VfsPath::root(),
+            MemNode::Dir {
+                write_policy: VfsWritePolicy::DomainEditors,
+            },
+        );
         Self {
             nodes: RwLock::new(map),
         }
@@ -36,7 +56,7 @@ impl MemoryBackend {
             .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
         let mut out = BTreeMap::new();
         for (path, node) in nodes.iter() {
-            if let MemNode::File(bytes) = node {
+            if let MemNode::File { bytes, .. } = node {
                 let rel = path.as_str().trim_start_matches('/').to_owned();
                 out.insert(rel, bytes.clone());
             }
@@ -46,10 +66,77 @@ impl MemoryBackend {
 
     fn node_kind(path: &VfsPath, node: &MemNode) -> VfsNodeKind {
         match node {
-            MemNode::Dir => VfsNodeKind::Directory,
-            MemNode::File(_) if path.as_str().ends_with(".noocrdt") => VfsNodeKind::CrdtDoc,
-            MemNode::File(_) => VfsNodeKind::File,
+            MemNode::Dir { .. } => VfsNodeKind::Directory,
+            MemNode::File { .. } if path.as_str().ends_with(".noocrdt") => VfsNodeKind::CrdtDoc,
+            MemNode::File { .. } => VfsNodeKind::File,
         }
+    }
+
+    fn mkdir_inner(&self, path: &VfsPath, policy: Option<VfsWritePolicy>) -> Result<(), VfsError> {
+        if path.is_root() {
+            return Err(VfsError::AlreadyExists);
+        }
+        let parent = path.parent().ok_or(VfsError::InvalidPath)?;
+        let mut nodes = self
+            .nodes
+            .write()
+            .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+        let parent_policy = match nodes.get(&parent) {
+            Some(MemNode::Dir { write_policy }) => *write_policy,
+            Some(MemNode::File { .. }) => return Err(VfsError::NotADirectory),
+            None => return Err(VfsError::NotFound),
+        };
+        if nodes.contains_key(path) {
+            return Err(VfsError::AlreadyExists);
+        }
+        nodes.insert(
+            path.clone(),
+            MemNode::Dir {
+                write_policy: policy.unwrap_or(parent_policy),
+            },
+        );
+        Ok(())
+    }
+
+    fn write_inner(
+        &self,
+        path: &VfsPath,
+        data: &[u8],
+        policy: Option<VfsWritePolicy>,
+    ) -> Result<(), VfsError> {
+        if path.is_root() {
+            return Err(VfsError::IsADirectory);
+        }
+        let parent = path.parent().ok_or(VfsError::InvalidPath)?;
+        let mut nodes = self
+            .nodes
+            .write()
+            .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
+        let parent_policy = match nodes.get(&parent) {
+            Some(MemNode::Dir { write_policy }) => *write_policy,
+            Some(MemNode::File { .. }) => return Err(VfsError::NotADirectory),
+            None => return Err(VfsError::NotFound),
+        };
+        let write_policy = match nodes.get(path) {
+            Some(MemNode::Dir { .. }) => return Err(VfsError::IsADirectory),
+            Some(MemNode::File { write_policy, .. }) => {
+                if let Some(requested) = policy
+                    && requested != *write_policy
+                {
+                    return Err(VfsError::PermissionDenied);
+                }
+                *write_policy
+            }
+            None => policy.unwrap_or(parent_policy),
+        };
+        nodes.insert(
+            path.clone(),
+            MemNode::File {
+                bytes: data.to_vec(),
+                write_policy,
+            },
+        );
+        Ok(())
     }
 }
 
@@ -62,8 +149,8 @@ impl VfsBackend for MemoryBackend {
                 .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
             let node = nodes.get(path).ok_or(VfsError::NotFound)?;
             let size = match node {
-                MemNode::Dir => 0,
-                MemNode::File(b) => b.len() as u64,
+                MemNode::Dir { .. } => 0,
+                MemNode::File { bytes, .. } => bytes.len() as u64,
             };
             Ok(VfsStat {
                 path: path.clone(),
@@ -73,6 +160,8 @@ impl VfsBackend for MemoryBackend {
                 version_hex: None,
                 resource_hex: None,
                 entry_hex: None,
+                write_policy: Some(node.write_policy()),
+                creator_user_hex: None,
             })
         })
     }
@@ -87,7 +176,7 @@ impl VfsBackend for MemoryBackend {
                 .read()
                 .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
             let node = nodes.get(path).ok_or(VfsError::NotFound)?;
-            if !matches!(node, MemNode::Dir) {
+            if !matches!(node, MemNode::Dir { .. }) {
                 return Err(VfsError::NotADirectory);
             }
             let mut seen = BTreeSet::new();
@@ -99,8 +188,8 @@ impl VfsBackend for MemoryBackend {
                     && seen.insert(first.to_owned())
                 {
                     let size = match child {
-                        MemNode::Dir => 0,
-                        MemNode::File(b) => b.len() as u64,
+                        MemNode::Dir { .. } => 0,
+                        MemNode::File { bytes, .. } => bytes.len() as u64,
                     };
                     out.push(VfsDirEntry {
                         name: first.to_owned(),
@@ -109,6 +198,8 @@ impl VfsBackend for MemoryBackend {
                         readonly: false,
                         resource_hex: None,
                         entry_hex: None,
+                        write_policy: Some(child.write_policy()),
+                        creator_user_hex: None,
                     });
                 }
             }
@@ -124,8 +215,8 @@ impl VfsBackend for MemoryBackend {
                 .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
             let node = nodes.get(path).ok_or(VfsError::NotFound)?;
             match node {
-                MemNode::Dir => Err(VfsError::IsADirectory),
-                MemNode::File(bytes) => Ok(bytes.clone()),
+                MemNode::Dir { .. } => Err(VfsError::IsADirectory),
+                MemNode::File { bytes, .. } => Ok(bytes.clone()),
             }
         })
     }
@@ -135,48 +226,30 @@ impl VfsBackend for MemoryBackend {
         path: &'a VfsPath,
         data: &'a [u8],
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async move {
-            if path.is_root() {
-                return Err(VfsError::IsADirectory);
-            }
-            let parent = path.parent().ok_or(VfsError::InvalidPath)?;
-            let mut nodes = self
-                .nodes
-                .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
-            match nodes.get(&parent) {
-                Some(MemNode::Dir) => {}
-                Some(MemNode::File(_)) => return Err(VfsError::NotADirectory),
-                None => return Err(VfsError::NotFound),
-            }
-            if matches!(nodes.get(path), Some(MemNode::Dir)) {
-                return Err(VfsError::IsADirectory);
-            }
-            nodes.insert(path.clone(), MemNode::File(data.to_vec()));
-            Ok(())
-        })
+        Box::pin(async move { self.write_inner(path, data, None) })
     }
 
     fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move { self.mkdir_inner(path, None) })
+    }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move { self.mkdir_inner(path, Some(policy)) })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async move {
-            if path.is_root() {
-                return Err(VfsError::AlreadyExists);
-            }
-            let parent = path.parent().ok_or(VfsError::InvalidPath)?;
-            let mut nodes = self
-                .nodes
-                .write()
-                .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
-            match nodes.get(&parent) {
-                Some(MemNode::Dir) => {}
-                Some(MemNode::File(_)) => return Err(VfsError::NotADirectory),
-                None => return Err(VfsError::NotFound),
-            }
-            if nodes.contains_key(path) {
-                return Err(VfsError::AlreadyExists);
-            }
-            nodes.insert(path.clone(), MemNode::Dir);
-            Ok(())
+            self.write_inner(path, data, Some(policy))?;
+            Ok(None)
         })
     }
 
@@ -190,7 +263,7 @@ impl VfsBackend for MemoryBackend {
                 .write()
                 .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
             let node = nodes.get(path).ok_or(VfsError::NotFound)?;
-            if matches!(node, MemNode::Dir)
+            if matches!(node, MemNode::Dir { .. })
                 && nodes
                     .keys()
                     .any(|k| k != path && k.strip_prefix(path).is_some())
@@ -219,7 +292,7 @@ impl VfsBackend for MemoryBackend {
                 .nodes
                 .write()
                 .map_err(|_| VfsError::Backend("memory lock poisoned".into()))?;
-            if !matches!(nodes.get(&to_parent), Some(MemNode::Dir)) {
+            if !matches!(nodes.get(&to_parent), Some(MemNode::Dir { .. })) {
                 return Err(VfsError::NotFound);
             }
             let _ = nodes.get(from).ok_or(VfsError::NotFound)?;

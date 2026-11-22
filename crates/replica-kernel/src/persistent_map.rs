@@ -3,8 +3,8 @@ use std::iter::FusedIterator;
 use std::sync::Arc;
 
 use protocol_types::{
-    AccessDomainId, DeviceId, DomainControlId, EntryId, FactId, InvitationId, ManagementKeyId,
-    ObjectId, ResourceId, UserControlId, UserId,
+    AccessDomainId, DeviceId, DomainControlId, EntryId, FactId, GroupId, InvitationId,
+    ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
 };
 
 /// 32-byte key whose `Ord` ordering matches big-endian lexicographical byte order.
@@ -52,6 +52,7 @@ impl_fixed_key_as_bytes!(
     AccessDomainId,
     ResourceId,
     EntryId,
+    GroupId,
     ManagementKeyId,
     InvitationId,
 );
@@ -661,7 +662,6 @@ impl<K: FixedKey32> PersistentSet<K> {
         self.inner.insert(value, ()).is_none()
     }
 
-    #[cfg(test)]
     pub(crate) fn remove(&mut self, value: &K) -> bool {
         self.inner.remove(value).is_some()
     }

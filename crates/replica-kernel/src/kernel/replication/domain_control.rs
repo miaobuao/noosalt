@@ -53,7 +53,7 @@ impl Kernel {
     ) -> Result<ReplicaDomainControlView, RuleError> {
         let peer = self.check_device_session(session, connection)?;
         self.authority(domain)?
-            .can_read(session.local_subject().user)?;
+            .can_read_content(session.local_subject().user)?;
         let qualification = self.qualify_subject_domain(peer, domain)?;
         Ok(ReplicaDomainControlView {
             session: Arc::downgrade(&session.guard),
@@ -69,7 +69,7 @@ impl Kernel {
         let session = authenticated_device(&view.session)?;
         self.check_bound_device_session(&session, connection)?;
         let authority = self.check_domain_qualification(&view.qualification)?;
-        authority.can_read(session.local().user)?;
+        authority.can_read_content(session.local().user)?;
         Ok(())
     }
 

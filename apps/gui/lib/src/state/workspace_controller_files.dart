@@ -47,15 +47,32 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         data: data,
       );
 
+  Future<void> vfsWriteWithPolicy(
+    BigInt pid,
+    String path,
+    List<int> data,
+    VfsWritePolicyDto writePolicy, {
+    BigInt? nodeId,
+  }) =>
+      gateway.vfsWriteWithPolicy(
+        nodeId: nodeId ?? _requireActiveNodeId(),
+        pid: pid,
+        path: path,
+        data: data,
+        writePolicy: writePolicy,
+      );
+
   Future<void> vfsMkdir(
     BigInt pid,
     String path, {
+    VfsWritePolicyDto? writePolicy,
     BigInt? nodeId,
   }) =>
       gateway.vfsMkdir(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
         path: path,
+        writePolicy: writePolicy,
       );
 
   Future<void> vfsRemove(

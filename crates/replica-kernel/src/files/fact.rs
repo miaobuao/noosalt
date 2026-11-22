@@ -7,7 +7,7 @@ use protocol_crypto::{
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::{
     AccessDomainId, CanonicalSet, DomainControlId, FactId, ProtocolProfileId, ResourceId,
-    ResourceKind,
+    ResourceKind, ResourceWritePolicy,
 };
 use zeroize::Zeroizing;
 
@@ -30,6 +30,26 @@ pub struct FileVersion {
     pub content: FileContentRef,
     /// Audit reference only; never a substitute for a legal causal dependency.
     pub adopted_from: Option<FactId>,
+    /// Cryptographic write policy locked immutably at genesis (`Some` iff genesis).
+    pub write_policy: Option<ResourceWritePolicy>,
+}
+
+impl FileVersion {
+    pub fn genesis(content: FileContentRef, write_policy: ResourceWritePolicy) -> Self {
+        Self {
+            content,
+            adopted_from: None,
+            write_policy: Some(write_policy),
+        }
+    }
+
+    pub fn next(content: FileContentRef, adopted_from: Option<FactId>) -> Self {
+        Self {
+            content,
+            adopted_from,
+            write_policy: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,11 +71,15 @@ impl WireValue for ResourceMetadata {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::File(file) => {
-                encoder.array(3);
+                encoder.array(4);
                 self.kind().encode(encoder);
                 file.content.encode(encoder);
                 match file.adopted_from {
                     Some(id) => id.encode(encoder),
+                    None => encoder.null(),
+                }
+                match file.write_policy {
+                    Some(policy) => policy.encode(encoder),
                     None => encoder.null(),
                 }
             }
@@ -70,9 +94,10 @@ impl WireValue for ResourceMetadata {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let fields = decoder.array_len()?;
         match (fields, ResourceKind::decode(decoder)?) {
-            (3, ResourceKind::File) => Ok(Self::File(FileVersion {
+            (4, ResourceKind::File) => Ok(Self::File(FileVersion {
                 content: FileContentRef::decode(decoder)?,
                 adopted_from: decoder.optional()?,
+                write_policy: decoder.optional()?,
             })),
             (2, ResourceKind::Directory) => Ok(Self::Directory(DirectoryChange::decode(decoder)?)),
             _ => Err(DecodeError::UnsupportedProfile),
@@ -91,6 +116,7 @@ pub struct ResourceFact {
     /// this set or creates dependencies between adjacent file versions.
     pub parents: CanonicalSet<FactId>,
     pub metadata: ResourceMetadata,
+    pub write_grant: Option<Box<crate::grants::SignedGrantV1>>,
 }
 
 impl ResourceFact {
@@ -109,11 +135,22 @@ impl ResourceFact {
     pub fn is_genesis(&self) -> bool {
         self.parents.as_slice().is_empty()
     }
+
+    pub fn genesis_write_policy(&self) -> Option<ResourceWritePolicy> {
+        match &self.metadata {
+            ResourceMetadata::File(file) => file.write_policy,
+            ResourceMetadata::Directory(
+                DirectoryChange::Initialize { write_policy }
+                | DirectoryChange::InitializeSpace { write_policy, .. },
+            ) => Some(*write_policy),
+            ResourceMetadata::Directory(_) => None,
+        }
+    }
 }
 
 impl WireValue for ResourceFact {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(8);
+        encoder.array(if self.write_grant.is_some() { 9 } else { 8 });
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         self.resource.encode(encoder);
@@ -122,10 +159,16 @@ impl WireValue for ResourceFact {
         self.policy.encode(encoder);
         self.parents.encode(encoder);
         self.metadata.encode(encoder);
+        if let Some(grant) = &self.write_grant {
+            grant.encode(encoder);
+        }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(8)?;
+        let len = decoder.array_len()?;
+        if len != 8 && len != 9 {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             domain: AccessDomainId::decode(decoder)?,
@@ -135,6 +178,11 @@ impl WireValue for ResourceFact {
             policy: DomainControlId::decode(decoder)?,
             parents: CanonicalSet::decode(decoder)?,
             metadata: ResourceMetadata::decode(decoder)?,
+            write_grant: if len == 9 {
+                Some(Box::new(crate::grants::SignedGrantV1::decode(decoder)?))
+            } else {
+                None
+            },
         })
     }
 }
@@ -191,7 +239,12 @@ impl OpenedResourceFact {
         }
         let context = body.context();
         Self::check_material(&context, source, secret)?;
-        let plaintext = Zeroizing::new(body.metadata.to_canonical_bytes());
+        let mut plaintext = Encoder::default();
+        body.metadata.encode(&mut plaintext);
+        if let Some(grant) = &body.write_grant {
+            grant.encode(&mut plaintext);
+        }
+        let plaintext = Zeroizing::new(plaintext.into_bytes());
         let encrypted = seal_fact_metadata(secret, context, &plaintext, entropy)?;
         let original = sign_fact_envelope(encrypted, signer)?;
         verify_fact_envelope(&original)?;
@@ -211,7 +264,19 @@ impl OpenedResourceFact {
         let context = &original.encrypted.header.context;
         Self::check_material(context, source, secret)?;
         let plaintext = open_signed_fact_metadata(secret, &original)?;
-        let metadata = ResourceMetadata::from_canonical_bytes(plaintext.as_bytes())
+        let mut decoder = Decoder::new(plaintext.as_bytes());
+        let metadata = ResourceMetadata::decode(&mut decoder)
+            .map_err(|_| RuleError::InvalidResourceMetadata)?;
+        let write_grant = if decoder.remaining_len() > 0 {
+            Some(Box::new(
+                crate::grants::SignedGrantV1::decode(&mut decoder)
+                    .map_err(|_| RuleError::InvalidResourceMetadata)?,
+            ))
+        } else {
+            None
+        };
+        decoder
+            .finish()
             .map_err(|_| RuleError::InvalidResourceMetadata)?;
         if metadata.kind() != context.kind {
             return Err(RuleError::WrongResourceKind);
@@ -224,6 +289,7 @@ impl OpenedResourceFact {
             policy: context.policy,
             parents: context.parents.clone(),
             metadata,
+            write_grant,
         };
         Ok(Self {
             id: original.id(),

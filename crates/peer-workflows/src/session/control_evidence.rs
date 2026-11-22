@@ -375,7 +375,7 @@ impl<R: Repository> ResourceSession<R> {
         self.local_control_evidence_with_guard(key, &mut || Ok(()))
     }
 
-    fn local_control_evidence_with_guard(
+    pub(super) fn local_control_evidence_with_guard(
         &self,
         key: ControlEvidenceKey,
         guard: &mut impl FnMut() -> Result<(), IntentError>,

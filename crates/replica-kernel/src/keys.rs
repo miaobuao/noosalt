@@ -18,7 +18,7 @@ pub(crate) use history::HistoryGrantSource;
 pub use history::{HistoryGrantPlan, HistoryKeyGrant, HistoryMaterialEvidence};
 pub use phase_access::PhaseAccessGrant;
 pub(crate) use phase_access::PhaseAccessGrantSource;
-pub use sharded::{KeyDistribution, KeyDistributionPayload, KeyShardTree};
+pub use sharded::{KeyDistribution, KeyDistributionPayload, KeyShardTree, PublicReadKeyMaterial};
 
 /// Candidate evidence, not a verified capability. Every selected user's identity
 /// cut is present even if that cut has no eligible receiving device. Each
@@ -152,30 +152,63 @@ pub struct PhaseSecretBinding {
     pub distribution: ObjectId,
 }
 
-/// Original signed envelope data for this device, not a read, publication or
-/// secret-store capability. Receipt cannot complete a metadata seal.
+/// Original signed envelope or public-read distribution data, not a read,
+/// publication or secret-store capability. Receipt cannot complete a metadata seal.
+pub enum PhaseMaterialEvidenceKind<'a> {
+    Envelope {
+        context: &'a EnvelopeContextV1,
+        recipient: EnvelopeRecipientV1,
+        envelope: Box<KeyEnvelopeV1>,
+    },
+    PublicRead(&'a PublicReadKeyMaterial),
+}
+
 pub struct PhaseMaterialEvidence<'a> {
     pub binding: &'a PhaseSecretBinding,
-    pub context: &'a EnvelopeContextV1,
-    pub recipient: EnvelopeRecipientV1,
-    pub envelope: KeyEnvelopeV1,
+    pub kind: PhaseMaterialEvidenceKind<'a>,
 }
 
 impl PhaseMaterialEvidence<'_> {
+    pub fn is_public_read(&self) -> bool {
+        matches!(self.kind, PhaseMaterialEvidenceKind::PublicRead(_))
+    }
+
+    pub fn open_public_read(
+        &self,
+    ) -> Option<Result<protocol_crypto::PhaseSecret, crate::RuleError>> {
+        let PhaseMaterialEvidenceKind::PublicRead(material) = self.kind else {
+            return None;
+        };
+        let secret = protocol_crypto::PhaseSecret::from_bytes(material.phase_secret);
+        if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
+            return Some(Err(
+                protocol_crypto::CryptoError::SecretCommitmentMismatch.into()
+            ));
+        }
+        Some(Ok(secret))
+    }
+
     pub fn decrypt(
         &self,
         receiving: &protocol_crypto::HpkeReceivingKey,
     ) -> Result<protocol_crypto::PhaseSecret, crate::RuleError> {
-        let secret = protocol_crypto::open_key_envelope(
-            self.context,
-            &self.recipient,
-            receiving,
-            &self.envelope,
-        )?;
-        if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
-            return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
+        match &self.kind {
+            PhaseMaterialEvidenceKind::Envelope {
+                context,
+                recipient,
+                envelope,
+            } => {
+                let secret =
+                    protocol_crypto::open_key_envelope(context, recipient, receiving, envelope)?;
+                if !secret.verify_commitment(&self.binding.context, self.binding.commitment) {
+                    return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
+                }
+                Ok(secret)
+            }
+            PhaseMaterialEvidenceKind::PublicRead(_) => self
+                .open_public_read()
+                .expect("public read evidence checked above"),
         }
-        Ok(secret)
     }
 }
 

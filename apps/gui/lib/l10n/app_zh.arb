@@ -469,5 +469,19 @@
   "appNameDesktop": "桌面",
   "defaultUntitledFileName": "未命名.txt",
   "recoveryCardFileTypeLabel": "Noosalt 恢复卡",
-  "serviceTriggerManual": "手动"
+  "serviceTriggerManual": "手动",
+  "personalSpaceBadge": "个人",
+  "packageAvailabilityLabel": "应用可用范围",
+  "packageAvailabilitySpaceScoped": "仅当前空间",
+  "packageAvailabilityGlobal": "我的全部空间",
+  "packageCrossSpaceOrigin": "来自其他空间",
+  "openWithSourceSpaceBadge": "来自 {space}",
+  "@openWithSourceSpaceBadge": {
+    "placeholders": {
+      "space": {
+        "type": "String"
+      }
+    }
+  },
+  "openWithCrossSpaceWarning": "此应用来自其他空间，仅可访问当前打开的这一个文件。"
 }

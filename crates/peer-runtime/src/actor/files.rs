@@ -7,8 +7,9 @@ use peer_workflows::product::{
 use peer_workflows::{IntentError, ProductError};
 use protocol_types::{
     AccessDomainId, EntryId, EntryName, FactId, FileImportId, FileVersionId, OperationId,
-    ResourceKind, ResourceRef, SpaceId, UserId,
+    ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, UserId,
 };
+use replica_kernel::RuleError;
 use replica_kernel::authority::Role;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
@@ -46,6 +47,33 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 space: Some(summary.space),
                 resource: Some(summary.space.root_ref()),
             });
+            events.append(ProductEvent::SpaceChanged {
+                space: summary.space,
+                domain: summary.default_domain,
+            });
+            Ok(summary)
+        })?;
+        self.inner.reconcile_gossip_topics();
+        self.inner.notify_user_gossip();
+        self.inner.notify_domain_gossip(
+            out.default_domain,
+            SyncHintKind::SpaceInitialized(out.space),
+        );
+        Ok(out)
+    }
+
+    pub fn ensure_personal_space(&self, name: EntryName) -> Result<SpaceSummary, RuntimeError> {
+        let out = self.inner.with_state(|state| {
+            let profile = state.protocol_profile;
+            state.invalidate_authoritative_peers();
+            let RuntimeState {
+                host,
+                entropy,
+                events,
+                ..
+            } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let summary = host.ensure_personal_space(profile, name, entropy)?;
             events.append(ProductEvent::SpaceChanged {
                 space: summary.space,
                 domain: summary.default_domain,
@@ -139,6 +167,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         operation: OperationId,
         directory: ResourceRef,
     ) -> Result<FactId, RuntimeError> {
+        self.create_directory_with_policy(operation, directory, ResourceWritePolicy::DomainEditors)
+    }
+
+    pub fn create_directory_with_policy(
+        &self,
+        operation: OperationId,
+        directory: ResourceRef,
+        write_policy: ResourceWritePolicy,
+    ) -> Result<FactId, RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
             state.invalidate_authoritative_peers();
@@ -149,7 +186,13 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 ..
             } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let fact = host.create_directory(operation, directory, profile, entropy)?;
+            let fact = host.create_directory_with_policy(
+                operation,
+                directory,
+                profile,
+                write_policy,
+                entropy,
+            )?;
             events.append(ProductEvent::OperationUpdated {
                 operation,
                 domain: Some(directory.domain),
@@ -177,6 +220,25 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         name: EntryName,
         child: ResourceRef,
     ) -> Result<(EntryId, FactId, FactId), RuntimeError> {
+        self.create_mounted_directory_with_policy(
+            create_operation,
+            mount_operation,
+            parent,
+            name,
+            child,
+            None,
+        )
+    }
+
+    pub fn create_mounted_directory_with_policy(
+        &self,
+        create_operation: OperationId,
+        mount_operation: OperationId,
+        parent: ResourceRef,
+        name: EntryName,
+        child: ResourceRef,
+        write_policy: Option<ResourceWritePolicy>,
+    ) -> Result<(EntryId, FactId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
             state.invalidate_authoritative_peers();
@@ -187,13 +249,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 ..
             } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let (entry, child_fact, mount_fact) = host.create_mounted_directory(
+            let (entry, child_fact, mount_fact) = host.create_mounted_directory_with_policy(
                 create_operation,
                 mount_operation,
                 parent,
                 name,
                 child,
                 profile,
+                write_policy,
                 entropy,
             )?;
             events.append(ProductEvent::OperationUpdated {
@@ -458,6 +521,28 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         target: ResourceRef,
         bytes: &[u8],
     ) -> Result<(FileSaveReceipt, EntryId, FactId), RuntimeError> {
+        self.create_mounted_file_with_policy(
+            import,
+            mount_operation,
+            parent,
+            name,
+            target,
+            None,
+            bytes,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn create_mounted_file_with_policy(
+        &self,
+        import: FileImportId,
+        mount_operation: OperationId,
+        parent: ResourceRef,
+        name: EntryName,
+        target: ResourceRef,
+        write_policy: Option<ResourceWritePolicy>,
+        bytes: &[u8],
+    ) -> Result<(FileSaveReceipt, EntryId, FactId), RuntimeError> {
         let out = self.inner.with_state(|state| {
             let profile = state.protocol_profile;
             state.invalidate_authoritative_peers();
@@ -468,13 +553,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 ..
             } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let (receipt, entry, mount_fact) = host.create_mounted_file(
+            let (receipt, entry, mount_fact) = host.create_mounted_file_with_policy(
                 import,
                 mount_operation,
                 parent,
                 name,
                 target,
                 profile,
+                write_policy,
                 bytes,
                 entropy,
             )?;
@@ -695,6 +781,33 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     pub fn list_file_tips(&self, target: ResourceRef) -> Result<Vec<FileVersionId>, RuntimeError> {
         self.inner
             .with_committed_state_now(|state| Ok(state.host_mut()?.list_file_tips(target)?))
+    }
+
+    pub async fn resource_write_policy_committed(
+        &self,
+        target: ResourceRef,
+    ) -> Result<Option<(ResourceWritePolicy, UserId)>, RuntimeError> {
+        self.inner
+            .with_committed_state_blocking(move |state| {
+                let mut out = None;
+                state
+                    .host_mut()?
+                    .with_session_and_objects(|session, _, caller| {
+                        let proofs = session.cached_resource_seal_proofs(target)?;
+                        let kernel = session.kernel()?;
+                        let handle =
+                            match kernel.open_read(caller, target.domain, target.resource, &proofs)
+                            {
+                                Ok(h) => h,
+                                Err(RuleError::MissingResource(_)) => return Ok(()),
+                                Err(e) => return Err(e.into()),
+                            };
+                        out = kernel.resource_write_policy(&handle)?;
+                        Ok(())
+                    })?;
+                Ok(out)
+            })
+            .await
     }
 
     pub async fn list_file_tips_committed(

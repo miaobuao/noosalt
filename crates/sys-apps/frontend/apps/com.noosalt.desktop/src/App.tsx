@@ -218,8 +218,15 @@ export function App() {
 
     const el = document.createElement("noosalt-app") as NoosaltAppElement;
     const bounds = getHostBounds();
-    const remembered = savedWindowRects()[launchResult.appId];
-    const hasOpenSameApp = windows().some((w) => w.appId === launchResult.appId);
+    const rectKey = launchResult.sourceSpaceHex
+      ? `${launchResult.sourceSpaceHex}:${launchResult.appId}`
+      : launchResult.appId;
+    const remembered = savedWindowRects()[rectKey] ?? savedWindowRects()[launchResult.appId];
+    const hasOpenSameApp = windows().some(
+      (w) =>
+        w.appId === launchResult.appId &&
+        (w.launch().sourceSpaceHex ?? null) === (launchResult.sourceSpaceHex ?? null),
+    );
     const initialRect =
       remembered && !hasOpenSameApp
         ? clampWindowRect(remembered, bounds.width, bounds.height)
@@ -325,7 +332,11 @@ export function App() {
   async function spawnNewWindow(app: PackageSummary) {
     if (spawning) return;
     if (app.launchMode === "single_instance") {
-      const existing = windows().find((w) => w.appId === app.appId);
+      const existing = windows().find(
+        (w) =>
+          w.appId === app.appId &&
+          (w.launch().sourceSpaceHex ?? null) === (app.sourceSpaceHex ?? null),
+      );
       if (existing) {
         focusWindow(existing.pid);
         return;
@@ -333,7 +344,10 @@ export function App() {
     }
     spawning = true;
     try {
-      const launch = await noosalt.proc.spawn(app.appId);
+      const launch = await noosalt.proc.spawn(
+        app.appId,
+        app.sourceSpaceHex ? { sourceSpaceHex: app.sourceSpaceHex } : undefined,
+      );
       if (!launch || !launch.pid) return;
       createWindow(launch, null);
     } finally {
@@ -549,9 +563,12 @@ export function App() {
                       const target = windows().find((w) => w.pid === pid);
                       if (target) {
                         target.setRect(nextRect);
+                        const rectKey = target.launch().sourceSpaceHex
+                          ? `${target.launch().sourceSpaceHex}:${target.appId}`
+                          : target.appId;
                         setSavedWindowRects((prev) => ({
                           ...prev,
-                          [target.appId]: nextRect,
+                          [rectKey]: nextRect,
                         }));
                       }
                     }}

@@ -10,8 +10,9 @@ use protocol_types::control::ControlScope;
 use protocol_types::envelope::DomainIndexCommitment;
 use protocol_types::seal::HistorySeal;
 use protocol_types::{
-    AccessDomainId, CanonicalSet, DomainControlId, Ed25519Signature, FactId, IntentNonce,
-    InvitationId, ManagementKeyId, ObjectId, ResourceId, UserControlId, UserId,
+    AccessDomainId, CanonicalSet, DomainControlId, DomainVisibility, Ed25519Signature, FactId,
+    GroupId, IntentNonce, InvitationId, ManagementKeyId, ObjectId, ResourceId, ResourceWritePolicy,
+    UserControlId, UserId,
 };
 
 use crate::control::{ControlAction, next};
@@ -42,6 +43,11 @@ impl Role {
     pub fn can_edit(self) -> bool {
         self != Self::Viewer
     }
+
+    pub fn is_manager_or_owner(self) -> bool {
+        matches!(self, Self::Owner | Self::Manager { .. })
+    }
+
     fn can_host(self) -> bool {
         matches!(self, Self::Owner | Self::Manager { .. })
     }
@@ -147,6 +153,14 @@ pub enum DomainChange {
     RevokeGrant {
         grant_id: InvitationId,
     },
+    SetGroupMember {
+        group: GroupId,
+        user: UserId,
+        active: bool,
+    },
+    RevokeWriteGrant {
+        grant: InvitationId,
+    },
     GrantPhaseAccess {
         grant: Box<PhaseAccessGrant>,
     },
@@ -224,6 +238,22 @@ impl WireValue for DomainChange {
                 encoder.unsigned(8);
                 grant.encode(encoder);
             }
+            Self::SetGroupMember {
+                group,
+                user,
+                active,
+            } => {
+                encoder.array(4);
+                encoder.unsigned(9);
+                group.encode(encoder);
+                user.encode(encoder);
+                encoder.boolean(*active);
+            }
+            Self::RevokeWriteGrant { grant } => {
+                encoder.array(2);
+                encoder.unsigned(10);
+                grant.encode(encoder);
+            }
         }
     }
 
@@ -257,6 +287,14 @@ impl WireValue for DomainChange {
             }),
             (2, 7) => Ok(Self::RevokeGrant {
                 grant_id: InvitationId::decode(decoder)?,
+            }),
+            (4, 9) => Ok(Self::SetGroupMember {
+                group: GroupId::decode(decoder)?,
+                user: UserId::decode(decoder)?,
+                active: decoder.boolean()?,
+            }),
+            (2, 10) => Ok(Self::RevokeWriteGrant {
+                grant: InvitationId::decode(decoder)?,
             }),
             (2, 8) => Ok(Self::GrantPhaseAccess {
                 grant: Box::new(PhaseAccessGrant::decode(decoder)?),
@@ -303,6 +341,7 @@ pub struct DomainGenesis {
     pub manager: Appointment,
     pub host: DeviceRef,
     pub index_commitment: DomainIndexCommitment,
+    pub visibility: DomainVisibility,
     pub nonce: IntentNonce,
     pub signature: Ed25519Signature,
 }
@@ -317,6 +356,29 @@ impl DomainGenesis {
         nonce: IntentNonce,
         signer: &impl DeviceSigner,
     ) -> Result<Self, RuleError> {
+        Self::sign_with_visibility(
+            domain,
+            owner,
+            manager,
+            host,
+            index_commitment,
+            DomainVisibility::PrivateEncrypted,
+            nonce,
+            signer,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub fn sign_with_visibility(
+        domain: AccessDomainId,
+        owner: DeviceRef,
+        manager: Appointment,
+        host: DeviceRef,
+        index_commitment: DomainIndexCommitment,
+        visibility: DomainVisibility,
+        nonce: IntentNonce,
+        signer: &impl DeviceSigner,
+    ) -> Result<Self, RuleError> {
         if signer.device_id() != owner.subject.device {
             return Err(RuleError::WrongSubject);
         }
@@ -326,6 +388,7 @@ impl DomainGenesis {
             manager,
             host,
             index_commitment,
+            visibility,
             nonce,
             signature: Ed25519Signature::from_bytes([0; 64]),
         };
@@ -336,7 +399,11 @@ impl DomainGenesis {
 
     fn body_bytes(&self) -> Vec<u8> {
         let mut encoder = Encoder::default();
-        encoder.array(7);
+        encoder.array(if self.visibility == DomainVisibility::PublicRead {
+            8
+        } else {
+            7
+        });
         SchemaVersion.encode(&mut encoder);
         self.domain.encode(&mut encoder);
         self.owner.encode(&mut encoder);
@@ -344,6 +411,9 @@ impl DomainGenesis {
         self.host.encode(&mut encoder);
         self.index_commitment.encode(&mut encoder);
         self.nonce.encode(&mut encoder);
+        if self.visibility == DomainVisibility::PublicRead {
+            self.visibility.encode(&mut encoder);
+        }
         encoder.into_bytes()
     }
 
@@ -401,6 +471,8 @@ impl ControlRecord<DomainProposal> {
             DomainChange::Seal
             | DomainChange::SetMember { .. }
             | DomainChange::RevokeGrant { .. }
+            | DomainChange::SetGroupMember { .. }
+            | DomainChange::RevokeWriteGrant { .. }
             | DomainChange::Handoff { .. }
             | DomainChange::TransferOwnership { .. } => {}
         }
@@ -418,15 +490,34 @@ impl WireValue for DomainGenesis {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         decoder.array(2)?;
         let mut body = Decoder::new(decoder.bytes()?);
-        body.array(7)?;
+        let len = body.array_len()?;
+        if len != 7 && len != 8 {
+            return Err(DecodeError::UnsupportedProfile);
+        }
         SchemaVersion::decode(&mut body)?;
+        let domain = AccessDomainId::decode(&mut body)?;
+        let owner = DeviceRef::decode(&mut body)?;
+        let manager = Appointment::decode(&mut body)?;
+        let host = DeviceRef::decode(&mut body)?;
+        let index_commitment = DomainIndexCommitment::decode(&mut body)?;
+        let nonce = IntentNonce::decode(&mut body)?;
+        let visibility = if len == 8 {
+            let vis = DomainVisibility::decode(&mut body)?;
+            if vis != DomainVisibility::PublicRead {
+                return Err(DecodeError::NonCanonical);
+            }
+            vis
+        } else {
+            DomainVisibility::PrivateEncrypted
+        };
         let value = Self {
-            domain: AccessDomainId::decode(&mut body)?,
-            owner: DeviceRef::decode(&mut body)?,
-            manager: Appointment::decode(&mut body)?,
-            host: DeviceRef::decode(&mut body)?,
-            index_commitment: DomainIndexCommitment::decode(&mut body)?,
-            nonce: IntentNonce::decode(&mut body)?,
+            domain,
+            owner,
+            manager,
+            host,
+            index_commitment,
+            visibility,
+            nonce,
             signature: Ed25519Signature::decode(decoder)?,
         };
         body.finish()?;
@@ -517,6 +608,7 @@ struct DomainMember {
 
 #[derive(Clone)]
 struct DomainState {
+    visibility: DomainVisibility,
     members: PersistentMap<UserId, DomainMember>,
     owner: UserId,
     manager: Appointment,
@@ -526,18 +618,76 @@ struct DomainState {
     keys: Option<Arc<PhaseKeySource>>,
     revoked_grants: PersistentSet<InvitationId>,
     grant_uses: PersistentMap<InvitationId, u32>,
+    groups: PersistentMap<GroupId, DomainGroupState>,
+    revoked_write_grants: PersistentSet<InvitationId>,
 }
 
 /// Exact policy evidence for historical validation, not current service access.
+/// Active membership and revocation barrier for one scoped write group.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DomainGroupState {
+    pub(crate) members: PersistentSet<UserId>,
+    pub(crate) epoch: u64,
+    pub(crate) epoch_start: Option<DomainControlId>,
+}
+
 pub struct WriterAuthorization {
     pub(crate) domain: AccessDomainId,
+    pub(crate) domain_genesis: DomainControlId,
     pub(crate) policy: DomainControlId,
     pub(crate) phase: u64,
     pub(crate) device: DeviceRef,
+    pub(crate) role: Role,
+    pub(crate) groups: BTreeSet<GroupId>,
+    pub(crate) manager_users: BTreeSet<UserId>,
+    pub(crate) revoked_write_grants: PersistentSet<InvitationId>,
+}
+
+impl WriterAuthorization {
+    pub(crate) fn in_write_group(&self, policy: ResourceWritePolicy) -> bool {
+        match policy {
+            ResourceWritePolicy::Group(group) => self.groups.contains(&group),
+            _ => false,
+        }
+    }
+
+    /// Verify syntactic signature, scope, revocation status, and issuer domain role
+    /// for an off-chain `GrantAction::WriteResource`. Caller (`Kernel`) must also
+    /// verify the issuer device identity and live head revocation/role when admitting.
+    pub(crate) fn has_valid_write_grant(
+        &self,
+        fact: &crate::files::ResourceFact,
+    ) -> Result<bool, RuleError> {
+        let Some(grant) = fact.write_grant.as_deref() else {
+            return Ok(false);
+        };
+        grant.verify_signature()?;
+        let Some(action) = grant.write_resource() else {
+            return Err(RuleError::InvalidChange);
+        };
+        if action.domain != fact.domain
+            || action.domain != self.domain
+            || action.domain_genesis != self.domain_genesis
+            || action.resource != fact.resource
+        {
+            return Err(RuleError::WrongScope);
+        }
+        if action.grantee != fact.author.subject.user || action.grantee != self.device.subject.user
+        {
+            return Err(RuleError::WrongSubject);
+        }
+        if self.revoked_write_grants.contains(&grant.grant_id)
+            || !self.manager_users.contains(&grant.issuer.subject.user)
+        {
+            return Err(RuleError::NotAuthorized);
+        }
+        Ok(true)
+    }
 }
 
 pub struct Authority {
     domain: AccessDomainId,
+    visibility: DomainVisibility,
     index: DomainIndexBinding,
     journal: Journal<DomainState>,
     domain_control: crate::lifetime::Lifetime,
@@ -603,6 +753,7 @@ impl Authority {
         )?;
         let genesis_id = genesis.id();
         let state = DomainState {
+            visibility: genesis.visibility,
             members: PersistentMap::from([(
                 genesis.owner.subject.user,
                 DomainMember {
@@ -618,9 +769,12 @@ impl Authority {
             keys: None,
             revoked_grants: PersistentSet::new(),
             grant_uses: PersistentMap::new(),
+            groups: PersistentMap::new(),
+            revoked_write_grants: PersistentSet::new(),
         };
         Ok(Self {
             domain: genesis.domain,
+            visibility: genesis.visibility,
             index: DomainIndexBinding {
                 domain: genesis.domain,
                 genesis: genesis_id,
@@ -645,6 +799,9 @@ impl Authority {
 
     pub fn domain(&self) -> AccessDomainId {
         self.domain
+    }
+    pub fn visibility(&self) -> DomainVisibility {
+        self.visibility
     }
     pub fn domain_index_binding(&self) -> &DomainIndexBinding {
         &self.index
@@ -816,6 +973,71 @@ impl Authority {
             .ok_or(RuleError::NotAuthorized)
     }
 
+    /// Read authorization for encrypted domain payloads: `PublicRead` allows
+    /// non-member reads while `PrivateEncrypted` remains member-only.
+    pub fn can_read_content(&self, user: UserId) -> Result<(), RuleError> {
+        let head = self.qualified_head()?;
+        if head.state.visibility == DomainVisibility::PublicRead {
+            return Ok(());
+        }
+        self.can_read(user)
+    }
+
+    pub fn is_group_member(&self, group: GroupId, user: UserId) -> Result<bool, RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .groups
+            .get(&group)
+            .is_some_and(|state| state.members.contains(&user)))
+    }
+
+    pub fn group_epoch(&self, group: GroupId) -> Result<(u64, Option<DomainControlId>), RuleError> {
+        let head = self.qualified_head()?;
+        Ok(head
+            .state
+            .groups
+            .get(&group)
+            .map_or((0, None), |state| (state.epoch, state.epoch_start)))
+    }
+
+    pub fn is_write_grant_revoked(&self, grant: InvitationId) -> Result<bool, RuleError> {
+        Ok(self
+            .qualified_head()?
+            .state
+            .revoked_write_grants
+            .contains(&grant))
+    }
+
+    /// Enforce per-group scoped write barrier: if a group removed a member after
+    /// `cited_policy` (bumping `epoch` and setting `epoch_start`), writes to that
+    /// group's resources citing controls before the barrier fail with `ClosedPhase`
+    /// without disrupting other groups or policies.
+    pub fn check_group_write_barrier(
+        &self,
+        group: GroupId,
+        cited_policy: DomainControlId,
+    ) -> Result<(), RuleError> {
+        let head = self.qualified_head()?;
+        let (head_epoch, head_start) = head
+            .state
+            .groups
+            .get(&group)
+            .map_or((0, None), |state| (state.epoch, state.epoch_start));
+        let cited_entry = self.control_entry(cited_policy.object_id())?;
+        let cited_epoch = cited_entry
+            .state
+            .groups
+            .get(&group)
+            .map_or(0, |state| state.epoch);
+        if cited_epoch != head_epoch
+            || head_start.is_some_and(|start| !self.selected_history.contains(cited_policy, start))
+        {
+            return Err(RuleError::ClosedPhase);
+        }
+        Ok(())
+    }
+
     pub(crate) fn qualified_head(&self) -> Result<QualifiedDomainHead<'_>, RuleError> {
         self.require_management()?;
         if self.status() == ControlStatus::Fork {
@@ -843,6 +1065,17 @@ impl Authority {
         } else {
             Err(RuleError::NotAuthorized)
         }
+    }
+
+    pub fn current_role(&self, user: UserId) -> Result<Role, RuleError> {
+        self.require_management()?;
+        self.journal
+            .current()?
+            .1
+            .members
+            .get(&user)
+            .map(|member| member.role)
+            .ok_or(RuleError::NotAuthorized)
     }
 
     pub fn members(&self) -> Result<Vec<UserId>, RuleError> {
@@ -874,6 +1107,26 @@ impl Authority {
             .current()?
             .1
             .revoked_grants
+            .iter()
+            .copied()
+            .collect())
+    }
+
+    pub fn groups(&self) -> Result<BTreeMap<GroupId, BTreeSet<UserId>>, RuleError> {
+        Ok(self
+            .qualified_head()?
+            .state
+            .groups
+            .iter()
+            .map(|(&group, state)| (group, state.members.iter().copied().collect()))
+            .collect())
+    }
+
+    pub fn revoked_write_grants(&self) -> Result<BTreeSet<InvitationId>, RuleError> {
+        Ok(self
+            .qualified_head()?
+            .state
+            .revoked_write_grants
             .iter()
             .copied()
             .collect())
@@ -1056,7 +1309,9 @@ impl Authority {
         user: UserId,
     ) -> Result<&Arc<PhaseKeySource>, RuleError> {
         let head = self.qualified_head()?;
-        if !head.state.members.contains_key(&user) {
+        if head.state.visibility != DomainVisibility::PublicRead
+            && !head.state.members.contains_key(&user)
+        {
             return Err(RuleError::NotAuthorized);
         }
         head.state.keys.as_ref().ok_or(RuleError::WaitingKeys)
@@ -1069,7 +1324,8 @@ impl Authority {
         policy: DomainControlId,
     ) -> Result<&Arc<PhaseKeySource>, RuleError> {
         let head = self.qualified_head()?;
-        if !head.state.members.contains_key(&user)
+        if (head.state.visibility != DomainVisibility::PublicRead
+            && !head.state.members.contains_key(&user))
             || !self.selected_history.contains(head.control, policy)
         {
             return Err(RuleError::NotAuthorized);
@@ -1095,6 +1351,7 @@ impl Authority {
                     return Err(RuleError::NotAuthorized);
                 }
             }
+            KeyDistributionPayload::PublicRead(_) => {}
         }
         Ok(source)
     }
@@ -1141,19 +1398,32 @@ impl Authority {
         device: &VerifiedDevice,
     ) -> Result<WriterAuthorization, RuleError> {
         let entry = self.control_entry(policy.object_id())?;
-        if !entry
+        let user = device.reference().subject.user;
+        let Some(member) = entry.state.members.get(&user) else {
+            return Err(RuleError::NotAuthorized);
+        };
+        let groups = entry
+            .state
+            .groups
+            .iter()
+            .filter_map(|(&group, state)| state.members.contains(&user).then_some(group))
+            .collect();
+        let manager_users = entry
             .state
             .members
-            .get(&device.reference().subject.user)
-            .is_some_and(|member| member.role.can_edit())
-        {
-            return Err(RuleError::NotAuthorized);
-        }
+            .iter()
+            .filter_map(|(&uid, m)| m.role.is_manager_or_owner().then_some(uid))
+            .collect();
         Ok(WriterAuthorization {
             domain: self.domain,
+            domain_genesis: self.index.genesis,
             policy,
             phase: entry.state.phase,
             device: device.reference(),
+            role: member.role,
+            groups,
+            manager_users,
+            revoked_write_grants: entry.state.revoked_write_grants.clone(),
         })
     }
 
@@ -1348,6 +1618,19 @@ impl Authority {
         {
             return Err(RuleError::WrongScope);
         }
+        if previous.state.visibility == DomainVisibility::PublicRead
+            && matches!(
+                &request.action.change,
+                DomainChange::GrantHistory { .. }
+                    | DomainChange::GrantPhaseAccess { .. }
+                    | DomainChange::SetMember {
+                        role: Some(Role::Viewer),
+                        ..
+                    }
+            )
+        {
+            return Err(RuleError::InvalidChange);
+        }
         if let DomainChange::GrantHistory { grant } = &request.action.change {
             self.check_history_grant_requester(request.requester.subject.user, &grant.plan)?;
             if grant.plan.recipients.base != request.predecessor {
@@ -1367,13 +1650,19 @@ impl Authority {
             if admit.domain != self.domain || admit.domain_genesis != self.index.genesis {
                 return Err(RuleError::WrongScope);
             }
-            if admit.role == Role::Owner {
+            if admit.role == Role::Owner
+                || (previous.state.visibility == DomainVisibility::PublicRead
+                    && admit.role == Role::Viewer)
+            {
                 return Err(RuleError::InvalidChange);
             }
             if let GrantAudience::Targeted(expected) = admit.audience
                 && *expected != *user
             {
                 return Err(RuleError::WrongSubject);
+            }
+            if previous.state.visibility == DomainVisibility::PublicRead && phase_grant.is_some() {
+                return Err(RuleError::InvalidChange);
             }
             if let Some(pg) = phase_grant {
                 if !admit.include_history {
@@ -1557,6 +1846,7 @@ impl Authority {
         if owner_of(&state) != recovery.owner {
             return Err(RuleError::OwnershipUnproven);
         }
+        let mut all_groups: BTreeSet<GroupId> = state.groups.keys().copied().collect();
         let mut phase = state.phase;
         for parent in &cut {
             let parent_state = &self.journal.get(*parent)?.state;
@@ -1565,6 +1855,10 @@ impl Authority {
             }
             state.management_keys.extend(&parent_state.management_keys);
             state.revoked_grants.extend(&parent_state.revoked_grants);
+            state
+                .revoked_write_grants
+                .extend(&parent_state.revoked_write_grants);
+            all_groups.extend(parent_state.groups.keys().copied());
             for (&grant_id, &uses) in &parent_state.grant_uses {
                 if let Some(entry) = state.grant_uses.get_mut(&grant_id) {
                     *entry = (*entry).max(uses);
@@ -1585,6 +1879,54 @@ impl Authority {
                 }
             });
         }
+        let selected_state = &self.journal.get(recovery.selected.object_id())?.state;
+        let mut recovered_groups = PersistentMap::new();
+        for gid in all_groups {
+            let mut max_epoch = selected_state.groups.get(&gid).map_or(0, |g| g.epoch);
+            let mut intersection: BTreeSet<UserId> = selected_state
+                .groups
+                .get(&gid)
+                .map_or_else(BTreeSet::new, |g| g.members.iter().copied().collect());
+            let mut branch_sizes = vec![intersection.len()];
+            for parent in &cut {
+                let bg = self.journal.get(*parent)?.state.groups.get(&gid);
+                max_epoch = max_epoch.max(bg.map_or(0, |g| g.epoch));
+                let b_members: BTreeSet<UserId> =
+                    bg.map_or_else(BTreeSet::new, |g| g.members.iter().copied().collect());
+                branch_sizes.push(b_members.len());
+                intersection.retain(|user| b_members.contains(user));
+            }
+            intersection.retain(|user| {
+                state
+                    .members
+                    .get(user)
+                    .is_some_and(|member| member.role.can_edit())
+            });
+            let narrowed = branch_sizes.into_iter().any(|len| len > intersection.len());
+            let (epoch, epoch_start) = if narrowed {
+                (
+                    max_epoch
+                        .checked_add(1)
+                        .ok_or(RuleError::CounterExhausted)?,
+                    Some(id),
+                )
+            } else if max_epoch > 0 {
+                (max_epoch, Some(id))
+            } else {
+                (0, None)
+            };
+            if !intersection.is_empty() || epoch > 0 {
+                recovered_groups.insert(
+                    gid,
+                    DomainGroupState {
+                        members: intersection.into_iter().collect(),
+                        epoch,
+                        epoch_start,
+                    },
+                );
+            }
+        }
+        state.groups = recovered_groups;
         debug_assert!(
             state
                 .members
@@ -1632,6 +1974,28 @@ impl Authority {
                 if !role.can_host() {
                     return Err(RuleError::NotAuthorized);
                 }
+                match (previous.visibility, &distribution.payload) {
+                    (
+                        DomainVisibility::PrivateEncrypted,
+                        KeyDistributionPayload::Inline(_) | KeyDistributionPayload::External,
+                    ) => {}
+                    (
+                        DomainVisibility::PublicRead,
+                        KeyDistributionPayload::PublicRead(material),
+                    ) => {
+                        if distribution.member_count != 0
+                            || distribution.recipient_count != 0
+                            || distribution.shard_count != 0
+                            || distribution.plan_root != ObjectId::from_bytes([0; 32])
+                            || distribution.shards_root != ObjectId::from_bytes([0; 32])
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                        distribution
+                            .verify_public_read_material(material, self.index.commitment)?;
+                    }
+                    _ => return Err(RuleError::InvalidChange),
+                }
                 state.phase = next(state.phase)?;
                 let dist_id = distribution.id();
                 let source = self
@@ -1641,13 +2005,22 @@ impl Authority {
                     .unwrap_or_else(|| Arc::new(PhaseKeySource::new(*distribution.clone())));
                 state.keys = Some(source);
             }
-            DomainChange::GrantHistory { .. } => {}
+            DomainChange::GrantHistory { .. } => {
+                if previous.visibility == DomainVisibility::PublicRead {
+                    return Err(RuleError::InvalidChange);
+                }
+            }
             DomainChange::SetMember {
                 user,
                 role: next_role,
             } => {
                 let old = previous.members.get(user).map(|member| member.role);
                 if old == Some(Role::Owner) || *next_role == Some(Role::Owner) || old == *next_role
+                {
+                    return Err(RuleError::InvalidChange);
+                }
+                if previous.visibility == DomainVisibility::PublicRead
+                    && *next_role == Some(Role::Viewer)
                 {
                     return Err(RuleError::InvalidChange);
                 }
@@ -1672,6 +2045,20 @@ impl Authority {
                     }
                     None => {
                         state.members.remove(user);
+                    }
+                }
+                if next_role.is_none() || next_role.is_some_and(|target| !target.can_edit()) {
+                    let group_ids: Vec<GroupId> = state.groups.keys().copied().collect();
+                    for gid in group_ids {
+                        if let Some(group_state) = state.groups.get_mut(&gid)
+                            && group_state.members.remove(user)
+                        {
+                            group_state.epoch = group_state
+                                .epoch
+                                .checked_add(1)
+                                .ok_or(RuleError::CounterExhausted)?;
+                            group_state.epoch_start = Some(control_id);
+                        }
                     }
                 }
                 state.phase = next(state.phase)?;
@@ -1785,7 +2172,7 @@ impl Authority {
                     {
                         return Err(RuleError::WrongScope);
                     }
-                } else {
+                } else if previous.visibility != DomainVisibility::PublicRead {
                     state.phase = next(state.phase)?;
                     state.keys = None;
                 }
@@ -1795,6 +2182,45 @@ impl Authority {
                     return Err(RuleError::NotAuthorized);
                 }
                 if !state.revoked_grants.insert(*grant_id) {
+                    return Err(RuleError::InvalidChange);
+                }
+            }
+            DomainChange::SetGroupMember {
+                group,
+                user,
+                active,
+            } => {
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if *active {
+                    let Some(member) = previous.members.get(user) else {
+                        return Err(RuleError::NotAuthorized);
+                    };
+                    if !member.role.can_edit() {
+                        return Err(RuleError::InvalidChange);
+                    }
+                    let mut group_state = state.groups.get(group).cloned().unwrap_or_default();
+                    group_state.members.insert(*user);
+                    state.groups.insert(*group, group_state);
+                } else {
+                    let mut group_state = state.groups.get(group).cloned().unwrap_or_default();
+                    if !group_state.members.remove(user) {
+                        return Err(RuleError::InvalidChange);
+                    }
+                    group_state.epoch = group_state
+                        .epoch
+                        .checked_add(1)
+                        .ok_or(RuleError::CounterExhausted)?;
+                    group_state.epoch_start = Some(control_id);
+                    state.groups.insert(*group, group_state);
+                }
+            }
+            DomainChange::RevokeWriteGrant { grant } => {
+                if !role.can_host() {
+                    return Err(RuleError::NotAuthorized);
+                }
+                if !state.revoked_write_grants.insert(*grant) {
                     return Err(RuleError::InvalidChange);
                 }
             }

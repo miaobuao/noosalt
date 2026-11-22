@@ -1410,6 +1410,13 @@ class _MobileSpaceCard extends StatelessWidget {
                           const SizedBox(height: 6),
                           Row(
                             children: [
+                              if (space.isPersonal) ...[
+                                StatusPill(
+                                  label: l10n.personalSpaceBadge,
+                                  color: cs.tertiary,
+                                ),
+                                const SizedBox(width: 6),
+                              ],
                               StatusPill(
                                 label: roleLabel,
                                 color: cs.primary,
@@ -1485,11 +1492,14 @@ class _SpaceRailItem extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
     return Semantics(
       button: true,
       selected: selected,
       child: Tooltip(
-        message: '${space.name} · $roleLabel',
+        message: space.isPersonal
+            ? '${space.name} (${l10n.personalSpaceBadge}) · $roleLabel'
+            : '${space.name} · $roleLabel',
         child: Stack(
           alignment: Alignment.centerLeft,
           children: [
@@ -1601,6 +1611,7 @@ class _SpaceNavItemState extends State<_SpaceNavItem> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final l10n = AppLocalizations.of(context)!;
     final bg = widget.selected
         ? cs.secondaryContainer
         : _hovered
@@ -1655,6 +1666,13 @@ class _SpaceNavItemState extends State<_SpaceNavItem> {
                         ),
                       ),
                       const SizedBox(width: 6),
+                      if (widget.space.isPersonal) ...[
+                        StatusPill(
+                          label: l10n.personalSpaceBadge,
+                          color: cs.tertiary,
+                        ),
+                        const SizedBox(width: 4),
+                      ],
                       StatusPill(
                         label: widget.roleLabel,
                         color:

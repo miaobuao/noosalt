@@ -469,5 +469,19 @@
   "appNameDesktop": "Desktop",
   "defaultUntitledFileName": "untitled.txt",
   "recoveryCardFileTypeLabel": "Noosalt Recovery Card",
-  "serviceTriggerManual": "manual"
+  "serviceTriggerManual": "manual",
+  "personalSpaceBadge": "Personal",
+  "packageAvailabilityLabel": "App Availability",
+  "packageAvailabilitySpaceScoped": "This Space only",
+  "packageAvailabilityGlobal": "All my Spaces",
+  "packageCrossSpaceOrigin": "From another Space",
+  "openWithSourceSpaceBadge": "From {space}",
+  "@openWithSourceSpaceBadge": {
+    "placeholders": {
+      "space": {
+        "type": "String"
+      }
+    }
+  },
+  "openWithCrossSpaceWarning": "This app belongs to another Space and can only access this single file."
 }

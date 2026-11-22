@@ -13,12 +13,12 @@ const MAX_TMP_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TMP_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn drive<F: std::future::Future>(fut: F) -> F::Output {
+pub(crate) async fn drive<F: std::future::Future>(fut: F) -> F::Output {
     fut.await
 }
 
 #[cfg(target_arch = "wasm32")]
-fn drive<'a, F: std::future::Future + 'a>(
+pub(crate) fn drive<'a, F: std::future::Future + 'a>(
     fut: F,
 ) -> impl std::future::Future<Output = F::Output> + Send + 'a {
     send_wrapper::SendWrapper::new(Box::pin(fut))

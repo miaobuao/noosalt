@@ -257,6 +257,7 @@ fn file_intent() -> FileWriteIntent {
     FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
         content: content(ObjectId::from_bytes([0x82; 32]), u64::MAX),
     }
 }

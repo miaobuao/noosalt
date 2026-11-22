@@ -798,7 +798,15 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           undefined,
           opts,
         ),
-      mkdir: (path, opts) => call("vfs.mkdir", { path }, undefined, opts),
+      mkdir: (path, opts) =>
+        call(
+          "vfs.mkdir",
+          opts?.writePolicy !== undefined
+            ? { path, writePolicy: opts.writePolicy }
+            : { path },
+          undefined,
+          opts,
+        ),
       remove: (path, opts) => call("vfs.remove", { path }, undefined, opts),
       rename: (from, to, opts) => call("vfs.rename", { from, to }, undefined, opts),
       mounts: (opts) => call("vfs.mounts", {}, undefined, opts),
@@ -883,10 +891,22 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     pkg: {
       listInstalled: (opts) => call("pkg.listInstalled", {}, undefined, opts),
       listCatalog: (opts) => call("pkg.listCatalog", {}, undefined, opts),
-      inspect: (appId, opts) => call("pkg.inspect", { appId }, undefined, opts),
-      install: (appId, opts) => call("pkg.install", { appId }, undefined, opts),
-      update: (appId, opts) => call("pkg.update", { appId }, undefined, opts),
-      uninstall: (appId, opts) => call("pkg.uninstall", { appId }, undefined, opts),
+      inspect: (appId, opts) => {
+        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        return call("pkg.inspect", Object.assign({ appId }, rest), undefined, callOpts);
+      },
+      install: (appId, opts) => {
+        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        return call("pkg.install", Object.assign({ appId }, rest), undefined, callOpts);
+      },
+      update: (appId, opts) => {
+        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        return call("pkg.update", Object.assign({ appId }, rest), undefined, callOpts);
+      },
+      uninstall: (appId, opts) => {
+        const { rest, callOpts } = stripCallOptions(opts as Record<string, unknown> | undefined);
+        return call("pkg.uninstall", Object.assign({ appId }, rest), undefined, callOpts);
+      },
     },
     bindings: {
       list: (opts) => call("bindings.list", {}, undefined, opts),

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use crate::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
+    VfsWritePolicy,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -79,6 +80,23 @@ impl VfsBackend for ReadOnlyBackend {
         _path: &'a VfsPath,
         _data: &'a [u8],
         _expected_version_hex: Option<&'a str>,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+        _policy: VfsWritePolicy,
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
@@ -198,6 +216,29 @@ impl VfsBackend for SubtreeBackend {
                 .await
         })
     }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.mkdir_with_policy(&full, policy).await
+        })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.write_with_policy(&full, data, policy).await
+        })
+    }
 }
 
 /// Virtual 1-file capability directory bound to one explicit target file inside
@@ -245,6 +286,8 @@ impl VfsBackend for SingleFileBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 });
             }
             if !self.matches_file(path) {
@@ -278,6 +321,8 @@ impl VfsBackend for SingleFileBackend {
                     readonly: !self.writable || st.readonly,
                     resource_hex: st.resource_hex,
                     entry_hex: st.entry_hex,
+                    write_policy: st.write_policy,
+                    creator_user_hex: st.creator_user_hex,
                 },
                 Err(VfsError::MissingObject) => VfsDirEntry {
                     name: self.file_name.clone(),
@@ -286,6 +331,8 @@ impl VfsBackend for SingleFileBackend {
                     readonly: !self.writable,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 },
                 Err(e) => return Err(e),
             };
@@ -375,6 +422,36 @@ impl VfsBackend for SingleFileBackend {
             }
             self.inner
                 .write_cas(&self.target_path, data, expected_version_hex)
+                .await
+        })
+    }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner
+                .write_with_policy(&self.target_path, data, policy)
                 .await
         })
     }
@@ -475,6 +552,152 @@ mod tests {
                 .await
                 .unwrap(),
             b"{}"
+        );
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn memory_and_layer_backends_preserve_and_enforce_write_policies() {
+        use crate::{Namespace, VfsWritePolicy};
+
+        assert_eq!(
+            serde_json::to_string(&VfsWritePolicy::ManagersOnly).unwrap(),
+            "\"managers_only\""
+        );
+        assert_eq!(
+            serde_json::from_str::<VfsWritePolicy>("\"author_only\"").unwrap(),
+            VfsWritePolicy::AuthorOnly
+        );
+        assert_eq!(
+            serde_json::from_str::<VfsWritePolicy>("\"domain_editors\"").unwrap(),
+            VfsWritePolicy::DomainEditors
+        );
+        let group_bytes = [0xab; 32];
+        let group_policy = VfsWritePolicy::Group(group_bytes);
+        let wire = serde_json::to_string(&group_policy).unwrap();
+        assert_eq!(wire, format!("\"group:{}\"", "ab".repeat(32)));
+        assert_eq!(
+            serde_json::from_str::<VfsWritePolicy>(&wire).unwrap(),
+            group_policy
+        );
+        assert!(serde_json::from_str::<VfsWritePolicy>("\"group:short\"").is_err());
+        assert!(serde_json::from_str::<VfsWritePolicy>("\"group:zzzz\"").is_err());
+
+        let mem = Arc::new(MemoryBackend::new());
+        assert_eq!(
+            mem.stat(&VfsPath::root()).await.unwrap().write_policy,
+            Some(VfsWritePolicy::DomainEditors)
+        );
+
+        mem.mkdir_with_policy(
+            &VfsPath::parse("/apps").unwrap(),
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .unwrap();
+        mem.mkdir(&VfsPath::parse("/apps/custom").unwrap())
+            .await
+            .unwrap();
+        mem.write(&VfsPath::parse("/apps/custom/index.html").unwrap(), b"v1")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            mem.stat(&VfsPath::parse("/apps/custom/index.html").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(VfsWritePolicy::ManagersOnly)
+        );
+        assert_eq!(
+            mem.write_with_policy(
+                &VfsPath::parse("/apps/custom/index.html").unwrap(),
+                b"v2",
+                VfsWritePolicy::DomainEditors,
+            )
+            .await,
+            Err(VfsError::PermissionDenied)
+        );
+        mem.write_with_policy(
+            &VfsPath::parse("/apps/custom/index.html").unwrap(),
+            b"v2",
+            VfsWritePolicy::ManagersOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mem.read(&VfsPath::parse("/apps/custom/index.html").unwrap())
+                .await
+                .unwrap(),
+            b"v2"
+        );
+
+        mem.rename(
+            &VfsPath::parse("/apps/custom").unwrap(),
+            &VfsPath::parse("/apps/moved").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            mem.stat(&VfsPath::parse("/apps/moved/index.html").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(VfsWritePolicy::ManagersOnly)
+        );
+
+        let sub = SubtreeBackend::new(mem.clone(), VfsPath::parse("/apps").unwrap());
+        sub.mkdir(&VfsPath::parse("/sub-inherited").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            sub.stat(&VfsPath::parse("/sub-inherited").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(VfsWritePolicy::ManagersOnly)
+        );
+
+        let single = SingleFileBackend::new(
+            mem.clone(),
+            VfsPath::parse("/apps/moved/index.html").unwrap(),
+            "index.html",
+            true,
+        );
+        assert_eq!(
+            single
+                .stat(&VfsPath::parse("/index.html").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(VfsWritePolicy::ManagersOnly)
+        );
+        assert_eq!(
+            single
+                .write_with_policy(
+                    &VfsPath::parse("/index.html").unwrap(),
+                    b"bad",
+                    VfsWritePolicy::AuthorOnly,
+                )
+                .await,
+            Err(VfsError::PermissionDenied)
+        );
+
+        let ns = Namespace::new();
+        ns.bind(VfsPath::parse("/space").unwrap(), mem, true, "space")
+            .unwrap();
+        ns.mkdir_with_policy(
+            &VfsPath::parse("/space/author").unwrap(),
+            VfsWritePolicy::AuthorOnly,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ns.stat(&VfsPath::parse("/space/author").unwrap())
+                .await
+                .unwrap()
+                .write_policy,
+            Some(VfsWritePolicy::AuthorOnly)
         );
     }
 }

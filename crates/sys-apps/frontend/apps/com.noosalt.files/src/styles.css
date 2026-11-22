@@ -222,6 +222,42 @@ body {
 .entry-row.selected {
   background: color-mix(in srgb, var(--ns-secondary-container) 56%, transparent);
 }
+.policy-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--ns-surface-low);
+  border: 1px solid var(--ns-border);
+  color: var(--ns-muted);
+  flex-shrink: 0;
+}
+.policy-badge.policy-managers_only {
+  color: var(--ns-primary);
+}
+.tile-policy-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+}
+.ns-modal-extra {
+  margin-top: 10px;
+}
+.folder-policy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.folder-policy-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ns-muted);
+}
+.folder-policy-select {
+  cursor: pointer;
+}
 .entry-main {
   flex: 1;
   min-width: 0;

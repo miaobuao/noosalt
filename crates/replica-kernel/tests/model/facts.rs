@@ -1,6 +1,6 @@
 use protocol_crypto::{CryptoError, PhaseSecret, seal_fact_metadata, sign_fact_envelope};
 use protocol_types::codec::WireValue;
-use protocol_types::{CanonicalSet, ObjectId, ResourceId};
+use protocol_types::{CanonicalSet, ObjectId, ResourceId, ResourceWritePolicy};
 use replica_kernel::RuleError;
 use replica_kernel::files::{
     DirectoryChange, OpenedResourceFact, ResourceMetadata, SignedResourceFact,
@@ -97,7 +97,10 @@ fn raw_decoding_valid_signatures_and_aead_each_stop_at_their_own_validation_boun
     for (plaintext, expected) in [
         (vec![], RuleError::InvalidResourceMetadata),
         (
-            ResourceMetadata::Directory(DirectoryChange::Initialize).to_canonical_bytes(),
+            ResourceMetadata::Directory(DirectoryChange::Initialize {
+                write_policy: ResourceWritePolicy::DomainEditors,
+            })
+            .to_canonical_bytes(),
             RuleError::WrongResourceKind,
         ),
     ] {

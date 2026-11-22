@@ -600,6 +600,7 @@ impl<R: Repository> ResourceSession<R> {
             &mut self.invitations,
             &mut self.seal_cache,
             &mut self.key_shards,
+            &mut self.write_grants,
             &self.store,
         )?;
         self.blocked = true;

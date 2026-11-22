@@ -2,7 +2,7 @@ use protocol_crypto::{ObjectBinding, ObjectKey};
 use protocol_types::cipher::CipherKind;
 use protocol_types::{
     AccessDomainId, CanonicalSet, DeviceId, DomainControlId, FactId, ObjectId, ProtocolProfileId,
-    ResourceId, UserControlId, UserId,
+    ResourceId, ResourceWritePolicy, UserControlId, UserId,
 };
 
 use super::{ResourceHistory, ValidatedResourceFact};
@@ -42,7 +42,9 @@ pub(in crate::files) fn template() -> ResourceFact {
             )
             .unwrap(),
             adopted_from: None,
+            write_policy: Some(ResourceWritePolicy::DomainEditors),
         }),
+        write_grant: None,
     }
 }
 
@@ -63,6 +65,11 @@ pub(in crate::files) fn retain(
     let mut body = template.clone();
     body.policy = policy(phase);
     body.parents = CanonicalSet::new(parents.to_vec());
+    if !parents.is_empty()
+        && let ResourceMetadata::File(ref mut file) = body.metadata
+    {
+        file.write_policy = None;
+    }
     let fact = crate::files::fact::test_support::query_fact(body, ordinal);
     let id = fact.id();
     history.retain(ValidatedResourceFact {

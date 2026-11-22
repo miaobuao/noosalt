@@ -2101,6 +2101,48 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'manual'**
   String get serviceTriggerManual;
+
+  /// No description provided for @personalSpaceBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'Personal'**
+  String get personalSpaceBadge;
+
+  /// No description provided for @packageAvailabilityLabel.
+  ///
+  /// In en, this message translates to:
+  /// **'App Availability'**
+  String get packageAvailabilityLabel;
+
+  /// No description provided for @packageAvailabilitySpaceScoped.
+  ///
+  /// In en, this message translates to:
+  /// **'This Space only'**
+  String get packageAvailabilitySpaceScoped;
+
+  /// No description provided for @packageAvailabilityGlobal.
+  ///
+  /// In en, this message translates to:
+  /// **'All my Spaces'**
+  String get packageAvailabilityGlobal;
+
+  /// No description provided for @packageCrossSpaceOrigin.
+  ///
+  /// In en, this message translates to:
+  /// **'From another Space'**
+  String get packageCrossSpaceOrigin;
+
+  /// No description provided for @openWithSourceSpaceBadge.
+  ///
+  /// In en, this message translates to:
+  /// **'From {space}'**
+  String openWithSourceSpaceBadge(String space);
+
+  /// No description provided for @openWithCrossSpaceWarning.
+  ///
+  /// In en, this message translates to:
+  /// **'This app belongs to another Space and can only access this single file.'**
+  String get openWithCrossSpaceWarning;
 }
 
 class _AppLocalizationsDelegate

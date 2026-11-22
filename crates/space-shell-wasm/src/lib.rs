@@ -13,6 +13,7 @@ mod wasm {
     use space_shell::{ShellSession, TerminalSession, TerminalStatusKind};
     use space_vfs::{
         Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat,
+        VfsWritePolicy,
     };
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::{JsFuture, future_to_promise};
@@ -66,6 +67,33 @@ mod wasm {
             "File" | "file" => Ok(VfsNodeKind::File),
             other => Err(VfsError::Backend(format!("unknown vfs kind '{other}'"))),
         }
+    }
+
+    fn parse_write_policy(obj: &JsValue) -> Option<VfsWritePolicy> {
+        let raw = js_sys::Reflect::get(obj, &JsValue::from_str("write_policy"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .or_else(|| {
+                js_sys::Reflect::get(obj, &JsValue::from_str("writePolicy"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+            })?;
+        VfsWritePolicy::from_wire(&raw)
+    }
+
+    fn write_policy_wire(policy: VfsWritePolicy) -> std::borrow::Cow<'static, str> {
+        policy.to_wire()
+    }
+
+    fn read_optional_string(obj: &JsValue, snake: &str, camel: &str) -> Option<String> {
+        js_sys::Reflect::get(obj, &JsValue::from_str(snake))
+            .ok()
+            .and_then(|v| v.as_string())
+            .or_else(|| {
+                js_sys::Reflect::get(obj, &JsValue::from_str(camel))
+                    .ok()
+                    .and_then(|v| v.as_string())
+            })
     }
 
     /// Bridges an authenticated host `pid`'s 9P `Namespace` JS callbacks into `VfsBackend`.
@@ -133,9 +161,15 @@ mod wasm {
                     kind: parse_node_kind(&kind_raw)?,
                     size,
                     readonly,
-                    version_hex: None,
-                    resource_hex: None,
-                    entry_hex: None,
+                    version_hex: read_optional_string(&val, "version_hex", "versionHex"),
+                    resource_hex: read_optional_string(&val, "resource_hex", "resourceHex"),
+                    entry_hex: read_optional_string(&val, "entry_hex", "entryHex"),
+                    write_policy: parse_write_policy(&val),
+                    creator_user_hex: read_optional_string(
+                        &val,
+                        "creator_user_hex",
+                        "creatorUserHex",
+                    ),
                 })
             })
         }
@@ -174,8 +208,14 @@ mod wasm {
                         kind: parse_node_kind(&kind_raw)?,
                         size,
                         readonly,
-                        resource_hex: None,
-                        entry_hex: None,
+                        resource_hex: read_optional_string(&item, "resource_hex", "resourceHex"),
+                        entry_hex: read_optional_string(&item, "entry_hex", "entryHex"),
+                        write_policy: parse_write_policy(&item),
+                        creator_user_hex: read_optional_string(
+                            &item,
+                            "creator_user_hex",
+                            "creatorUserHex",
+                        ),
                     });
                 }
                 Ok(out)
@@ -217,6 +257,47 @@ mod wasm {
                     .call_js("mkdir", &[JsValue::from_str(path.as_str())])
                     .await?;
                 Ok(())
+            })
+        }
+
+        fn mkdir_with_policy<'a>(
+            &'a self,
+            path: &'a VfsPath,
+            policy: VfsWritePolicy,
+        ) -> ScopedFuture<'a, Result<(), VfsError>> {
+            Box::pin(async move {
+                let _ = self
+                    .call_js(
+                        "mkdirWithPolicy",
+                        &[
+                            JsValue::from_str(path.as_str()),
+                            JsValue::from_str(write_policy_wire(policy).as_ref()),
+                        ],
+                    )
+                    .await?;
+                Ok(())
+            })
+        }
+
+        fn write_with_policy<'a>(
+            &'a self,
+            path: &'a VfsPath,
+            data: &'a [u8],
+            policy: VfsWritePolicy,
+        ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+            Box::pin(async move {
+                let bytes = js_sys::Uint8Array::from(data);
+                let val = self
+                    .call_js(
+                        "writeWithPolicy",
+                        &[
+                            JsValue::from_str(path.as_str()),
+                            bytes.into(),
+                            JsValue::from_str(write_policy_wire(policy).as_ref()),
+                        ],
+                    )
+                    .await?;
+                Ok(val.as_string())
             })
         }
 

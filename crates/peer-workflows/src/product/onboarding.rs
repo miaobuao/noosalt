@@ -174,6 +174,9 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<DomainInvitationV1, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
+            if space == SpaceId::personal(caller.subject().user) {
+                return Err(RuleError::NotAuthorized.into());
+            }
             Ok(session.create_domain_invitation(
                 caller,
                 protocol_profile,
@@ -202,6 +205,9 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<DomainInvitationV1, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
+            if domain == SpaceId::personal(caller.subject().user).default_domain() {
+                return Err(RuleError::NotAuthorized.into());
+            }
             Ok(session.create_domain_invitation(
                 caller,
                 protocol_profile,
@@ -422,6 +428,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         entropy: &mut impl EntropySource,
     ) -> Result<OutboxExecution<DomainControlId>, ProductError> {
         self.with_session_and_objects(|session, _, caller| {
+            let caller_user = caller.subject().user;
+            if domain == SpaceId::personal(caller_user).default_domain() && user != caller_user {
+                return Err(RuleError::NotAuthorized.into());
+            }
             let outcome = session.execute_or_enqueue_domain_member(
                 caller,
                 operation,

@@ -79,6 +79,7 @@ fn prepare_owner_file(
         FileWriteIntent::Create {
             target: target(),
             profile: PROFILE,
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content,
         },
         entropy,
@@ -772,6 +773,7 @@ fn non_member_custodian_sqlite_contains_zero_read_keys_or_plaintexts_and_recover
         FileWriteIntent::Create {
             target: target(),
             profile: PROFILE,
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content,
         },
         &mut entropy,

@@ -29,6 +29,7 @@ fn duplicate_create_requests_keep_the_original_plan_and_fact_after_admission() {
     let intent = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: ResourceWritePolicy::DomainEditors,
         content: content(ObjectId::from_bytes([1; 32]), 0),
     };
     let submitted = service
@@ -418,6 +419,7 @@ fn missing_dependencies_preserve_the_request_without_reserving_a_new_plan() {
     let conflicting = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: ResourceWritePolicy::DomainEditors,
         content: content(ObjectId::from_bytes([1; 32]), u64::MAX),
     };
     assert_eq!(

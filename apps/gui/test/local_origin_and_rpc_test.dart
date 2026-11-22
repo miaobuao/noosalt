@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:gui/src/bridge/gateway.dart';
+import 'package:gui/src/bridge/web_shell_service.dart';
 import 'package:gui/src/runtime/host_rpc_dispatcher.dart';
 import 'package:gui/src/runtime/local_origin_server_io.dart';
 import 'package:gui/src/rust/api/dto.dart';
@@ -69,6 +70,7 @@ class _StubUiDelegate implements HostUiDelegate {
 
 class _RpcTestGateway implements ClientGateway {
   final Map<String, Uint8List> files = {};
+  final List<(String path, VfsWritePolicyDto? policy)> mkdirCalls = [];
   BigInt _nextPid = BigInt.from(100);
   BigInt? editorPid;
 
@@ -84,6 +86,7 @@ class _RpcTestGateway implements ClientGateway {
     role: MemberRoleDto.owner,
     memberCount: BigInt.one,
     cryptoReady: true,
+    isPersonal: false,
   );
 
   @override
@@ -190,6 +193,7 @@ class _RpcTestGateway implements ClientGateway {
     required BigInt nodeId,
     required BigInt desktopPid,
     required String appId,
+    String? sourceSpaceHex,
   }) async {
     final pid = _nextPid;
     _nextPid += BigInt.one;
@@ -289,6 +293,63 @@ class _RpcTestGateway implements ClientGateway {
   }
 
   @override
+  Future<void> vfsMkdir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+    VfsWritePolicyDto? writePolicy,
+  }) async {
+    mkdirCalls.add((path, writePolicy));
+  }
+
+  @override
+  Future<VfsStatDto> vfsStat({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) async => VfsStatDto(
+    path: path,
+    kind: VfsNodeKindDto.directory,
+    size: BigInt.zero,
+    readonly: false,
+    writePolicy: switch (path) {
+      '/space/apps' => const VfsWritePolicyDto(
+        kind: VfsWritePolicyKindDto.managersOnly,
+      ),
+      '/space/group-dir' => VfsWritePolicyDto(
+        kind: VfsWritePolicyKindDto.group,
+        groupId: 'aa' * 32,
+      ),
+      _ => const VfsWritePolicyDto(kind: VfsWritePolicyKindDto.authorOnly),
+    },
+    creatorUserHex: _ownerHex,
+  );
+
+  @override
+  Future<List<VfsDirEntryDto>> vfsReaddir({
+    required BigInt nodeId,
+    required BigInt pid,
+    required String path,
+  }) async => [
+    VfsDirEntryDto(
+      name: 'apps',
+      kind: VfsNodeKindDto.directory,
+      size: BigInt.zero,
+      readonly: false,
+      writePolicy: const VfsWritePolicyDto(kind: VfsWritePolicyKindDto.managersOnly),
+      creatorUserHex: _ownerHex,
+    ),
+    VfsDirEntryDto(
+      name: 'notes.txt',
+      kind: VfsNodeKindDto.file,
+      size: BigInt.from(5),
+      readonly: false,
+      writePolicy: const VfsWritePolicyDto(kind: VfsWritePolicyKindDto.domainEditors),
+      creatorUserHex: _ownerHex,
+    ),
+  ];
+
+  @override
   Future<OpenTargetDto> sysCommitSaveAs({
     required BigInt nodeId,
     required BigInt callerPid,
@@ -336,6 +397,7 @@ class _RpcTestGateway implements ClientGateway {
     required String path,
     required String action,
     required String targetAppId,
+    String? targetSourceSpaceHex,
     BindingScopeDto? saveBindingScope,
     BindingMatchKindDto? saveBindingMatchKind,
   }) async {
@@ -898,6 +960,135 @@ void main() {
         client.getUrl(Uri.parse('${filesServer.origin}/assets/app.js')),
         throwsA(isA<SocketException>()),
       );
+    },
+  );
+
+  test(
+    'HostRpcDispatcher forwards vfs.mkdir writePolicy and serializes vfs.stat/vfs.readdir policies',
+    () async {
+      final gateway = _RpcTestGateway();
+      final controller = WorkspaceController(
+        gateway: gateway,
+        dataDir: '/tmp/noosalt-write-policy-rpc-test',
+      );
+      await controller.bootstrap();
+      final uiDelegate = _StubUiDelegate();
+      final transport = AppWebSurfaceTransport(
+        sdkJsBytes: Uint8List(0),
+        uiKitCssBytes: Uint8List(0),
+      );
+      final dispatcher = HostRpcDispatcher(
+        controller: controller,
+        nodeId: BigInt.one,
+        space: gateway.space,
+        uiDelegate: uiDelegate,
+        transportDelegate: transport,
+        useWebShell: false,
+      );
+      final desktopProc = gateway.makeDesktopProc();
+      dispatcher.registerDesktop(desktopProc);
+      addTearDown(() async {
+        await dispatcher.dispose();
+        await transport.dispose();
+        controller.dispose();
+      });
+
+      final filesRaw =
+          await dispatcher.dispatch(desktopProc.pid, 'proc.spawn', {
+                'appId': 'com.noosalt.files',
+              })
+              as Map<String, dynamic>;
+      final filesPid = BigInt.from(filesRaw['pid'] as int);
+
+      await dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+        'path': '/space/apps',
+        'writePolicy': 'managers_only',
+      });
+      await dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+        'path': '/space/notes',
+        'writePolicy': 'author_only',
+      });
+      await dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+        'path': '/space/shared',
+      });
+      expect(gateway.mkdirCalls, [
+        ('/space/apps', const VfsWritePolicyDto(kind: VfsWritePolicyKindDto.managersOnly)),
+        ('/space/notes', const VfsWritePolicyDto(kind: VfsWritePolicyKindDto.authorOnly)),
+        ('/space/shared', null),
+      ]);
+
+      await expectLater(
+        dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+          'path': '/space/bad',
+          'writePolicy': 'bogus_policy',
+        }),
+        throwsArgumentError,
+      );
+
+      final statResult =
+          await dispatcher.dispatch(filesPid, 'vfs.stat', {
+                'path': '/space/apps',
+              })
+              as Map<String, dynamic>;
+      expect(statResult['writePolicy'], 'managers_only');
+      expect(statResult['creatorUserHex'], _RpcTestGateway._ownerHex);
+
+      final readdirResult =
+          await dispatcher.dispatch(filesPid, 'vfs.readdir', {'path': '/space'})
+              as List<dynamic>;
+      expect(
+        (readdirResult[0] as Map<String, dynamic>)['writePolicy'],
+        'managers_only',
+      );
+      expect(
+        (readdirResult[1] as Map<String, dynamic>)['writePolicy'],
+        'domain_editors',
+      );
+      expect(
+        (readdirResult[0] as Map<String, dynamic>)['creatorUserHex'],
+        _RpcTestGateway._ownerHex,
+      );
+
+      final upperGroupHex = 'AA' * 32;
+      final lowerGroupHex = 'aa' * 32;
+      await dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+        'path': '/space/group-dir',
+        'writePolicy': 'group:$upperGroupHex',
+      });
+      expect(
+        gateway.mkdirCalls.last,
+        (
+          '/space/group-dir',
+          VfsWritePolicyDto(
+            kind: VfsWritePolicyKindDto.group,
+            groupId: lowerGroupHex,
+          ),
+        ),
+      );
+      final groupStatResult =
+          await dispatcher.dispatch(filesPid, 'vfs.stat', {
+                'path': '/space/group-dir',
+              })
+              as Map<String, dynamic>;
+      expect(groupStatResult['writePolicy'], 'group:$lowerGroupHex');
+      await expectLater(
+        () => dispatcher.dispatch(filesPid, 'vfs.mkdir', {
+          'path': '/space/bad-group-dir',
+          'writePolicy': 'group:short',
+        }),
+        throwsArgumentError,
+      );
+
+      final parsedGroup = parseVfsWritePolicy('group:$upperGroupHex');
+      expect(
+        parsedGroup,
+        VfsWritePolicyDto(
+          kind: VfsWritePolicyKindDto.group,
+          groupId: lowerGroupHex,
+        ),
+      );
+      expect(vfsWritePolicyWire(parsedGroup), 'group:$lowerGroupHex');
+      expect(() => parseVfsWritePolicy('group:short'), throwsArgumentError);
     },
   );
 }

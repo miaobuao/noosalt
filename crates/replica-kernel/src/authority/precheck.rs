@@ -4,6 +4,7 @@ impl Authority {
     pub(crate) fn clone_snapshot(&self) -> Self {
         Self {
             domain: self.domain,
+            visibility: self.visibility,
             index: self.index.clone(),
             journal: self.journal.clone_snapshot(),
             domain_control: crate::lifetime::Lifetime::default(),
@@ -96,14 +97,17 @@ impl Authority {
                 if distribution.domain != expected_domain
                     || distribution.base != request.predecessor
                     || distribution.phase == 0
-                    || distribution.member_count == 0
-                    || distribution.shard_count == 0
-                    || distribution.member_count < distribution.shard_count
                 {
                     return Err(RuleError::WrongScope);
                 }
                 match &distribution.payload {
                     KeyDistributionPayload::Inline(shard) => {
+                        if distribution.member_count == 0
+                            || distribution.shard_count == 0
+                            || distribution.member_count < distribution.shard_count
+                        {
+                            return Err(RuleError::WrongScope);
+                        }
                         if distribution.shard_count != 1
                             || shard.shard_index != 0
                             || shard.identities.len() != distribution.member_count as usize
@@ -126,8 +130,29 @@ impl Authority {
                         }
                     }
                     KeyDistributionPayload::External => {
-                        if distribution.shard_count < 2 {
+                        if distribution.member_count == 0
+                            || distribution.shard_count < 2
+                            || distribution.member_count < distribution.shard_count
+                        {
                             return Err(RuleError::WrongScope);
+                        }
+                    }
+                    KeyDistributionPayload::PublicRead(material) => {
+                        if distribution.member_count != 0
+                            || distribution.recipient_count != 0
+                            || distribution.shard_count != 0
+                            || distribution.plan_root != ObjectId::from_bytes([0; 32])
+                            || distribution.shards_root != ObjectId::from_bytes([0; 32])
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                        let context = distribution.context();
+                        let phase_secret =
+                            protocol_crypto::PhaseSecret::from_bytes(material.phase_secret);
+                        if !phase_secret.verify_commitment(&context, distribution.commitment) {
+                            return Err(
+                                protocol_crypto::CryptoError::SecretCommitmentMismatch.into()
+                            );
                         }
                     }
                 }
@@ -193,7 +218,9 @@ impl Authority {
                     }
                 }
             }
-            DomainChange::RevokeGrant { .. } => {}
+            DomainChange::RevokeGrant { .. }
+            | DomainChange::SetGroupMember { .. }
+            | DomainChange::RevokeWriteGrant { .. } => {}
             DomainChange::GrantPhaseAccess { grant } => {
                 if grant.plan.domain != expected_domain
                     || grant.plan.base != request.predecessor
@@ -268,6 +295,11 @@ impl Authority {
                 let entry = self.control_entry(distribution.base.object_id())?;
                 match &distribution.payload {
                     KeyDistributionPayload::Inline(shard) => {
+                        if entry.state.visibility
+                            != protocol_types::DomainVisibility::PrivateEncrypted
+                        {
+                            return Err(RuleError::InvalidChange);
+                        }
                         if distribution.shard_count != 1
                             || shard.shard_index != 0
                             || entry.state.members.len() != shard.identities.len()
@@ -289,12 +321,32 @@ impl Authority {
                         }
                     }
                     KeyDistributionPayload::External => {
+                        if entry.state.visibility
+                            != protocol_types::DomainVisibility::PrivateEncrypted
+                        {
+                            return Err(RuleError::InvalidChange);
+                        }
                         if distribution.shard_count < 2
                             || distribution.member_count < distribution.shard_count
                             || entry.state.members.len() != distribution.member_count as usize
                         {
                             return Err(RuleError::RecipientsMismatch);
                         }
+                    }
+                    KeyDistributionPayload::PublicRead(material) => {
+                        if entry.state.visibility != protocol_types::DomainVisibility::PublicRead {
+                            return Err(RuleError::InvalidChange);
+                        }
+                        if distribution.member_count != 0
+                            || distribution.recipient_count != 0
+                            || distribution.shard_count != 0
+                            || distribution.plan_root != ObjectId::from_bytes([0; 32])
+                            || distribution.shards_root != ObjectId::from_bytes([0; 32])
+                        {
+                            return Err(RuleError::RecipientsMismatch);
+                        }
+                        distribution
+                            .verify_public_read_material(material, self.index.commitment)?;
                     }
                 }
             }

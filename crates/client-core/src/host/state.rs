@@ -228,13 +228,15 @@ pub(super) fn nodes_map() -> &'static Mutex<BTreeMap<u64, NodeEntry>> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) async fn run_on_runtime<T: Send + 'static>(
+pub(crate) fn run_on_runtime<T: Send + 'static>(
     fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
-) -> Result<T, ClientError> {
-    tokio_rt()
-        .spawn(fut)
-        .await
-        .map_err(|err| ClientError::internal(format!("runtime task join error: {err}")))?
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send>> {
+    Box::pin(async move {
+        tokio_rt()
+            .spawn(fut)
+            .await
+            .map_err(|err| ClientError::internal(format!("runtime task join error: {err}")))?
+    })
 }
 
 #[cfg(target_arch = "wasm32")]

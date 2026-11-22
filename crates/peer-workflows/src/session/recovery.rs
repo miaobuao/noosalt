@@ -27,6 +27,7 @@ use crate::seal_cache::ResourceSealProofIndex;
 use crate::snapshot::{KernelReplayEntry, SNAPSHOT_LOCATOR, SessionSnapshotV1};
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
+use crate::write_grants::WriteResourceGrantIndex;
 
 impl<R: Repository> ResourceSession<R> {
     pub fn open(
@@ -83,6 +84,7 @@ impl<R: Repository> ResourceSession<R> {
             invitations: InvitationIndex::default(),
             seal_cache: ResourceSealProofIndex::default(),
             key_shards: InstalledKeyShardIndex::default(),
+            write_grants: WriteResourceGrantIndex::default(),
             body_demands: BodyDemands::default(),
             fetch_changes: FetchChanges::default(),
             protection_changes: ProtectionChanges::default(),
@@ -144,6 +146,7 @@ impl<R: Repository> ResourceSession<R> {
         let mut invitations;
         let mut seal_cache;
         let mut key_shards;
+        let mut write_grants;
         let mut retention_events;
         let mut previous;
         let mut effects;
@@ -237,6 +240,7 @@ impl<R: Repository> ResourceSession<R> {
             invitations = snapshot.invitations;
             seal_cache = snapshot.seal_cache;
             key_shards = snapshot.key_shards;
+            write_grants = snapshot.write_grants;
             for (domain, distribution, shard_index) in key_shards.iter() {
                 let proof = crate::key_shards::load_proof_for_shard(
                     &self.store,
@@ -271,6 +275,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut invitations,
                     &mut seal_cache,
                     &mut key_shards,
+                    &mut write_grants,
                     &self.store,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -279,6 +284,7 @@ impl<R: Repository> ResourceSession<R> {
                 self.confirm_replayed_custody_bundle(&entry)?;
                 self.confirm_replayed_pairing_ceremony(&entry)?;
                 self.confirm_replayed_invitation(&entry)?;
+                self.confirm_replayed_write_grant(&entry)?;
                 control_evidence.observe(sequence, entry_id, &entry.event);
                 if let Some(replay_item) =
                     KernelReplayEntry::from_session_event(sequence, entry_id, &entry.event)
@@ -307,6 +313,7 @@ impl<R: Repository> ResourceSession<R> {
             invitations = InvitationIndex::default();
             seal_cache = ResourceSealProofIndex::default();
             key_shards = InstalledKeyShardIndex::default();
+            write_grants = WriteResourceGrantIndex::default();
             retention_events = 0_u64;
             previous = None;
             effects = BTreeMap::new();
@@ -337,6 +344,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut invitations,
                     &mut seal_cache,
                     &mut key_shards,
+                    &mut write_grants,
                     &self.store,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
@@ -347,6 +355,7 @@ impl<R: Repository> ResourceSession<R> {
                 self.confirm_replayed_custody_bundle(&entry)?;
                 self.confirm_replayed_pairing_ceremony(&entry)?;
                 self.confirm_replayed_invitation(&entry)?;
+                self.confirm_replayed_write_grant(&entry)?;
                 let entry_id = entry.id();
                 control_evidence.observe(sequence, entry_id, &entry.event);
                 if let Some(replay_item) =
@@ -398,6 +407,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut invitations,
                     &mut seal_cache,
                     &mut key_shards,
+                    &mut write_grants,
                     &self.store,
                 )?;
                 retention_events = retention_events
@@ -426,6 +436,7 @@ impl<R: Repository> ResourceSession<R> {
         self.invitations = invitations;
         self.seal_cache = seal_cache;
         self.key_shards = key_shards;
+        self.write_grants = write_grants;
         self.frontier = frontier;
         self.kernel_replay = kernel_replay;
         self.effects = effects;

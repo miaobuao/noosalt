@@ -19,6 +19,7 @@ fn create() -> FileWriteIntent {
     FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: ResourceWritePolicy::DomainEditors,
         content: content(ObjectId::from_bytes([0x82; 32]), u64::MAX),
     }
 }
@@ -169,7 +170,13 @@ fn unsealed_versions_and_directory_conflicts_survive_without_reopening_closed_wo
         body.metadata = ResourceMetadata::Directory(change);
         seal_fact(session.kernel().unwrap(), &alice, body)
     };
-    let init = directory(&session, vec![], DirectoryChange::Initialize);
+    let init = directory(
+        &session,
+        vec![],
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
+    );
     let create = directory(
         &session,
         vec![init.id()],

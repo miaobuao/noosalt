@@ -1052,4 +1052,27 @@ class AppLocalizationsZh extends AppLocalizations {
 
   @override
   String get serviceTriggerManual => '手动';
+
+  @override
+  String get personalSpaceBadge => '个人';
+
+  @override
+  String get packageAvailabilityLabel => '应用可用范围';
+
+  @override
+  String get packageAvailabilitySpaceScoped => '仅当前空间';
+
+  @override
+  String get packageAvailabilityGlobal => '我的全部空间';
+
+  @override
+  String get packageCrossSpaceOrigin => '来自其他空间';
+
+  @override
+  String openWithSourceSpaceBadge(String space) {
+    return '来自 $space';
+  }
+
+  @override
+  String get openWithCrossSpaceWarning => '此应用来自其他空间，仅可访问当前打开的这一个文件。';
 }

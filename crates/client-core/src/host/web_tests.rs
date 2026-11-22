@@ -1273,12 +1273,17 @@ async fn multi_account_workspace_isolation_duplicate_guard_and_purge_on_web() {
         .unwrap();
     assert_eq!(a_re.user_hex.as_deref(), Some(init_a.user_hex.as_str()));
     assert_eq!(b_re.label.as_deref(), Some("Work Web"));
-    assert_eq!(list_spaces(a_re.node_id.unwrap()).await.unwrap().len(), 1);
-    assert_eq!(
-        list_spaces(a_re.node_id.unwrap()).await.unwrap()[0].name,
-        space_a.name
+    let a_re_spaces = list_spaces(a_re.node_id.unwrap()).await.unwrap();
+    assert_eq!(a_re_spaces.len(), 2);
+    assert!(a_re_spaces[0].is_personal);
+    assert!(
+        a_re_spaces
+            .iter()
+            .any(|s| s.name == space_a.name && !s.is_personal)
     );
-    assert!(list_spaces(b_re.node_id.unwrap()).await.unwrap().is_empty());
+    let b_re_spaces = list_spaces(b_re.node_id.unwrap()).await.unwrap();
+    assert_eq!(b_re_spaces.len(), 1);
+    assert!(b_re_spaces[0].is_personal);
 
     let ws_after_b = crate::accounts::remove_account(root.to_owned(), acct_b, None, None, false)
         .await

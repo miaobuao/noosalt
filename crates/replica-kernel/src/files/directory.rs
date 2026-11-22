@@ -2,16 +2,20 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_types::codec::{DecodeError, Decoder, Encoder, WireValue};
 use protocol_types::{
-    CanonicalSet, EntryId, EntryName, FactId, ProtocolProfileId, ResourceKind, ResourceRef, SpaceId,
+    CanonicalSet, EntryId, EntryName, FactId, ProtocolProfileId, ResourceKind, ResourceRef,
+    ResourceWritePolicy, SpaceId, UserId,
 };
 
 use crate::RuleError;
+use crate::authority::Role;
 
 use super::{OpenedResourceFact, ResourceHistory, ResourceHistoryBasis, ResourceMetadata};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirectoryChange {
-    Initialize,
+    Initialize {
+        write_policy: ResourceWritePolicy,
+    },
     /// The entry ID is freshly random. Its target cannot be changed by a rename.
     Create {
         entry: EntryId,
@@ -33,6 +37,7 @@ pub enum DirectoryChange {
     InitializeSpace {
         space: SpaceId,
         name: EntryName,
+        write_policy: ResourceWritePolicy,
     },
     /// Replace only observed live Space name versions in this root directory.
     RenameSpace {
@@ -55,9 +60,10 @@ impl DirectoryChange {
 impl WireValue for DirectoryChange {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
-            Self::Initialize => {
-                encoder.array(1);
+            Self::Initialize { write_policy } => {
+                encoder.array(2);
                 encoder.unsigned(0);
+                write_policy.encode(encoder);
             }
             Self::Create {
                 entry,
@@ -87,11 +93,16 @@ impl WireValue for DirectoryChange {
                 entry.encode(encoder);
                 observed.encode(encoder);
             }
-            Self::InitializeSpace { space, name } => {
-                encoder.array(3);
+            Self::InitializeSpace {
+                space,
+                name,
+                write_policy,
+            } => {
+                encoder.array(4);
                 encoder.unsigned(4);
                 space.encode(encoder);
                 name.encode(encoder);
+                write_policy.encode(encoder);
             }
             Self::RenameSpace { observed, name } => {
                 encoder.array(3);
@@ -105,7 +116,9 @@ impl WireValue for DirectoryChange {
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
         let fields = decoder.array_len()?;
         match (fields, decoder.unsigned()?) {
-            (1, 0) => Ok(Self::Initialize),
+            (2, 0) => Ok(Self::Initialize {
+                write_policy: ResourceWritePolicy::decode(decoder)?,
+            }),
             (4, 1) => Ok(Self::Create {
                 entry: EntryId::decode(decoder)?,
                 name: EntryName::decode(decoder)?,
@@ -120,9 +133,10 @@ impl WireValue for DirectoryChange {
                 entry: EntryId::decode(decoder)?,
                 observed: CanonicalSet::decode(decoder)?,
             }),
-            (3, 4) => Ok(Self::InitializeSpace {
+            (4, 4) => Ok(Self::InitializeSpace {
                 space: SpaceId::decode(decoder)?,
                 name: EntryName::decode(decoder)?,
+                write_policy: ResourceWritePolicy::decode(decoder)?,
             }),
             (3, 5) => Ok(Self::RenameSpace {
                 observed: CanonicalSet::decode(decoder)?,
@@ -156,10 +170,11 @@ impl SpaceHeader {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct EntryLineage {
-    entry: EntryId,
-    creation: FactId,
-    target: ResourceRef,
+pub(crate) struct EntryLineage {
+    pub(super) entry: EntryId,
+    pub(super) creation: FactId,
+    pub(super) target: ResourceRef,
+    pub(super) creator: UserId,
 }
 
 /// One entry creation, including its concurrent live names. Empty `versions`
@@ -184,6 +199,10 @@ impl DirectoryEntry {
         self.lineage.target
     }
 
+    pub fn creator(&self) -> UserId {
+        self.lineage.creator
+    }
+
     pub fn versions(&self) -> &BTreeMap<FactId, EntryName> {
         &self.versions
     }
@@ -202,11 +221,21 @@ impl DirectoryEntry {
 /// Neither this snapshot nor its references are capabilities to read targets.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectoryView {
+    write_policy: ResourceWritePolicy,
+    creator: Option<UserId>,
     space: Option<SpaceHeader>,
     entries: Vec<DirectoryEntry>,
 }
 
 impl DirectoryView {
+    pub fn write_policy(&self) -> ResourceWritePolicy {
+        self.write_policy
+    }
+
+    pub fn creator(&self) -> Option<UserId> {
+        self.creator
+    }
+
     pub fn space(&self) -> Option<&SpaceHeader> {
         self.space.as_ref()
     }
@@ -252,9 +281,17 @@ impl ResourceHistory {
             domain: body.domain,
             resource: body.resource,
         };
-        self.validate_directory_change(target, genesis, Some(fact.id()), &body.parents, change)
+        self.validate_directory_change(
+            target,
+            genesis,
+            Some(fact.id()),
+            body.author.subject.user,
+            &body.parents,
+            change,
+        )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn validate_directory_proposal(
         &self,
         target: ResourceRef,
@@ -262,14 +299,21 @@ impl ResourceHistory {
         parents: &CanonicalSet<FactId>,
         change: &DirectoryChange,
         basis: ResourceHistoryBasis<'_>,
+        author_user: UserId,
+        author_role: Role,
+        has_valid_write_grant: bool,
     ) -> Result<(), RuleError> {
         if target.domain != basis.domain || target.resource != basis.resource {
             return Err(RuleError::WrongScope);
         }
+        let metadata = ResourceMetadata::Directory(change.clone());
+        let groups = basis.groups();
+        let in_write_group =
+            |policy| ResourceHistoryBasis::group_contains(groups, author_user, policy);
         if parents.as_slice().is_empty() {
             if !matches!(
                 change,
-                DirectoryChange::Initialize | DirectoryChange::InitializeSpace { .. }
+                DirectoryChange::Initialize { .. } | DirectoryChange::InitializeSpace { .. }
             ) {
                 return Err(RuleError::InvalidDirectoryMetadata);
             }
@@ -281,7 +325,16 @@ impl ResourceHistory {
             if self.contains_resource(target.domain, target.resource) {
                 return Err(RuleError::ResourceAlreadyExists);
             }
-            return Ok(());
+            return self.authorize_metadata_write(
+                true,
+                &metadata,
+                author_user,
+                author_role,
+                None,
+                None,
+                &in_write_group,
+                has_valid_write_grant,
+            );
         }
         let history = self.ordered_history(target.resource, ResourceKind::Directory, basis)?;
         for parent in parents.as_slice() {
@@ -301,7 +354,18 @@ impl ResourceHistory {
             }
         }
         let genesis = self.facts[&parents.as_slice()[0]].genesis;
-        self.validate_directory_change(target, genesis, None, parents, change)?;
+        let entry =
+            self.validate_directory_change(target, genesis, None, author_user, parents, change)?;
+        self.authorize_metadata_write(
+            false,
+            &metadata,
+            author_user,
+            author_role,
+            Some(genesis),
+            entry,
+            &in_write_group,
+            has_valid_write_grant,
+        )?;
         Ok(())
     }
 
@@ -310,12 +374,13 @@ impl ResourceHistory {
         target: ResourceRef,
         genesis: FactId,
         creation_fact: Option<FactId>,
+        author_user: UserId,
         parents: &CanonicalSet<FactId>,
         change: &DirectoryChange,
     ) -> Result<Option<EntryLineage>, RuleError> {
         let is_genesis = parents.as_slice().is_empty();
         match change {
-            DirectoryChange::Initialize => {
+            DirectoryChange::Initialize { .. } => {
                 return if is_genesis {
                     Ok(None)
                 } else {
@@ -369,6 +434,7 @@ impl ResourceHistory {
                     entry: *entry,
                     creation,
                     target: *target,
+                    creator: author_user,
                 }))
             }
             DirectoryChange::RenameSpace { observed, .. } => {
@@ -455,7 +521,7 @@ impl ResourceHistory {
                 }
                 Ok(lineage)
             }
-            DirectoryChange::Initialize | DirectoryChange::InitializeSpace { .. } => {
+            DirectoryChange::Initialize { .. } | DirectoryChange::InitializeSpace { .. } => {
                 unreachable!()
             }
         }
@@ -481,19 +547,31 @@ impl ResourceHistory {
     }
 
     pub(crate) fn directory_view(&self, history: Vec<FactId>) -> DirectoryView {
+        let mut write_policy = ResourceWritePolicy::default();
+        let mut creator: Option<UserId> = None;
         let mut space: Option<SpaceHeader> = None;
         let mut entries: BTreeMap<_, DirectoryEntry> = BTreeMap::new();
         for id in history {
             let validated = &self.facts[&id];
+            let author_user = validated.fact.body().author.subject.user;
             let ResourceMetadata::Directory(change) = &validated.fact.body().metadata else {
                 unreachable!()
             };
             match change {
-                DirectoryChange::Initialize => continue,
+                DirectoryChange::Initialize {
+                    write_policy: policy,
+                } => {
+                    write_policy = *policy;
+                    creator = Some(author_user);
+                    continue;
+                }
                 DirectoryChange::InitializeSpace {
                     space: space_id,
                     name,
+                    write_policy: policy,
                 } => {
+                    write_policy = *policy;
+                    creator = Some(author_user);
                     space = Some(SpaceHeader {
                         space: *space_id,
                         genesis: id,
@@ -540,12 +618,14 @@ impl ResourceHistory {
                         }
                     }
                 }
-                DirectoryChange::Initialize
+                DirectoryChange::Initialize { .. }
                 | DirectoryChange::InitializeSpace { .. }
                 | DirectoryChange::RenameSpace { .. } => unreachable!(),
             }
         }
         DirectoryView {
+            write_policy,
+            creator,
             space,
             entries: entries.into_values().collect(),
         }
@@ -584,6 +664,7 @@ mod tests {
             policy: DomainControlId::from_object_id(ObjectId::from_bytes([1; 32])),
             parents: CanonicalSet::new(parents.to_vec()),
             metadata: ResourceMetadata::Directory(change),
+            write_grant: None,
         };
         crate::files::fact::test_support::query_fact(body, ordinal)
     }
@@ -591,6 +672,7 @@ mod tests {
     fn writer(domain: AccessDomainId) -> WriterAuthorization {
         WriterAuthorization {
             domain,
+            domain_genesis: DomainControlId::from_object_id(ObjectId::from_bytes([1; 32])),
             policy: DomainControlId::from_object_id(ObjectId::from_bytes([1; 32])),
             phase: 0,
             device: DeviceRef {
@@ -600,6 +682,10 @@ mod tests {
                 },
                 control: UserControlId::from_object_id(ObjectId::from_bytes([6; 32])),
             },
+            role: Role::Owner,
+            groups: std::collections::BTreeSet::new(),
+            manager_users: std::collections::BTreeSet::from([UserId::from_bytes([4; 32])]),
+            revoked_write_grants: crate::persistent_map::PersistentSet::default(),
         }
     }
 
@@ -633,6 +719,7 @@ mod tests {
             DirectoryChange::InitializeSpace {
                 space,
                 name: entry_name("Root"),
+                write_policy: ResourceWritePolicy::DomainEditors,
             },
             ordinal,
         );

@@ -1,12 +1,14 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bashkit::{
     Builtin, BuiltinContext, ExecResult, FileSystem, Result as BashResult, normalize_path,
 };
 use crdt_doc::{CrdtDoc, DocEdit};
+use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
 
@@ -301,9 +303,164 @@ impl Builtin for CrdtBuiltin {
     }
 }
 
+fn vfs_to_bash_err(err: VfsError) -> bashkit::Error {
+    let kind = match err {
+        VfsError::NotFound => std::io::ErrorKind::NotFound,
+        VfsError::PermissionDenied | VfsError::ReadOnly => std::io::ErrorKind::PermissionDenied,
+        VfsError::AlreadyExists => std::io::ErrorKind::AlreadyExists,
+        VfsError::NotADirectory => std::io::ErrorKind::NotADirectory,
+        VfsError::IsADirectory => std::io::ErrorKind::IsADirectory,
+        VfsError::InvalidPath | VfsError::InvalidInput(_) => std::io::ErrorKind::InvalidInput,
+        _ => std::io::ErrorKind::Other,
+    };
+    std::io::Error::new(kind, err.to_string()).into()
+}
+
+fn dst_space_apps_vfs_path(dst: &Path) -> Option<VfsPath> {
+    let raw = dst.to_str()?;
+    let vfs = VfsPath::parse(raw).ok()?;
+    let apps_root = VfsPath::parse("/space/apps").expect("valid constant path");
+    if let Some(rel) = vfs.strip_prefix(&apps_root)
+        && !rel.is_root()
+    {
+        Some(vfs)
+    } else {
+        None
+    }
+}
+
+async fn ns_write_managers_only(
+    ns: &Arc<Namespace>,
+    path: &VfsPath,
+    bytes: Vec<u8>,
+) -> BashResult<()> {
+    let ns = Arc::clone(ns);
+    let path = path.clone();
+    crate::vfs_adapter::drive(async move {
+        ns.write_with_policy(&path, &bytes, VfsWritePolicy::ManagersOnly)
+            .await
+    })
+    .await
+    .map(|_| ())
+    .map_err(vfs_to_bash_err)
+}
+
+async fn ensure_managers_only_dir(ns: &Arc<Namespace>, dir: &VfsPath) -> BashResult<()> {
+    let ns_clone = Arc::clone(ns);
+    let dir_clone = dir.clone();
+    let stat_res = crate::vfs_adapter::drive(async move { ns_clone.stat(&dir_clone).await }).await;
+    match stat_res {
+        Ok(st) => {
+            if st.kind != VfsNodeKind::Directory {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotADirectory,
+                    format!("{} is not a directory", dir.as_str()),
+                )
+                .into());
+            }
+            if st.write_policy != Some(VfsWritePolicy::ManagersOnly) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("{} must have managers_only write policy", dir.as_str()),
+                )
+                .into());
+            }
+            Ok(())
+        }
+        Err(VfsError::NotFound) => {
+            let ns_clone = Arc::clone(ns);
+            let dir_clone = dir.clone();
+            crate::vfs_adapter::drive(async move {
+                ns_clone
+                    .mkdir_with_policy(&dir_clone, VfsWritePolicy::ManagersOnly)
+                    .await
+            })
+            .await
+            .map_err(vfs_to_bash_err)
+        }
+        Err(e) => Err(vfs_to_bash_err(e)),
+    }
+}
+
+async fn ensure_space_apps_ancestors(ns: &Arc<Namespace>, dst_vfs: &VfsPath) -> BashResult<()> {
+    let apps_root = VfsPath::parse("/space/apps").expect("valid constant path");
+    ensure_managers_only_dir(ns, &apps_root).await?;
+    if let Some(parent) = dst_vfs.parent()
+        && let Some(rel) = parent.strip_prefix(&apps_root)
+    {
+        let mut cursor = apps_root;
+        for seg in rel.segments() {
+            cursor = cursor.join_segment(seg).map_err(vfs_to_bash_err)?;
+            ensure_managers_only_dir(ns, &cursor).await?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_managers_only<'a>(
+    fs: &'a dyn FileSystem,
+    ns: &'a Arc<Namespace>,
+    src: &'a Path,
+    dst: &'a Path,
+    dst_vfs: &'a VfsPath,
+    mkdir_root: bool,
+) -> CopyFuture<'a> {
+    Box::pin(async move {
+        let meta = fs.stat(src).await?;
+        if meta.file_type.is_dir() {
+            if dst == src || dst.starts_with(src) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "cannot copy a directory into itself or its descendant",
+                )
+                .into());
+            }
+            ensure_space_apps_ancestors(ns, dst_vfs).await?;
+            if mkdir_root {
+                ensure_managers_only_dir(ns, dst_vfs).await?;
+            }
+            let entries = fs.read_dir(src).await?;
+            for entry in entries {
+                let s_child = src.join(&entry.name);
+                let d_child = dst.join(&entry.name);
+                let d_child_vfs = dst_vfs.join_segment(&entry.name).map_err(vfs_to_bash_err)?;
+                if entry.metadata.file_type.is_dir() {
+                    copy_dir_recursive_managers_only(
+                        fs,
+                        ns,
+                        &s_child,
+                        &d_child,
+                        &d_child_vfs,
+                        true,
+                    )
+                    .await?;
+                } else {
+                    let bytes = fs.read_file(&s_child).await?;
+                    ns_write_managers_only(ns, &d_child_vfs, bytes).await?;
+                }
+            }
+            Ok(())
+        } else {
+            ensure_space_apps_ancestors(ns, dst_vfs).await?;
+            let bytes = fs.read_file(src).await?;
+            ns_write_managers_only(ns, dst_vfs, bytes).await?;
+            Ok(())
+        }
+    })
+}
+
 /// Builtin command `app-copy` clones a malleable app package directory while
-/// enforcing reverse-DNS package naming and rejecting reserved `com.noosalt.*`.
-pub struct AppCopyBuiltin;
+/// enforcing reverse-DNS package naming, rejecting reserved `com.noosalt.*`,
+/// and enforcing `ManagersOnly` write policy under `/space/apps`.
+pub struct AppCopyBuiltin {
+    ns: Arc<Namespace>,
+}
+
+impl AppCopyBuiltin {
+    pub fn new(ns: Arc<Namespace>) -> Self {
+        Self { ns }
+    }
+}
 
 #[async_trait]
 impl Builtin for AppCopyBuiltin {
@@ -347,7 +504,15 @@ impl Builtin for AppCopyBuiltin {
             ));
         }
 
-        if let Err(e) = copy_dir_recursive(&*ctx.fs, &src, &dst, true).await {
+        let space_apps_dst = dst_space_apps_vfs_path(&dst);
+        if let Some(ref dst_vfs) = space_apps_dst {
+            if let Err(e) =
+                copy_dir_recursive_managers_only(&*ctx.fs, &self.ns, &src, &dst, dst_vfs, true)
+                    .await
+            {
+                return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
+            }
+        } else if let Err(e) = copy_dir_recursive(&*ctx.fs, &src, &dst, true).await {
             return Ok(ExecResult::err(format!("app-copy: {e}\n"), 1));
         }
 
@@ -386,7 +551,23 @@ impl Builtin for AppCopyBuiltin {
                 ));
             }
         };
-        if let Err(e) = ctx.fs.write_file(&manifest_path, &updated).await {
+        if let Some(ref dst_vfs) = space_apps_dst {
+            let manifest_vfs = match dst_vfs.join_segment("manifest.json") {
+                Ok(p) => p,
+                Err(e) => {
+                    return Ok(ExecResult::err(
+                        format!("app-copy: invalid manifest path: {e}\n"),
+                        1,
+                    ));
+                }
+            };
+            if let Err(e) = ns_write_managers_only(&self.ns, &manifest_vfs, updated).await {
+                return Ok(ExecResult::err(
+                    format!("app-copy: failed to write manifest.json: {e}\n"),
+                    1,
+                ));
+            }
+        } else if let Err(e) = ctx.fs.write_file(&manifest_path, &updated).await {
             return Ok(ExecResult::err(
                 format!("app-copy: failed to write manifest.json: {e}\n"),
                 1,

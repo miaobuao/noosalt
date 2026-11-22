@@ -317,6 +317,9 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
         .current_control()
         .unwrap();
     other_next_body.parents = CanonicalSet::new(vec![other.id()]);
+    if let ResourceMetadata::File(version) = &mut other_next_body.metadata {
+        version.write_policy = None;
+    }
     let other_next = seal_fact(producer.kernel().unwrap(), &alice, other_next_body);
     let (absence_control, absence_index) = complete_producer_step(
         &mut producer,
@@ -330,6 +333,9 @@ fn resource_chains_reauthorize_binary_ranges_and_cold_checkpoints_without_comple
         .body()
         .clone();
     next_body.metadata = first.body().metadata.clone();
+    if let ResourceMetadata::File(version) = &mut next_body.metadata {
+        version.write_policy = None;
+    }
     let next = seal_fact(producer.kernel().unwrap(), &alice, next_body);
     let (last_control, last_index) = complete_producer_step(
         &mut producer,

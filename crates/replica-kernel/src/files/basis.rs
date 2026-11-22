@@ -1,10 +1,17 @@
-use protocol_types::{AccessDomainId, DomainControlId, FactId, ResourceId};
+use std::sync::LazyLock;
 
-use crate::authority::{ResourceSealValidationScope, SealBasis};
-use crate::persistent_map::PersistentSet;
+use protocol_types::{
+    AccessDomainId, DomainControlId, FactId, GroupId, ResourceId, ResourceWritePolicy, UserId,
+};
+
+use crate::authority::{DomainGroupState, ResourceSealValidationScope, SealBasis};
+use crate::persistent_map::{PersistentMap, PersistentSet};
 use crate::{RuleError, Subject};
 
 use super::ValidatedResourcePath;
+
+static EMPTY_GROUPS: LazyLock<PersistentMap<GroupId, DomainGroupState>> =
+    LazyLock::new(PersistentMap::new);
 
 /// One eligibility rule for settled and per-call verified resource history.
 /// The public SealBasis still represents completed controls only. The kernel
@@ -14,6 +21,7 @@ pub(crate) struct ResourceHistoryBasis<'a> {
     pub(super) resource: ResourceId,
     pub(super) phase: u64,
     pub(super) policies: &'a PersistentSet<DomainControlId>,
+    groups: &'a PersistentMap<GroupId, DomainGroupState>,
     anchor: SealBasis<'a>,
     path: Option<&'a ValidatedResourcePath>,
     current_author: &'a dyn Fn(Subject) -> bool,
@@ -29,6 +37,7 @@ impl<'a> ResourceHistoryBasis<'a> {
             resource: anchor.resource,
             phase: anchor.phase,
             policies: anchor.policies,
+            groups: anchor.groups,
             anchor,
             path: None,
             current_author,
@@ -54,10 +63,28 @@ impl<'a> ResourceHistoryBasis<'a> {
             resource: tip.resource,
             phase: tip.phase,
             policies: tip.policies,
+            groups: &EMPTY_GROUPS,
             anchor,
             path: Some(path),
             current_author,
         })
+    }
+
+    pub(super) fn groups(&self) -> &'a PersistentMap<GroupId, DomainGroupState> {
+        self.groups
+    }
+
+    pub(super) fn group_contains(
+        groups: &PersistentMap<GroupId, DomainGroupState>,
+        user: UserId,
+        policy: ResourceWritePolicy,
+    ) -> bool {
+        match policy {
+            ResourceWritePolicy::Group(group) => groups
+                .get(&group)
+                .is_some_and(|state| state.members.contains(&user)),
+            _ => false,
+        }
     }
 
     pub(super) fn is_verified(&self, id: &FactId) -> bool {

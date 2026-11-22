@@ -575,6 +575,7 @@ fn uncertain_control_commits_block_all_services_and_recovery_never_forgets_an_ob
                 FileWriteIntent::Create {
                     target: target(),
                     profile: PROFILE,
+                    write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
                     content: content(ObjectId::from_bytes([0x82; 32]), 0),
                 },
                 &mut entropy,

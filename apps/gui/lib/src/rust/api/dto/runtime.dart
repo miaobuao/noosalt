@@ -9,7 +9,7 @@ import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
 import 'vfs.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
 
 class AppBundleFileDto {
   final String path;
@@ -65,6 +65,7 @@ class BindingEntryDto {
   final BindingMatchKindDto matchKind;
   final String key;
   final String targetPackageId;
+  final String? targetSourceSpaceHex;
   final String? targetUnitId;
 
   const BindingEntryDto({
@@ -72,6 +73,7 @@ class BindingEntryDto {
     required this.matchKind,
     required this.key,
     required this.targetPackageId,
+    this.targetSourceSpaceHex,
     this.targetUnitId,
   });
 
@@ -81,6 +83,7 @@ class BindingEntryDto {
       matchKind.hashCode ^
       key.hashCode ^
       targetPackageId.hashCode ^
+      targetSourceSpaceHex.hashCode ^
       targetUnitId.hashCode;
 
   @override
@@ -92,6 +95,7 @@ class BindingEntryDto {
           matchKind == other.matchKind &&
           key == other.key &&
           targetPackageId == other.targetPackageId &&
+          targetSourceSpaceHex == other.targetSourceSpaceHex &&
           targetUnitId == other.targetUnitId;
 }
 
@@ -165,6 +169,7 @@ class LaunchedProcessDto {
   final BigInt? ppid;
   final ProcessKindDto kind;
   final String appId;
+  final String? sourceSpaceHex;
   final String name;
   final String? iconDataUrl;
   final String? accent;
@@ -183,6 +188,7 @@ class LaunchedProcessDto {
     this.ppid,
     required this.kind,
     required this.appId,
+    this.sourceSpaceHex,
     required this.name,
     this.iconDataUrl,
     this.accent,
@@ -203,6 +209,7 @@ class LaunchedProcessDto {
       ppid.hashCode ^
       kind.hashCode ^
       appId.hashCode ^
+      sourceSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
       accent.hashCode ^
@@ -225,6 +232,7 @@ class LaunchedProcessDto {
           ppid == other.ppid &&
           kind == other.kind &&
           appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
           accent == other.accent &&
@@ -243,6 +251,7 @@ enum OpenDecisionDto { autoLaunch, choose, noHandler }
 
 class OpenHandlerCandidateDto {
   final String appId;
+  final String? sourceSpaceHex;
   final String name;
   final String? iconDataUrl;
   final String? accent;
@@ -253,6 +262,7 @@ class OpenHandlerCandidateDto {
 
   const OpenHandlerCandidateDto({
     required this.appId,
+    this.sourceSpaceHex,
     required this.name,
     this.iconDataUrl,
     this.accent,
@@ -265,6 +275,7 @@ class OpenHandlerCandidateDto {
   @override
   int get hashCode =>
       appId.hashCode ^
+      sourceSpaceHex.hashCode ^
       name.hashCode ^
       iconDataUrl.hashCode ^
       accent.hashCode ^
@@ -279,6 +290,7 @@ class OpenHandlerCandidateDto {
       other is OpenHandlerCandidateDto &&
           runtimeType == other.runtimeType &&
           appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           iconDataUrl == other.iconDataUrl &&
           accent == other.accent &&
@@ -299,8 +311,10 @@ class OpenResolutionDto {
   final bool writable;
   final OpenDecisionDto decision;
   final String? autoAppId;
+  final String? autoSourceSpaceHex;
   final BindingScopeDto? activePrefScope;
   final String? activePrefAppId;
+  final String? activePrefSourceSpaceHex;
   final List<OpenHandlerCandidateDto> candidates;
 
   const OpenResolutionDto({
@@ -312,8 +326,10 @@ class OpenResolutionDto {
     required this.writable,
     required this.decision,
     this.autoAppId,
+    this.autoSourceSpaceHex,
     this.activePrefScope,
     this.activePrefAppId,
+    this.activePrefSourceSpaceHex,
     required this.candidates,
   });
 
@@ -327,8 +343,10 @@ class OpenResolutionDto {
       writable.hashCode ^
       decision.hashCode ^
       autoAppId.hashCode ^
+      autoSourceSpaceHex.hashCode ^
       activePrefScope.hashCode ^
       activePrefAppId.hashCode ^
+      activePrefSourceSpaceHex.hashCode ^
       candidates.hashCode;
 
   @override
@@ -344,8 +362,10 @@ class OpenResolutionDto {
           writable == other.writable &&
           decision == other.decision &&
           autoAppId == other.autoAppId &&
+          autoSourceSpaceHex == other.autoSourceSpaceHex &&
           activePrefScope == other.activePrefScope &&
           activePrefAppId == other.activePrefAppId &&
+          activePrefSourceSpaceHex == other.activePrefSourceSpaceHex &&
           candidates == other.candidates;
 }
 
@@ -392,6 +412,14 @@ class OpenTargetDto {
           writable == other.writable;
 }
 
+enum PackageAvailabilityDto {
+  global,
+  spaceScoped;
+
+  static Future<PackageAvailabilityDto> default_() => GuiBridgeLib.instance.api
+      .crateApiDtoRuntimePackageAvailabilityDtoDefault();
+}
+
 class PackageInstallOutcomeDto {
   final PackageSummaryDto summary;
   final Uint64List killedPids;
@@ -422,6 +450,7 @@ enum PackageInstallStatusDto {
 
 class PackageSummaryDto {
   final String appId;
+  final String? sourceSpaceHex;
   final String name;
   final String version;
   final String entry;
@@ -431,6 +460,7 @@ class PackageSummaryDto {
   final bool uiKit;
   final LaunchModeDto launchMode;
   final bool builtIn;
+  final PackageAvailabilityDto availability;
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
   final String? installedHashHex;
@@ -446,6 +476,7 @@ class PackageSummaryDto {
 
   const PackageSummaryDto({
     required this.appId,
+    this.sourceSpaceHex,
     required this.name,
     required this.version,
     required this.entry,
@@ -455,6 +486,7 @@ class PackageSummaryDto {
     required this.uiKit,
     required this.launchMode,
     required this.builtIn,
+    required this.availability,
     required this.sourcePath,
     required this.installStatus,
     this.installedHashHex,
@@ -472,6 +504,7 @@ class PackageSummaryDto {
   @override
   int get hashCode =>
       appId.hashCode ^
+      sourceSpaceHex.hashCode ^
       name.hashCode ^
       version.hashCode ^
       entry.hashCode ^
@@ -481,6 +514,7 @@ class PackageSummaryDto {
       uiKit.hashCode ^
       launchMode.hashCode ^
       builtIn.hashCode ^
+      availability.hashCode ^
       sourcePath.hashCode ^
       installStatus.hashCode ^
       installedHashHex.hashCode ^
@@ -500,6 +534,7 @@ class PackageSummaryDto {
       other is PackageSummaryDto &&
           runtimeType == other.runtimeType &&
           appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           version == other.version &&
           entry == other.entry &&
@@ -509,6 +544,7 @@ class PackageSummaryDto {
           uiKit == other.uiKit &&
           launchMode == other.launchMode &&
           builtIn == other.builtIn &&
+          availability == other.availability &&
           sourcePath == other.sourcePath &&
           installStatus == other.installStatus &&
           installedHashHex == other.installedHashHex &&
@@ -551,6 +587,7 @@ class ProcessSummaryDto {
   final BigInt? ppid;
   final ProcessKindDto kind;
   final String appId;
+  final String? sourceSpaceHex;
   final String name;
   final String spaceHex;
   final bool builtIn;
@@ -561,6 +598,7 @@ class ProcessSummaryDto {
     this.ppid,
     required this.kind,
     required this.appId,
+    this.sourceSpaceHex,
     required this.name,
     required this.spaceHex,
     required this.builtIn,
@@ -573,6 +611,7 @@ class ProcessSummaryDto {
       ppid.hashCode ^
       kind.hashCode ^
       appId.hashCode ^
+      sourceSpaceHex.hashCode ^
       name.hashCode ^
       spaceHex.hashCode ^
       builtIn.hashCode ^
@@ -587,6 +626,7 @@ class ProcessSummaryDto {
           ppid == other.ppid &&
           kind == other.kind &&
           appId == other.appId &&
+          sourceSpaceHex == other.sourceSpaceHex &&
           name == other.name &&
           spaceHex == other.spaceHex &&
           builtIn == other.builtIn &&

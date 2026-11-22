@@ -282,12 +282,17 @@ pub async fn proc_spawn_desktop(
         .map_err(Into::into)
 }
 
+pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientErrorDto> {
+    host::sync_personal_state(node_id).await.map_err(Into::into)
+}
+
 pub async fn proc_spawn_app(
     node_id: u64,
     desktop_pid: u64,
     app_id: String,
+    source_space_hex: Option<String>,
 ) -> Result<LaunchedProcessDto, ClientErrorDto> {
-    host::proc_spawn_app(node_id, desktop_pid, app_id)
+    host::proc_spawn_app(node_id, desktop_pid, app_id, source_space_hex)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -340,9 +345,10 @@ pub async fn pkg_list_catalog(
 pub async fn pkg_inspect_catalog(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
 ) -> Result<PackageSummaryDto, ClientErrorDto> {
-    host::pkg_inspect_catalog(node_id, pid, app_id)
+    host::pkg_inspect_catalog(node_id, pid, source_space_hex, app_id)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -352,18 +358,22 @@ pub async fn pkg_inspect_catalog(
 pub async fn pkg_install_or_update(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
     approved_mounts: Vec<AppMountSpecDto>,
     approved_capabilities: Vec<String>,
+    availability: PackageAvailabilityDto,
     installed_at_ms: u64,
 ) -> Result<PackageInstallOutcomeDto, ClientErrorDto> {
     let mounts = approved_mounts.into_iter().map(Into::into).collect();
     host::pkg_install_or_update(
         node_id,
         pid,
+        source_space_hex,
         app_id,
         mounts,
         approved_capabilities,
+        availability.into(),
         installed_at_ms,
     )
     .await
@@ -374,9 +384,10 @@ pub async fn pkg_install_or_update(
 pub async fn pkg_uninstall(
     node_id: u64,
     pid: u64,
+    source_space_hex: Option<String>,
     app_id: String,
 ) -> Result<PackageUninstallOutcomeDto, ClientErrorDto> {
-    host::pkg_uninstall(node_id, pid, app_id)
+    host::pkg_uninstall(node_id, pid, source_space_hex, app_id)
         .await
         .map(Into::into)
         .map_err(Into::into)
@@ -403,6 +414,7 @@ pub async fn sys_commit_open(
     path: String,
     action: String,
     target_app_id: String,
+    target_source_space_hex: Option<String>,
     save_binding_scope: Option<BindingScopeDto>,
     save_binding_match_kind: Option<BindingMatchKindDto>,
 ) -> Result<CommittedOpenDto, ClientErrorDto> {
@@ -413,6 +425,7 @@ pub async fn sys_commit_open(
         path,
         action,
         target_app_id,
+        target_source_space_hex,
         save_binding_scope.map(Into::into),
         save_binding_match_kind.map(Into::into),
     )
@@ -449,6 +462,7 @@ pub async fn bindings_set(
     match_kind: BindingMatchKindDto,
     key: String,
     target_package_id: String,
+    target_source_space_hex: Option<String>,
     target_unit_id: Option<String>,
 ) -> Result<(), ClientErrorDto> {
     host::bindings_set(
@@ -458,6 +472,7 @@ pub async fn bindings_set(
         match_kind.into(),
         key,
         target_package_id,
+        target_source_space_hex,
         target_unit_id,
     )
     .await
@@ -509,10 +524,32 @@ pub async fn vfs_write(
         .map_err(Into::into)
 }
 
-pub async fn vfs_mkdir(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {
-    host::vfs_mkdir(node_id, pid, path)
+pub async fn vfs_write_with_policy(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+    write_policy: VfsWritePolicyDto,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_write_with_policy(node_id, pid, path, data, write_policy.try_into()?)
         .await
         .map_err(Into::into)
+}
+
+pub async fn vfs_mkdir(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    write_policy: Option<VfsWritePolicyDto>,
+) -> Result<(), ClientErrorDto> {
+    host::vfs_mkdir(
+        node_id,
+        pid,
+        path,
+        write_policy.map(TryInto::try_into).transpose()?,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn vfs_remove(node_id: u64, pid: u64, path: String) -> Result<(), ClientErrorDto> {

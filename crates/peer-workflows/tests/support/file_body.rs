@@ -56,6 +56,7 @@ pub fn retain(
     entropy: &mut Entropy,
 ) -> OpenedResourceFact {
     let kernel = session.kernel().unwrap();
+    let is_genesis = parents.is_empty();
     let fact = seal_fact(
         kernel,
         author,
@@ -69,7 +70,10 @@ pub fn retain(
             metadata: ResourceMetadata::File(FileVersion {
                 content,
                 adopted_from: None,
+                write_policy: is_genesis
+                    .then_some(protocol_types::ResourceWritePolicy::DomainEditors),
             }),
+            write_grant: None,
         },
     );
     session

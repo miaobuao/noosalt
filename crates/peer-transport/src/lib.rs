@@ -23,6 +23,7 @@ mod management;
 mod metadata;
 mod pairing;
 mod protection;
+mod public_read;
 mod recovery;
 mod resource_seal;
 mod sources;
@@ -94,6 +95,7 @@ pub use protection::{
     ProtectionEvent, ProtectionOutcome, ProtectionProgress, ProtectionReady, ProtectionScan,
     ProtectionSchedule, ProtectionTargets, ProtectionTurn, ProtectionWaits,
 };
+pub use public_read::{PublicReadClient, PublicReadIncoming};
 pub use recovery::{
     RecoveryChallenge, RecoveryControlClient, RecoveryControlFetch, RecoveryControlFetchProgress,
     RecoveryControlIncoming, RecoveryControlOpening, RecoveryControlReply, RecoveryControlRequest,
@@ -121,4 +123,5 @@ pub const PAIRING_ALPN: &[u8] = b"noosalt/pairing/1";
 pub const INVITATION_ALPN: &[u8] = b"noosalt/invitation/1";
 pub const REALTIME_CRDT_ALPN: &[u8] = b"noosalt/realtime-crdt/1";
 pub const RECOVERY_ALPN: &[u8] = b"noosalt/recovery/1";
+pub const PUBLIC_READ_ALPN: &[u8] = b"noosalt/public-read/1";
 pub const GOSSIP_ALPN: &[u8] = b"/iroh-gossip/1";

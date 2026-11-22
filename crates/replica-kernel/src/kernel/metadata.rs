@@ -100,6 +100,10 @@ impl Kernel {
         if fact.source() != evidence.source {
             return Err(RuleError::WrongScope);
         }
+        if let Some(grant) = fact.body().write_grant.as_deref() {
+            self.identity(grant.issuer.subject.user)?
+                .historical_device(grant.issuer)?;
+        }
         self.files.validate(fact, &evidence.writer)
     }
 }

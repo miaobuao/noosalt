@@ -121,7 +121,9 @@ fn directory_preparation_tips_and_current_seal_follow_the_qualified_history() {
             target,
             ProtocolProfileId::from_bytes([0xff; 32]),
             CanonicalSet::new(vec![]),
-            DirectoryChange::Initialize,
+            DirectoryChange::Initialize {
+                write_policy: ResourceWritePolicy::DomainEditors,
+            },
             &secret,
             &alice.device,
             &mut Entropy(1),
@@ -134,7 +136,9 @@ fn directory_preparation_tips_and_current_seal_follow_the_qualified_history() {
             target,
             PROFILE,
             CanonicalSet::new(vec![]),
-            DirectoryChange::Initialize,
+            DirectoryChange::Initialize {
+                write_policy: ResourceWritePolicy::DomainEditors,
+            },
             &secret,
             &alice.device,
             &mut Entropy(2),
@@ -226,7 +230,9 @@ fn concurrent_renames_and_removal_preserve_unobserved_names_in_every_delivery_or
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let base = directory(
         &template,
@@ -336,7 +342,9 @@ fn same_names_and_colliding_entry_ids_never_select_an_arrival_winner() {
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let first = directory(
         &template,
@@ -433,7 +441,9 @@ fn entry_observations_must_be_live_causal_and_bound_to_one_creation() {
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let base = directory(
         &kernel,
@@ -471,7 +481,12 @@ fn entry_observations_must_be_live_causal_and_bound_to_one_creation() {
         .unwrap();
     let before = kernel.directory_view(&reader).unwrap();
     let invalid = [
-        (vec![init.id()], DirectoryChange::Initialize),
+        (
+            vec![init.id()],
+            DirectoryChange::Initialize {
+                write_policy: ResourceWritePolicy::DomainEditors,
+            },
+        ),
         (vec![], create(3, "no genesis", TARGET)),
         (vec![init.id()], rename(1, vec![base.id()], "not observed")),
         (vec![base.id()], rename(1, vec![], "no versions")),
@@ -604,7 +619,9 @@ fn directories_and_files_share_exact_seals_and_revocation_barriers() {
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let base = directory(
         &kernel,
@@ -817,7 +834,9 @@ fn directory_snapshots_and_references_are_not_read_or_edit_capabilities() {
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let link = directory(
         &kernel,
@@ -933,14 +952,18 @@ fn moving_references_uses_two_resource_scoped_changes_without_changing_file_iden
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let target_init = directory(
         &kernel,
         &alice,
         destination,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let source = directory(
         &kernel,
@@ -1106,6 +1129,7 @@ fn space_header_validates_deterministic_binding_and_converges_concurrent_renames
             policy,
             parents: CanonicalSet::new(parents),
             metadata: ResourceMetadata::Directory(change),
+            write_grant: None,
         };
         OpenedResourceFact::seal(fact, source, &secret, &actor.device, &mut Entropy(seed)).unwrap()
     };
@@ -1119,6 +1143,7 @@ fn space_header_validates_deterministic_binding_and_converges_concurrent_renames
         DirectoryChange::InitializeSpace {
             space,
             name: name("Wrong"),
+            write_policy: ResourceWritePolicy::DomainEditors,
         },
         1,
     );
@@ -1134,6 +1159,7 @@ fn space_header_validates_deterministic_binding_and_converges_concurrent_renames
         DirectoryChange::InitializeSpace {
             space,
             name: name("Shared"),
+            write_policy: ResourceWritePolicy::DomainEditors,
         },
         3,
     );
@@ -1206,7 +1232,9 @@ fn space_header_validates_deterministic_binding_and_converges_concurrent_renames
         &alice,
         root,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
         2,
     );
     let rename_plain = seal_with(
@@ -1305,7 +1333,9 @@ fn directory_entry_preserves_removed_names_for_explicit_recovery() {
         &alice,
         DIRECTORY,
         vec![],
-        DirectoryChange::Initialize,
+        DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        },
     );
     let created = directory(
         &kernel,
@@ -1492,7 +1522,10 @@ fn current_seal_index_excludes_retired_unconfirmed_descendants_and_competing_gen
             author: alice.reference(&comp_kernel),
             policy,
             parents: CanonicalSet::new(vec![]),
-            metadata: ResourceMetadata::Directory(DirectoryChange::Initialize),
+            metadata: ResourceMetadata::Directory(DirectoryChange::Initialize {
+                write_policy: ResourceWritePolicy::DomainEditors,
+            }),
+            write_grant: None,
         };
         OpenedResourceFact::seal(fact, &source, &secret, &alice.device, &mut Entropy(seed)).unwrap()
     };

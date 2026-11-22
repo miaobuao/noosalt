@@ -440,7 +440,11 @@ fn sharded_external_key_distribution_real_hpke_waiting_keys_retirement_and_addit
     ));
 
     // Tampered proof is rejected before install.
-    let peer_proof = prepared.shards().proof_for_user(peer.user).unwrap();
+    let peer_proof = prepared
+        .shards()
+        .unwrap()
+        .proof_for_user(peer.user)
+        .unwrap();
     assert_eq!(peer_proof.shard.shard_index, 1);
     let mut bad_proof = peer_proof.clone();
     bad_proof.shard.envelopes[0].ciphertext[0] ^= 1;

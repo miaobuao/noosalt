@@ -7,7 +7,7 @@ use peer_workflows::{HostError, IntentError, ProductError};
 use protocol_crypto::EntropySource;
 use protocol_types::{
     EntryId, EntryName, FactId, FileImportId, FileVersionId, ObjectId, OperationId, ResourceId,
-    ResourceKind, ResourceRef, SpaceId,
+    ResourceKind, ResourceRef, ResourceWritePolicy, SpaceId, UserId,
 };
 use replica_kernel::RuleError;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
@@ -15,8 +15,28 @@ use replica_kernel::retention::RetentionError;
 
 use space_vfs::{
     ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsStat,
+    VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
+
+fn to_vfs_write_policy(policy: ResourceWritePolicy) -> VfsWritePolicy {
+    match policy {
+        ResourceWritePolicy::ManagersOnly => VfsWritePolicy::ManagersOnly,
+        ResourceWritePolicy::AuthorOnly => VfsWritePolicy::AuthorOnly,
+        ResourceWritePolicy::DomainEditors => VfsWritePolicy::DomainEditors,
+        ResourceWritePolicy::Group(group) => VfsWritePolicy::Group(*group.as_bytes()),
+    }
+}
+
+fn from_vfs_write_policy(policy: VfsWritePolicy) -> ResourceWritePolicy {
+    match policy {
+        VfsWritePolicy::ManagersOnly => ResourceWritePolicy::ManagersOnly,
+        VfsWritePolicy::AuthorOnly => ResourceWritePolicy::AuthorOnly,
+        VfsWritePolicy::DomainEditors => ResourceWritePolicy::DomainEditors,
+        VfsWritePolicy::Group(bytes) => {
+            ResourceWritePolicy::Group(protocol_types::GroupId::from_bytes(bytes))
+        }
+    }
+}
 
 fn version_hex(version: FileVersionId) -> String {
     hex::encode(version.fact_id().object_id().as_bytes())
@@ -317,6 +337,8 @@ struct ResolvedChild {
     entry_id: EntryId,
     target: ResourceRef,
     kind: VfsNodeKind,
+    write_policy: Option<ResourceWritePolicy>,
+    creator: UserId,
 }
 
 enum ResolvedTarget {
@@ -422,6 +444,8 @@ where
                 entry_id: entry.id,
                 target: entry.target,
                 kind: Self::entry_kind(&candidate, entry.kind),
+                write_policy: entry.write_policy,
+                creator: entry.creator,
             });
         }
         out
@@ -528,6 +552,96 @@ where
     ) -> Result<Option<String>, VfsError> {
         let target = self.resolve_file_ref(path).await?;
         merge_write_by_ref(&self.runtime, target, parent_version_hexes, data).await
+    }
+
+    async fn mkdir_inner(
+        &self,
+        path: &VfsPath,
+        policy: Option<VfsWritePolicy>,
+    ) -> Result<(), VfsError> {
+        if path.is_root() {
+            return Err(VfsError::AlreadyExists);
+        }
+        match self.resolve_target(path).await {
+            Ok(_) => return Err(VfsError::AlreadyExists),
+            Err(VfsError::NotFound) => {}
+            Err(e) => return Err(e),
+        }
+        let (parent_ref, entry_name) = self.resolve_parent_dir(path).await?;
+        let create_op = OperationId::from_bytes(random_bytes()?);
+        let mount_op = OperationId::from_bytes(random_bytes()?);
+        let child = ResourceRef {
+            domain: self.space.default_domain(),
+            resource: ResourceId::from_bytes(random_bytes()?),
+        };
+        self.runtime
+            .create_mounted_directory_with_policy(
+                create_op,
+                mount_op,
+                parent_ref,
+                entry_name,
+                child,
+                policy.map(from_vfs_write_policy),
+            )
+            .map_err(map_runtime_err)?;
+        Ok(())
+    }
+
+    async fn write_inner(
+        &self,
+        path: &VfsPath,
+        data: &[u8],
+        expected_version_hex: Option<&str>,
+        policy: Option<VfsWritePolicy>,
+    ) -> Result<Option<String>, VfsError> {
+        match self.resolve_target(path).await {
+            Ok(ResolvedTarget::Root(_)) => Err(VfsError::IsADirectory),
+            Ok(ResolvedTarget::Entry { child, .. }) => {
+                if child.kind == VfsNodeKind::Directory {
+                    return Err(VfsError::IsADirectory);
+                }
+                if let Some(requested) = policy {
+                    let Some((existing, _)) = self
+                        .runtime
+                        .resource_write_policy_committed(child.target)
+                        .await
+                        .map_err(map_runtime_err)?
+                    else {
+                        return Err(VfsError::PermissionDenied);
+                    };
+                    if to_vfs_write_policy(existing) != requested {
+                        return Err(VfsError::PermissionDenied);
+                    }
+                }
+                write_target_with_cas(&self.runtime, child.target, data, expected_version_hex).await
+            }
+            Err(VfsError::NotFound) => {
+                if expected_version_hex.is_some() {
+                    return Err(VfsError::Conflict);
+                }
+                let (parent_ref, entry_name) = self.resolve_parent_dir(path).await?;
+                let import_id = FileImportId::from_bytes(random_bytes()?);
+                let mount_op = OperationId::from_bytes(random_bytes()?);
+                let target = ResourceRef {
+                    domain: self.space.default_domain(),
+                    resource: ResourceId::from_bytes(random_bytes()?),
+                };
+                let (receipt, _, _) = self
+                    .runtime
+                    .create_mounted_file_with_policy(
+                        import_id,
+                        mount_op,
+                        parent_ref,
+                        entry_name,
+                        target,
+                        policy.map(from_vfs_write_policy),
+                        data,
+                    )
+                    .map_err(map_runtime_err)?;
+                Ok(Some(version_hex(receipt.version)))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Open a `.noocrdt` file across all eligible DAG tips, automatically
@@ -691,6 +805,11 @@ where
             } else {
                 file_meta_summary_by_ref(&self.runtime, self.target).await?
             };
+            let policy_meta = self
+                .runtime
+                .resource_write_policy_committed(self.target)
+                .await
+                .map_err(map_runtime_err)?;
             Ok(VfsStat {
                 path: path.clone(),
                 kind: self.kind,
@@ -699,6 +818,8 @@ where
                 version_hex,
                 resource_hex: Some(hex::encode(self.target.resource.as_bytes())),
                 entry_hex: None,
+                write_policy: policy_meta.map(|(p, _)| to_vfs_write_policy(p)),
+                creator_user_hex: policy_meta.map(|(_, c)| hex::encode(c.as_bytes())),
             })
         })
     }
@@ -770,6 +891,39 @@ where
         Box::pin(async { Err(VfsError::PermissionDenied) })
     }
 
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        data: &'a [u8],
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            if self.kind == VfsNodeKind::Directory {
+                return Err(VfsError::IsADirectory);
+            }
+            let Some((existing, _)) = self
+                .runtime
+                .resource_write_policy_committed(self.target)
+                .await
+                .map_err(map_runtime_err)?
+            else {
+                return Err(VfsError::PermissionDenied);
+            };
+            if to_vfs_write_policy(existing) != policy {
+                return Err(VfsError::PermissionDenied);
+            }
+            write_target_with_cas(&self.runtime, self.target, data, None).await
+        })
+    }
+
     fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::PermissionDenied) })
     }
@@ -792,7 +946,7 @@ where
         Box::pin(async move {
             match self.resolve_target(path).await? {
                 ResolvedTarget::Root(root) => {
-                    let _ = self
+                    let listing = self
                         .runtime
                         .list_directory_committed(root)
                         .await
@@ -805,6 +959,8 @@ where
                         version_hex: None,
                         resource_hex: Some(hex::encode(root.resource.as_bytes())),
                         entry_hex: None,
+                        write_policy: Some(to_vfs_write_policy(listing.write_policy)),
+                        creator_user_hex: listing.creator.map(|u| hex::encode(u.as_bytes())),
                     })
                 }
                 ResolvedTarget::Entry { child, .. } => {
@@ -813,6 +969,21 @@ where
                     } else {
                         self.file_meta_summary(child.target).await?
                     };
+                    let policy_meta = self
+                        .runtime
+                        .resource_write_policy_committed(child.target)
+                        .await
+                        .map_err(map_runtime_err)?;
+                    let write_policy = policy_meta
+                        .map(|(p, _)| p)
+                        .or(child.write_policy)
+                        .map(to_vfs_write_policy);
+                    let creator_user_hex = Some(hex::encode(
+                        policy_meta
+                            .map(|(_, creator)| creator)
+                            .unwrap_or(child.creator)
+                            .as_bytes(),
+                    ));
                     Ok(VfsStat {
                         path: path.clone(),
                         kind: child.kind,
@@ -821,6 +992,8 @@ where
                         version_hex,
                         resource_hex: Some(hex::encode(child.target.resource.as_bytes())),
                         entry_hex: Some(hex::encode(child.entry_id.as_bytes())),
+                        write_policy,
+                        creator_user_hex,
                     })
                 }
             }
@@ -879,6 +1052,8 @@ where
                     readonly: false,
                     resource_hex: Some(hex::encode(child.target.resource.as_bytes())),
                     entry_hex: Some(hex::encode(child.entry_id.as_bytes())),
+                    write_policy: child.write_policy.map(to_vfs_write_policy),
+                    creator_user_hex: Some(hex::encode(child.creator.as_bytes())),
                 });
             }
             Ok(out)
@@ -927,61 +1102,30 @@ where
         expected_version_hex: Option<&'a str>,
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async move {
-            match self.resolve_target(path).await {
-                Ok(ResolvedTarget::Root(_)) => Err(VfsError::IsADirectory),
-                Ok(ResolvedTarget::Entry { child, .. }) => {
-                    if child.kind == VfsNodeKind::Directory {
-                        return Err(VfsError::IsADirectory);
-                    }
-                    write_target_with_cas(&self.runtime, child.target, data, expected_version_hex)
-                        .await
-                }
-                Err(VfsError::NotFound) => {
-                    if expected_version_hex.is_some() {
-                        return Err(VfsError::Conflict);
-                    }
-                    let (parent_ref, entry_name) = self.resolve_parent_dir(path).await?;
-                    let import_id = FileImportId::from_bytes(random_bytes()?);
-                    let mount_op = OperationId::from_bytes(random_bytes()?);
-                    let target = ResourceRef {
-                        domain: self.space.default_domain(),
-                        resource: ResourceId::from_bytes(random_bytes()?),
-                    };
-                    let (receipt, _, _) = self
-                        .runtime
-                        .create_mounted_file(
-                            import_id, mount_op, parent_ref, entry_name, target, data,
-                        )
-                        .map_err(map_runtime_err)?;
-                    Ok(Some(version_hex(receipt.version)))
-                }
-                Err(e) => Err(e),
-            }
+            self.write_inner(path, data, expected_version_hex, None)
+                .await
         })
     }
 
     fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        Box::pin(async move {
-            if path.is_root() {
-                return Err(VfsError::AlreadyExists);
-            }
-            match self.resolve_target(path).await {
-                Ok(_) => return Err(VfsError::AlreadyExists),
-                Err(VfsError::NotFound) => {}
-                Err(e) => return Err(e),
-            }
-            let (parent_ref, entry_name) = self.resolve_parent_dir(path).await?;
-            let create_op = OperationId::from_bytes(random_bytes()?);
-            let mount_op = OperationId::from_bytes(random_bytes()?);
-            let child = ResourceRef {
-                domain: self.space.default_domain(),
-                resource: ResourceId::from_bytes(random_bytes()?),
-            };
-            self.runtime
-                .create_mounted_directory(create_op, mount_op, parent_ref, entry_name, child)
-                .map_err(map_runtime_err)?;
-            Ok(())
-        })
+        Box::pin(async move { self.mkdir_inner(path, None).await })
+    }
+
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move { self.mkdir_inner(path, Some(policy)).await })
+    }
+
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move { self.write_inner(path, data, None, Some(policy)).await })
     }
 
     fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
@@ -1062,6 +1206,15 @@ pub fn map_runtime_err(err: RuntimeError) -> VfsError {
         RuntimeError::Rule(
             RuleError::NotAuthorized | RuleError::WrongSubject | RuleError::StaleGeneration,
         )
+        | RuntimeError::Product(ProductError::Rule(
+            RuleError::NotAuthorized | RuleError::WrongSubject | RuleError::StaleGeneration,
+        ))
+        | RuntimeError::Product(ProductError::Intent(IntentError::Rule(
+            RuleError::NotAuthorized | RuleError::WrongSubject | RuleError::StaleGeneration,
+        )))
+        | RuntimeError::Intent(IntentError::Rule(
+            RuleError::NotAuthorized | RuleError::WrongSubject | RuleError::StaleGeneration,
+        ))
         | RuntimeError::Host(HostError::Locked | HostError::NoLocalDeviceKey)
         | RuntimeError::Product(ProductError::Host(
             HostError::Locked | HostError::NoLocalDeviceKey,
@@ -1434,6 +1587,73 @@ mod tests {
 
         let tips = vfs.read_tips(&path).await.unwrap();
         assert_eq!(tips.len(), 1, "atomic CAS must not fork file tips");
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn write_policy_inheritance_sticky_checks_and_stat_metadata() {
+        let (_dir, rt) = spawn_rt("write-policy-adapter").await;
+        let mut entropy = OsEntropy::open().unwrap();
+        let space_op = OperationId::from_bytes(rand_32(&mut entropy));
+        let space = SpaceId::from_bytes(rand_32(&mut entropy));
+        rt.create_space(space_op, space, EntryName::new("PolicySpace").unwrap())
+            .unwrap();
+
+        let vfs = SpaceBackend::new(rt.clone(), space);
+        let root_stat = vfs.stat(&VfsPath::root()).await.unwrap();
+        assert_eq!(root_stat.write_policy, Some(VfsWritePolicy::DomainEditors));
+        assert!(root_stat.creator_user_hex.is_some());
+
+        let author_dir = VfsPath::parse("/author").unwrap();
+        vfs.mkdir_with_policy(&author_dir, VfsWritePolicy::AuthorOnly)
+            .await
+            .unwrap();
+        vfs.mkdir(&VfsPath::parse("/author/nested").unwrap())
+            .await
+            .unwrap();
+        let file_path = VfsPath::parse("/author/nested/note.txt").unwrap();
+        vfs.write(&file_path, b"v1").await.unwrap();
+
+        let file_stat = vfs.stat(&file_path).await.unwrap();
+        assert_eq!(file_stat.write_policy, Some(VfsWritePolicy::AuthorOnly));
+        assert_eq!(file_stat.creator_user_hex, root_stat.creator_user_hex);
+
+        let entries = vfs
+            .readdir(&VfsPath::parse("/author/nested").unwrap())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].write_policy, Some(VfsWritePolicy::AuthorOnly));
+        assert_eq!(entries[0].creator_user_hex, root_stat.creator_user_hex);
+
+        let (target, kind, _) = vfs.resolve_resource_ref(&file_path).await.unwrap();
+        let res_backend = SpaceResourceBackend::new(rt.clone(), target, kind);
+        let res_stat = res_backend.stat(&VfsPath::root()).await.unwrap();
+        assert_eq!(res_stat.write_policy, Some(VfsWritePolicy::AuthorOnly));
+
+        assert_eq!(
+            vfs.write_with_policy(&file_path, b"v2", VfsWritePolicy::DomainEditors)
+                .await,
+            Err(VfsError::PermissionDenied)
+        );
+        vfs.write_with_policy(&file_path, b"v2", VfsWritePolicy::AuthorOnly)
+            .await
+            .unwrap();
+        assert_eq!(vfs.read(&file_path).await.unwrap(), b"v2");
+
+        assert_eq!(
+            map_runtime_err(RuntimeError::Product(ProductError::Rule(
+                RuleError::NotAuthorized
+            ))),
+            VfsError::PermissionDenied
+        );
+        assert_eq!(
+            map_runtime_err(RuntimeError::Product(ProductError::Intent(
+                IntentError::Rule(RuleError::NotAuthorized)
+            ))),
+            VfsError::PermissionDenied
+        );
 
         rt.shutdown().await;
     }

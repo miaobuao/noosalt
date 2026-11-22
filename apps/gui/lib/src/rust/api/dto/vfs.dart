@@ -7,7 +7,7 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
 
 class CrdtDocStateDto {
   final String text;
@@ -114,6 +114,8 @@ class VfsDirEntryDto {
   final bool readonly;
   final String? resourceHex;
   final String? entryHex;
+  final VfsWritePolicyDto? writePolicy;
+  final String? creatorUserHex;
 
   const VfsDirEntryDto({
     required this.name,
@@ -122,6 +124,8 @@ class VfsDirEntryDto {
     required this.readonly,
     this.resourceHex,
     this.entryHex,
+    this.writePolicy,
+    this.creatorUserHex,
   });
 
   @override
@@ -131,7 +135,9 @@ class VfsDirEntryDto {
       size.hashCode ^
       readonly.hashCode ^
       resourceHex.hashCode ^
-      entryHex.hashCode;
+      entryHex.hashCode ^
+      writePolicy.hashCode ^
+      creatorUserHex.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -143,7 +149,9 @@ class VfsDirEntryDto {
           size == other.size &&
           readonly == other.readonly &&
           resourceHex == other.resourceHex &&
-          entryHex == other.entryHex;
+          entryHex == other.entryHex &&
+          writePolicy == other.writePolicy &&
+          creatorUserHex == other.creatorUserHex;
 }
 
 class VfsFileTipDto {
@@ -222,6 +230,8 @@ class VfsStatDto {
   final String? versionHex;
   final String? resourceHex;
   final String? entryHex;
+  final VfsWritePolicyDto? writePolicy;
+  final String? creatorUserHex;
 
   const VfsStatDto({
     required this.path,
@@ -231,6 +241,8 @@ class VfsStatDto {
     this.versionHex,
     this.resourceHex,
     this.entryHex,
+    this.writePolicy,
+    this.creatorUserHex,
   });
 
   @override
@@ -241,7 +253,9 @@ class VfsStatDto {
       readonly.hashCode ^
       versionHex.hashCode ^
       resourceHex.hashCode ^
-      entryHex.hashCode;
+      entryHex.hashCode ^
+      writePolicy.hashCode ^
+      creatorUserHex.hashCode;
 
   @override
   bool operator ==(Object other) =>
@@ -254,5 +268,27 @@ class VfsStatDto {
           readonly == other.readonly &&
           versionHex == other.versionHex &&
           resourceHex == other.resourceHex &&
-          entryHex == other.entryHex;
+          entryHex == other.entryHex &&
+          writePolicy == other.writePolicy &&
+          creatorUserHex == other.creatorUserHex;
 }
+
+class VfsWritePolicyDto {
+  final VfsWritePolicyKindDto kind;
+  final String? groupId;
+
+  const VfsWritePolicyDto({required this.kind, this.groupId});
+
+  @override
+  int get hashCode => kind.hashCode ^ groupId.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsWritePolicyDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          groupId == other.groupId;
+}
+
+enum VfsWritePolicyKindDto { managersOnly, authorOnly, domainEditors, group }

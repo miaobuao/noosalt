@@ -32,6 +32,7 @@ use crate::secrets::{
 };
 use crate::store::EncryptedStore;
 use crate::work::{WorkBinding, WorkIndex};
+use crate::write_grants::{WriteResourceGrantEvent, WriteResourceGrantIndex};
 
 pub(crate) const FRONTIER_LOCATOR: &[u8] = b"session-frontier-v1";
 
@@ -115,6 +116,7 @@ pub(crate) enum SessionEvent {
         distribution: ObjectId,
         shard_index: u32,
     },
+    WriteResourceGrant(WriteResourceGrantEvent),
 }
 
 impl SessionEvent {
@@ -158,6 +160,7 @@ impl SessionEvent {
         invitations: &mut InvitationIndex,
         seal_cache: &mut ResourceSealProofIndex,
         key_shards: &mut InstalledKeyShardIndex,
+        write_grants: &mut WriteResourceGrantIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
         match self {
@@ -268,6 +271,7 @@ impl SessionEvent {
                 kernel.install_key_shard_proof(*domain, *distribution, &proof)?;
                 key_shards.record(*domain, *distribution, *shard_index);
             }
+            Self::WriteResourceGrant(event) => write_grants.apply(event, kernel)?,
         }
         Ok(())
     }
@@ -384,6 +388,10 @@ impl WireValue for SessionEvent {
                 distribution.encode(encoder);
                 encoder.unsigned(u64::from(*shard_index));
             }
+            Self::WriteResourceGrant(event) => {
+                encoder.unsigned(25);
+                event.encode(encoder);
+            }
         }
     }
 
@@ -440,6 +448,9 @@ impl WireValue for SessionEvent {
                     shard_index,
                 })
             }
+            25 => Ok(Self::WriteResourceGrant(WriteResourceGrantEvent::decode(
+                decoder,
+            )?)),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

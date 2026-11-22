@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1611166995;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -619257083;
 
 // Section: executor
 
@@ -201,6 +201,7 @@ fn wire__crate__api__bindings_set_impl(
                 <crate::api::dto::runtime::BindingMatchKindDto>::sse_decode(&mut deserializer);
             let api_key = <String>::sse_decode(&mut deserializer);
             let api_target_package_id = <String>::sse_decode(&mut deserializer);
+            let api_target_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             let api_target_unit_id = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
@@ -213,6 +214,7 @@ fn wire__crate__api__bindings_set_impl(
                             api_match_kind,
                             api_key,
                             api_target_package_id,
+                            api_target_source_space_hex,
                             api_target_unit_id,
                         )
                         .await?;
@@ -1602,6 +1604,39 @@ fn wire__crate__api__open_accounts_workspace_impl(
         },
     )
 }
+fn wire__crate__api__dto__runtime__package_availability_dto_default_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "package_availability_dto_default",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok =
+                        Ok::<_, ()>(crate::api::dto::runtime::PackageAvailabilityDto::default())?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__pkg_inspect_catalog_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -1626,14 +1661,19 @@ fn wire__crate__api__pkg_inspect_catalog_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             let api_app_id = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::pkg_inspect_catalog(api_node_id, api_pid, api_app_id)
-                                .await?;
+                        let output_ok = crate::api::pkg_inspect_catalog(
+                            api_node_id,
+                            api_pid,
+                            api_source_space_hex,
+                            api_app_id,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1666,10 +1706,13 @@ fn wire__crate__api__pkg_install_or_update_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             let api_app_id = <String>::sse_decode(&mut deserializer);
             let api_approved_mounts =
                 <Vec<crate::api::dto::runtime::AppMountSpecDto>>::sse_decode(&mut deserializer);
             let api_approved_capabilities = <Vec<String>>::sse_decode(&mut deserializer);
+            let api_availability =
+                <crate::api::dto::runtime::PackageAvailabilityDto>::sse_decode(&mut deserializer);
             let api_installed_at_ms = <u64>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
@@ -1678,9 +1721,11 @@ fn wire__crate__api__pkg_install_or_update_impl(
                         let output_ok = crate::api::pkg_install_or_update(
                             api_node_id,
                             api_pid,
+                            api_source_space_hex,
                             api_app_id,
                             api_approved_mounts,
                             api_approved_capabilities,
+                            api_availability,
                             api_installed_at_ms,
                         )
                         .await?;
@@ -1791,13 +1836,19 @@ fn wire__crate__api__pkg_uninstall_impl(
                 flutter_rust_bridge::for_generated::SseDeserializer::new(message);
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             let api_app_id = <String>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::pkg_uninstall(api_node_id, api_pid, api_app_id).await?;
+                        let output_ok = crate::api::pkg_uninstall(
+                            api_node_id,
+                            api_pid,
+                            api_source_space_hex,
+                            api_app_id,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -1991,13 +2042,18 @@ fn wire__crate__api__proc_spawn_app_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_desktop_pid = <u64>::sse_decode(&mut deserializer);
             let api_app_id = <String>::sse_decode(&mut deserializer);
+            let api_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
-                        let output_ok =
-                            crate::api::proc_spawn_app(api_node_id, api_desktop_pid, api_app_id)
-                                .await?;
+                        let output_ok = crate::api::proc_spawn_app(
+                            api_node_id,
+                            api_desktop_pid,
+                            api_app_id,
+                            api_source_space_hex,
+                        )
+                        .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -2753,6 +2809,42 @@ fn wire__crate__api__shell_pty_write_impl(
         },
     )
 }
+fn wire__crate__api__sync_personal_state_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "sync_personal_state",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::sync_personal_state(api_node_id).await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__sys_commit_open_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -2781,6 +2873,7 @@ fn wire__crate__api__sys_commit_open_impl(
             let api_path = <String>::sse_decode(&mut deserializer);
             let api_action = <String>::sse_decode(&mut deserializer);
             let api_target_app_id = <String>::sse_decode(&mut deserializer);
+            let api_target_source_space_hex = <Option<String>>::sse_decode(&mut deserializer);
             let api_save_binding_scope =
                 <Option<crate::api::dto::runtime::BindingScopeDto>>::sse_decode(&mut deserializer);
             let api_save_binding_match_kind =
@@ -2798,6 +2891,7 @@ fn wire__crate__api__sys_commit_open_impl(
                             api_path,
                             api_action,
                             api_target_app_id,
+                            api_target_source_space_hex,
                             api_save_binding_scope,
                             api_save_binding_match_kind,
                         )
@@ -3167,12 +3261,15 @@ fn wire__crate__api__vfs_mkdir_impl(
             let api_node_id = <u64>::sse_decode(&mut deserializer);
             let api_pid = <u64>::sse_decode(&mut deserializer);
             let api_path = <String>::sse_decode(&mut deserializer);
+            let api_write_policy =
+                <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_decode(&mut deserializer);
             deserializer.end();
             move |context| async move {
                 transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
                     (move || async move {
                         let output_ok =
-                            crate::api::vfs_mkdir(api_node_id, api_pid, api_path).await?;
+                            crate::api::vfs_mkdir(api_node_id, api_pid, api_path, api_write_policy)
+                                .await?;
                         std::result::Result::Ok(output_ok)
                     })()
                     .await,
@@ -3591,6 +3688,54 @@ fn wire__crate__api__vfs_write_cas_impl(
         },
     )
 }
+fn wire__crate__api__vfs_write_with_policy_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_async::<flutter_rust_bridge::for_generated::SseCodec, _, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "vfs_write_with_policy",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_node_id = <u64>::sse_decode(&mut deserializer);
+            let api_pid = <u64>::sse_decode(&mut deserializer);
+            let api_path = <String>::sse_decode(&mut deserializer);
+            let api_data = <Vec<u8>>::sse_decode(&mut deserializer);
+            let api_write_policy =
+                <crate::api::dto::vfs::VfsWritePolicyDto>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| async move {
+                transform_result_sse::<_, crate::api::dto::common::ClientErrorDto>(
+                    (move || async move {
+                        let output_ok = crate::api::vfs_write_with_policy(
+                            api_node_id,
+                            api_pid,
+                            api_path,
+                            api_data,
+                            api_write_policy,
+                        )
+                        .await?;
+                        std::result::Result::Ok(output_ok)
+                    })()
+                    .await,
+                )
+            }
+        },
+    )
+}
 fn wire__crate__api__watch_events_impl(
     port_: flutter_rust_bridge::for_generated::MessagePort,
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
@@ -3778,12 +3923,14 @@ impl SseDecode for crate::api::dto::runtime::BindingEntryDto {
             <crate::api::dto::runtime::BindingMatchKindDto>::sse_decode(deserializer);
         let mut var_key = <String>::sse_decode(deserializer);
         let mut var_targetPackageId = <String>::sse_decode(deserializer);
+        let mut var_targetSourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_targetUnitId = <Option<String>>::sse_decode(deserializer);
         return crate::api::dto::runtime::BindingEntryDto {
             scope: var_scope,
             match_kind: var_matchKind,
             key: var_key,
             target_package_id: var_targetPackageId,
+            target_source_space_hex: var_targetSourceSpaceHex,
             target_unit_id: var_targetUnitId,
         };
     }
@@ -4190,6 +4337,7 @@ impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
         let mut var_ppid = <Option<u64>>::sse_decode(deserializer);
         let mut var_kind = <crate::api::dto::runtime::ProcessKindDto>::sse_decode(deserializer);
         let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_accent = <Option<String>>::sse_decode(deserializer);
@@ -4209,6 +4357,7 @@ impl SseDecode for crate::api::dto::runtime::LaunchedProcessDto {
             ppid: var_ppid,
             kind: var_kind,
             app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
             name: var_name,
             icon_data_url: var_iconDataUrl,
             accent: var_accent,
@@ -4693,6 +4842,7 @@ impl SseDecode for crate::api::dto::runtime::OpenHandlerCandidateDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         let mut var_accent = <Option<String>>::sse_decode(deserializer);
@@ -4703,6 +4853,7 @@ impl SseDecode for crate::api::dto::runtime::OpenHandlerCandidateDto {
         let mut var_matchReason = <String>::sse_decode(deserializer);
         return crate::api::dto::runtime::OpenHandlerCandidateDto {
             app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
             name: var_name,
             icon_data_url: var_iconDataUrl,
             accent: var_accent,
@@ -4739,9 +4890,11 @@ impl SseDecode for crate::api::dto::runtime::OpenResolutionDto {
         let mut var_decision =
             <crate::api::dto::runtime::OpenDecisionDto>::sse_decode(deserializer);
         let mut var_autoAppId = <Option<String>>::sse_decode(deserializer);
+        let mut var_autoSourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_activePrefScope =
             <Option<crate::api::dto::runtime::BindingScopeDto>>::sse_decode(deserializer);
         let mut var_activePrefAppId = <Option<String>>::sse_decode(deserializer);
+        let mut var_activePrefSourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_candidates =
             <Vec<crate::api::dto::runtime::OpenHandlerCandidateDto>>::sse_decode(deserializer);
         return crate::api::dto::runtime::OpenResolutionDto {
@@ -4753,8 +4906,10 @@ impl SseDecode for crate::api::dto::runtime::OpenResolutionDto {
             writable: var_writable,
             decision: var_decision,
             auto_app_id: var_autoAppId,
+            auto_source_space_hex: var_autoSourceSpaceHex,
             active_pref_scope: var_activePrefScope,
             active_pref_app_id: var_activePrefAppId,
+            active_pref_source_space_hex: var_activePrefSourceSpaceHex,
             candidates: var_candidates,
         };
     }
@@ -4917,6 +5072,31 @@ impl SseDecode for Option<u64> {
     }
 }
 
+impl SseDecode for Option<crate::api::dto::vfs::VfsWritePolicyDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::dto::vfs::VfsWritePolicyDto>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for crate::api::dto::runtime::PackageAvailabilityDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::runtime::PackageAvailabilityDto::Global,
+            1 => crate::api::dto::runtime::PackageAvailabilityDto::SpaceScoped,
+            _ => unreachable!("Invalid variant for PackageAvailabilityDto: {}", inner),
+        };
+    }
+}
+
 impl SseDecode for crate::api::dto::runtime::PackageInstallOutcomeDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -4948,6 +5128,7 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
         let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_version = <String>::sse_decode(deserializer);
         let mut var_entry = <String>::sse_decode(deserializer);
@@ -4958,6 +5139,8 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
         let mut var_launchMode =
             <crate::api::dto::runtime::LaunchModeDto>::sse_decode(deserializer);
         let mut var_builtIn = <bool>::sse_decode(deserializer);
+        let mut var_availability =
+            <crate::api::dto::runtime::PackageAvailabilityDto>::sse_decode(deserializer);
         let mut var_sourcePath = <String>::sse_decode(deserializer);
         let mut var_installStatus =
             <crate::api::dto::runtime::PackageInstallStatusDto>::sse_decode(deserializer);
@@ -4978,6 +5161,7 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
             <Vec<crate::api::dto::runtime::UnitSummaryDto>>::sse_decode(deserializer);
         return crate::api::dto::runtime::PackageSummaryDto {
             app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
             name: var_name,
             version: var_version,
             entry: var_entry,
@@ -4987,6 +5171,7 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
             ui_kit: var_uiKit,
             launch_mode: var_launchMode,
             built_in: var_builtIn,
+            availability: var_availability,
             source_path: var_sourcePath,
             install_status: var_installStatus,
             installed_hash_hex: var_installedHashHex,
@@ -5094,6 +5279,7 @@ impl SseDecode for crate::api::dto::runtime::ProcessSummaryDto {
         let mut var_ppid = <Option<u64>>::sse_decode(deserializer);
         let mut var_kind = <crate::api::dto::runtime::ProcessKindDto>::sse_decode(deserializer);
         let mut var_appId = <String>::sse_decode(deserializer);
+        let mut var_sourceSpaceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_name = <String>::sse_decode(deserializer);
         let mut var_spaceHex = <String>::sse_decode(deserializer);
         let mut var_builtIn = <bool>::sse_decode(deserializer);
@@ -5104,6 +5290,7 @@ impl SseDecode for crate::api::dto::runtime::ProcessSummaryDto {
             ppid: var_ppid,
             kind: var_kind,
             app_id: var_appId,
+            source_space_hex: var_sourceSpaceHex,
             name: var_name,
             space_hex: var_spaceHex,
             built_in: var_builtIn,
@@ -5262,6 +5449,7 @@ impl SseDecode for crate::api::dto::space::SpaceSummaryDto {
         let mut var_role = <crate::api::dto::common::MemberRoleDto>::sse_decode(deserializer);
         let mut var_memberCount = <u64>::sse_decode(deserializer);
         let mut var_cryptoReady = <bool>::sse_decode(deserializer);
+        let mut var_isPersonal = <bool>::sse_decode(deserializer);
         let mut var_iconDataUrl = <Option<String>>::sse_decode(deserializer);
         return crate::api::dto::space::SpaceSummaryDto {
             space_hex: var_spaceHex,
@@ -5272,6 +5460,7 @@ impl SseDecode for crate::api::dto::space::SpaceSummaryDto {
             role: var_role,
             member_count: var_memberCount,
             crypto_ready: var_cryptoReady,
+            is_personal: var_isPersonal,
             icon_data_url: var_iconDataUrl,
         };
     }
@@ -5377,6 +5566,9 @@ impl SseDecode for crate::api::dto::vfs::VfsDirEntryDto {
         let mut var_readonly = <bool>::sse_decode(deserializer);
         let mut var_resourceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_entryHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_writePolicy =
+            <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_decode(deserializer);
+        let mut var_creatorUserHex = <Option<String>>::sse_decode(deserializer);
         return crate::api::dto::vfs::VfsDirEntryDto {
             name: var_name,
             kind: var_kind,
@@ -5384,6 +5576,8 @@ impl SseDecode for crate::api::dto::vfs::VfsDirEntryDto {
             readonly: var_readonly,
             resource_hex: var_resourceHex,
             entry_hex: var_entryHex,
+            write_policy: var_writePolicy,
+            creator_user_hex: var_creatorUserHex,
         };
     }
 }
@@ -5451,6 +5645,9 @@ impl SseDecode for crate::api::dto::vfs::VfsStatDto {
         let mut var_versionHex = <Option<String>>::sse_decode(deserializer);
         let mut var_resourceHex = <Option<String>>::sse_decode(deserializer);
         let mut var_entryHex = <Option<String>>::sse_decode(deserializer);
+        let mut var_writePolicy =
+            <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_decode(deserializer);
+        let mut var_creatorUserHex = <Option<String>>::sse_decode(deserializer);
         return crate::api::dto::vfs::VfsStatDto {
             path: var_path,
             kind: var_kind,
@@ -5459,6 +5656,34 @@ impl SseDecode for crate::api::dto::vfs::VfsStatDto {
             version_hex: var_versionHex,
             resource_hex: var_resourceHex,
             entry_hex: var_entryHex,
+            write_policy: var_writePolicy,
+            creator_user_hex: var_creatorUserHex,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::vfs::VfsWritePolicyDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_kind = <crate::api::dto::vfs::VfsWritePolicyKindDto>::sse_decode(deserializer);
+        let mut var_groupId = <Option<String>>::sse_decode(deserializer);
+        return crate::api::dto::vfs::VfsWritePolicyDto {
+            kind: var_kind,
+            group_id: var_groupId,
+        };
+    }
+}
+
+impl SseDecode for crate::api::dto::vfs::VfsWritePolicyKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::dto::vfs::VfsWritePolicyKindDto::ManagersOnly,
+            1 => crate::api::dto::vfs::VfsWritePolicyKindDto::AuthorOnly,
+            2 => crate::api::dto::vfs::VfsWritePolicyKindDto::DomainEditors,
+            3 => crate::api::dto::vfs::VfsWritePolicyKindDto::Group,
+            _ => unreachable!("Invalid variant for VfsWritePolicyKindDto: {}", inner),
         };
     }
 }
@@ -5601,60 +5826,68 @@ fn pde_ffi_dispatcher_primary_impl(
         38 => wire__crate__api__members_revoke_grant_impl(port, ptr, rust_vec_len, data_len),
         39 => wire__crate__api__node_status_impl(port, ptr, rust_vec_len, data_len),
         40 => wire__crate__api__open_accounts_workspace_impl(port, ptr, rust_vec_len, data_len),
-        41 => wire__crate__api__pkg_inspect_catalog_impl(port, ptr, rust_vec_len, data_len),
-        42 => wire__crate__api__pkg_install_or_update_impl(port, ptr, rust_vec_len, data_len),
-        43 => wire__crate__api__pkg_list_catalog_impl(port, ptr, rust_vec_len, data_len),
-        44 => wire__crate__api__pkg_list_installed_impl(port, ptr, rust_vec_len, data_len),
-        45 => wire__crate__api__pkg_uninstall_impl(port, ptr, rust_vec_len, data_len),
-        46 => wire__crate__api__prepare_encrypted_recovery_card_impl(
+        41 => wire__crate__api__dto__runtime__package_availability_dto_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        47 => wire__crate__api__proc_grant_mount_impl(port, ptr, rust_vec_len, data_len),
-        48 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
-        49 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
-        50 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
-        51 => wire__crate__api__proc_spawn_desktop_impl(port, ptr, rust_vec_len, data_len),
-        52 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
-        53 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
-        54 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
-        55 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
-        56 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
-        58 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
-        59 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
-        60 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
-        62 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
-        63 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
-        65 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
-        67 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
-        69 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
-        71 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
-        80 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
-        81 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
-        82 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
-        83 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
-        84 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
-        85 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
-        86 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
-        87 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
-        88 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
-        89 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
+        42 => wire__crate__api__pkg_inspect_catalog_impl(port, ptr, rust_vec_len, data_len),
+        43 => wire__crate__api__pkg_install_or_update_impl(port, ptr, rust_vec_len, data_len),
+        44 => wire__crate__api__pkg_list_catalog_impl(port, ptr, rust_vec_len, data_len),
+        45 => wire__crate__api__pkg_list_installed_impl(port, ptr, rust_vec_len, data_len),
+        46 => wire__crate__api__pkg_uninstall_impl(port, ptr, rust_vec_len, data_len),
+        47 => wire__crate__api__prepare_encrypted_recovery_card_impl(
+            port,
+            ptr,
+            rust_vec_len,
+            data_len,
+        ),
+        48 => wire__crate__api__proc_grant_mount_impl(port, ptr, rust_vec_len, data_len),
+        49 => wire__crate__api__proc_kill_impl(port, ptr, rust_vec_len, data_len),
+        50 => wire__crate__api__proc_list_impl(port, ptr, rust_vec_len, data_len),
+        51 => wire__crate__api__proc_spawn_app_impl(port, ptr, rust_vec_len, data_len),
+        52 => wire__crate__api__proc_spawn_desktop_impl(port, ptr, rust_vec_len, data_len),
+        53 => wire__crate__api__read_sys_asset_impl(port, ptr, rust_vec_len, data_len),
+        54 => wire__crate__api__recover_node_identity_impl(port, ptr, rust_vec_len, data_len),
+        55 => wire__crate__api__reject_pairing_impl(port, ptr, rust_vec_len, data_len),
+        56 => wire__crate__api__remove_account_impl(port, ptr, rust_vec_len, data_len),
+        57 => wire__crate__api__rename_account_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__reopen_account_impl(port, ptr, rust_vec_len, data_len),
+        59 => wire__crate__api__request_management_handover_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__reset_enrollee_pairing_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__retire_device_impl(port, ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__set_active_account_impl(port, ptr, rust_vec_len, data_len),
+        63 => wire__crate__api__set_space_icon_impl(port, ptr, rust_vec_len, data_len),
+        64 => wire__crate__api__shell_exec_impl(port, ptr, rust_vec_len, data_len),
+        65 => wire__crate__api__shell_pty_close_impl(port, ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__shell_pty_open_impl(port, ptr, rust_vec_len, data_len),
+        67 => wire__crate__api__shell_pty_resize_impl(port, ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__shell_pty_transcript_impl(port, ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__shell_pty_write_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__sync_personal_state_impl(port, ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__sys_commit_open_impl(port, ptr, rust_vec_len, data_len),
+        72 => wire__crate__api__sys_commit_save_as_impl(port, ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__sys_resolve_open_impl(port, ptr, rust_vec_len, data_len),
+        74 => wire__crate__api__trigger_sync_impl(port, ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__update_client_preferences_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__vfs_close_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__vfs_file_history_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__vfs_list_mounts_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__vfs_merge_write_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__vfs_mkdir_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__vfs_open_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__vfs_read_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__vfs_read_range_impl(port, ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__vfs_read_tips_impl(port, ptr, rust_vec_len, data_len),
+        85 => wire__crate__api__vfs_readdir_impl(port, ptr, rust_vec_len, data_len),
+        86 => wire__crate__api__vfs_remove_impl(port, ptr, rust_vec_len, data_len),
+        87 => wire__crate__api__vfs_rename_impl(port, ptr, rust_vec_len, data_len),
+        88 => wire__crate__api__vfs_stat_impl(port, ptr, rust_vec_len, data_len),
+        89 => wire__crate__api__vfs_write_impl(port, ptr, rust_vec_len, data_len),
+        90 => wire__crate__api__vfs_write_cas_impl(port, ptr, rust_vec_len, data_len),
+        91 => wire__crate__api__vfs_write_with_policy_impl(port, ptr, rust_vec_len, data_len),
+        92 => wire__crate__api__watch_events_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5823,6 +6056,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::BindingEntryDto
             self.match_kind.into_into_dart().into_dart(),
             self.key.into_into_dart().into_dart(),
             self.target_package_id.into_into_dart().into_dart(),
+            self.target_source_space_hex.into_into_dart().into_dart(),
             self.target_unit_id.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -6412,6 +6646,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::LaunchedProcess
             self.ppid.into_into_dart().into_dart(),
             self.kind.into_into_dart().into_dart(),
             self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.icon_data_url.into_into_dart().into_dart(),
             self.accent.into_into_dart().into_dart(),
@@ -6605,6 +6840,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::OpenHandlerCand
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.icon_data_url.into_into_dart().into_dart(),
             self.accent.into_into_dart().into_dart(),
@@ -6661,8 +6897,12 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::OpenResolutionD
             self.writable.into_into_dart().into_dart(),
             self.decision.into_into_dart().into_dart(),
             self.auto_app_id.into_into_dart().into_dart(),
+            self.auto_source_space_hex.into_into_dart().into_dart(),
             self.active_pref_scope.into_into_dart().into_dart(),
             self.active_pref_app_id.into_into_dart().into_dart(),
+            self.active_pref_source_space_hex
+                .into_into_dart()
+                .into_dart(),
             self.candidates.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -6702,6 +6942,27 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::OpenTargetDto>
     for crate::api::dto::runtime::OpenTargetDto
 {
     fn into_into_dart(self) -> crate::api::dto::runtime::OpenTargetDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageAvailabilityDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Global => 0.into_dart(),
+            Self::SpaceScoped => 1.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::runtime::PackageAvailabilityDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::runtime::PackageAvailabilityDto>
+    for crate::api::dto::runtime::PackageAvailabilityDto
+{
+    fn into_into_dart(self) -> crate::api::dto::runtime::PackageAvailabilityDto {
         self
     }
 }
@@ -6754,6 +7015,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageSummaryD
     fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
         [
             self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.version.into_into_dart().into_dart(),
             self.entry.into_into_dart().into_dart(),
@@ -6763,6 +7025,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::PackageSummaryD
             self.ui_kit.into_into_dart().into_dart(),
             self.launch_mode.into_into_dart().into_dart(),
             self.built_in.into_into_dart().into_dart(),
+            self.availability.into_into_dart().into_dart(),
             self.source_path.into_into_dart().into_dart(),
             self.install_status.into_into_dart().into_dart(),
             self.installed_hash_hex.into_into_dart().into_dart(),
@@ -6915,6 +7178,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::runtime::ProcessSummaryD
             self.ppid.into_into_dart().into_dart(),
             self.kind.into_into_dart().into_dart(),
             self.app_id.into_into_dart().into_dart(),
+            self.source_space_hex.into_into_dart().into_dart(),
             self.name.into_into_dart().into_dart(),
             self.space_hex.into_into_dart().into_dart(),
             self.built_in.into_into_dart().into_dart(),
@@ -7135,6 +7399,7 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::space::SpaceSummaryDto {
             self.role.into_into_dart().into_dart(),
             self.member_count.into_into_dart().into_dart(),
             self.crypto_ready.into_into_dart().into_dart(),
+            self.is_personal.into_into_dart().into_dart(),
             self.icon_data_url.into_into_dart().into_dart(),
         ]
         .into_dart()
@@ -7250,6 +7515,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::vfs::VfsDirEntryDto {
             self.readonly.into_into_dart().into_dart(),
             self.resource_hex.into_into_dart().into_dart(),
             self.entry_hex.into_into_dart().into_dart(),
+            self.write_policy.into_into_dart().into_dart(),
+            self.creator_user_hex.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -7363,6 +7630,8 @@ impl flutter_rust_bridge::IntoDart for crate::api::dto::vfs::VfsStatDto {
             self.version_hex.into_into_dart().into_dart(),
             self.resource_hex.into_into_dart().into_dart(),
             self.entry_hex.into_into_dart().into_dart(),
+            self.write_policy.into_into_dart().into_dart(),
+            self.creator_user_hex.into_into_dart().into_dart(),
         ]
         .into_dart()
     }
@@ -7375,6 +7644,50 @@ impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::vfs::VfsStatDto>
     for crate::api::dto::vfs::VfsStatDto
 {
     fn into_into_dart(self) -> crate::api::dto::vfs::VfsStatDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::vfs::VfsWritePolicyDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.kind.into_into_dart().into_dart(),
+            self.group_id.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::vfs::VfsWritePolicyDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::vfs::VfsWritePolicyDto>
+    for crate::api::dto::vfs::VfsWritePolicyDto
+{
+    fn into_into_dart(self) -> crate::api::dto::vfs::VfsWritePolicyDto {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::dto::vfs::VfsWritePolicyKindDto {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::ManagersOnly => 0.into_dart(),
+            Self::AuthorOnly => 1.into_dart(),
+            Self::DomainEditors => 2.into_dart(),
+            Self::Group => 3.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::dto::vfs::VfsWritePolicyKindDto
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::dto::vfs::VfsWritePolicyKindDto>
+    for crate::api::dto::vfs::VfsWritePolicyKindDto
+{
+    fn into_into_dart(self) -> crate::api::dto::vfs::VfsWritePolicyKindDto {
         self
     }
 }
@@ -7567,6 +7880,7 @@ impl SseEncode for crate::api::dto::runtime::BindingEntryDto {
         <crate::api::dto::runtime::BindingMatchKindDto>::sse_encode(self.match_kind, serializer);
         <String>::sse_encode(self.key, serializer);
         <String>::sse_encode(self.target_package_id, serializer);
+        <Option<String>>::sse_encode(self.target_source_space_hex, serializer);
         <Option<String>>::sse_encode(self.target_unit_id, serializer);
     }
 }
@@ -7936,6 +8250,7 @@ impl SseEncode for crate::api::dto::runtime::LaunchedProcessDto {
         <Option<u64>>::sse_encode(self.ppid, serializer);
         <crate::api::dto::runtime::ProcessKindDto>::sse_encode(self.kind, serializer);
         <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
         <String>::sse_encode(self.name, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <Option<String>>::sse_encode(self.accent, serializer);
@@ -8309,6 +8624,7 @@ impl SseEncode for crate::api::dto::runtime::OpenHandlerCandidateDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
         <String>::sse_encode(self.name, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
         <Option<String>>::sse_encode(self.accent, serializer);
@@ -8347,11 +8663,13 @@ impl SseEncode for crate::api::dto::runtime::OpenResolutionDto {
         <bool>::sse_encode(self.writable, serializer);
         <crate::api::dto::runtime::OpenDecisionDto>::sse_encode(self.decision, serializer);
         <Option<String>>::sse_encode(self.auto_app_id, serializer);
+        <Option<String>>::sse_encode(self.auto_source_space_hex, serializer);
         <Option<crate::api::dto::runtime::BindingScopeDto>>::sse_encode(
             self.active_pref_scope,
             serializer,
         );
         <Option<String>>::sse_encode(self.active_pref_app_id, serializer);
+        <Option<String>>::sse_encode(self.active_pref_source_space_hex, serializer);
         <Vec<crate::api::dto::runtime::OpenHandlerCandidateDto>>::sse_encode(
             self.candidates,
             serializer,
@@ -8482,6 +8800,32 @@ impl SseEncode for Option<u64> {
     }
 }
 
+impl SseEncode for Option<crate::api::dto::vfs::VfsWritePolicyDto> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::dto::vfs::VfsWritePolicyDto>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for crate::api::dto::runtime::PackageAvailabilityDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::runtime::PackageAvailabilityDto::Global => 0,
+                crate::api::dto::runtime::PackageAvailabilityDto::SpaceScoped => 1,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
 impl SseEncode for crate::api::dto::runtime::PackageInstallOutcomeDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -8512,6 +8856,7 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
         <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
         <String>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.version, serializer);
         <String>::sse_encode(self.entry, serializer);
@@ -8521,6 +8866,10 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
         <bool>::sse_encode(self.ui_kit, serializer);
         <crate::api::dto::runtime::LaunchModeDto>::sse_encode(self.launch_mode, serializer);
         <bool>::sse_encode(self.built_in, serializer);
+        <crate::api::dto::runtime::PackageAvailabilityDto>::sse_encode(
+            self.availability,
+            serializer,
+        );
         <String>::sse_encode(self.source_path, serializer);
         <crate::api::dto::runtime::PackageInstallStatusDto>::sse_encode(
             self.install_status,
@@ -8612,6 +8961,7 @@ impl SseEncode for crate::api::dto::runtime::ProcessSummaryDto {
         <Option<u64>>::sse_encode(self.ppid, serializer);
         <crate::api::dto::runtime::ProcessKindDto>::sse_encode(self.kind, serializer);
         <String>::sse_encode(self.app_id, serializer);
+        <Option<String>>::sse_encode(self.source_space_hex, serializer);
         <String>::sse_encode(self.name, serializer);
         <String>::sse_encode(self.space_hex, serializer);
         <bool>::sse_encode(self.built_in, serializer);
@@ -8726,6 +9076,7 @@ impl SseEncode for crate::api::dto::space::SpaceSummaryDto {
         <crate::api::dto::common::MemberRoleDto>::sse_encode(self.role, serializer);
         <u64>::sse_encode(self.member_count, serializer);
         <bool>::sse_encode(self.crypto_ready, serializer);
+        <bool>::sse_encode(self.is_personal, serializer);
         <Option<String>>::sse_encode(self.icon_data_url, serializer);
     }
 }
@@ -8833,6 +9184,11 @@ impl SseEncode for crate::api::dto::vfs::VfsDirEntryDto {
         <bool>::sse_encode(self.readonly, serializer);
         <Option<String>>::sse_encode(self.resource_hex, serializer);
         <Option<String>>::sse_encode(self.entry_hex, serializer);
+        <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_encode(
+            self.write_policy,
+            serializer,
+        );
+        <Option<String>>::sse_encode(self.creator_user_hex, serializer);
     }
 }
 
@@ -8889,6 +9245,37 @@ impl SseEncode for crate::api::dto::vfs::VfsStatDto {
         <Option<String>>::sse_encode(self.version_hex, serializer);
         <Option<String>>::sse_encode(self.resource_hex, serializer);
         <Option<String>>::sse_encode(self.entry_hex, serializer);
+        <Option<crate::api::dto::vfs::VfsWritePolicyDto>>::sse_encode(
+            self.write_policy,
+            serializer,
+        );
+        <Option<String>>::sse_encode(self.creator_user_hex, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::vfs::VfsWritePolicyDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::dto::vfs::VfsWritePolicyKindDto>::sse_encode(self.kind, serializer);
+        <Option<String>>::sse_encode(self.group_id, serializer);
+    }
+}
+
+impl SseEncode for crate::api::dto::vfs::VfsWritePolicyKindDto {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::dto::vfs::VfsWritePolicyKindDto::ManagersOnly => 0,
+                crate::api::dto::vfs::VfsWritePolicyKindDto::AuthorOnly => 1,
+                crate::api::dto::vfs::VfsWritePolicyKindDto::DomainEditors => 2,
+                crate::api::dto::vfs::VfsWritePolicyKindDto::Group => 3,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
     }
 }
 

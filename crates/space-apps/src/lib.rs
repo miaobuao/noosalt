@@ -7,6 +7,7 @@ pub mod content_type;
 pub mod manifest;
 pub mod open;
 pub mod package;
+pub mod personal;
 pub mod process;
 pub mod space_meta;
 
@@ -28,8 +29,10 @@ pub use open::{
     MatchTier, OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
 };
 pub use package::{
-    InstalledPackageRecord, PackageInstallStatus, PackageSourceKind, PackageSummary, UnitSummary,
+    InstalledPackageRecord, PackageAvailabilityScope, PackageInstallStatus, PackageSourceKind,
+    PackageSummary, UnitSummary,
 };
+pub use personal::{PersonalSpaceBookmark, list_space_bookmarks, record_space_bookmark};
 pub use process::{
     AppBundleFile, AppProcess, CommittedOpen, LaunchedProcess, OpenTargetInfo,
     PackageInstallOutcome, PackageUninstallOutcome, ProcessKind, ProcessManager, ProcessSummary,

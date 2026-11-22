@@ -90,6 +90,8 @@ ids!(
     PairingCeremonyId,
     /// Public identifier of a domain or space invitation.
     InvitationId,
+    /// Public identifier of a scoped roster write group within an access domain.
+    GroupId,
 );
 
 impl RecoveryCardId {
@@ -147,6 +149,13 @@ impl ObjectWorkId {
 }
 
 impl SpaceId {
+    pub fn personal(user: UserId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noosalt-personal-space-v1");
+        hasher.update(user.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+
     pub fn default_domain(self) -> AccessDomainId {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-space-default-domain-v1");
@@ -222,6 +231,38 @@ impl OperationId {
         hasher.update(domain.as_bytes());
         hasher.update(grant.as_bytes());
         Self(*hasher.finalize().as_bytes())
+    }
+
+    pub fn for_personal_space(user: UserId) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noosalt-personal-space-init-v1");
+        hasher.update(user.as_bytes());
+        Self(*hasher.finalize().as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_space_and_operation_ids_are_deterministic_and_user_scoped() {
+        let alice = UserId::from_bytes([0x11; 32]);
+        let bob = UserId::from_bytes([0x22; 32]);
+        assert_eq!(SpaceId::personal(alice), SpaceId::personal(alice));
+        assert_ne!(SpaceId::personal(alice), SpaceId::personal(bob));
+        assert_eq!(
+            OperationId::for_personal_space(alice),
+            OperationId::for_personal_space(alice)
+        );
+        assert_ne!(
+            OperationId::for_personal_space(alice),
+            OperationId::for_personal_space(bob)
+        );
+        assert_ne!(
+            *SpaceId::personal(alice).as_bytes(),
+            *OperationId::for_personal_space(alice).as_bytes()
+        );
     }
 }
 

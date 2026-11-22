@@ -55,6 +55,7 @@ fn committed_metadata_recovers_the_actual_private_body_without_the_authors_work_
     let request = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
         content,
     };
     let caller = alice.caller(session.kernel().unwrap());
@@ -141,6 +142,7 @@ fn changing_only_the_root_key_conflicts_and_foreign_domain_content_never_gets_re
     let request = FileWriteIntent::Create {
         target: target(),
         profile: PROFILE,
+        write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
         content: original.clone(),
     };
     let mut entropy = Entropy(0x60);
@@ -165,6 +167,7 @@ fn changing_only_the_root_key_conflicts_and_foreign_domain_content_never_gets_re
         let request = FileWriteIntent::Create {
             target: target(),
             profile: PROFILE,
+            write_policy: protocol_types::ResourceWritePolicy::DomainEditors,
             content: changed,
         };
         if foreign {

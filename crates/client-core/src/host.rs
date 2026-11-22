@@ -10,8 +10,8 @@ mod state;
 pub use apps::{
     bindings_clear, bindings_list, bindings_set, pkg_inspect_catalog, pkg_install_or_update,
     pkg_list_catalog, pkg_list_installed, pkg_uninstall, proc_grant_mount, proc_kill, proc_list,
-    proc_spawn_app, proc_spawn_desktop, read_sys_asset, sys_commit_open, sys_commit_save_as,
-    sys_resolve_open,
+    proc_spawn_app, proc_spawn_desktop, read_sys_asset, sync_personal_state, sys_commit_open,
+    sys_commit_save_as, sys_resolve_open,
 };
 pub use files::{
     crdt_apply_edit, crdt_export_clean_snapshot, crdt_export_shallow_snapshot, crdt_open,
@@ -19,7 +19,7 @@ pub use files::{
     put_file_bytes, read_file_bytes, remove_entry, remove_entry_in, rename_entry, rename_entry_in,
     save_file_bytes, vfs_close, vfs_file_history, vfs_list_mounts, vfs_merge_write, vfs_mkdir,
     vfs_open, vfs_read, vfs_read_range, vfs_read_tips, vfs_readdir, vfs_remove, vfs_rename,
-    vfs_stat, vfs_write, vfs_write_cas, write_file_in,
+    vfs_stat, vfs_write, vfs_write_cas, vfs_write_with_policy, write_file_in,
 };
 pub(crate) use lifecycle::open_node_with_binding;
 pub use lifecycle::{

@@ -158,6 +158,7 @@ pub struct SpaceInfo {
     pub role: MemberRole,
     pub member_count: u64,
     pub crypto_ready: bool,
+    pub is_personal: bool,
     pub icon_data_url: Option<String>,
 }
 
@@ -317,6 +318,24 @@ pub enum VfsNodeKind {
     CrdtDoc,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum VfsWritePolicy {
+    ManagersOnly,
+    AuthorOnly,
+    DomainEditors,
+    Group([u8; 32]),
+}
+
+impl VfsWritePolicy {
+    pub fn format_group_hex(group: &[u8; 32]) -> String {
+        space_vfs::VfsWritePolicy::format_group_hex(group)
+    }
+
+    pub fn parse_group_hex(hex: &str) -> Option<[u8; 32]> {
+        space_vfs::VfsWritePolicy::parse_group_hex(hex)
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VfsStatInfo {
     pub path: String,
@@ -326,6 +345,8 @@ pub struct VfsStatInfo {
     pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    pub write_policy: Option<VfsWritePolicy>,
+    pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,6 +357,8 @@ pub struct VfsDirEntryInfo {
     pub readonly: bool,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
+    pub write_policy: Option<VfsWritePolicy>,
+    pub creator_user_hex: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -416,9 +439,17 @@ pub struct ServiceSpecInfo {
     pub triggers: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PackageAvailabilityKind {
+    Global,
+    #[default]
+    SpaceScoped,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PackageSummaryInfo {
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub version: String,
     pub entry: String,
@@ -428,6 +459,7 @@ pub struct PackageSummaryInfo {
     pub ui_kit: bool,
     pub launch_mode: LaunchModeKind,
     pub built_in: bool,
+    pub availability: PackageAvailabilityKind,
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
     pub installed_hash_hex: Option<String>,
@@ -459,6 +491,7 @@ pub struct ProcessSummaryInfo {
     pub ppid: Option<u64>,
     pub kind: ProcessKindInfo,
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub space_hex: String,
     pub built_in: bool,
@@ -478,6 +511,7 @@ pub struct LaunchedProcessInfo {
     pub ppid: Option<u64>,
     pub kind: ProcessKindInfo,
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
     pub accent: Option<String>,
@@ -512,6 +546,7 @@ pub struct BindingEntryInfo {
     pub match_kind: BindingMatchKindInfo,
     pub key: String,
     pub target_package_id: String,
+    pub target_source_space_hex: Option<String>,
     pub target_unit_id: Option<String>,
 }
 
@@ -525,6 +560,7 @@ pub enum OpenHandlerMatchTierKind {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenHandlerCandidateInfo {
     pub app_id: String,
+    pub source_space_hex: Option<String>,
     pub name: String,
     pub icon_data_url: Option<String>,
     pub accent: Option<String>,
@@ -551,8 +587,10 @@ pub struct OpenResolutionInfo {
     pub writable: bool,
     pub decision: OpenDecisionKind,
     pub auto_app_id: Option<String>,
+    pub auto_source_space_hex: Option<String>,
     pub active_pref_scope: Option<BindingScopeKind>,
     pub active_pref_app_id: Option<String>,
+    pub active_pref_source_space_hex: Option<String>,
     pub candidates: Vec<OpenHandlerCandidateInfo>,
 }
 

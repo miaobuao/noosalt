@@ -122,6 +122,7 @@ impl Pending {
         body.metadata = ResourceMetadata::File(replica_kernel::files::FileVersion {
             content: content(ObjectId::from_bytes([2; 32]), 7),
             adopted_from: None,
+            write_policy: None,
         });
         let next =
             OpenedResourceFact::seal(body, &source, &secret, &owner.device, &mut Entropy(0x72))
@@ -319,6 +320,9 @@ fn read_eligibility_uses_the_post_tip_phase_and_does_not_share_retained_private_
     let mut body = root.body().clone();
     body.policy = first_id;
     body.parents = CanonicalSet::new(vec![root.id()]);
+    if let ResourceMetadata::File(file) = &mut body.metadata {
+        file.write_policy = None;
+    }
     let source = kernel
         .historical_fact_evidence(&body.context())
         .unwrap()
@@ -413,7 +417,9 @@ fn pending_grant_material_and_resource_proofs_cannot_disclose_private_facts_or_h
         &owner,
         DIRECTORY,
         vec![],
-        ResourceMetadata::Directory(DirectoryChange::Initialize),
+        ResourceMetadata::Directory(DirectoryChange::Initialize {
+            write_policy: ResourceWritePolicy::DomainEditors,
+        }),
     );
     let entry_id = EntryId::from_bytes([1; 32]);
     let entry = resource_fact(

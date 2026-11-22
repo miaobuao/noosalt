@@ -114,22 +114,28 @@ impl<R: Repository> ResourceSession<R> {
             .chain(std::iter::once(PhaseMaterialSource::Current))
         {
             check(&self.kernel)?;
-            let evidence = match source {
+            let evidence: Result<_, RuleError> = match source {
                 PhaseMaterialSource::Current => self
                     .kernel
                     .phase_material_evidence(caller, domain)
-                    .map(|evidence| evidence.binding.clone()),
+                    .and_then(|ev| {
+                        let public = ev.open_public_read().transpose()?;
+                        Ok((ev.binding.clone(), public))
+                    }),
                 PhaseMaterialSource::Policy(policy) => self
                     .kernel
                     .phase_material_evidence_at(caller, domain, policy)
-                    .map(|evidence| evidence.binding.clone()),
+                    .and_then(|ev| {
+                        let public = ev.open_public_read().transpose()?;
+                        Ok((ev.binding.clone(), public))
+                    }),
                 PhaseMaterialSource::HistoryGrant(grant) => self
                     .kernel
                     .history_material_evidence(caller, domain, grant)
-                    .map(|evidence| evidence.binding.clone()),
+                    .map(|ev| (ev.binding.clone(), None)),
             };
-            let binding = match evidence {
-                Ok(binding) => binding,
+            let (binding, public_read_secret) = match evidence {
+                Ok(pair) => pair,
                 Err(RuleError::NotAuthorized | RuleError::WaitingKeys) => continue,
                 Err(RuleError::StaleGeneration)
                     if matches!(
@@ -152,24 +158,28 @@ impl<R: Repository> ResourceSession<R> {
                 result.existing_phase_secrets.push(binding);
                 continue;
             }
-            if receiving.is_none() {
-                receiving = Some(self.local_receiving_key_with_guard(caller, &mut check)?);
-            }
-            let key = receiving.as_ref().unwrap();
-            check(&self.kernel)?;
-            let secret = match source {
-                PhaseMaterialSource::Current => self
-                    .kernel
-                    .phase_material_evidence(caller, domain)?
-                    .decrypt(key)?,
-                PhaseMaterialSource::Policy(policy) => self
-                    .kernel
-                    .phase_material_evidence_at(caller, domain, policy)?
-                    .decrypt(key)?,
-                PhaseMaterialSource::HistoryGrant(grant) => self
-                    .kernel
-                    .history_material_evidence(caller, domain, grant)?
-                    .decrypt(key)?,
+            let secret = if let Some(secret) = public_read_secret {
+                secret
+            } else {
+                if receiving.is_none() {
+                    receiving = Some(self.local_receiving_key_with_guard(caller, &mut check)?);
+                }
+                let key = receiving.as_ref().unwrap();
+                check(&self.kernel)?;
+                match source {
+                    PhaseMaterialSource::Current => self
+                        .kernel
+                        .phase_material_evidence(caller, domain)?
+                        .decrypt(key)?,
+                    PhaseMaterialSource::Policy(policy) => self
+                        .kernel
+                        .phase_material_evidence_at(caller, domain, policy)?
+                        .decrypt(key)?,
+                    PhaseMaterialSource::HistoryGrant(grant) => self
+                        .kernel
+                        .history_material_evidence(caller, domain, grant)?
+                        .decrypt(key)?,
+                }
             };
             self.cache_received_phase_secret_with_guard(
                 subject,
@@ -193,6 +203,8 @@ impl<R: Repository> ResourceSession<R> {
             match self.kernel.open_phase_secret_handle(caller, domain) {
                 Ok(_) => {
                     let binding = self.kernel.domain_index_binding(&handle)?.clone();
+                    let is_public_read = self.kernel.authority(domain)?.visibility()
+                        == protocol_types::DomainVisibility::PublicRead;
                     check(&self.kernel)?;
                     if StoredDomainIndexKey::load_with_guard(&self.store, &binding, &mut || {
                         check(&self.kernel)
@@ -200,6 +212,11 @@ impl<R: Repository> ResourceSession<R> {
                     .is_some()
                     {
                         result.existing_domain_index = Some(binding);
+                    } else if is_public_read {
+                        self.cache_current_domain_index_key_with_guard(
+                            caller, domain, None, entropy, &mut check,
+                        )?;
+                        result.cached_domain_index = Some(binding);
                     } else {
                         if receiving.is_none() {
                             receiving =
@@ -208,7 +225,7 @@ impl<R: Repository> ResourceSession<R> {
                         self.cache_current_domain_index_key_with_guard(
                             caller,
                             domain,
-                            receiving.as_ref().unwrap(),
+                            receiving.as_ref(),
                             entropy,
                             &mut check,
                         )?;

@@ -7,8 +7,8 @@ use protocol_types::{
 use space_vfs::VfsPath;
 
 use super::helpers::{
-    doc_state_info, map_mounts, map_vfs_error, map_vfs_kind, parse_hex_32, parse_resource_ref,
-    rand_32,
+    doc_state_info, from_model_write_policy, map_mounts, map_vfs_error, map_vfs_kind,
+    map_vfs_write_policy, parse_hex_32, parse_resource_ref, rand_32,
 };
 use super::state::{
     HostObjects, HostRepo, NodeDirectory, flush_if_web_for_handle, get_node, get_node_vfs,
@@ -549,6 +549,8 @@ pub async fn vfs_stat(node_id: u64, pid: u64, path: String) -> Result<VfsStatInf
             version_hex: st.version_hex,
             resource_hex: st.resource_hex,
             entry_hex: st.entry_hex,
+            write_policy: st.write_policy.map(map_vfs_write_policy),
+            creator_user_hex: st.creator_user_hex,
         })
     })
     .await
@@ -579,6 +581,8 @@ pub async fn vfs_readdir(
                 readonly: e.readonly,
                 resource_hex: e.resource_hex,
                 entry_hex: e.entry_hex,
+                write_policy: e.write_policy.map(map_vfs_write_policy),
+                creator_user_hex: e.creator_user_hex,
             })
             .collect())
     })
@@ -624,18 +628,55 @@ pub async fn vfs_write(
     .await
 }
 
-pub async fn vfs_mkdir(node_id: u64, pid: u64, path: String) -> Result<(), ClientError> {
+pub async fn vfs_write_with_policy(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+    write_policy: VfsWritePolicy,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| map_vfs_error("vfs write_with_policy pid", e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs write_with_policy path", e))?;
+        proc_ref
+            .namespace
+            .write_with_policy(&vfs_path, &data, from_model_write_policy(write_policy))
+            .await
+            .map_err(|e| map_vfs_error("vfs write_with_policy", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_mkdir(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    write_policy: Option<VfsWritePolicy>,
+) -> Result<(), ClientError> {
     run_on_runtime(async move {
         let (dir, handle, pm) = get_node_vfs(node_id)?;
         let proc_ref = pm
             .process(pid)
             .map_err(|e| map_vfs_error("vfs mkdir pid", e))?;
         let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("vfs mkdir path", e))?;
-        proc_ref
-            .namespace
-            .mkdir(&vfs_path)
-            .await
-            .map_err(|e| map_vfs_error("vfs mkdir", e))?;
+        match write_policy {
+            Some(policy) => proc_ref
+                .namespace
+                .mkdir_with_policy(&vfs_path, from_model_write_policy(policy))
+                .await
+                .map_err(|e| map_vfs_error("vfs mkdir", e))?,
+            None => proc_ref
+                .namespace
+                .mkdir(&vfs_path)
+                .await
+                .map_err(|e| map_vfs_error("vfs mkdir", e))?,
+        }
         flush_if_web_for_handle(&dir, &handle).await?;
         Ok(())
     })

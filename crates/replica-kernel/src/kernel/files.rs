@@ -103,10 +103,37 @@ impl Kernel {
         parents: CanonicalSet<FactId>,
         change: DirectoryChange,
     ) -> Result<DirectoryWritePlan, RuleError> {
+        self.plan_directory_change_with_grant(caller, target, profile, parents, change, None)
+    }
+
+    pub fn plan_directory_change_with_grant(
+        &self,
+        caller: &Caller,
+        target: ResourceRef,
+        profile: ProtocolProfileId,
+        parents: CanonicalSet<FactId>,
+        change: DirectoryChange,
+        write_grant: Option<Box<crate::grants::SignedGrantV1>>,
+    ) -> Result<DirectoryWritePlan, RuleError> {
         self.check_caller(caller)?;
         let authority = self.authority(target.domain)?;
-        authority.can_read(caller.subject.user)?;
-        authority.can_edit(caller.subject.user)?;
+        authority.can_read_content(caller.subject.user)?;
+        let caller_role = authority.current_role(caller.subject.user)?;
+        let has_valid_write_grant = if let Some(grant) = write_grant.as_deref() {
+            self.verify_live_write_grant(
+                authority,
+                target.domain,
+                target.resource,
+                caller.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
+        if !has_valid_write_grant && !caller_role.can_edit() {
+            return Err(RuleError::NotAuthorized);
+        }
         let policy = authority.current_control()?;
         let source = self
             .current_phase_source(caller.subject, target.domain)?
@@ -125,6 +152,9 @@ impl Kernel {
                 authority.seal_basis(policy, target.resource)?,
                 &current_author,
             ),
+            caller.subject.user,
+            caller_role,
+            has_valid_write_grant,
         )?;
         Ok(DirectoryWritePlan {
             fact: ResourceFact {
@@ -135,6 +165,7 @@ impl Kernel {
                 policy,
                 parents,
                 metadata: ResourceMetadata::Directory(change),
+                write_grant,
             },
             caller: caller.subject,
             instance: self.instance,
@@ -182,7 +213,12 @@ impl Kernel {
         signer: &impl DeviceSigner,
         entropy: &mut impl EntropySource,
     ) -> Result<PreparedAdmission, RuleError> {
-        self.check_directory_fact_context(caller, &fixed.context())?;
+        self.check_fact_context_with_grant(
+            caller,
+            &fixed.context(),
+            ResourceKind::Directory,
+            fixed.write_grant.as_deref(),
+        )?;
         let source = self.historical_phase_secret_source(fixed.domain, fixed.policy)?;
         let fact = OpenedResourceFact::seal(fixed.clone(), source, secret, signer, entropy)?;
         self.prepare_signed_directory_admission(caller, &fact)
@@ -194,6 +230,15 @@ impl Kernel {
         context: &FactContextV1,
     ) -> Result<(), RuleError> {
         self.check_fact_context(caller, context, ResourceKind::Directory)
+    }
+
+    pub fn check_directory_fact_context_with_grant(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+        write_grant: Option<&crate::grants::SignedGrantV1>,
+    ) -> Result<(), RuleError> {
+        self.check_fact_context_with_grant(caller, context, ResourceKind::Directory, write_grant)
     }
 
     pub fn prepare_signed_directory_admission(
@@ -220,6 +265,19 @@ impl Kernel {
             return Err(RuleError::WrongResourceKind);
         };
         let authority = self.authority(fixed.domain)?;
+        let author_role = authority.current_role(fixed.author.subject.user)?;
+        let has_valid_write_grant = if let Some(grant) = fixed.write_grant.as_deref() {
+            self.verify_live_write_grant(
+                authority,
+                fixed.domain,
+                fixed.resource,
+                fixed.author.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
         let current_author = |subject| self.current_subject(subject).is_ok();
         if !fixed.is_genesis() || self.files.fact(fact.id()).is_none() {
             self.files.validate_directory_proposal(
@@ -234,6 +292,9 @@ impl Kernel {
                     authority.seal_basis(authority.current_control()?, fixed.resource)?,
                     &current_author,
                 ),
+                fixed.author.subject.user,
+                author_role,
+                has_valid_write_grant,
             )?;
         }
         Ok(())
@@ -338,7 +399,12 @@ impl Kernel {
         signer: &impl DeviceSigner,
         entropy: &mut impl EntropySource,
     ) -> Result<PreparedAdmission, RuleError> {
-        self.check_file_fact_context(caller, &fixed.context())?;
+        self.check_fact_context_with_grant(
+            caller,
+            &fixed.context(),
+            ResourceKind::File,
+            fixed.write_grant.as_deref(),
+        )?;
         let source = self.historical_phase_secret_source(fixed.domain, fixed.policy)?;
         let fact = OpenedResourceFact::seal(fixed.clone(), source, secret, signer, entropy)?;
         self.prepare_signed_file_admission(caller, &fact)
@@ -354,11 +420,30 @@ impl Kernel {
         self.check_fact_context(caller, context, ResourceKind::File)
     }
 
+    pub fn check_file_fact_context_with_grant(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+        write_grant: Option<&crate::grants::SignedGrantV1>,
+    ) -> Result<(), RuleError> {
+        self.check_fact_context_with_grant(caller, context, ResourceKind::File, write_grant)
+    }
+
     fn check_fact_context(
         &self,
         caller: &Caller,
         context: &FactContextV1,
         kind: ResourceKind,
+    ) -> Result<(), RuleError> {
+        self.check_fact_context_with_grant(caller, context, kind, None)
+    }
+
+    fn check_fact_context_with_grant(
+        &self,
+        caller: &Caller,
+        context: &FactContextV1,
+        kind: ResourceKind,
+        write_grant: Option<&crate::grants::SignedGrantV1>,
     ) -> Result<(), RuleError> {
         self.check_caller(caller)?;
         if context.author.subject != caller.subject {
@@ -368,8 +453,22 @@ impl Kernel {
             return Err(RuleError::WrongResourceKind);
         }
         let authority = self.authority(context.domain)?;
-        authority.can_read(caller.subject.user)?;
-        authority.can_edit(caller.subject.user)?;
+        authority.can_read_content(caller.subject.user)?;
+        let has_valid_write_grant = if let Some(grant) = write_grant {
+            self.verify_live_write_grant(
+                authority,
+                context.domain,
+                context.resource,
+                caller.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
+        if !has_valid_write_grant {
+            authority.can_edit(caller.subject.user)?;
+        }
         let authorization =
             authority.historical_writer(context.policy, &self.current_bound(context.author)?)?;
         if authorization.phase != authority.current_phase()? {
@@ -412,6 +511,19 @@ impl Kernel {
             return Err(RuleError::WrongResourceKind);
         };
         let authority = self.authority(fixed.domain)?;
+        let author_role = authority.current_role(fixed.author.subject.user)?;
+        let has_valid_write_grant = if let Some(grant) = fixed.write_grant.as_deref() {
+            self.verify_live_write_grant(
+                authority,
+                fixed.domain,
+                fixed.resource,
+                fixed.author.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
         let current_author = |subject| self.current_subject(subject).is_ok();
         // An exact self-admitted genesis is an idempotent retry, not a second
         // creation. Other genesis candidates must still pass the normal gate.
@@ -430,6 +542,9 @@ impl Kernel {
                     authority.seal_basis(authority.current_control()?, fixed.resource)?,
                     &current_author,
                 ),
+                fixed.author.subject.user,
+                author_role,
+                has_valid_write_grant,
             )?;
         }
         Ok(())
@@ -440,20 +555,48 @@ impl Kernel {
         caller: &Caller,
         proposal: &FileVersionProposal,
     ) -> Result<FileWritePlan, RuleError> {
+        self.plan_file_version_with_grant(caller, proposal, None)
+    }
+
+    pub fn plan_file_version_with_grant(
+        &self,
+        caller: &Caller,
+        proposal: &FileVersionProposal,
+        write_grant: Option<Box<crate::grants::SignedGrantV1>>,
+    ) -> Result<FileWritePlan, RuleError> {
         self.check_caller(caller)?;
         let target = proposal.target;
         let authority = self.authority(target.domain)?;
-        authority.can_read(caller.subject.user)?;
-        authority.can_edit(caller.subject.user)?;
+        authority.can_read_content(caller.subject.user)?;
+        let caller_role = authority.current_role(caller.subject.user)?;
+        let has_valid_write_grant = if let Some(grant) = write_grant.as_deref() {
+            self.verify_live_write_grant(
+                authority,
+                target.domain,
+                target.resource,
+                caller.subject.user,
+                grant,
+            )?;
+            true
+        } else {
+            false
+        };
+        if !has_valid_write_grant && !caller_role.can_edit() {
+            return Err(RuleError::NotAuthorized);
+        }
         let policy = authority.current_control()?;
         let author = self.current_subject(caller.subject)?.reference();
         let current_author = |subject| self.current_subject(subject).is_ok();
+        let basis = ResourceHistoryBasis::settled(
+            authority.seal_basis(policy, target.resource)?,
+            &current_author,
+        );
         self.files.validate_file_proposal(
             proposal,
-            ResourceHistoryBasis::settled(
-                authority.seal_basis(policy, target.resource)?,
-                &current_author,
-            ),
+            basis,
+            caller.subject.user,
+            caller_role,
+            has_valid_write_grant,
         )?;
         Ok(FileWritePlan {
             fact: ResourceFact {
@@ -464,6 +607,7 @@ impl Kernel {
                 policy,
                 parents: proposal.parents.clone(),
                 metadata: ResourceMetadata::File(proposal.version.clone()),
+                write_grant,
             },
             caller: caller.subject,
             instance: self.instance,

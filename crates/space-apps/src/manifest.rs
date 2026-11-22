@@ -34,7 +34,8 @@ pub const CAP_MEMBERS_MANAGE: &str = "com.noosalt.members@1:manage";
 pub const CAP_REALTIME: &str = "com.noosalt.realtime@1";
 
 const MAX_PACKAGE_ID_LEN: usize = 128;
-const RESERVED_APP_PREFIXES: &[&str] = &["/sys", "/local", "/open", "/app", "/var", "/dev"];
+const RESERVED_APP_PREFIXES: &[&str] =
+    &["/sys", "/local", "/open", "/app", "/var", "/dev", "/spaces"];
 
 fn default_schema_version() -> u64 {
     1
@@ -752,6 +753,21 @@ impl VfsBackend for MemShim {
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         self.0.rename(from, to)
     }
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        self.0.mkdir_with_policy(path, policy)
+    }
+    fn write_with_policy<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        data: &'a [u8],
+        policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        self.0.write_with_policy(path, data, policy)
+    }
 }
 
 /// Deterministically hash every file path and payload inside an app directory.
@@ -888,4 +904,26 @@ pub(crate) async fn load_safe_icon_data_url(
     crate::space_meta::validate_and_encode_icon(file_name, &bytes)
         .ok()
         .map(|(_, url)| url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_app_mount_point_rejects_spaces_and_reserved_prefixes() {
+        assert_eq!(
+            validate_app_mount_point("/spaces").err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            validate_app_mount_point("/spaces/001122").err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            validate_app_mount_point("/sys/apps").err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert!(validate_app_mount_point("/space/data").is_ok());
+    }
 }

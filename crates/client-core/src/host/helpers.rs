@@ -9,10 +9,10 @@ use protocol_crypto::EntropySource;
 use protocol_types::{AccessDomainId, ResourceId, ResourceRef};
 use replica_kernel::authority::Role;
 use space_apps::{
-    BindingMatchKind, BindingScope, LaunchMode, PackageInstallStatus, ProcessKind, TargetKind,
-    UnitActivation, UnitKind,
+    BindingMatchKind, BindingScope, LaunchMode, PackageAvailabilityScope, PackageInstallStatus,
+    ProcessKind, TargetKind, UnitActivation, UnitKind,
 };
-use space_vfs::{VfsError, VfsNodeKind as CoreVfsNodeKind};
+use space_vfs::{VfsError, VfsNodeKind as CoreVfsNodeKind, VfsWritePolicy as CoreVfsWritePolicy};
 
 use super::state::{HostObjects, HostRepo};
 use crate::error::{ClientError, ClientErrorCode};
@@ -340,6 +340,24 @@ pub(super) fn map_vfs_kind(kind: CoreVfsNodeKind) -> VfsNodeKind {
     }
 }
 
+pub(super) fn map_vfs_write_policy(policy: CoreVfsWritePolicy) -> VfsWritePolicy {
+    match policy {
+        CoreVfsWritePolicy::ManagersOnly => VfsWritePolicy::ManagersOnly,
+        CoreVfsWritePolicy::AuthorOnly => VfsWritePolicy::AuthorOnly,
+        CoreVfsWritePolicy::DomainEditors => VfsWritePolicy::DomainEditors,
+        CoreVfsWritePolicy::Group(group) => VfsWritePolicy::Group(group),
+    }
+}
+
+pub(super) fn from_model_write_policy(policy: VfsWritePolicy) -> CoreVfsWritePolicy {
+    match policy {
+        VfsWritePolicy::ManagersOnly => CoreVfsWritePolicy::ManagersOnly,
+        VfsWritePolicy::AuthorOnly => CoreVfsWritePolicy::AuthorOnly,
+        VfsWritePolicy::DomainEditors => CoreVfsWritePolicy::DomainEditors,
+        VfsWritePolicy::Group(group) => CoreVfsWritePolicy::Group(group),
+    }
+}
+
 pub(super) fn map_launch_mode(m: LaunchMode) -> LaunchModeKind {
     match m {
         LaunchMode::SingleInstance => LaunchModeKind::SingleInstance,
@@ -418,9 +436,24 @@ pub(super) fn unmap_binding_match_kind(k: BindingMatchKindInfo) -> BindingMatchK
     }
 }
 
+pub(super) fn map_package_availability(a: PackageAvailabilityScope) -> PackageAvailabilityKind {
+    match a {
+        PackageAvailabilityScope::Global => PackageAvailabilityKind::Global,
+        PackageAvailabilityScope::SpaceScoped => PackageAvailabilityKind::SpaceScoped,
+    }
+}
+
+pub(super) fn unmap_package_availability(a: PackageAvailabilityKind) -> PackageAvailabilityScope {
+    match a {
+        PackageAvailabilityKind::Global => PackageAvailabilityScope::Global,
+        PackageAvailabilityKind::SpaceScoped => PackageAvailabilityScope::SpaceScoped,
+    }
+}
+
 pub(super) fn map_package_summary(p: space_apps::PackageSummary) -> PackageSummaryInfo {
     PackageSummaryInfo {
         app_id: p.app_id,
+        source_space_hex: p.source_space_hex,
         name: p.name,
         version: p.version,
         entry: p.entry,
@@ -430,6 +463,7 @@ pub(super) fn map_package_summary(p: space_apps::PackageSummary) -> PackageSumma
         ui_kit: p.ui_kit,
         launch_mode: map_launch_mode(p.launch_mode),
         built_in: p.built_in,
+        availability: map_package_availability(p.availability),
         source_path: p.source_path,
         install_status: map_install_status(p.install_status),
         installed_hash_hex: p.installed_hash_hex,
@@ -506,6 +540,7 @@ pub(super) fn map_launched_process(l: space_apps::LaunchedProcess) -> LaunchedPr
         ppid: l.ppid,
         kind: map_process_kind(l.kind),
         app_id: l.app_id,
+        source_space_hex: l.source_space_hex,
         name: l.name,
         icon_data_url: l.icon_data_url,
         accent: l.accent,

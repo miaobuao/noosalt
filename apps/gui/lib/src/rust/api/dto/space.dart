@@ -324,6 +324,7 @@ class SpaceSummaryDto {
   final MemberRoleDto role;
   final BigInt memberCount;
   final bool cryptoReady;
+  final bool isPersonal;
   final String? iconDataUrl;
 
   const SpaceSummaryDto({
@@ -335,6 +336,7 @@ class SpaceSummaryDto {
     required this.role,
     required this.memberCount,
     required this.cryptoReady,
+    required this.isPersonal,
     this.iconDataUrl,
   });
 
@@ -348,6 +350,7 @@ class SpaceSummaryDto {
       role.hashCode ^
       memberCount.hashCode ^
       cryptoReady.hashCode ^
+      isPersonal.hashCode ^
       iconDataUrl.hashCode;
 
   @override
@@ -363,5 +366,6 @@ class SpaceSummaryDto {
           role == other.role &&
           memberCount == other.memberCount &&
           cryptoReady == other.cryptoReady &&
+          isPersonal == other.isPersonal &&
           iconDataUrl == other.iconDataUrl;
 }

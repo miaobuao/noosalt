@@ -1106,4 +1106,28 @@ class AppLocalizationsEn extends AppLocalizations {
 
   @override
   String get serviceTriggerManual => 'manual';
+
+  @override
+  String get personalSpaceBadge => 'Personal';
+
+  @override
+  String get packageAvailabilityLabel => 'App Availability';
+
+  @override
+  String get packageAvailabilitySpaceScoped => 'This Space only';
+
+  @override
+  String get packageAvailabilityGlobal => 'All my Spaces';
+
+  @override
+  String get packageCrossSpaceOrigin => 'From another Space';
+
+  @override
+  String openWithSourceSpaceBadge(String space) {
+    return 'From $space';
+  }
+
+  @override
+  String get openWithCrossSpaceWarning =>
+      'This app belongs to another Space and can only access this single file.';
 }

@@ -44,9 +44,16 @@ export function DefaultsList(props: DefaultsListProps) {
                   <span class="ns-pill">{matchKindLabel(props.dict, b.matchKind)}</span>
                 </div>
                 <div class="ns-muted" style={{ "font-size": "12.5px" }}>
-                  {b.targetUnitId
-                    ? `${b.targetPackageId} · ${b.targetUnitId}`
-                    : b.targetPackageId}
+                  {[
+                    b.targetUnitId
+                      ? `${b.targetPackageId} · ${b.targetUnitId}`
+                      : b.targetPackageId,
+                    b.targetSourceSpaceHex
+                      ? props.dict.crossSpaceOrigin(b.targetSourceSpaceHex)
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
                 </div>
               </div>
               <button

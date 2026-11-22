@@ -87,6 +87,8 @@ impl StaticTreeBackend {
                     readonly: true,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 });
             }
         }
@@ -103,6 +105,8 @@ impl StaticTreeBackend {
                     readonly: true,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 });
             }
         }
@@ -123,6 +127,8 @@ impl VfsBackend for StaticTreeBackend {
                     version_hex: None,
                     resource_hex: None,
                     entry_hex: None,
+                    write_policy: None,
+                    creator_user_hex: None,
                 });
             }
             let bytes = self.files.get(path).ok_or(VfsError::NotFound)?;
@@ -134,6 +140,8 @@ impl VfsBackend for StaticTreeBackend {
                 version_hex: None,
                 resource_hex: None,
                 entry_hex: None,
+                write_policy: None,
+                creator_user_hex: None,
             })
         })
     }

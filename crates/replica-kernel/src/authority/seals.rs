@@ -113,6 +113,7 @@ pub(crate) struct DomainSealBasis<'a> {
     pub(crate) policy: DomainControlId,
     pub(crate) phase: u64,
     pub(crate) policies: &'a PersistentSet<DomainControlId>,
+    pub(crate) groups: &'a PersistentMap<GroupId, DomainGroupState>,
     confirmations: &'a Confirmations,
     history: &'a SelectedHistory,
 }
@@ -133,6 +134,7 @@ pub struct SealBasis<'a> {
     pub(crate) policy: DomainControlId,
     pub(crate) phase: u64,
     pub(crate) policies: &'a PersistentSet<DomainControlId>,
+    pub(crate) groups: &'a PersistentMap<GroupId, DomainGroupState>,
     confirmations: &'a Confirmations,
     history: &'a SelectedHistory,
 }
@@ -214,6 +216,7 @@ impl<'a> DomainSealBasis<'a> {
             policy: self.policy,
             phase: self.phase,
             policies: self.policies,
+            groups: self.groups,
             confirmations: self.confirmations,
             history: self.history,
         }
@@ -350,9 +353,10 @@ impl Authority {
                 return Ok(false);
             };
             let dist = source.binding().distribution;
-            let accessible = self
-                .has_member_at(source.distribution.base, user)
-                .unwrap_or(false)
+            let accessible = source.distribution.is_public_read()
+                || self
+                    .has_member_at(source.distribution.base, user)
+                    .unwrap_or(false)
                 || self.history_readers.contains(&(dist, user))
                 || self.phase_grant_readers.contains(&(dist, user))
                 || self
@@ -408,6 +412,7 @@ impl Authority {
             policy,
             phase: entry.state.phase,
             policies: &entry.state.phase_policies,
+            groups: &entry.state.groups,
             confirmations: &self.confirmations,
             history: &self.selected_history,
         })

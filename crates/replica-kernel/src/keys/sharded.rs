@@ -14,10 +14,38 @@ use protocol_types::{
 /// Single-shard distributions (`<= 64` recipients, or a single member) embed shard 0 inline;
 /// multi-shard distributions (`shard_count >= 2`) keep shards external and content-addressed
 /// under `plan_root` and `shards_root`.
+/// Publicly disclosed key material for a `DomainVisibility::PublicRead` domain.
+/// Must match the commitments fixed in `KeyDistribution` (`commitment` and
+/// `index_commitment`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublicReadKeyMaterial {
+    pub phase_secret: [u8; 32],
+    pub index_key: [u8; 32],
+}
+
+impl WireValue for PublicReadKeyMaterial {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(2);
+        encoder.bytes(&self.phase_secret);
+        encoder.bytes(&self.index_key);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        decoder.array(2)?;
+        Ok(Self {
+            phase_secret: decoder.fixed_bytes()?,
+            index_key: decoder.fixed_bytes()?,
+        })
+    }
+}
+
+/// Sealed recipient shards (`shard_count == 1` inline, `shard_count >= 2`
+/// external content-addressed Merkle tree), or public-read key material.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KeyDistributionPayload {
     Inline(Box<KeyEnvelopeShardV1>),
     External,
+    PublicRead(Box<PublicReadKeyMaterial>),
 }
 
 impl WireValue for KeyDistributionPayload {
@@ -32,6 +60,11 @@ impl WireValue for KeyDistributionPayload {
                 encoder.array(1);
                 encoder.unsigned(1);
             }
+            Self::PublicRead(material) => {
+                encoder.array(2);
+                encoder.unsigned(2);
+                material.encode(encoder);
+            }
         }
     }
 
@@ -40,6 +73,9 @@ impl WireValue for KeyDistributionPayload {
         match (len, decoder.unsigned()?) {
             (2, 0) => Ok(Self::Inline(Box::new(KeyEnvelopeShardV1::decode(decoder)?))),
             (1, 1) => Ok(Self::External),
+            (2, 2) => Ok(Self::PublicRead(Box::new(PublicReadKeyMaterial::decode(
+                decoder,
+            )?))),
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -67,11 +103,42 @@ impl KeyDistribution {
         matches!(self.payload, KeyDistributionPayload::External)
     }
 
+    pub fn is_public_read(&self) -> bool {
+        matches!(self.payload, KeyDistributionPayload::PublicRead(_))
+    }
+
     pub fn inline_shard(&self) -> Option<&KeyEnvelopeShardV1> {
         match &self.payload {
             KeyDistributionPayload::Inline(shard) => Some(shard),
-            KeyDistributionPayload::External => None,
+            KeyDistributionPayload::External | KeyDistributionPayload::PublicRead(_) => None,
         }
+    }
+
+    pub fn public_read_material(&self) -> Option<&PublicReadKeyMaterial> {
+        match &self.payload {
+            KeyDistributionPayload::PublicRead(material) => Some(material),
+            KeyDistributionPayload::Inline(_) | KeyDistributionPayload::External => None,
+        }
+    }
+
+    /// Cryptographically verify publicly disclosed `phase_secret` and `index_key`
+    /// against this distribution's phase commitment and domain index commitment.
+    pub fn verify_public_read_material(
+        &self,
+        material: &PublicReadKeyMaterial,
+        expected_index_commitment: protocol_types::envelope::DomainIndexCommitment,
+    ) -> Result<(), crate::RuleError> {
+        let context = self.context();
+        let phase_secret = protocol_crypto::PhaseSecret::from_bytes(material.phase_secret);
+        if !phase_secret.verify_commitment(&context, self.commitment) {
+            return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
+        }
+        let index_key =
+            protocol_crypto::DomainIndexKey::from_bytes(self.domain, material.index_key);
+        if !index_key.verify_commitment(expected_index_commitment) {
+            return Err(protocol_crypto::CryptoError::IndexCommitmentMismatch.into());
+        }
+        Ok(())
     }
 
     pub fn id(&self) -> ObjectId {
@@ -210,13 +277,12 @@ impl WireValue for KeyDistribution {
         let shards_root = ObjectId::decode(decoder)?;
         let commitment = PhaseSecretCommitment::decode(decoder)?;
         let payload = KeyDistributionPayload::decode(decoder)?;
-
-        if member_count == 0 || shard_count == 0 || member_count < shard_count {
-            return Err(DecodeError::InvalidValue);
-        }
         match &payload {
             KeyDistributionPayload::Inline(shard) => {
-                if shard_count != 1
+                if member_count == 0
+                    || shard_count == 0
+                    || member_count < shard_count
+                    || shard_count != 1
                     || shard.shard_index != 0
                     || shard.identities.len() != member_count as usize
                     || shard.recipients.len() != recipient_count as usize
@@ -227,7 +293,21 @@ impl WireValue for KeyDistribution {
                 }
             }
             KeyDistributionPayload::External => {
-                if shard_count < 2 {
+                if member_count == 0
+                    || shard_count == 0
+                    || member_count < shard_count
+                    || shard_count < 2
+                {
+                    return Err(DecodeError::InvalidValue);
+                }
+            }
+            KeyDistributionPayload::PublicRead(_) => {
+                if member_count != 0
+                    || recipient_count != 0
+                    || shard_count != 0
+                    || plan_root != ObjectId::from_bytes([0; 32])
+                    || shards_root != ObjectId::from_bytes([0; 32])
+                {
                     return Err(DecodeError::InvalidValue);
                 }
             }

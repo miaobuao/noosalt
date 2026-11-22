@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use protocol_types::{AccessDomainId, CanonicalSet, EntryId, FactId, ResourceId, ResourceRef};
+use protocol_types::{
+    AccessDomainId, CanonicalSet, EntryId, FactId, ResourceId, ResourceRef, ResourceWritePolicy,
+    UserId,
+};
 
 use crate::RuleError;
-use crate::authority::WriterAuthorization;
+use crate::authority::{Role, WriterAuthorization};
 use crate::lifetime::{Lifetime, Revision};
 
 use super::directory::EntryLineage;
@@ -195,12 +198,207 @@ impl ResourceHistory {
             genesis.unwrap()
         };
         let entry = self.validate_directory(fact, genesis)?;
+        let has_valid_write_grant = authorization.has_valid_write_grant(body)?;
+        self.authorize_fact_role(
+            fact,
+            genesis,
+            entry,
+            authorization.role,
+            &|policy| authorization.in_write_group(policy),
+            has_valid_write_grant,
+        )?;
         Ok(ValidatedResourceFact {
             fact: fact.clone(),
             phase: authorization.phase,
             genesis,
             entry,
         })
+    }
+
+    pub(crate) fn validated_genesis_policy(
+        &self,
+        validated: &ValidatedResourceFact,
+    ) -> Result<ResourceWritePolicy, RuleError> {
+        let body = validated.fact.body();
+        if body.is_genesis() {
+            body.genesis_write_policy()
+                .ok_or(RuleError::InvalidResourceMetadata)
+        } else {
+            self.facts
+                .get(&validated.genesis)
+                .ok_or(RuleError::MissingFact(validated.genesis))?
+                .fact
+                .body()
+                .genesis_write_policy()
+                .ok_or(RuleError::InvalidResourceMetadata)
+        }
+    }
+
+    pub(crate) fn authorize_validated_role(
+        &self,
+        validated: &ValidatedResourceFact,
+        writer_role: Role,
+        in_write_group: &dyn Fn(ResourceWritePolicy) -> bool,
+        has_valid_write_grant: bool,
+    ) -> Result<(), RuleError> {
+        self.authorize_fact_role(
+            &validated.fact,
+            validated.genesis,
+            validated.entry,
+            writer_role,
+            in_write_group,
+            has_valid_write_grant,
+        )
+    }
+
+    pub(crate) fn authorize_fact_role(
+        &self,
+        fact: &OpenedResourceFact,
+        genesis: FactId,
+        entry: Option<EntryLineage>,
+        writer_role: Role,
+        in_write_group: &dyn Fn(ResourceWritePolicy) -> bool,
+        has_valid_write_grant: bool,
+    ) -> Result<(), RuleError> {
+        let body = fact.body();
+        self.authorize_metadata_write(
+            body.is_genesis(),
+            &body.metadata,
+            body.author.subject.user,
+            writer_role,
+            Some(genesis),
+            entry,
+            in_write_group,
+            has_valid_write_grant,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn authorize_metadata_write(
+        &self,
+        is_genesis: bool,
+        metadata: &ResourceMetadata,
+        writer: UserId,
+        writer_role: Role,
+        genesis: Option<FactId>,
+        entry: Option<EntryLineage>,
+        in_write_group: &dyn Fn(ResourceWritePolicy) -> bool,
+        has_valid_write_grant: bool,
+    ) -> Result<(), RuleError> {
+        let effective_grant = has_valid_write_grant
+            && !matches!(
+                metadata,
+                ResourceMetadata::Directory(DirectoryChange::InitializeSpace { .. })
+            );
+        if !effective_grant && !writer_role.can_edit() {
+            return Err(RuleError::NotAuthorized);
+        }
+        if is_genesis {
+            let write_policy = match metadata {
+                ResourceMetadata::File(file) => {
+                    if file.adopted_from.is_some() {
+                        return Err(RuleError::InvalidResourceMetadata);
+                    }
+                    file.write_policy
+                        .ok_or(RuleError::InvalidResourceMetadata)?
+                }
+                ResourceMetadata::Directory(
+                    DirectoryChange::Initialize { write_policy }
+                    | DirectoryChange::InitializeSpace { write_policy, .. },
+                ) => *write_policy,
+                ResourceMetadata::Directory(_) => {
+                    return Err(RuleError::InvalidDirectoryMetadata);
+                }
+            };
+            if !effective_grant {
+                match write_policy {
+                    ResourceWritePolicy::ManagersOnly => {
+                        if !writer_role.is_manager_or_owner() {
+                            return Err(RuleError::NotAuthorized);
+                        }
+                    }
+                    ResourceWritePolicy::Group(_) => {
+                        if !in_write_group(write_policy) && !writer_role.is_manager_or_owner() {
+                            return Err(RuleError::NotAuthorized);
+                        }
+                    }
+                    ResourceWritePolicy::AuthorOnly | ResourceWritePolicy::DomainEditors => {}
+                }
+            }
+            return Ok(());
+        }
+
+        let genesis_id = genesis.ok_or(RuleError::InvalidResourceMetadata)?;
+        let genesis_body = self
+            .facts
+            .get(&genesis_id)
+            .ok_or(RuleError::MissingFact(genesis_id))?
+            .fact
+            .body();
+        let genesis_policy = genesis_body
+            .genesis_write_policy()
+            .ok_or(RuleError::InvalidResourceMetadata)?;
+        let genesis_creator = genesis_body.author.subject.user;
+
+        match metadata {
+            ResourceMetadata::File(file) => {
+                if file.write_policy.is_some() {
+                    return Err(RuleError::InvalidResourceMetadata);
+                }
+                authorize_write_target(
+                    genesis_policy,
+                    genesis_creator,
+                    writer,
+                    writer_role,
+                    in_write_group(genesis_policy),
+                    effective_grant,
+                )
+            }
+            ResourceMetadata::Directory(change) => match change {
+                DirectoryChange::Create { .. } => {
+                    if effective_grant {
+                        return Ok(());
+                    }
+                    if !writer_role.can_edit() {
+                        return Err(RuleError::NotAuthorized);
+                    }
+                    match genesis_policy {
+                        ResourceWritePolicy::ManagersOnly if !writer_role.is_manager_or_owner() => {
+                            Err(RuleError::NotAuthorized)
+                        }
+                        ResourceWritePolicy::Group(_)
+                            if !in_write_group(genesis_policy)
+                                && !writer_role.is_manager_or_owner() =>
+                        {
+                            Err(RuleError::NotAuthorized)
+                        }
+                        _ => Ok(()),
+                    }
+                }
+                DirectoryChange::Rename { .. } | DirectoryChange::Remove { .. } => {
+                    let origin = entry.ok_or(RuleError::InvalidDirectoryMetadata)?;
+                    authorize_write_target(
+                        genesis_policy,
+                        origin.creator,
+                        writer,
+                        writer_role,
+                        in_write_group(genesis_policy),
+                        effective_grant,
+                    )
+                }
+                DirectoryChange::RenameSpace { .. } => authorize_write_target(
+                    genesis_policy,
+                    genesis_creator,
+                    writer,
+                    writer_role,
+                    in_write_group(genesis_policy),
+                    effective_grant,
+                ),
+                DirectoryChange::Initialize { .. } | DirectoryChange::InitializeSpace { .. } => {
+                    Err(RuleError::InvalidDirectoryMetadata)
+                }
+            },
+        }
     }
 
     pub(crate) fn retain(&mut self, validated: ValidatedResourceFact) {
@@ -325,4 +523,39 @@ impl ResourceHistory {
         }
         Ok(())
     }
+}
+
+pub(crate) fn authorize_write_target(
+    policy: ResourceWritePolicy,
+    owner_or_creator: UserId,
+    writer: UserId,
+    writer_role: Role,
+    in_group: bool,
+    has_valid_write_grant: bool,
+) -> Result<(), RuleError> {
+    if has_valid_write_grant {
+        return Ok(());
+    }
+    if !writer_role.can_edit() {
+        return Err(RuleError::NotAuthorized);
+    }
+    match policy {
+        ResourceWritePolicy::ManagersOnly => {
+            if !writer_role.is_manager_or_owner() {
+                return Err(RuleError::NotAuthorized);
+            }
+        }
+        ResourceWritePolicy::AuthorOnly => {
+            if writer != owner_or_creator && !writer_role.is_manager_or_owner() {
+                return Err(RuleError::NotAuthorized);
+            }
+        }
+        ResourceWritePolicy::DomainEditors => {}
+        ResourceWritePolicy::Group(_) => {
+            if !in_group && !writer_role.is_manager_or_owner() {
+                return Err(RuleError::NotAuthorized);
+            }
+        }
+    }
+    Ok(())
 }

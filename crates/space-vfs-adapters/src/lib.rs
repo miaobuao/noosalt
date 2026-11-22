@@ -3,6 +3,8 @@
 
 pub mod local_fs;
 pub mod space;
+pub mod spaces;
 
 pub use local_fs::LocalFsBackend;
 pub use space::{OpenedCrdtDoc, SpaceBackend, SpaceResourceBackend, map_runtime_err};
+pub use spaces::{MultiSpaceBackend, build_host_spaces_namespace};

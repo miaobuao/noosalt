@@ -163,12 +163,14 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<LaunchedProcessDto> procSpawnApp({
     required BigInt desktopPid,
     required String appId,
+    String? sourceSpaceHex,
     BigInt? nodeId,
   }) =>
       gateway.procSpawnApp(
         nodeId: nodeId ?? _requireActiveNodeId(),
         desktopPid: desktopPid,
         appId: appId,
+        sourceSpaceHex: sourceSpaceHex,
       );
 
   Future<List<ProcessSummaryDto>> procList(
@@ -221,19 +223,23 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<PackageSummaryDto> pkgInspectCatalog(
     BigInt pid,
     String appId, {
+    String? sourceSpaceHex,
     BigInt? nodeId,
   }) =>
       gateway.pkgInspectCatalog(
         nodeId: nodeId ?? _requireActiveNodeId(),
         pid: pid,
+        sourceSpaceHex: sourceSpaceHex,
         appId: appId,
       );
 
   Future<PackageInstallOutcomeDto> pkgInstallOrUpdate({
     required BigInt pid,
+    String? sourceSpaceHex,
     required String appId,
     required List<AppMountSpecDto> approvedMounts,
     List<String> approvedCapabilities = const [],
+    PackageAvailabilityDto availability = PackageAvailabilityDto.spaceScoped,
     required int installedAtMs,
     BigInt? nodeId,
   }) async {
@@ -241,9 +247,11 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     final outcome = await gateway.pkgInstallOrUpdate(
       nodeId: resolvedNodeId,
       pid: pid,
+      sourceSpaceHex: sourceSpaceHex,
       appId: appId,
       approvedMounts: approvedMounts,
       approvedCapabilities: approvedCapabilities,
+      availability: availability,
       installedAtMs: BigInt.from(installedAtMs),
     );
     sessionForNode(resolvedNodeId)?.packagesEventSeq++;
@@ -254,12 +262,14 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
   Future<PackageUninstallOutcomeDto> pkgUninstall(
     BigInt pid,
     String appId, {
+    String? sourceSpaceHex,
     BigInt? nodeId,
   }) async {
     final resolvedNodeId = nodeId ?? _requireActiveNodeId();
     final outcome = await gateway.pkgUninstall(
       nodeId: resolvedNodeId,
       pid: pid,
+      sourceSpaceHex: sourceSpaceHex,
       appId: appId,
     );
     sessionForNode(resolvedNodeId)?.packagesEventSeq++;
@@ -288,6 +298,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required String path,
     required String action,
     required String targetAppId,
+    String? targetSourceSpaceHex,
     BindingScopeDto? saveBindingScope,
     BindingMatchKindDto? saveBindingMatchKind,
     BigInt? nodeId,
@@ -299,6 +310,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
         path: path,
         action: action,
         targetAppId: targetAppId,
+        targetSourceSpaceHex: targetSourceSpaceHex,
         saveBindingScope: saveBindingScope,
         saveBindingMatchKind: saveBindingMatchKind,
       );
@@ -333,6 +345,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
     required BindingMatchKindDto matchKind,
     required String key,
     required String targetPackageId,
+    String? targetSourceSpaceHex,
     String? targetUnitId,
     BigInt? nodeId,
   }) async {
@@ -344,6 +357,7 @@ mixin _WorkspaceControllerSpaces on _WorkspaceControllerBase {
       matchKind: matchKind,
       key: key,
       targetPackageId: targetPackageId,
+      targetSourceSpaceHex: targetSourceSpaceHex,
       targetUnitId: targetUnitId,
     );
     sessionForNode(resolvedNodeId)?.packagesEventSeq++;

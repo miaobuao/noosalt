@@ -122,12 +122,10 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
             .expect("init B");
         assert_ne!(init_b.user_hex, init_a.user_hex);
 
-        assert!(
-            host::list_spaces(node_b)
-                .await
-                .expect("B spaces")
-                .is_empty()
-        );
+        let b_init_spaces = host::list_spaces(node_b).await.expect("B spaces");
+        assert_eq!(b_init_spaces.len(), 1);
+        assert!(b_init_spaces[0].is_personal);
+        assert_eq!(b_init_spaces[0].name, "Personal");
         let beta_space = host::create_space(node_b, "Beta Workspace".to_owned())
             .await
             .expect("create Beta space");
@@ -192,12 +190,22 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
         let node_b2 = s_b.node_id.expect("reopened node B");
         let a_spaces = host::list_spaces(node_a2).await.expect("list A spaces");
         let b_spaces = host::list_spaces(node_b2).await.expect("list B spaces");
-        assert_eq!(a_spaces.len(), 1);
-        assert_eq!(a_spaces[0].name, "Alpha Workspace");
-        assert_eq!(b_spaces.len(), 1);
-        assert_eq!(b_spaces[0].name, "Beta Workspace");
+        assert_eq!(a_spaces.len(), 2);
+        assert!(a_spaces[0].is_personal);
+        let a_alpha = a_spaces
+            .iter()
+            .find(|s| s.name == "Alpha Workspace")
+            .expect("Alpha Workspace in A");
+        assert!(!a_alpha.is_personal);
+        assert_eq!(b_spaces.len(), 2);
+        assert!(b_spaces[0].is_personal);
+        assert!(
+            b_spaces
+                .iter()
+                .any(|s| s.name == "Beta Workspace" && !s.is_personal)
+        );
 
-        let a_entries = host::list_directory(node_a2, a_spaces[0].space_hex.clone(), Vec::new())
+        let a_entries = host::list_directory(node_a2, a_alpha.space_hex.clone(), Vec::new())
             .await
             .expect("A root dir");
         assert_eq!(a_entries.len(), 1);
@@ -426,7 +434,11 @@ fn space_custom_logo_manifest_cache_and_role_guard() {
         assert!(svg_url.starts_with("data:image/svg+xml;base64,"));
 
         let listed = host::list_spaces(node).await.expect("list spaces");
-        assert_eq!(listed[0].icon_data_url.as_deref(), Some(svg_url.as_str()));
+        let listed_space = listed
+            .iter()
+            .find(|s| s.space_hex == space.space_hex)
+            .expect("custom space listed");
+        assert_eq!(listed_space.icon_data_url.as_deref(), Some(svg_url.as_str()));
 
         // Verify exact FHS VFS layout: /space/etc/space.json + /space/share/icons/logo.svg.
         let etc_entries = host::list_directory(node, space.space_hex.clone(), vec!["etc".to_owned()])
@@ -499,8 +511,12 @@ fn space_custom_logo_manifest_cache_and_role_guard() {
         .await
         .expect("update space.json directly");
         let listed_custom = host::list_spaces(node).await.expect("list after direct vfs edit");
+        let custom_space = listed_custom
+            .iter()
+            .find(|s| s.space_hex == space.space_hex)
+            .expect("custom space listed");
         assert!(
-            listed_custom[0]
+            custom_space
                 .icon_data_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,") && u != svg_url)
@@ -522,7 +538,13 @@ fn space_custom_logo_manifest_cache_and_role_guard() {
             .expect("clear space icon");
         assert_eq!(cleared.icon_data_url, None);
         assert_eq!(
-            host::list_spaces(node).await.expect("list after clear")[0].icon_data_url,
+            host::list_spaces(node)
+                .await
+                .expect("list after clear")
+                .into_iter()
+                .find(|s| s.space_hex == space.space_hex)
+                .expect("cleared space listed")
+                .icon_data_url,
             None
         );
 

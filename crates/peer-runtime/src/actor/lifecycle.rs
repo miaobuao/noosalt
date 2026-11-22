@@ -12,7 +12,8 @@ use peer_workflows::{
     OutboxStatus, RecoveryMaterialHost, RecoverySetupRequest, StoreKeyHost,
 };
 use protocol_types::{
-    AccessDomainId, DeviceId, DomainControlId, EndpointId, LocalStoreId, OperationId, UserControlId,
+    AccessDomainId, DeviceId, DomainControlId, EndpointId, EntryName, LocalStoreId, OperationId,
+    UserControlId,
 };
 use replica_kernel::Subject;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, RepositoryError};
@@ -381,6 +382,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 entropy,
                 events,
                 sync_state,
+                protocol_profile,
                 ..
             } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
@@ -391,11 +393,19 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 interaction,
                 entropy,
             )?;
+            let personal_name =
+                EntryName::new("Personal").expect("valid constant personal space name");
+            let personal_summary =
+                host.ensure_personal_space(*protocol_profile, personal_name, entropy)?;
             let store = host.store_id();
             sync_state.bump_epoch();
             events.append(ProductEvent::HostChanged {
                 lock_state: host.lock_state(),
                 subject: Some(subject),
+            });
+            events.append(ProductEvent::SpaceChanged {
+                space: personal_summary.space,
+                domain: personal_summary.default_domain,
             });
             state.hydrate_pending_invitations();
             state.collect_sync_peers(local_ep);
