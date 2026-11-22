@@ -84,7 +84,12 @@ pub(crate) fn current_unix_secs() -> u64 {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        (js_sys::Date::now() / 1000.0).max(0.0) as u64
+        let secs = js_sys::Date::now() / 1000.0;
+        if secs.is_finite() && secs >= 0.0 {
+            u64::try_from(secs as i64).unwrap_or(u64::MAX)
+        } else {
+            0
+        }
     }
 }
 

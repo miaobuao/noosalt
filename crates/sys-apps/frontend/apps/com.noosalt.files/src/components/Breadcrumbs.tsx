@@ -28,9 +28,11 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
     ];
     let acc = props.spaceRoot;
     for (let i = 0; i < segs.length; i++) {
-      acc = joinPath(acc, segs[i]);
+      const seg = segs[i];
+      if (!seg) continue;
+      acc = joinPath(acc, seg);
       items.push({
-        label: segs[i],
+        label: seg,
         path: acc,
         current: i === segs.length - 1,
       });

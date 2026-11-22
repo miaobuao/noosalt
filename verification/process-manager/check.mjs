@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkCoverage, encodeTraces, parseGraph, replayTraces } from './graph.mjs';
-import { modelMutations, replaceOnce } from './mutations.mjs';
+import { checkImplementationMutations, modelMutations, replaceOnce } from './mutations.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const inputs = join(root, 'verification/process-manager');
@@ -59,6 +59,7 @@ function main() {
     args.every((arg) => ['--mutations', '--tla-only', '--model-only'].includes(arg)),
     'unknown verification option',
   );
+  const modelOnly = args.includes('--model-only') || args.includes('--tla-only');
   run('graph-parser', process.execPath, [
     '--test',
     join(root, 'verification/mutation.test.mjs'),
@@ -66,6 +67,7 @@ function main() {
   ]);
   const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus'], { captureStdout: true });
   const jar = join(tools.stdout.trim(), 'tla2tools.jar');
+  const miseEnv = JSON.parse(run('mise-env', 'mise', ['env', '--json'], { captureStdout: true }).stdout);
   const source = readFileSync(join(inputs, 'ProcessManager.tla'), 'utf8');
   const config = readFileSync(join(inputs, 'ProcessManager.cfg'), 'utf8');
 
@@ -99,9 +101,61 @@ function main() {
     transitions,
     coverage,
     detectedModelMutations: [],
+    detectedImplementationMutations: [],
   };
   writeFileSync(join(artifacts, 'coverage.json'), `${JSON.stringify(report, null, 2)}\n`);
   console.log(`ProcessManager: TLC checked ${report.states} states and ${report.edges} transitions; ${report.traces} edge-covering traces (${transitions} replay steps).`);
+
+  function replayRust(name, cwd = root, failure = false) {
+    const result = run(name, 'cargo', [
+      'test', '-p', 'space-apps', '--locked', '--test', 'process_manager_conformance',
+      'formal::replays_tlc_process_manager_graph', '--', '--exact', '--ignored', '--nocapture',
+    ], {
+      cwd,
+      failure,
+      env: {
+        ...miseEnv,
+        NOOSALT_PROCESS_MANAGER_TRACES: path,
+        CARGO_TARGET_DIR: cwd === root ? targetRoot : join(cwd, 'target'),
+      },
+    });
+    if (failure) {
+      assert.notEqual(result.status, 0, `${name} survived Rust conformance checking`);
+      assert.match(result.output, /TLC conformance mismatch at trace line \d+|assertion|panicked/, `${name} must fail on a conformance assertion`);
+      assert.match(result.output, /test result: FAILED\. 0 passed; 1 failed;/);
+      console.log(`Detected ${name}.`);
+    } else {
+      assert.match(result.output, /test result: ok\. 1 passed; 0 failed; 0 ignored;/);
+      assert(
+        result.output.includes(`Replayed ${traces.length} TLC traces and ${transitions} process-manager transitions`),
+        'Rust did not replay the complete process-manager trace artifact',
+      );
+    }
+  }
+
+  function replaySdk(name, cwd = root, failure = false) {
+    const sdkTest = join(cwd, 'crates/sys-apps/frontend/packages/sdk/tests/process_manager_conformance.test.mjs');
+    const result = run(name, process.execPath, ['--test', sdkTest], {
+      cwd,
+      failure,
+      env: { NOOSALT_PROCESS_MANAGER_TRACES: path },
+    });
+    if (failure) {
+      assert.notEqual(result.status, 0, `${name} survived SDK conformance checking`);
+      assert.match(result.output, /TLC conformance mismatch at trace line \d+/, `${name} must fail on trace conformance assertion`);
+      console.log(`Detected ${name}.`);
+    } else {
+      assert(
+        result.output.includes(`Replayed ${traces.length} TLC traces and ${transitions} SDK process-manager transitions`),
+        'SDK did not replay the complete process-manager trace artifact',
+      );
+    }
+  }
+
+  if (!modelOnly) {
+    replayRust('rust-conformance');
+    replaySdk('sdk-conformance');
+  }
 
   if (args.includes('--mutations')) {
     for (const { name, before, after, violation } of modelMutations) {
@@ -112,11 +166,21 @@ function main() {
       report.detectedModelMutations.push(name);
       console.log(`Detected ${name}.`);
     }
+    if (!modelOnly) {
+      report.detectedImplementationMutations = checkImplementationMutations(
+        root,
+        join(artifacts, 'impl-snapshot'),
+        replayRust,
+        replaySdk,
+      );
+    }
     writeFileSync(join(artifacts, 'coverage.json'), `${JSON.stringify(report, null, 2)}\n`);
-    console.log(`ProcessManager mutations: detected ${report.detectedModelMutations.length}/${modelMutations.length} (100%).`);
+    console.log(
+      `ProcessManager mutations: detected ${report.detectedModelMutations.length}/${modelMutations.length} model and ${report.detectedImplementationMutations.length} implementation (100%).`,
+    );
   }
 
-  console.log('Process-manager TLA+ safety, bounded progress and trace coverage passed.');
+  console.log('Process-manager TLA+ safety, bounded progress and Rust/SDK trace conformance passed.');
 }
 
 try {

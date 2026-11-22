@@ -68,7 +68,10 @@ pub(super) async fn sync_domain_with_peer<
     genesis: DomainControlId,
     hint: Option<&DomainSyncHint>,
 ) -> Result<bool, RuntimeError> {
-    let res = sync_domain_with_peer_inner(inner, epoch, conn, domain, genesis, hint).await;
+    let res = Box::pin(sync_domain_with_peer_inner(
+        inner, epoch, conn, domain, genesis, hint,
+    ))
+    .await;
     inner.clear_domain_sync_progress(domain);
     res
 }
@@ -211,7 +214,9 @@ async fn sync_domain_with_peer_inner<
             }
             | DomainConvergenceProgress::KeyShard(KeyShardFetchProgress::NeedsNetwork(_))
             | DomainConvergenceProgress::Seal(DomainSealFetchProgress::NeedsNetwork(_)) => {
-                work = inner.epoch_transport(epoch, work.exchange()).await?;
+                work = inner
+                    .epoch_transport(epoch, Box::pin(work.exchange()))
+                    .await?;
             }
             DomainConvergenceProgress::SealDeferred(ctrl) => {
                 deferred_seals.push(ctrl);
@@ -286,7 +291,7 @@ async fn sync_domain_with_peer_inner<
     }
 
     let report_meta = is_pending_join || domain_changed || hint.is_some();
-    let (res_changed, _) = sync_domain_via_rbsr(
+    let (res_changed, _) = Box::pin(sync_domain_via_rbsr(
         inner,
         epoch,
         conn,
@@ -296,7 +301,7 @@ async fn sync_domain_with_peer_inner<
         false,
         true,
         report_meta,
-    )
+    ))
     .await?;
     domain_changed |= res_changed;
     Ok(domain_changed && inner.is_current_epoch(epoch))
@@ -342,7 +347,7 @@ pub(super) async fn sync_domain_resources_only<
         return Ok(ResourceSyncOutcome::NeedFullDomain);
     }
 
-    let res = sync_domain_via_rbsr(
+    let res = Box::pin(sync_domain_via_rbsr(
         inner,
         epoch,
         conn,
@@ -352,7 +357,7 @@ pub(super) async fn sync_domain_resources_only<
         true,
         false,
         true,
-    )
+    ))
     .await;
     match res {
         Ok((_, true)) => Ok(ResourceSyncOutcome::NeedFullDomain),

@@ -18,8 +18,9 @@ const BOUNDARY_SEPS = new Set([" ", "-", "_", ".", "/", "·"]);
 function isBoundary(orig: string, idx: number): boolean {
   if (idx === 0) return true;
   const prev = orig[idx - 1];
-  if (BOUNDARY_SEPS.has(prev)) return true;
   const curr = orig[idx];
+  if (!prev || !curr) return false;
+  if (BOUNDARY_SEPS.has(prev)) return true;
   return prev >= "a" && prev <= "z" && curr >= "A" && curr <= "Z";
 }
 
@@ -96,8 +97,9 @@ export function fuzzyMatchToken(
 
     for (let j = i; j < n; j += 1) {
       const farCutoff = j - 11;
-      if (farCutoff >= i - 1 && dp[prevRow + farCutoff] > bestFarScore) {
-        bestFarScore = dp[prevRow + farCutoff];
+      const farScore = farCutoff >= i - 1 ? dp[prevRow + farCutoff] : undefined;
+      if (farScore !== undefined && farScore > bestFarScore) {
+        bestFarScore = farScore;
         bestFarCol = farCutoff;
       }
 
@@ -118,7 +120,7 @@ export function fuzzyMatchToken(
       const nearStart = Math.max(i - 1, j - 10);
       for (let k = nearStart; k < j; k += 1) {
         const prev = dp[prevRow + k];
-        if (prev === -Infinity) continue;
+        if (prev === undefined || prev === -Infinity) continue;
         const delta = k === j - 1 ? 16 : -(j - k - 1);
         const score = prev + charGain + delta;
         if (score > bestScore) {
@@ -139,18 +141,18 @@ export function fuzzyMatchToken(
   let bestEndScore = -Infinity;
   for (let j = m - 1; j < n; j += 1) {
     const val = dp[lastRow + j];
-    if (val > bestEndScore) {
+    if (val !== undefined && val > bestEndScore) {
       bestEndScore = val;
       endCol = j;
     }
   }
   if (endCol === -1) return null;
 
-  const indices = new Array<number>(m);
+  const indices = Array.from<number>({ length: m }).fill(0);
   let col = endCol;
   for (let i = m - 1; i >= 0; i -= 1) {
     indices[i] = col;
-    col = back[i * n + col];
+    col = back[i * n + col] ?? -1;
   }
 
   let finalScore = bestEndScore;
@@ -183,7 +185,7 @@ export function matchFuzzyFields(
 
     for (let fIdx = 0; fIdx < fields.length; fIdx += 1) {
       const field = fields[fIdx];
-      if (!field.text) continue;
+      if (!field || !field.text) continue;
       const res = fuzzyMatchToken(token, field.text);
       if (!res) continue;
       const weighted = res.score + (field.weight ?? 0);

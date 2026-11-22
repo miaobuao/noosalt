@@ -26,20 +26,7 @@ impl VfsPath {
     }
 
     pub fn parse(raw: &str) -> Result<Self, VfsError> {
-        if raw.is_empty() || !raw.starts_with('/') {
-            return Err(VfsError::InvalidPath);
-        }
-        if raw == "/" {
-            return Ok(Self::root());
-        }
-        if raw.ends_with('/') {
-            // Allow normalizing trailing `/` on explicit non-root paths only if no empty internal segments?
-            // Keeping strict canonical paths without trailing slash prevents ambiguous key lookup.
-            return Err(VfsError::InvalidPath);
-        }
-        for segment in raw[1..].split('/') {
-            validate_segment(segment)?;
-        }
+        validate_path_bytes(raw.as_bytes())?;
         Ok(Self(raw.to_owned()))
     }
 
@@ -47,9 +34,9 @@ impl VfsPath {
     /// stripping redundant trailing `/` while strictly rejecting `..`, `\`, `\0`).
     pub fn resolve(cwd: &Self, input: &str) -> Result<Self, VfsError> {
         if input.is_empty()
-            || input.contains('\\')
-            || input.contains('\0')
-            || input.bytes().any(|b| b < 0x20 || b == 0x7f)
+            || input
+                .bytes()
+                .any(|b| matches!(b, b'\\' | 0x00..=0x1f | 0x7f))
         {
             return Err(VfsError::InvalidPath);
         }
@@ -131,17 +118,12 @@ impl VfsPath {
 
     /// Segment-aware prefix removal (`"/space"` never matches `"/space2"`).
     pub fn strip_prefix(&self, prefix: &Self) -> Option<Self> {
-        if prefix.is_root() {
-            return Some(self.clone());
-        }
-        if self == prefix {
+        let tail = strip_prefix_bytes(self.0.as_bytes(), prefix.0.as_bytes())?;
+        if tail == b"/" {
             return Some(Self::root());
         }
-        let tail = self.0.strip_prefix(prefix.as_str())?;
-        if !tail.starts_with('/') {
-            return None;
-        }
-        Some(Self(tail.to_owned()))
+        let offset = self.0.len().saturating_sub(tail.len());
+        Some(Self(self.0[offset..].to_owned()))
     }
 }
 
@@ -152,17 +134,55 @@ impl fmt::Display for VfsPath {
 }
 
 fn validate_segment(segment: &str) -> Result<(), VfsError> {
+    validate_segment_bytes(segment.as_bytes())
+}
+
+fn validate_segment_bytes(segment: &[u8]) -> Result<(), VfsError> {
     if segment.is_empty()
-        || segment == "."
-        || segment == ".."
-        || segment.contains('/')
-        || segment.contains('\\')
-        || segment.contains('\0')
-        || segment.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || segment == b"."
+        || segment == b".."
+        || segment
+            .iter()
+            .any(|&b| matches!(b, b'/' | b'\\' | 0x00..=0x1f | 0x7f))
     {
         return Err(VfsError::InvalidPath);
     }
     Ok(())
+}
+
+fn validate_path_bytes(raw: &[u8]) -> Result<(), VfsError> {
+    let Some((&b'/', rest)) = raw.split_first() else {
+        return Err(VfsError::InvalidPath);
+    };
+    if rest.is_empty() {
+        return Ok(());
+    }
+    // Keep canonical paths without a trailing slash to avoid ambiguous lookup keys.
+    if rest.last() == Some(&b'/') {
+        return Err(VfsError::InvalidPath);
+    }
+    let mut start = 0;
+    for (i, &b) in rest.iter().enumerate() {
+        if b == b'/' {
+            validate_segment_bytes(&rest[start..i])?;
+            start = i + 1;
+        }
+    }
+    validate_segment_bytes(&rest[start..])
+}
+
+fn strip_prefix_bytes<'a>(path: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    if prefix == b"/" {
+        return Some(path);
+    }
+    if path == prefix {
+        return Some(b"/");
+    }
+    let tail = path.strip_prefix(prefix)?;
+    if tail.first() != Some(&b'/') {
+        return None;
+    }
+    Some(tail)
 }
 
 #[cfg(test)]
@@ -198,6 +218,105 @@ mod tests {
                 serde_json::from_str::<VfsPath>(invalid).is_err(),
                 "expected invalid JSON path {invalid} to be rejected"
             );
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn validate_segment_soundness_and_completeness() {
+        let buf: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        let mut has_forbidden_byte = false;
+        for i in 0..len {
+            let byte = buf[i];
+            if byte == b'/' || byte == b'\\' || byte < 0x20 || byte == 0x7f {
+                has_forbidden_byte = true;
+            }
+        }
+        let expected_ok =
+            len > 0 && &buf[..len] != b"." && &buf[..len] != b".." && !has_forbidden_byte;
+        assert_eq!(validate_segment_bytes(&buf[..len]).is_ok(), expected_ok);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn vfspath_parse_safety_and_canonical_invariants() {
+        let buf: [u8; 6] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+
+        if validate_path_bytes(&buf[..len]).is_ok() {
+            assert!(len >= 1 && buf[0] == b'/');
+            assert!(len == 1 || buf[len - 1] != b'/');
+
+            for i in 0..len {
+                assert_ne!(buf[i], b'\\');
+                assert!(buf[i] >= 0x20);
+                assert_ne!(buf[i], 0x7f);
+                if i + 1 < len {
+                    assert!(!(buf[i] == b'/' && buf[i + 1] == b'/'));
+                }
+            }
+
+            if len > 1 {
+                let mut seg_start = 1;
+                for i in 1..=len {
+                    if i == len || buf[i] == b'/' {
+                        let seg = &buf[seg_start..i];
+                        assert!(!seg.is_empty());
+                        assert_ne!(seg, b".");
+                        assert_ne!(seg, b"..");
+                        seg_start = i + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn vfspath_strip_prefix_no_partial_segment_match() {
+        let path_buf: [u8; 4] = kani::any();
+        let path_len: usize = kani::any();
+        kani::assume(path_len <= path_buf.len());
+
+        let prefix_buf: [u8; 3] = kani::any();
+        let prefix_len: usize = kani::any();
+        kani::assume(prefix_len <= prefix_buf.len());
+
+        let path = &path_buf[..path_len];
+        let prefix = &prefix_buf[..prefix_len];
+        kani::assume(validate_path_bytes(path).is_ok());
+        kani::assume(validate_path_bytes(prefix).is_ok());
+
+        match strip_prefix_bytes(path, prefix) {
+            Some(tail) => {
+                assert!(validate_path_bytes(tail).is_ok());
+                if prefix == b"/" {
+                    assert_eq!(tail, path);
+                } else if path == prefix {
+                    assert_eq!(tail, b"/");
+                } else {
+                    assert!(path.len() > prefix.len());
+                    assert_eq!(&path[..prefix.len()], prefix);
+                    assert_eq!(path[prefix.len()], b'/');
+                    assert_eq!(tail, &path[prefix.len()..]);
+                }
+            }
+            None => {
+                assert!(prefix != b"/");
+                assert!(path != prefix);
+                if path.len() > prefix.len() && &path[..prefix.len()] == prefix {
+                    assert_ne!(path[prefix.len()], b'/');
+                }
+            }
         }
     }
 }

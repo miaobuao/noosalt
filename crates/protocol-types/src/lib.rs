@@ -1,4 +1,8 @@
 //! Stable value types and wire encoding, independent of host and vendor types.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 pub mod cipher;
 pub mod codec;
@@ -8,6 +12,8 @@ pub mod fact;
 mod identity;
 mod ids;
 pub mod inventory;
+#[cfg(kani)]
+mod kani_proofs;
 pub mod local;
 pub mod recovery;
 pub mod replication;

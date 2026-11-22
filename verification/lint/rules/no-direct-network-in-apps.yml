@@ -1,0 +1,23 @@
+id: no-direct-network-in-apps-ts
+language: TypeScript
+severity: error
+message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+files:
+  - crates/sys-apps/frontend/apps/**
+rule:
+  any:
+    - pattern: fetch($$$)
+    - pattern: new WebSocket($$$)
+    - pattern: new XMLHttpRequest()
+---
+id: no-direct-network-in-apps-tsx
+language: Tsx
+severity: error
+message: Apps must communicate strictly through @noosalt/sdk, never direct fetch/WebSocket/XMLHttpRequest.
+files:
+  - crates/sys-apps/frontend/apps/**
+rule:
+  any:
+    - pattern: fetch($$$)
+    - pattern: new WebSocket($$$)
+    - pattern: new XMLHttpRequest()

@@ -269,7 +269,12 @@ pub(super) fn read_uint8_vec(val: &JsValue) -> Result<Vec<u8>, RepositoryError> 
     if let Ok(js_arr) = val.clone().dyn_into::<Array>() {
         let mut out = Vec::with_capacity(js_arr.length() as usize);
         for item in js_arr.iter() {
-            let byte = item.as_f64().ok_or(RepositoryError::Corrupt)?.round() as u8;
+            let raw = item.as_f64().ok_or(RepositoryError::Corrupt)?.round();
+            let byte = if raw.is_finite() {
+                u8::try_from(raw as i32).map_err(|_| RepositoryError::Corrupt)?
+            } else {
+                return Err(RepositoryError::Corrupt);
+            };
             out.push(byte);
         }
         return Ok(out);

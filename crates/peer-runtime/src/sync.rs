@@ -365,7 +365,7 @@ pub(crate) async fn run_sync_loop<
             };
             let task_inner = Arc::clone(&inner);
             in_flight.push(Box::pin(async move {
-                let res = peer::sync_one_peer(&task_inner, epoch, peer_ep).await;
+                let res = Box::pin(peer::sync_one_peer(&task_inner, epoch, peer_ep)).await;
                 (epoch, peer_ep, res)
             }));
         }

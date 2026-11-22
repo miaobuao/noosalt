@@ -85,7 +85,7 @@ pub(super) async fn sync_one_peer<
         },
     };
 
-    let result = async {
+    let result = Box::pin(async {
         let mut changed = false;
         let local_subject = inner.with_state(|state| {
             if !state.sync_state.is_current_epoch(epoch) {
@@ -154,14 +154,14 @@ pub(super) async fn sync_one_peer<
                 if !inner.is_current_epoch(epoch) || conn.is_closed() {
                     break;
                 }
-                match sync_domain_with_peer(
+                match Box::pin(sync_domain_with_peer(
                     inner,
                     epoch,
                     &conn,
                     domain,
                     genesis,
                     hints.domains.get(&domain),
-                )
+                ))
                 .await
                 {
                     Ok(dom_changed) => changed |= dom_changed,
@@ -183,14 +183,14 @@ pub(super) async fn sync_one_peer<
                     continue;
                 };
                 if dom_hint.control_dirty || dom_hint.catalog_dirty {
-                    match sync_domain_with_peer(
+                    match Box::pin(sync_domain_with_peer(
                         inner,
                         epoch,
                         &conn,
                         domain,
                         genesis,
                         Some(&dom_hint),
-                    )
+                    ))
                     .await
                     {
                         Ok(dom_changed) => changed |= dom_changed,
@@ -198,30 +198,32 @@ pub(super) async fn sync_one_peer<
                         Err(_) => {}
                     }
                 } else if !dom_hint.resources.is_empty() {
-                    match sync_domain_resources_only(
+                    match Box::pin(sync_domain_resources_only(
                         inner,
                         epoch,
                         &conn,
                         domain,
                         &dom_hint.resources,
-                    )
+                    ))
                     .await
                     {
                         Ok(ResourceSyncOutcome::Done(dom_changed)) => changed |= dom_changed,
-                        Ok(ResourceSyncOutcome::NeedFullDomain) => match sync_domain_with_peer(
-                            inner,
-                            epoch,
-                            &conn,
-                            domain,
-                            genesis,
-                            Some(&dom_hint),
-                        )
-                        .await
-                        {
-                            Ok(dom_changed) => changed |= dom_changed,
-                            Err(err @ RuntimeError::Repository(_)) => return Err(err),
-                            Err(_) => {}
-                        },
+                        Ok(ResourceSyncOutcome::NeedFullDomain) => {
+                            match Box::pin(sync_domain_with_peer(
+                                inner,
+                                epoch,
+                                &conn,
+                                domain,
+                                genesis,
+                                Some(&dom_hint),
+                            ))
+                            .await
+                            {
+                                Ok(dom_changed) => changed |= dom_changed,
+                                Err(err @ RuntimeError::Repository(_)) => return Err(err),
+                                Err(_) => {}
+                            }
+                        }
                         Err(err @ RuntimeError::Repository(_)) => return Err(err),
                         Err(_) => {}
                     }
@@ -256,7 +258,7 @@ pub(super) async fn sync_one_peer<
             })?;
         }
         Ok(changed)
-    }
+    })
     .await;
 
     let result = match result {

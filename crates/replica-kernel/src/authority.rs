@@ -2295,6 +2295,8 @@ fn owner_of(state: &DomainState) -> UserId {
 }
 
 mod history;
+#[cfg(kani)]
+mod kani_proofs;
 mod precheck;
 mod seals;
 #[cfg(test)]

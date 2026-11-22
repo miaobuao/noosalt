@@ -109,7 +109,10 @@ impl<Hash: Copy> Node<Hash> {
         entries: &[([u8; 32], Hash)],
         empty: &[Hash; 257],
     ) -> Self {
-        let (anchor, root) = entries[0];
+        let Some(((anchor, root), last)) = entries.first().copied().zip(entries.last().copied())
+        else {
+            unreachable!("sparse tree nodes are built from non-empty entry slices");
+        };
         if entries.len() == 1 {
             return Self {
                 anchor,
@@ -118,7 +121,7 @@ impl<Hash: Copy> Node<Hash> {
                 children: None,
             };
         }
-        let depth = divergence(&anchor, &entries.last().unwrap().0);
+        let depth = divergence(&anchor, &last.0);
         let middle = entries.partition_point(|(key, _)| !bit(key, depth));
         let left = Self::build(hashing, &entries[..middle], empty);
         let right = Self::build(hashing, &entries[middle..], empty);
@@ -228,7 +231,9 @@ impl<H: Hashing> Tree<H> {
                     edge_root,
                 });
             }
-            let children = node.children.as_ref().unwrap();
+            let Some(children) = node.children.as_ref() else {
+                unreachable!("internal sparse node must have children when depth > node.depth");
+            };
             let (selected, selected_root, sibling_root) = if bit(key, node.depth) {
                 (&children.right, children.right_root, children.left_root)
             } else {
@@ -283,11 +288,10 @@ pub(crate) fn verify<H: Hashing>(
     let mut root = subtree;
     let mut siblings = siblings.rev().peekable();
     for level in (0..depth).rev() {
-        let sibling = if siblings
-            .peek()
-            .is_some_and(|sibling| usize::from(sibling.depth) == level)
+        let sibling = if let Some(sibling) =
+            siblings.next_if(|sibling| usize::from(sibling.depth) == level)
         {
-            siblings.next().unwrap().root
+            sibling.root
         } else {
             empty[level + 1]
         };

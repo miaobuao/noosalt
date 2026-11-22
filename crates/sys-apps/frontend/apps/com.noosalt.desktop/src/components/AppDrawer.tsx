@@ -63,12 +63,13 @@ function buildHighlightSegments(
   let curMatched = markSet.has(0);
 
   for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i] ?? "";
     const m = markSet.has(i);
     if (m === curMatched) {
-      curText += text[i];
+      curText += ch;
     } else {
       if (curText) out.push({ text: curText, matched: curMatched });
-      curText = text[i];
+      curText = ch;
       curMatched = m;
     }
   }
@@ -194,16 +195,13 @@ export function AppDrawer(props: AppDrawerProps) {
     return matched;
   });
 
-  const topTarget = createMemo<
+  type TopTarget =
     | { kind: "window"; pid: number; score: number }
-    | { kind: "app"; app: PackageSummary; score: number }
-    | null
-  >(() => {
+    | { kind: "app"; app: PackageSummary; score: number };
+
+  const topTarget = createMemo((): TopTarget | null => {
     if (!isSearching()) return null;
-    const candidates: Array<
-      | { kind: "window"; pid: number; score: number }
-      | { kind: "app"; app: PackageSummary; score: number }
-    > = [];
+    const candidates: TopTarget[] = [];
     const topWin = filteredWindows()[0];
     if (topWin) {
       candidates.push({
@@ -230,7 +228,7 @@ export function AppDrawer(props: AppDrawerProps) {
     }
     if (candidates.length === 0) return null;
     candidates.sort((a, b) => b.score - a.score);
-    return candidates[0];
+    return candidates[0] ?? null;
   });
 
   const openAppIds = createMemo(() => {

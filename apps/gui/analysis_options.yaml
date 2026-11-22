@@ -18,10 +18,17 @@ analyzer:
 
 linter:
   rules:
+    always_declare_return_types: true
     avoid_dynamic_calls: true
+    avoid_print: true
+    avoid_slow_async_io: true
     cancel_subscriptions: true
     close_sinks: true
+    discarded_futures: true
+    no_literal_bool_comparisons: true
+    only_throw_errors: true
     prefer_const_constructors: true
     prefer_final_locals: true
     unawaited_futures: true
+    unreachable_from_main: true
     use_build_context_synchronously: true

@@ -95,7 +95,7 @@ impl Tree {
                     FactId::from_object_id(ObjectId::from_bytes(key)),
                     depth as u16,
                 )
-                .unwrap(),
+                .unwrap_or_else(|_| unreachable!("branch depth < 256 is a valid prefix depth")),
                 left,
                 right,
             },

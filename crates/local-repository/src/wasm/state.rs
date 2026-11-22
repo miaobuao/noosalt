@@ -77,10 +77,7 @@ pub(super) struct SharedNamespaceState {
 
 impl SharedNamespaceState {
     pub(super) fn ensure_usable(&self) -> Result<(), RepositoryError> {
-        if self.recovery_required {
-            return Err(RepositoryError::OutcomeUnknown);
-        }
-        Ok(())
+        crate::wasm_fencing::check_usable(self.recovery_required)
     }
 
     pub(super) fn ensure_not_closing(&self) -> Result<(), RepositoryError> {
@@ -102,8 +99,10 @@ impl SharedNamespaceState {
     }
 
     pub(super) fn invalidate_working_view(&mut self) -> BTreeMap<u64, Waker> {
-        self.recovery_required = true;
-        self.failure_generation = self.failure_generation.wrapping_add(1);
+        crate::wasm_fencing::mark_recovery_required(
+            &mut self.recovery_required,
+            &mut self.failure_generation,
+        );
         self.startup_commit = None;
         self.pending.clear();
         self.cache_clear();

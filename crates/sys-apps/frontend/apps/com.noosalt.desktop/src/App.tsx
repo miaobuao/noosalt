@@ -103,9 +103,13 @@ export function App() {
     if (visibleList.length === 0) {
       return { primaryPid: null, secondaryPid: null };
     }
+    const fallbackWin = visibleList[0];
+    if (!fallbackWin) {
+      return { primaryPid: null, secondaryPid: null };
+    }
     const visibleSet = new Set(visibleList.map((w) => w.pid));
     const cur = activePid();
-    const primary = cur !== null && visibleSet.has(cur) ? cur : visibleList[0].pid;
+    const primary = cur !== null && visibleSet.has(cur) ? cur : fallbackWin.pid;
     let secondary: number | null = null;
     for (const pid of recentOrder()) {
       if (pid !== primary && visibleSet.has(pid)) {
@@ -187,8 +191,9 @@ export function App() {
           break;
         }
       }
-      if (nextPid === null && remaining.length > 0) {
-        nextPid = remaining[remaining.length - 1].pid;
+      const lastRemaining = remaining[remaining.length - 1];
+      if (nextPid === null && lastRemaining) {
+        nextPid = lastRemaining.pid;
       }
       syncActiveWindow(nextPid);
     }
@@ -276,6 +281,7 @@ export function App() {
     const idx = list.findIndex((w) => w.pid === pid);
     if (idx === -1) return;
     const removed = list[idx];
+    if (!removed) return;
     try {
       removed.el.remove();
     } catch {
@@ -475,8 +481,9 @@ export function App() {
   createEffect(() => {
     if (effectiveLayout() === "single" && windows().length > 0) {
       const vis = nonMinimizedWindows();
-      if (vis.length > 0 && !vis.some((w) => w.pid === activePid())) {
-        syncActiveWindow(vis[vis.length - 1].pid);
+      const lastVis = vis[vis.length - 1];
+      if (lastVis && !vis.some((w) => w.pid === activePid())) {
+        syncActiveWindow(lastVis.pid);
       }
     }
   });

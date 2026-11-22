@@ -9,7 +9,7 @@ export function dirOf(relPath: string): string {
 }
 
 export function normalizeBundlePath(baseDir: string, rawRef: string): string | null {
-  const clean = rawRef.split("#")[0].split("?")[0].trim();
+  const clean = (rawRef.split("#")[0] ?? "").split("?")[0]?.trim() ?? "";
   if (!clean || /^(?:data:|blob:|https?:|\/\/|#|javascript:)/i.test(clean)) {
     return null;
   }

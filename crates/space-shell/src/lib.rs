@@ -1,5 +1,9 @@
 //! Zero-host-filesystem sandboxed Bash interpreter and PTY terminal executing
 //! strictly against a capability-scoped `space_vfs::Namespace`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 pub mod builtins;
 pub mod session;

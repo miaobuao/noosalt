@@ -1,3 +1,4 @@
+#![allow(clippy::exit)]
 #![cfg(unix)]
 
 use std::path::PathBuf;

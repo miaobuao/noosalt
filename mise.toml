@@ -13,6 +13,10 @@ java = "temurin-21.0.13+9.0.LTS"
 "cargo:cargo-expand" = "1.0.127"
 "cargo:resvg" = "0.49.0"
 "cargo:cargo-ndk" = "4.1.2"
+"aqua:EmbarkStudios/cargo-deny" = "0.22.0"
+"aqua:ast-grep/ast-grep" = "0.51.3"
+"npm:oxlint" = "1.94.0"
+"cargo:kani-verifier" = "0.68.0"
 
 [tasks.gen-icons]
 description = "Generate all platform icons from apps/gui/assets/brand/logo.svg"
@@ -35,21 +39,32 @@ run = [
 ]
 
 [tasks.check-frontend]
-description = "Typecheck and test embedded sys-apps micro frontends and SDK"
+description = "Lint, typecheck and test embedded sys-apps micro frontends and SDK"
 run = [
+  "pnpm --dir crates/sys-apps/frontend run lint",
   "pnpm --dir crates/sys-apps/frontend run typecheck",
   "pnpm --dir crates/sys-apps/frontend run test",
 ]
 
 [tasks.check-ui]
 description = "Analyze and test Flutter client GUI"
-run = "bash -lc 'cd apps/gui && flutter analyze --no-pub && flutter test && node --test test/gui_bridge_worker_test.mjs'"
+run = "bash -lc 'cd apps/gui && flutter analyze --no-pub --fatal-infos --fatal-warnings && flutter test && node --test test/gui_bridge_worker_test.mjs'"
+
+[tasks.check-static]
+description = "Run supply-chain, AST, architecture, i18n, and schema static linters"
+run = [
+  "cargo deny --offline --locked check bans licenses sources",
+  "ast-grep scan",
+  "node --test verification/static-lint/check.test.mjs",
+  "node verification/static-lint/check.mjs",
+]
 
 [tasks.check]
 description = "Check protocol contracts, identity rules and bounded kernel models"
 depends = ["build-sys-apps"]
 run = [
   "cargo fmt --all -- --check",
+  "mise run check-static",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
   "mise run test",
   "mise run check-formal",
@@ -176,3 +191,11 @@ run = [
 [tasks.bench-infra]
 description = "Run L0-L3 infrastructure performance benchmark suite (release)"
 run = "cargo run --release -p peer-runtime --example infra_bench --locked"
+
+[tasks.check-kani]
+description = "Run Kani bounded symbolic proofs for codec, authority RBAC, and VFS path invariants"
+run = [
+  "cargo kani -p protocol-types",
+  "cargo kani -p replica-kernel",
+  "cargo kani -p space-vfs",
+]

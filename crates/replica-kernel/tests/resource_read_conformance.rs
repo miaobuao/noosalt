@@ -1,5 +1,6 @@
 // Finite public-API conformance for independent resource, member and source
 // evidence. This is neither a cryptographic proof nor full Rust refinement.
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::num::NonZeroUsize;

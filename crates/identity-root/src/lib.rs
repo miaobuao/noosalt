@@ -1,4 +1,8 @@
 //! Recovery material and purpose-limited root signatures, without daily control state.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 mod encrypted_card;
 mod recovery;

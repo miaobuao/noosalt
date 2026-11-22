@@ -16,9 +16,12 @@ use crate::{
 
 fn metadata_key(secret: &PhaseSecret, context: &FactContextV1) -> Zeroizing<[u8; 32]> {
     let mut key = Zeroizing::new([0; 32]);
-    Hkdf::<Sha256>::new(Some(b"resource-fact-metadata-v1"), secret.expose_secret())
+    if Hkdf::<Sha256>::new(Some(b"resource-fact-metadata-v1"), secret.expose_secret())
         .expand(&context.to_canonical_bytes(), &mut *key)
-        .expect("32 bytes fit the HKDF-SHA256 output bound");
+        .is_err()
+    {
+        unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+    }
     key
 }
 

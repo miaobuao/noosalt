@@ -72,16 +72,16 @@ impl Default for BindingsDoc {
     }
 }
 
-fn local_global_bindings_path() -> VfsPath {
-    VfsPath::parse("/etc/bindings.json").expect("valid constant path")
+fn local_global_bindings_path() -> Result<VfsPath, VfsError> {
+    VfsPath::parse("/etc/bindings.json")
 }
 
 fn local_space_bindings_path(space_hex: &str) -> Result<VfsPath, VfsError> {
     VfsPath::parse(&format!("/etc/spaces/{space_hex}/bindings.json"))
 }
 
-fn personal_global_bindings_path() -> VfsPath {
-    VfsPath::parse(PERSONAL_GLOBAL_BINDINGS_PATH).expect("valid constant path")
+fn personal_global_bindings_path() -> Result<VfsPath, VfsError> {
+    VfsPath::parse(PERSONAL_GLOBAL_BINDINGS_PATH)
 }
 
 fn personal_space_bindings_path(space_hex: &str) -> Result<VfsPath, VfsError> {
@@ -135,14 +135,14 @@ where
     match personal {
         Some(personal_space) => {
             let path = match scope {
-                BindingScope::Global => personal_global_bindings_path(),
+                BindingScope::Global => personal_global_bindings_path()?,
                 BindingScope::Space => personal_space_bindings_path(&space_hex)?,
             };
             read_personal_bindings_doc(runtime, personal_space, &path).await
         }
         None => {
             let path = match scope {
-                BindingScope::Global => local_global_bindings_path(),
+                BindingScope::Global => local_global_bindings_path()?,
                 BindingScope::Space => local_space_bindings_path(&space_hex)?,
             };
             read_local_doc(local_fs, &path).await
@@ -166,14 +166,14 @@ where
     match personal {
         Some(personal_space) => {
             let path = match scope {
-                BindingScope::Global => personal_global_bindings_path(),
+                BindingScope::Global => personal_global_bindings_path()?,
                 BindingScope::Space => personal_space_bindings_path(&space_hex)?,
             };
             write_personal_bindings_doc(runtime, personal_space, &path, doc).await
         }
         None => {
             let path = match scope {
-                BindingScope::Global => local_global_bindings_path(),
+                BindingScope::Global => local_global_bindings_path()?,
                 BindingScope::Space => local_space_bindings_path(&space_hex)?,
             };
             write_local_doc(local_fs, &path, doc).await

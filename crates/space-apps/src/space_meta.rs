@@ -675,7 +675,7 @@ pub async fn resolve_space_icon_data_url(
     backend: &dyn VfsBackend,
     cache: &SpaceIconCache,
 ) -> Option<String> {
-    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).expect("constant manifest path");
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).ok()?;
     let manifest_stat = match backend.stat(&manifest_path).await {
         Ok(st) => st,
         Err(VfsError::NotFound) => {
@@ -813,7 +813,7 @@ pub async fn set_space_icon(
     bytes: &[u8],
 ) -> Result<String, VfsError> {
     let (ext, data_url) = validate_and_encode_space_icon(file_name, bytes)?;
-    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).expect("constant manifest path");
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
     let target_rel = VfsPath::parse(&format!("{SPACE_ICONS_DIR}/logo.{ext}"))?;
 
     let mut manifest = match backend.read(&manifest_path).await {
@@ -827,13 +827,9 @@ pub async fn set_space_icon(
         .and_then(resolve_space_icon_path)
         .filter(|prev| *prev != target_rel && is_managed_icon_path(prev));
 
-    ensure_space_dir(backend, &VfsPath::parse("/share").expect("valid dir")).await?;
-    ensure_space_dir(
-        backend,
-        &VfsPath::parse(SPACE_ICONS_DIR).expect("valid dir"),
-    )
-    .await?;
-    ensure_space_dir(backend, &VfsPath::parse("/etc").expect("valid dir")).await?;
+    ensure_space_dir(backend, &VfsPath::parse("/share")?).await?;
+    ensure_space_dir(backend, &VfsPath::parse(SPACE_ICONS_DIR)?).await?;
+    ensure_space_dir(backend, &VfsPath::parse("/etc")?).await?;
 
     backend.write(&target_rel, bytes).await?;
 
@@ -861,7 +857,7 @@ pub async fn clear_space_icon(
     backend: &dyn VfsBackend,
     cache: &SpaceIconCache,
 ) -> Result<(), VfsError> {
-    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH).expect("constant manifest path");
+    let manifest_path = VfsPath::parse(SPACE_MANIFEST_PATH)?;
     let raw = match backend.read(&manifest_path).await {
         Ok(bytes) => bytes,
         Err(VfsError::NotFound) => {

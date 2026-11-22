@@ -1,5 +1,9 @@
 //! Purpose-separated cryptographic operations, without content interpretation,
 //! resource authorization, persistence or platform randomness implementations.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 mod ceremony;
 mod custody;

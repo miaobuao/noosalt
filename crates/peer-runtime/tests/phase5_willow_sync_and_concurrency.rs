@@ -492,7 +492,7 @@ async fn concurrent_leased_reads_and_off_lock_sealing_work_in_parallel() {
         domain,
         resource: ResourceId::from_bytes(rand_32(&mut entropy)),
     };
-    let big_payload: Vec<u8> = (0..(2 * 1024 * 1024))
+    let big_payload: Vec<u8> = (0_usize..(2 * 1024 * 1024))
         .map(|i| ((i * 31) & 0xff) as u8)
         .collect();
     let (v1, _, _) = node

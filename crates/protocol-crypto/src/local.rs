@@ -49,9 +49,12 @@ impl LocalStoreKey {
         store.encode(&mut info);
         info.bytes(purpose);
         let mut key = Zeroizing::new([0; 32]);
-        Hkdf::<Sha256>::new(Some(b"resource-local-store-v1"), self.expose_secret())
+        if Hkdf::<Sha256>::new(Some(b"resource-local-store-v1"), self.expose_secret())
             .expand(&info.into_bytes(), &mut *key)
-            .expect("32 bytes fit the HKDF-SHA256 output bound");
+            .is_err()
+        {
+            unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+        }
         key
     }
 

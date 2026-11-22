@@ -26,7 +26,8 @@ function fallbackGradient(appId: string, accent?: string | null): string {
   for (let i = 0; i < appId.length; i++) {
     h = (h * 31 + appId.charCodeAt(i)) >>> 0;
   }
-  const [from, to] = PALETTES[h % PALETTES.length];
+  const palette = PALETTES[h % PALETTES.length] ?? PALETTES[0] ?? ["#1d4ed8", "#1e3a8a"];
+  const [from, to] = palette;
   return `linear-gradient(145deg, ${from}, ${to})`;
 }
 

@@ -1,3 +1,6 @@
+import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { replaceOnce } from '../mutation.mjs';
 export { replaceOnce } from '../mutation.mjs';
 
 const lockViolation = /Invariant SingleLockHolder is violated\./;
@@ -56,3 +59,55 @@ export const modelMutations = [
     violation: livenessViolation,
   },
 ];
+
+const rustMutations = [
+  {
+    name: 'rust-allow-concurrent-lock-holders',
+    before: '        if !self.holders.is_empty() {\n            self.last_result = FencingOutcome::LockBusy as i64;\n            return Err(RepositoryError::Busy);\n        }',
+    after: '        let _ = &self.holders;',
+  },
+  {
+    name: 'rust-skip-epoch-increment-on-acquire',
+    before: '        self.holders.insert(tab);\n        self.writer_epoch += 1;',
+    after: '        self.holders.insert(tab);',
+  },
+  {
+    name: 'rust-allow-stale-epoch-write',
+    before: '        if used_epoch < self.writer_epoch || used_epoch < self.persisted_epoch || used_epoch == 0 {',
+    after: '        let _ = used_epoch;\n        if false {',
+  },
+  {
+    name: 'rust-allow-write-when-blocked',
+    before: 'pub fn check_usable(recovery_required: bool) -> Result<(), RepositoryError> {\n    if recovery_required {\n        return Err(RepositoryError::OutcomeUnknown);\n    }\n    Ok(())\n}',
+    after: 'pub fn check_usable(recovery_required: bool) -> Result<(), RepositoryError> {\n    let _ = recovery_required;\n    Ok(())\n}',
+  },
+  {
+    name: 'rust-recover-skips-revision-reconcile',
+    before: '        self.tabs[tab].phase = TabPhase::Idle;\n        self.tabs[tab].view_rev = self.persisted_rev;',
+    after: '        self.tabs[tab].phase = TabPhase::Idle;',
+  },
+];
+
+export function checkRustMutations(root, directory, replay) {
+  mkdirSync(directory);
+  for (const file of ['Cargo.toml', 'Cargo.lock']) {
+    copyFileSync(join(root, file), join(directory, file));
+  }
+  cpSync(join(root, 'crates'), join(directory, 'crates'), {
+    recursive: true,
+    dereference: true,
+    filter: (src) => !src.endsWith('/node_modules') && !src.includes('/node_modules/'),
+  });
+  mkdirSync(join(directory, 'verification'));
+  copyFileSync(join(root, 'verification/trace-replay.rs'), join(directory, 'verification/trace-replay.rs'));
+  const path = join(directory, 'crates/local-repository/src/wasm_fencing.rs');
+  const source = readFileSync(path, 'utf8');
+  replay('rust-snapshot-baseline', directory);
+  const detected = [];
+  for (const { name, before, after } of rustMutations) {
+    writeFileSync(path, replaceOnce(source, before, after));
+    replay(name, directory, true);
+    detected.push(name);
+  }
+  return detected;
+}

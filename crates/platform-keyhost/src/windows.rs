@@ -35,10 +35,13 @@ impl Drop for DpapiBuffer {
         if !self.ptr.is_null() {
             #[allow(unsafe_code)]
             // SAFETY: `self.ptr` and `self.len` come directly from a successful
-            // CryptProtectData or CryptUnprotectData output CRYPT_INTEGER_BLOB
-            // allocated by LocalAlloc.
+            // CryptProtectData or CryptUnprotectData output CRYPT_INTEGER_BLOB.
             unsafe {
                 std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+            }
+            #[allow(unsafe_code)]
+            // SAFETY: `self.ptr` was allocated by LocalAlloc and is freed once on Drop.
+            unsafe {
                 LocalFree(self.ptr.cast());
             }
         }

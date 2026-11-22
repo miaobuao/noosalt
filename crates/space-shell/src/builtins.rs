@@ -319,7 +319,7 @@ fn vfs_to_bash_err(err: VfsError) -> bashkit::Error {
 fn dst_space_apps_vfs_path(dst: &Path) -> Option<VfsPath> {
     let raw = dst.to_str()?;
     let vfs = VfsPath::parse(raw).ok()?;
-    let apps_root = VfsPath::parse("/space/apps").expect("valid constant path");
+    let apps_root = VfsPath::parse("/space/apps").ok()?;
     if let Some(rel) = vfs.strip_prefix(&apps_root)
         && !rel.is_root()
     {
@@ -383,7 +383,7 @@ async fn ensure_managers_only_dir(ns: &Arc<Namespace>, dir: &VfsPath) -> BashRes
 }
 
 async fn ensure_space_apps_ancestors(ns: &Arc<Namespace>, dst_vfs: &VfsPath) -> BashResult<()> {
-    let apps_root = VfsPath::parse("/space/apps").expect("valid constant path");
+    let apps_root = VfsPath::parse("/space/apps").map_err(vfs_to_bash_err)?;
     ensure_managers_only_dir(ns, &apps_root).await?;
     if let Some(parent) = dst_vfs.parent()
         && let Some(rel) = parent.strip_prefix(&apps_root)

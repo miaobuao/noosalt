@@ -1,3 +1,4 @@
+#![allow(clippy::large_futures, clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::{Future, poll_fn};

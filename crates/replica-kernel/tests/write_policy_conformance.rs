@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 

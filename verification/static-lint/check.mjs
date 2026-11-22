@@ -1,0 +1,787 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = fileURLToPath(new URL('../../', import.meta.url));
+
+/**
+ * Explicit workspace crate dependency allowlist enforcing the L0-L7 microkernel DAG.
+ * Every workspace crate must appear here, and normal/build dependencies may only
+ * point strictly downward to explicitly approved crates.
+ */
+export const WORKSPACE_LAYER_DAG = {
+  // L0: Pure value types, VFS path/trait kernel, embedded web asset container
+  'protocol-types': [],
+  'space-vfs': [],
+  'sys-apps': [],
+  // L1: Purpose-separated cryptography & generic transport framing
+  'protocol-crypto': ['protocol-types'],
+  'net-transport': ['protocol-types'],
+  // L2: Identity root, replica kernel, authenticated device sessions, CRDT documents
+  'identity-root': ['protocol-crypto', 'protocol-types'],
+  'replica-kernel': ['protocol-crypto', 'protocol-types'],
+  'device-session': ['net-transport', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
+  'crdt-doc': ['device-session', 'protocol-crypto', 'protocol-types'],
+  // L3: Durable repositories, product workflows, peer transport, platform keystore
+  'local-repository': ['protocol-types', 'replica-kernel'],
+  'peer-workflows': ['identity-root', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
+  'peer-transport': [
+    'device-session',
+    'net-transport',
+    'peer-workflows',
+    'protocol-crypto',
+    'protocol-types',
+    'replica-kernel',
+  ],
+  'platform-keyhost': ['identity-root', 'local-repository', 'protocol-crypto', 'protocol-types'],
+  // L4: Actor runtime, VFS storage adapters, sandboxed POSIX shell
+  'peer-runtime': [
+    'crdt-doc',
+    'device-session',
+    'identity-root',
+    'local-repository',
+    'peer-transport',
+    'peer-workflows',
+    'protocol-crypto',
+    'protocol-types',
+    'replica-kernel',
+  ],
+  'space-vfs-adapters': [
+    'crdt-doc',
+    'peer-runtime',
+    'peer-workflows',
+    'protocol-crypto',
+    'protocol-types',
+    'replica-kernel',
+    'space-vfs',
+  ],
+  'space-shell': ['crdt-doc', 'protocol-types', 'space-vfs'],
+  // L5: App process kernel & WASM shell entry
+  'space-apps': [
+    'crdt-doc',
+    'peer-runtime',
+    'protocol-types',
+    'replica-kernel',
+    'space-vfs',
+    'space-vfs-adapters',
+  ],
+  'space-shell-wasm': ['space-shell', 'space-vfs'],
+  // L6: Client orchestrator
+  'client-core': [
+    'crdt-doc',
+    'identity-root',
+    'local-repository',
+    'peer-runtime',
+    'peer-transport',
+    'peer-workflows',
+    'platform-keyhost',
+    'protocol-crypto',
+    'protocol-types',
+    'replica-kernel',
+    'space-apps',
+    'space-shell',
+    'space-vfs',
+    'space-vfs-adapters',
+    'sys-apps',
+  ],
+  // L7: Thin Flutter Rust Bridge
+  'gui-bridge': ['client-core', 'platform-keyhost'],
+};
+
+const PURE_DETERMINISTIC_CRATES = [
+  'protocol-types',
+  'protocol-crypto',
+  'identity-root',
+  'replica-kernel',
+  'device-session',
+  'crdt-doc',
+  'space-vfs',
+];
+
+const MIRRORED_LINTS_ALLOWLIST = new Set(['platform-keyhost', 'gui-bridge']);
+
+function walkFiles(dir, predicate, out = []) {
+  if (!existsSync(dir)) return out;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, predicate, out);
+    } else if (entry.isFile() && predicate(full)) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+/**
+ * Strip `//` and block comments as well as `#[cfg(test)]` /
+ * `#[cfg(any(..., test, ...))]` / `#[cfg(all(..., test, ...))]` items from Rust source,
+ * preserving line structure where practical.
+ */
+export function stripRustTestsAndComments(source) {
+  const n = source.length;
+  // First build a comment/string mask so brace & attribute scanning never trips on string literals or comments.
+  const chars = [...source];
+  const noComments = [];
+  let i = 0;
+  while (i < n) {
+    const ch = chars[i];
+    const next = chars[i + 1];
+    if (ch === '/' && next === '/') {
+      while (i < n && chars[i] !== '\n') {
+        noComments.push(' ');
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      noComments.push(' ', ' ');
+      i += 2;
+      let depth = 1;
+      while (i < n && depth > 0) {
+        if (chars[i] === '/' && chars[i + 1] === '*') {
+          depth += 1;
+          noComments.push(' ', ' ');
+          i += 2;
+        } else if (chars[i] === '*' && chars[i + 1] === '/') {
+          depth -= 1;
+          noComments.push(' ', ' ');
+          i += 2;
+        } else {
+          noComments.push(chars[i] === '\n' ? '\n' : ' ');
+          i += 1;
+        }
+      }
+      continue;
+    }
+    noComments.push(ch);
+    i += 1;
+  }
+
+  const text = noComments.join('');
+  // Scan for #[cfg(...)] attributes that gate on `test` and skip the attributed item.
+  const out = [];
+  let idx = 0;
+  while (idx < text.length) {
+    if (text[idx] === '#' && text.slice(idx).match(/^#\s*\[\s*cfg\s*\(/)) {
+      const attrEnd = findBalancedParen(text, idx);
+      if (attrEnd !== -1) {
+        const attrBody = text.slice(idx, attrEnd + 1);
+        if (isTestCfgAttr(attrBody)) {
+          const itemEnd = skipRustAttributedItem(text, attrEnd + 1);
+          for (let k = idx; k < itemEnd; k += 1) {
+            out.push(text[k] === '\n' ? '\n' : ' ');
+          }
+          idx = itemEnd;
+          continue;
+        }
+      }
+    }
+    out.push(text[idx]);
+    idx += 1;
+  }
+  return out.join('');
+}
+
+function isTestCfgAttr(attrText) {
+  return /\btest\b/.test(attrText);
+}
+
+function findBalancedParen(text, startIdx) {
+  let depth = 0;
+  let inAttr = false;
+  for (let i = startIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === '[') {
+      depth += 1;
+      inAttr = true;
+    } else if (ch === ']') {
+      depth -= 1;
+      if (inAttr && depth === 0) return i;
+    } else if (ch === '"') {
+      i = skipQuoted(text, i, '"');
+    }
+  }
+  return -1;
+}
+
+function skipQuoted(text, startIdx, quote) {
+  let i = startIdx + 1;
+  while (i < text.length) {
+    if (text[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (text[i] === quote) return i;
+    i += 1;
+  }
+  return text.length - 1;
+}
+
+function skipRawString(text, startIdx) {
+  // Assumes text[startIdx] is 'r' or 'b' followed by r#*
+  let i = startIdx;
+  if (text[i] === 'b') i += 1;
+  if (text[i] !== 'r') return startIdx;
+  i += 1;
+  let hashes = 0;
+  while (text[i] === '#') {
+    hashes += 1;
+    i += 1;
+  }
+  if (text[i] !== '"') return startIdx;
+  i += 1;
+  while (i < text.length) {
+    if (text[i] === '"') {
+      let ok = true;
+      for (let h = 0; h < hashes; h += 1) {
+        if (text[i + 1 + h] !== '#') {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return i + hashes;
+    }
+    i += 1;
+  }
+  return text.length - 1;
+}
+
+function skipRustAttributedItem(text, startIdx) {
+  let i = startIdx;
+  const n = text.length;
+  // Skip subsequent attributes like #[allow(...)] and whitespace
+  while (i < n) {
+    while (i < n && /\s/.test(text[i])) i += 1;
+    if (text[i] === '#' && text[i + 1] !== '!') {
+      const end = findBalancedParen(text, i);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+    break;
+  }
+  let braceDepth = 0;
+  let seenBrace = false;
+  while (i < n) {
+    const ch = text[i];
+    if (ch === '"' || (ch === 'b' && text[i + 1] === '"')) {
+      i = skipQuoted(text, ch === 'b' ? i + 1 : i, '"') + 1;
+      continue;
+    }
+    if ((ch === 'r' || (ch === 'b' && text[i + 1] === 'r')) && /^b?r#*"/.test(text.slice(i, i + 16))) {
+      i = skipRawString(text, i) + 1;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth += 1;
+      seenBrace = true;
+    } else if (ch === '}') {
+      braceDepth -= 1;
+      if (seenBrace && braceDepth === 0) {
+        return i + 1;
+      }
+    } else if (ch === ';' && !seenBrace) {
+      return i + 1;
+    }
+    i += 1;
+  }
+  return n;
+}
+
+export function checkWorkspaceDag(packages) {
+  const errors = [];
+  const wsNames = new Set(packages.map((p) => p.name));
+  for (const pkg of packages) {
+    const allowed = WORKSPACE_LAYER_DAG[pkg.name];
+    if (!allowed) {
+      errors.push(`Unregistered workspace crate in LAYER_DAG: ${pkg.name}`);
+      continue;
+    }
+    const allowedSet = new Set(allowed);
+    for (const dep of pkg.dependencies) {
+      if (!wsNames.has(dep.name)) continue;
+      if (dep.kind === 'dev') continue;
+      if (!allowedSet.has(dep.name)) {
+        errors.push(`Disallowed layer dependency: ${pkg.name} -> ${dep.name}`);
+      }
+    }
+  }
+  for (const expected of Object.keys(WORKSPACE_LAYER_DAG)) {
+    if (!wsNames.has(expected)) {
+      errors.push(`LAYER_DAG references missing workspace crate: ${expected}`);
+    }
+  }
+  return errors;
+}
+
+function parseTomlSection(text, sectionHeader) {
+  const escaped = sectionHeader.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`^\\[${escaped}\\]\\s*$`, 'm');
+  const m = re.exec(text);
+  if (!m) return '';
+  const rest = text.slice(m.index + m[0].length);
+  const nextSec = /^\[/m.exec(rest);
+  return nextSec ? rest.slice(0, nextSec.index) : rest;
+}
+
+export function checkCrateLintParity(rootTomlText, memberManifests) {
+  const errors = [];
+  const wsClippy = parseTomlSection(rootTomlText, 'workspace.lints.clippy');
+  const requiredClippyRules = [...wsClippy.matchAll(/^([a-z0-9_]+)\s*=\s*"deny"/gm)].map((m) => m[1]);
+  if (requiredClippyRules.length < 10) {
+    errors.push(`Expected >= 10 denied clippy rules in Cargo.toml, found ${requiredClippyRules.length}`);
+  }
+
+  for (const { name, text } of [{ name: '<workspace-root>', text: rootTomlText }, ...memberManifests]) {
+    // Reject non-path wildcard dependencies in any dependency table.
+    let currentSection = '';
+    for (const line of text.split('\n')) {
+      const trimmed = line.trim();
+      const secMatch = trimmed.match(/^\[(.+)\]$/);
+      if (secMatch) {
+        currentSection = secMatch[1];
+        continue;
+      }
+      if (!currentSection.endsWith('dependencies')) continue;
+      if (trimmed.startsWith('#')) continue;
+      if (/^[^#\s=]+\s*=\s*"\*"/.test(trimmed) || (/version\s*=\s*"\*"/.test(trimmed) && !/path\s*=/.test(trimmed))) {
+        errors.push(`${name}: wildcard dependency is forbidden (${trimmed})`);
+      }
+    }
+
+    if (name === '<workspace-root>') continue;
+    const lintsSec = parseTomlSection(text, 'lints');
+    if (/\bworkspace\s*=\s*true\b/.test(lintsSec)) continue;
+    if (!MIRRORED_LINTS_ALLOWLIST.has(name)) {
+      errors.push(`${name}: Cargo.toml must set [lints] workspace = true`);
+      continue;
+    }
+    const rustSec = parseTomlSection(text, 'lints.rust');
+    const clippySec = parseTomlSection(text, 'lints.clippy');
+    if (!/unused_must_use\s*=\s*"(forbid|deny)"/.test(rustSec)) {
+      errors.push(`${name}: mirrored [lints.rust] must forbid or deny unused_must_use`);
+    }
+    if (!/check-cfg\s*=\s*\[.*cfg\(kani\)/.test(rustSec)) {
+      errors.push(`${name}: mirrored [lints.rust] unexpected_cfgs must declare cfg(kani)`);
+    }
+    for (const rule of requiredClippyRules) {
+      if (!new RegExp(`^${rule}\\s*=\\s*"deny"`, 'm').test(clippySec)) {
+        errors.push(`${name}: mirrored [lints.clippy] missing ${rule} = "deny"`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function checkRustPurity(rustFiles) {
+  const errors = [];
+  for (const { crateName, relPath, text } of rustFiles) {
+    const isPure = PURE_DETERMINISTIC_CRATES.includes(crateName);
+    const isWorkflows = crateName === 'peer-workflows';
+    if (!isPure && !isWorkflows) continue;
+
+    const clean = stripRustTestsAndComments(text);
+    const allowStdFs = relPath === 'crates/peer-workflows/src/product/domains.rs';
+
+    if (!allowStdFs && /\bstd::fs\b/.test(clean)) {
+      errors.push(`${relPath}: non-test std::fs usage is forbidden in ${crateName}`);
+    }
+    if (/\b(?:std::collections::)?Hash(?:Map|Set)\b/.test(clean)) {
+      errors.push(`${relPath}: non-deterministic HashMap/HashSet is forbidden in ${crateName} (use BTreeMap/BTreeSet)`);
+    }
+    if (/\b(?:std::time::)?SystemTime::now\b/.test(clean) || /\b(?:std::time::)?Instant::now\b/.test(clean)) {
+      errors.push(`${relPath}: wall/monotonic clock read (SystemTime::now / Instant::now) is forbidden in ${crateName}`);
+    }
+  }
+  return errors;
+}
+
+export function checkSchemaVersion(manifests, rustFiles) {
+  const errors = [];
+  for (const { relPath, text } of manifests) {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      errors.push(`${relPath}: invalid JSON (${err.message})`);
+      continue;
+    }
+    if (parsed.schema_version !== 1) {
+      errors.push(`${relPath}: manifest schema_version must be 1, got ${JSON.stringify(parsed.schema_version)}`);
+    }
+  }
+  for (const { relPath, text } of rustFiles) {
+    const clean = stripRustTestsAndComments(text);
+    for (const m of clean.matchAll(/\bschema_version\s*(?::(?!=)|=)\s*([0-9][0-9_]*)\b/g)) {
+      const value = Number(m[1].replaceAll('_', ''));
+      if (value !== 1) {
+        errors.push(`${relPath}: non-test schema_version literal must be 1, got ${m[1]}`);
+      }
+    }
+  }
+  return errors;
+}
+
+function extractArbPlaceholders(template) {
+  const names = new Set();
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < template.length; i += 1) {
+    const ch = template[i];
+    if (ch === '{') {
+      if (depth === 0) start = i + 1;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const inner = template.slice(start, i);
+          const head = inner.split(',')[0].trim();
+          if (head) names.add(head);
+          start = -1;
+        }
+      }
+    }
+  }
+  return [...names].sort();
+}
+
+function extractTsLocaleKeys(text) {
+  // Strip comments and look inside top-level exported `... = { ... };` object literal.
+  const stripped = text
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*\/\/.*$/gm, '');
+  const eqBrace = stripped.search(/=\s*\{/);
+  if (eqBrace === -1) return null;
+  const openIdx = stripped.indexOf('{', eqBrace);
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inTemplate = false;
+  let templateExprDepth = 0;
+  const keys = [];
+  let token = '';
+  let i = openIdx;
+  while (i < stripped.length) {
+    const ch = stripped[i];
+    const next = stripped[i + 1];
+    if (inSingle || inDouble) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if ((inSingle && ch === "'") || (inDouble && ch === '"')) {
+        inSingle = false;
+        inDouble = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (inTemplate) {
+      if (ch === '\\') {
+        i += 2;
+        continue;
+      }
+      if (ch === '$' && next === '{') {
+        templateExprDepth += 1;
+        i += 2;
+        continue;
+      }
+      if (ch === '}' && templateExprDepth > 0) {
+        templateExprDepth -= 1;
+        i += 1;
+        continue;
+      }
+      if (ch === '`' && templateExprDepth === 0) {
+        inTemplate = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '`') {
+      inTemplate = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '{' || ch === '(' || ch === '[') {
+      if (depth === 1 && ch === '[' && token === '') {
+        const closeBracket = stripped.indexOf(']', i);
+        if (closeBracket !== -1) {
+          const bracketKey = stripped.slice(i, closeBracket + 1).replace(/\s+/g, '');
+          const after = stripped.slice(closeBracket + 1).trimStart();
+          if (after.startsWith(':')) keys.push(bracketKey);
+        }
+      }
+      depth += 1;
+      token = '';
+      i += 1;
+      continue;
+    }
+    if (ch === '}' || ch === ')' || ch === ']') {
+      depth -= 1;
+      token = '';
+      if (depth === 0 && ch === '}') break;
+      i += 1;
+      continue;
+    }
+    if (depth === 1) {
+      if (/[A-Za-z0-9_$]/.test(ch)) {
+        token += ch;
+      } else if (ch === ':' && token.length > 0) {
+        keys.push(token);
+        token = '';
+      } else if (!/\s/.test(ch)) {
+        token = '';
+      }
+    }
+    i += 1;
+  }
+  return keys;
+}
+
+export function checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }) {
+  const errors = [];
+  const enArb = JSON.parse(enArbText);
+  const zhArb = JSON.parse(zhArbText);
+  const enKeys = Object.keys(enArb).filter((k) => !k.startsWith('@')).sort();
+  const zhKeys = Object.keys(zhArb).filter((k) => !k.startsWith('@')).sort();
+  const enSet = new Set(enKeys);
+  const zhSet = new Set(zhKeys);
+
+  for (const k of enKeys) {
+    if (!zhSet.has(k)) errors.push(`app_zh.arb missing key '${k}' present in app_en.arb`);
+  }
+  for (const k of zhKeys) {
+    if (!enSet.has(k)) errors.push(`app_en.arb missing key '${k}' present in app_zh.arb`);
+  }
+  for (const k of enKeys) {
+    if (!zhSet.has(k)) continue;
+    const enPh = extractArbPlaceholders(String(enArb[k]));
+    const zhPh = extractArbPlaceholders(String(zhArb[k]));
+    if (JSON.stringify(enPh) !== JSON.stringify(zhPh)) {
+      errors.push(`ARB placeholder mismatch for '${k}': en=${JSON.stringify(enPh)} zh=${JSON.stringify(zhPh)}`);
+    }
+  }
+
+  for (const { appId, enText, zhText } of appLocales) {
+    if (!enText || !zhText) {
+      errors.push(`sys-apps/${appId}: missing en.ts or zh.ts locale file`);
+      continue;
+    }
+    const ek = extractTsLocaleKeys(enText);
+    const zk = extractTsLocaleKeys(zhText);
+    if (!ek || !zk) {
+      errors.push(`sys-apps/${appId}: failed to parse top-level keys in locales/{en,zh}.ts`);
+      continue;
+    }
+    const es = new Set(ek);
+    const zs = new Set(zk);
+    for (const k of ek) {
+      if (!zs.has(k)) errors.push(`sys-apps/${appId}/src/locales/zh.ts missing key '${k}'`);
+    }
+    for (const k of zk) {
+      if (!es.has(k)) errors.push(`sys-apps/${appId}/src/locales/en.ts missing key '${k}'`);
+    }
+  }
+
+  for (const { relPath, text } of dartFiles) {
+    // Match Text('...') or Text("...") while allowing pure l10n wrappers like '${l10n.foo} ($bar)'
+    const re = /\bText\(\s*(?:const\s+)?(['"])((?:\\.|(?!\1)[^\\])*)\1/g;
+    for (const m of text.matchAll(re)) {
+      const lit = m[2];
+      const withoutInterpolations = lit.replace(/\$\{[^}]*\}/g, '').replace(/\$[A-Za-z_][A-Za-z0-9_]*/g, '');
+      const hasProseOutsideInterp = /[A-Za-z\u4e00-\u9fff]{2,}/.test(withoutInterpolations);
+      const usesL10n = /\$\{?l10n\./.test(lit);
+      if (hasProseOutsideInterp || (!usesL10n && /[A-Za-z\u4e00-\u9fff]/.test(lit))) {
+        const line = text.slice(0, m.index).split('\n').length;
+        errors.push(`${relPath}:${line}: hardcoded Text literal found; move string to ARB l10n`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function checkWebSandbox(dartSurfaceText, childHostText) {
+  const errors = [];
+  if (!dartSurfaceText.includes("'allow-scripts'") && !dartSurfaceText.includes('"allow-scripts"')) {
+    errors.push('app_web_surface_web.dart must configure sandbox "allow-scripts"');
+  }
+  if (dartSurfaceText.includes('allow-same-origin')) {
+    errors.push('app_web_surface_web.dart must NEVER enable allow-same-origin');
+  }
+  // Ensure childHost.ts only uses allow-same-origin inside the loop-origin launchUrl branch
+  // and keeps opaque origin (`allow-scripts` without `allow-same-origin`) for srcdoc/fallback.
+  const srcdocIdx = childHostText.indexOf('iframe.srcdoc');
+  if (srcdocIdx === -1) {
+    errors.push('childHost.ts missing iframe.srcdoc sandbox branch');
+  } else {
+    const afterSrcdoc = childHostText.slice(Math.max(0, srcdocIdx - 120), srcdocIdx + 200);
+    if (afterSrcdoc.includes('allow-same-origin')) {
+      errors.push('childHost.ts must NEVER set allow-same-origin on srcdoc iframe');
+    }
+    if (!afterSrcdoc.includes('allow-scripts')) {
+      errors.push('childHost.ts must set allow-scripts on srcdoc iframe');
+    }
+  }
+  return errors;
+}
+
+function snakeToCamel(snake) {
+  return snake.replace(/_([a-z0-9])/g, (_, ch) => ch.toUpperCase());
+}
+
+export function checkGeneratedDrift({ rustApiTexts, frbGeneratedRustText, frbDartApiTexts, distDirExists, appIds, distAppIds }) {
+  const errors = [];
+  const fnNames = [];
+  for (const text of rustApiTexts) {
+    const clean = stripRustTestsAndComments(text);
+    for (const m of clean.matchAll(/pub\s+(?:async\s+)?fn\s+([a-z0-9_]+)\s*\(/g)) {
+      fnNames.push(m[1]);
+    }
+  }
+  const combinedDart = frbDartApiTexts.join('\n');
+  for (const snake of fnNames) {
+    if (!frbGeneratedRustText.includes(snake)) {
+      errors.push(`FRB drift: Rust fn '${snake}' missing from crates/gui-bridge/src/frb_generated.rs (run mise run frb-gen)`);
+    }
+    const camel = snakeToCamel(snake);
+    if (!combinedDart.includes(camel)) {
+      errors.push(`FRB drift: Dart fn '${camel}' (from '${snake}') missing from apps/gui/lib/src/rust/ (run mise run frb-gen)`);
+    }
+  }
+  if (distDirExists) {
+    const distSet = new Set(distAppIds);
+    for (const id of appIds) {
+      if (!distSet.has(id)) {
+        errors.push(`sys-apps dist drift: missing built bundle crates/sys-apps/dist/${id}/ (run mise run build-sys-apps)`);
+      }
+    }
+  }
+  return errors;
+}
+
+export function runAllStaticLintChecks(repoRoot = root) {
+  const metadataJson = execFileSync('cargo', ['metadata', '--format-version=1', '--no-deps'], {
+    cwd: repoRoot,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const metadata = JSON.parse(metadataJson);
+  const wsIdSet = new Set(metadata.workspace_members);
+  const wsPackages = metadata.packages.filter((p) => wsIdSet.has(p.id));
+
+  const rootTomlText = readFileSync(join(repoRoot, 'Cargo.toml'), 'utf8');
+  const memberManifests = wsPackages.map((p) => ({
+    name: p.name,
+    text: readFileSync(p.manifest_path, 'utf8'),
+  }));
+
+  const rustFiles = [];
+  for (const pkg of wsPackages) {
+    const srcDir = join(pkg.manifest_path.replace(/\/Cargo\.toml$/, ''), 'src');
+    for (const file of walkFiles(srcDir, (f) => f.endsWith('.rs'))) {
+      rustFiles.push({
+        crateName: pkg.name,
+        relPath: relative(repoRoot, file).replaceAll('\\', '/'),
+        text: readFileSync(file, 'utf8'),
+      });
+    }
+  }
+
+  const appsRoot = join(repoRoot, 'crates/sys-apps/frontend/apps');
+  const appDirs = readdirSync(appsRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name);
+  const manifests = appDirs.map((id) => {
+    const full = join(appsRoot, id, 'manifest.json');
+    return {
+      id,
+      relPath: relative(repoRoot, full).replaceAll('\\', '/'),
+      text: readFileSync(full, 'utf8'),
+    };
+  });
+
+  const enArbText = readFileSync(join(repoRoot, 'apps/gui/lib/l10n/app_en.arb'), 'utf8');
+  const zhArbText = readFileSync(join(repoRoot, 'apps/gui/lib/l10n/app_zh.arb'), 'utf8');
+  const appLocales = appDirs.map((appId) => {
+    const enPath = join(appsRoot, appId, 'src/locales/en.ts');
+    const zhPath = join(appsRoot, appId, 'src/locales/zh.ts');
+    return {
+      appId,
+      enText: existsSync(enPath) ? readFileSync(enPath, 'utf8') : null,
+      zhText: existsSync(zhPath) ? readFileSync(zhPath, 'utf8') : null,
+    };
+  });
+
+  const dartFiles = walkFiles(join(repoRoot, 'apps/gui/lib'), (f) => {
+    if (!f.endsWith('.dart')) return false;
+    const rel = relative(repoRoot, f).replaceAll('\\', '/');
+    return !rel.startsWith('apps/gui/lib/l10n/') && !rel.startsWith('apps/gui/lib/src/rust/');
+  }).map((f) => ({
+    relPath: relative(repoRoot, f).replaceAll('\\', '/'),
+    text: readFileSync(f, 'utf8'),
+  }));
+
+  const dartSurfaceText = readFileSync(join(repoRoot, 'apps/gui/lib/src/ui/screens/app_web_surface_web.dart'), 'utf8');
+  const childHostText = readFileSync(join(appsRoot, 'com.noosalt.desktop/src/rpc/childHost.ts'), 'utf8');
+
+  const rustApiTexts = walkFiles(join(repoRoot, 'crates/gui-bridge/src/api'), (f) => f.endsWith('.rs'))
+    .map((f) => readFileSync(f, 'utf8'));
+  const frbGeneratedRustText = readFileSync(join(repoRoot, 'crates/gui-bridge/src/frb_generated.rs'), 'utf8');
+  const frbDartApiTexts = walkFiles(join(repoRoot, 'apps/gui/lib/src/rust'), (f) => f.endsWith('.dart'))
+    .map((f) => readFileSync(f, 'utf8'));
+  const distRoot = join(repoRoot, 'crates/sys-apps/dist/apps');
+  const distDirExists = existsSync(distRoot);
+  const distAppIds = distDirExists
+    ? readdirSync(distRoot, { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name)
+    : [];
+
+  const allErrors = [
+    ...checkWorkspaceDag(wsPackages),
+    ...checkCrateLintParity(rootTomlText, memberManifests),
+    ...checkRustPurity(rustFiles),
+    ...checkSchemaVersion(manifests, rustFiles),
+    ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),
+    ...checkWebSandbox(dartSurfaceText, childHostText),
+    ...checkGeneratedDrift({
+      rustApiTexts,
+      frbGeneratedRustText,
+      frbDartApiTexts,
+      distDirExists,
+      appIds: manifests.map((m) => m.id),
+      distAppIds,
+    }),
+  ];
+
+  return {
+    crateCount: wsPackages.length,
+    rustFileCount: rustFiles.length,
+    manifestCount: manifests.length,
+    dartFileCount: dartFiles.length,
+    errors: allErrors,
+  };
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const result = runAllStaticLintChecks(root);
+  if (result.errors.length > 0) {
+    for (const err of result.errors) {
+      console.error(`STATIC-LINT ERROR: ${err}`);
+    }
+    assert.fail(`Static architecture/domain lint failed with ${result.errors.length} error(s).`);
+  }
+  console.log(
+    `static-lint: ok (${result.crateCount} crates, ${result.rustFileCount} Rust files, ${result.manifestCount} app manifests, ${result.dartFileCount} Dart files).`,
+  );
+}

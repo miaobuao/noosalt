@@ -38,7 +38,7 @@ export class NoosaltError extends Error {
     this.code = code;
   }
 
-  static [Symbol.hasInstance](instance: unknown): boolean {
+  static override [Symbol.hasInstance](instance: unknown): boolean {
     return (
       typeof instance === "object" &&
       instance !== null &&

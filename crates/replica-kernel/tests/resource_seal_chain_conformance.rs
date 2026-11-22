@@ -1,5 +1,6 @@
 // Edge-covering public-API replay of a finite, read-only validation path. This
 // is not an exhaustive Rust refinement proof or a proof of the commitment hash.
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeSet;

@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #[path = "model/authority.rs"]
 mod authority;
 #[path = "model/capabilities.rs"]

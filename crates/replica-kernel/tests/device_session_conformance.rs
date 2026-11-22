@@ -1,5 +1,6 @@
 // Finite public-API conformance, not a transport/cryptographic proof or a
 // complete refinement of arbitrary Rust executions.
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::Cell;

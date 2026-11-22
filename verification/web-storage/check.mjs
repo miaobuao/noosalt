@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { checkCoverage, encodeTraces, parseGraph, replayTraces } from './graph.mjs';
-import { modelMutations, replaceOnce } from './mutations.mjs';
+import { checkRustMutations, modelMutations, replaceOnce } from './mutations.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const inputs = join(root, 'verification/web-storage');
@@ -59,6 +59,7 @@ function main() {
     args.every((arg) => ['--mutations', '--tla-only', '--model-only'].includes(arg)),
     'unknown verification option',
   );
+  const modelOnly = args.includes('--model-only') || args.includes('--tla-only');
   run('graph-parser', process.execPath, [
     '--test',
     join(root, 'verification/mutation.test.mjs'),
@@ -66,6 +67,7 @@ function main() {
   ]);
   const tools = run('tlaplus-location', 'mise', ['where', 'http:tlaplus'], { captureStdout: true });
   const jar = join(tools.stdout.trim(), 'tla2tools.jar');
+  const miseEnv = JSON.parse(run('mise-env', 'mise', ['env', '--json'], { captureStdout: true }).stdout);
   const source = readFileSync(join(inputs, 'WebStorage.tla'), 'utf8');
   const config = readFileSync(join(inputs, 'WebStorage.cfg'), 'utf8');
 
@@ -99,9 +101,41 @@ function main() {
     transitions,
     coverage,
     detectedModelMutations: [],
+    detectedRustMutations: [],
   };
   writeFileSync(join(artifacts, 'coverage.json'), `${JSON.stringify(report, null, 2)}\n`);
   console.log(`WebStorage: TLC checked ${report.states} states and ${report.edges} transitions; ${report.traces} edge-covering traces (${transitions} replay steps).`);
+
+  function replay(name, cwd = root, failure = false) {
+    const result = run(name, 'cargo', [
+      'test', '-p', 'local-repository', '--locked', '--test', 'web_storage_conformance',
+      'formal::replays_tlc_web_storage_graph', '--', '--exact', '--ignored', '--nocapture',
+    ], {
+      cwd,
+      failure,
+      env: {
+        ...miseEnv,
+        NOOSALT_WEB_STORAGE_TRACES: path,
+        CARGO_TARGET_DIR: cwd === root ? targetRoot : join(cwd, 'target'),
+      },
+    });
+    if (failure) {
+      assert.notEqual(result.status, 0, `${name} survived conformance checking`);
+      assert.match(result.output, /TLC conformance mismatch at trace line \d+/, `${name} must fail on a projection assertion, not a build/tool error`);
+      assert.match(result.output, /test result: FAILED\. 0 passed; 1 failed;/);
+      console.log(`Detected ${name}.`);
+    } else {
+      assert.match(result.output, /test result: ok\. 1 passed; 0 failed; 0 ignored;/);
+      assert(
+        result.output.includes(`Replayed ${traces.length} TLC traces and ${transitions} web-storage transitions`),
+        'Rust did not replay the complete web-storage trace artifact',
+      );
+    }
+  }
+
+  if (!modelOnly) {
+    replay('rust-conformance');
+  }
 
   if (args.includes('--mutations')) {
     for (const { name, before, after, violation } of modelMutations) {
@@ -112,11 +146,16 @@ function main() {
       report.detectedModelMutations.push(name);
       console.log(`Detected ${name}.`);
     }
+    if (!modelOnly) {
+      report.detectedRustMutations = checkRustMutations(root, join(artifacts, 'rust-snapshot'), replay);
+    }
     writeFileSync(join(artifacts, 'coverage.json'), `${JSON.stringify(report, null, 2)}\n`);
-    console.log(`WebStorage mutations: detected ${report.detectedModelMutations.length}/${modelMutations.length} (100%).`);
+    console.log(
+      `WebStorage mutations: detected ${report.detectedModelMutations.length}/${modelMutations.length} model and ${report.detectedRustMutations.length} Rust (100%).`,
+    );
   }
 
-  console.log('Web-storage TLA+ safety, bounded progress and trace coverage passed.');
+  console.log('Web-storage TLA+ safety, bounded progress and Rust trace conformance passed.');
 }
 
 try {

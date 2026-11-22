@@ -1,3 +1,4 @@
+#![allow(clippy::large_futures)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use peer_transport::{ALPN, TransportError};

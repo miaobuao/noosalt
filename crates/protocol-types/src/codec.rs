@@ -148,9 +148,9 @@ impl Encoder {
 
     pub fn integer(&mut self, value: i64) {
         if value >= 0 {
-            self.unsigned(value as u64);
+            self.unsigned(value.unsigned_abs());
         } else {
-            self.head(1, (-1 - value) as u64);
+            self.head(1, value.unsigned_abs() - 1);
         }
     }
 

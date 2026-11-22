@@ -136,7 +136,7 @@ impl RecoveryCard {
             .iter()
             .map(|word| word.len())
             .max()
-            .unwrap();
+            .unwrap_or(0);
         let words = "a".repeat(24 * longest + 23);
         encode(
             OperationId::from_bytes([0; 32]),

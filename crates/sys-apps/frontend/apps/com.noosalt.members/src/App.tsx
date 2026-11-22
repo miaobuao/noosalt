@@ -82,8 +82,9 @@ export function App() {
 
   createEffect(() => {
     const roles = allowedRoles();
-    if (roles.length > 0 && !roles.includes(selectedRole())) {
-      setSelectedRole(roles.includes("Editor") ? "Editor" : roles[0]);
+    const fallback = roles[0];
+    if (fallback !== undefined && !roles.includes(selectedRole())) {
+      setSelectedRole(roles.includes("Editor") ? "Editor" : fallback);
     }
   });
 
@@ -428,12 +429,12 @@ export function App() {
                           </span>
                           <Show when={g.audienceKind === "open"}>
                             <span>
-                              {g.maxUses != null
+                              {g.maxUses !== null && g.maxUses !== undefined
                                 ? dict().usesSummary(g.uses, g.maxUses)
                                 : dict().usesUnlimited(g.uses)}
                             </span>
                           </Show>
-                          <Show when={g.expiresAtUnixSecs != null}>
+                          <Show when={g.expiresAtUnixSecs !== null && g.expiresAtUnixSecs !== undefined}>
                             <span>
                               {dict().expiryAt(
                                 formatExpiryTimestamp(Number(g.expiresAtUnixSecs)),

@@ -148,6 +148,7 @@ export function Taskbar(props: TaskbarProps) {
     const isActiveApp = props.activeWindow?.appId === app.appId;
     if (winCount === 1) {
       const onlyWin = appWins[0];
+      if (!onlyWin) return;
       if (!isActiveApp || onlyWin.minimized()) {
         closeStack();
         props.onFocusWindow(onlyWin.pid);

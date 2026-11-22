@@ -81,7 +81,7 @@ export function App() {
     );
     if (matching.length === 0) return false;
     matching.sort((a, b) => b.mountPoint.length - a.mountPoint.length);
-    return !!matching[0].writable;
+    return Boolean(matching[0]?.writable);
   });
 
   const sortedEntries = createMemo(() => {
@@ -369,9 +369,12 @@ export function App() {
       );
       if (spaceMounts.length > 0) {
         spaceMounts.sort((a, b) => a.mountPoint.length - b.mountPoint.length);
-        const root = spaceMounts[0].mountPoint;
-        setSpaceRoot(root);
-        setCwd(root);
+        const firstMount = spaceMounts[0];
+        if (firstMount) {
+          const root = firstMount.mountPoint;
+          setSpaceRoot(root);
+          setCwd(root);
+        }
       }
       if (!mq.matches) {
         const prefs = await loadFilesPrefs();

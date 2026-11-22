@@ -91,7 +91,8 @@ impl DomainIndexKey {
         hasher.update(b"resource-fastcdc-v2020-seed-v1");
         hasher.update(self.domain.as_bytes());
         let digest = hasher.finalize();
-        u64::from_be_bytes(digest.as_bytes()[..8].try_into().unwrap())
+        let &[b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest.as_bytes();
+        u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
     }
 
     pub fn verify(&self, plaintext: &[u8], expected: ChunkFingerprint) -> bool {

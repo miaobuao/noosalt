@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 //! Standalone lazy-loaded WebAssembly module exposing `space-shell`
 //! (`bashkit` interpreter + interactive `vt100` PTY) over a JS 9P bridge without
 //! adding any bundle weight to the main `gui-bridge` WebAssembly binary.
@@ -25,6 +30,14 @@ mod wasm {
         output: String,
         output_truncated: bool,
         exit_code: i32,
+    }
+
+    fn js_nonnegative_u64(raw: f64) -> u64 {
+        if raw.is_finite() && raw >= 0.0 {
+            u64::try_from(raw as i64).unwrap_or(u64::MAX)
+        } else {
+            0
+        }
     }
 
     fn method(obj: &js_sys::Object, name: &str) -> Option<js_sys::Function> {
@@ -148,10 +161,12 @@ mod wasm {
                     .ok()
                     .and_then(|v| v.as_string())
                     .unwrap_or_else(|| "File".to_owned());
-                let size = js_sys::Reflect::get(&val, &JsValue::from_str("size"))
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(0.0) as u64;
+                let size = js_nonnegative_u64(
+                    js_sys::Reflect::get(&val, &JsValue::from_str("size"))
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.0),
+                );
                 let readonly = js_sys::Reflect::get(&val, &JsValue::from_str("readonly"))
                     .ok()
                     .and_then(|v| v.as_bool())
@@ -195,10 +210,12 @@ mod wasm {
                         .ok()
                         .and_then(|v| v.as_string())
                         .unwrap_or_else(|| "File".to_owned());
-                    let size = js_sys::Reflect::get(&item, &JsValue::from_str("size"))
-                        .ok()
-                        .and_then(|v| v.as_f64())
-                        .unwrap_or(0.0) as u64;
+                    let size = js_nonnegative_u64(
+                        js_sys::Reflect::get(&item, &JsValue::from_str("size"))
+                            .ok()
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0),
+                    );
                     let readonly = js_sys::Reflect::get(&item, &JsValue::from_str("readonly"))
                         .ok()
                         .and_then(|v| v.as_bool())
@@ -387,12 +404,10 @@ mod wasm {
                     slot: Rc::clone(&slot),
                     inner: Some(taken),
                 };
-                let out = guard
-                    .inner
-                    .as_mut()
-                    .expect("shell present in guard")
-                    .execute(parsed_cwd.as_ref(), &command)
-                    .await;
+                let Some(sh) = guard.inner.as_mut() else {
+                    return Err(JsValue::from(JsError::new("shell session unavailable")));
+                };
+                let out = sh.execute(parsed_cwd.as_ref(), &command).await;
                 drop(guard);
                 let obj = js_sys::Object::new();
                 js_sys::Reflect::set(&obj, &"stdout".into(), &JsValue::from_str(&out.stdout))?;
@@ -482,7 +497,9 @@ mod wasm {
 
                 let mut combined_output = Vec::new();
                 let (status, exit_code) = loop {
-                    let term = guard.inner.as_mut().expect("terminal present in guard");
+                    let Some(term) = guard.inner.as_mut() else {
+                        return Err(JsValue::from(JsError::new("terminal session unavailable")));
+                    };
                     let queued = std::mem::take(&mut *pending_input.borrow_mut());
                     if !queued.is_empty() {
                         let _ = term.send(&queued);
@@ -692,9 +709,10 @@ mod wasm {
             );
 
             let get_reads = method(bridge.unchecked_ref(), "getReadCalls").unwrap();
-            let read_calls = get_reads.call0(&bridge).unwrap().as_f64().unwrap() as usize;
+            let read_calls = get_reads.call0(&bridge).unwrap().as_f64();
             assert_eq!(
-                read_calls, 1,
+                read_calls,
+                Some(1.0),
                 "async VFS read must execute once without restarting"
             );
 

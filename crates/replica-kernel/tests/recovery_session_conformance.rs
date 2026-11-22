@@ -1,5 +1,6 @@
 // Bounded public-API qualification replay. This does not refine cryptography,
 // storage, backup authorization, control acceptance or a transport handshake.
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::Future;

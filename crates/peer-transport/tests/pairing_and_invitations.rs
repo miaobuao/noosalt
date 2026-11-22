@@ -1,3 +1,4 @@
+#![allow(clippy::large_futures)]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;

@@ -1,3 +1,4 @@
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 use std::collections::BTreeMap;
 
 use protocol_crypto::{CryptoError, DomainIndexKey, EntropySource, EntropyUnavailable};

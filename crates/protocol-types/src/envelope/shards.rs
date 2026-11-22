@@ -145,10 +145,8 @@ impl KeyEnvelopeShardV1 {
         KeyShardNodeRefV1 {
             first_user: self.first_user,
             last_user: self.last_user,
-            member_count: u32::try_from(self.identities.len())
-                .expect("validated shard member count fits u32"),
-            recipient_count: u32::try_from(self.recipients.len())
-                .expect("validated shard recipient count fits u32"),
+            member_count: u32::try_from(self.identities.len()).unwrap_or(u32::MAX),
+            recipient_count: u32::try_from(self.recipients.len()).unwrap_or(u32::MAX),
             plan_digest: self.plan_leaf_id(),
             shard_digest: self.shard_leaf_id(),
         }
@@ -315,9 +313,12 @@ impl KeyShardNodeRefV1 {
         let shard_digest =
             ObjectId::from_bytes(*Encoder::hash(&ShardBranch(children), shard_hasher).as_bytes());
 
+        let (Some(first), Some(last)) = (children.first(), children.last()) else {
+            return Err(DecodeError::InvalidValue);
+        };
         Ok(Self {
-            first_user: children[0].first_user,
-            last_user: children.last().unwrap().last_user,
+            first_user: first.first_user,
+            last_user: last.last_user,
             member_count,
             recipient_count,
             plan_digest,

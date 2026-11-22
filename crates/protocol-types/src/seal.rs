@@ -89,7 +89,11 @@ impl HistorySealIndex {
     }
 
     pub fn empty(domain: AccessDomainId) -> Self {
-        Self::new(domain, BTreeMap::new()).unwrap()
+        Self(Arc::new(Index {
+            domain,
+            claims: BTreeMap::new(),
+            tree: OnceLock::new(),
+        }))
     }
 
     pub fn domain(&self) -> AccessDomainId {

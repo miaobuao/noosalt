@@ -222,8 +222,8 @@ pub(crate) struct ResolvedRunnablePackage {
     pub app_backend: Arc<dyn VfsBackend>,
 }
 
-fn registry_path() -> VfsPath {
-    VfsPath::parse("/apps/registry.json").expect("valid constant registry path")
+fn registry_path() -> Result<VfsPath, VfsError> {
+    VfsPath::parse("/apps/registry.json")
 }
 
 fn pkg_install_root_hex(source_space_hex: &str, app_id: &str) -> Result<VfsPath, VfsError> {
@@ -237,7 +237,7 @@ where
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 {
-    match local_fs.read(&registry_path()).await {
+    match local_fs.read(&registry_path()?).await {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map_err(|e| VfsError::Backend(format!("corrupt package registry: {e}"))),
         Err(VfsError::NotFound) => Ok(PackageRegistryDoc::default()),
@@ -255,7 +255,7 @@ where
 {
     local_fs.ensure_dir_all(&VfsPath::parse("/apps")?).await?;
     let bytes = serde_json::to_vec(doc).map_err(|e| VfsError::Backend(e.to_string()))?;
-    local_fs.write(&registry_path(), &bytes).await
+    local_fs.write(&registry_path()?, &bytes).await
 }
 
 fn unit_summaries(manifest: &AppManifest) -> Vec<UnitSummary> {
@@ -1204,11 +1204,11 @@ where
                 .iter()
                 .position(|r| r.source_space_hex == target_hex)
             {
-                visible.into_iter().nth(pos).unwrap()
+                visible.into_iter().nth(pos).ok_or(VfsError::NotFound)?
             } else if visible.is_empty() {
                 return Err(VfsError::NotFound);
             } else if visible.len() == 1 {
-                visible.into_iter().next().unwrap()
+                visible.into_iter().next().ok_or(VfsError::NotFound)?
             } else {
                 return Err(VfsError::InvalidInput(format!(
                     "ambiguous package id '{app_id}' across multiple source spaces; specify source_space_hex"

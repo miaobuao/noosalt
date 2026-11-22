@@ -1,5 +1,6 @@
 // Edge-covering replay binds the bounded seal model to public APIs; it is not
 // an exhaustive Rust refinement proof or a proof of the commitment hash.
+#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::{BTreeMap, BTreeSet};

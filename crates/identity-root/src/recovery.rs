@@ -87,7 +87,7 @@ impl RecoveryPhrase {
             .map_err(|_| IdentityError::EntropyUnavailable)?;
         Ok(Self {
             mnemonic: Mnemonic::from_entropy_in(Language::English, entropy.as_ref())
-                .expect("256-bit entropy is a valid BIP39 size"),
+                .map_err(|_| IdentityError::EntropyUnavailable)?,
         })
     }
 
@@ -152,9 +152,12 @@ impl RecoveryPhrase {
     fn derive_key(&self, info: &[u8]) -> Zeroizing<[u8; 32]> {
         let seed = Zeroizing::new(self.mnemonic.to_seed_normalized(""));
         let mut key = Zeroizing::new([0_u8; 32]);
-        Hkdf::<Sha256>::new(Some(IDENTITY_SALT), seed.as_ref())
+        if Hkdf::<Sha256>::new(Some(IDENTITY_SALT), seed.as_ref())
             .expand(info, key.as_mut())
-            .expect("32 bytes is within the HKDF-SHA256 output bound");
+            .is_err()
+        {
+            unreachable!("32 bytes is within the HKDF-SHA256 output bound");
+        }
         key
     }
 }

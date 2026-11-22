@@ -1,0 +1,6 @@
+disallowed-methods = [
+  { path = "std::mem::forget", reason = "Bypasses Drop/ZeroizeOnDrop and lock/lease cleanup; use ManuallyDrop with explicit safety justification if truly required." },
+]
+disallowed-macros = [
+  { path = "std::dbg", reason = "Debug macro must not remain in repository code." },
+]

@@ -1,3 +1,6 @@
+import { copyFileSync, cpSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { replaceOnce } from '../mutation.mjs';
 export { replaceOnce } from '../mutation.mjs';
 
 const portViolation = /Invariant OneShotParentPort is violated\./;
@@ -57,3 +60,88 @@ export const modelMutations = [
     violation: livenessViolation,
   },
 ];
+
+const rustMutations = [
+  {
+    name: 'rust-unbind-leaks-open-handles',
+    file: 'crates/space-vfs/src/namespace.rs',
+    before: '            handles.retain(|_, h| &h.mount_point != mount_point);',
+    after: '            let _ = (&mut handles, mount_point);',
+  },
+  {
+    name: 'rust-kill-skips-namespace-invalidate',
+    file: 'crates/space-apps/src/process.rs',
+    before: '            if let Some(proc_ref) = map.remove(target_pid) {\n                proc_ref.namespace.invalidate();\n            }',
+    after: '            if let Some(proc_ref) = map.remove(target_pid) {\n                let _ = proc_ref;\n            }',
+  },
+  {
+    name: 'rust-revoke-skips-unbind',
+    file: 'crates/space-apps/src/process.rs',
+    before: '        let removed = proc_ref.namespace.unbind(&mp)?;',
+    after: '        let _ = &mp;\n        let removed = true;',
+  },
+];
+
+const sdkMutations = [
+  {
+    name: 'sdk-accepts-spoofed-port-source',
+    before: '      if (ev.source !== win.parent) return;',
+    after: '      let _ = ev.source;',
+  },
+  {
+    name: 'sdk-allows-duplicate-port-attach',
+    before: '  function attachPort(port: MessagePort, meta: Partial<SessionMeta>): void {\n    if (hostPort !== null) return;\n    hostPort = port;\n    wirePort(port);\n    finalizeSessionInit(meta);\n  }',
+    after: '  function attachPort(port: MessagePort, meta: Partial<SessionMeta>): void {\n    hostPort = port;\n    wirePort(port);\n    finalizeSessionInit(meta);\n  }',
+    extraBefore: '        win.removeEventListener("message", onInitMessage);\n        attachPort(ev.ports[0], data.meta || {});',
+    extraAfter: '        attachPort(ev.ports[0], data.meta || {});',
+    extraBefore2: '      if (ev.source !== win.parent) return;\n      if (hostPort !== null) return;',
+    extraAfter2: '      if (ev.source !== win.parent) return;',
+  },
+];
+
+export function checkImplementationMutations(root, directory, replayRust, replaySdk) {
+  mkdirSync(directory);
+  for (const file of ['Cargo.toml', 'Cargo.lock']) {
+    copyFileSync(join(root, file), join(directory, file));
+  }
+  cpSync(join(root, 'crates'), join(directory, 'crates'), {
+    recursive: true,
+    dereference: true,
+    filter: (src) => !src.endsWith('/node_modules') && !src.includes('/node_modules/'),
+  });
+  mkdirSync(join(directory, 'verification'));
+  copyFileSync(join(root, 'verification/trace-replay.rs'), join(directory, 'verification/trace-replay.rs'));
+
+  const detected = [];
+  const rustOriginals = new Map();
+  for (const m of rustMutations) {
+    const p = join(directory, m.file);
+    if (!rustOriginals.has(m.file)) {
+      rustOriginals.set(m.file, readFileSync(p, 'utf8'));
+    }
+  }
+
+  replayRust('rust-snapshot-baseline', directory);
+  for (const { name, file, before, after } of rustMutations) {
+    const targetPath = join(directory, file);
+    const baseSource = rustOriginals.get(file);
+    writeFileSync(targetPath, replaceOnce(baseSource, before, after));
+    replayRust(name, directory, true);
+    writeFileSync(targetPath, baseSource);
+    detected.push(name);
+  }
+
+  const runtimePath = join(directory, 'crates/sys-apps/frontend/packages/sdk/src/runtime.ts');
+  const runtimeOriginal = readFileSync(runtimePath, 'utf8');
+  replaySdk('sdk-snapshot-baseline', directory);
+  for (const m of sdkMutations) {
+    let mutated = replaceOnce(runtimeOriginal, m.before, m.after);
+    if (m.extraBefore) mutated = replaceOnce(mutated, m.extraBefore, m.extraAfter);
+    if (m.extraBefore2) mutated = replaceOnce(mutated, m.extraBefore2, m.extraAfter2);
+    writeFileSync(runtimePath, mutated);
+    replaySdk(m.name, directory, true);
+    writeFileSync(runtimePath, runtimeOriginal);
+    detected.push(m.name);
+  }
+  return detected;
+}

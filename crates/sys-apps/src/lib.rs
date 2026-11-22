@@ -1,6 +1,10 @@
 //! Embedded self-contained bootstrap system application bundle (`dist/`).
 //! Built from `frontend/` (SolidJS + TypeScript + Vite 8 / Rolldown) and kept
 //! strictly separate from `space-vfs` and `space-apps`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 include!(concat!(env!("OUT_DIR"), "/generated_assets.rs"));
 

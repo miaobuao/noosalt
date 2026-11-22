@@ -47,12 +47,8 @@ export function splitPackagesByGroup(installed: PackageSummary[]): {
     .filter((a) => a.builtIn)
     .slice()
     .sort((a, b) => {
-      const oa = Object.prototype.hasOwnProperty.call(SYSTEM_APP_ORDER, a.appId)
-        ? SYSTEM_APP_ORDER[a.appId]
-        : 99;
-      const ob = Object.prototype.hasOwnProperty.call(SYSTEM_APP_ORDER, b.appId)
-        ? SYSTEM_APP_ORDER[b.appId]
-        : 99;
+      const oa = SYSTEM_APP_ORDER[a.appId] ?? 99;
+      const ob = SYSTEM_APP_ORDER[b.appId] ?? 99;
       if (oa !== ob) return oa - ob;
       return a.appId.localeCompare(b.appId);
     });

@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+#![allow(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    clippy::cast_sign_loss,
+    clippy::exit
+)]
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}

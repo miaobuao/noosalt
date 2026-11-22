@@ -30,7 +30,7 @@ const BaseHtmlElement: typeof HTMLElement =
 
 export class NoosaltAppElement extends BaseHtmlElement {
   mountProcess(launchResult: LaunchedProcess): void {
-    this.innerHTML = "";
+    this.replaceChildren();
     const iframe = document.createElement("iframe");
     iframe.setAttribute("data-app-id", launchResult.appId);
     iframe.setAttribute("data-pid", String(launchResult.pid));

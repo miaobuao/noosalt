@@ -8,6 +8,8 @@ mod sqlite;
 #[cfg(not(target_arch = "wasm32"))]
 mod writer;
 
+pub mod wasm_fencing;
+
 pub use replica_kernel::repository::RepositoryError;
 
 #[cfg(not(target_arch = "wasm32"))]

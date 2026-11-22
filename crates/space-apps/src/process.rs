@@ -1439,6 +1439,29 @@ where
         proc_ref.namespace.mounts()
     }
 
+    /// Revoke an active dynamically granted mount point on `pid`, evicting any
+    /// open handles bound under that mount immediately.
+    pub fn revoke_process_mount(
+        &self,
+        pid: u64,
+        mount_point: &str,
+    ) -> Result<Vec<MountInfo>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        let mp = validate_app_mount_point(mount_point)?;
+        let removed = proc_ref.namespace.unbind(&mp)?;
+        if !removed {
+            return Err(VfsError::NotFound);
+        }
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.retain(|m| m.mount_point != mount_point);
+        }
+        proc_ref.namespace.mounts()
+    }
+
     async fn resolve_open_inner(
         &self,
         caller: &AppProcess<R, O>,

@@ -29,6 +29,7 @@ struct MountEntry {
 #[derive(Clone)]
 struct OpenHandle {
     path: VfsPath,
+    mount_point: VfsPath,
     writable: bool,
 }
 
@@ -107,24 +108,53 @@ impl Namespace {
             .mounts
             .write()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
-        mounts.insert(
-            mount_point,
-            MountEntry {
-                backend: stored_backend,
-                writable,
-                label: label.into(),
-            },
-        );
+        let replaced = mounts
+            .insert(
+                mount_point.clone(),
+                MountEntry {
+                    backend: stored_backend,
+                    writable,
+                    label: label.into(),
+                },
+            )
+            .is_some();
+        drop(mounts);
+        if replaced {
+            let mut handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            handles.retain(|_, h| h.mount_point != mount_point);
+        }
         Ok(())
     }
 
     pub fn unbind(&self, mount_point: &VfsPath) -> Result<bool, VfsError> {
         self.ensure_valid()?;
-        let mut mounts = self
-            .mounts
-            .write()
-            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
-        Ok(mounts.remove(mount_point).is_some())
+        let removed = {
+            let mut mounts = self
+                .mounts
+                .write()
+                .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
+            mounts.remove(mount_point).is_some()
+        };
+        if removed {
+            let mut handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            handles.retain(|_, h| &h.mount_point != mount_point);
+        }
+        Ok(removed)
+    }
+
+    pub fn active_handle_mounts(&self) -> Result<BTreeSet<VfsPath>, VfsError> {
+        self.ensure_valid()?;
+        let handles = self
+            .handles
+            .lock()
+            .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+        Ok(handles.values().map(|h| h.mount_point.clone()).collect())
     }
 
     pub fn mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
@@ -452,10 +482,26 @@ impl Namespace {
         }
     }
 
+    fn resolve_mount_point(&self, path: &VfsPath) -> Result<VfsPath, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::Mounted { mount_point, .. } => Ok(mount_point),
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+        }
+    }
+
     pub async fn open(&self, path: &VfsPath, writable: bool) -> Result<HandleId, VfsError> {
+        let mount_point = self.resolve_mount_point(path)?;
         let st = self.stat(path).await?;
         if writable && st.readonly {
             return Err(VfsError::ReadOnly);
+        }
+        // Re-verify the mount remained bound at the same mount point across the async stat call.
+        let current_mount = self.resolve_mount_point(path).map_err(|e| match e {
+            VfsError::IsADirectory => VfsError::NotFound,
+            other => other,
+        })?;
+        if current_mount != mount_point {
+            return Err(VfsError::NotFound);
         }
         let id = HandleId(self.next_handle.fetch_add(1, Ordering::Relaxed));
         let mut handles = self
@@ -466,6 +512,7 @@ impl Namespace {
             id,
             OpenHandle {
                 path: path.clone(),
+                mount_point,
                 writable,
             },
         );
@@ -474,13 +521,17 @@ impl Namespace {
 
     pub async fn read_handle(&self, handle: HandleId) -> Result<Vec<u8>, VfsError> {
         self.ensure_valid()?;
-        let path = {
+        let (path, mount_point) = {
             let handles = self
                 .handles
                 .lock()
                 .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            handles.get(&handle).ok_or(VfsError::NotFound)?.path.clone()
+            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+            (entry.path.clone(), entry.mount_point.clone())
         };
+        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
+            return Err(VfsError::NotFound);
+        }
         self.read(&path).await
     }
 
@@ -491,28 +542,39 @@ impl Namespace {
         len: u64,
     ) -> Result<VfsReadChunk, VfsError> {
         self.ensure_valid()?;
-        let path = {
-            let handles = self
-                .handles
-                .lock()
-                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
-            handles.get(&handle).ok_or(VfsError::NotFound)?.path.clone()
-        };
-        self.read_range(&path, offset, len).await
-    }
-
-    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
-        self.ensure_valid()?;
-        let (path, writable) = {
+        let (path, mount_point) = {
             let handles = self
                 .handles
                 .lock()
                 .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
             let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
-            (entry.path.clone(), entry.writable)
+            (entry.path.clone(), entry.mount_point.clone())
+        };
+        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
+            return Err(VfsError::NotFound);
+        }
+        self.read_range(&path, offset, len).await
+    }
+
+    pub async fn write_handle(&self, handle: HandleId, data: &[u8]) -> Result<(), VfsError> {
+        self.ensure_valid()?;
+        let (path, mount_point, writable) = {
+            let handles = self
+                .handles
+                .lock()
+                .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
+            let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
+            (
+                entry.path.clone(),
+                entry.mount_point.clone(),
+                entry.writable,
+            )
         };
         if !writable {
             return Err(VfsError::ReadOnly);
+        }
+        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
+            return Err(VfsError::NotFound);
         }
         self.write(&path, data).await
     }
@@ -524,16 +586,23 @@ impl Namespace {
         expected_version_hex: Option<&str>,
     ) -> Result<Option<String>, VfsError> {
         self.ensure_valid()?;
-        let (path, writable) = {
+        let (path, mount_point, writable) = {
             let handles = self
                 .handles
                 .lock()
                 .map_err(|_| VfsError::Backend("handle table poisoned".into()))?;
             let entry = handles.get(&handle).ok_or(VfsError::NotFound)?;
-            (entry.path.clone(), entry.writable)
+            (
+                entry.path.clone(),
+                entry.mount_point.clone(),
+                entry.writable,
+            )
         };
         if !writable {
             return Err(VfsError::ReadOnly);
+        }
+        if self.resolve_mount_point(&path).ok().as_ref() != Some(&mount_point) {
+            return Err(VfsError::NotFound);
         }
         self.write_cas(&path, data, expected_version_hex).await
     }
@@ -548,5 +617,43 @@ impl Namespace {
             .remove(&handle)
             .map(|_| ())
             .ok_or(VfsError::NotFound)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::MemoryBackend;
+
+    #[test]
+    fn unbind_evicts_open_handles_and_rejects_subsequent_io() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let ns = Namespace::new();
+            let dir1 = VfsPath::parse("/d1").unwrap();
+            let file = VfsPath::parse("/d1/note.txt").unwrap();
+            let mem = Arc::new(MemoryBackend::new());
+            mem.write(&VfsPath::parse("/note.txt").unwrap(), b"hello")
+                .await
+                .unwrap();
+
+            ns.bind(dir1.clone(), mem.clone(), true, "d1").unwrap();
+            let handle = ns.open(&file, true).await.unwrap();
+            assert_eq!(
+                ns.active_handle_mounts().unwrap(),
+                BTreeSet::from([dir1.clone()])
+            );
+            assert_eq!(ns.read_handle(handle).await.unwrap(), b"hello");
+
+            assert!(ns.unbind(&dir1).unwrap());
+            assert!(ns.active_handle_mounts().unwrap().is_empty());
+            assert_eq!(ns.read_handle(handle).await.err(), Some(VfsError::NotFound));
+            assert_eq!(
+                ns.write_handle(handle, b"stale").await.err(),
+                Some(VfsError::NotFound)
+            );
+        });
     }
 }

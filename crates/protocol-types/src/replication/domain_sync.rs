@@ -78,11 +78,12 @@ impl DomainSyncFingerprint {
 
     pub fn combine(self, other: Self) -> Self {
         let mut out = [0u8; 32];
+        let a_chunks = self.0.as_chunks::<8>().0;
+        let b_chunks = other.0.as_chunks::<8>().0;
         let mut carry = 0_u128;
         for (idx, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let start = idx * 8;
-            let a = u64::from_le_bytes(self.0[start..start + 8].try_into().unwrap()) as u128;
-            let b = u64::from_le_bytes(other.0[start..start + 8].try_into().unwrap()) as u128;
+            let a = u64::from_le_bytes(a_chunks[idx]) as u128;
+            let b = u64::from_le_bytes(b_chunks[idx]) as u128;
             let sum = a + b + carry;
             *chunk = (sum as u64).to_le_bytes();
             carry = sum >> 64;
@@ -92,11 +93,12 @@ impl DomainSyncFingerprint {
 
     pub fn difference(self, prefix: Self) -> Self {
         let mut out = [0u8; 32];
+        let a_chunks = self.0.as_chunks::<8>().0;
+        let b_chunks = prefix.0.as_chunks::<8>().0;
         let mut borrow = 0_u128;
         for (idx, chunk) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
-            let start = idx * 8;
-            let a = u64::from_le_bytes(self.0[start..start + 8].try_into().unwrap()) as u128;
-            let b = u64::from_le_bytes(prefix.0[start..start + 8].try_into().unwrap()) as u128;
+            let a = u64::from_le_bytes(a_chunks[idx]) as u128;
+            let b = u64::from_le_bytes(b_chunks[idx]) as u128;
             let sub = (1_u128 << 64) + a - b - borrow;
             *chunk = (sub as u64).to_le_bytes();
             borrow = 1 - (sub >> 64);
@@ -707,9 +709,9 @@ impl DomainSyncIndex {
         let parts = Self::SPLIT_FANOUT.min(count).max(2);
         let mut boundaries = Vec::with_capacity(parts + 1);
         boundaries.push(lo);
+        let mut prev = lo;
         for step in 1..parts {
             let mut idx = lo + (count * step) / parts;
-            let prev = *boundaries.last().unwrap();
             if idx <= prev {
                 idx = prev + 1;
             }
@@ -718,6 +720,7 @@ impl DomainSyncIndex {
                 idx = hi - remaining_parts;
             }
             boundaries.push(idx);
+            prev = idx;
         }
         boundaries.push(hi);
 

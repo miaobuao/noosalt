@@ -1,0 +1,23 @@
+id: no-eval-or-function-ts
+language: TypeScript
+severity: error
+message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
+files:
+  - crates/sys-apps/frontend/apps/**
+  - crates/sys-apps/frontend/packages/**
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: new Function($$$)
+---
+id: no-eval-or-function-tsx
+language: Tsx
+severity: error
+message: Disallow dynamic code evaluation (eval / new Function) in sys-apps frontend.
+files:
+  - crates/sys-apps/frontend/apps/**
+  - crates/sys-apps/frontend/packages/**
+rule:
+  any:
+    - pattern: eval($$$)
+    - pattern: new Function($$$)

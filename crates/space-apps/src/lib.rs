@@ -1,6 +1,10 @@
 //! L4.5 Noosalt OS Unit microkernel, process tree, package installation manager
 //! (`/local/apps`), unified `/local/etc` bindings, kernel content-type sniffer,
 //! and capability-delegated `sys.open` / `sys.saveAs`.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 pub mod bindings;
 pub mod content_type;

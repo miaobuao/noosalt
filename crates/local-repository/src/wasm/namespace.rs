@@ -602,7 +602,12 @@ where
 }
 
 pub fn now_epoch_ms() -> u64 {
-    js_sys::Date::now().max(0.0) as u64
+    let now = js_sys::Date::now();
+    if now.is_finite() && now >= 0.0 {
+        u64::try_from(now as i64).unwrap_or(u64::MAX)
+    } else {
+        0
+    }
 }
 
 pub fn get_meta(namespace: &str, key: &str) -> Result<Option<Vec<u8>>, RepositoryError> {

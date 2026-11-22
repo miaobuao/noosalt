@@ -435,7 +435,12 @@ fn read_uint8_vec(val: &JsValue) -> Result<Vec<u8>, KeyHostError> {
     if let Ok(js_arr) = val.clone().dyn_into::<Array>() {
         let mut out = Vec::with_capacity(js_arr.length() as usize);
         for item in js_arr.iter() {
-            let byte = item.as_f64().ok_or(KeyHostError::InvalidKey)?.round() as u8;
+            let raw = item.as_f64().ok_or(KeyHostError::InvalidKey)?.round();
+            let byte = if raw.is_finite() {
+                u8::try_from(raw as i32).map_err(|_| KeyHostError::InvalidKey)?
+            } else {
+                return Err(KeyHostError::InvalidKey);
+            };
             out.push(byte);
         }
         return Ok(out);

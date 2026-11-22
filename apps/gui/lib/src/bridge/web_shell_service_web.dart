@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
 import 'dart:typed_data';
@@ -56,22 +57,24 @@ class _BrowserWebShellService implements WebShellService {
     final promiseCtor = globalContext['Promise'] as JSFunction;
     return promiseCtor.callAsConstructor<JSObject>(
       ((JSFunction resolve, JSFunction reject) {
-        fn().then(
-          (val) {
-            resolve.callAsFunction(null, val);
-          },
-          onError: (Object err) {
-            final payload = err is ClientErrorDto
-                ? <String, Object?>{
-                    'code': clientErrorCodeWire(err.code),
-                    'message': err.message,
-                  }
-                : <String, Object?>{
-                    'code': 'Backend',
-                    'message': err.toString(),
-                  };
-            reject.callAsFunction(null, payload.jsify());
-          },
+        unawaited(
+          fn().then(
+            (val) {
+              resolve.callAsFunction(null, val);
+            },
+            onError: (Object err) {
+              final payload = err is ClientErrorDto
+                  ? <String, Object?>{
+                      'code': clientErrorCodeWire(err.code),
+                      'message': err.message,
+                    }
+                  : <String, Object?>{
+                      'code': 'Backend',
+                      'message': err.toString(),
+                    };
+              reject.callAsFunction(null, payload.jsify());
+            },
+          ),
         );
       }).toJS,
     );

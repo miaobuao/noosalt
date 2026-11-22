@@ -1,5 +1,9 @@
 //! Pure L4 Plan 9 style 9P capability namespace (`/sys`, `/local`, `/space`,
 //! `/open`, `/var`, `/dev`) and layer/in-memory backends.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
 
 pub mod backend;
 pub mod backends;
