@@ -291,18 +291,18 @@ pub struct DirectoryOperationStatus {
     pub metadata: Option<FactId>,
 }
 
-struct DirectoryOperation {
-    subject: Subject,
-    id: OperationId,
-    intent: DirectoryWriteIntent,
-    fact: Option<ResourceFact>,
-    candidate: Option<SignedResourceFact>,
-    committed: bool,
-    write_grant: Option<Box<SignedGrantV1>>,
+pub(crate) struct DirectoryOperation {
+    pub subject: Subject,
+    pub id: OperationId,
+    pub intent: DirectoryWriteIntent,
+    pub fact: Option<ResourceFact>,
+    pub candidate: Option<SignedResourceFact>,
+    pub committed: bool,
+    pub write_grant: Option<Box<SignedGrantV1>>,
 }
 
 impl DirectoryOperation {
-    fn key(
+    pub(crate) fn key(
         store: &EncryptedStore<impl Repository>,
         subject: Subject,
         id: OperationId,
@@ -318,7 +318,7 @@ impl DirectoryOperation {
         )
     }
 
-    fn load(
+    pub(crate) fn load(
         store: &EncryptedStore<impl Repository>,
         key: LocalRecordId,
         subject: Subject,
@@ -338,7 +338,7 @@ impl DirectoryOperation {
         Ok(Some((operation, record)))
     }
 
-    fn status(&self, revision: RecordRevision) -> DirectoryOperationStatus {
+    pub(crate) fn status(&self, revision: RecordRevision) -> DirectoryOperationStatus {
         let entry = self.fact.as_ref().and_then(|fact| match &fact.metadata {
             ResourceMetadata::Directory(
                 DirectoryChange::Create { entry, .. }
@@ -723,9 +723,63 @@ impl DirectoryIntentService {
         write_grant: Option<Box<SignedGrantV1>>,
         entropy: &mut impl EntropySource,
     ) -> Result<DirectoryOperationStatus, IntentError> {
-        self.submit_with_grant(session, caller, id, intent, write_grant, entropy)?;
-        self.prepare(session, caller, id, entropy)?;
-        self.commit_with_stored_keys(session, caller, id, entropy)
+        let has_existing = {
+            let (kernel, store) = session.parts()?;
+            let subject = kernel.caller_subject(caller)?;
+            let key = DirectoryOperation::key(store, subject, id)?;
+            DirectoryOperation::load(store, key, subject, id)?.is_some()
+        };
+        if has_existing {
+            self.submit_with_grant(session, caller, id, intent, write_grant, entropy)?;
+            self.prepare(session, caller, id, entropy)?;
+            return self.commit_with_stored_keys(session, caller, id, entropy);
+        }
+
+        let (operation, write, prepared) = {
+            let subject = session.kernel()?.caller_subject(caller)?;
+            let signer = session.local_device_key(subject)?;
+            let (kernel, store) = session.parts()?;
+            Self::check_access(kernel, caller, &intent, write_grant.as_deref())?;
+            let (profile, parents, change) = Self::resolve(kernel, caller, &intent, entropy)?;
+            let plan = kernel.plan_directory_change_with_grant(
+                caller,
+                intent.target(),
+                profile,
+                parents,
+                change,
+                write_grant.clone(),
+            )?;
+            let fixed = plan.fact().clone();
+            kernel.check_directory_fact_context_with_grant(
+                caller,
+                &fixed.context(),
+                write_grant.as_deref(),
+            )?;
+            let secret = crate::facts::load_fact_secret(kernel, store, &fixed.context())?;
+            let prepared = kernel
+                .prepare_fixed_directory_admission(caller, &fixed, &secret, &signer, entropy)?;
+            let candidate = prepared.fact().original().clone();
+            let key = DirectoryOperation::key(store, subject, id)?;
+            let operation = DirectoryOperation {
+                subject,
+                id,
+                intent,
+                fact: Some(fixed),
+                candidate: Some(candidate),
+                committed: true,
+                write_grant,
+            };
+            let write = store.prepare_write(
+                key,
+                LocalRecordPurpose::DirectoryOperation,
+                None,
+                &operation,
+                entropy,
+            )?;
+            (operation, write, prepared)
+        };
+        session.commit_admission_with_writes(prepared, vec![write], entropy)?;
+        Ok(operation.status(RecordRevision::FIRST))
     }
 
     fn load(
@@ -749,7 +803,7 @@ impl DirectoryIntentService {
         Ok((operation, record))
     }
 
-    fn check_result(
+    pub(crate) fn check_result(
         kernel: &Kernel,
         caller: &Caller,
         operation: &DirectoryOperation,
@@ -769,7 +823,7 @@ impl DirectoryIntentService {
         Ok(())
     }
 
-    fn check_access(
+    pub(crate) fn check_access(
         kernel: &Kernel,
         caller: &Caller,
         intent: &DirectoryWriteIntent,
@@ -791,7 +845,7 @@ impl DirectoryIntentService {
         Ok(())
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         kernel: &Kernel,
         caller: &Caller,
         intent: &DirectoryWriteIntent,

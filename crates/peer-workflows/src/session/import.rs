@@ -215,6 +215,14 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.work.imports.ids(subject))
     }
 
+    pub(crate) fn has_file_import(
+        &self,
+        subject: replica_kernel::Subject,
+        id: FileImportId,
+    ) -> bool {
+        self.work.imports.get(subject, id).is_some()
+    }
+
     /// Recheck the actual published root before returning its private context.
     /// Descendant availability still requires the separate body validator.
     pub fn read_file_import_result(

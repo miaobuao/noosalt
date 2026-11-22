@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -286,6 +287,177 @@ impl FileObjectRepository {
         Ok(id)
     }
 
+    fn verify_existing_and_sync(
+        &self,
+        id: ObjectId,
+        target: &Path,
+        expected: &CipherObjectV1,
+    ) -> Result<(), RepositoryError> {
+        if self.read(id)?.as_ref() != Some(expected) {
+            return Err(RepositoryError::Corrupt);
+        }
+        regular_file(target)?
+            .sync_all()
+            .map_err(|_| RepositoryError::OutcomeUnknown)
+    }
+
+    fn publish_batch_inner(
+        &mut self,
+        objects: &[&CipherObjectV1],
+    ) -> Result<Vec<ObjectId>, RepositoryError> {
+        if objects.is_empty() {
+            return Ok(Vec::new());
+        }
+        if objects.len() == 1 {
+            return self.publish_inner(objects[0]).map(|id| vec![id]);
+        }
+
+        struct StagedObject<'a> {
+            id: ObjectId,
+            object: &'a CipherObjectV1,
+            staged: PathBuf,
+            target: PathBuf,
+        }
+
+        let mut ids = Vec::with_capacity(objects.len());
+        let mut seen: BTreeMap<ObjectId, &CipherObjectV1> = BTreeMap::new();
+        let mut deduped = Vec::with_capacity(objects.len());
+        for &object in objects {
+            object
+                .validate()
+                .map_err(|_| RepositoryError::InvalidTransaction)?;
+            let bytes = object.to_canonical_bytes();
+            let id = ObjectId::for_stored_object(&bytes);
+            ids.push(id);
+            if let Some(&prev) = seen.get(&id) {
+                if prev != object {
+                    return Err(RepositoryError::Corrupt);
+                }
+            } else {
+                seen.insert(id, object);
+                deduped.push((id, object, bytes));
+            }
+        }
+
+        let mut any_existing = false;
+        let mut newly_staged = Vec::new();
+        for (id, object, bytes) in deduped {
+            let target = self.object_path(id);
+            if let Some(existing) = self.read(id)? {
+                if existing != *object {
+                    return Err(RepositoryError::Corrupt);
+                }
+                regular_file(&target)?
+                    .sync_all()
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                any_existing = true;
+                continue;
+            }
+            let (staged, mut file) = self.stage(id)?;
+            file.write_all(&bytes)
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            file.sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            newly_staged.push(StagedObject {
+                id,
+                object,
+                staged,
+                target,
+            });
+        }
+
+        if newly_staged.is_empty() {
+            if any_existing {
+                self.objects
+                    .sync_all()
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            }
+            return Ok(ids);
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            for entry in &newly_staged {
+                match std::fs::hard_link(&entry.staged, &entry.target) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                        self.verify_existing_and_sync(entry.id, &entry.target, entry.object)?;
+                    }
+                    Err(_) => return Err(RepositoryError::OutcomeUnknown),
+                }
+            }
+            self.objects
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            for entry in &newly_staged {
+                std::fs::remove_file(&entry.staged).map_err(|_| RepositoryError::OutcomeUnknown)?;
+            }
+            self.staging
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for entry in &newly_staged {
+                #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
+                {
+                    let from_name = entry
+                        .staged
+                        .file_name()
+                        .ok_or(RepositoryError::Unavailable)?;
+                    let to_name = entry
+                        .target
+                        .file_name()
+                        .ok_or(RepositoryError::Unavailable)?;
+                    match rustix::fs::renameat_with(
+                        &self.staging,
+                        from_name,
+                        &self.objects,
+                        to_name,
+                        rustix::fs::RenameFlags::NOREPLACE,
+                    ) {
+                        Ok(()) => {}
+                        Err(rustix::io::Errno::EXIST) => {
+                            if self.read(entry.id)?.as_ref() != Some(entry.object) {
+                                return Err(RepositoryError::Corrupt);
+                            }
+                            let _ = std::fs::remove_file(&entry.staged);
+                        }
+                        Err(_) => return Err(RepositoryError::OutcomeUnknown),
+                    }
+                }
+                #[cfg(not(any(
+                    target_os = "linux",
+                    target_vendor = "apple",
+                    target_os = "android",
+                    target_os = "redox"
+                )))]
+                {
+                    match std::fs::hard_link(&entry.staged, &entry.target) {
+                        Ok(()) => {
+                            let _ = std::fs::remove_file(&entry.staged);
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if self.read(entry.id)?.as_ref() != Some(entry.object) {
+                                return Err(RepositoryError::Corrupt);
+                            }
+                            let _ = std::fs::remove_file(&entry.staged);
+                        }
+                        Err(_) => return Err(RepositoryError::OutcomeUnknown),
+                    }
+                }
+            }
+            self.objects
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            self.staging
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+
+        Ok(ids)
+    }
+
     fn remove_inner(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
         // Corruption and symlinks remain evidence, not an invitation to erase
         // a surprising namespace entry. Already absent is an idempotent retry.
@@ -373,6 +545,15 @@ impl ObjectRepository for FileObjectRepository {
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
         self.check_ready()?;
         let result = self.publish_inner(object);
+        self.finish_io(result)
+    }
+
+    fn publish_batch(
+        &mut self,
+        objects: &[&CipherObjectV1],
+    ) -> Result<Vec<ObjectId>, RepositoryError> {
+        self.check_ready()?;
+        let result = self.publish_batch_inner(objects);
         self.finish_io(result)
     }
 

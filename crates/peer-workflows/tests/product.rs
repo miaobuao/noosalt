@@ -1453,3 +1453,230 @@ fn personal_space_is_idempotent_and_rejects_external_invites() {
         Err(ProductError::Rule(RuleError::NotAuthorized))
     ));
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn atomic_file_fast_path_handles_empty_small_multi_chunk_merge_and_reopen() {
+    let (mut host, model, mut keys, _cards) = new_in_memory_host(91);
+    let subject = host.status().subject.unwrap();
+    let shared_objects = host.objects().clone();
+    let mut entropy = CounterEntropy::new(9100);
+    let space = SpaceId::from_bytes([0x91; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("FastPath").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+    let root = summary.space.root_ref();
+
+    // 1. 0-byte empty mounted file
+    let empty_target = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xa1; 32]),
+    };
+    let (empty_rec, _, _) = host
+        .create_mounted_file(
+            import_id(1),
+            op(2),
+            root,
+            EntryName::new("empty.bin").unwrap(),
+            empty_target,
+            PROFILE,
+            b"",
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(empty_rec.total_length, 0);
+    assert!(host.read_file(empty_target).unwrap().bytes.is_empty());
+
+    // 2. Small 4 KiB file + branched save + multi-parent merge
+    let small_target = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xa2; 32]),
+    };
+    let small_v1 = vec![0x11_u8; 4096];
+    let r1 = host
+        .create_file(import_id(2), small_target, PROFILE, &small_v1, &mut entropy)
+        .unwrap();
+    let branch_a = vec![0x22_u8; 2048];
+    let ra = host
+        .save_file(
+            import_id(3),
+            small_target,
+            r1.version,
+            &branch_a,
+            &mut entropy,
+        )
+        .unwrap();
+    let branch_b = vec![0x33_u8; 2049];
+    let rb = host
+        .save_file(
+            import_id(4),
+            small_target,
+            r1.version,
+            &branch_b,
+            &mut entropy,
+        )
+        .unwrap();
+    let merged = b"merged-atomic-body".to_vec();
+    let rm = host
+        .merge_file(
+            import_id(5),
+            small_target,
+            vec![ra.version, rb.version],
+            &merged,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(rm.total_length, merged.len() as u64);
+    assert_eq!(host.read_file(small_target).unwrap().bytes, merged);
+
+    // 3. Multi-chunk (>1 MiB) mounted file
+    let large_len = 1024 * 1024 + 777;
+    let large_bytes: Vec<u8> = (0..large_len)
+        .map(|i: usize| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    let large_target = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xa3; 32]),
+    };
+    let (large_rec, _, _) = host
+        .create_mounted_file(
+            import_id(6),
+            op(3),
+            root,
+            EntryName::new("large.bin").unwrap(),
+            large_target,
+            PROFILE,
+            &large_bytes,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(large_rec.total_length, large_len as u64);
+    assert_eq!(host.read_file(large_target).unwrap().bytes, large_bytes);
+
+    drop(host);
+    let mut reopened = Host::open_existing(
+        model.repository(),
+        |_| Ok(shared_objects.clone()),
+        &mut keys,
+        USER,
+        &mut entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(subject, &mut keys, USER, &mut entropy)
+        .unwrap();
+    assert!(reopened.read_file(empty_target).unwrap().bytes.is_empty());
+    assert_eq!(reopened.read_file(small_target).unwrap().bytes, merged);
+    assert_eq!(reopened.read_file(large_target).unwrap().bytes, large_bytes);
+    assert_eq!(reopened.list_directory(root).unwrap().entries.len(), 2);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn atomic_file_fast_path_is_idempotent_conflict_safe_and_publishes_zero_objects_on_rejection() {
+    let (mut host, _model, _keys, _cards) = new_in_memory_host(92);
+    let mut entropy = CounterEntropy::new(9200);
+    let space = SpaceId::from_bytes([0x92; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("RetrySpace").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+    let root = summary.space.root_ref();
+
+    let mounted_target = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xb1; 32]),
+    };
+    let first = host
+        .create_mounted_file(
+            import_id(1),
+            op(2),
+            root,
+            EntryName::new("doc.txt").unwrap(),
+            mounted_target,
+            PROFILE,
+            b"initial-doc",
+            &mut entropy,
+        )
+        .unwrap();
+    let retried = host
+        .create_mounted_file(
+            import_id(1),
+            op(2),
+            root,
+            EntryName::new("doc.txt").unwrap(),
+            mounted_target,
+            PROFILE,
+            b"initial-doc",
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(first, retried);
+
+    // Retrying with mismatched byte length must fail as OperationConflict.
+    assert!(matches!(
+        host.create_mounted_file(
+            import_id(1),
+            op(2),
+            root,
+            EntryName::new("doc.txt").unwrap(),
+            mounted_target,
+            PROFILE,
+            b"different-length",
+            &mut entropy,
+        ),
+        Err(ProductError::Intent(IntentError::OperationConflict))
+    ));
+
+    let standalone = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0xb2; 32]),
+    };
+    let r1 = host
+        .create_file(import_id(2), standalone, PROFILE, b"alpha", &mut entropy)
+        .unwrap();
+    let r1_retry = host
+        .create_file(import_id(2), standalone, PROFILE, b"alpha", &mut entropy)
+        .unwrap();
+    assert_eq!(r1, r1_retry);
+    assert!(matches!(
+        host.create_file(
+            import_id(2),
+            standalone,
+            PROFILE,
+            b"alpha-longer",
+            &mut entropy,
+        ),
+        Err(ProductError::Intent(IntentError::OperationConflict))
+    ));
+
+    // Rejected write (unknown base version) must publish zero objects into ObjectRepository.
+    let objects_before = host.objects().bytes.borrow().len();
+    let bogus_base = protocol_types::FileVersionId::from_fact_id(
+        protocol_types::FactId::from_object_id(ObjectId::from_bytes([0xee; 32])),
+    );
+    assert!(
+        host.save_file(
+            import_id(3),
+            standalone,
+            bogus_base,
+            &vec![0xaa_u8; 8192],
+            &mut entropy,
+        )
+        .is_err()
+    );
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before);
+}

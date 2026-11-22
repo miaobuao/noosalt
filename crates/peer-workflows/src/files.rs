@@ -36,7 +36,7 @@ pub struct FileOperationStatus {
 }
 
 impl FileOperation {
-    fn status(&self, revision: RecordRevision) -> FileOperationStatus {
+    pub(crate) fn status(&self, revision: RecordRevision) -> FileOperationStatus {
         FileOperationStatus {
             id: self.id,
             request: self.intent.digest(),
@@ -332,7 +332,7 @@ impl FileIntentService {
         Ok((operation, record))
     }
 
-    fn check_result(
+    pub(crate) fn check_result(
         kernel: &Kernel,
         caller: &Caller,
         operation: &FileOperation,
@@ -352,7 +352,7 @@ impl FileIntentService {
         Ok(())
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         kernel: &Kernel,
         caller: &Caller,
         intent: &FileWriteIntent,
@@ -433,7 +433,7 @@ impl FileIntentService {
         })
     }
 
-    fn check_access(
+    pub(crate) fn check_access(
         kernel: &Kernel,
         caller: &Caller,
         intent: &FileWriteIntent,

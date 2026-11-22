@@ -154,6 +154,8 @@ impl<R: Repository> ResourceSession<R> {
         let last_snapshot_sequence;
         let snapshot_revision;
 
+        let mut phase_cache = crate::facts::PhaseSecretCache::new();
+
         if let Some((snapshot, snapshot_record)) = loaded_snapshot {
             if snapshot.sequence > frontier.count {
                 return Err(IntentError::InvalidSessionState);
@@ -188,15 +190,17 @@ impl<R: Repository> ResourceSession<R> {
             }
             // Confirm snapshot effects not overwritten by the tail before
             // replaying kernel entries that read immutable stored material.
+            let mut to_verify = Vec::new();
             for (&key, &(revision, fingerprint)) in &snapshot.effects {
                 if let Some(&tail_rev) = tail_overridden.get(&key) {
                     if tail_rev.get() <= revision.get() {
                         return Err(IntentError::InvalidSessionState);
                     }
                 } else {
-                    self.store.verify_effect(key, revision, fingerprint)?;
+                    to_verify.push((key, revision, fingerprint));
                 }
             }
+            self.store.verify_effects(&to_verify)?;
             for replay_item in &snapshot.kernel_replay {
                 match replay_item {
                     KernelReplayEntry::Control {
@@ -207,19 +211,39 @@ impl<R: Repository> ResourceSession<R> {
                         if *sequence > snapshot.sequence {
                             return Err(IntentError::InvalidSessionState);
                         }
-                        crate::facts::apply_control(&mut kernel, &self.store, transition)?;
+                        crate::facts::apply_control_cached(
+                            &mut kernel,
+                            &self.store,
+                            transition,
+                            &mut phase_cache,
+                        )?;
                         control_evidence.observe_transition(*sequence, *entry_id, transition);
                     }
                     KernelReplayEntry::Admit(fact) => {
-                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        let opened = crate::facts::open_original_cached(
+                            &kernel,
+                            &self.store,
+                            fact,
+                            &mut phase_cache,
+                        )?;
                         kernel.replay_admission(&opened)?;
                     }
                     KernelReplayEntry::RetainHistory(fact) => {
-                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        let opened = crate::facts::open_original_cached(
+                            &kernel,
+                            &self.store,
+                            fact,
+                            &mut phase_cache,
+                        )?;
                         kernel.retain_history_candidate(&opened)?;
                     }
                     KernelReplayEntry::PrepareFileCandidate(fact) => {
-                        let opened = crate::facts::open_original(&kernel, &self.store, fact)?;
+                        let opened = crate::facts::open_original_cached(
+                            &kernel,
+                            &self.store,
+                            fact,
+                            &mut phase_cache,
+                        )?;
                         kernel.replay_file_preparation(&opened)?;
                     }
                 }
@@ -262,7 +286,7 @@ impl<R: Repository> ResourceSession<R> {
 
             let mut tail_effects = BTreeMap::new();
             for (sequence, entry_id, entry) in tail_entries {
-                entry.event.apply(
+                entry.event.apply_cached(
                     &mut kernel,
                     &mut retention,
                     &mut work,
@@ -277,6 +301,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut key_shards,
                     &mut write_grants,
                     &self.store,
+                    &mut phase_cache,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
                 self.confirm_replayed_phase_material(&entry)?;
@@ -286,11 +311,12 @@ impl<R: Repository> ResourceSession<R> {
                 self.confirm_replayed_invitation(&entry)?;
                 self.confirm_replayed_write_grant(&entry)?;
                 control_evidence.observe(sequence, entry_id, &entry.event);
-                if let Some(replay_item) =
-                    KernelReplayEntry::from_session_event(sequence, entry_id, &entry.event)
-                {
-                    kernel_replay.push(replay_item);
-                }
+                KernelReplayEntry::extend_from_session_event(
+                    sequence,
+                    entry_id,
+                    &entry.event,
+                    &mut kernel_replay,
+                );
                 retention_events = retention_events
                     .checked_add(u64::from(entry.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
@@ -298,9 +324,11 @@ impl<R: Repository> ResourceSession<R> {
                 effects.extend(entry.effects);
             }
             check_frontier(&kernel, &frontier, retention_events)?;
-            for (key, (revision, fingerprint)) in tail_effects {
-                self.store.verify_effect(key, revision, fingerprint)?;
-            }
+            let tail_verify: Vec<_> = tail_effects
+                .into_iter()
+                .map(|(k, (rev, fp))| (k, rev, fp))
+                .collect();
+            self.store.verify_effects(&tail_verify)?;
         } else {
             retention = Retention::new(entropy)?;
             work = WorkIndex::default();
@@ -331,7 +359,7 @@ impl<R: Repository> ResourceSession<R> {
                 if record.revision != RecordRevision::FIRST || entry.previous != previous {
                     return Err(IntentError::InvalidSessionState);
                 }
-                entry.event.apply(
+                entry.event.apply_cached(
                     &mut kernel,
                     &mut retention,
                     &mut work,
@@ -346,6 +374,7 @@ impl<R: Repository> ResourceSession<R> {
                     &mut key_shards,
                     &mut write_grants,
                     &self.store,
+                    &mut phase_cache,
                 )?;
                 user_setup.observe_local_initialization(&entry, &self.store)?;
                 // Later metadata may need this immutable material. Confirm its
@@ -358,11 +387,12 @@ impl<R: Repository> ResourceSession<R> {
                 self.confirm_replayed_write_grant(&entry)?;
                 let entry_id = entry.id();
                 control_evidence.observe(sequence, entry_id, &entry.event);
-                if let Some(replay_item) =
-                    KernelReplayEntry::from_session_event(sequence, entry_id, &entry.event)
-                {
-                    kernel_replay.push(replay_item);
-                }
+                KernelReplayEntry::extend_from_session_event(
+                    sequence,
+                    entry_id,
+                    &entry.event,
+                    &mut kernel_replay,
+                );
                 retention_events = retention_events
                     .checked_add(u64::from(entry.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
@@ -373,9 +403,11 @@ impl<R: Repository> ResourceSession<R> {
                 return Err(IntentError::InvalidSessionState);
             }
             check_frontier(&kernel, &frontier, retention_events)?;
-            for (&key, &(revision, fingerprint)) in &effects {
-                self.store.verify_effect(key, revision, fingerprint)?;
-            }
+            let all_verify: Vec<_> = effects
+                .iter()
+                .map(|(&k, &(rev, fp))| (k, rev, fp))
+                .collect();
+            self.store.verify_effects(&all_verify)?;
         }
         let committed_retention_events = retention_events;
         if let Some(pending) = &self.pending {

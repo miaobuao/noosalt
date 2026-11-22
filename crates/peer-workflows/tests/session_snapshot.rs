@@ -623,3 +623,182 @@ fn recompacting_increments_revision_and_auto_compaction_triggers_at_256_commits(
         ObjectWorkPhase::Staged
     );
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn commit_bundle_roundtrips_across_tail_and_compact_snapshot_reopen() {
+    use peer_workflows::product::Host;
+    use peer_workflows::{
+        KeyHostInteraction, RecoveryMaterial, RecoveryMaterialError, RecoveryMaterialHost,
+        RecoveryMaterialReceipt, RecoverySetupRequest,
+    };
+
+    #[allow(dead_code)]
+    #[path = "startup/model.rs"]
+    mod model;
+
+    #[derive(Default)]
+    struct CardHost {
+        bytes: Option<identity_root::RecoveryCardBytes>,
+    }
+
+    impl CardHost {
+        fn import(&self) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+            let bytes = self
+                .bytes
+                .as_ref()
+                .ok_or(RecoveryMaterialError::UnknownMaterial)?;
+            let card = identity_root::RecoveryCard::import(bytes.as_bytes())
+                .map_err(|_| RecoveryMaterialError::InvalidMaterial)?;
+            Ok(RecoveryMaterial::from_persisted_card(
+                RecoveryTargetId::from_bytes([0x82; 32]),
+                card,
+            ))
+        }
+    }
+
+    impl RecoveryMaterialHost for CardHost {
+        fn target(&self) -> RecoveryTargetId {
+            RecoveryTargetId::from_bytes([0x82; 32])
+        }
+
+        fn provision(
+            &mut self,
+            request: RecoverySetupRequest,
+            interaction: KeyHostInteraction,
+            entropy: &mut impl protocol_crypto::EntropySource,
+        ) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+            if interaction != KeyHostInteraction::UserInitiated {
+                return Err(RecoveryMaterialError::InteractionRequired);
+            }
+            if self.bytes.is_none() {
+                let card = identity_root::RecoveryCard::generate(
+                    request.operation,
+                    request.profile,
+                    entropy,
+                )
+                .map_err(|_| RecoveryMaterialError::InvalidMaterial)?;
+                self.bytes = Some(card.expose_bytes());
+            }
+            self.import()
+        }
+
+        fn read(
+            &mut self,
+            receipt: RecoveryMaterialReceipt,
+            interaction: KeyHostInteraction,
+        ) -> Result<RecoveryMaterial, RecoveryMaterialError> {
+            if interaction != KeyHostInteraction::UserInitiated {
+                return Err(RecoveryMaterialError::InteractionRequired);
+            }
+            let material = self.import()?;
+            if material.receipt() != receipt {
+                return Err(RecoveryMaterialError::InvalidMaterial);
+            }
+            Ok(material)
+        }
+    }
+
+    let model = Rc::new(model::Model::default());
+    let mut keys = model::KeyHost::default();
+    let mut cards = CardHost::default();
+    let mut entropy = Entropy(0xb0);
+    let mut host = Host::create_installation(
+        model.repository(),
+        |store| {
+            Ok(support::objects::TestObjects {
+                namespace: Some(store),
+                ..Default::default()
+            })
+        },
+        &mut keys,
+        &mut cards,
+        RecoverySetupRequest {
+            target: RecoveryTargetId::from_bytes([0x82; 32]),
+            operation: OperationId::from_bytes([0xb1; 32]),
+            profile: IDENTITY_PROFILE,
+        },
+        EndpointId::from_bytes([0xb1; 32]),
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    let subject = host.status().subject.unwrap();
+    let shared_objects = host.objects().clone();
+
+    let space = SpaceId::from_bytes([0xb2; 32]);
+    let summary = host
+        .create_space(
+            OperationId::from_bytes([0xb3; 32]),
+            space,
+            PROFILE,
+            EntryName::new("BundleSnap").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let target = ResourceRef {
+        domain: summary.default_domain,
+        resource: ResourceId::from_bytes([0xb4; 32]),
+    };
+    let (v1, _, _) = host
+        .create_mounted_file(
+            FileImportId::from_bytes([0xb5; 32]),
+            OperationId::from_bytes([0xb6; 32]),
+            summary.space.root_ref(),
+            EntryName::new("bundle.bin").unwrap(),
+            target,
+            PROFILE,
+            b"bundle-v1-body",
+            &mut entropy,
+        )
+        .unwrap();
+    host.with_session_and_objects(|session, _, _| {
+        assert!(session.compact_snapshot(&mut entropy)?);
+        Ok(())
+    })
+    .unwrap();
+
+    // Commit another bundled edit in the tail AFTER compact_snapshot.
+    host.save_file(
+        FileImportId::from_bytes([0xb7; 32]),
+        target,
+        v1.version,
+        b"bundle-v2-tail-body",
+        &mut entropy,
+    )
+    .unwrap();
+    drop(host);
+
+    let mut reopened = Host::open_existing(
+        model.repository(),
+        |_| Ok(shared_objects.clone()),
+        &mut keys,
+        KeyHostInteraction::UserInitiated,
+        &mut entropy,
+    )
+    .unwrap();
+    reopened
+        .unlock(
+            subject,
+            &mut keys,
+            KeyHostInteraction::UserInitiated,
+            &mut entropy,
+        )
+        .unwrap();
+    assert_eq!(
+        reopened.read_file(target).unwrap().bytes,
+        b"bundle-v2-tail-body"
+    );
+    assert_eq!(
+        reopened
+            .list_directory(summary.space.root_ref())
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened.list_file_history(target).unwrap().versions.len(),
+        2
+    );
+}

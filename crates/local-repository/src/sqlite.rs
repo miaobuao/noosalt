@@ -34,7 +34,7 @@ fn open_directory(path: &Path) -> Result<DirectoryHandle, RepositoryError> {
 
 use protocol_types::codec::WireValue;
 use protocol_types::local::{EncryptedLocalRecordV1, RecordRevision};
-use protocol_types::{LocalRecordId, LocalStoreId};
+use protocol_types::{LocalRecordId, LocalStoreId, ObjectId};
 use replica_kernel::repository::{
     Repository, RepositoryError, RepositoryTransaction, StoredRecord,
 };
@@ -368,6 +368,66 @@ impl Repository for SqliteRepository {
             })
         })
         .transpose()
+    }
+
+    fn read_fingerprints(
+        &self,
+        keys: &[LocalRecordId],
+    ) -> Result<Vec<Option<(RecordRevision, ObjectId)>>, RepositoryError> {
+        if self.recovery_required {
+            return Err(RepositoryError::OutcomeUnknown);
+        }
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        struct TxGuard<'a> {
+            conn: &'a Connection,
+            active: bool,
+        }
+        impl Drop for TxGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
+            }
+        }
+        self.connection
+            .execute_batch("BEGIN DEFERRED")
+            .map_err(map_error)?;
+        let mut guard = TxGuard {
+            conn: &self.connection,
+            active: true,
+        };
+        let mut stmt = self
+            .connection
+            .prepare("SELECT revision, value FROM records WHERE key = ?1")
+            .map_err(map_error)?;
+        let mut out = Vec::with_capacity(keys.len());
+        for key in keys {
+            let mut rows = stmt.query([key.as_bytes().as_slice()]).map_err(map_error)?;
+            if let Some(row) = rows.next().map_err(map_error)? {
+                let revision = row
+                    .get_ref(0)
+                    .map_err(map_error)?
+                    .as_blob()
+                    .map_err(|_| RepositoryError::Corrupt)?;
+                let value = row
+                    .get_ref(1)
+                    .map_err(map_error)?
+                    .as_blob()
+                    .map_err(|_| RepositoryError::Corrupt)?;
+                out.push(Some((
+                    decode_revision(revision)?,
+                    ObjectId::for_stored_object(value),
+                )));
+            } else {
+                out.push(None);
+            }
+        }
+        drop(stmt);
+        self.connection.execute_batch("COMMIT").map_err(map_error)?;
+        guard.active = false;
+        Ok(out)
     }
 
     fn commit(&mut self, transaction: &RepositoryTransaction) -> Result<(), RepositoryError> {
@@ -815,5 +875,63 @@ mod tests {
                 "tamper={tamper}"
             );
         }
+    }
+
+    #[test]
+    fn read_fingerprints_matches_read_revisions_and_requires_recovery() {
+        let scratch = Scratch::new();
+        let mut repository = SqliteRepository::create(&scratch.0).unwrap();
+        let k1 = LocalRecordId::from_bytes([0x21; 32]);
+        let k2 = LocalRecordId::from_bytes([0x22; 32]);
+        let missing = LocalRecordId::from_bytes([0x23; 32]);
+
+        let tx = RepositoryTransaction {
+            require_empty: false,
+            writes: vec![
+                RecordWrite {
+                    key: k1,
+                    expected: None,
+                    value: record(11),
+                },
+                RecordWrite {
+                    key: k2,
+                    expected: None,
+                    value: record(22),
+                },
+            ],
+        };
+        repository.commit(&tx).unwrap();
+        repository
+            .commit(&RepositoryTransaction {
+                require_empty: false,
+                writes: vec![RecordWrite {
+                    key: k2,
+                    expected: Some(RecordRevision::FIRST),
+                    value: record(23),
+                }],
+            })
+            .unwrap();
+
+        assert_eq!(repository.read_fingerprints(&[]), Ok(Vec::new()));
+
+        let fps = repository.read_fingerprints(&[k1, missing, k2]).unwrap();
+        let expected: Vec<Option<(RecordRevision, ObjectId)>> = [k1, missing, k2]
+            .into_iter()
+            .map(|k| {
+                repository.read(k).unwrap().map(|stored| {
+                    (
+                        stored.revision,
+                        ObjectId::for_stored_object(&stored.value.to_canonical_bytes()),
+                    )
+                })
+            })
+            .collect();
+        assert_eq!(fps, expected);
+
+        repository.recovery_required = true;
+        assert_eq!(
+            repository.read_fingerprints(&[k1]),
+            Err(RepositoryError::OutcomeUnknown)
+        );
     }
 }

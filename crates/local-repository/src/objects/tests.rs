@@ -583,3 +583,95 @@ fn single_lstat_read_handles_empty_and_large_objects_and_detects_in_place_corrup
     symlink(&external, &empty_path).unwrap();
     assert_eq!(repository.read(empty_id), Err(RepositoryError::Corrupt));
 }
+
+#[test]
+fn publish_batch_persists_deduplicates_republishes_and_rejects_corrupt_conflicts() {
+    let scratch = Scratch::new();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+
+    let first = seal_object(
+        AccessDomainId::from_bytes([0x51; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"batch-first-payload",
+        &mut Entropy(0xa0),
+    )
+    .unwrap();
+    let second = seal_object(
+        AccessDomainId::from_bytes([0x51; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"batch-second-payload",
+        &mut Entropy(0xb0),
+    )
+    .unwrap();
+
+    assert_eq!(repository.publish_batch(&[]), Ok(Vec::new()));
+
+    // Duplicate entries in the same batch must collapse to one durable object.
+    let batch_ids = repository
+        .publish_batch(&[&first.object, &second.object, &first.object])
+        .unwrap();
+    assert_eq!(
+        batch_ids,
+        vec![first.object.id(), second.object.id(), first.object.id()]
+    );
+    assert_eq!(
+        std::fs::read_dir(scratch.root().join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Re-publishing the exact same objects idempotently returns the same IDs.
+    let third = seal_object(
+        AccessDomainId::from_bytes([0x51; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"batch-third-payload",
+        &mut Entropy(0xc0),
+    )
+    .unwrap();
+    let second_ids = repository
+        .publish_batch(&[&first.object, &third.object])
+        .unwrap();
+    assert_eq!(second_ids, vec![first.object.id(), third.object.id()]);
+
+    drop(repository);
+    let reopened = FileObjectRepository::open(scratch.root()).unwrap();
+    assert_eq!(
+        reopened.read(first.object.id()),
+        Ok(Some(first.object.clone()))
+    );
+    assert_eq!(
+        reopened.read(second.object.id()),
+        Ok(Some(second.object.clone()))
+    );
+    assert_eq!(
+        reopened.read(third.object.id()),
+        Ok(Some(third.object.clone()))
+    );
+    drop(reopened);
+
+    // Corrupting one published object causes publish_batch to fail closed.
+    let mut repository = FileObjectRepository::open(scratch.root()).unwrap();
+    let corrupt_path = repository.object_path(first.object.id());
+    let mut raw = std::fs::read(&corrupt_path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0xff;
+    std::fs::write(&corrupt_path, &raw).unwrap();
+
+    let fourth = seal_object(
+        AccessDomainId::from_bytes([0x51; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"batch-fourth-payload",
+        &mut Entropy(0xd0),
+    )
+    .unwrap();
+    assert_eq!(
+        repository.publish_batch(&[&first.object, &fourth.object]),
+        Err(RepositoryError::Corrupt)
+    );
+    assert!(repository.recovery_required);
+}

@@ -8,7 +8,9 @@ use protocol_types::{
 };
 use replica_kernel::files::{OpenedResourceFact, ResourceMetadata, SignedResourceFact};
 use replica_kernel::repository::{RecordWrite, Repository};
-use replica_kernel::retention::{ProtectionReason, ProtectionRoot, Retention, RetentionTransition};
+use replica_kernel::retention::{
+    ObjectDescriptor, ProtectionReason, ProtectionRoot, Retention, RetentionTransition,
+};
 use replica_kernel::{ControlCheckpoint, ControlTransition, Kernel};
 use zeroize::Zeroizing;
 
@@ -117,6 +119,10 @@ pub(crate) enum SessionEvent {
         shard_index: u32,
     },
     WriteResourceGrant(WriteResourceGrantEvent),
+    CommitBundle {
+        objects: Vec<ObjectDescriptor>,
+        admitted: Vec<SignedResourceFact>,
+    },
 }
 
 impl SessionEvent {
@@ -129,6 +135,14 @@ impl SessionEvent {
                 | Self::Custody(CustodyEvent::AcceptBundle(_))
         ) || matches!(self, Self::Admit(fact) if fact.encrypted.header.context.kind == ResourceKind::File)
             || matches!(self, Self::FileEdit(binding) if binding.status.revision == RecordRevision::FIRST)
+            || matches!(
+                self,
+                Self::CommitBundle { objects, admitted }
+                    if !objects.is_empty()
+                        || admitted
+                            .iter()
+                            .any(|f| f.encrypted.header.context.kind == ResourceKind::File)
+            )
     }
 
     pub fn protect_original(
@@ -163,17 +177,62 @@ impl SessionEvent {
         write_grants: &mut WriteResourceGrantIndex,
         store: &EncryptedStore<impl Repository>,
     ) -> Result<(), IntentError> {
+        let mut phase_cache = crate::facts::PhaseSecretCache::new();
+        self.apply_cached(
+            kernel,
+            retention,
+            work,
+            user_setup,
+            control_work,
+            protection,
+            custody,
+            outbox,
+            pairing,
+            invitations,
+            seal_cache,
+            key_shards,
+            write_grants,
+            store,
+            &mut phase_cache,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn apply_cached(
+        &self,
+        kernel: &mut Kernel,
+        retention: &mut Retention,
+        work: &mut WorkIndex,
+        user_setup: &mut UserSetupState,
+        control_work: &mut DomainControlWorkIndex,
+        protection: &mut ProtectionIndex,
+        custody: &mut CustodyIndex,
+        outbox: &mut ManagementOutboxIndex,
+        pairing: &mut PairingIndex,
+        invitations: &mut InvitationIndex,
+        seal_cache: &mut ResourceSealProofIndex,
+        key_shards: &mut InstalledKeyShardIndex,
+        write_grants: &mut WriteResourceGrantIndex,
+        store: &EncryptedStore<impl Repository>,
+        phase_cache: &mut crate::facts::PhaseSecretCache,
+    ) -> Result<(), IntentError> {
         match self {
-            Self::Control(transition) => crate::facts::apply_control(kernel, store, transition)?,
+            Self::Control(transition) => {
+                crate::facts::apply_control_cached(kernel, store, transition, phase_cache)?
+            }
             Self::Admit(fact) => {
-                let opened = crate::facts::open_original(kernel, store, fact)?;
+                let opened = crate::facts::open_original_cached(kernel, store, fact, phase_cache)?;
                 kernel.replay_admission(&opened)?;
                 Self::protect_original(&opened, retention)?;
             }
             Self::Retention(transition) => transition.apply(retention)?,
             Self::RetainHistory(fact) => {
-                kernel
-                    .retain_history_candidate(&crate::facts::open_original(kernel, store, fact)?)?;
+                kernel.retain_history_candidate(&crate::facts::open_original_cached(
+                    kernel,
+                    store,
+                    fact,
+                    phase_cache,
+                )?)?;
             }
             Self::StageObjectWork(binding) => {
                 if work.get(binding.subject, binding.id).is_some() {
@@ -225,8 +284,9 @@ impl SessionEvent {
             Self::CachePrivateKey(binding) => {
                 kernel.check_private_key_observation(binding.subject, binding.key)?
             }
-            Self::PrepareFileCandidate(fact) => kernel
-                .replay_file_preparation(&crate::facts::open_original(kernel, store, fact)?)?,
+            Self::PrepareFileCandidate(fact) => kernel.replay_file_preparation(
+                &crate::facts::open_original_cached(kernel, store, fact, phase_cache)?,
+            )?,
             Self::UserSetup(event) => user_setup.apply(*event, kernel)?,
             Self::PrepareDomainControl(preparation) => {
                 control_work.record(preparation, kernel)?;
@@ -272,6 +332,17 @@ impl SessionEvent {
                 key_shards.record(*domain, *distribution, *shard_index);
             }
             Self::WriteResourceGrant(event) => write_grants.apply(event, kernel)?,
+            Self::CommitBundle { objects, admitted } => {
+                for descriptor in objects {
+                    retention.record_descriptor(descriptor)?;
+                }
+                for fact in admitted {
+                    let opened =
+                        crate::facts::open_original_cached(kernel, store, fact, phase_cache)?;
+                    kernel.replay_admission(&opened)?;
+                    Self::protect_original(&opened, retention)?;
+                }
+            }
         }
         Ok(())
     }
@@ -392,6 +463,18 @@ impl WireValue for SessionEvent {
                 encoder.unsigned(25);
                 event.encode(encoder);
             }
+            Self::CommitBundle { objects, admitted } => {
+                encoder.unsigned(26);
+                encoder.array(2);
+                encoder.array(objects.len() as u64);
+                for descriptor in objects {
+                    descriptor.encode(encoder);
+                }
+                encoder.array(admitted.len() as u64);
+                for fact in admitted {
+                    fact.encode(encoder);
+                }
+            }
         }
     }
 
@@ -451,6 +534,23 @@ impl WireValue for SessionEvent {
             25 => Ok(Self::WriteResourceGrant(WriteResourceGrantEvent::decode(
                 decoder,
             )?)),
+            26 => {
+                decoder.array(2)?;
+                let obj_len = decoder.array_len()?;
+                let mut objects = Vec::with_capacity(obj_len.min(1024) as usize);
+                for _ in 0..obj_len {
+                    objects.push(ObjectDescriptor::decode(decoder)?);
+                }
+                let adm_len = decoder.array_len()?;
+                let mut admitted = Vec::with_capacity(adm_len.min(64) as usize);
+                for _ in 0..adm_len {
+                    admitted.push(SignedResourceFact::decode(decoder)?);
+                }
+                if objects.is_empty() && admitted.is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::CommitBundle { objects, admitted })
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }
@@ -586,4 +686,23 @@ pub(crate) fn check_frontier(
         return Err(IntentError::InvalidSessionState);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn empty_commit_bundle_is_rejected_by_decoder() {
+        let empty = SessionEvent::CommitBundle {
+            objects: Vec::new(),
+            admitted: Vec::new(),
+        };
+        let encoded = empty.to_canonical_bytes();
+        assert_eq!(
+            SessionEvent::from_canonical_bytes(&encoded),
+            Err(DecodeError::InvalidValue)
+        );
+    }
 }

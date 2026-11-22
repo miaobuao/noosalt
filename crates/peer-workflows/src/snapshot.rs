@@ -38,23 +38,27 @@ pub(crate) enum KernelReplayEntry {
 }
 
 impl KernelReplayEntry {
-    pub fn from_session_event(
+    pub fn extend_from_session_event(
         sequence: u64,
         entry_id: ObjectId,
         event: &SessionEvent,
-    ) -> Option<Self> {
+        out: &mut Vec<Self>,
+    ) {
         match event {
-            SessionEvent::Control(transition) => Some(Self::Control {
+            SessionEvent::Control(transition) => out.push(Self::Control {
                 sequence,
                 entry_id,
                 transition: transition.clone(),
             }),
-            SessionEvent::Admit(fact) => Some(Self::Admit(fact.clone())),
-            SessionEvent::RetainHistory(fact) => Some(Self::RetainHistory(fact.clone())),
+            SessionEvent::Admit(fact) => out.push(Self::Admit(fact.clone())),
+            SessionEvent::RetainHistory(fact) => out.push(Self::RetainHistory(fact.clone())),
             SessionEvent::PrepareFileCandidate(fact) => {
-                Some(Self::PrepareFileCandidate(fact.clone()))
+                out.push(Self::PrepareFileCandidate(fact.clone()))
             }
-            _ => None,
+            SessionEvent::CommitBundle { admitted, .. } => {
+                out.extend(admitted.iter().cloned().map(Self::Admit));
+            }
+            _ => {}
         }
     }
 }

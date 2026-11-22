@@ -1,9 +1,11 @@
 use protocol_crypto::EntropySource;
+use protocol_types::cipher::CipherObjectV1;
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{AccessDomainId, DomainControlId, FactId, ResourceKind};
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
-use replica_kernel::repository::{RecordWrite, Repository, RepositoryError};
+use replica_kernel::repository::{ObjectRepository, RecordWrite, Repository, RepositoryError};
+use replica_kernel::retention::ObjectDescriptor;
 use replica_kernel::{ControlTransition, Kernel, PreparedAdmission};
 
 use super::{ControlGuardStage, DeferredWrite, PendingTransition, ResourceSession};
@@ -255,6 +257,7 @@ impl<R: Repository> ResourceSession<R> {
                     | SessionEvent::CacheResourceSealProof(_)
                     | SessionEvent::InstallKeyShard { .. }
                     | SessionEvent::WriteResourceGrant(_)
+                    | SessionEvent::CommitBundle { .. }
             )
         {
             return Ok(());
@@ -402,11 +405,12 @@ impl<R: Repository> ResourceSession<R> {
         self.user_setup
             .observe_local_initialization(&entry, &self.store)?;
         self.control_evidence.observe(count, entry_id, &entry.event);
-        if let Some(replay_entry) =
-            KernelReplayEntry::from_session_event(count, entry_id, &entry.event)
-        {
-            self.kernel_replay.push(replay_entry);
-        }
+        KernelReplayEntry::extend_from_session_event(
+            count,
+            entry_id,
+            &entry.event,
+            &mut self.kernel_replay,
+        );
         self.effects.extend(entry.effects);
         self.retention_events = frontier.checkpoint.retention;
         self.frontier = frontier;
@@ -503,5 +507,83 @@ impl<R: Repository> ResourceSession<R> {
         }
         result?;
         Ok(id)
+    }
+
+    /// Atomically publish objects and admit one or more prepared resource facts
+    /// alongside their idempotency operation records in a single journal/SQLite commit.
+    pub(crate) fn commit_bundle(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        cipher_objects: &[&CipherObjectV1],
+        prepared_admissions: Vec<PreparedAdmission>,
+        writes: Vec<RecordWrite>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<Vec<FactId>, IntentError> {
+        self.check_ready()?;
+        self.check_object_repository(objects)?;
+        if cipher_objects.is_empty() && prepared_admissions.is_empty() {
+            return Err(IntentError::InvalidSessionState);
+        }
+        for prepared in &prepared_admissions {
+            self.kernel.check_prepared_admission(prepared)?;
+            drop(crate::facts::load_fact_secret(
+                &self.kernel,
+                &self.store,
+                &prepared.fact().original().encrypted.header.context,
+            )?);
+        }
+        let mut descriptors = Vec::with_capacity(cipher_objects.len());
+        for &object in cipher_objects {
+            let descriptor = ObjectDescriptor::of(object)?;
+            self.retention.check_publication(&descriptor)?;
+            descriptors.push(descriptor);
+        }
+
+        if !cipher_objects.is_empty() {
+            objects.recover()?;
+            let published = objects.publish_batch(cipher_objects)?;
+            if published.len() != descriptors.len()
+                || published
+                    .iter()
+                    .zip(&descriptors)
+                    .any(|(id, desc)| *id != desc.id())
+            {
+                return Err(RepositoryError::Corrupt.into());
+            }
+        }
+
+        self.blocked = true;
+        for descriptor in &descriptors {
+            self.retention.record_descriptor(descriptor)?;
+        }
+        let mut admitted_ids = Vec::with_capacity(prepared_admissions.len());
+        let mut originals = Vec::with_capacity(prepared_admissions.len());
+        let mut any_file = false;
+        for prepared in prepared_admissions {
+            let fact = prepared.fact().clone();
+            let id = self.kernel.commit_admission(prepared)?;
+            SessionEvent::protect_original(&fact, &mut self.retention)?;
+            if fact.original().encrypted.header.context.kind == ResourceKind::File {
+                any_file = true;
+            }
+            admitted_ids.push(id);
+            originals.push(fact.original().clone());
+        }
+        let result = self.persist_event(
+            SessionEvent::CommitBundle {
+                objects: descriptors.clone(),
+                admitted: originals,
+            },
+            writes,
+            entropy,
+        );
+        for descriptor in &descriptors {
+            self.body_demands.published(descriptor.id());
+        }
+        if any_file {
+            self.protection_changes.changed_all();
+        }
+        result?;
+        Ok(admitted_ids)
     }
 }

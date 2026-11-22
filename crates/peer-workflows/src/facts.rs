@@ -1,12 +1,47 @@
 use protocol_crypto::PhaseSecret;
 use protocol_types::fact::FactContextV1;
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
+use replica_kernel::keys::PhaseSecretBinding;
 use replica_kernel::repository::Repository;
 use replica_kernel::{ControlTransition, Kernel};
 
 use crate::IntentError;
 use crate::secrets::StoredPhaseSecret;
 use crate::store::EncryptedStore;
+
+/// Per-replay cache of already verified/loaded phase secrets so cold-start
+/// journal replay decodes each phase secret once instead of once per admitted fact.
+pub(crate) struct PhaseSecretCache {
+    entries: Vec<(PhaseSecretBinding, PhaseSecret)>,
+}
+
+impl PhaseSecretCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get_or_load<'a>(
+        &'a mut self,
+        store: &EncryptedStore<impl Repository>,
+        source: &PhaseSecretBinding,
+        guard: &mut impl FnMut() -> Result<(), IntentError>,
+    ) -> Result<&'a PhaseSecret, IntentError> {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(binding, _)| binding == source)
+        {
+            return Ok(&self.entries[pos].1);
+        }
+        let secret = StoredPhaseSecret::load_with_guard(store, source, guard)?
+            .ok_or(IntentError::UnknownPhaseSecret)?
+            .secret;
+        self.entries.push((source.clone(), secret));
+        Ok(&self.entries.last().expect("just pushed").1)
+    }
+}
 
 /// Internal validation only. Public output and preparation must establish their
 /// own current qualification before using historical material.
@@ -29,35 +64,74 @@ pub(crate) fn open_original(
     open_original_with_guard(kernel, store, original, &mut |_| Ok(()))
 }
 
+pub(crate) fn open_original_cached(
+    kernel: &Kernel,
+    store: &EncryptedStore<impl Repository>,
+    original: &SignedResourceFact,
+    cache: &mut PhaseSecretCache,
+) -> Result<OpenedResourceFact, IntentError> {
+    open_original_with_guard_inner(kernel, store, original, Some(cache), &mut |_| Ok(()))
+}
+
 pub(crate) fn open_original_with_guard(
     kernel: &Kernel,
     store: &EncryptedStore<impl Repository>,
     original: &SignedResourceFact,
     guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
 ) -> Result<OpenedResourceFact, IntentError> {
+    open_original_with_guard_inner(kernel, store, original, None, guard)
+}
+
+fn open_original_with_guard_inner(
+    kernel: &Kernel,
+    store: &EncryptedStore<impl Repository>,
+    original: &SignedResourceFact,
+    cache: Option<&mut PhaseSecretCache>,
+    guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+) -> Result<OpenedResourceFact, IntentError> {
     guard(kernel)?;
     let context = &original.encrypted.header.context;
     let evidence = kernel.historical_fact_evidence(context)?;
     let source = evidence.source();
-    let secret = StoredPhaseSecret::load_with_guard(store, source, &mut || guard(kernel))?
-        .ok_or(IntentError::UnknownPhaseSecret)?
-        .secret;
-    guard(kernel)?;
-    Ok(OpenedResourceFact::open(original.clone(), source, &secret)?)
+    match cache {
+        Some(cache) => {
+            let secret = cache.get_or_load(store, source, &mut || guard(kernel))?;
+            guard(kernel)?;
+            Ok(OpenedResourceFact::open(original.clone(), source, secret)?)
+        }
+        None => {
+            let secret = StoredPhaseSecret::load_with_guard(store, source, &mut || guard(kernel))?
+                .ok_or(IntentError::UnknownPhaseSecret)?
+                .secret;
+            guard(kernel)?;
+            Ok(OpenedResourceFact::open(original.clone(), source, &secret)?)
+        }
+    }
 }
 
-pub(crate) fn apply_control(
+pub(crate) fn apply_control_cached(
     kernel: &mut Kernel,
     store: &EncryptedStore<impl Repository>,
     transition: &ControlTransition,
+    cache: &mut PhaseSecretCache,
 ) -> Result<(), IntentError> {
-    apply_control_with_guard(kernel, store, transition, &mut |_| Ok(()))
+    apply_control_with_guard_inner(kernel, store, transition, Some(cache), &mut |_| Ok(()))
 }
 
 pub(crate) fn apply_control_with_guard(
     kernel: &mut Kernel,
     store: &EncryptedStore<impl Repository>,
     transition: &ControlTransition,
+    guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
+) -> Result<(), IntentError> {
+    apply_control_with_guard_inner(kernel, store, transition, None, guard)
+}
+
+fn apply_control_with_guard_inner(
+    kernel: &mut Kernel,
+    store: &EncryptedStore<impl Repository>,
+    transition: &ControlTransition,
+    mut cache: Option<&mut PhaseSecretCache>,
     guard: &mut impl FnMut(&Kernel) -> Result<(), IntentError>,
 ) -> Result<(), IntentError> {
     guard(kernel)?;
@@ -73,7 +147,13 @@ pub(crate) fn apply_control_with_guard(
         for original in facts {
             let context = &original.encrypted.header.context;
             if !kernel.has_resource_fact(context.domain, context.resource, original.id())? {
-                let opened = open_original_with_guard(kernel, store, original, guard)?;
+                let opened = open_original_with_guard_inner(
+                    kernel,
+                    store,
+                    original,
+                    cache.as_deref_mut(),
+                    guard,
+                )?;
                 guard(kernel)?;
                 kernel.retain_history_candidate(&opened)?;
             }

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use protocol_types::cipher::CipherObjectV1;
+use protocol_types::codec::WireValue;
 use protocol_types::local::{EncryptedLocalRecordV1, RecordRevision};
 use protocol_types::{LocalRecordId, LocalStoreId, ObjectId};
 
@@ -86,6 +87,24 @@ pub trait Repository {
 
     fn read(&self, key: LocalRecordId) -> Result<Option<StoredRecord>, RepositoryError>;
 
+    /// Batch-read `(revision, blake3(canonical_value_bytes))` for session effect
+    /// verification without decoding every record payload.
+    fn read_fingerprints(
+        &self,
+        keys: &[LocalRecordId],
+    ) -> Result<Vec<Option<(RecordRevision, ObjectId)>>, RepositoryError> {
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            out.push(self.read(key)?.map(|rec| {
+                (
+                    rec.revision,
+                    ObjectId::for_stored_object(&rec.value.to_canonical_bytes()),
+                )
+            }));
+        }
+        Ok(out)
+    }
+
     /// Compare all expectations and apply all writes atomically. Ok requires
     /// the platform's durable commit barrier, including namespace durability.
     /// Err must never be interpreted as proof that no commit happened.
@@ -109,6 +128,19 @@ pub trait ObjectRepository {
     /// Ok includes file and namespace barriers. Errors do not prove absence;
     /// callers must preserve transaction roots and recover before retrying.
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError>;
+
+    /// Publish a batch of immutable objects with a single namespace durability
+    /// barrier where the backend supports it.
+    fn publish_batch(
+        &mut self,
+        objects: &[&CipherObjectV1],
+    ) -> Result<Vec<ObjectId>, RepositoryError> {
+        let mut ids = Vec::with_capacity(objects.len());
+        for object in objects {
+            ids.push(self.publish(object)?);
+        }
+        Ok(ids)
+    }
 
     /// Host-only eviction after a durable Deleting mark and a fresh retention
     /// ticket check. Ok includes the namespace barrier, even if already absent.

@@ -3,6 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use protocol_crypto::{DomainIndexKey, EntropySource};
+use protocol_types::cipher::CipherObjectV1;
+use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::seal::HistorySealIndex;
 use protocol_types::{
     AccessDomainId, CanonicalSet, EntryId, EntryName, FactId, FileImportId, FileVersionId,
@@ -11,10 +13,14 @@ use protocol_types::{
 };
 use replica_kernel::authority::Role;
 use replica_kernel::files::{FileContentRef, ResourceMetadata};
+use replica_kernel::objects::{
+    FileChunker, ManifestBuilder, ManifestDescriptor, seal_chunk, seal_manifest,
+};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository, Repository};
 use replica_kernel::{Caller, FileReadRequest, LocalWorkHandle, RuleError, Subject};
 
-use crate::directories::DirectoryWriteIntent;
+use crate::directories::{DirectoryOperation, DirectoryWriteIntent};
+use crate::operation::FileOperation;
 use crate::{
     DirectoryIntentService, FileImportAppend, FileImportInput, FileImportOrigin, FileImportPhase,
     FileImportResult, FileImportStatus, FileIntentService, FileOperationStage, FileProtectionPhase,
@@ -239,40 +245,28 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
             let parent_policy =
                 super::directories::validate_writable_parent_directory(session, caller, parent)?;
             let child_policy = write_policy.unwrap_or(parent_policy);
-            let receipt = write_whole_file_in_services(
+            let (receipt, mounted) = commit_whole_file(
                 session,
                 objects,
                 caller,
                 files,
                 import,
                 target,
-                Some(profile),
-                None,
-                Some(child_policy),
-                bytes,
-                entropy,
-            )?;
-            let mount_grant = session
-                .resolve_needed_write_grant(caller, parent)?
-                .map(Box::new);
-            let mount_status = directories.execute_with_stored_keys_with_grant(
-                session,
-                caller,
-                mount_operation,
-                DirectoryWriteIntent::CreateEntry {
-                    directory: parent,
-                    name,
-                    target,
+                WholeFileSpec::Create {
+                    profile,
+                    write_policy: child_policy,
                 },
-                mount_grant,
+                bytes,
+                Some(MountSpec {
+                    directories,
+                    operation: mount_operation,
+                    parent,
+                    name,
+                }),
                 entropy,
             )?;
-            let entry = mount_status
-                .entry
-                .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
-            let mount_fact = mount_status
-                .metadata
-                .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
+            let (entry, mount_fact) =
+                mounted.ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
             Ok((receipt, entry, mount_fact))
         })
     }
@@ -339,39 +333,19 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         }
         let parents = CanonicalSet::new(parents);
         self.with_services(|session, objects, caller, files, _| {
-            let work = session.kernel()?.open_local_work(caller)?;
-            let handle = session
-                .kernel()?
-                .open_domain_index_handle(caller, target.domain)?;
-            let index = session.load_domain_index_key(caller, &handle)?;
-            let result = ingest_bytes_and_construct(
-                session,
-                objects,
-                &work,
-                import,
-                target,
-                FileImportOrigin::WholeMerge {
-                    parents: parents.clone(),
-                },
-                &index,
-                bytes,
-                entropy,
-            )?;
-            let content = FileContentRef::new(Arc::new(result.root))?;
-            let intent = FileWriteIntent::Merge {
-                target,
-                parents,
-                content,
-            };
-            commit_file_intent(
+            let (receipt, _) = commit_whole_file(
                 session,
                 objects,
                 caller,
                 files,
-                OperationId::for_file_import(import),
-                intent,
+                import,
+                target,
+                WholeFileSpec::Merge { parents },
+                bytes,
+                None,
                 entropy,
-            )
+            )?;
+            Ok(receipt)
         })
     }
 
@@ -1215,6 +1189,472 @@ fn append_import_slice<R: Repository>(
     Ok(())
 }
 
+#[derive(Clone, Debug)]
+enum WholeFileSpec {
+    Create {
+        profile: ProtocolProfileId,
+        write_policy: ResourceWritePolicy,
+    },
+    Save {
+        base: FileVersionId,
+    },
+    Merge {
+        parents: CanonicalSet<FileVersionId>,
+    },
+}
+
+impl WholeFileSpec {
+    fn into_intent(self, target: ResourceRef, content: FileContentRef) -> FileWriteIntent {
+        match self {
+            Self::Create {
+                profile,
+                write_policy,
+            } => FileWriteIntent::Create {
+                target,
+                profile,
+                content,
+                write_policy,
+            },
+            Self::Save { base } => FileWriteIntent::Save {
+                target,
+                base,
+                content,
+            },
+            Self::Merge { parents } => FileWriteIntent::Merge {
+                target,
+                parents,
+                content,
+            },
+        }
+    }
+
+    fn matches_committed(
+        &self,
+        intent: &FileWriteIntent,
+        target: ResourceRef,
+        byte_len: u64,
+    ) -> bool {
+        match (intent, self) {
+            (
+                FileWriteIntent::Create {
+                    target: t,
+                    profile: p,
+                    content,
+                    write_policy: wp,
+                },
+                Self::Create {
+                    profile,
+                    write_policy,
+                },
+            ) => *t == target && p == profile && wp == write_policy && content.length() == byte_len,
+            (
+                FileWriteIntent::Save {
+                    target: t,
+                    base: b,
+                    content,
+                },
+                Self::Save { base },
+            ) => *t == target && b == base && content.length() == byte_len,
+            (
+                FileWriteIntent::Merge {
+                    target: t,
+                    parents: ps,
+                    content,
+                },
+                Self::Merge { parents },
+            ) => *t == target && ps == parents && content.length() == byte_len,
+            _ => false,
+        }
+    }
+
+    fn fallback_parts(
+        &self,
+    ) -> (
+        FileImportOrigin,
+        Option<ProtocolProfileId>,
+        Option<FileVersionId>,
+        Option<ResourceWritePolicy>,
+    ) {
+        match self {
+            Self::Create {
+                profile,
+                write_policy,
+            } => (
+                FileImportOrigin::Whole { base: None },
+                Some(*profile),
+                None,
+                Some(*write_policy),
+            ),
+            Self::Save { base } => (
+                FileImportOrigin::Whole { base: Some(*base) },
+                None,
+                Some(*base),
+                None,
+            ),
+            Self::Merge { parents } => (
+                FileImportOrigin::WholeMerge {
+                    parents: parents.clone(),
+                },
+                None,
+                None,
+                None,
+            ),
+        }
+    }
+}
+
+struct MountSpec<'a> {
+    directories: &'a DirectoryIntentService,
+    operation: OperationId,
+    parent: ResourceRef,
+    name: EntryName,
+}
+
+fn seal_whole_file_in_memory(
+    domain: AccessDomainId,
+    index: &DomainIndexKey,
+    bytes: &[u8],
+    entropy: &mut impl EntropySource,
+) -> Result<(ManifestDescriptor, Vec<CipherObjectV1>), ProductError> {
+    let mut chunker = FileChunker::new(index);
+    let mut builder = ManifestBuilder::new(domain);
+    let mut objects = Vec::new();
+    let mut remaining = bytes;
+    let mut input_finished = false;
+
+    loop {
+        if let Some(pending) = builder.pending_manifest() {
+            let sealed = seal_manifest(domain, pending.node(), pending.position(), entropy)?;
+            let obj = sealed.object.clone();
+            builder.accept_manifest(sealed)?;
+            objects.push(obj);
+            continue;
+        }
+        if let Some(plaintext) = chunker.pending_bytes() {
+            let sealed = seal_chunk(index, plaintext, entropy)?;
+            let descriptor = sealed.descriptor;
+            let obj = sealed.object;
+            builder.push_chunk(descriptor)?;
+            chunker.consume_chunk()?;
+            objects.push(obj);
+            if chunker.is_complete() {
+                builder.finish_input();
+            }
+            continue;
+        }
+        if !remaining.is_empty() {
+            let accepted = chunker.push(remaining)?;
+            if accepted == 0 {
+                return Err(IntentError::InvalidFileImport.into());
+            }
+            remaining = &remaining[accepted..];
+            continue;
+        }
+        if !input_finished {
+            chunker.finish_input();
+            input_finished = true;
+            if chunker.is_complete() {
+                builder.finish_input();
+            }
+            continue;
+        }
+        break;
+    }
+
+    Ok((builder.into_root()?, objects))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn commit_whole_file<R: Repository>(
+    session: &mut ResourceSession<R>,
+    objects: &mut impl ObjectRepository,
+    caller: &Caller,
+    files: &mut FileIntentService,
+    import: FileImportId,
+    target: ResourceRef,
+    spec: WholeFileSpec,
+    bytes: &[u8],
+    mount: Option<MountSpec<'_>>,
+    entropy: &mut impl EntropySource,
+) -> Result<(FileSaveReceipt, Option<(EntryId, FactId)>), ProductError> {
+    let subject = session.kernel()?.caller_subject(caller)?;
+    let file_op_id = OperationId::for_file_import(import);
+    let has_import = session.has_file_import(subject, import);
+    let (existing_file, existing_dir) = {
+        let (_, store) = session.parts()?;
+        let file_key = FileOperation::key(store, subject, file_op_id)?;
+        let existing_file = FileOperation::load(store, file_key, subject, file_op_id)?;
+        let existing_dir = if let Some(mount) = &mount {
+            let dir_key = DirectoryOperation::key(store, subject, mount.operation)?;
+            DirectoryOperation::load(store, dir_key, subject, mount.operation)?
+        } else {
+            None
+        };
+        (existing_file, existing_dir)
+    };
+
+    if !has_import && existing_file.is_none() && existing_dir.is_none() {
+        let file_grant = session.resolve_needed_write_grant(caller, target)?;
+        let mount_grant = match &mount {
+            Some(mount) => session.resolve_needed_write_grant(caller, mount.parent)?,
+            None => None,
+        };
+        let handle = session
+            .kernel()?
+            .open_domain_index_handle(caller, target.domain)?;
+        let index = session.load_domain_index_key(caller, &handle)?;
+        session
+            .kernel()?
+            .open_read(caller, target.domain, target.resource, &[])?;
+        if let Some(mount) = &mount {
+            session
+                .kernel()?
+                .open_read(caller, mount.parent.domain, mount.parent.resource, &[])?;
+        }
+        let (root, cipher_objects) =
+            seal_whole_file_in_memory(target.domain, &index, bytes, entropy)?;
+        let content = FileContentRef::new(Arc::new(root))?;
+        let file_intent = spec.into_intent(target, content);
+        let signer = session.local_device_key(subject)?;
+
+        let (file_prepared, file_write, mount_prepared, dir_write, mount_ids) = {
+            let (kernel, store) = session.parts()?;
+            let file_grant_box = file_grant.map(Box::new);
+            FileIntentService::check_access(
+                kernel,
+                caller,
+                &file_intent,
+                file_grant_box.as_deref(),
+            )?;
+            let proposal = FileIntentService::resolve(kernel, caller, &file_intent)?;
+            let plan =
+                kernel.plan_file_version_with_grant(caller, &proposal, file_grant_box.clone())?;
+            let file_fixed = plan.fact().clone();
+            kernel.check_file_fact_context_with_grant(
+                caller,
+                &file_fixed.context(),
+                file_grant_box.as_deref(),
+            )?;
+            let file_secret = crate::facts::load_fact_secret(kernel, store, &file_fixed.context())?;
+            let file_prepared = kernel.prepare_fixed_file_admission(
+                caller,
+                &file_fixed,
+                &file_secret,
+                &signer,
+                entropy,
+            )?;
+            let file_op = FileOperation {
+                subject,
+                id: file_op_id,
+                intent: file_intent,
+                fact: Some(file_fixed),
+                candidate: Some(file_prepared.fact().original().clone()),
+                committed: true,
+                write_grant: file_grant_box,
+            };
+            let file_key = FileOperation::key(store, subject, file_op_id)?;
+            let file_write = store.prepare_write(
+                file_key,
+                LocalRecordPurpose::FileOperation,
+                None,
+                &file_op,
+                entropy,
+            )?;
+
+            if let Some(mount) = &mount {
+                let dir_grant_box = mount_grant.map(Box::new);
+                let dir_intent = DirectoryWriteIntent::CreateEntry {
+                    directory: mount.parent,
+                    name: mount.name.clone(),
+                    target,
+                };
+                DirectoryIntentService::check_access(
+                    kernel,
+                    caller,
+                    &dir_intent,
+                    dir_grant_box.as_deref(),
+                )?;
+                let (profile, parents, change) =
+                    DirectoryIntentService::resolve(kernel, caller, &dir_intent, entropy)?;
+                let dir_plan = kernel.plan_directory_change_with_grant(
+                    caller,
+                    mount.parent,
+                    profile,
+                    parents,
+                    change,
+                    dir_grant_box.clone(),
+                )?;
+                let dir_fixed = dir_plan.fact().clone();
+                kernel.check_directory_fact_context_with_grant(
+                    caller,
+                    &dir_fixed.context(),
+                    dir_grant_box.as_deref(),
+                )?;
+                let dir_secret =
+                    crate::facts::load_fact_secret(kernel, store, &dir_fixed.context())?;
+                let mount_prepared = kernel.prepare_fixed_directory_admission(
+                    caller,
+                    &dir_fixed,
+                    &dir_secret,
+                    &signer,
+                    entropy,
+                )?;
+                let dir_op = DirectoryOperation {
+                    subject,
+                    id: mount.operation,
+                    intent: dir_intent,
+                    fact: Some(dir_fixed),
+                    candidate: Some(mount_prepared.fact().original().clone()),
+                    committed: true,
+                    write_grant: dir_grant_box,
+                };
+                let dir_key = DirectoryOperation::key(store, subject, mount.operation)?;
+                let dir_write = store.prepare_write(
+                    dir_key,
+                    LocalRecordPurpose::DirectoryOperation,
+                    None,
+                    &dir_op,
+                    entropy,
+                )?;
+                let status = dir_op.status(RecordRevision::FIRST);
+                let entry_id = status
+                    .entry
+                    .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
+                let fact_id = status
+                    .metadata
+                    .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
+                (
+                    file_prepared,
+                    file_write,
+                    Some(mount_prepared),
+                    Some(dir_write),
+                    Some((entry_id, fact_id)),
+                )
+            } else {
+                (file_prepared, file_write, None, None, None)
+            }
+        };
+
+        let mut prepared_admissions = vec![file_prepared];
+        let mut writes = vec![file_write];
+        if let (Some(mp), Some(dw)) = (mount_prepared, dir_write) {
+            prepared_admissions.push(mp);
+            writes.push(dw);
+        }
+        let obj_refs: Vec<&CipherObjectV1> = cipher_objects.iter().collect();
+        let admitted =
+            session.commit_bundle(objects, &obj_refs, prepared_admissions, writes, entropy)?;
+        let fact_id = admitted
+            .first()
+            .copied()
+            .ok_or(ProductError::Intent(IntentError::InvalidOperation))?;
+        let receipt = receipt_for_committed(session, caller, file_op_id, target, fact_id)?;
+        return Ok((receipt, mount_ids));
+    }
+
+    if !has_import
+        && let Some((file_op, _)) = existing_file
+        && file_op.committed
+    {
+        let file_grant = session.resolve_needed_write_grant(caller, target)?;
+        {
+            let kernel = session.kernel()?;
+            FileIntentService::check_access(
+                kernel,
+                caller,
+                &file_op.intent,
+                file_op.write_grant.as_deref(),
+            )?;
+            FileIntentService::check_result(kernel, caller, &file_op)?;
+        }
+        if file_op.write_grant.as_deref() != file_grant.as_ref()
+            || !spec.matches_committed(&file_op.intent, target, bytes.len() as u64)
+        {
+            return Err(IntentError::OperationConflict.into());
+        }
+        let fact_id = file_op
+            .candidate
+            .as_ref()
+            .ok_or(ProductError::Intent(IntentError::InvalidOperation))?
+            .id();
+        let receipt = receipt_for_committed(session, caller, file_op_id, target, fact_id)?;
+        let mount_ids = if let Some(mount) = mount {
+            let mount_grant = session
+                .resolve_needed_write_grant(caller, mount.parent)?
+                .map(Box::new);
+            let mount_status = mount.directories.execute_with_stored_keys_with_grant(
+                session,
+                caller,
+                mount.operation,
+                DirectoryWriteIntent::CreateEntry {
+                    directory: mount.parent,
+                    name: mount.name,
+                    target,
+                },
+                mount_grant,
+                entropy,
+            )?;
+            Some((
+                mount_status
+                    .entry
+                    .ok_or(ProductError::Intent(IntentError::InvalidOperation))?,
+                mount_status
+                    .metadata
+                    .ok_or(ProductError::Intent(IntentError::InvalidOperation))?,
+            ))
+        } else {
+            None
+        };
+        return Ok((receipt, mount_ids));
+    }
+
+    // Fallback to chunk-by-chunk durable FileImport for already-started partial
+    // or conflicting resumable imports/operations.
+    let (origin, profile, base, create_policy) = spec.fallback_parts();
+    let receipt = write_whole_file_resumable(
+        session,
+        objects,
+        caller,
+        files,
+        import,
+        target,
+        origin,
+        profile,
+        base,
+        create_policy,
+        bytes,
+        entropy,
+    )?;
+    let mount_ids = if let Some(mount) = mount {
+        let mount_grant = session
+            .resolve_needed_write_grant(caller, mount.parent)?
+            .map(Box::new);
+        let mount_status = mount.directories.execute_with_stored_keys_with_grant(
+            session,
+            caller,
+            mount.operation,
+            DirectoryWriteIntent::CreateEntry {
+                directory: mount.parent,
+                name: mount.name,
+                target,
+            },
+            mount_grant,
+            entropy,
+        )?;
+        Some((
+            mount_status
+                .entry
+                .ok_or(ProductError::Intent(IntentError::InvalidOperation))?,
+            mount_status
+                .metadata
+                .ok_or(ProductError::Intent(IntentError::InvalidOperation))?,
+        ))
+    } else {
+        None
+    };
+    Ok((receipt, mount_ids))
+}
+
 #[expect(clippy::too_many_arguments)]
 fn write_whole_file_in_services<R: Repository>(
     session: &mut ResourceSession<R>,
@@ -1229,33 +1669,59 @@ fn write_whole_file_in_services<R: Repository>(
     bytes: &[u8],
     entropy: &mut impl EntropySource,
 ) -> Result<FileSaveReceipt, ProductError> {
+    let spec = match (profile, base) {
+        (Some(profile), None) => WholeFileSpec::Create {
+            profile,
+            write_policy: create_policy.unwrap_or(ResourceWritePolicy::DomainEditors),
+        },
+        (None, Some(base)) => WholeFileSpec::Save { base },
+        _ => return Err(ProductError::InvalidInput),
+    };
+    let (receipt, _) = commit_whole_file(
+        session, objects, caller, files, import, target, spec, bytes, None, entropy,
+    )?;
+    Ok(receipt)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn write_whole_file_resumable<R: Repository>(
+    session: &mut ResourceSession<R>,
+    objects: &mut impl ObjectRepository,
+    caller: &Caller,
+    files: &mut FileIntentService,
+    import: FileImportId,
+    target: ResourceRef,
+    origin: FileImportOrigin,
+    profile: Option<ProtocolProfileId>,
+    base: Option<FileVersionId>,
+    create_policy: Option<ResourceWritePolicy>,
+    bytes: &[u8],
+    entropy: &mut impl EntropySource,
+) -> Result<FileSaveReceipt, ProductError> {
     let work = session.kernel()?.open_local_work(caller)?;
     let handle = session
         .kernel()?
         .open_domain_index_handle(caller, target.domain)?;
     let index = session.load_domain_index_key(caller, &handle)?;
     let result = ingest_bytes_and_construct(
-        session,
-        objects,
-        &work,
-        import,
-        target,
-        FileImportOrigin::Whole { base },
-        &index,
-        bytes,
-        entropy,
+        session, objects, &work, import, target, origin, &index, bytes, entropy,
     )?;
     let content = FileContentRef::new(Arc::new(result.root))?;
-    let intent = match (profile, base) {
-        (Some(profile), None) => FileWriteIntent::Create {
+    let intent = match (profile, base, result.status.origin) {
+        (Some(profile), None, FileImportOrigin::Whole { base: None }) => FileWriteIntent::Create {
             target,
             profile,
             content,
             write_policy: create_policy.unwrap_or(ResourceWritePolicy::DomainEditors),
         },
-        (None, Some(base)) => FileWriteIntent::Save {
+        (None, Some(base), FileImportOrigin::Whole { base: Some(_) }) => FileWriteIntent::Save {
             target,
             base,
+            content,
+        },
+        (None, None, FileImportOrigin::WholeMerge { parents }) => FileWriteIntent::Merge {
+            target,
+            parents,
             content,
         },
         _ => return Err(ProductError::InvalidInput),

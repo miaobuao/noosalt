@@ -357,16 +357,34 @@ impl<R: Repository> EncryptedStore<R> {
         revision: RecordRevision,
         fingerprint: ObjectId,
     ) -> Result<(), IntentError> {
+        self.verify_effects(&[(key, revision, fingerprint)])
+    }
+
+    /// Batch-verify expected stored record revisions and ciphertext fingerprints
+    /// using the repository's batch fingerprint reader before populating `observed`.
+    pub fn verify_effects(
+        &self,
+        expected: &[(LocalRecordId, RecordRevision, ObjectId)],
+    ) -> Result<(), IntentError> {
         self.check_ready()?;
-        let record = self
-            .repository
-            .read(key)?
-            .ok_or(IntentError::InvalidSessionState)?;
-        let actual = Self::fingerprint(&record.value);
-        if record.revision != revision || actual != fingerprint {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<LocalRecordId> = expected.iter().map(|(key, _, _)| *key).collect();
+        let actuals = self.repository.read_fingerprints(&keys)?;
+        if actuals.len() != expected.len() {
             return Err(IntentError::InvalidSessionState);
         }
-        self.remember(key, revision, actual, true)
+        for (&(key, exp_rev, exp_fp), actual) in expected.iter().zip(actuals) {
+            let Some((rev, fp)) = actual else {
+                return Err(IntentError::InvalidSessionState);
+            };
+            if rev != exp_rev || fp != exp_fp {
+                return Err(IntentError::InvalidSessionState);
+            }
+            self.remember(key, rev, fp, true)?;
+        }
+        Ok(())
     }
 
     pub fn fail_session_state(&self) -> IntentError {
