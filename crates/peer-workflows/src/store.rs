@@ -522,7 +522,7 @@ impl<R: Repository> EncryptedStore<R> {
         Ok(())
     }
 
-    fn fingerprint(record: &EncryptedLocalRecordV1) -> ObjectId {
+    pub(crate) fn fingerprint(record: &EncryptedLocalRecordV1) -> ObjectId {
         ObjectId::for_stored_object(&record.to_canonical_bytes())
     }
 

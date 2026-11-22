@@ -14,10 +14,10 @@ mod types;
 mod web_storage;
 
 pub(crate) use state::{RuntimeInner, RuntimeState, wait_for_shutdown};
+pub use types::{GcPolicy, RuntimeConfig, RuntimeError, SyncPolicy};
 pub(crate) use types::{
     IDLE_BACKOFF_MAX, PooledPeerConnection, current_unix_secs, product_to_transport,
 };
-pub use types::{RuntimeConfig, RuntimeError, SyncPolicy};
 pub(crate) use web_storage::{flush_web_namespace, with_web_object_prefetch_unflushed};
 
 pub struct RuntimeHandle<

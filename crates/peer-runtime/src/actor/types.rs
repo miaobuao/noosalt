@@ -125,6 +125,24 @@ pub enum SyncPolicy {
     SparseResourceSeals,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GcPolicy {
+    /// Automatically reclaim unprotected remote body objects superseded by
+    /// newer complete tips after domain sync completes.
+    pub auto_collect_superseded: bool,
+    /// Optional soft byte cap for unprotected remote cached bodies.
+    pub max_unprotected_bytes: Option<u64>,
+}
+
+impl Default for GcPolicy {
+    fn default() -> Self {
+        Self {
+            auto_collect_superseded: true,
+            max_unprotected_bytes: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeConfig {
     pub identity_profile: IdentityProfileId,
@@ -133,6 +151,7 @@ pub struct RuntimeConfig {
     pub max_frame_bytes: usize,
     pub poll_interval: Duration,
     pub sync_policy: SyncPolicy,
+    pub gc_policy: GcPolicy,
     pub storage_namespace: Option<String>,
 }
 
@@ -145,6 +164,7 @@ impl RuntimeConfig {
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             poll_interval: DEFAULT_POLL_INTERVAL,
             sync_policy: SyncPolicy::FullDomainSeals,
+            gc_policy: GcPolicy::default(),
             storage_namespace: None,
         }
     }

@@ -598,6 +598,34 @@ fn retention_recovery_encoding_is_strict_and_contains_neither_body_bytes_nor_run
         )
         .is_err()
     );
+    assert!(
+        RetentionTransition::from_canonical_bytes(
+            &RetentionTransition::FinishDeletionBatch(CanonicalSet::new(vec![]))
+                .to_canonical_bytes()
+        )
+        .is_err()
+    );
+    // Batch deletion completion transition roundtrips and deletes multiple objects atomically.
+    let c1 = object(4, vec![]);
+    let c2 = object(5, vec![]);
+    let batch_ids = ids(&[&c1, &c2]);
+    for change in [
+        RetentionTransition::RecordObject(ObjectDescriptor::of(&c1).unwrap()),
+        RetentionTransition::RecordObject(ObjectDescriptor::of(&c2).unwrap()),
+        RetentionTransition::BeginCollection(batch_ids.clone()),
+        RetentionTransition::FinishDeletionBatch(batch_ids),
+    ] {
+        let bytes = change.to_canonical_bytes();
+        let decoded = RetentionTransition::from_canonical_bytes(&bytes).unwrap();
+        assert_eq!(decoded, change);
+        change.apply(&mut first).unwrap();
+        decoded.apply(&mut second).unwrap();
+    }
+    assert_eq!(first.object_state(c1.id()), ObjectState::Missing);
+    assert_eq!(first.object_state(c2.id()), ObjectState::Missing);
+    assert_eq!(second.object_state(c1.id()), ObjectState::Missing);
+    assert_eq!(second.object_state(c2.id()), ObjectState::Missing);
+    assert_eq!(first.pending_deletions().len(), 0);
     let descriptor = ObjectDescriptor::of(&branch).unwrap().to_canonical_bytes();
     assert!(
         !descriptor

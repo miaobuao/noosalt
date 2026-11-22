@@ -306,20 +306,33 @@ impl ObjectRepository for WebObjectRepository {
     }
 
     fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
-        let id_hex = hex::encode(id.as_bytes());
+        self.remove_batch(&[id])
+    }
+
+    fn remove_batch(&mut self, ids: &[ObjectId]) -> Result<(), RepositoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut any_removed = false;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| RepositoryError::Unavailable)?;
         guard.ensure_usable()?;
-        if guard.object_ids.remove(&id_hex) {
-            guard.cache_remove(&id_hex);
-            guard.cache_misses.remove(&id);
-            guard.queue(WebMutation::Delete {
-                store: STORE_OBJECTS,
-                key: id_hex,
-            });
-            drop(guard);
+        for &id in ids {
+            let id_hex = hex::encode(id.as_bytes());
+            if guard.object_ids.remove(&id_hex) {
+                guard.cache_remove(&id_hex);
+                guard.cache_misses.remove(&id);
+                guard.queue(WebMutation::Delete {
+                    store: STORE_OBJECTS,
+                    key: id_hex,
+                });
+                any_removed = true;
+            }
+        }
+        drop(guard);
+        if any_removed {
             schedule_background_flush(&self.namespace);
         }
         Ok(())

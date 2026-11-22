@@ -68,6 +68,16 @@ pub struct FileHistoryListing {
     pub versions: Vec<FileHistoryEntry>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GcReport {
+    /// Previously marked `Deleting` objects finished on resume.
+    pub resumed_objects: usize,
+    /// Newly collected unprotected objects removed in this cycle.
+    pub reclaimed_objects: usize,
+    /// Aggregate plaintext bytes represented by newly reclaimed objects.
+    pub reclaimed_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShareFileReceipt {
     pub operation: OperationId,
@@ -560,6 +570,157 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 .filter(|id| !has_eligible_child.contains(id))
                 .map(FileVersionId::from_fact_id)
                 .collect())
+        })
+    }
+
+    /// Collect root `ObjectId`s for every active file tip across readable
+    /// domains (optionally filtered by domain or explicit resource set). If a
+    /// tip's body closure is not yet locally complete, the newest locally
+    /// complete fallback version is also preserved so readers never lose
+    /// fallback availability mid-download.
+    pub fn live_current_file_roots(
+        &mut self,
+        allowed_domains: Option<&BTreeSet<AccessDomainId>>,
+        allowed_resources: Option<&BTreeSet<(AccessDomainId, ResourceId)>>,
+    ) -> Result<BTreeSet<protocol_types::ObjectId>, ProductError> {
+        let mut keep_roots = BTreeSet::new();
+        self.with_session_and_objects(|session, _, caller| {
+            let kernel = session.kernel()?;
+            let retention = session.retention()?;
+            let domains = kernel.domain_ids();
+            for domain in domains {
+                if let Some(allowed) = allowed_domains
+                    && !allowed.contains(&domain)
+                {
+                    continue;
+                }
+                let Ok(resources) = kernel.domain_resources(caller, domain) else {
+                    continue;
+                };
+                for resource in resources {
+                    if let Some(allowed) = allowed_resources
+                        && !allowed.contains(&(domain, resource))
+                    {
+                        continue;
+                    }
+                    let target = ResourceRef { domain, resource };
+                    let proofs = session.cached_resource_seal_proofs(target)?;
+                    let Ok(handle) = kernel.open_read(caller, domain, resource, &proofs) else {
+                        continue;
+                    };
+                    let Ok(history) = kernel.file_history(&handle) else {
+                        continue;
+                    };
+                    let versions = history.versions();
+                    if versions.is_empty() {
+                        continue;
+                    }
+                    let mut has_child = BTreeSet::new();
+                    let mut root_by_fact = BTreeMap::new();
+                    for &fact_id in versions {
+                        if let Ok(fact) = kernel.read_fact(&handle, fact_id)
+                            && let ResourceMetadata::File(fv) = &fact.body().metadata
+                        {
+                            for &parent in fact.body().parents.as_slice() {
+                                has_child.insert(parent);
+                            }
+                            root_by_fact.insert(fact_id, fv.content.root_id());
+                        }
+                    }
+                    let mut need_fallback = false;
+                    for (&fact_id, &root_id) in &root_by_fact {
+                        if !has_child.contains(&fact_id) {
+                            keep_roots.insert(root_id);
+                            if !retention.has_complete_closure(root_id) {
+                                need_fallback = true;
+                            }
+                        }
+                    }
+                    if need_fallback {
+                        for &fact_id in versions.iter().rev() {
+                            if let Some(&root_id) = root_by_fact.get(&fact_id)
+                                && retention.has_complete_closure(root_id)
+                            {
+                                keep_roots.insert(root_id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(keep_roots)
+    }
+
+    /// Resume any crash-interrupted deletions and collect all unprotected
+    /// cached body objects outside the storage closure of `keep_roots`.
+    /// Never removes any object protected by a `ProtectionRoot` or active lease.
+    pub fn collect_garbage(
+        &mut self,
+        keep_roots: &BTreeSet<protocol_types::ObjectId>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<GcReport, ProductError> {
+        self.with_session_and_objects(|session, objects, _| {
+            let resumed_objects = session.advance_collection_batch(objects, entropy)?;
+            let mut keep_objects = BTreeSet::new();
+            {
+                let retention = session.retention()?;
+                for &root in keep_roots {
+                    retention.collect_closure(root, &mut keep_objects);
+                }
+            }
+            let unprotected = session.retention()?.unprotected_present_objects();
+            let mut candidate_ids = Vec::new();
+            let mut candidate_bytes = 0_u64;
+            for (id, len) in unprotected {
+                if !keep_objects.contains(&id) {
+                    candidate_ids.push(id);
+                    candidate_bytes = candidate_bytes.saturating_add(len);
+                }
+            }
+            if candidate_ids.is_empty() {
+                return Ok(GcReport {
+                    resumed_objects,
+                    reclaimed_objects: 0,
+                    reclaimed_bytes: 0,
+                });
+            }
+            let candidates = CanonicalSet::new(candidate_ids);
+            match session.collect_unprotected_objects(objects, &candidates, entropy) {
+                Ok(reclaimed_objects) => Ok(GcReport {
+                    resumed_objects,
+                    reclaimed_objects,
+                    reclaimed_bytes: if reclaimed_objects == 0 {
+                        0
+                    } else {
+                        candidate_bytes
+                    },
+                }),
+                Err(IntentError::Retention(
+                    replica_kernel::retention::RetentionError::IncompleteClosure(_),
+                )) => Ok(GcReport {
+                    resumed_objects,
+                    reclaimed_objects: 0,
+                    reclaimed_bytes: 0,
+                }),
+                Err(error) => Err(error.into()),
+            }
+        })
+    }
+
+    /// Run `compact_snapshot` if the uncompacted session tail has reached the
+    /// compaction threshold.
+    pub fn compact_snapshot_if_needed(
+        &mut self,
+        entropy: &mut impl EntropySource,
+    ) -> Result<bool, ProductError> {
+        self.with_session_and_objects(|session, _, _| {
+            if session.needs_compaction() {
+                Ok(session.compact_snapshot(entropy)?)
+            } else {
+                Ok(false)
+            }
         })
     }
 

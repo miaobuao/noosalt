@@ -23,9 +23,9 @@ use replica_kernel::{Caller, RuleError};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use super::types::{
-    BoundedBodyCache, MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH, MAX_UNLISTED_PEER_HINTS,
-    PooledPeerConnection, PooledRealtimeConnection, RuntimeError, SyncPolicy, product_to_transport,
-    runtime_to_transport,
+    BoundedBodyCache, GcPolicy, MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH,
+    MAX_UNLISTED_PEER_HINTS, PooledPeerConnection, PooledRealtimeConnection, RuntimeError,
+    SyncPolicy, product_to_transport, runtime_to_transport,
 };
 use crate::cursor::{EventLog, ProductEvent, RuntimeCursor, SyncCoordinatorState};
 use crate::entropy::OsEntropy;
@@ -38,6 +38,7 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub events: EventLog,
     pub sync_state: SyncCoordinatorState,
     pub sync_policy: SyncPolicy,
+    pub gc_policy: GcPolicy,
     pub peer_addrs: BTreeMap<EndpointId, VecDeque<TransportAddr>>,
     pub peer_backoff: BTreeMap<EndpointId, (u32, Instant)>,
     pub peer_idle: BTreeMap<EndpointId, (u32, Instant)>,

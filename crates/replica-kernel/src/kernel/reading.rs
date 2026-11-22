@@ -127,6 +127,17 @@ impl Kernel {
         self.open_subject_read(caller.subject, domain, resource, proofs)
     }
 
+    /// List all locally retained resource IDs in a readable domain.
+    pub fn domain_resources(
+        &self,
+        caller: &Caller,
+        domain: AccessDomainId,
+    ) -> Result<Vec<ResourceId>, RuleError> {
+        let subject = self.caller_subject(caller)?;
+        self.authority(domain)?.can_read_content(subject.user)?;
+        Ok(self.files.domain_resources(domain))
+    }
+
     /// Shared eligibility and disclosure basis after local caller or remote
     /// session authentication. Public reads still require one of those credentials.
     pub(crate) fn open_subject_read(

@@ -157,4 +157,13 @@ pub trait ObjectRepository {
     /// ticket check. Ok includes the namespace barrier, even if already absent.
     /// This is neither a remote delete command nor plaintext secure erasure.
     fn remove(&mut self, id: ObjectId) -> Result<(), RepositoryError>;
+
+    /// Evict a batch of objects with a single durability/namespace barrier
+    /// where the backend supports it.
+    fn remove_batch(&mut self, ids: &[ObjectId]) -> Result<(), RepositoryError> {
+        for &id in ids {
+            self.remove(id)?;
+        }
+        Ok(())
+    }
 }

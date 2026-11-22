@@ -24,7 +24,10 @@ use crate::pairing::PairingIndex;
 use crate::protection::{ProtectionChanges, ProtectionIndex};
 use crate::replication::BodyDemands;
 use crate::seal_cache::ResourceSealProofIndex;
-use crate::snapshot::{KernelReplayEntry, SNAPSHOT_LOCATOR, SessionSnapshotV1};
+use crate::snapshot::{
+    KernelReplayEntry, SNAPSHOT_LOCATOR, SessionReplaySegmentV1, SessionSnapshotV1,
+    replay_segment_locator,
+};
 use crate::store::{ClosedStore, EncryptedStore};
 use crate::work::WorkIndex;
 use crate::write_grants::WriteResourceGrantIndex;
@@ -93,8 +96,9 @@ impl<R: Repository> ResourceSession<R> {
             pending: None,
             blocked: true,
             locked: false,
-            kernel_replay: Vec::new(),
-            effects: BTreeMap::new(),
+            unflushed_replay: Vec::new(),
+            unflushed_effects: BTreeMap::new(),
+            replay_segments: Vec::new(),
             retention_events: 0,
             last_snapshot_sequence: 0,
             snapshot_revision: None,
@@ -149,8 +153,9 @@ impl<R: Repository> ResourceSession<R> {
         let mut write_grants;
         let mut retention_events;
         let mut previous;
-        let mut effects;
-        let mut kernel_replay;
+        let mut unflushed_effects;
+        let mut unflushed_replay;
+        let replay_segments;
         let last_snapshot_sequence;
         let snapshot_revision;
 
@@ -188,10 +193,39 @@ impl<R: Repository> ResourceSession<R> {
             if previous != frontier.tail {
                 return Err(IntentError::InvalidSessionState);
             }
+
+            // Load and authenticate all immutable replay segments referenced by
+            // the snapshot before verifying effects and replaying kernel state.
+            let mut loaded_segments = Vec::with_capacity(snapshot.replay_segments.len());
+            let mut prev_up_to = 0_u64;
+            let mut all_snapshot_effects = BTreeMap::new();
+            for (idx, &expected_fp) in snapshot.replay_segments.iter().enumerate() {
+                let seg_locator = replay_segment_locator(idx as u64);
+                let seg_key = self
+                    .store
+                    .record_key(LocalRecordPurpose::SessionSnapshot, &seg_locator)?;
+                let (segment, seg_record) = self
+                    .store
+                    .read::<SessionReplaySegmentV1>(seg_key, LocalRecordPurpose::SessionSnapshot)?
+                    .ok_or(IntentError::InvalidSessionState)?;
+                if seg_record.revision != RecordRevision::FIRST
+                    || EncryptedStore::<R>::fingerprint(&seg_record.value) != expected_fp
+                    || segment.index != idx as u64
+                    || segment.up_to_sequence > snapshot.sequence
+                    || segment.up_to_sequence < prev_up_to
+                {
+                    return Err(IntentError::InvalidSessionState);
+                }
+                prev_up_to = segment.up_to_sequence;
+                all_snapshot_effects.extend(segment.effects.iter().map(|(&k, &v)| (k, v)));
+                loaded_segments.push(segment);
+            }
+            all_snapshot_effects.extend(snapshot.effects.iter().map(|(&k, &v)| (k, v)));
+
             // Confirm snapshot effects not overwritten by the tail before
             // replaying kernel entries that read immutable stored material.
             let mut to_verify = Vec::new();
-            for (&key, &(revision, fingerprint)) in &snapshot.effects {
+            for (&key, &(revision, fingerprint)) in &all_snapshot_effects {
                 if let Some(&tail_rev) = tail_overridden.get(&key) {
                     if tail_rev.get() <= revision.get() {
                         return Err(IntentError::InvalidSessionState);
@@ -201,53 +235,78 @@ impl<R: Repository> ResourceSession<R> {
                 }
             }
             self.store.verify_effects(&to_verify)?;
-            for replay_item in &snapshot.kernel_replay {
-                match replay_item {
-                    KernelReplayEntry::Control {
-                        sequence,
-                        entry_id,
-                        transition,
-                    } => {
-                        if *sequence > snapshot.sequence {
-                            return Err(IntentError::InvalidSessionState);
-                        }
-                        crate::facts::apply_control_cached(
-                            &mut kernel,
-                            &self.store,
+            drop(all_snapshot_effects);
+
+            let replay_entries = |entries: &[KernelReplayEntry],
+                                  kernel: &mut Kernel,
+                                  control_evidence: &mut ControlEvidenceIndex,
+                                  phase_cache: &mut crate::facts::PhaseSecretCache|
+             -> Result<(), IntentError> {
+                for replay_item in entries {
+                    match replay_item {
+                        KernelReplayEntry::Control {
+                            sequence,
+                            entry_id,
                             transition,
-                            &mut phase_cache,
-                        )?;
-                        control_evidence.observe_transition(*sequence, *entry_id, transition);
-                    }
-                    KernelReplayEntry::Admit(fact) => {
-                        let opened = crate::facts::open_original_from_snapshot_cached(
-                            &kernel,
-                            &self.store,
-                            fact,
-                            &mut phase_cache,
-                        )?;
-                        kernel.replay_admission(&opened)?;
-                    }
-                    KernelReplayEntry::RetainHistory(fact) => {
-                        let opened = crate::facts::open_original_from_snapshot_cached(
-                            &kernel,
-                            &self.store,
-                            fact,
-                            &mut phase_cache,
-                        )?;
-                        kernel.retain_history_candidate(&opened)?;
-                    }
-                    KernelReplayEntry::PrepareFileCandidate(fact) => {
-                        let opened = crate::facts::open_original_from_snapshot_cached(
-                            &kernel,
-                            &self.store,
-                            fact,
-                            &mut phase_cache,
-                        )?;
-                        kernel.replay_file_preparation(&opened)?;
+                        } => {
+                            if *sequence > snapshot.sequence {
+                                return Err(IntentError::InvalidSessionState);
+                            }
+                            crate::facts::apply_control_cached(
+                                kernel,
+                                &self.store,
+                                transition,
+                                phase_cache,
+                            )?;
+                            control_evidence.observe_transition(*sequence, *entry_id, transition);
+                        }
+                        KernelReplayEntry::Admit(fact) => {
+                            let opened = crate::facts::open_original_from_snapshot_cached(
+                                kernel,
+                                &self.store,
+                                fact,
+                                phase_cache,
+                            )?;
+                            kernel.replay_admission(&opened)?;
+                        }
+                        KernelReplayEntry::RetainHistory(fact) => {
+                            let opened = crate::facts::open_original_from_snapshot_cached(
+                                kernel,
+                                &self.store,
+                                fact,
+                                phase_cache,
+                            )?;
+                            kernel.retain_history_candidate(&opened)?;
+                        }
+                        KernelReplayEntry::PrepareFileCandidate(fact) => {
+                            let opened = crate::facts::open_original_from_snapshot_cached(
+                                kernel,
+                                &self.store,
+                                fact,
+                                phase_cache,
+                            )?;
+                            kernel.replay_file_preparation(&opened)?;
+                        }
                     }
                 }
+                Ok(())
+            };
+            for segment in &loaded_segments {
+                replay_entries(
+                    &segment.kernel_replay,
+                    &mut kernel,
+                    &mut control_evidence,
+                    &mut phase_cache,
+                )?;
             }
+            drop(loaded_segments);
+            replay_entries(
+                &snapshot.kernel_replay,
+                &mut kernel,
+                &mut control_evidence,
+                &mut phase_cache,
+            )?;
+
             retention = Retention::restore_snapshot(
                 snapshot.retention_objects,
                 snapshot.retention_roots,
@@ -279,8 +338,9 @@ impl<R: Repository> ResourceSession<R> {
             if SessionCheckpoint::of(&kernel, retention_events) != snapshot.checkpoint {
                 return Err(IntentError::InvalidSessionState);
             }
-            effects = snapshot.effects;
-            kernel_replay = snapshot.kernel_replay;
+            unflushed_effects = snapshot.effects;
+            unflushed_replay = snapshot.kernel_replay;
+            replay_segments = snapshot.replay_segments;
             last_snapshot_sequence = snapshot.sequence;
             snapshot_revision = Some(snapshot_record.revision);
 
@@ -315,13 +375,13 @@ impl<R: Repository> ResourceSession<R> {
                     sequence,
                     entry_id,
                     &entry.event,
-                    &mut kernel_replay,
+                    &mut unflushed_replay,
                 );
                 retention_events = retention_events
                     .checked_add(u64::from(entry.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
                 tail_effects.extend(entry.effects.iter().map(|(&k, &v)| (k, v)));
-                effects.extend(entry.effects);
+                unflushed_effects.extend(entry.effects);
             }
             check_frontier(&kernel, &frontier, retention_events)?;
             let tail_verify: Vec<_> = tail_effects
@@ -344,8 +404,9 @@ impl<R: Repository> ResourceSession<R> {
             write_grants = WriteResourceGrantIndex::default();
             retention_events = 0_u64;
             previous = None;
-            effects = BTreeMap::new();
-            kernel_replay = Vec::new();
+            unflushed_effects = BTreeMap::new();
+            unflushed_replay = Vec::new();
+            replay_segments = Vec::new();
             last_snapshot_sequence = 0;
             snapshot_revision = None;
             for sequence in 1..=frontier.count {
@@ -391,19 +452,19 @@ impl<R: Repository> ResourceSession<R> {
                     sequence,
                     entry_id,
                     &entry.event,
-                    &mut kernel_replay,
+                    &mut unflushed_replay,
                 );
                 retention_events = retention_events
                     .checked_add(u64::from(entry.event.has_retention_effect()))
                     .ok_or(RepositoryError::CounterExhausted)?;
                 previous = Some(entry_id);
-                effects.extend(entry.effects);
+                unflushed_effects.extend(entry.effects);
             }
             if previous != frontier.tail {
                 return Err(IntentError::InvalidSessionState);
             }
             check_frontier(&kernel, &frontier, retention_events)?;
-            let all_verify: Vec<_> = effects
+            let all_verify: Vec<_> = unflushed_effects
                 .iter()
                 .map(|(&k, &(rev, fp))| (k, rev, fp))
                 .collect();
@@ -470,8 +531,9 @@ impl<R: Repository> ResourceSession<R> {
         self.key_shards = key_shards;
         self.write_grants = write_grants;
         self.frontier = frontier;
-        self.kernel_replay = kernel_replay;
-        self.effects = effects;
+        self.unflushed_replay = unflushed_replay;
+        self.unflushed_effects = unflushed_effects;
+        self.replay_segments = replay_segments;
         self.retention_events = committed_retention_events;
         self.last_snapshot_sequence = last_snapshot_sequence;
         self.snapshot_revision = snapshot_revision;

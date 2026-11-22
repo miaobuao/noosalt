@@ -292,6 +292,20 @@ impl OpenedResourceFact {
         Self::decode_opened_fact(original, source, plaintext)
     }
 
+    /// Reopen a resource fact loaded from an AEAD-authenticated local snapshot
+    /// when the caller has already verified `secret.verify_commitment(&source.context, source.commitment)`.
+    /// Scope binding checks (`domain`, `profile`, `purpose`) are still enforced.
+    pub fn open_from_authenticated_snapshot_arc_verified(
+        original: Arc<SignedResourceFact>,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<Self, RuleError> {
+        let context = &original.encrypted.header.context;
+        Self::check_scope(context, source)?;
+        let plaintext = open_fact_metadata(secret, &original.encrypted)?;
+        Self::decode_opened_fact(original, source, plaintext)
+    }
+
     fn decode_opened_fact(
         original: Arc<SignedResourceFact>,
         source: &PhaseSecretBinding,
@@ -333,17 +347,22 @@ impl OpenedResourceFact {
         })
     }
 
-    fn check_material(
-        context: &FactContextV1,
-        source: &PhaseSecretBinding,
-        secret: &PhaseSecret,
-    ) -> Result<(), RuleError> {
+    fn check_scope(context: &FactContextV1, source: &PhaseSecretBinding) -> Result<(), RuleError> {
         if source.context.domain != context.domain
             || source.context.profile != context.profile
             || source.context.purpose != SecretPurpose::DomainPhase
         {
             return Err(RuleError::WrongScope);
         }
+        Ok(())
+    }
+
+    fn check_material(
+        context: &FactContextV1,
+        source: &PhaseSecretBinding,
+        secret: &PhaseSecret,
+    ) -> Result<(), RuleError> {
+        Self::check_scope(context, source)?;
         if !secret.verify_commitment(&source.context, source.commitment) {
             return Err(protocol_crypto::CryptoError::SecretCommitmentMismatch.into());
         }

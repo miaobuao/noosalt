@@ -102,6 +102,7 @@ pub enum RetentionTransition {
     RecordObject(ObjectDescriptor),
     BeginCollection(CanonicalSet<ObjectId>),
     FinishDeletion(ObjectId),
+    FinishDeletionBatch(CanonicalSet<ObjectId>),
 }
 
 impl RetentionTransition {
@@ -123,6 +124,13 @@ impl RetentionTransition {
             Self::FinishDeletion(object) => {
                 let ticket = retention.resume_deletion(*object)?;
                 retention.finish_deletion(ticket)
+            }
+            Self::FinishDeletionBatch(objects) => {
+                let mut tickets = Vec::with_capacity(objects.as_slice().len());
+                for &object in objects.as_slice() {
+                    tickets.push(retention.resume_deletion(object)?);
+                }
+                retention.finish_deletions(tickets)
             }
         }
     }
@@ -161,6 +169,10 @@ impl WireValue for RetentionTransition {
                 encoder.unsigned(5);
                 object.encode(encoder);
             }
+            Self::FinishDeletionBatch(objects) => {
+                encoder.unsigned(6);
+                objects.encode(encoder);
+            }
         }
     }
 
@@ -182,6 +194,13 @@ impl WireValue for RetentionTransition {
                 Ok(Self::BeginCollection(objects))
             }
             (2, 5) => Ok(Self::FinishDeletion(ObjectId::decode(decoder)?)),
+            (2, 6) => {
+                let objects: CanonicalSet<ObjectId> = CanonicalSet::decode(decoder)?;
+                if objects.as_slice().is_empty() {
+                    return Err(DecodeError::InvalidValue);
+                }
+                Ok(Self::FinishDeletionBatch(objects))
+            }
             _ => Err(DecodeError::UnsupportedProfile),
         }
     }

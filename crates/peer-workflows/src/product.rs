@@ -34,7 +34,7 @@ pub use directories::{
 pub use domains::{DomainSummary, SpaceSummary};
 pub use files::{
     BatchFileMetaEntry, FileHistoryEntry, FileHistoryListing, FileReadResult, FileSaveReceipt,
-    ShareFileReceipt,
+    GcReport, ShareFileReceipt,
 };
 pub use onboarding::DeviceSummary;
 

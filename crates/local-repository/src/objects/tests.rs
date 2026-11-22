@@ -89,12 +89,19 @@ impl EntropySource for Entropy {
     }
 }
 
+fn large_sample_plaintext() -> Vec<u8> {
+    let mut buf = vec![0x4b; INLINE_OBJECT_MAX_BYTES + 4096];
+    buf[..PLAINTEXT.len()].copy_from_slice(PLAINTEXT);
+    buf
+}
+
 fn sample() -> SealedObject {
+    let plaintext = large_sample_plaintext();
     seal_object(
         AccessDomainId::from_bytes([0x41; 32]),
         CipherKind::DataChunk,
         CanonicalSet::new(vec![]),
-        PLAINTEXT,
+        &plaintext,
         &mut Entropy(0x60),
     )
     .unwrap()
@@ -140,6 +147,7 @@ fn objects_are_immutable_private_and_durable_without_claiming_decryption_or_back
     assert_eq!(repository.store_id(), STORE);
     let object = repository.read(id).unwrap().unwrap();
     assert_eq!(object, sealed.object);
+    let expected_plaintext = large_sample_plaintext();
     assert_eq!(
         open_object(
             &object,
@@ -147,13 +155,13 @@ fn objects_are_immutable_private_and_durable_without_claiming_decryption_or_back
                 object_id: id,
                 domain_id: object.header.domain_id,
                 kind: object.header.kind,
-                plaintext_length: PLAINTEXT.len() as u64
+                plaintext_length: expected_plaintext.len() as u64
             },
             &sealed.key
         )
         .unwrap()
         .as_bytes(),
-        PLAINTEXT
+        expected_plaintext.as_slice()
     );
     assert_eq!(repository.read(ObjectId::from_bytes([0; 32])), Ok(None));
 }
@@ -474,11 +482,12 @@ fn clean_recover_skips_redundant_directory_syncs_and_faults_restore_full_recover
     repository.recover().unwrap();
     assert_eq!(repository.recover_syncs, 1);
 
+    let second_payload = vec![0x77; INLINE_OBJECT_MAX_BYTES + 4096];
     let second = seal_object(
         AccessDomainId::from_bytes([0x42; 32]),
         CipherKind::DataChunk,
         CanonicalSet::new(vec![]),
-        b"second chunk",
+        &second_payload,
         &mut Entropy(0x70),
     )
     .unwrap();
@@ -563,7 +572,7 @@ fn single_lstat_read_handles_empty_and_large_objects_and_detects_in_place_corrup
         large_plaintext.as_slice()
     );
 
-    // Same-length in-place overwrite must still be caught on read().
+    // Same-length in-place overwrite on a loose large object must be caught on read().
     let large_path = repository.object_path(large_id);
     let mut tampered = std::fs::read(&large_path).unwrap();
     let last = tampered.len() - 1;
@@ -571,16 +580,28 @@ fn single_lstat_read_handles_empty_and_large_objects_and_detects_in_place_corrup
     std::fs::write(&large_path, &tampered).unwrap();
     assert_eq!(repository.read(large_id), Err(RepositoryError::Corrupt));
 
-    // A 0-byte truncated file on disk must also be rejected as Corrupt.
-    let empty_path = repository.object_path(empty_id);
-    std::fs::write(&empty_path, b"").unwrap();
-    assert_eq!(repository.read(empty_id), Err(RepositoryError::Corrupt));
+    // A 0-byte truncated loose file on disk must also be rejected as Corrupt.
+    std::fs::write(&large_path, b"").unwrap();
+    assert_eq!(repository.read(large_id), Err(RepositoryError::Corrupt));
 
-    // Replacing an object file with a symlink must still fail as Corrupt.
-    std::fs::remove_file(&empty_path).unwrap();
+    // Replacing a loose object file with a symlink must still fail as Corrupt.
+    std::fs::remove_file(&large_path).unwrap();
     let external = scratch.0.join("external-object");
-    std::fs::write(&external, empty.object.to_canonical_bytes()).unwrap();
-    symlink(&external, &empty_path).unwrap();
+    std::fs::write(&external, large.object.to_canonical_bytes()).unwrap();
+    symlink(&external, &large_path).unwrap();
+    assert_eq!(repository.read(large_id), Err(RepositoryError::Corrupt));
+
+    // Tampering with an inline SQLite object must also fail closed as Corrupt.
+    let mut bad_empty = empty.object.to_canonical_bytes();
+    let tail = bad_empty.len() - 1;
+    bad_empty[tail] ^= 0xff;
+    repository
+        .inline_db
+        .execute(
+            "UPDATE objects SET data = ?2 WHERE id = ?1",
+            params![empty_id.as_bytes().as_slice(), bad_empty.as_slice()],
+        )
+        .unwrap();
     assert_eq!(repository.read(empty_id), Err(RepositoryError::Corrupt));
 }
 
@@ -653,13 +674,18 @@ fn publish_batch_persists_deduplicates_republishes_and_rejects_corrupt_conflicts
     );
     drop(reopened);
 
-    // Corrupting one published object causes publish_batch to fail closed.
+    // Corrupting one published inline object causes publish_batch to fail closed.
     let mut repository = FileObjectRepository::open(scratch.root()).unwrap();
-    let corrupt_path = repository.object_path(first.object.id());
-    let mut raw = std::fs::read(&corrupt_path).unwrap();
+    let mut raw = first.object.to_canonical_bytes();
     let last = raw.len() - 1;
     raw[last] ^= 0xff;
-    std::fs::write(&corrupt_path, &raw).unwrap();
+    repository
+        .inline_db
+        .execute(
+            "UPDATE objects SET data = ?2 WHERE id = ?1",
+            params![first.object.id().as_bytes().as_slice(), raw.as_slice()],
+        )
+        .unwrap();
 
     let fourth = seal_object(
         AccessDomainId::from_bytes([0x51; 32]),
@@ -674,4 +700,94 @@ fn publish_batch_persists_deduplicates_republishes_and_rejects_corrupt_conflicts
         Err(RepositoryError::Corrupt)
     );
     assert!(repository.recovery_required);
+}
+
+#[test]
+fn hybrid_inline_and_loose_batch_publish_remove_reclaims_space_and_reads_legacy_loose_files() {
+    let scratch = Scratch::new();
+    let mut repository = FileObjectRepository::create(scratch.root(), STORE).unwrap();
+
+    // Small objects (<= 64 KiB) go into inline.sqlite with zero loose files in objects/.
+    let mut small_objects = Vec::new();
+    for i in 0..80_u8 {
+        let payload = vec![i; 4096];
+        let sealed = seal_object(
+            AccessDomainId::from_bytes([0x61; 32]),
+            CipherKind::DataChunk,
+            CanonicalSet::new(vec![]),
+            &payload,
+            &mut Entropy(i.wrapping_add(1)),
+        )
+        .unwrap();
+        small_objects.push(sealed.object);
+    }
+    let large = sample();
+
+    let mut refs: Vec<&CipherObjectV1> = small_objects.iter().collect();
+    refs.push(&large.object);
+    let ids = repository.publish_batch(&refs).unwrap();
+    assert_eq!(ids.len(), 81);
+    // Only the 1 large object lives as a loose file in objects/.
+    assert_eq!(
+        std::fs::read_dir(scratch.root().join("objects"))
+            .unwrap()
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_dir(scratch.root().join("staging"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    // Legacy pre-Phase-4 loose small object placed directly in objects/ must still be readable and removable.
+    let legacy_small = seal_object(
+        AccessDomainId::from_bytes([0x62; 32]),
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"legacy-loose-small-object",
+        &mut Entropy(0xee),
+    )
+    .unwrap();
+    let legacy_id = legacy_small.object.id();
+    std::fs::write(
+        repository.object_path(legacy_id),
+        legacy_small.object.to_canonical_bytes(),
+    )
+    .unwrap();
+    assert_eq!(
+        repository.read(legacy_id),
+        Ok(Some(legacy_small.object.clone()))
+    );
+
+    drop(repository);
+    let inline_bytes_before = std::fs::metadata(scratch.root().join(INLINE_DB_NAME))
+        .unwrap()
+        .len();
+
+    let mut reopened = FileObjectRepository::open(scratch.root()).unwrap();
+    let mut to_remove: Vec<ObjectId> = small_objects.iter().map(CipherObjectV1::id).collect();
+    to_remove.push(large.object.id());
+    to_remove.push(legacy_id);
+    reopened.remove_batch(&to_remove).unwrap();
+
+    for id in &to_remove {
+        assert_eq!(reopened.read(*id), Ok(None));
+    }
+    assert_eq!(
+        std::fs::read_dir(scratch.root().join("objects"))
+            .unwrap()
+            .count(),
+        0
+    );
+    drop(reopened);
+
+    let inline_bytes_after = std::fs::metadata(scratch.root().join(INLINE_DB_NAME))
+        .unwrap()
+        .len();
+    assert!(
+        inline_bytes_after < inline_bytes_before,
+        "expected inline.sqlite to shrink via incremental_vacuum: before={inline_bytes_before} after={inline_bytes_after}"
+    );
 }

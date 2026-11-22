@@ -87,7 +87,7 @@ pub use pairing::{
     EnrolleePairingStatus,
 };
 pub use private_keys::{PrivateKeyBinding, PrivateKeyStatus};
-pub use product::{DeviceSummary, Host, HostStatus, ProductError};
+pub use product::{DeviceSummary, GcReport, Host, HostStatus, ProductError};
 pub use protection::{
     CustodyReplicaCheck, CustodyReplicaCheckStep, CustodyReplicaPhase, CustodyReplicaStatus,
     CustodyTaskKey, CustodyTaskKind, FileProtectionPhase, FileProtectionStatus, PendingCustodyTask,

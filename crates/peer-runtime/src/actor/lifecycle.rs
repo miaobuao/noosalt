@@ -23,7 +23,7 @@ use super::RuntimeHandle;
 use super::incoming::run_accept_loop;
 use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
 use super::types::{
-    BoundedBodyCache, MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy,
+    BoundedBodyCache, GcPolicy, MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy,
 };
 #[cfg(target_arch = "wasm32")]
 use super::web_storage::watch_storage_failure;
@@ -67,6 +67,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 events: EventLog::with_capacity(config.event_log_capacity),
                 sync_state: SyncCoordinatorState::new(),
                 sync_policy: config.sync_policy,
+                gc_policy: config.gc_policy,
                 peer_addrs: BTreeMap::new(),
                 peer_backoff: BTreeMap::new(),
                 peer_idle: BTreeMap::new(),
@@ -106,7 +107,21 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = inner.endpoint.id();
         let _ = inner.with_state(|state| {
             state.hydrate_pending_invitations();
-            if state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
+            let unlocked = {
+                let RuntimeState { host, entropy, .. } = state;
+                if let Some(host) = host.as_mut()
+                    && host.caller().is_ok()
+                {
+                    let _ = host.with_session_and_objects(|session, objects, _| {
+                        let _ = session.advance_collection_batch(objects, entropy);
+                        Ok(())
+                    });
+                    true
+                } else {
+                    false
+                }
+            };
+            if unlocked {
                 state.collect_sync_peers(local_ep);
             }
             Ok(())
@@ -167,6 +182,52 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             state.sync_policy = policy;
             Ok(())
         })
+    }
+
+    pub fn set_gc_policy(&self, policy: GcPolicy) -> Result<(), RuntimeError> {
+        self.inner.with_state(|state| {
+            state.gc_policy = policy;
+            Ok(())
+        })
+    }
+
+    /// Reclaim crash-interrupted deletions and unprotected cached remote body
+    /// objects outside live current-tip file closures.
+    pub fn collect_garbage(&self) -> Result<peer_workflows::GcReport, RuntimeError> {
+        self.inner.with_committed_state_now(|state| {
+            let RuntimeState { host, entropy, .. } = state;
+            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+            let keep = host.live_current_file_roots(None, None)?;
+            Ok(host.collect_garbage(&keep, entropy)?)
+        })
+    }
+
+    /// Async committed variant of `collect_garbage`.
+    pub async fn collect_garbage_committed(
+        &self,
+    ) -> Result<peer_workflows::GcReport, RuntimeError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state_blocking(|state| {
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let keep = host.live_current_file_roots(None, None)?;
+                    Ok(host.collect_garbage(&keep, entropy)?)
+                })
+                .await
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.inner
+                .with_committed_state(|state| {
+                    let RuntimeState { host, entropy, .. } = state;
+                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let keep = host.live_current_file_roots(None, None)?;
+                    Ok(host.collect_garbage(&keep, entropy)?)
+                })
+                .await
+        }
     }
 
     pub fn register_peer_addr(
@@ -351,6 +412,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             host.host_mut()
                 .complete_protected_local_unlock(attempt, key, entropy)?;
             let authed = host.reauthenticate_caller()?;
+            let _ = host.with_session_and_objects(|session, objects, _| {
+                let _ = session.advance_collection_batch(objects, entropy);
+                Ok(())
+            });
             sync_state.bump_epoch();
             events.append(ProductEvent::HostChanged {
                 lock_state: host.lock_state(),

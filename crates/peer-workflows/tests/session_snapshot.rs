@@ -16,7 +16,7 @@ use protocol_types::*;
 use replica_kernel::authority::{DomainChange, Role};
 use replica_kernel::identity::{DeviceChanges, DeviceRegistration};
 use replica_kernel::repository::{
-    Repository, RepositoryError, RepositoryTransaction, StoredRecord,
+    ObjectRepository, Repository, RepositoryError, RepositoryTransaction, StoredRecord,
 };
 use replica_kernel::retention::{ObjectState, ProtectionReason, ProtectionRoot};
 use replica_kernel::{ControlEvidenceKey, ControlTransition, GrantAudience, Kernel};
@@ -1172,4 +1172,149 @@ fn retain_replica_batch_roundtrips_across_tail_and_compact_snapshot_reopen() {
     for fact_id in [f1.id(), f2.id(), f3.id()] {
         assert!(fk.has_resource_fact(DOMAIN, RESOURCE, fact_id).unwrap());
     }
+}
+
+fn replay_segment_record_key(index: u64) -> LocalRecordId {
+    let mut locator = [0_u8; 29];
+    locator[..21].copy_from_slice(b"session-replay-seg-v1");
+    locator[21..].copy_from_slice(&index.to_be_bytes());
+    store_key().record_id(STORE, LocalRecordPurpose::SessionSnapshot, &locator)
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn segmented_snapshot_appends_immutable_segments_and_fails_closed_on_missing_or_tampered_segment() {
+    let alice = Actor::new(0xd1);
+    let repo = TestRepository::default();
+    let (mut session, manager) = setup_repository(repo.clone(), &[&alice], 0xd2);
+    let mut objects_repo = support::objects::TestObjects::default();
+    let caller = alice.caller(session.kernel().unwrap());
+    session
+        .cache_local_private_key(&caller, &alice.device, &mut Entropy(0xd3))
+        .unwrap();
+    session
+        .cache_local_private_key(&caller, &alice.receiving, &mut Entropy(0xd4))
+        .unwrap();
+    session
+        .cache_local_private_key(&caller, &alice.manager, &mut Entropy(0xd5))
+        .unwrap();
+    session
+        .cache_local_private_key(&caller, &manager, &mut Entropy(0xd6))
+        .unwrap();
+    rotate_domain(&mut session, &alice, &manager, 0xd7);
+    session
+        .cache_current_phase_secret_with_stored_key(&caller, DOMAIN, &mut Entropy(0xd8))
+        .unwrap();
+    session
+        .cache_current_domain_index_key_with_stored_key(&caller, DOMAIN, &mut Entropy(0xd9))
+        .unwrap();
+
+    // Compact #1 -> creates immutable segment 0.
+    assert!(session.compact_snapshot(&mut Entropy(0xda)).unwrap());
+    let seg0_key = replay_segment_record_key(0);
+    let seg0_before = repo.records.borrow()[&seg0_key].clone();
+    assert_eq!(seg0_before.revision, RecordRevision::FIRST);
+
+    // Add more events (including cached objects + batch GC) and compact #2 -> creates segment 1.
+    let cache1 = seal_object(
+        DOMAIN,
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"gc-batch-obj-1",
+        &mut Entropy(0xdb),
+    )
+    .unwrap();
+    let cache2 = seal_object(
+        DOMAIN,
+        CipherKind::DataChunk,
+        CanonicalSet::new(vec![]),
+        b"gc-batch-obj-2",
+        &mut Entropy(0xdc),
+    )
+    .unwrap();
+    session
+        .cache_object(&mut objects_repo, &cache1.object, &mut Entropy(0xdd))
+        .unwrap();
+    session
+        .cache_object(&mut objects_repo, &cache2.object, &mut Entropy(0xde))
+        .unwrap();
+    let evicted = session
+        .collect_unprotected_objects(
+            &mut objects_repo,
+            &CanonicalSet::new(vec![cache1.object.id(), cache2.object.id()]),
+            &mut Entropy(0xdf),
+        )
+        .unwrap();
+    assert_eq!(evicted, 2);
+    assert_eq!(objects_repo.read(cache1.object.id()).unwrap(), None);
+    assert_eq!(objects_repo.read(cache2.object.id()).unwrap(), None);
+
+    // Stage work and compact #2 -> segment 1 is written while segment 0 stays byte-identical.
+    let caller = alice.caller(session.kernel().unwrap());
+    let work_handle = session.kernel().unwrap().open_local_work(&caller).unwrap();
+    let work_id = ObjectWorkId::from_bytes([0xe1; 32]);
+    session
+        .stage_object_work(
+            &mut objects_repo,
+            &work_handle,
+            work_id,
+            &ObjectWorkInput {
+                target: ResourceRef {
+                    domain: DOMAIN,
+                    resource: RESOURCE,
+                },
+                base: None,
+                kind: CipherKind::DataChunk,
+                storage_children: CanonicalSet::new(vec![]),
+                plaintext: b"seg1-work",
+            },
+            &mut Entropy(0xe2),
+        )
+        .unwrap();
+    assert!(session.compact_snapshot(&mut Entropy(0xe3)).unwrap());
+    let seg1_key = replay_segment_record_key(1);
+    assert_eq!(repo.records.borrow()[&seg0_key], seg0_before);
+    assert!(repo.records.borrow().contains_key(&seg1_key));
+    drop(session);
+
+    // Reopen cleanly across segments 0 and 1.
+    let reopened =
+        ResourceSession::open(repo.clone(), STORE, store_key(), &mut Entropy(0xe4)).unwrap();
+    assert_eq!(
+        reopened
+            .retention()
+            .unwrap()
+            .object_state(cache1.object.id()),
+        ObjectState::Missing
+    );
+    assert_eq!(
+        reopened
+            .retention()
+            .unwrap()
+            .object_state(cache2.object.id()),
+        ObjectState::Missing
+    );
+    drop(reopened);
+
+    // Tampering with segment 0's ciphertext must fail closed.
+    let tampered_repo = TestRepository {
+        records: Rc::new(RefCell::new(repo.records.borrow().clone())),
+    };
+    {
+        let mut records = tampered_repo.records.borrow_mut();
+        let rec = records.get_mut(&seg0_key).unwrap();
+        let last = rec.value.ciphertext.len() - 1;
+        rec.value.ciphertext[last] ^= 0xff;
+    }
+    assert!(ResourceSession::open(tampered_repo, STORE, store_key(), &mut Entropy(0xe5)).is_err());
+
+    // Deleting segment 1 must fail closed.
+    let missing_repo = TestRepository {
+        records: Rc::new(RefCell::new(repo.records.borrow().clone())),
+    };
+    missing_repo.records.borrow_mut().remove(&seg1_key);
+    assert!(matches!(
+        ResourceSession::open(missing_repo, STORE, store_key(), &mut Entropy(0xe6)),
+        Err(IntentError::InvalidSessionState)
+    ));
 }

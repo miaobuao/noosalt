@@ -146,6 +146,7 @@ mod native_tests {
             events: EventLog::with_capacity(16),
             sync_state: SyncCoordinatorState::new(),
             sync_policy: SyncPolicy::default(),
+            gc_policy: crate::GcPolicy::default(),
             peer_addrs: BTreeMap::new(),
             peer_backoff: BTreeMap::new(),
             peer_idle: BTreeMap::new(),

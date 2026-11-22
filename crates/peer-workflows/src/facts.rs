@@ -40,6 +40,12 @@ impl PhaseSecretCache {
         let secret = StoredPhaseSecret::load_with_guard(store, source, guard)?
             .ok_or(IntentError::UnknownPhaseSecret)?
             .secret;
+        if !secret.verify_commitment(&source.context, source.commitment) {
+            return Err(replica_kernel::RuleError::from(
+                protocol_crypto::CryptoError::SecretCommitmentMismatch,
+            )
+            .into());
+        }
         self.entries.push((source.clone(), secret));
         Ok(&self.entries.last().expect("just pushed").1)
     }
@@ -136,9 +142,13 @@ fn open_original_with_guard_inner(
     let context = &original.encrypted.header.context;
     let evidence = kernel.historical_fact_evidence(context)?;
     let source = evidence.source();
-    let open_fact = |secret: &PhaseSecret| {
+    let open_fact = |secret: &PhaseSecret, commitment_prechecked: bool| {
         if verify_signature {
             OpenedResourceFact::open_arc(original, source, secret)
+        } else if commitment_prechecked {
+            OpenedResourceFact::open_from_authenticated_snapshot_arc_verified(
+                original, source, secret,
+            )
         } else {
             OpenedResourceFact::open_from_authenticated_snapshot_arc(original, source, secret)
         }
@@ -147,14 +157,14 @@ fn open_original_with_guard_inner(
         Some(cache) => {
             let secret = cache.get_or_load(store, source, &mut || guard(kernel))?;
             guard(kernel)?;
-            Ok(open_fact(secret)?)
+            Ok(open_fact(secret, true)?)
         }
         None => {
             let secret = StoredPhaseSecret::load_with_guard(store, source, &mut || guard(kernel))?
                 .ok_or(IntentError::UnknownPhaseSecret)?
                 .secret;
             guard(kernel)?;
-            Ok(open_fact(&secret)?)
+            Ok(open_fact(&secret, false)?)
         }
     }
 }

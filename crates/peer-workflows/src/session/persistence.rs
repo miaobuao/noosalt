@@ -1,10 +1,13 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use protocol_crypto::EntropySource;
 use protocol_types::cipher::CipherObjectV1;
 use protocol_types::local::{LocalRecordPurpose, RecordRevision};
 use protocol_types::seal::HistorySealIndex;
-use protocol_types::{AccessDomainId, DomainControlId, FactId, ResourceKind};
+use protocol_types::{
+    AccessDomainId, DomainControlId, FactId, LocalRecordId, ObjectId, ResourceKind,
+};
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
 use replica_kernel::repository::{ObjectRepository, RecordWrite, Repository, RepositoryError};
 use replica_kernel::retention::ObjectDescriptor;
@@ -17,9 +20,10 @@ use crate::journal::{
 };
 use crate::operation::FileOperation;
 use crate::snapshot::{
-    KernelReplayEntry, SESSION_SNAPSHOT_INTERVAL, SNAPSHOT_LOCATOR, SessionSnapshotRef,
+    KernelReplayEntry, SESSION_SNAPSHOT_INTERVAL, SNAPSHOT_LOCATOR, SessionReplaySegmentRef,
+    SessionSnapshotRef, replay_segment_locator,
 };
-use crate::store::GuardedCommitError;
+use crate::store::{EncryptedStore, GuardedCommitError};
 
 impl<R: Repository> ResourceSession<R> {
     /// Acknowledges only after evidence, its exact frontier and recomputable
@@ -118,9 +122,24 @@ impl<R: Repository> ResourceSession<R> {
         Ok(())
     }
 
+    /// Returns true when the uncompacted journal tail has reached the automatic
+    /// snapshot compaction interval.
+    pub fn needs_compaction(&self) -> bool {
+        !self.locked
+            && !self.blocked
+            && self.pending.is_none()
+            && self
+                .frontier
+                .count
+                .saturating_sub(self.last_snapshot_sequence)
+                >= SESSION_SNAPSHOT_INTERVAL
+    }
+
     /// Encrypt and persist a compacted snapshot of the current session state at
-    /// `self.frontier.count`, enabling fast recovery without replaying earlier
-    /// ephemeral journal entries. Returns `Ok(true)` if a new snapshot was written.
+    /// `self.frontier.count`. Any unflushed kernel replay entries and record
+    /// effects are written once to a new immutable append-only replay segment
+    /// bound by ciphertext digest inside the root snapshot, keeping compaction
+    /// `O(delta)` instead of rewriting the full history on every cycle.
     pub fn compact_snapshot(
         &mut self,
         entropy: &mut impl EntropySource,
@@ -141,13 +160,45 @@ impl<R: Repository> ResourceSession<R> {
         };
         let (retention_objects, retention_roots, retention_deleting) =
             self.retention.snapshot_state();
+
+        let mut writes = Vec::with_capacity(2);
+        let mut next_segments = self.replay_segments.clone();
+        let flushed_segment =
+            if !self.unflushed_replay.is_empty() || !self.unflushed_effects.is_empty() {
+                let seg_index = self.replay_segments.len() as u64;
+                let seg_locator = replay_segment_locator(seg_index);
+                let seg_key = self
+                    .store
+                    .record_key(LocalRecordPurpose::SessionSnapshot, &seg_locator)?;
+                let segment = SessionReplaySegmentRef {
+                    index: seg_index,
+                    up_to_sequence: self.frontier.count,
+                    kernel_replay: &self.unflushed_replay,
+                    effects: &self.unflushed_effects,
+                };
+                let seg_write = self.store.prepare_write(
+                    seg_key,
+                    LocalRecordPurpose::SessionSnapshot,
+                    None,
+                    &segment,
+                    entropy,
+                )?;
+                let seg_fp = EncryptedStore::<R>::fingerprint(&seg_write.value);
+                next_segments.push(seg_fp);
+                writes.push(seg_write);
+                true
+            } else {
+                false
+            };
+
+        let empty_effects: BTreeMap<LocalRecordId, (RecordRevision, ObjectId)> = BTreeMap::new();
         let snapshot = SessionSnapshotRef {
             sequence: self.frontier.count,
             tail,
             checkpoint: &self.frontier.checkpoint,
             retention_events: self.retention_events,
-            effects: &self.effects,
-            kernel_replay: &self.kernel_replay,
+            effects: &empty_effects,
+            kernel_replay: &[],
             retention_objects,
             retention_roots,
             retention_deleting,
@@ -162,11 +213,12 @@ impl<R: Repository> ResourceSession<R> {
             seal_cache: &self.seal_cache,
             key_shards: &self.key_shards,
             write_grants: &self.write_grants,
+            replay_segments: &next_segments,
         };
         let key = self
             .store
             .record_key(LocalRecordPurpose::SessionSnapshot, SNAPSHOT_LOCATOR)?;
-        let write = self.store.prepare_write(
+        let snap_write = self.store.prepare_write(
             key,
             LocalRecordPurpose::SessionSnapshot,
             self.snapshot_revision,
@@ -175,10 +227,16 @@ impl<R: Repository> ResourceSession<R> {
         )?;
         let prune_start = self.last_snapshot_sequence.saturating_add(1);
         let prune_end = self.frontier.count;
-        let next_revision = write.revision()?;
-        if let Err(error) = self.store.commit(vec![write]) {
+        let next_revision = snap_write.revision()?;
+        writes.push(snap_write);
+        if let Err(error) = self.store.commit(writes) {
             self.blocked = true;
             return Err(error);
+        }
+        if flushed_segment {
+            self.unflushed_replay.clear();
+            self.unflushed_effects.clear();
+            self.replay_segments = next_segments;
         }
         self.last_snapshot_sequence = prune_end;
         self.snapshot_revision = Some(next_revision);
@@ -432,9 +490,9 @@ impl<R: Repository> ResourceSession<R> {
             count,
             entry_id,
             &entry.event,
-            &mut self.kernel_replay,
+            &mut self.unflushed_replay,
         );
-        self.effects.extend(entry.effects);
+        self.unflushed_effects.extend(entry.effects);
         self.retention_events = frontier.checkpoint.retention;
         self.frontier = frontier;
         self.pending = None;

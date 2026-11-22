@@ -1102,6 +1102,14 @@ async fn sync_domain_via_rbsr<
                         version: Some(key.fact),
                     });
                 }
+                if state.gc_policy.auto_collect_superseded {
+                    let RuntimeState { host, entropy, .. } = state;
+                    if let Some(host) = host.as_mut()
+                        && let Ok(keep) = host.live_current_file_roots(None, None)
+                    {
+                        let _ = host.collect_garbage(&keep, entropy);
+                    }
+                }
                 Ok(())
             })?;
         }

@@ -1,16 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use protocol_types::cipher::CipherObjectV1;
 use protocol_types::codec::{DecodeError, Decoder, Encoder, SchemaVersion, WireValue};
 use protocol_types::{LocalStoreId, ObjectId};
 use replica_kernel::repository::{ObjectRepository, RepositoryError};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::writer::WriterLock;
+
+/// Canonical encoded objects at or below this threshold are stored inline in
+/// `<root>/inline.sqlite` (WAL + FULL + INCREMENTAL vacuum) so small files and
+/// manifests avoid OS inode explosion and per-file fsync/rename overhead.
+/// Larger chunks (such as multi-chunk file data chunks >= 256 KiB) are stored
+/// directly as flat files under `<root>/objects/`.
+pub(crate) const INLINE_OBJECT_MAX_BYTES: usize = 64 * 1024;
+const INLINE_DB_NAME: &str = "inline.sqlite";
 
 #[cfg(unix)]
 type DirectoryHandle = File;
@@ -47,8 +57,10 @@ impl WireValue for ObjectRepositoryFormat {
     }
 }
 
-/// Linux content-addressed files with one host writer. The host owns a private
-/// parent directory; no plaintext, DEKs or resource names enter this adapter.
+/// Content-addressed object repository with one host writer: small objects
+/// (`<= 64 KiB`, including manifests and small file chunks) live in a WAL
+/// SQLite sidecar (`inline.sqlite`), while large chunks live as flat files
+/// under `objects/`. No plaintext, DEKs, or resource names enter this adapter.
 pub struct FileObjectRepository {
     root: PathBuf,
     store: LocalStoreId,
@@ -56,6 +68,12 @@ pub struct FileObjectRepository {
     directory: DirectoryHandle,
     objects: DirectoryHandle,
     staging: DirectoryHandle,
+    inline_db: Connection,
+    inline_path: PathBuf,
+    #[cfg(unix)]
+    inline_wal_path: PathBuf,
+    #[cfg(unix)]
+    synced_inline_wal_id: Option<(u64, u64)>,
     _writer: WriterLock,
     sequence: u64,
     recovery_required: bool,
@@ -124,11 +142,25 @@ impl FileObjectRepository {
             .map_err(|_| RepositoryError::Corrupt)?
             .0;
         let writer = WriterLock::acquire(root.join("writer-lock"))?;
+        let inline_path = root.join(INLINE_DB_NAME);
+        let inline_db = open_inline_db(&inline_path)?;
+        #[cfg(unix)]
+        let inline_wal_path = {
+            let mut wal = inline_path.as_os_str().to_os_string();
+            wal.push("-wal");
+            PathBuf::from(wal)
+        };
         let mut repository = Self {
             parent: directory_file(parent)?,
             directory: directory_file(&root)?,
             objects: directory_file(&root.join("objects"))?,
             staging: directory_file(&root.join("staging"))?,
+            inline_db,
+            inline_path,
+            #[cfg(unix)]
+            inline_wal_path,
+            #[cfg(unix)]
+            synced_inline_wal_id: None,
             root,
             store,
             _writer: writer,
@@ -149,6 +181,94 @@ impl FileObjectRepository {
         } else {
             Ok(())
         }
+    }
+
+    fn check_inline_file(&self) -> Result<(), RepositoryError> {
+        let meta = self
+            .inline_path
+            .symlink_metadata()
+            .map_err(|_| RepositoryError::Corrupt)?;
+        if !meta.is_file() {
+            return Err(RepositoryError::Corrupt);
+        }
+        Ok(())
+    }
+
+    fn sync_inline_wal_directory(&mut self) -> Result<(), RepositoryError> {
+        #[cfg(unix)]
+        {
+            match self.inline_wal_path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => {
+                    let wal_id = (meta.dev(), meta.ino());
+                    if self.synced_inline_wal_id != Some(wal_id) {
+                        self.directory
+                            .sync_all()
+                            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                        self.synced_inline_wal_id = Some(wal_id);
+                    }
+                }
+                Ok(_) => return Err(RepositoryError::Corrupt),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.synced_inline_wal_id = None;
+                }
+                Err(_) => return Err(RepositoryError::OutcomeUnknown),
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_inline_vacuum(&self) {
+        if let Ok(mut stmt) = self.inline_db.prepare("PRAGMA incremental_vacuum")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while matches!(rows.next(), Ok(Some(_))) {}
+        }
+    }
+
+    fn read_inline(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
+        let mut stmt = self
+            .inline_db
+            .prepare("SELECT data FROM objects WHERE id = ?1")
+            .map_err(map_inline_error)?;
+        let bytes: Option<Vec<u8>> = stmt
+            .query_row([id.as_bytes().as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(map_inline_error)?;
+        let Some(bytes) = bytes else {
+            return Ok(None);
+        };
+        if ObjectId::for_stored_object(&bytes) != id {
+            return Err(RepositoryError::Corrupt);
+        }
+        let object =
+            CipherObjectV1::from_canonical_bytes(&bytes).map_err(|_| RepositoryError::Corrupt)?;
+        Ok(Some(object))
+    }
+
+    fn read_loose(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
+        let path = self.object_path(id);
+        let metadata = match path.symlink_metadata() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(RepositoryError::Unavailable),
+            Ok(metadata) => metadata,
+        };
+        if !metadata.is_file() {
+            return Err(RepositoryError::Corrupt);
+        }
+        let mut bytes = Vec::new();
+        if let Ok(length) = usize::try_from(metadata.len()) {
+            let _ = bytes.try_reserve_exact(length.saturating_add(1));
+        }
+        File::open(&path)
+            .map_err(unavailable)?
+            .read_to_end(&mut bytes)
+            .map_err(unavailable)?;
+        if ObjectId::for_stored_object(&bytes) != id {
+            return Err(RepositoryError::Corrupt);
+        }
+        let object =
+            CipherObjectV1::from_canonical_bytes(&bytes).map_err(|_| RepositoryError::Corrupt)?;
+        Ok(Some(object))
     }
 
     fn object_path(&self, id: ObjectId) -> PathBuf {
@@ -183,17 +303,45 @@ impl FileObjectRepository {
             .map_err(|_| RepositoryError::InvalidTransaction)?;
         let bytes = object.to_canonical_bytes();
         let id = ObjectId::for_stored_object(&bytes);
+        if bytes.len() <= INLINE_OBJECT_MAX_BYTES {
+            if let Some(existing) = self.read(id)? {
+                if existing != *object {
+                    return Err(RepositoryError::Corrupt);
+                }
+                return Ok(id);
+            }
+            self.check_inline_file()?;
+            let pending = self
+                .inline_db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_inline_error)?;
+            {
+                let mut insert = pending
+                    .prepare("INSERT INTO objects (id, data) VALUES (?1, ?2)")
+                    .map_err(map_inline_error)?;
+                insert
+                    .execute(params![id.as_bytes().as_slice(), bytes.as_slice()])
+                    .map_err(map_inline_error)?;
+            }
+            pending
+                .commit()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            self.sync_inline_wal_directory()?;
+            return Ok(id);
+        }
         let target = self.object_path(id);
         if let Some(existing) = self.read(id)? {
             if existing != *object {
                 return Err(RepositoryError::Corrupt);
             }
-            regular_file(&target)?
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
-            self.objects
-                .sync_all()
-                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            if target.symlink_metadata().is_ok() {
+                regular_file(&target)?
+                    .sync_all()
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                self.objects
+                    .sync_all()
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            }
             return Ok(id);
         }
         let (staged, mut file) = self.stage(id)?;
@@ -338,21 +486,51 @@ impl FileObjectRepository {
             }
         }
 
-        let mut any_existing = false;
-        let mut to_stage = Vec::with_capacity(deduped.len());
+        let mut any_existing_loose = false;
+        let mut inline_to_write = Vec::new();
+        let mut to_stage = Vec::new();
         for (id, object, bytes) in deduped {
-            let target = self.object_path(id);
             if let Some(existing) = self.read(id)? {
                 if existing != *object {
                     return Err(RepositoryError::Corrupt);
                 }
-                regular_file(&target)?
-                    .sync_all()
-                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
-                any_existing = true;
+                if bytes.len() > INLINE_OBJECT_MAX_BYTES {
+                    let target = self.object_path(id);
+                    if target.symlink_metadata().is_ok() {
+                        regular_file(&target)?
+                            .sync_all()
+                            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+                        any_existing_loose = true;
+                    }
+                }
+            } else if bytes.len() <= INLINE_OBJECT_MAX_BYTES {
+                inline_to_write.push((id, bytes));
             } else {
+                let target = self.object_path(id);
                 to_stage.push((id, object, bytes, target));
             }
+        }
+
+        if !inline_to_write.is_empty() {
+            self.check_inline_file()?;
+            let pending = self
+                .inline_db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_inline_error)?;
+            {
+                let mut insert = pending
+                    .prepare("INSERT INTO objects (id, data) VALUES (?1, ?2)")
+                    .map_err(map_inline_error)?;
+                for (id, bytes) in &inline_to_write {
+                    insert
+                        .execute(params![id.as_bytes().as_slice(), bytes.as_slice()])
+                        .map_err(map_inline_error)?;
+                }
+            }
+            pending
+                .commit()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            self.sync_inline_wal_directory()?;
         }
 
         let mut newly_staged = Vec::with_capacity(to_stage.len());
@@ -378,7 +556,7 @@ impl FileObjectRepository {
         }
 
         if newly_staged.is_empty() {
-            if any_existing {
+            if any_existing_loose {
                 self.objects
                     .sync_all()
                     .map_err(|_| RepositoryError::OutcomeUnknown)?;
@@ -458,10 +636,31 @@ impl FileObjectRepository {
     fn remove_inner(&mut self, id: ObjectId) -> Result<(), RepositoryError> {
         // Corruption and symlinks remain evidence, not an invitation to erase
         // a surprising namespace entry. Already absent is an idempotent retry.
-        let present = self.read(id)?.is_some();
+        let inline_present = self.read_inline(id)?.is_some();
+        let loose_present = self.read_loose(id)?.is_some();
+        if inline_present {
+            self.check_inline_file()?;
+            let pending = self
+                .inline_db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_inline_error)?;
+            pending
+                .prepare("DELETE FROM objects WHERE id = ?1")
+                .map_err(map_inline_error)?
+                .execute([id.as_bytes().as_slice()])
+                .map_err(map_inline_error)?;
+            pending
+                .commit()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            self.drain_inline_vacuum();
+            self.sync_inline_wal_directory()?;
+            if !loose_present {
+                return Ok(());
+            }
+        }
         #[cfg(all(test, target_os = "linux"))]
         self.inject(tests::Boundary::BeforeRemove)?;
-        if present {
+        if loose_present {
             std::fs::remove_file(self.object_path(id))
                 .map_err(|_| RepositoryError::OutcomeUnknown)?;
         }
@@ -475,6 +674,64 @@ impl FileObjectRepository {
         Ok(())
     }
 
+    fn remove_batch_inner(&mut self, ids: &[ObjectId]) -> Result<(), RepositoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let unique: BTreeSet<ObjectId> = ids.iter().copied().collect();
+        let mut inline_ids = Vec::new();
+        let mut loose_ids = Vec::new();
+        for id in unique {
+            if self.read_inline(id)?.is_some() {
+                inline_ids.push(id);
+            }
+            if self.read_loose(id)?.is_some() {
+                loose_ids.push(id);
+            }
+        }
+        if !inline_ids.is_empty() {
+            self.check_inline_file()?;
+            let pending = self
+                .inline_db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_inline_error)?;
+            {
+                let mut delete = pending
+                    .prepare("DELETE FROM objects WHERE id = ?1")
+                    .map_err(map_inline_error)?;
+                for id in &inline_ids {
+                    delete
+                        .execute([id.as_bytes().as_slice()])
+                        .map_err(map_inline_error)?;
+                }
+            }
+            pending
+                .commit()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            self.drain_inline_vacuum();
+            let _ = self
+                .inline_db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, u32>(0)
+                });
+            #[cfg(unix)]
+            {
+                self.synced_inline_wal_id = None;
+            }
+            self.sync_inline_wal_directory()?;
+        }
+        if !loose_ids.is_empty() {
+            for id in &loose_ids {
+                std::fs::remove_file(self.object_path(*id))
+                    .map_err(|_| RepositoryError::OutcomeUnknown)?;
+            }
+            self.objects
+                .sync_all()
+                .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        }
+        Ok(())
+    }
+
     fn finish_io<T>(&mut self, result: Result<T, RepositoryError>) -> Result<T, RepositoryError> {
         if matches!(
             result,
@@ -482,9 +739,25 @@ impl FileObjectRepository {
                 | RepositoryError::OutcomeUnknown
                 | RepositoryError::Corrupt)
         ) {
+            #[cfg(unix)]
+            {
+                self.synced_inline_wal_id = None;
+            }
             self.recovery_required = true;
         }
         result
+    }
+}
+
+impl Drop for FileObjectRepository {
+    fn drop(&mut self) {
+        if !self.recovery_required {
+            let _ = self
+                .inline_db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, u32>(0)
+                });
+        }
     }
 }
 
@@ -496,6 +769,16 @@ impl ObjectRepository for FileObjectRepository {
     fn recover(&mut self) -> Result<(), RepositoryError> {
         if !self.recovery_required {
             return Ok(());
+        }
+        self.check_inline_file()?;
+        self.inline_db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                row.get::<_, u32>(0)
+            })
+            .map_err(|_| RepositoryError::OutcomeUnknown)?;
+        #[cfg(unix)]
+        {
+            self.synced_inline_wal_id = None;
         }
         // Only synced files can enter objects/. Finish uncertain namespace
         // barriers, but preserve staging as unfinished-work evidence for GC.
@@ -514,29 +797,10 @@ impl ObjectRepository for FileObjectRepository {
 
     fn read(&self, id: ObjectId) -> Result<Option<CipherObjectV1>, RepositoryError> {
         self.check_ready()?;
-        let path = self.object_path(id);
-        let metadata = match path.symlink_metadata() {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(RepositoryError::Unavailable),
-            Ok(metadata) => metadata,
-        };
-        if !metadata.is_file() {
-            return Err(RepositoryError::Corrupt);
+        if let Some(object) = self.read_inline(id)? {
+            return Ok(Some(object));
         }
-        let mut bytes = Vec::new();
-        if let Ok(length) = usize::try_from(metadata.len()) {
-            let _ = bytes.try_reserve_exact(length.saturating_add(1));
-        }
-        File::open(&path)
-            .map_err(unavailable)?
-            .read_to_end(&mut bytes)
-            .map_err(unavailable)?;
-        if ObjectId::for_stored_object(&bytes) != id {
-            return Err(RepositoryError::Corrupt);
-        }
-        let object =
-            CipherObjectV1::from_canonical_bytes(&bytes).map_err(|_| RepositoryError::Corrupt)?;
-        Ok(Some(object))
+        self.read_loose(id)
     }
 
     fn publish(&mut self, object: &CipherObjectV1) -> Result<ObjectId, RepositoryError> {
@@ -558,6 +822,84 @@ impl ObjectRepository for FileObjectRepository {
         self.check_ready()?;
         let result = self.remove_inner(id);
         self.finish_io(result)
+    }
+
+    fn remove_batch(&mut self, ids: &[ObjectId]) -> Result<(), RepositoryError> {
+        self.check_ready()?;
+        let result = self.remove_batch_inner(ids);
+        self.finish_io(result)
+    }
+}
+
+fn open_inline_db(path: &Path) -> Result<Connection, RepositoryError> {
+    let existed = match path.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.is_file() {
+                return Err(RepositoryError::Corrupt);
+            }
+            true
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut opts = OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            opts.mode(0o600);
+            opts.open(path).map_err(unavailable)?;
+            false
+        }
+        Err(_) => return Err(RepositoryError::Unavailable),
+    };
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(map_inline_error)?;
+    connection
+        .busy_timeout(Duration::ZERO)
+        .map_err(map_inline_error)?;
+    if !existed {
+        connection
+            .execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(map_inline_error)?;
+    }
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA fullfsync = ON;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -8000;
+             CREATE TABLE IF NOT EXISTS objects (
+                 id BLOB PRIMARY KEY NOT NULL CHECK(length(id) = 32),
+                 data BLOB NOT NULL
+             ) STRICT, WITHOUT ROWID;",
+        )
+        .map_err(map_inline_error)?;
+    let journal_mode: String = connection
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .map_err(map_inline_error)?;
+    let synchronous: u8 = connection
+        .query_row("PRAGMA synchronous", [], |row| row.get(0))
+        .map_err(map_inline_error)?;
+    if !journal_mode.eq_ignore_ascii_case("wal") || synchronous != 2 {
+        return Err(RepositoryError::Unavailable);
+    }
+    Ok(connection)
+}
+
+fn map_inline_error(error: rusqlite::Error) -> RepositoryError {
+    match error {
+        rusqlite::Error::SqliteFailure(code, _) => match code.code {
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                RepositoryError::Busy
+            }
+            rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
+                RepositoryError::Corrupt
+            }
+            rusqlite::ErrorCode::ConstraintViolation => RepositoryError::Conflict,
+            _ => RepositoryError::Unavailable,
+        },
+        _ => RepositoryError::Unavailable,
     }
 }
 

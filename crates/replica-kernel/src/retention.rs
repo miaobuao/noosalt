@@ -157,6 +157,36 @@ impl Retention {
             .is_some_and(|entry| entry.references > 0)
     }
 
+    /// Return `(id, plaintext_length)` for every present, non-deleting object
+    /// that currently holds zero protection roots and zero active leases.
+    pub fn unprotected_present_objects(&self) -> Vec<(ObjectId, u64)> {
+        self.objects
+            .iter()
+            .filter_map(|(&id, entry)| {
+                let header = entry.header.as_ref()?;
+                if entry.references == 0 && entry.deleting.is_none() {
+                    Some((id, header.plaintext_length))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Add `root` and every currently indexed storage child reachable from it
+    /// into `out`. Used by host GC to preserve live current-tip closures.
+    pub fn collect_closure(&self, root: ObjectId, out: &mut BTreeSet<ObjectId>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !out.insert(id) {
+                continue;
+            }
+            if let Some(children) = self.objects.get(&id).and_then(ObjectEntry::children) {
+                stack.extend(children.as_slice().iter().copied());
+            }
+        }
+    }
+
     /// True when `root` and every storage child reachable from it are currently
     /// indexed as `Present` (header present, not `Deleting`). Does not inspect
     /// physical bytes in `ObjectRepository`.
@@ -420,6 +450,28 @@ impl Retention {
         let generation = self.next_generation()?;
         self.objects.remove(&ticket.object);
         self.deleting.remove(&ticket.object);
+        self.generation = generation;
+        Ok(())
+    }
+
+    /// Atomically finish a batch of verified deletion tickets after a batch
+    /// physical removal barrier. Rejects stale or duplicate tickets before mutating.
+    pub fn finish_deletions(&mut self, tickets: Vec<DeletionTicket>) -> Result<(), RetentionError> {
+        if tickets.is_empty() {
+            return Ok(());
+        }
+        let mut seen = BTreeSet::new();
+        for ticket in &tickets {
+            self.check_deletion(ticket)?;
+            if !seen.insert(ticket.object) {
+                return Err(RetentionError::StaleDeletion);
+            }
+        }
+        let generation = self.next_generation()?;
+        for ticket in tickets {
+            self.objects.remove(&ticket.object);
+            self.deleting.remove(&ticket.object);
+        }
         self.generation = generation;
         Ok(())
     }

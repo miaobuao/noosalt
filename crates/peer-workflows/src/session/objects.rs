@@ -210,6 +210,43 @@ impl<R: Repository> ResourceSession<R> {
         )
     }
 
+    /// Atomically evict a batch of verified deletion tickets using a single
+    /// object-repository batch barrier and a single durable journal transition.
+    pub fn evict_objects_batch(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        tickets: Vec<DeletionTicket>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<usize, IntentError> {
+        self.check_ready()?;
+        if tickets.is_empty() {
+            return Ok(0);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut ids = Vec::with_capacity(tickets.len());
+        for ticket in &tickets {
+            self.retention.check_deletion(ticket)?;
+            if !seen.insert(ticket.object()) {
+                return Err(RetentionError::StaleDeletion.into());
+            }
+            ids.push(ticket.object());
+        }
+        self.check_object_repository(objects)?;
+        objects.recover()?;
+        objects.remove_batch(&ids)?;
+        let count = ids.len();
+        self.retention.finish_deletions(tickets)?;
+        self.blocked = true;
+        self.persist_event(
+            SessionEvent::Retention(RetentionTransition::FinishDeletionBatch(CanonicalSet::new(
+                ids,
+            ))),
+            Vec::new(),
+            entropy,
+        )?;
+        Ok(count)
+    }
+
     /// One recoverable scheduler step, without asking the user to reconstruct
     /// a plan or carry a ticket across a restart. No new deletion is selected.
     pub fn advance_collection(
@@ -224,6 +261,45 @@ impl<R: Repository> ResourceSession<R> {
         let ticket = self.retention.resume_deletion(id)?;
         self.evict_object(objects, ticket, entropy)?;
         Ok(Some(id))
+    }
+
+    /// Resume and finish all pending crash-interrupted deletions in a single
+    /// batch barrier. Returns the number of objects finished.
+    pub fn advance_collection_batch(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        entropy: &mut impl EntropySource,
+    ) -> Result<usize, IntentError> {
+        self.check_ready()?;
+        let pending_ids: Vec<ObjectId> = self.retention.pending_deletions().collect();
+        if pending_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut tickets = Vec::with_capacity(pending_ids.len());
+        for id in pending_ids {
+            tickets.push(self.retention.resume_deletion(id)?);
+        }
+        self.evict_objects_batch(objects, tickets, entropy)
+    }
+
+    /// Plan, durably mark `Deleting`, physically remove, and finish collection
+    /// for all unprotected objects within `candidates`.
+    pub fn collect_unprotected_objects(
+        &mut self,
+        objects: &mut impl ObjectRepository,
+        candidates: &CanonicalSet<ObjectId>,
+        entropy: &mut impl EntropySource,
+    ) -> Result<usize, IntentError> {
+        self.check_ready()?;
+        if candidates.as_slice().is_empty() {
+            return Ok(0);
+        }
+        let plan = self.plan_collection(candidates)?;
+        if plan.objects().len() == 0 {
+            return Ok(0);
+        }
+        let tickets = self.begin_collection(plan, entropy)?;
+        self.evict_objects_batch(objects, tickets, entropy)
     }
 
     /// Publish ciphertext only under a previously durable protection root.
