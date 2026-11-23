@@ -39,13 +39,18 @@ mod native {
     use peer_transport::TransportEndpoint;
     use peer_workflows::{Host, KeyHostInteraction, RecoveryMaterialHost, RecoverySetupRequest};
     use platform_keyhost::{FileRecoveryMaterialHost, FileStoreKeyHost};
-    use protocol_crypto::EntropySource;
+    use protocol_crypto::{
+        DomainIndexKey, EntropySource, HpkeReceivingKey, PhaseSecret, open_index_envelope,
+        open_key_envelope, seal_index_envelope, seal_key_envelope,
+    };
     use protocol_types::envelope::{
-        EnvelopeRecipientV1, KEY_SHARD_TARGET_RECIPIENTS, KeyEnvelopeShardV1, KeyEnvelopeV1,
+        EnvelopeContextV1, EnvelopeRecipientV1, KEY_SHARD_TARGET_RECIPIENTS, KeyEnvelopeShardV1,
+        SecretPurpose,
     };
     use protocol_types::{
-        DeviceId, EntryName, FileImportId, IdentityProfileId, ObjectId, OperationId,
-        ProtocolProfileId, ReceivingKeyId, ResourceId, ResourceRef, SpaceId, UserControlId, UserId,
+        AccessDomainId, DeviceId, EntryName, FileImportId, IdentityProfileId, KeyContextId,
+        ObjectId, OperationId, ProtocolProfileId, ReceivingKeyId, ResourceId, ResourceRef, SpaceId,
+        UserControlId, UserId,
     };
     use replica_kernel::authority::Role;
     use replica_kernel::keys::KeyShardTree;
@@ -205,9 +210,12 @@ mod native {
     struct Membership10kStats {
         members: u32,
         shards: u32,
+        keygen_ms: f64,
+        hpke_seal_ms: f64,
         tree_build_ms: f64,
         proof_extract_us: f64,
         proof_verify_us: f64,
+        hpke_open_us: f64,
         vm_rss_kib: u64,
         vm_hwm_kib: u64,
     }
@@ -1504,10 +1512,12 @@ mod native {
         })
     }
 
-    fn bench_large_membership_10k() -> Result<Membership10kStats, String> {
-        const TOTAL_MEMBERS: u32 = 10_000;
+    fn bench_large_membership_10k(
+        total_members: u32,
+        entropy: &mut OsEntropy,
+    ) -> Result<Membership10kStats, String> {
         let target_recipients = u32::try_from(KEY_SHARD_TARGET_RECIPIENTS).unwrap();
-        let shard_count = TOTAL_MEMBERS.div_ceil(target_recipients);
+        let shard_count = total_members.div_ceil(target_recipients);
         let user_id = |idx: u32| {
             let mut b = [0u8; 32];
             b[..4].copy_from_slice(&(idx + 1).to_be_bytes());
@@ -1521,10 +1531,60 @@ mod native {
             UserControlId::from_object_id(ObjectId::from_bytes(b))
         };
 
+        let domain = AccessDomainId::from_bytes([0xaa; 32]);
+        let plan = KeyContextId::from_bytes([0xbb; 32]);
+        let phase_ctx = EnvelopeContextV1 {
+            profile: PROTO_PROFILE,
+            domain,
+            phase: 1,
+            plan,
+            purpose: SecretPurpose::DomainPhase,
+        };
+        let index_ctx = EnvelopeContextV1 {
+            profile: PROTO_PROFILE,
+            domain,
+            phase: 1,
+            plan,
+            purpose: SecretPurpose::DomainIndex,
+        };
+        let phase_secret =
+            PhaseSecret::generate(entropy).map_err(|e| format!("PhaseSecret::generate: {e:?}"))?;
+        let index_key = DomainIndexKey::generate(domain, entropy)
+            .map_err(|e| format!("DomainIndexKey::generate: {e:?}"))?;
+
+        // Real X25519 HPKE receiving key generation for every member.
+        const PROBES: u32 = 100;
+        let probe_indices: BTreeSet<u32> = (0..PROBES).map(|p| (p * 99) % total_members).collect();
+        let mut probe_keys: BTreeMap<u32, (EnvelopeRecipientV1, HpkeReceivingKey)> =
+            BTreeMap::new();
+        let mut member_recipients = Vec::with_capacity(total_members as usize);
+
+        let t_keygen = Instant::now();
+        for i in 0..total_members {
+            let rx = HpkeReceivingKey::generate(entropy)
+                .map_err(|e| format!("HpkeReceivingKey::generate({i}): {e:?}"))?;
+            let pub_key = rx.public_key();
+            let mut dev = [0u8; 32];
+            dev[..4].copy_from_slice(&i.to_be_bytes());
+            let recipient = EnvelopeRecipientV1 {
+                user: user_id(i),
+                device: DeviceId::from_bytes(dev),
+                key_id: ReceivingKeyId::from_bytes(pub_key),
+                public_key: pub_key,
+            };
+            if probe_indices.contains(&i) {
+                probe_keys.insert(i, (recipient.clone(), rx));
+            }
+            member_recipients.push(recipient);
+        }
+        let keygen_ms = ms(t_keygen.elapsed());
+
+        // Real RFC 9180 HPKE single-shot sealing for both phase secret & domain index key.
+        let t_seal = Instant::now();
         let mut shards = Vec::with_capacity(shard_count as usize);
         for s in 0..shard_count {
             let start = s * target_recipients;
-            let end = (start + target_recipients).min(TOTAL_MEMBERS);
+            let end = (start + target_recipients).min(total_members);
             let mut identities = BTreeMap::new();
             let mut recipients = Vec::with_capacity((end - start) as usize);
             let mut envelopes = Vec::with_capacity((end - start) as usize);
@@ -1532,24 +1592,13 @@ mod native {
             for i in start..end {
                 let u = user_id(i);
                 identities.insert(u, ctrl_id(i));
-                let mut dev = [0u8; 32];
-                dev[..4].copy_from_slice(&i.to_be_bytes());
-                let recipient = EnvelopeRecipientV1 {
-                    user: u,
-                    device: DeviceId::from_bytes(dev),
-                    key_id: ReceivingKeyId::from_bytes([0x12; 32]),
-                    public_key: [0x34; 32],
-                };
-                envelopes.push(KeyEnvelopeV1 {
-                    recipient: recipient.clone(),
-                    encapsulated_key: [0x56; 32],
-                    ciphertext: [0x78; 48],
-                });
-                index_envelopes.push(KeyEnvelopeV1 {
-                    recipient: recipient.clone(),
-                    encapsulated_key: [0x9a; 32],
-                    ciphertext: [0xbc; 48],
-                });
+                let recipient = member_recipients[i as usize].clone();
+                let phase_env = seal_key_envelope(&phase_ctx, &recipient, &phase_secret, entropy)
+                    .map_err(|e| format!("seal_key_envelope({i}): {e:?}"))?;
+                let index_env = seal_index_envelope(&index_ctx, &recipient, &index_key, entropy)
+                    .map_err(|e| format!("seal_index_envelope({i}): {e:?}"))?;
+                envelopes.push(phase_env);
+                index_envelopes.push(index_env);
                 recipients.push(recipient);
             }
             let first_user = *identities.first_key_value().unwrap().0;
@@ -1564,6 +1613,7 @@ mod native {
                 index_envelopes,
             });
         }
+        let hpke_seal_ms = ms(t_seal.elapsed());
 
         let t_build = Instant::now();
         let tree = KeyShardTree::from_shards(shards)
@@ -1575,20 +1625,20 @@ mod native {
         let member_count = tree.member_count();
         let recipient_count = tree.recipient_count();
 
-        const PROBES: u32 = 100;
         let t_extract = Instant::now();
         let mut proofs = Vec::with_capacity(PROBES as usize);
         for p in 0..PROBES {
-            let member = user_id((p * 99) % TOTAL_MEMBERS);
+            let idx = (p * 99) % total_members;
+            let member = user_id(idx);
             let proof = tree
                 .proof_for_user(member)
                 .ok_or_else(|| format!("missing proof for member {p}"))?;
-            proofs.push(proof);
+            proofs.push((idx, proof));
         }
         let proof_extract_us = t_extract.elapsed().as_secs_f64() * 1_000_000.0 / (PROBES as f64);
 
         let t_verify = Instant::now();
-        for proof in &proofs {
+        for (_, proof) in &proofs {
             if !proof.verify(
                 plan_root,
                 shards_root,
@@ -1600,14 +1650,48 @@ mod native {
             }
         }
         let proof_verify_us = t_verify.elapsed().as_secs_f64() * 1_000_000.0 / (PROBES as f64);
+
+        // Real recipient-side HPKE opening & commitment check on sampled proofs.
+        let t_open = Instant::now();
+        for (idx, proof) in &proofs {
+            let (expected_recipient, rx) = probe_keys
+                .get(idx)
+                .ok_or_else(|| format!("missing probe key for idx {idx}"))?;
+            let phase_env = proof
+                .shard
+                .envelopes
+                .iter()
+                .find(|env| &env.recipient == expected_recipient)
+                .ok_or_else(|| format!("missing phase envelope for idx {idx}"))?;
+            let index_env = proof
+                .shard
+                .index_envelopes
+                .iter()
+                .find(|env| &env.recipient == expected_recipient)
+                .ok_or_else(|| format!("missing index envelope for idx {idx}"))?;
+            let opened_phase = open_key_envelope(&phase_ctx, expected_recipient, rx, phase_env)
+                .map_err(|e| format!("open_key_envelope({idx}): {e:?}"))?;
+            if !opened_phase.same_secret(&phase_secret) {
+                return Err(format!("opened phase secret mismatch at idx {idx}"));
+            }
+            let opened_index = open_index_envelope(&index_ctx, expected_recipient, rx, index_env)
+                .map_err(|e| format!("open_index_envelope({idx}): {e:?}"))?;
+            if opened_index.commitment() != index_key.commitment() {
+                return Err(format!("opened index key mismatch at idx {idx}"));
+            }
+        }
+        let hpke_open_us = t_open.elapsed().as_secs_f64() * 1_000_000.0 / (PROBES as f64);
         let (vm_rss_kib, vm_hwm_kib) = sample_proc_mem_kib();
 
         Ok(Membership10kStats {
-            members: TOTAL_MEMBERS,
+            members: total_members,
             shards: tree.shard_count(),
+            keygen_ms,
+            hpke_seal_ms,
             tree_build_ms,
             proof_extract_us,
             proof_verify_us,
+            hpke_open_us,
             vm_rss_kib,
             vm_hwm_kib,
         })
@@ -1647,7 +1731,8 @@ mod native {
         ))?;
         let gc = rt.block_on(bench_gc_reclamation(gc_updates, &mut entropy))?;
         let conc = rt.block_on(bench_concurrent_read_under_load(&mut entropy))?;
-        let mem10k = bench_large_membership_10k()?;
+        let member_scale = if cfg.quick { 1_000 } else { 10_000 };
+        let mem10k = bench_large_membership_10k(member_scale, &mut entropy)?;
 
         println!("| Scenario | Key Metric | Measured | Secondary / Resource |");
         println!("| --- | --- | --- | --- |");
@@ -1743,12 +1828,15 @@ mod native {
             conc.read_p50_ms, conc.read_p99_ms, conc.list_p50_ms, conc.list_p99_ms,
         );
         println!(
-            "| `large_membership_10k` (M={}, S={}) | tree build `{:.2} ms` | proof extract `{:.1} us`, verify `{:.1} us` | RSS `{} KiB`, HWM `{} KiB` |",
+            "| `large_membership_hpke` (M={}, S={}) | keygen `{:.1} ms`, HPKE seal `{:.1} ms`, tree `{:.2} ms` | proof extract `{:.1} us`, verify `{:.1} us`, HPKE open `{:.1} us` | RSS `{} KiB`, HWM `{} KiB` |",
             mem10k.members,
             mem10k.shards,
+            mem10k.keygen_ms,
+            mem10k.hpke_seal_ms,
             mem10k.tree_build_ms,
             mem10k.proof_extract_us,
             mem10k.proof_verify_us,
+            mem10k.hpke_open_us,
             mem10k.vm_rss_kib,
             mem10k.vm_hwm_kib,
         );
@@ -1830,7 +1918,7 @@ mod native {
         );
         let _ = write!(
             json,
-            "\"history_growth\":{{\"edits\":{},\"early_avg_ms\":{:.3},\"late_avg_ms\":{:.3},\"list_history_ms\":{:.3},\"pre_cold_ms\":{:.3},\"post_cold_ms\":{:.3},\"pre_sqlite_bytes\":{},\"post_sqlite_bytes\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},\"on_demand_area_sync\":{{\"total_files\":{},\"area_files\":{},\"on_demand_meta_ms\":{:.3},\"single_file_fetch_ms\":{:.3},\"area_sync_ms\":{:.3}}},\"gc_reclamation\":{{\"reclaimed_objects\":{},\"reclaimed_bytes\":{},\"gc_ms\":{:.3},\"before_obj_bytes\":{},\"after_obj_bytes\":{}}},\"concurrent_read_under_load\":{{\"read_p50_ms\":{:.3},\"read_p99_ms\":{:.3},\"list_p50_ms\":{:.3},\"list_p99_ms\":{:.3}}},\"large_membership_10k\":{{\"members\":{},\"shards\":{},\"tree_build_ms\":{:.3},\"proof_extract_us\":{:.3},\"proof_verify_us\":{:.3},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}}}",
+            "\"history_growth\":{{\"edits\":{},\"early_avg_ms\":{:.3},\"late_avg_ms\":{:.3},\"list_history_ms\":{:.3},\"pre_cold_ms\":{:.3},\"post_cold_ms\":{:.3},\"pre_sqlite_bytes\":{},\"post_sqlite_bytes\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},\"on_demand_area_sync\":{{\"total_files\":{},\"area_files\":{},\"on_demand_meta_ms\":{:.3},\"single_file_fetch_ms\":{:.3},\"area_sync_ms\":{:.3}}},\"gc_reclamation\":{{\"reclaimed_objects\":{},\"reclaimed_bytes\":{},\"gc_ms\":{:.3},\"before_obj_bytes\":{},\"after_obj_bytes\":{}}},\"concurrent_read_under_load\":{{\"read_p50_ms\":{:.3},\"read_p99_ms\":{:.3},\"list_p50_ms\":{:.3},\"list_p99_ms\":{:.3}}},\"large_membership_10k\":{{\"members\":{},\"shards\":{},\"keygen_ms\":{:.3},\"hpke_seal_ms\":{:.3},\"tree_build_ms\":{:.3},\"proof_extract_us\":{:.3},\"proof_verify_us\":{:.3},\"hpke_open_us\":{:.3},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}}}",
             history.edits,
             history.early_avg_ms,
             history.late_avg_ms,
@@ -1857,9 +1945,12 @@ mod native {
             conc.list_p99_ms,
             mem10k.members,
             mem10k.shards,
+            mem10k.keygen_ms,
+            mem10k.hpke_seal_ms,
             mem10k.tree_build_ms,
             mem10k.proof_extract_us,
             mem10k.proof_verify_us,
+            mem10k.hpke_open_us,
             mem10k.vm_rss_kib,
             mem10k.vm_hwm_kib,
         );
