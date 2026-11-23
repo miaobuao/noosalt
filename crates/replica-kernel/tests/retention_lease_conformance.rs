@@ -16,8 +16,7 @@ use replica_kernel::retention::{
     RetentionError,
 };
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 struct Entropy(u8);
 

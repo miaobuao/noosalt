@@ -19,9 +19,8 @@ use protocol_types::*;
 use replica_kernel::RuleError;
 use replica_kernel::authority::{DomainChange, Role};
 
-#[path = "support/resources.rs"]
-mod resources;
-mod support;
+use crate::resources;
+use crate::support;
 use resources::*;
 use support::*;
 

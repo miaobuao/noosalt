@@ -7,12 +7,7 @@ use replica_kernel::files::{DirectoryChange, OpenedResourceFact, ResourceMetadat
 use replica_kernel::identity::DeviceChanges;
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 const OTHER: ResourceId = ResourceId::from_bytes([0xb1; 32]);

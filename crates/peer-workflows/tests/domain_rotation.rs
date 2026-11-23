@@ -16,7 +16,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{Appointment, ControlStatus, ControlTransition, RuleError};
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

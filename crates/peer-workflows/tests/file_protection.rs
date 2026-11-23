@@ -27,7 +27,7 @@ use replica_kernel::repository::{ObjectRepository, Repository, RepositoryError};
 use replica_kernel::retention::ProtectionReason;
 use replica_kernel::{ControlTransition, FileReadRequest, RuleError, Subject};
 
-mod support;
+use crate::support;
 use support::imports::index;
 use support::objects::{CountObjects, TestObjects};
 use support::*;
@@ -1409,7 +1409,7 @@ mod linux_sqlite {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "linux_sqlite::sqlite_file_protection_crash_worker",
+                    "file_protection::linux_sqlite::sqlite_file_protection_crash_worker",
                     "--ignored",
                     "--nocapture",
                 ])

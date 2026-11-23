@@ -13,7 +13,7 @@ use replica_kernel::objects::{
 };
 use zeroize::Zeroizing;
 
-mod support;
+use crate::support;
 use support::imports::{BYTES, IMPORT, drain, handle, index, input};
 use support::objects::TestObjects;
 use support::*;

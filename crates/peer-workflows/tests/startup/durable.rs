@@ -121,7 +121,7 @@ fn startup_process_exits_at_each_plan_format_transaction_and_handoff_boundary_re
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "durable::startup_exit_worker",
+                    "startup::durable::startup_exit_worker",
                     "--ignored",
                     "--nocapture",
                 ])

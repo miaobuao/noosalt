@@ -54,7 +54,7 @@ fn abrupt_exit_never_splits_genesis_from_its_three_private_keys_and_keeps_disk_e
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::private_key_crash_worker",
+                "private_keys::durable::private_key_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])

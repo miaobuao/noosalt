@@ -13,9 +13,8 @@ use replica_kernel::objects::{
 use replica_kernel::repository::{ObjectRepository, Repository, RepositoryError};
 use replica_kernel::{Caller, LocalWorkHandle, RuleError};
 
-#[path = "support/cases.rs"]
-mod cases;
-mod support;
+use crate::cases;
+use crate::support;
 use cases::test_cases;
 use support::imports::{IMPORT, handle, index};
 use support::objects::CountObjects;

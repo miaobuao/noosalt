@@ -16,7 +16,7 @@ use replica_kernel::{
     ControlRecord, ControlStatus, ControlTransition, Request, RuleError, SignedRequest,
 };
 
-mod support;
+use crate::support;
 use support::*;
 
 const OTHER_RESOURCE: ResourceId = ResourceId::from_bytes([0xb1; 32]);

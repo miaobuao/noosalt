@@ -19,7 +19,7 @@ use replica_kernel::replication::AuthenticatedConnection;
 use replica_kernel::repository::{ObjectRepository, RepositoryError};
 use replica_kernel::{ControlTransition, FileReadRequest};
 
-mod support;
+use crate::support;
 use support::imports::index;
 use support::objects::CountObjects;
 use support::*;

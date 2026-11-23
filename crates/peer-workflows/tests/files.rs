@@ -6,7 +6,7 @@ use replica_kernel::RuleError;
 use replica_kernel::authority::Role;
 use replica_kernel::files::ResourceMetadata;
 
-mod support;
+use crate::support;
 use support::*;
 
 const OPERATION: OperationId = OperationId::from_bytes([1; 32]);

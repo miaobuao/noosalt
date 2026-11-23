@@ -24,12 +24,7 @@ use replica_kernel::identity::DeviceChanges;
 use replica_kernel::replication::AuthenticatedConnection;
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 const OTHER: ResourceId = ResourceId::from_bytes([0xb1; 32]);
@@ -1103,8 +1098,7 @@ fn argument(value: i64, count: usize) -> usize {
     value
 }
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 #[test]
 #[ignore = "requires TLC resource-read graph; run node verification/seal/check.mjs through mise"]

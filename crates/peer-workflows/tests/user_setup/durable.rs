@@ -44,7 +44,7 @@ fn abrupt_setup_and_identity_commits_preserve_only_the_original_encrypted_progre
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "durable::user_setup_exit_worker",
+                    "user_setup::durable::user_setup_exit_worker",
                     "--ignored",
                     "--nocapture",
                 ])

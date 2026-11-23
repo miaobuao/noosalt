@@ -8,11 +8,10 @@ use protocol_crypto::{EntropySource, EntropyUnavailable};
 use protocol_types::local::{LocalBootstrapCompletionV1, LocalBootstrapIntentV1, RecordRevision};
 use protocol_types::{LocalBootstrapPlanId, LocalStoreId};
 
-mod support;
-use support::{Entropy, STORE, store_key};
-#[path = "startup/model.rs"]
-mod model;
+use crate::model;
+use crate::support;
 use model::{KeyHost, Model, Seam};
+use support::{Entropy, STORE, store_key};
 
 #[cfg(target_os = "linux")]
 #[path = "startup/durable.rs"]

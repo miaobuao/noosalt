@@ -101,7 +101,7 @@ function main() {
 
   function replay(name, cwd = root, failure = false) {
     const result = run(name, 'cargo', ['test', '-p', 'replica-kernel',
-      '--locked', '--test', 'key_distribution_conformance', 'replays_tlc_key_distribution_graph', '--',
+      '--locked', '--test', 'conformance', 'key_distribution_conformance::replays_tlc_key_distribution_graph', '--',
       '--exact', '--ignored', '--nocapture'], {
       cwd,
       failure,

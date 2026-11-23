@@ -12,7 +12,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::retention::RetentionError;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[path = "session_creation/plan.rs"]

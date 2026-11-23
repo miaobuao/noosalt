@@ -92,7 +92,7 @@ function main() {
 
   function replay(name, cwd = root, failure = false) {
     const result = run(name, 'cargo', ['test', '-p', 'peer-runtime',
-      '--locked', '--test', 'gossip_rotation_conformance', 'formal::replays_tlc_gossip_rotation_graph', '--',
+      '--locked', '--test', 'conformance', 'gossip_rotation_conformance::formal::replays_tlc_gossip_rotation_graph', '--',
       '--exact', '--ignored', '--nocapture'], {
       cwd,
       failure,

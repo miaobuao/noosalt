@@ -19,9 +19,8 @@ use protocol_types::{ObjectId, UserControlId};
 use replica_kernel::replication::ReplicaUserControlResponse;
 use replica_kernel::{ControlTransition, RuleError};
 
-#[path = "support/resources.rs"]
-mod resources;
-mod support;
+use crate::resources;
+use crate::support;
 use resources::*;
 use support::*;
 

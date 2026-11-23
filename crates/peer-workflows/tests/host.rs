@@ -14,7 +14,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{Caller, RuleError};
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

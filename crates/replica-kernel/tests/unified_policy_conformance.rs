@@ -6,15 +6,9 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 use protocol_crypto::{
     DeviceSigner, DeviceSigningKey, DomainIndexKey, ManagementSigningKey, PhaseSecret,

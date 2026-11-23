@@ -53,7 +53,7 @@ fn abrupt_exit_keeps_initial_dependencies_and_post_publication_progress_encrypte
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "crashes::file_edit_crash_worker",
+            "file_edit::crashes::file_edit_crash_worker",
             "--ignored",
             "--nocapture",
         ])

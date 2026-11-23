@@ -24,7 +24,7 @@ fn sqlite_exit_keeps_history_receipt_and_original_material_atomic_and_encrypted(
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::history_receipt_crash_worker",
+                "history_keys::durable::history_receipt_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])

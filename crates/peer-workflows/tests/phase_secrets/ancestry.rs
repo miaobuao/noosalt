@@ -480,7 +480,7 @@ fn sqlite_ancestor_receipt_preserves_exact_source_at_both_process_exit_boundarie
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::phase_secret_crash_worker",
+                "phase_secrets::durable::phase_secret_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])

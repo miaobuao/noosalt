@@ -10,9 +10,8 @@ use replica_kernel::repository::{Repository, RepositoryError};
 use replica_kernel::retention::{ObjectState, RetentionError};
 use replica_kernel::{Caller, RuleError};
 
-#[path = "support/file_body.rs"]
-mod file_body;
-mod support;
+use crate::file_body;
+use crate::support;
 use file_body::{body, cache, retain, selected};
 use support::imports::index;
 use support::objects::CountObjects;

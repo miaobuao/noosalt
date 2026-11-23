@@ -15,7 +15,7 @@ use replica_kernel::{
     Appointment, ControlCheckpoint, ControlStatus, ControlTransition, RuleError, Subject,
 };
 
-mod support;
+use crate::support;
 use support::*;
 
 fn reopen<R: replica_kernel::repository::Repository>(

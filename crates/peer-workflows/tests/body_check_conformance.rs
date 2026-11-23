@@ -19,11 +19,9 @@ use replica_kernel::objects::{
 use replica_kernel::repository::RepositoryError;
 use replica_kernel::{Caller, FileReadRequest, Kernel};
 
-#[path = "support/file_body.rs"]
-mod file_body;
-mod support;
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::file_body;
+use crate::support;
+use crate::trace_replay;
 
 use file_body::{Body, cache, retain, selected};
 use support::imports::index;

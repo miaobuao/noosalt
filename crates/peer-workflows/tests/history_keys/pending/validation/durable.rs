@@ -30,7 +30,7 @@ fn sqlite_pending_metadata_replays_only_a_committed_original_without_destructors
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "pending::validation::durable::validation_receipt_crash_worker",
+            "history_keys::pending::validation::durable::validation_receipt_crash_worker",
             "--ignored",
             "--nocapture",
         ])
@@ -122,7 +122,7 @@ fn sqlite_material_and_disclosure_replay_only_their_own_committed_transactions(
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "pending::validation::durable::validation_receipt_crash_worker",
+            "history_keys::pending::validation::durable::validation_receipt_crash_worker",
             "--ignored",
             "--nocapture",
         ])

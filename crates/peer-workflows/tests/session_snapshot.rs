@@ -21,7 +21,7 @@ use replica_kernel::repository::{
 use replica_kernel::retention::{ObjectState, ProtectionReason, ProtectionRoot};
 use replica_kernel::{ControlEvidenceKey, ControlTransition, GrantAudience, Kernel};
 
-mod support;
+use crate::support;
 use support::*;
 
 struct TrackingRepository {
@@ -648,12 +648,7 @@ fn commit_bundle_roundtrips_across_tail_and_compact_snapshot_reopen() {
         RecoveryMaterialReceipt, RecoverySetupRequest,
     };
 
-    #[allow(
-        dead_code,
-        reason = "shared test fixture or helper included across multiple integration tests"
-    )]
-    #[path = "startup/model.rs"]
-    mod model;
+    use crate::model;
 
     #[derive(Default)]
     struct CardHost {

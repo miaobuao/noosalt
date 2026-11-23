@@ -17,11 +17,10 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{ControlRecord, ControlTransition, Request, RuleError, SignedRequest};
 
-mod support;
+use crate::support;
 use support::*;
 
-#[path = "support/cases.rs"]
-mod cases;
+use crate::cases;
 
 #[path = "history_keys/pending.rs"]
 mod pending;

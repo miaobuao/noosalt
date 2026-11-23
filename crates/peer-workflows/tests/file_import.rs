@@ -11,9 +11,8 @@ use replica_kernel::RuleError;
 use replica_kernel::objects::{FileBodyValidation, MAX_CHUNK_BYTES, ObjectError};
 use replica_kernel::repository::{ObjectRepository, Repository, RepositoryError};
 
-#[path = "support/cases.rs"]
-mod cases;
-mod support;
+use crate::cases;
+use crate::support;
 use cases::test_cases;
 use support::imports::*;
 use support::objects::TestObjects;

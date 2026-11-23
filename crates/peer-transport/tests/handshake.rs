@@ -13,7 +13,7 @@ use protocol_types::replication::{
 use protocol_types::{DeviceId, Ed25519Signature, EndpointId, ProtocolProfileId};
 use replica_kernel::RuleError;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[path = "handshake/invalidated.rs"]

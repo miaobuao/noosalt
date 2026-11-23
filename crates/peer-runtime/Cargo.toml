@@ -4,6 +4,15 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
 
 [dependencies]
 bytes.workspace = true
@@ -15,7 +24,6 @@ hkdf.workspace = true
 iroh.workspace = true
 iroh-gossip.workspace = true
 local-repository.workspace = true
-test-harness.workspace = true
 n0-future.workspace = true
 replica-kernel.workspace = true
 protocol-crypto.workspace = true
@@ -38,6 +46,7 @@ js-sys.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 platform-keyhost.workspace = true
 local-repository.workspace = true
+test-harness.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen.workspace = true

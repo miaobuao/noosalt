@@ -11,7 +11,7 @@ use replica_kernel::objects::seal_chunk;
 use replica_kernel::repository::ObjectRepository;
 use replica_kernel::retention::ObjectState;
 
-mod support;
+use crate::support;
 use support::durable::{ExitObjects, ExitRepository, Scratch, assert_no_secrets};
 use support::*;
 
@@ -49,7 +49,12 @@ fn abrupt_exit_at_every_work_seam_preserves_acknowledged_bytes_and_keys_without_
         drop(session.into_repository());
         drop(FileObjectRepository::create(&object_root, STORE).unwrap());
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "work_crash_worker", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "work_sqlite::work_crash_worker",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("NOOSALT_TEST_WORK_ROOT", &scratch.0)
             .env("NOOSALT_TEST_WORK_BOUNDARY", boundary.to_string())
             .output()

@@ -10,7 +10,7 @@ use replica_kernel::repository::ObjectRepository;
 use replica_kernel::repository::RepositoryError;
 use replica_kernel::retention::{ObjectState, ProtectionReason, ProtectionRoot, RetentionError};
 
-mod support;
+use crate::support;
 use support::*;
 
 use support::objects::TestObjects as Objects;

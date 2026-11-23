@@ -10,7 +10,7 @@ use protocol_types::replication::{DeviceSessionHello, DeviceSessionProof, Sessio
 use protocol_types::{AccessDomainId, EndpointId, ProtocolProfileId, ResourceId, ResourceRef};
 use replica_kernel::RuleError;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[path = "transport/invalidated.rs"]

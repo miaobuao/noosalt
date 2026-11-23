@@ -1,0 +1,35 @@
+# Nextest workspace profiles for fast inner-loop dev, full CI, adversarial
+# stress testing, and deterministic simulation / soak runs.
+
+[profile.default]
+retries = 0
+fail-fast = false
+slow-timeout = { period = "20s", terminate-after = 4 }
+leak-timeout = "5s"
+status-level = "pass"
+final-status-level = "flaky"
+
+[profile.fast]
+inherits = "default"
+fail-fast = true
+slow-timeout = { period = "10s", terminate-after = 3 }
+default-filter = "not (binary(e2e) | binary(durable) | binary(dst_chaos) | binary(client_facade_e2e) | binary(multi_account_e2e) | test(/soak|scale_10k/))"
+
+[profile.adversarial]
+inherits = "default"
+slow-timeout = { period = "45s", terminate-after = 4 }
+default-filter = "test(/byzantine|adversarial|proptest|fuzz|chaos|torture|race|corrupt|tamper|evict|overflow|traversal|escape/)"
+
+[profile.soak]
+inherits = "default"
+slow-timeout = { period = "180s", terminate-after = 3 }
+default-filter = "test(/soak|chaos|sim_cluster|scale/)"
+
+[profile.formal]
+inherits = "default"
+slow-timeout = { period = "90s", terminate-after = 4 }
+
+[profile.ci]
+inherits = "default"
+retries = { backoff = "fixed", count = 1, delay = "1s" }
+slow-timeout = { period = "30s", terminate-after = 4 }

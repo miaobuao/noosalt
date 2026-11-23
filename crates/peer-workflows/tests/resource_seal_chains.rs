@@ -17,7 +17,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{ControlRecord, ControlStatus, ControlTransition, RuleError};
 
-mod support;
+use crate::support;
 use support::objects::CountObjects;
 use support::*;
 

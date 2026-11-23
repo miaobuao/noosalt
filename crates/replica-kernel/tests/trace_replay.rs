@@ -9,12 +9,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 fn line(action: usize, argument: usize) -> String {
     format!("{action},{argument},0,0\t0,0,0,0,0,0,0,0,0,0,0\n")

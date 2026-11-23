@@ -6,8 +6,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

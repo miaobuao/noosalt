@@ -41,7 +41,7 @@ fn abrupt_exit_recovers_original_history_grant_at_each_preparation_issuance_and_
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "work::durable::history_grant_crash_worker",
+                    "history_keys::work::durable::history_grant_crash_worker",
                     "--ignored",
                     "--nocapture",
                 ])

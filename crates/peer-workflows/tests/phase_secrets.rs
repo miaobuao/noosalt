@@ -19,7 +19,7 @@ use replica_kernel::repository::{
 use replica_kernel::{Appointment, ControlTransition, Request, RuleError, SignedRequest, Subject};
 use zeroize::Zeroizing;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

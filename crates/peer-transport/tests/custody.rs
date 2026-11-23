@@ -28,11 +28,9 @@ use protocol_types::{BackupId, FileVersionId, LocalStoreId, OperationId, Recover
 use replica_kernel::repository::ObjectRepository;
 use replica_kernel::{ControlTransition, FileReadRequest, Kernel};
 
-#[path = "support/bodies.rs"]
-mod bodies;
-#[path = "support/resources.rs"]
-mod resources;
-mod support;
+use crate::bodies;
+use crate::resources;
+use crate::support;
 use bodies::*;
 use resources::*;
 use support::*;

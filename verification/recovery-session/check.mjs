@@ -9,7 +9,7 @@ checkModels({
     module: 'RecoverySession', name: 'tlc', inputs: 'verification/recovery-session',
     graph, mutations: modelMutations, dimensions: { users: 1, attempts: 1, scenarios: 2 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 7, actions: graph.actions,
-    test: 'recovery_session_conformance', function: 'replays_tlc_recovery_session_graph',
+    test: 'conformance', function: 'recovery_session_conformance::replays_tlc_recovery_session_graph',
     env: 'NOOSALT_RECOVERY_SESSION_TRACES', replayLabel: 'recovery-session', cargoLog: 'rust-conformance',
   }],
 });

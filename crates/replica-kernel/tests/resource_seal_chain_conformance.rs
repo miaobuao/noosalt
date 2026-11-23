@@ -17,12 +17,7 @@ use replica_kernel::authority::{Authority, DomainChange, DomainProposal, DomainR
 use replica_kernel::files::OpenedResourceFact;
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 type Event = [i64; 4];
@@ -667,8 +662,7 @@ fn mask(values: impl Iterator<Item = bool>) -> i64 {
         .fold(0, |mask, (index, value)| mask | (i64::from(value) << index))
 }
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 #[test]
 #[ignore = "requires TLC resource-chain graph; run node verification/seal/check.mjs through mise"]

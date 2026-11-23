@@ -9,7 +9,7 @@ use replica_kernel::files::{DirectoryChange, ResourceMetadata};
 use replica_kernel::repository::RepositoryError;
 use replica_kernel::{ControlTransition, RuleError};
 
-mod support;
+use crate::support;
 use support::*;
 
 const OPERATION: OperationId = OperationId::from_bytes([0x81; 32]);

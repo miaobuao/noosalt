@@ -16,16 +16,10 @@ use replica_kernel::authority::{DomainChange, DomainProposal, Role};
 use replica_kernel::files::{OpenedResourceFact, SignedResourceFact};
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 type Event = [i64; 4];
 type Observation = [i64; 11];

@@ -38,9 +38,8 @@ use replica_kernel::{
     RecoverySession, Subject,
 };
 
-mod support;
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::support;
+use crate::trace_replay;
 
 use support::imports::index;
 use support::objects::CountObjects;

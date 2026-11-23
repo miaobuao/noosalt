@@ -33,7 +33,7 @@ fn abrupt_exit_recovers_original_rotation_across_all_four_transactions() {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "durable::rotation_crash_worker",
+                    "domain_rotation::durable::rotation_crash_worker",
                     "--ignored",
                     "--nocapture",
                 ])

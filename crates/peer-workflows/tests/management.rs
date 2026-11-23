@@ -17,7 +17,7 @@ use replica_kernel::{
     Appointment, ControlRecord, ControlStatus, Request, RuleError, SignedRequest,
 };
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

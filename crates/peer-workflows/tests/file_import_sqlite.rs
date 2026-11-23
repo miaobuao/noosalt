@@ -9,9 +9,8 @@ use protocol_types::ObjectWorkId;
 use protocol_types::codec::WireValue;
 use replica_kernel::repository::ObjectRepository;
 
-#[path = "support/cases.rs"]
-mod cases;
-mod support;
+use crate::cases;
+use crate::support;
 use cases::test_cases;
 use support::durable::{ExitRepository, Scratch, assert_no_secrets};
 use support::imports::*;
@@ -50,7 +49,7 @@ fn abrupt_exit_preserves_the_acknowledged_cursor_eof_and_both_piece_progress_bar
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "file_import_crash_worker",
+            "file_import_sqlite::file_import_crash_worker",
             "--ignored",
             "--nocapture",
         ])

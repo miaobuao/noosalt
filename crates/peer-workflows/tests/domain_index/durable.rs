@@ -29,7 +29,7 @@ fn sqlite_process_exits_keep_initial_generation_or_receipt_atomic_without_plaint
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "durable::domain_index_crash_worker",
+                    "domain_index::durable::domain_index_crash_worker",
                     "--ignored",
                     "--nocapture",
                 ])

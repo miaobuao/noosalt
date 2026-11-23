@@ -11,7 +11,7 @@ use replica_kernel::RuleError;
 use replica_kernel::authority::Role;
 use replica_kernel::repository::RepositoryError;
 
-mod support;
+use crate::support;
 use support::*;
 
 #[path = "persistence/candidates.rs"]

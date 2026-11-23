@@ -10,7 +10,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{ControlTransition, RuleError};
 
-mod support;
+use crate::support;
 use support::*;
 
 struct CountedRepository {

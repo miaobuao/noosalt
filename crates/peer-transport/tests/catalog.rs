@@ -18,9 +18,8 @@ use replica_kernel::replication::{
 };
 use replica_kernel::{ControlRecord, Kernel, Request, SignedRequest, Subject};
 
-#[path = "support/resources.rs"]
-mod resources;
-mod support;
+use crate::resources;
+use crate::support;
 use resources::TestRepository;
 use support::*;
 

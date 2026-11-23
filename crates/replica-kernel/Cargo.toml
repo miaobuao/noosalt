@@ -4,6 +4,19 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+autotests = false
+
+[[test]]
+name = "kernel"
+path = "tests/kernel.rs"
+
+[[test]]
+name = "model"
+path = "tests/model.rs"
+
+[[test]]
+name = "conformance"
+path = "tests/conformance.rs"
 
 [dependencies]
 protocol-types.workspace = true
@@ -15,6 +28,7 @@ zeroize.workspace = true
 [dev-dependencies]
 identity-root.workspace = true
 hex.workspace = true
+
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

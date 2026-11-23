@@ -14,14 +14,8 @@ use protocol_types::{
 use replica_kernel::RuleError;
 use replica_kernel::authority::Role;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "startup/model.rs"]
-mod model;
-#[path = "support/mod.rs"]
-mod support;
+use crate::model;
+use crate::support;
 
 use model::{KeyHost, Model};
 use support::objects::TestObjects;

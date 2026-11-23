@@ -49,7 +49,7 @@ fn abrupt_exit_keeps_handoff_stop_state_and_exact_retry_result_atomic_and_encryp
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::management_crash_worker",
+                "management::durable::management_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])

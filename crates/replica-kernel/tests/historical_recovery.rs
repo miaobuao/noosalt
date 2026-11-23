@@ -9,12 +9,7 @@ use replica_kernel::authority::{DomainChange, DomainGenesis, Role};
 use replica_kernel::identity::{DeviceChanges, DeviceRegistration};
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 fn index_key() -> DomainIndexKey {

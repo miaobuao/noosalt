@@ -26,13 +26,8 @@ use replica_kernel::{
     RuleError, SignedRequest,
 };
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "startup/model.rs"]
-mod model;
-mod support;
+use crate::model;
+use crate::support;
 
 use model::{KeyHost, Model};
 use support::objects::TestObjects;
@@ -1688,6 +1683,94 @@ fn atomic_file_fast_path_is_idempotent_conflict_safe_and_publishes_zero_objects_
             &mut entropy,
         )
         .is_err()
+    );
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn presealed_file_write_rejects_wrong_domain_index_key_and_mismatched_bytes() {
+    use peer_workflows::product::seal_whole_file;
+    use protocol_crypto::DomainIndexKey;
+
+    let (mut host, _, _, _) = new_in_memory_host(77);
+    let mut entropy = CounterEntropy::new(777);
+    let space = SpaceId::from_bytes([0x77; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("PresealSec").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+
+    // Case 1: SealedWholeFile produced with a wrong DomainIndexKey (same domain & length)
+    // must NOT be committed as an unreadable/corrupt version.
+    let target_wrong_key = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0x78; 32]),
+    };
+    let payload_a = vec![0x41_u8; 32 * 1024];
+    let wrong_index = DomainIndexKey::generate(domain, &mut entropy).unwrap();
+    let wrong_presealed = seal_whole_file(domain, &wrong_index, &payload_a, &mut entropy).unwrap();
+    let objects_before = host.objects().bytes.borrow().len();
+    let res_wrong_key = host.create_file_presealed(
+        import_id(10),
+        target_wrong_key,
+        PROFILE,
+        &payload_a,
+        Some(wrong_presealed),
+        &mut entropy,
+    );
+    assert!(
+        matches!(res_wrong_key, Err(ProductError::InvalidInput)),
+        "create_file_presealed must fail closed on wrong DomainIndexKey, got {res_wrong_key:?}"
+    );
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before);
+}
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn presealed_file_write_rejects_same_length_mismatched_bytes() {
+    use peer_workflows::product::seal_whole_file;
+
+    let (mut host, _, _, _) = new_in_memory_host(78);
+    let mut entropy = CounterEntropy::new(778);
+    let space = SpaceId::from_bytes([0x78; 32]);
+    let summary = host
+        .create_space(
+            op(1),
+            space,
+            PROFILE,
+            EntryName::new("PresealMismatch").unwrap(),
+            &mut entropy,
+        )
+        .unwrap();
+    let domain = summary.default_domain;
+
+    let target_mismatch = ResourceRef {
+        domain,
+        resource: ResourceId::from_bytes([0x79; 32]),
+    };
+    let real_index = host.load_domain_index_key(domain).unwrap();
+    let payload_a = vec![0x41_u8; 32 * 1024];
+    let payload_b = vec![0x42_u8; 32 * 1024];
+    let sealed_a = seal_whole_file(domain, &real_index, &payload_a, &mut entropy).unwrap();
+    let objects_before = host.objects().bytes.borrow().len();
+    let res_mismatch = host.create_file_presealed(
+        import_id(11),
+        target_mismatch,
+        PROFILE,
+        &payload_b,
+        Some(sealed_a),
+        &mut entropy,
+    );
+    assert!(
+        matches!(res_mismatch, Err(ProductError::InvalidInput)),
+        "create_file_presealed must fail closed on mismatched plaintext bytes, got {res_mismatch:?}"
     );
     assert_eq!(host.objects().bytes.borrow().len(), objects_before);
 }

@@ -11,8 +11,7 @@ use peer_runtime::cursor::{
 };
 use protocol_types::{AccessDomainId, EndpointId};
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 fn peer(id: u8) -> EndpointId {
     EndpointId::from_bytes([id; 32])

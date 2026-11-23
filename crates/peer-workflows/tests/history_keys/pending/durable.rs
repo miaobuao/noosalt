@@ -43,7 +43,7 @@ fn sqlite_exit_preserves_pending_evidence_and_exact_membership_completion(
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "pending::durable::pending_chain_crash_worker",
+            "history_keys::pending::durable::pending_chain_crash_worker",
             "--ignored",
             "--nocapture",
         ])

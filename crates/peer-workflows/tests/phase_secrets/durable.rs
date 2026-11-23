@@ -26,7 +26,7 @@ fn sqlite_process_exits_keep_material_and_original_observation_together_without_
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::phase_secret_crash_worker",
+                "phase_secrets::durable::phase_secret_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])
@@ -125,7 +125,7 @@ fn sqlite_pending_material_receipt_keeps_output_closed_across_process_exits() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::phase_secret_crash_worker",
+                "phase_secrets::durable::phase_secret_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])

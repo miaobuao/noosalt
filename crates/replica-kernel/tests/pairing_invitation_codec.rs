@@ -18,12 +18,7 @@ use replica_kernel::replication::{
 };
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 fn roundtrip<T: WireValue + Eq + std::fmt::Debug>(value: &T) -> Vec<u8> {

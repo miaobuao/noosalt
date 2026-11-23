@@ -29,12 +29,7 @@ use replica_kernel::replication::{
 };
 use replica_kernel::*;
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 use support::*;
 
 const SCENARIOS: usize = 10;
@@ -616,8 +611,7 @@ fn argument(value: i64, count: usize) -> usize {
     value
 }
 
-#[path = "../../../verification/trace-replay.rs"]
-mod trace_replay;
+use crate::trace_replay;
 
 #[test]
 #[ignore = "requires TLC device-session graph; run node verification/device-session/check.mjs through mise"]

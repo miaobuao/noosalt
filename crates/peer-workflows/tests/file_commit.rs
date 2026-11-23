@@ -16,7 +16,7 @@ use replica_kernel::repository::{ObjectRepository, Repository, RepositoryError};
 use replica_kernel::retention::{ObjectState, RetentionError};
 use replica_kernel::{Appointment, Caller, PreparedAdmission, RuleError, Subject};
 
-mod support;
+use crate::support;
 use support::imports::{BYTES, index};
 use support::objects::CountObjects;
 use support::*;

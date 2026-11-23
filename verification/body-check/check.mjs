@@ -8,6 +8,6 @@ checkModels({
   models: [{ module: 'BodyCheck', name: 'tlc', inputs: 'verification/body-check',
     graph, mutations: modelMutations, dimensions: { scenarios: 4, checks: 1, objects: 2, recoveries: 1 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 3, actions: graph.actions,
-    package: 'peer-workflows', test: 'body_check_conformance', function: 'replays_tlc_body_check_graph',
+    package: 'peer-workflows', test: 'conformance', function: 'body_check_conformance::replays_tlc_body_check_graph',
     env: 'NOOSALT_BODY_CHECK_TRACES', replayLabel: 'body-check', cargoLog: 'rust-conformance' }],
 });

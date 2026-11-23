@@ -1,11 +1,6 @@
 #![forbid(unsafe_code)]
 
-#[allow(
-    dead_code,
-    reason = "shared test fixture or helper included across multiple integration tests"
-)]
-#[path = "model/support.rs"]
-mod support;
+use crate::support;
 
 use protocol_crypto::{DeviceSigner, DeviceSigningKey, DomainIndexKey, PhaseSecret};
 use protocol_types::control::ControlScope;

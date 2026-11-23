@@ -8,6 +8,6 @@ checkModels({
   models: [{ module: 'DeviceSession', name: 'tlc', inputs: 'verification/device-session',
     graph, mutations: modelMutations, dimensions: { participants: 2, attempts: 2 },
     trace: 'traces.tsv', report: 'coverage.json', resultIndex: 8, actions: graph.actions,
-    test: 'device_session_conformance', function: 'replays_tlc_device_session_graph', env: 'NOOSALT_DEVICE_SESSION_TRACES',
+    test: 'conformance', function: 'device_session_conformance::replays_tlc_device_session_graph', env: 'NOOSALT_DEVICE_SESSION_TRACES',
     replayLabel: 'device-session', cargoLog: 'rust-conformance' }],
 });

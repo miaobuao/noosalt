@@ -15,7 +15,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{ControlStatus, ControlTransition, RuleError};
 
-mod support;
+use crate::support;
 use support::*;
 
 struct Scratch(PathBuf);
@@ -136,7 +136,7 @@ fn sqlite_control_crashes_recover_exactly_the_committed_deny_barrier_and_keep_wa
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "control_crash_worker",
+                "control_sqlite::control_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])
@@ -302,7 +302,12 @@ fn sqlite_file_commit_crashes_never_separate_metadata_from_the_operation_result(
     drop(session.into_repository());
     for committed in [false, true] {
         let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "file_crash_worker", "--ignored", "--nocapture"])
+            .args([
+                "--exact",
+                "control_sqlite::file_crash_worker",
+                "--ignored",
+                "--nocapture",
+            ])
             .env("NOOSALT_TEST_FILE_DATABASE", &scratch.0)
             .env(
                 "NOOSALT_TEST_FILE_COMMITTED",

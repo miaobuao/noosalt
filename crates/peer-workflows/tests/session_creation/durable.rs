@@ -113,7 +113,7 @@ fn abrupt_initial_commit_exit_resumes_only_the_original_durably_staged_plan() {
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "durable::session_creation_exit_worker",
+                "session_creation::durable::session_creation_exit_worker",
                 "--ignored",
                 "--nocapture",
             ])

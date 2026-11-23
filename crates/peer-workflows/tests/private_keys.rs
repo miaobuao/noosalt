@@ -22,7 +22,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{Appointment, Request, RuleError, SignedRequest};
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

@@ -92,7 +92,7 @@ function main() {
 
   function replay(name, cwd = root, failure = false) {
     const result = run(name, 'cargo', ['test', '-p', 'replica-kernel',
-      '--locked', '--test', 'signed_grants_conformance', 'formal::replays_tlc_signed_grants_graph', '--',
+      '--locked', '--test', 'conformance', 'signed_grants_conformance::formal::replays_tlc_signed_grants_graph', '--',
       '--exact', '--ignored', '--nocapture'], {
       cwd,
       failure,

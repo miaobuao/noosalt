@@ -14,7 +14,7 @@ use replica_kernel::repository::{ObjectRepository, Repository, RepositoryError};
 use replica_kernel::retention::{ObjectState, RetentionError};
 use replica_kernel::{Appointment, ControlTransition, LocalWorkHandle, RuleError, Subject};
 
-mod support;
+use crate::support;
 use support::objects::TestObjects;
 use support::*;
 

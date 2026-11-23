@@ -19,7 +19,7 @@ use replica_kernel::repository::{
 };
 use replica_kernel::{Appointment, ControlRecord, ControlTransition, RuleError, Subject};
 
-mod support;
+use crate::support;
 use support::*;
 
 #[cfg(target_os = "linux")]

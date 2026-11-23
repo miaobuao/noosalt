@@ -11,7 +11,7 @@ use protocol_types::*;
 use replica_kernel::repository::ObjectRepository;
 use replica_kernel::retention::{ObjectState, ProtectionReason, ProtectionRoot};
 
-mod support;
+use crate::support;
 use support::durable::{ExitObjects, ExitRepository, Scratch, assert_no_secrets};
 use support::*;
 
@@ -67,7 +67,7 @@ fn sqlite_and_object_crash_boundaries_never_remove_before_mark_or_lose_protected
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "collection_crash_worker",
+                "collection_sqlite::collection_crash_worker",
                 "--ignored",
                 "--nocapture",
             ])
