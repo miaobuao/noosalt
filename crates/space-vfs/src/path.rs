@@ -222,6 +222,65 @@ mod tests {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod proptest_adversarial {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_vfspath_parse_and_resolve_never_panic_and_enforce_canonical_invariants(
+            raw in "[/\\\\.\\x00\\x01\\x1f\\x7fa-zA-Z0-9_\\-\u{202E}\u{200B}é\u{0301}中]{0,96}"
+        ) {
+            if let Ok(parsed) = VfsPath::parse(&raw) {
+                let s = parsed.as_str();
+                prop_assert!(s.starts_with('/'));
+                prop_assert!(!s.contains('\\'));
+                prop_assert!(!s.bytes().any(|b| b < 0x20 || b == 0x7f));
+                if !parsed.is_root() {
+                    prop_assert!(!s.ends_with('/'));
+                }
+                for seg in parsed.segments() {
+                    prop_assert!(!seg.is_empty());
+                    prop_assert_ne!(seg, ".");
+                    prop_assert_ne!(seg, "..");
+                }
+                prop_assert_eq!(VfsPath::parse(s), Ok(parsed.clone()));
+                if let Some(parent) = parsed.parent() {
+                    let tail = parsed.strip_prefix(&parent).expect("parent must be prefix");
+                    prop_assert!(!tail.is_root());
+                }
+            }
+
+            let base = VfsPath::parse("/space/dir").unwrap();
+            if let Ok(resolved) = VfsPath::resolve(&base, &raw) {
+                prop_assert_eq!(VfsPath::parse(resolved.as_str()), Ok(resolved.clone()));
+                for seg in resolved.segments() {
+                    prop_assert_ne!(seg, ".");
+                    prop_assert_ne!(seg, "..");
+                }
+            }
+        }
+
+        #[test]
+        fn proptest_strip_prefix_never_splits_across_segment_boundaries(
+            seg_a in "[a-z0-9_\\-]{1,12}",
+            seg_b in "[a-z0-9_\\-]{1,12}",
+        ) {
+            let prefix = VfsPath::parse(&format!("/{seg_a}")).unwrap();
+            let sibling = VfsPath::parse(&format!("/{seg_a}{seg_b}")).unwrap();
+            let child = VfsPath::parse(&format!("/{seg_a}/{seg_b}")).unwrap();
+
+            prop_assert!(sibling.strip_prefix(&prefix).is_none());
+            let stripped = child.strip_prefix(&prefix).expect("direct child must strip");
+            prop_assert_eq!(stripped.as_str(), format!("/{seg_b}"));
+        }
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;

@@ -369,4 +369,105 @@ cat /space/docs/list.txt /space/docs/out.txt
         assert_ne!(denied.exit_code, 0);
         assert!(denied.stderr.contains("permission denied"));
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn adversarial_bashkit_sandbox_blocks_host_escape_readonly_write_and_exhaustion() {
+        let ns = test_namespace();
+        let mut sh = ShellSession::new(Arc::clone(&ns));
+
+        // 1. Real host OS files must NEVER be reachable from inside the 9P namespace.
+        // Create a real host canary file in temp_dir and prove bashkit cannot see it or
+        // any host workspace/proc/shadow file (even though bashkit synthesizes virtual /etc stubs).
+        let canary_path = std::env::temp_dir().join(format!(
+            "noosalt-shell-sandbox-canary-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&canary_path, "HOST_CANARY_DO_NOT_ESCAPE").unwrap();
+        let canary_probe = format!("cat {}", canary_path.display());
+        for probe in [
+            canary_probe.as_str(),
+            "cat /etc/shadow",
+            "cat /proc/self/environ",
+            "cat /data/projects/noosalt/Cargo.toml",
+        ] {
+            let res = sh.execute(None, probe).await;
+            assert_ne!(res.exit_code, 0, "host probe must fail: {probe}");
+            assert!(
+                !res.stdout.contains("HOST_CANARY_DO_NOT_ESCAPE")
+                    && !res.stdout.contains("[workspace]"),
+                "host content leaked for probe: {probe}"
+            );
+        }
+        let _ = std::fs::remove_file(&canary_path);
+        // Verify any bashkit-synthesized /etc/passwd does not mirror real host /etc/passwd.
+        if let Ok(real_passwd) = std::fs::read_to_string("/etc/passwd") {
+            let vfs_passwd = sh.execute(None, "cat /etc/passwd").await;
+            assert_ne!(
+                vfs_passwd.stdout, real_passwd,
+                "sandbox /etc/passwd must never mirror the real host /etc/passwd"
+            );
+        }
+
+        // 2. Traversal and write escapes into /ro and /sys must fail closed.
+        for escape in [
+            "echo pwn > /space/../ro/pwn.txt",
+            "echo pwn > /sys/apps/com.noosalt.demo/index.html",
+            "rm -r /sys/apps/com.noosalt.demo",
+            "mkdir /ro/evil_dir",
+            "cp /sys/apps/com.noosalt.demo/index.html /ro/copied.html",
+        ] {
+            let res = sh.execute(None, escape).await;
+            assert_ne!(res.exit_code, 0, "readonly escape must fail: {escape}");
+        }
+        // Even `rm -rf` (where POSIX `-f` suppresses non-zero exit codes) must NEVER mutate /sys.
+        let _ = sh.execute(None, "rm -rf /sys/apps/com.noosalt.demo").await;
+        assert_eq!(
+            ns.read(&VfsPath::parse("/sys/apps/com.noosalt.demo/index.html").unwrap())
+                .await
+                .unwrap(),
+            b"<h1>Demo</h1>"
+        );
+
+        // 3. Infinite loop & deep recursion must terminate cleanly within execution budget.
+        let loop_res = sh.execute(None, "while true; do :; done").await;
+        assert_ne!(loop_res.exit_code, 0, "infinite loop must hit loop limit");
+
+        let rec_res = sh.execute(None, "f() { f; }; f").await;
+        assert_ne!(
+            rec_res.exit_code, 0,
+            "unbounded recursion must fail cleanly"
+        );
+
+        // 4. Subsequent normal commands continue functioning after resource-cap aborts.
+        let ok = sh.execute(None, "echo still-alive").await;
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.stdout.contains("still-alive"));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proptest_shell_adversarial {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn proptest_shell_never_panics_on_fuzzed_scripts(
+                script in "[a-zA-Z0-9 /._\\-|;>&<$'\"(){}\\[\\]\\\\\n]{0,120}"
+            ) {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async {
+                    let ns = test_namespace();
+                    let mut sh = ShellSession::new(ns);
+                    let _ = sh.execute(None, &script).await;
+                });
+            }
+        }
+    }
 }

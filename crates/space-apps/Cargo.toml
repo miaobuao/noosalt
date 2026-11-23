@@ -26,6 +26,7 @@ local-repository.workspace = true
 peer-transport.workspace = true
 peer-workflows.workspace = true
 platform-keyhost.workspace = true
+proptest.workspace = true
 protocol-crypto.workspace = true
 test-harness.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }

@@ -226,12 +226,13 @@ fn validate_url_functions(lower: &str) -> Result<(), VfsError> {
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(after_url) = lower[i..].strip_prefix("url")
+        if bytes[i..].starts_with(b"url")
             && (i == 0
                 || (!bytes[i - 1].is_ascii_alphanumeric()
                     && bytes[i - 1] != b'-'
                     && bytes[i - 1] != b'_'))
         {
+            let after_url = &lower[i + 3..];
             let trimmed_ws = after_url.trim_start();
             if let Some(inside) = trimmed_ws.strip_prefix('(') {
                 let Some(close) = inside.find(')') else {
@@ -1139,5 +1140,65 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn svg_sanitizer_handles_multibyte_utf8_in_attributes_and_css_without_panicking() {
+        let valid_utf8_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><title>中文图标🔥</title><style>/* 注释：蓝色 */ .icon { fill: #3366ff; }</style><rect data-label="你好世界" width="24" height="24" class="icon"/></svg>"#;
+        assert!(validate_safe_svg(valid_utf8_svg.as_bytes()).is_ok());
+
+        let evil_utf8_css = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect style="/* 你好 */ background: url(javascript:alert(1))"/></svg>"#;
+        assert!(validate_safe_svg(evil_utf8_css.as_bytes()).is_err());
+
+        let evil_utf8_attr = r#"<svg xmlns="http://www.w3.org/2000/svg"><rect data-x="中文" fill="url(https://evil.example/a.svg)"/></svg>"#;
+        assert!(validate_safe_svg(evil_utf8_attr.as_bytes()).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proptest_svg_adversarial {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(128))]
+
+            #[test]
+            fn proptest_svg_sanitizer_never_panics_on_arbitrary_bytes_or_utf8(
+                raw in proptest::collection::vec(any::<u8>(), 0..512)
+            ) {
+                let _ = validate_safe_svg(&raw);
+                let _ = SpaceManifest::parse_validated(&raw);
+            }
+
+            #[test]
+            fn proptest_svg_sanitizer_always_rejects_active_content_vectors(
+                prefix_ws in "[ \t\r\n]{0,4}",
+                unicode_noise in "[a-zA-Z0-9中文🔥]{0,16}",
+                vector_idx in 0_usize..14,
+            ) {
+                let payload = match vector_idx {
+                    0 => format!("{prefix_ws}<svg><script>alert(1)</script></svg>"),
+                    1 => format!("{prefix_ws}<svg><svg:script>alert(1)</svg:script></svg>"),
+                    2 => format!("{prefix_ws}<svg><foreignObject><div>{unicode_noise}</div></foreignObject></svg>"),
+                    3 => format!("{prefix_ws}<svg/onload=alert(1)></svg>"),
+                    4 => format!("{prefix_ws}<svg data-u=\"{unicode_noise}\" onClick=\"alert(1)\"></svg>"),
+                    5 => format!("{prefix_ws}<svg><a xlink:href=\"javascript:alert(1)\">x</a></svg>"),
+                    6 => format!("{prefix_ws}<svg><use href=\"https://evil.test/x.svg#a\"/></svg>"),
+                    7 => format!("{prefix_ws}<svg><image href=\"data:image/svg+xml;base64,PHN2Zz4=\"/></svg>"),
+                    8 => format!("{prefix_ws}<svg><style>/* {unicode_noise} */ @import url(https://evil.test/a.css);</style></svg>"),
+                    9 => format!("{prefix_ws}<svg><style>.a{{background:u\\72l(https://evil.test)}}</style></svg>"),
+                    10 => format!("{prefix_ws}<svg><rect style=\"/* {unicode_noise} */ fill: url(javascript:x)\"/></svg>"),
+                    11 => format!("{prefix_ws}<svg><![CDATA[<script>alert(1)</script>]]></svg>"),
+                    12 => format!("{prefix_ws}<svg><a href=\"&#x6a;avascript:alert(1)\">x</a></svg>"),
+                    _ => format!("{prefix_ws}<!DOCTYPE svg [<!ENTITY xxe SYSTEM \"file:///etc/passwd\">]><svg>&xxe;</svg>"),
+                };
+                prop_assert!(
+                    validate_safe_svg(payload.as_bytes()).is_err(),
+                    "active SVG vector unexpectedly accepted: {payload}"
+                );
+            }
+        }
     }
 }

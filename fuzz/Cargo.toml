@@ -1,0 +1,55 @@
+[package]
+name = "noosalt-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "=1.5.0", features = ["derive"] }
+protocol-types = { path = "../crates/protocol-types" }
+protocol-crypto = { path = "../crates/protocol-crypto" }
+identity-root = { path = "../crates/identity-root" }
+crdt-doc = { path = "../crates/crdt-doc" }
+space-vfs = { path = "../crates/space-vfs" }
+space-apps = { path = "../crates/space-apps" }
+space-shell = { path = "../crates/space-shell" }
+tokio = { version = "=1.54.1", features = ["rt", "macros"] }
+
+[[bin]]
+name = "fuzz_wire_decode"
+path = "fuzz_targets/fuzz_wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_rbsr_adversarial"
+path = "fuzz_targets/fuzz_rbsr_adversarial.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_crdt_loro"
+path = "fuzz_targets/fuzz_crdt_loro.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_svg_manifest"
+path = "fuzz_targets/fuzz_svg_manifest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_vfs_shell"
+path = "fuzz_targets/fuzz_vfs_shell.rs"
+test = false
+doc = false
+bench = false

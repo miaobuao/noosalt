@@ -304,3 +304,44 @@ fn encrypted_card_rejects_unknown_type_and_param_tampering_and_aad_mutations() {
         Some(IdentityError::InvalidRecoveryCard)
     );
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod proptest_recovery_adversarial {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(96))]
+
+        #[test]
+        fn proptest_encrypted_recovery_card_decode_never_panics_and_enforces_canonical_bijection(
+            raw in proptest::collection::vec(any::<u8>(), 0..1024),
+            armor in "[a-zA-Z0-9:_-]{0,256}",
+        ) {
+            if let Ok(card) = EncryptedRecoveryCard::from_bytes(&raw) {
+                let reencoded = card.to_bytes();
+                prop_assert_eq!(reencoded.as_slice(), raw.as_slice());
+                let armored = card.to_armor();
+                let roundtrip = EncryptedRecoveryCard::from_bytes_or_armor(armored.as_bytes())
+                    .expect("armor roundtrip must succeed");
+                prop_assert_eq!(roundtrip.to_bytes(), raw);
+            }
+            let _ = EncryptedRecoveryCard::from_bytes_or_armor(armor.as_bytes());
+        }
+
+        #[test]
+        fn proptest_argon2_params_outside_security_bounds_are_always_rejected(
+            m_kib in any::<u32>(),
+            t_cost in any::<u32>(),
+            p_cost in any::<u32>(),
+        ) {
+            let valid = (Argon2idParams::MIN_M_KIB..=Argon2idParams::MAX_M_KIB).contains(&m_kib)
+                && (Argon2idParams::MIN_T_COST..=Argon2idParams::MAX_T_COST).contains(&t_cost)
+                && (Argon2idParams::MIN_P_COST..=Argon2idParams::MAX_P_COST).contains(&p_cost)
+                && m_kib >= p_cost.saturating_mul(8);
+            let params = Argon2idParams { m_kib, t_cost, p_cost };
+            prop_assert_eq!(params.validate().is_ok(), valid);
+        }
+    }
+}

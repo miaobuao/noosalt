@@ -16,6 +16,7 @@ tokio = { workspace = true, features = ["sync", "macros"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

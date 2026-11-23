@@ -31,6 +31,9 @@ mod object_streams;
 mod objects;
 #[path = "pairing_invitation_codec.rs"]
 mod pairing_invitation_codec;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "proptest_kernel.rs"]
+mod proptest_kernel;
 #[path = "public_read_replication.rs"]
 mod public_read_replication;
 #[path = "resource_reads.rs"]

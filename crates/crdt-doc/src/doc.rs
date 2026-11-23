@@ -962,4 +962,173 @@ mod tests {
             other => panic!("unexpected leaf value: {other:?}"),
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    mod proptest_crdt_adversarial {
+        use proptest::prelude::*;
+
+        use super::*;
+
+        #[derive(Clone, Debug)]
+        enum RandOp {
+            InsertText(usize, String),
+            DeleteText(usize, usize),
+            SetMap(String, i64),
+            DeleteMap(String),
+        }
+
+        fn rand_op_strategy() -> impl Strategy<Value = RandOp> {
+            prop_oneof![
+                (0_usize..16, "[a-z0-9_]{1,8}").prop_map(|(p, s)| RandOp::InsertText(p, s)),
+                (0_usize..16, 1_usize..4).prop_map(|(p, l)| RandOp::DeleteText(p, l)),
+                ("[a-e]", -1000_i64..1000).prop_map(|(k, v)| RandOp::SetMap(k, v)),
+                "[a-e]".prop_map(RandOp::DeleteMap),
+            ]
+        }
+
+        fn apply_rand_op(doc: &mut CrdtDoc, op: &RandOp) {
+            match op {
+                RandOp::InsertText(pos, text) => {
+                    let len = doc.text().chars().count();
+                    let clamped = if len == 0 { 0 } else { *pos % (len + 1) };
+                    let _ = doc.apply_edit(DocEdit::TextInsert {
+                        pos: clamped,
+                        text: text.clone(),
+                    });
+                }
+                RandOp::DeleteText(pos, del_len) => {
+                    let len = doc.text().chars().count();
+                    if len > 0 {
+                        let start = *pos % len;
+                        let actual = (*del_len).min(len - start);
+                        if actual > 0 {
+                            let _ = doc.apply_edit(DocEdit::TextDelete {
+                                pos: start,
+                                len: actual,
+                            });
+                        }
+                    }
+                }
+                RandOp::SetMap(k, v) => {
+                    let _ = doc.apply_edit(DocEdit::MapSet {
+                        key: k.clone(),
+                        value: json!(*v),
+                    });
+                }
+                RandOp::DeleteMap(k) => {
+                    let _ = doc.apply_edit(DocEdit::MapDelete { key: k.clone() });
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn proptest_loro_never_panics_on_arbitrary_malformed_snapshots_or_updates(
+                raw in proptest::collection::vec(any::<u8>(), 0..512)
+            ) {
+                if let Ok(mut doc) = CrdtDoc::from_snapshot(&raw) {
+                    let _ = doc.export_snapshot();
+                    let _ = doc.export_clean_snapshot();
+                    let _ = doc.to_json_summary();
+                    let _ = doc.apply_update(&raw);
+                }
+                let mut empty = CrdtDoc::new();
+                let _ = empty.apply_update(&raw);
+            }
+
+            #[test]
+            fn proptest_three_replicas_converge_under_arbitrary_concurrent_edits_and_reordered_delivery(
+                ops_a in proptest::collection::vec(rand_op_strategy(), 1..12),
+                ops_b in proptest::collection::vec(rand_op_strategy(), 1..12),
+                ops_c in proptest::collection::vec(rand_op_strategy(), 1..12),
+                order in any::<[u8; 3]>(),
+            ) {
+                let mut a = CrdtDoc::with_peer_id(1).unwrap();
+                let mut b = CrdtDoc::with_peer_id(2).unwrap();
+                let mut c = CrdtDoc::with_peer_id(3).unwrap();
+
+                let mut deltas = Vec::new();
+                for op in &ops_a {
+                    let vv = a.version_vector();
+                    apply_rand_op(&mut a, op);
+                    deltas.push(a.export_delta_since(&vv).unwrap());
+                }
+                for op in &ops_b {
+                    let vv = b.version_vector();
+                    apply_rand_op(&mut b, op);
+                    deltas.push(b.export_delta_since(&vv).unwrap());
+                }
+                for op in &ops_c {
+                    let vv = c.version_vector();
+                    apply_rand_op(&mut c, op);
+                    deltas.push(c.export_delta_since(&vv).unwrap());
+                }
+
+                // Deliver deltas in 3 distinct deterministic permutations + duplicate replays.
+                let deliver = |doc: &mut CrdtDoc, seed: u8| {
+                    let n = deltas.len();
+                    if n == 0 {
+                        return;
+                    }
+                    let stride = (usize::from(seed) * 2 + 1) % n.max(1);
+                    let stride = if stride == 0 { 1 } else { stride };
+                    for pass in 0..2 {
+                        for i in 0..n {
+                            let idx = (i * stride + pass) % n;
+                            doc.apply_update(&deltas[idx]).unwrap();
+                        }
+                    }
+                    // Full snapshot catch-up for any stride not coprime with n.
+                    for d in &deltas {
+                        doc.apply_update(d).unwrap();
+                    }
+                };
+                deliver(&mut a, order[0]);
+                deliver(&mut b, order[1]);
+                deliver(&mut c, order[2]);
+
+                prop_assert_eq!(a.text(), b.text());
+                prop_assert_eq!(b.text(), c.text());
+                prop_assert_eq!(a.map_json(), b.map_json());
+                prop_assert_eq!(b.map_json(), c.map_json());
+            }
+
+            #[test]
+            fn proptest_clean_and_shallow_snapshots_never_leak_deleted_secret_markers(
+                secret in "[A-Z]{10,16}",
+                public_tail in "[a-z0-9]{4,16}",
+            ) {
+                let mut doc = CrdtDoc::with_peer_id(77).unwrap();
+                doc.apply_edit(DocEdit::TextInsert {
+                    pos: 0,
+                    text: secret.clone(),
+                }).unwrap();
+                doc.apply_edit(DocEdit::TextInsert {
+                    pos: secret.len(),
+                    text: public_tail.clone(),
+                }).unwrap();
+                doc.apply_edit(DocEdit::TextDelete {
+                    pos: 0,
+                    len: secret.len(),
+                }).unwrap();
+
+                let clean = doc.export_clean_snapshot().unwrap();
+                prop_assert!(
+                    !clean.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "deleted secret leaked into clean snapshot"
+                );
+                let reopened = CrdtDoc::from_snapshot(&clean).unwrap();
+                prop_assert_eq!(reopened.text(), public_tail);
+
+                let frontiers = doc.frontiers();
+                let shallow = doc.export_shallow_snapshot(&frontiers).unwrap();
+                prop_assert!(
+                    !shallow.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                    "deleted secret leaked into shallow snapshot"
+                );
+            }
+        }
+    }
 }

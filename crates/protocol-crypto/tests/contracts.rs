@@ -10,6 +10,9 @@ mod metadata;
 mod object;
 #[path = "contracts/private_keys.rs"]
 mod private_keys;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "proptest_crypto.rs"]
+mod proptest_crypto;
 #[path = "contracts/recovery.rs"]
 mod recovery;
 #[path = "contracts/recovery_bundle.rs"]

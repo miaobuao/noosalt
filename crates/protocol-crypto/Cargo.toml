@@ -24,6 +24,8 @@ chacha20.workspace = true
 [dev-dependencies]
 hex.workspace = true
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+proptest.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

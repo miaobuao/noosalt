@@ -33,6 +33,7 @@ zeroize = { workspace = true, optional = true }
 identity-root.workspace = true
 iroh.workspace = true
 net-transport.workspace = true
+proptest.workspace = true
 replica-kernel.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 

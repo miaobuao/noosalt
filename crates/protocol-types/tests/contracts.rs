@@ -14,6 +14,9 @@ mod inventory;
 mod local_work;
 #[path = "objects.rs"]
 mod objects;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "proptest_wire.rs"]
+mod proptest_wire;
 #[path = "replication.rs"]
 mod replication;
 #[path = "resource.rs"]
