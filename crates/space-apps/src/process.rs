@@ -1984,44 +1984,23 @@ where
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use std::net::Ipv4Addr;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     use iroh::RelayMode;
     use iroh::endpoint::presets;
-    use local_repository::{FileObjectRepository, SqliteInstallationRepository, SqliteRepository};
     use peer_runtime::{OsEntropy, RuntimeConfig, RuntimeHandle};
     use peer_transport::TransportEndpoint;
     use peer_workflows::{Host, KeyHostInteraction, RecoveryMaterialHost, RecoverySetupRequest};
-    use platform_keyhost::{FileRecoveryMaterialHost, FileStoreKeyHost};
     use protocol_crypto::EntropySource;
     use protocol_types::{EntryName, IdentityProfileId, OperationId, ProtocolProfileId};
+    use test_harness::{
+        MemInstallationRepository, MemObjectRepository, MemRecoveryMaterialHost, MemStoreKeyHost,
+    };
 
     use super::*;
     use crate::package::PackageInstallStatus;
 
     const ID_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xb1; 32]);
     const PROTO_PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xb2; 32]);
-    static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct ScratchDir(PathBuf);
-    impl ScratchDir {
-        fn new(tag: &str) -> Self {
-            let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!(
-                "noosalt-apps-test-{}-{tag}-{seq}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&p);
-            std::fs::create_dir_all(&p).unwrap();
-            Self(p)
-        }
-    }
-    impl Drop for ScratchDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn rand_32(entropy: &mut OsEntropy) -> [u8; 32] {
         let mut b = [0_u8; 32];
@@ -2072,25 +2051,20 @@ mod tests {
     async fn spawn_rt(
         tag: &str,
     ) -> (
-        ScratchDir,
-        RuntimeHandle<SqliteInstallationRepository, FileObjectRepository>,
+        (),
+        RuntimeHandle<MemInstallationRepository, MemObjectRepository>,
         SpaceId,
     ) {
-        let dir = ScratchDir::new(tag);
         let mut entropy = OsEntropy::open().unwrap();
-        let mut key_host = FileStoreKeyHost::approve_target(dir.0.join("store.key")).unwrap();
-        let mut rec_host =
-            FileRecoveryMaterialHost::approve_target(dir.0.join("recovery.card")).unwrap();
+        let mut key_host = MemStoreKeyHost::new();
+        let mut rec_host = MemRecoveryMaterialHost::new(tag);
         let builder = iroh::Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .clear_ip_transports()
             .bind_addr((Ipv4Addr::LOCALHOST, 0))
             .unwrap();
         let endpoint = TransportEndpoint::bind(builder).await.unwrap();
-        let repo = SqliteRepository::discover(dir.0.join("store.sqlite"))
-            .unwrap()
-            .into_repository();
-        let obj_path = dir.0.join("objects");
+        let repo = MemInstallationRepository::new();
         let setup = RecoverySetupRequest {
             target: rec_host.target(),
             operation: OperationId::from_bytes(rand_32(&mut entropy)),
@@ -2098,7 +2072,7 @@ mod tests {
         };
         let host = Host::create_installation(
             repo,
-            |store| FileObjectRepository::create(&obj_path, store),
+            |store| Ok(MemObjectRepository::create(store)),
             &mut key_host,
             &mut rec_host,
             setup,
@@ -2121,7 +2095,7 @@ mod tests {
                 EntryName::new("OS Space").unwrap(),
             )
             .unwrap();
-        (dir, handle, space)
+        ((), handle, space)
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -25,6 +25,7 @@ iroh.workspace = true
 local-repository.workspace = true
 peer-transport.workspace = true
 platform-keyhost.workspace = true
+test-harness.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

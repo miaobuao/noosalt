@@ -15,6 +15,7 @@ hkdf.workspace = true
 iroh.workspace = true
 iroh-gossip.workspace = true
 local-repository.workspace = true
+test-harness.workspace = true
 n0-future.workspace = true
 replica-kernel.workspace = true
 protocol-crypto.workspace = true
