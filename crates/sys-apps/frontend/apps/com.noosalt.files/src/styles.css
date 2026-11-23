@@ -35,6 +35,7 @@ body {
   gap: 2px;
   min-width: 0;
   flex: 1;
+  margin-left: -8px;
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -44,7 +45,7 @@ body {
   background: transparent;
   color: var(--ns-muted);
   font-family: inherit;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   padding: 5px 8px;
   border-radius: var(--ns-radius-xs);
@@ -65,14 +66,14 @@ body {
 }
 .files-search {
   width: 148px;
-  height: 30px;
+  height: 32px;
   border: 1px solid var(--ns-border);
   border-radius: var(--ns-radius-pill);
   background: var(--ns-surface-low);
   color: var(--ns-ink);
   font-family: inherit;
   font-size: 12.5px;
-  padding: 0 11px;
+  padding: 0 12px;
   outline: none;
   transition:
     width var(--ns-duration-fast) var(--ns-ease-standard),
@@ -309,8 +310,7 @@ body {
 .files-status-bar {
   height: 28px;
   padding: 0 14px;
-  border-top: 1px solid var(--ns-border);
-  background: var(--ns-surface-low);
+  background: transparent;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -453,6 +453,8 @@ body {
 
 @media (max-width: 540px) {
   .ns-bar {
+    height: auto;
+    min-height: var(--ns-bar-height);
     flex-wrap: wrap;
     row-gap: 6px;
     padding: 8px 10px;
@@ -460,6 +462,10 @@ body {
   .crumb-bar {
     flex: 1 1 100%;
     order: 1;
+    margin-left: -6px;
+  }
+  .crumb-btn {
+    padding: 5px 6px;
   }
   .bar-controls {
     flex: 1 1 100%;

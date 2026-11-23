@@ -11,6 +11,7 @@ export interface FileRowProps {
   selected: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
+  onHover: (fullPath: string | null) => void;
   onOpenDir: (fullPath: string) => void;
   onOpenFile: (fullPath: string, forceChooser: boolean) => void;
   onQuickLook: (item: VfsDirEntry, fullPath: string) => void;
@@ -39,7 +40,8 @@ export function FileRow(props: FileRowProps) {
     <div
       class={`entry-row${props.selected ? " selected" : ""}`}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
-      onMouseEnter={() => props.onSelect(props.fullPath)}
+      onMouseEnter={() => props.onHover(props.fullPath)}
+      onMouseLeave={() => props.onHover(null)}
     >
       <button
         type="button"

@@ -59,6 +59,7 @@ export function App() {
   }
   const [filterText, setFilterText] = createSignal("");
   const [selectedPath, setSelectedPath] = createSignal<string | null>(null);
+  const [hoveredPath, setHoveredPath] = createSignal<string | null>(null);
   const [quickLook, setQuickLook] = createSignal<QuickLookTarget | null>(null);
   const [contextMenu, setContextMenu] = createSignal<ContextMenuTarget | null>(null);
   const [cwdPolicy, setCwdPolicy] = createSignal<VfsWritePolicy>("domain_editors");
@@ -159,6 +160,7 @@ export function App() {
     setCwd(targetPath);
     setFilterText("");
     setSelectedPath(null);
+    setHoveredPath(null);
     setContextMenu(null);
     await refreshDir();
   }
@@ -323,6 +325,7 @@ export function App() {
   }
 
   function openBgContextMenu(e: MouseEvent) {
+    setSelectedPath(null);
     if (!canWrite()) return;
     e.preventDefault();
     setContextMenu({
@@ -341,14 +344,14 @@ export function App() {
       if (modal() || quickLook() || contextMenu()) return;
       const activeTag = (document.activeElement as HTMLElement | null)?.tagName;
       if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
-      const sel = selectedPath();
-      if (!sel) return;
+      const targetPath = selectedPath() || hoveredPath();
+      if (!targetPath) return;
       const targetItem = entries().find(
-        (it) => joinPath(cwd(), it.name) === sel && it.kind !== "Directory",
+        (it) => joinPath(cwd(), it.name) === targetPath && it.kind !== "Directory",
       );
       if (targetItem) {
         e.preventDefault();
-        setQuickLook({ item: targetItem, fullPath: sel });
+        setQuickLook({ item: targetItem, fullPath: targetPath });
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -549,6 +552,13 @@ export function App() {
         <div
           class={`entries-scroll${viewMode() === "grid" ? " view-grid" : " view-list"}`}
           id="entries"
+          onClick={(e) => {
+            if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+              return;
+            }
+            setSelectedPath(null);
+            setContextMenu(null);
+          }}
           onContextMenu={(e) => {
             if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
               return;
@@ -619,6 +629,7 @@ export function App() {
                           selected={selectedPath() === fullPath()}
                           dict={dict()}
                           onSelect={setSelectedPath}
+                          onHover={setHoveredPath}
                           onOpenDir={(p) => {
                             navigateToDir(p).catch((err) => {
                               void showError(err);
@@ -648,6 +659,7 @@ export function App() {
                         selected={selectedPath() === fullPath()}
                         dict={dict()}
                         onSelect={setSelectedPath}
+                        onHover={setHoveredPath}
                         onOpenDir={(p) => {
                           navigateToDir(p).catch((err) => {
                             void showError(err);

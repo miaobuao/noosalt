@@ -281,19 +281,6 @@ body {
   transition: background-color var(--ns-duration-fast) var(--ns-ease-standard);
 }
 
-.ws-nav-row::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 50%;
-  width: 3px;
-  height: 0;
-  border-radius: 0 3px 3px 0;
-  background: var(--ns-primary);
-  transform: translateY(-50%);
-  transition: height var(--ns-duration-fast) var(--ns-ease-emphasized);
-}
-
 .ws-nav-row:hover {
   background: var(--ns-surface-container);
 }
@@ -304,10 +291,6 @@ body {
 
 .ws-nav-row.active {
   background: var(--ns-secondary-container);
-}
-
-.ws-nav-row.active::before {
-  height: 16px;
 }
 
 .ws-nav-main {
@@ -452,14 +435,13 @@ body {
 
 .ws-sidebar-footer {
   position: relative;
-  padding: 8px 10px;
-  border-top: 1px solid var(--ns-border);
+  padding: 8px 10px 10px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-shrink: 0;
-  background: var(--ns-surface-low);
+  background: transparent;
 }
 
 .ws-jump-btn {
@@ -510,9 +492,9 @@ body {
   flex: 1;
   min-width: 0;
   height: 30px;
-  border: 1px solid var(--ns-border);
+  border: 0;
   border-radius: 9px;
-  background: var(--ns-surface);
+  background: color-mix(in srgb, var(--ns-surface-container) 78%, transparent);
   color: var(--ns-muted);
   font-family: inherit;
   font-size: 12px;
@@ -525,20 +507,17 @@ body {
   cursor: pointer;
   transition:
     background-color var(--ns-duration-fast) var(--ns-ease-standard),
-    color var(--ns-duration-fast) var(--ns-ease-standard),
-    border-color var(--ns-duration-fast) var(--ns-ease-standard);
+    color var(--ns-duration-fast) var(--ns-ease-standard);
 }
 
 .ws-perm-pill:hover {
-  background: var(--ns-surface-container);
+  background: var(--ns-surface-high);
   color: var(--ns-ink);
-  border-color: var(--ns-outline);
 }
 
 .ws-perm-pill.active {
   background: var(--ns-secondary-container);
   color: var(--ns-on-secondary-container);
-  border-color: transparent;
 }
 
 .ws-layout-seg {
@@ -546,8 +525,7 @@ body {
   align-items: center;
   padding: 2px;
   border-radius: 9px;
-  background: var(--ns-surface-container);
-  border: 1px solid var(--ns-border);
+  background: color-mix(in srgb, var(--ns-surface-container) 78%, transparent);
   gap: 1px;
 }
 
@@ -690,8 +668,7 @@ body {
 
 .ws-mini-footer {
   width: 100%;
-  padding: 8px 0;
-  border-top: 1px solid var(--ns-border);
+  padding: 8px 0 10px;
   display: flex;
   flex-direction: column;
   align-items: center;

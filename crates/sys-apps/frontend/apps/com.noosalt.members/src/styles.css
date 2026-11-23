@@ -24,8 +24,8 @@ body {
 .search-input {
   width: 190px;
   max-width: 44vw;
-  min-height: 34px;
-  padding: 5px 12px;
+  min-height: 32px;
+  padding: 4px 12px;
   font-size: var(--ns-text-sm);
 }
 .scroll-body {

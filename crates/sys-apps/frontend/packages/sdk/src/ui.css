@@ -293,11 +293,25 @@ body {
   display: flex;
   align-items: center;
   gap: var(--ns-space-2);
-  min-height: var(--ns-bar-height);
-  padding: 8px 14px;
+  height: var(--ns-bar-height);
+  padding: 0 14px;
   border-bottom: 1px solid var(--ns-border);
   background: var(--ns-surface);
   flex-shrink: 0;
+}
+
+:root:not([data-ns-pointer="coarse"]) .ns-bar .ns-icon-btn {
+  width: 32px;
+  height: 32px;
+}
+
+:root:not([data-ns-pointer="coarse"]) .ns-bar .ns-btn {
+  min-height: 32px;
+  padding: 0 14px;
+}
+
+:root:not([data-ns-pointer="coarse"]) .ns-bar .ns-seg-btn {
+  padding: 3px 11px;
 }
 
 .ns-card {
