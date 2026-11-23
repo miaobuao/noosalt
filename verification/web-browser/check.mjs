@@ -194,6 +194,27 @@ async function readEditorText(page) {
   });
 }
 
+async function fillCodeEditor(page, editorFrame, text) {
+  const content = editorFrame.locator("#editor .cm-content");
+  await content.waitFor({ state: "visible", timeout: 25000 });
+  await content.click();
+  await page.keyboard.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  if (text.length > 0) {
+    await page.keyboard.insertText(text);
+  }
+}
+
+async function readCodeEditor(editorFrame) {
+  const content = editorFrame.locator("#editor .cm-content");
+  await content.waitFor({ state: "visible", timeout: 25000 });
+  return content.evaluate((el) =>
+    Array.from(el.querySelectorAll(".cm-line"))
+      .map((line) => line.textContent ?? "")
+      .join("\n"),
+  );
+}
+
 async function waitForButtonEnabled(page, name, timeoutMs = 15000) {
   const btn = page.getByRole("button", { name, exact: true }).first();
   const deadline = Date.now() + timeoutMs;
@@ -284,9 +305,7 @@ async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
   const editorFrame = desktopFrame
     .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
     .first();
-  const editor = editorFrame.locator("#editor");
-  await editor.waitFor({ state: "visible", timeout: 25000 });
-  await editor.fill(content);
+  await fillCodeEditor(page, editorFrame, content);
   const saveBtn = editorFrame.locator("#saveBtn");
   await saveBtn.click();
   await editorFrame.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
@@ -299,7 +318,7 @@ async function createSpaceAndSaveFile(page, spaceName, fileName, content) {
     .first()
     .waitFor({ timeout: 20000 });
   await editorFrame.locator("#tabContentBtn").click();
-  await editor.waitFor({ state: "visible", timeout: 20000 });
+  await editorFrame.locator("#editor .cm-content").waitFor({ state: "visible", timeout: 20000 });
 }
 
 async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } = {}) {
@@ -314,7 +333,7 @@ async function openSpaceAndFile(page, spaceName, fileName, { timeout = 30000 } =
   const editorFrame = desktopFrame
     .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
     .first();
-  await editorFrame.locator("#editor").waitFor({ state: "visible", timeout });
+  await editorFrame.locator("#editor .cm-content").waitFor({ state: "visible", timeout });
   return editorFrame;
 }
 
@@ -351,7 +370,7 @@ async function testMultiTabWebLocks(browser, baseUrl) {
       "Tab B must unlock once Tab A releases Web Lock",
     );
     const lockFilesFrame = await openSpaceAndFile(tabB, "Lock Space", "lock.txt");
-    const val = await lockFilesFrame.locator("#editor").inputValue();
+    const val = await readCodeEditor(lockFilesFrame);
     assert(val.includes("committed-before-tab-b"), `Expected persisted file content, got: ${JSON.stringify(val)}`);
     console.log("  -> Scenario 1 passed.");
   } finally {
@@ -483,7 +502,7 @@ async function testSigkillCrashRecovery(chromium, executablePath, baseUrl) {
       "OS crash must release Web Lock automatically on restart",
     );
     const crashFilesFrame = await openSpaceAndFile(page2, "Crash Space", "durable.txt");
-    const recovered = await crashFilesFrame.locator("#editor").inputValue();
+    const recovered = await readCodeEditor(crashFilesFrame);
     assert(
       recovered.includes("survived-sigkill-v1"),
       `Expected recovered file content after SIGKILL, got: ${JSON.stringify(recovered)}`,
@@ -588,7 +607,7 @@ async function testDualBrowserRelaySync(browser, baseUrl) {
     await pageB.getByRole("button", { name: "New Space", exact: true }).first().waitFor({ timeout: 60000 });
     await pageB.getByRole("button", { name: /Relay Space/ }).first().waitFor({ timeout: 60000 });
     const relayFilesFrame = await openSpaceAndFile(pageB, "Relay Space", "synced.txt", { timeout: 60000 });
-    const syncedContent = await relayFilesFrame.locator("#editor").inputValue();
+    const syncedContent = await readCodeEditor(relayFilesFrame);
     assert(
       syncedContent.includes("browser-to-browser-relay-ok"),
       `Expected synced file content on Browser B, got: ${JSON.stringify(syncedContent)}`,
@@ -716,7 +735,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
 
-    // 3. Create notes.md in Files -> auto-opens Text Editor via sys.open -> keep-alive & reuse check.
+    // 3. Create notes.md in Files -> auto-opens Markdown via sys.open -> keep-alive & reuse check.
     await filesFrame.locator("#newFileBtn").click();
     const fileModalInput = filesFrame.locator('.ns-modal input[type="text"]');
     await fileModalInput.waitFor({ timeout: 15000 });
@@ -724,29 +743,43 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await filesFrame.locator(".ns-modal").getByRole("button", { name: "Create", exact: true }).click();
 
     const notesEditor = desktopFrame
-      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.markdown"]')
       .first();
-    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 25000 });
-    await notesEditor.locator("#editor").fill("hello-os-kernel");
+    await fillCodeEditor(page, notesEditor, "hello-os-kernel");
+    assert(
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.markdown/assets/main.js")),
+      `Expected Markdown main.js to be lazily fetched when opening notes.md, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
     await notesEditor.locator("#saveBtn").click();
     await notesEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
     const notesByteLen = Buffer.byteLength("hello-os-kernel", "utf8");
     await notesEditor.locator("#tabHistoryBtn").click();
     await notesEditor.locator("#historyView").getByText(new RegExp(`\\b${notesByteLen} B\\b`)).first().waitFor({ timeout: 15000 });
-    await notesEditor.locator("#tabContentBtn").click();
+    await notesEditor.locator("#tabHistoryBtn").click();
 
-    // Switch to Files tab (keep-alive) and re-click notes.md -> reuses existing Text Editor window.
+    // Switch to Files tab (keep-alive) and re-click notes.md -> reuses existing Markdown window.
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).waitFor({ timeout: 15000 });
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
-    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    await notesEditor.locator("#editor .cm-content").waitFor({ state: "visible", timeout: 15000 });
     assert(
-      (await desktopFrame.locator('noosalt-app iframe[data-app-id="com.noosalt.text-editor"]').count()) === 1,
-      "Expected re-opening notes.md to reuse the single open Text Editor window",
+      (await desktopFrame.locator('noosalt-app iframe[data-app-id="com.noosalt.markdown"]').count()) === 1,
+      "Expected re-opening notes.md to reuse the single open Markdown window",
     );
 
     // 4. Multi-instance blank Text Editor + Trusted Save As modal.
+    await desktopFrame
+      .locator('[data-app-launch="com.noosalt.text-editor"]')
+      .click();
+    await desktopFrame
+      .locator('noosalt-app iframe[data-app-id="com.noosalt.text-editor"]')
+      .nth(0)
+      .waitFor({ timeout: 20000 });
+    assert(
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.text-editor/assets/main.js")),
+      `Expected Text Editor main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
     const textEditorRow = desktopFrame
       .locator('.ws-nav-row:has([data-app-launch="com.noosalt.text-editor"])')
       .first();
@@ -761,8 +794,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const scratchEditor = desktopFrame
       .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
       .first();
-    await scratchEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
-    await scratchEditor.locator("#editor").fill("scratch-saved-via-host");
+    await fillCodeEditor(page, scratchEditor, "scratch-saved-via-host");
     await scratchEditor.locator("#saveBtn").click();
 
     await page.getByText("Save As").first().waitFor({ timeout: 15000 });
@@ -799,8 +831,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       const ed = desktopFrame
         .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
         .first();
-      await ed.locator("#editor").waitFor({ state: "visible", timeout: 20000 });
-      await ed.locator("#editor").fill(bodyText);
+      await fillCodeEditor(page, ed, bodyText);
       await ed.locator("#saveBtn").click();
       await ed.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
       await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
@@ -895,7 +926,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
     await filesFrame.locator("#breadcrumbs button").first().click();
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
-    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
+    await notesEditor.locator("#editor .cm-content").waitFor({ state: "visible", timeout: 15000 });
     assert(
       (await page.getByText("Open with").count()) === 0,
       "Uninstalled Space app must not trigger Open With chooser or hijack sys.open",
@@ -972,8 +1003,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     const helperEditor = desktopFrame
       .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.text-editor"]')
       .first();
-    await helperEditor.locator("#editor").waitFor({ state: "visible", timeout: 15000 });
-    await helperEditor.locator("#editor").fill(customHelperJs.replace("SNAP_V1", "SNAP_V2_TAMPERED"));
+    await fillCodeEditor(page, helperEditor, customHelperJs.replace("SNAP_V1", "SNAP_V2_TAMPERED"));
     await helperEditor.locator("#saveBtn").click();
     await helperEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
@@ -1014,10 +1044,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#breadcrumbs button").first().click();
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).click();
-    await notesEditor.locator("#editor").waitFor({ state: "visible", timeout: 20000 });
     assert(
-      (await notesEditor.locator("#editor").inputValue()).includes("hello-os-kernel"),
-      "After uninstalling org.example.custom-editor, clicking notes.md must auto-open built-in Text Editor",
+      (await readCodeEditor(notesEditor)).includes("hello-os-kernel"),
+      "After uninstalling org.example.custom-editor, clicking notes.md must auto-open built-in Markdown",
     );
 
     // 11. Space-First Discord/Slack sidebar, Open Documents list, Quick Switcher (⌘K), Folder Access shield, Split View (no floating OS windows), and Mobile nav.
@@ -1278,7 +1307,7 @@ async function testEncryptedCardColdRecoveryAndDevices(browser, baseUrl) {
       "secret.txt",
       { timeout: 60000 },
     );
-    const recoveredContent = await vaultFilesFrame.locator("#editor").inputValue();
+    const recoveredContent = await readCodeEditor(vaultFilesFrame);
     assert(
       recoveredContent.includes("cold-recovery-e2e-ok"),
       `Expected recovered file content on Browser B, got: ${JSON.stringify(recoveredContent)}`,
@@ -1364,7 +1393,7 @@ async function testMultiAccountSwitchingAndIsolation(browser, baseUrl) {
     const alphaEditor = await openSpaceAndFile(page, "Alpha Space", "alpha.txt", {
       timeout: 30000,
     });
-    const alphaContent = await alphaEditor.locator("#editor").inputValue();
+    const alphaContent = await readCodeEditor(alphaEditor);
     assert(
       alphaContent.includes("alpha-only-payload"),
       `Expected Alpha file content after switch back, got: ${JSON.stringify(alphaContent)}`,
