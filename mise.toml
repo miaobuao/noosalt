@@ -24,6 +24,18 @@ run = "node apps/gui/tool/generate_icons.mjs"
 
 [tasks.build-sys-apps]
 description = "Typecheck and build embedded system applications with SolidJS and Vite 8 (Rolldown)"
+sources = [
+  "crates/sys-apps/frontend/package.json",
+  "crates/sys-apps/frontend/pnpm-lock.yaml",
+  "crates/sys-apps/frontend/pnpm-workspace.yaml",
+  "crates/sys-apps/frontend/tsconfig*.json",
+  "crates/sys-apps/frontend/apps/**/*",
+  "crates/sys-apps/frontend/packages/**/*",
+  "crates/sys-apps/frontend/scripts/**/*",
+]
+outputs = [
+  "crates/sys-apps/dist/**/*",
+]
 run = [
   "pnpm --dir crates/sys-apps/frontend install --frozen-lockfile --trust-lockfile",
   "pnpm --dir crates/sys-apps/frontend run typecheck",
@@ -37,6 +49,20 @@ run = [
   "cargo nextest run --workspace --locked",
   "cargo test --workspace --doc --locked",
 ]
+
+[tasks.test-fast]
+description = "Fast inner-loop native workspace tests (excludes heavy soak/10k benchmarks)"
+depends = ["build-sys-apps"]
+run = "cargo nextest run --workspace --locked --profile fast"
+
+[tasks.test-adversarial]
+description = "Run Byzantine, proptest, fuzz-regression, chaos, storage-torture, and concurrency stress tests"
+depends = ["build-sys-apps"]
+run = "cargo nextest run --workspace --locked --profile adversarial"
+
+[tasks.test-sim]
+description = "Run deterministic multi-node chaos simulation engine (reproducible via NOOSALT_SIM_SEED)"
+run = "cargo nextest run -p peer-workflows --locked --test dst_chaos --profile soak"
 
 [tasks.check-frontend]
 description = "Lint, typecheck and test embedded sys-apps micro frontends and SDK"
@@ -125,36 +151,12 @@ depends = ["build-web"]
 run = "wrangler deploy"
 
 [tasks.check-formal]
-description = "Check bounded kernel safety, progress and Rust trace conformance"
-run = [
-  "node verification/authority/check.mjs",
-  "node verification/seal/check.mjs",
-  "node verification/device-session/check.mjs",
-  "node verification/recovery-session/check.mjs",
-  "node verification/user-control/check.mjs",
-  "node verification/domain-control/check.mjs",
-  "node verification/replica-inventory/check.mjs",
-  "node verification/replica-metadata/check.mjs",
-  "node verification/retention-lease/check.mjs",
-  "node verification/body-check/check.mjs",
-  "node verification/replica-body/check.mjs",
-  "node verification/replica-demand/check.mjs",
-  "node verification/file-fetch/check.mjs",
-  "node verification/fetch-schedule/check.mjs",
-  "node verification/fetch-sources/check.mjs",
-  "node verification/fetch-events/check.mjs",
-  "node verification/file-protection/check.mjs",
-  "node verification/custody-service/check.mjs",
-  "node verification/pairing-outbox/check.mjs",
-  "node verification/anti-entropy-cursor/check.mjs",
-  "node verification/signed-grants/check.mjs",
-  "node verification/gossip-rotation/check.mjs",
-  "node verification/write-policy/check.mjs",
-  "node verification/unified-policy/check.mjs",
-  "node verification/key-distribution/check.mjs",
-  "node verification/process-manager/check.mjs",
-  "node verification/web-storage/check.mjs",
-]
+description = "Check all 34 bounded kernel TLA+ models (parallel + cached) and batched Rust/SDK trace conformance"
+run = "node verification/run-formal.mjs"
+
+[tasks.check-formal-cold]
+description = "Check all 34 bounded kernel TLA+ models without TLC cache"
+run = "node verification/run-formal.mjs --no-cache"
 
 [tasks.check-formal-mutations]
 description = "Ensure kernel verification rejects broken safety guards"

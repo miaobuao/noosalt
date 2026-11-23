@@ -125,6 +125,15 @@ unimplemented = "deny"
 [profile.test.package."*"]
 opt-level = 2
 
+# Optimized profile with debug assertions & overflow checks preserved for
+# multi-million-step TLC trace conformance replays and deterministic chaos soak runs.
+[profile.formal]
+inherits = "test"
+opt-level = 2
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "s"

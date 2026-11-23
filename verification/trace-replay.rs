@@ -24,9 +24,15 @@ pub fn replay<C, const N: usize>(
     fixtures: impl Fn() -> C + Sync,
     check: impl Fn(&mut C, &[Step<N>]) + Sync,
 ) -> Counts {
+    let default_workers = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    let workers = std::env::var("NOOSALT_TRACE_REPLAY_WORKERS")
+        .ok()
+        .and_then(|raw| raw.parse::<usize>().ok())
+        .and_then(NonZeroUsize::new)
+        .unwrap_or(default_workers);
     replay_reader(
         BufReader::new(std::fs::File::open(path).expect("cannot open model trace artifact")),
-        std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+        workers,
         fixtures,
         check,
     )
