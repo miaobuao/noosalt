@@ -18,6 +18,45 @@ export const filesZh: FilesDict = {
   cancel: "取消",
   close: "关闭",
   replace: "覆盖",
+  skip: "跳过",
+  applyToAllConflicts: "对后续冲突应用此操作",
+  cancelUpload: "取消",
+  dropToUpload: "释放以上传",
+  dropIntoFolder: (name: string) => `释放以上传到「${name}」`,
+  dropHintSub: "支持文件与文件夹",
+  uploadScanning: "正在扫描文件…",
+  uploadScanningCount: (files: number, dirs: number) =>
+    `已发现 ${files} 个文件、${dirs} 个文件夹`,
+  uploadingTitle: (done: number, total: number) => `正在上传 ${done} / ${total}`,
+  uploadingFoldersOnly: (done: number, total: number) =>
+    `正在创建文件夹 ${done} / ${total}`,
+  uploadDoneTitle: (files: number, dirs: number) => {
+    if (files > 0 && dirs > 0) {
+      return `已上传 ${files} 个文件（${dirs} 个文件夹）`;
+    }
+    if (files > 0) {
+      return `已上传 ${files} 个文件`;
+    }
+    return `已创建 ${dirs} 个文件夹`;
+  },
+  uploadCancelledTitle: (done: number, total: number) =>
+    `已取消上传（${done}/${total}）`,
+  uploadFinishedWithIssues: (done: number, failed: number, skipped: number) => {
+    const parts = [`已上传 ${done}`];
+    if (skipped > 0) parts.push(`跳过 ${skipped}`);
+    if (failed > 0) parts.push(`失败 ${failed}`);
+    return parts.join(" · ");
+  },
+  uploadExpand: "展开任务详情",
+  uploadCollapse: "收起任务详情",
+  uploadTaskQueued: "等待中",
+  uploadTaskSkipped: "已跳过",
+  uploadTaskFailed: "失败",
+  uploadTaskCancelled: "已取消",
+  uploadExpandForFiles: "展开查看文件",
+  uploadNoReadableFiles: "未找到可读取的文件或文件夹。",
+  uploadDirConflictWithFile: "存在同名文件，无法创建文件夹。",
+  uploadFileConflictWithDir: "存在同名文件夹，无法覆盖为文件。",
   breadcrumbLabel: "路径导航",
   viewGrid: "网格视图",
   viewList: "列表视图",

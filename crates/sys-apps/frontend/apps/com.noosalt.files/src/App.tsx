@@ -3,16 +3,32 @@ import { noosalt, type VfsDirEntry, type VfsWritePolicy } from "@noosalt/sdk";
 import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
 import { EmptyState, PromptModal } from "@noosalt/ui";
 import { Breadcrumbs } from "./components/Breadcrumbs";
+import { ConflictModal } from "./components/ConflictModal";
 import { ContextMenu, type ContextMenuTarget } from "./components/ContextMenu";
+import { DropOverlay } from "./components/DropOverlay";
 import { FileRow } from "./components/FileRow";
 import { FileTile } from "./components/FileTile";
 import { QuickLookModal, type QuickLookTarget } from "./components/QuickLookModal";
+import { UploadProgressCard } from "./components/UploadProgressCard";
 import { getFilesDict } from "./locales";
 import {
   createFilesPrefsSaver,
   loadFilesPrefs,
   type FilesViewMode,
 } from "./storage/localPrefs";
+import {
+  extractDroppedEntries,
+  hasFileDrag,
+  isValidVfsSegment,
+  snapshotDataTransfer,
+} from "./upload/dropExtract";
+import {
+  runUploadBatch,
+  type ConflictResolution,
+  type UploadConflictInfo,
+  type UploadProgress,
+  type UploadSource,
+} from "./upload/uploadRunner";
 
 interface ModalState {
   title: string;
@@ -47,9 +63,47 @@ export function App() {
   const [cwd, setCwd] = createSignal("/space");
   const [entries, setEntries] = createSignal<VfsDirEntry[]>([]);
   const [dragOver, setDragOver] = createSignal(false);
+  const [dropTargetFolder, setDropTargetFolder] = createSignal<{
+    path: string;
+    label: string;
+  } | null>(null);
+  const [uploadProgress, setUploadProgress] =
+    createSignal<UploadProgress | null>(null);
+  const [uploadExpanded, setUploadExpanded] = createSignal(false);
+  const [uploadConflict, setUploadConflict] = createSignal<{
+    info: UploadConflictInfo;
+    resolve: (choice: ConflictResolution) => void;
+  } | null>(null);
   const [modal, setModal] = createSignal<ModalState | null>(null);
   const [viewMode, setViewMode] = createSignal<FilesViewMode>("grid");
   const prefsSaver = createFilesPrefsSaver();
+
+  let dragDepth = 0;
+  let activeUploadAbort: AbortController | null = null;
+  let uploadQueue: Promise<void> = Promise.resolve();
+  let nextUploadId = 1;
+  let dismissTimer: number | undefined;
+
+  function clearDismissTimer() {
+    if (dismissTimer !== undefined) {
+      window.clearTimeout(dismissTimer);
+      dismissTimer = undefined;
+    }
+  }
+
+  function resetDragState() {
+    dragDepth = 0;
+    setDragOver(false);
+    setDropTargetFolder(null);
+  }
+
+  function labelForDir(dirPath: string): string {
+    if (dirPath === spaceRoot()) return dict().root;
+    const idx = dirPath.lastIndexOf("/");
+    return idx >= 0 ? dirPath.slice(idx + 1) || dict().root : dirPath;
+  }
+
+  const cwdLabel = createMemo(() => labelForDir(cwd()));
 
   function selectViewMode(mode: FilesViewMode) {
     setViewMode(mode);
@@ -276,37 +330,274 @@ export function App() {
     }
   }
 
+  function resolveActiveConflict(choice: ConflictResolution) {
+    const current = uploadConflict();
+    if (!current) return;
+    setUploadConflict(null);
+    current.resolve(choice);
+  }
+
+  function cancelActiveUpload() {
+    activeUploadAbort?.abort();
+    resolveActiveConflict("cancel");
+  }
+
+  function enqueueUpload(task: () => Promise<void>) {
+    uploadQueue = uploadQueue.catch(() => {}).then(task);
+  }
+
+  async function executeUploadBatch(
+    id: number,
+    ac: AbortController,
+    targetDir: string,
+    _targetLabel: string,
+    directories: string[],
+    files: UploadSource[],
+  ) {
+    const initialTargetEntries = targetDir === cwd() ? entries() : undefined;
+    try {
+      const finalPhase = await runUploadBatch({
+        targetDir,
+        directories,
+        files,
+        initialTargetEntries,
+        signal: ac.signal,
+        messages: {
+          dirConflictWithFile: dict().uploadDirConflictWithFile,
+          fileConflictWithDir: dict().uploadFileConflictWithDir,
+        },
+        resolveConflict: (info) =>
+          new Promise<ConflictResolution>((resolve) => {
+            if (ac.signal.aborted) {
+              resolve("cancel");
+              return;
+            }
+            setUploadConflict({ info, resolve });
+          }),
+        onProgress: (patch) => {
+          setUploadProgress((prev) =>
+            prev && prev.id === id ? { ...prev, ...patch } : prev,
+          );
+        },
+        onShouldRefresh: () => {
+          if (cwd() === targetDir || cwd().startsWith(targetDir + "/")) {
+            refreshDir().catch(() => {});
+          }
+        },
+      });
+
+      const finalState = uploadProgress();
+      if (
+        finalPhase === "done" &&
+        !uploadExpanded() &&
+        finalState &&
+        finalState.id === id &&
+        finalState.failedFiles === 0 &&
+        finalState.skippedFiles === 0 &&
+        finalState.errors.length === 0
+      ) {
+        clearDismissTimer();
+        dismissTimer = window.setTimeout(() => {
+          if (uploadExpanded()) return;
+          setUploadProgress((prev) => (prev && prev.id === id ? null : prev));
+          dismissTimer = undefined;
+        }, 3500);
+      }
+    } finally {
+      if (activeUploadAbort === ac) {
+        activeUploadAbort = null;
+      }
+      setUploadConflict((prev) => {
+        if (!prev) return null;
+        prev.resolve("cancel");
+        return null;
+      });
+      await refreshDir().catch(() => {});
+    }
+  }
+
   async function importViaHost() {
     if (!canWrite()) return;
     try {
       const picked = await noosalt.sys.pickFiles();
       if (!Array.isArray(picked) || picked.length === 0) return;
+      const targetDir = cwd();
+      const targetLabel = labelForDir(targetDir);
+      const sources: UploadSource[] = [];
       for (const item of picked) {
-        if (!item || !item.name) continue;
-        if (!(await confirmOverwriteIfNeeded(item.name))) continue;
-        await noosalt.vfs.writeBytes(joinPath(cwd(), item.name), item.bytes);
+        if (!item || !item.name || !isValidVfsSegment(item.name)) continue;
+        sources.push({
+          kind: "bytes",
+          relativePath: item.name,
+          bytes: item.bytes,
+        });
       }
-      await refreshDir();
+      if (sources.length === 0) return;
+
+      enqueueUpload(async () => {
+        clearDismissTimer();
+        setUploadExpanded(false);
+        const id = nextUploadId++;
+        const ac = new AbortController();
+        activeUploadAbort = ac;
+        setUploadProgress({
+          id,
+          phase: "uploading",
+          targetDir,
+          targetLabel,
+          totalFiles: sources.length,
+          completedFiles: 0,
+          skippedFiles: 0,
+          failedFiles: 0,
+          totalDirs: 0,
+          createdDirs: 0,
+          totalBytes: sources.reduce(
+            (sum, s) => sum + (s.kind === "bytes" ? s.bytes.byteLength : 0),
+            0,
+          ),
+          uploadedBytes: 0,
+          handledBytes: 0,
+          currentName: "",
+          errors: [],
+          tasks: [],
+        });
+        await executeUploadBatch(id, ac, targetDir, targetLabel, [], sources);
+      });
     } catch (err) {
       await showError(err);
     }
   }
 
-  async function handleDroppedFiles(fileList: File[]) {
-    if (!canWrite() || fileList.length === 0) return;
-    try {
-      for (const file of fileList) {
-        if (!(await confirmOverwriteIfNeeded(file.name))) continue;
-        const buf = await file.arrayBuffer();
-        await noosalt.vfs.writeBytes(
-          joinPath(cwd(), file.name),
-          new Uint8Array(buf),
-        );
-      }
-      await refreshDir();
-    } catch (err) {
-      await showError(err);
+  function handleDropOnTarget(
+    e: DragEvent,
+    targetDir: string,
+    targetLabel: string,
+  ) {
+    resetDragState();
+    if (!canWrite() || !e.dataTransfer || !hasFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const snapshot = snapshotDataTransfer(e.dataTransfer);
+    if (snapshot.entries.length === 0 && snapshot.fallbackFiles.length === 0) {
+      return;
     }
+
+    enqueueUpload(async () => {
+      clearDismissTimer();
+      setUploadExpanded(false);
+      const id = nextUploadId++;
+      const ac = new AbortController();
+      activeUploadAbort = ac;
+      setUploadProgress({
+        id,
+        phase: "scanning",
+        targetDir,
+        targetLabel,
+        totalFiles: 0,
+        completedFiles: 0,
+        skippedFiles: 0,
+        failedFiles: 0,
+        totalDirs: 0,
+        createdDirs: 0,
+        totalBytes: 0,
+        uploadedBytes: 0,
+        handledBytes: 0,
+        currentName: "",
+        errors: [],
+        tasks: [],
+      });
+
+      let extracted: Awaited<ReturnType<typeof extractDroppedEntries>>;
+      try {
+        extracted = await extractDroppedEntries(snapshot, {
+          signal: ac.signal,
+          onScanProgress: ({ files, dirs }) => {
+            setUploadProgress((prev) =>
+              prev && prev.id === id
+                ? { ...prev, totalFiles: files, totalDirs: dirs }
+                : prev,
+            );
+          },
+        });
+      } catch (err) {
+        if (activeUploadAbort === ac) activeUploadAbort = null;
+        const cancelled =
+          ac.signal.aborted ||
+          (err instanceof Error && err.name === "AbortError");
+        setUploadProgress((prev) =>
+          prev && prev.id === id
+            ? {
+                ...prev,
+                phase: cancelled ? "cancelled" : "error",
+                errors: cancelled
+                  ? prev.errors
+                  : [
+                      {
+                        path: "",
+                        message:
+                          err instanceof Error ? err.message : String(err),
+                      },
+                    ],
+              }
+            : prev,
+        );
+        return;
+      }
+
+      if (extracted.files.length === 0 && extracted.directories.length === 0) {
+        if (activeUploadAbort === ac) activeUploadAbort = null;
+        setUploadProgress((prev) =>
+          prev && prev.id === id
+            ? {
+                ...prev,
+                phase: "error",
+                errors: [{ path: "", message: dict().uploadNoReadableFiles }],
+              }
+            : prev,
+        );
+        return;
+      }
+
+      const sources: UploadSource[] = extracted.files.map((f) => ({
+        kind: "file",
+        relativePath: f.relativePath,
+        file: f.file,
+      }));
+      await executeUploadBatch(
+        id,
+        ac,
+        targetDir,
+        targetLabel,
+        extracted.directories,
+        sources,
+      );
+    });
+  }
+
+  function handleTargetDragOver(
+    e: DragEvent,
+    targetDir: string,
+    targetLabel: string,
+  ) {
+    if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+    if (!dragOver()) setDragOver(true);
+    setDropTargetFolder((prev) =>
+      prev && prev.path === targetDir && prev.label === targetLabel
+        ? prev
+        : { path: targetDir, label: targetLabel },
+    );
+  }
+
+  function handleTargetDragLeave(e: DragEvent, targetDir: string) {
+    if (!hasFileDrag(e.dataTransfer)) return;
+    setDropTargetFolder((prev) =>
+      prev && prev.path === targetDir ? null : prev,
+    );
   }
 
   function openItemContextMenu(
@@ -358,11 +649,42 @@ export function App() {
     };
     document.addEventListener("keydown", onKeyDown);
 
+    const onWindowDragOver = (e: DragEvent) => {
+      if (!hasFileDrag(e.dataTransfer)) return;
+      if (e.defaultPrevented) return;
+      e.preventDefault();
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = "none";
+      }
+    };
+    const onWindowDrop = (e: DragEvent) => {
+      resetDragState();
+      if (!hasFileDrag(e.dataTransfer)) return;
+      if (!e.defaultPrevented) {
+        e.preventDefault();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) resetDragState();
+    };
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    window.addEventListener("dragend", resetDragState);
+    window.addEventListener("blur", resetDragState);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
     const offSpace = noosalt.onSpaceChange(() => {
       refreshDir().catch(() => {});
     });
     onCleanup(() => {
       document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+      window.removeEventListener("dragend", resetDragState);
+      window.removeEventListener("blur", resetDragState);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      clearDismissTimer();
+      cancelActiveUpload();
       offSpace();
       prefsSaver.dispose();
     });
@@ -395,19 +717,31 @@ export function App() {
   return (
     <>
       <section
-        class={`dir-pane${dragOver() ? " drag-over" : ""}`}
+        class={`dir-pane${dragOver() && dropTargetFolder() === null ? " drag-over" : ""}`}
         id="dirPane"
-        onDragOver={(e) => {
-          if (!canWrite()) return;
-          e.preventDefault();
+        onDragEnter={(e) => {
+          if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
+          dragDepth++;
           setDragOver(true);
         }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(e) => {
-          setDragOver(false);
-          if (!canWrite() || !e.dataTransfer || !e.dataTransfer.files) return;
+        onDragOver={(e) => {
+          if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
           e.preventDefault();
-          void handleDroppedFiles(Array.from(e.dataTransfer.files));
+          if (e.dataTransfer) {
+            e.dataTransfer.dropEffect = "copy";
+          }
+          if (!dragOver()) setDragOver(true);
+        }}
+        onDragLeave={(e) => {
+          if (!hasFileDrag(e.dataTransfer)) return;
+          dragDepth = Math.max(0, dragDepth - 1);
+          if (dragDepth === 0) {
+            setDragOver(false);
+            setDropTargetFolder(null);
+          }
+        }}
+        onDrop={(e) => {
+          handleDropOnTarget(e, cwd(), cwdLabel());
         }}
       >
         <div class="ns-bar">
@@ -416,11 +750,16 @@ export function App() {
             cwd={cwd()}
             rootLabel={dict().root}
             ariaLabel={dict().breadcrumbLabel}
+            canWrite={canWrite()}
+            dropTargetPath={dropTargetFolder()?.path ?? null}
             onNavigate={(p) => {
               navigateToDir(p).catch((err) => {
                 void showError(err);
               });
             }}
+            onCrumbDragOver={handleTargetDragOver}
+            onCrumbDragLeave={handleTargetDragLeave}
+            onCrumbDrop={handleDropOnTarget}
           />
 
           <div class="bar-controls">
@@ -551,84 +890,120 @@ export function App() {
           </div>
         </div>
 
-        <div
-          class={`entries-scroll${viewMode() === "grid" ? " view-grid" : " view-list"}`}
-          id="entries"
-          onClick={(e) => {
-            if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
-              return;
-            }
-            setSelectedPath(null);
-            setContextMenu(null);
-          }}
-          onContextMenu={(e) => {
-            if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
-              return;
-            }
-            openBgContextMenu(e);
-          }}
-        >
-          <Show
-            when={sortedEntries().length > 0}
-            fallback={
-              <EmptyState
-                icon={
-                  <svg
-                    width="24"
-                    height="24"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.8"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  </svg>
-                }
-                title={hasRawEntries() ? dict().noMatches : dict().emptyFolder}
-                actions={
-                  <Show when={canWrite() && !hasRawEntries()}>
-                    <>
-                      <button
-                        type="button"
-                        class="ns-btn ns-btn-tonal"
-                        onClick={() => {
-                          void promptNewFile();
-                        }}
-                      >
-                        {dict().newFile}
-                      </button>
-                      <button
-                        type="button"
-                        class="ns-btn ns-btn-outlined"
-                        onClick={() => {
-                          void promptNewFolder();
-                        }}
-                      >
-                        {dict().newFolder}
-                      </button>
-                    </>
-                  </Show>
-                }
-              />
-            }
+        <div class="entries-stage">
+          <div
+            class={`entries-scroll${viewMode() === "grid" ? " view-grid" : " view-list"}`}
+            id="entries"
+            onClick={(e) => {
+              if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+                return;
+              }
+              setSelectedPath(null);
+              setContextMenu(null);
+            }}
+            onContextMenu={(e) => {
+              if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
+                return;
+              }
+              openBgContextMenu(e);
+            }}
           >
-            <div class={viewMode() === "grid" ? "entries-grid" : "entries-list"}>
-              <For each={sortedEntries()}>
-                {(item) => {
-                  const fullPath = () => joinPath(cwd(), item.name);
-                  const isApp = () => isInAppsDir() && item.kind === "Directory";
-                  return (
-                    <Show
-                      when={viewMode() === "grid"}
-                      fallback={
-                        <FileRow
+            <Show
+              when={sortedEntries().length > 0}
+              fallback={
+                <EmptyState
+                  icon={
+                    <svg
+                      width="24"
+                      height="24"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                    </svg>
+                  }
+                  title={hasRawEntries() ? dict().noMatches : dict().emptyFolder}
+                  actions={
+                    <Show when={canWrite() && !hasRawEntries()}>
+                      <>
+                        <button
+                          type="button"
+                          class="ns-btn ns-btn-tonal"
+                          onClick={() => {
+                            void promptNewFile();
+                          }}
+                        >
+                          {dict().newFile}
+                        </button>
+                        <button
+                          type="button"
+                          class="ns-btn ns-btn-outlined"
+                          onClick={() => {
+                            void promptNewFolder();
+                          }}
+                        >
+                          {dict().newFolder}
+                        </button>
+                      </>
+                    </Show>
+                  }
+                />
+              }
+            >
+              <div class={viewMode() === "grid" ? "entries-grid" : "entries-list"}>
+                <For each={sortedEntries()}>
+                  {(item) => {
+                    const fullPath = () => joinPath(cwd(), item.name);
+                    const isApp = () => isInAppsDir() && item.kind === "Directory";
+                    return (
+                      <Show
+                        when={viewMode() === "grid"}
+                        fallback={
+                          <FileRow
+                            item={item}
+                            fullPath={fullPath()}
+                            isAppPkg={isApp()}
+                            canWrite={canWrite()}
+                            selected={selectedPath() === fullPath()}
+                            isDropTarget={dropTargetFolder()?.path === fullPath()}
+                            dict={dict()}
+                            onSelect={setSelectedPath}
+                            onHover={setHoveredPath}
+                            onOpenDir={(p) => {
+                              navigateToDir(p).catch((err) => {
+                                void showError(err);
+                              });
+                            }}
+                            onOpenFile={(p, force) => {
+                              void openWithSystem(p, force);
+                            }}
+                            onQuickLook={(it, p) => {
+                              setQuickLook({ item: it, fullPath: p });
+                            }}
+                            onRename={(p, name) => {
+                              void promptRename(p, name);
+                            }}
+                            onDelete={(p, name, isDir) => {
+                              void confirmDelete(p, name, isDir);
+                            }}
+                            onContextMenu={openItemContextMenu}
+                            onFolderDragOver={handleTargetDragOver}
+                            onFolderDragLeave={handleTargetDragLeave}
+                            onFolderDrop={handleDropOnTarget}
+                          />
+                        }
+                      >
+                        <FileTile
                           item={item}
                           fullPath={fullPath()}
                           isAppPkg={isApp()}
                           canWrite={canWrite()}
                           selected={selectedPath() === fullPath()}
+                          isDropTarget={dropTargetFolder()?.path === fullPath()}
                           dict={dict()}
                           onSelect={setSelectedPath}
                           onHover={setHoveredPath}
@@ -643,45 +1018,41 @@ export function App() {
                           onQuickLook={(it, p) => {
                             setQuickLook({ item: it, fullPath: p });
                           }}
-                          onRename={(p, name) => {
-                            void promptRename(p, name);
-                          }}
-                          onDelete={(p, name, isDir) => {
-                            void confirmDelete(p, name, isDir);
-                          }}
                           onContextMenu={openItemContextMenu}
+                          onFolderDragOver={handleTargetDragOver}
+                          onFolderDragLeave={handleTargetDragLeave}
+                          onFolderDrop={handleDropOnTarget}
                         />
-                      }
-                    >
-                      <FileTile
-                        item={item}
-                        fullPath={fullPath()}
-                        isAppPkg={isApp()}
-                        canWrite={canWrite()}
-                        selected={selectedPath() === fullPath()}
-                        dict={dict()}
-                        onSelect={setSelectedPath}
-                        onHover={setHoveredPath}
-                        onOpenDir={(p) => {
-                          navigateToDir(p).catch((err) => {
-                            void showError(err);
-                          });
-                        }}
-                        onOpenFile={(p, force) => {
-                          void openWithSystem(p, force);
-                        }}
-                        onQuickLook={(it, p) => {
-                          setQuickLook({ item: it, fullPath: p });
-                        }}
-                        onContextMenu={openItemContextMenu}
-                      />
-                    </Show>
-                  );
-                }}
-              </For>
-            </div>
-          </Show>
+                      </Show>
+                    );
+                  }}
+                </For>
+              </div>
+            </Show>
+          </div>
+
+          <DropOverlay
+            visible={dragOver() && dropTargetFolder() === null}
+            targetLabel={cwdLabel()}
+            dict={dict()}
+          />
         </div>
+
+        <UploadProgressCard
+          progress={uploadProgress()}
+          expanded={uploadExpanded()}
+          dict={dict()}
+          onToggleExpand={() => {
+            clearDismissTimer();
+            setUploadExpanded((v) => !v);
+          }}
+          onCancel={cancelActiveUpload}
+          onDismiss={() => {
+            clearDismissTimer();
+            setUploadExpanded(false);
+            setUploadProgress(null);
+          }}
+        />
 
         <footer class="files-status-bar">
           <span>{dict().itemsCount(sortedEntries().length)}</span>
@@ -728,6 +1099,12 @@ export function App() {
         onOpenFile={(p, force) => {
           void openWithSystem(p, force);
         }}
+      />
+
+      <ConflictModal
+        conflict={uploadConflict()?.info ?? null}
+        dict={dict()}
+        onResolve={resolveActiveConflict}
       />
 
       <div id="modalRoot">

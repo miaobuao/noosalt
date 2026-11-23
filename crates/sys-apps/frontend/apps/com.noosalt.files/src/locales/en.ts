@@ -16,6 +16,46 @@ export const filesEn = {
   cancel: "Cancel",
   close: "Close",
   replace: "Replace",
+  skip: "Skip",
+  applyToAllConflicts: "Apply to remaining conflicts",
+  cancelUpload: "Cancel",
+  dropToUpload: "Drop to upload",
+  dropIntoFolder: (name: string) => `Drop to upload into "${name}"`,
+  dropHintSub: "Files and folders are supported",
+  uploadScanning: "Scanning dropped items…",
+  uploadScanningCount: (files: number, dirs: number) =>
+    `${files} ${files === 1 ? "file" : "files"}, ${dirs} ${dirs === 1 ? "folder" : "folders"}`,
+  uploadingTitle: (done: number, total: number) =>
+    `Uploading ${done} / ${total}`,
+  uploadingFoldersOnly: (done: number, total: number) =>
+    `Creating folders ${done} / ${total}`,
+  uploadDoneTitle: (files: number, dirs: number) => {
+    if (files > 0 && dirs > 0) {
+      return `Uploaded ${files} ${files === 1 ? "file" : "files"} in ${dirs} ${dirs === 1 ? "folder" : "folders"}`;
+    }
+    if (files > 0) {
+      return `Uploaded ${files} ${files === 1 ? "file" : "files"}`;
+    }
+    return `Created ${dirs} ${dirs === 1 ? "folder" : "folders"}`;
+  },
+  uploadCancelledTitle: (done: number, total: number) =>
+    `Upload cancelled (${done}/${total})`,
+  uploadFinishedWithIssues: (done: number, failed: number, skipped: number) => {
+    const parts = [`${done} uploaded`];
+    if (skipped > 0) parts.push(`${skipped} skipped`);
+    if (failed > 0) parts.push(`${failed} failed`);
+    return parts.join(" · ");
+  },
+  uploadExpand: "Show tasks",
+  uploadCollapse: "Hide tasks",
+  uploadTaskQueued: "Waiting",
+  uploadTaskSkipped: "Skipped",
+  uploadTaskFailed: "Failed",
+  uploadTaskCancelled: "Cancelled",
+  uploadExpandForFiles: "Expand to see files",
+  uploadNoReadableFiles: "No readable files or folders found.",
+  uploadDirConflictWithFile: "A file with the same name already exists.",
+  uploadFileConflictWithDir: "A folder with the same name already exists.",
   breadcrumbLabel: "Breadcrumb",
   viewGrid: "Grid view",
   viewList: "List view",

@@ -9,6 +9,7 @@ export interface FileTileProps {
   isAppPkg: boolean;
   canWrite: boolean;
   selected: boolean;
+  isDropTarget?: boolean;
   dict: FilesDict;
   onSelect: (fullPath: string) => void;
   onHover: (fullPath: string | null) => void;
@@ -20,6 +21,9 @@ export interface FileTileProps {
     item: VfsDirEntry,
     fullPath: string,
   ) => void;
+  onFolderDragOver?: (e: DragEvent, fullPath: string, name: string) => void;
+  onFolderDragLeave?: (e: DragEvent, fullPath: string) => void;
+  onFolderDrop?: (e: DragEvent, fullPath: string, name: string) => void;
 }
 
 export function FileTile(props: FileTileProps) {
@@ -45,10 +49,24 @@ export function FileTile(props: FileTileProps) {
 
   return (
     <div
-      class={`entry-tile${props.selected ? " selected" : ""}`}
+      class={`entry-tile${props.selected ? " selected" : ""}${props.isDropTarget ? " drop-target" : ""}`}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
       onMouseEnter={() => props.onHover(props.fullPath)}
       onMouseLeave={() => props.onHover(null)}
+      onDragOver={(e) => {
+        if (!isDir() || !props.canWrite) return;
+        props.onFolderDragOver?.(e, props.fullPath, props.item.name);
+      }}
+      onDragLeave={(e) => {
+        if (!isDir() || !props.canWrite) return;
+        const rel = e.relatedTarget as Node | null;
+        if (rel && e.currentTarget.contains(rel)) return;
+        props.onFolderDragLeave?.(e, props.fullPath);
+      }}
+      onDrop={(e) => {
+        if (!isDir() || !props.canWrite) return;
+        props.onFolderDrop?.(e, props.fullPath, props.item.name);
+      }}
     >
       <Show when={policyLabel()}>
         {(label) => (

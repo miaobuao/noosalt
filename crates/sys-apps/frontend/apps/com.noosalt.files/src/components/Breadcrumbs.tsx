@@ -5,7 +5,12 @@ export interface BreadcrumbsProps {
   cwd: string;
   rootLabel: string;
   ariaLabel: string;
+  canWrite?: boolean;
+  dropTargetPath?: string | null;
   onNavigate: (targetPath: string) => void;
+  onCrumbDragOver?: (e: DragEvent, targetPath: string, label: string) => void;
+  onCrumbDragLeave?: (e: DragEvent, targetPath: string) => void;
+  onCrumbDrop?: (e: DragEvent, targetPath: string, label: string) => void;
 }
 
 function joinPath(base: string, name: string): string {
@@ -48,9 +53,23 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
             {idx() > 0 && <span class="crumb-sep">›</span>}
             <button
               type="button"
-              class={`crumb-btn${c.current ? " current" : ""}`}
+              class={`crumb-btn${c.current ? " current" : ""}${!c.current && props.dropTargetPath === c.path ? " drop-target" : ""}`}
               onClick={() => {
                 if (!c.current) props.onNavigate(c.path);
+              }}
+              onDragOver={(e) => {
+                if (c.current || !props.canWrite) return;
+                props.onCrumbDragOver?.(e, c.path, c.label);
+              }}
+              onDragLeave={(e) => {
+                if (c.current || !props.canWrite) return;
+                const rel = e.relatedTarget as Node | null;
+                if (rel && e.currentTarget.contains(rel)) return;
+                props.onCrumbDragLeave?.(e, c.path);
+              }}
+              onDrop={(e) => {
+                if (c.current || !props.canWrite) return;
+                props.onCrumbDrop?.(e, c.path, c.label);
               }}
             >
               {c.label}
