@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{PackageAvailabilityKind, TargetKindInfo, VfsWritePolicy};
 use local_repository::wasm::{
     flush_namespace, get_meta, open_namespace, prefetch_objects, put_meta, reset_blank_namespace,
 };
@@ -1311,4 +1312,145 @@ async fn multi_account_workspace_isolation_duplicate_guard_and_purge_on_web() {
     crate::accounts::close_accounts_workspace(root.to_owned())
         .await
         .expect("close web workspace final");
+}
+
+#[wasm_bindgen_test]
+async fn installed_space_package_offloads_to_objects_and_survives_cold_reopen_on_web() {
+    let namespace = "web-lazy-pkg-objects-v1";
+    let Some(probe) = require_browser_lease(namespace).await else {
+        return;
+    };
+    reset_blank_namespace(&probe.access()).await.unwrap();
+    delete_store_key_host(namespace).await.unwrap();
+    probe.release().await.unwrap();
+
+    let init_card = prepare_recovery_card().unwrap();
+    init_node(namespace.to_owned(), None, None, Some(init_card.card_bytes))
+        .await
+        .expect("init lazy pkg test node");
+    let node = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .expect("open lazy pkg test node");
+    let space = create_space(node, "Lazy Web Space".to_owned())
+        .await
+        .expect("create space");
+
+    let desk = proc_spawn_desktop(
+        node,
+        space.space_hex.clone(),
+        TargetKindInfo::SpaceGraphical,
+    )
+    .await
+    .expect("spawn desktop");
+    let files = proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned(), None)
+        .await
+        .expect("spawn files");
+    let store_app = proc_spawn_app(node, desk.pid, "com.noosalt.app-store".to_owned(), None)
+        .await
+        .expect("spawn app store");
+
+    vfs_mkdir(
+        node,
+        files.pid,
+        "/space/apps".to_owned(),
+        Some(VfsWritePolicy::ManagersOnly),
+    )
+    .await
+    .expect("mkdir /space/apps");
+    vfs_mkdir(node, files.pid, "/space/apps/u.web.lazy".to_owned(), None)
+        .await
+        .expect("mkdir app dir");
+    vfs_mkdir(
+        node,
+        files.pid,
+        "/space/apps/u.web.lazy/assets".to_owned(),
+        None,
+    )
+    .await
+    .expect("mkdir assets dir");
+
+    let manifest_bytes = br#"{"schema_version":1,"id":"u.web.lazy","name":"Lazy Web App","version":"1.0.0","entry":"index.html"}"#
+        .to_vec();
+    let entry_html = b"<!doctype html><html><body><h1>Lazy Web App</h1><script src=\"assets/bundle.js\"></script></body></html>"
+        .to_vec();
+    let mut bundle_js = b"export const payload = '".to_vec();
+    bundle_js.resize(16 * 1024, b'x');
+    bundle_js.extend_from_slice(b"';\n");
+
+    vfs_write(
+        node,
+        files.pid,
+        "/space/apps/u.web.lazy/manifest.json".to_owned(),
+        manifest_bytes,
+    )
+    .await
+    .expect("write manifest");
+    vfs_write(
+        node,
+        files.pid,
+        "/space/apps/u.web.lazy/index.html".to_owned(),
+        entry_html.clone(),
+    )
+    .await
+    .expect("write index.html");
+    vfs_write(
+        node,
+        files.pid,
+        "/space/apps/u.web.lazy/assets/bundle.js".to_owned(),
+        bundle_js.clone(),
+    )
+    .await
+    .expect("write bundle.js");
+
+    pkg_install_or_update(
+        node,
+        store_app.pid,
+        None,
+        "u.web.lazy".to_owned(),
+        vec![],
+        vec![],
+        PackageAvailabilityKind::SpaceScoped,
+        1000,
+    )
+    .await
+    .expect("install u.web.lazy");
+
+    close_node(node)
+        .await
+        .expect("close node before cold reopen");
+
+    // Cold reopen: STORE_RECORDS + STORE_OBJECTS keys hydrate into RAM, while
+    // object bodies stay unhydrated in IDB STORE_OBJECTS until lazily prefetched.
+    let reopened = open_node(namespace.to_owned(), None, None, false)
+        .await
+        .expect("cold reopen node");
+    let desk2 = proc_spawn_desktop(
+        reopened,
+        space.space_hex.clone(),
+        TargetKindInfo::SpaceGraphical,
+    )
+    .await
+    .expect("spawn desktop after reopen");
+
+    let installed = pkg_list_installed(reopened, desk2.pid)
+        .await
+        .expect("list installed after reopen");
+    assert!(installed.iter().any(|p| p.app_id == "u.web.lazy"));
+
+    let launched = proc_spawn_app(reopened, desk2.pid, "u.web.lazy".to_owned(), None)
+        .await
+        .expect("spawn u.web.lazy after cold reopen");
+    assert_eq!(
+        launched.entry_html.as_bytes(),
+        entry_html.as_slice(),
+        "entry_html must survive cold reopen via lazy object prefetch"
+    );
+    let loaded_bundle = launched
+        .app_files
+        .iter()
+        .find(|f| f.path == "assets/bundle.js")
+        .expect("bundle.js present in launched app_files");
+    assert_eq!(loaded_bundle.bytes, bundle_js);
+
+    close_node(reopened).await.expect("close reopened node");
 }

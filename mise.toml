@@ -103,6 +103,7 @@ description = "Check and execute shared rule vectors on WebAssembly"
 depends = ["build-sys-apps"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
+  "cargo clippy -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked -- -D warnings",
   "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
 ]
 
@@ -139,8 +140,9 @@ description = "Build WASM FRB bridge and Flutter Web bundle"
 depends = ["build-sys-apps"]
 run = [
   "mise run gen-icons",
-  "cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --locked",
+  "cargo build -p gui-bridge --target wasm32-unknown-unknown --profile wasm-release --features web-lazy-sys-apps --locked",
   "cargo build -p space-shell-wasm --target wasm32-unknown-unknown --profile wasm-release --locked",
+  "bash -lc 'rm -rf apps/gui/web/sys-apps && cp -R crates/sys-apps/dist apps/gui/web/sys-apps'",
   "bash -lc 'TARGET_DIR=\"$(cargo metadata --format-version=1 --no-deps | python3 -c \"import json,sys; print(json.load(sys.stdin)[\\\"target_directory\\\"])\")\" && mkdir -p apps/gui/web/pkg && wasm-bindgen --target no-modules --no-typescript --out-dir apps/gui/web/pkg --out-name gui_bridge \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/gui_bridge.wasm\" && wasm-bindgen --target web --no-typescript --out-dir apps/gui/web/pkg --out-name space_shell_wasm \"$TARGET_DIR/wasm32-unknown-unknown/wasm-release/space_shell_wasm.wasm\" && if command -v wasm-opt >/dev/null 2>&1; then wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && mv apps/gui/web/pkg/gui_bridge_bg.wasm.opt apps/gui/web/pkg/gui_bridge_bg.wasm && wasm-opt -Os --enable-bulk-memory --enable-sign-ext --enable-mutable-globals --enable-nontrapping-float-to-int --enable-reference-types -o apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm && mv apps/gui/web/pkg/space_shell_wasm_bg.wasm.opt apps/gui/web/pkg/space_shell_wasm_bg.wasm; fi'",
   "bash -lc 'cd apps/gui && flutter build web --no-web-resources-cdn'",
 ]

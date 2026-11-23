@@ -8,7 +8,7 @@ use space_vfs::{VfsBackend, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 use space_vfs_adapters::SpaceBackend;
 
 use crate::bindings::{BindingsDoc, StoredBinding};
-use crate::manifest::ApprovedMount;
+use crate::manifest::{AppManifest, ApprovedMount};
 use crate::package::{PackageAvailabilityScope, parse_space_id_hex};
 
 pub const PERSONAL_PKG_BOOKMARKS_PATH: &str = "/etc/noosalt/apps/bookmarks.json";
@@ -41,6 +41,8 @@ pub struct PersonalPackageBookmark {
     pub space_approved_mounts: BTreeMap<String, Vec<ApprovedMount>>,
     #[serde(default)]
     pub approved_capabilities: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<AppManifest>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -208,13 +210,14 @@ where
     Ok(())
 }
 
-fn pkg_bookmark_rank(b: &PersonalPackageBookmark) -> (u64, u64, u8, &str, &str) {
+fn pkg_bookmark_rank(b: &PersonalPackageBookmark) -> (u64, u64, u8, &str, &str, bool) {
     (
         b.updated_at_ms,
         b.installed_at_ms,
         u8::from(b.removed),
         b.installed_hash_hex.as_str(),
         b.source_path.as_str(),
+        b.manifest.is_some(),
     )
 }
 

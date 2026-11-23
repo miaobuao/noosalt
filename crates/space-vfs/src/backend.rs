@@ -119,6 +119,8 @@ pub struct VfsDirEntry {
     pub kind: VfsNodeKind,
     pub size: u64,
     pub readonly: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_hex: Option<String>,
     pub resource_hex: Option<String>,
     pub entry_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

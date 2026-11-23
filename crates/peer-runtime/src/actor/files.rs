@@ -1080,11 +1080,21 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         purpose: protocol_types::local::LocalRecordPurpose,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, RuntimeError> {
-        self.inner
-            .with_committed_state(|state| {
+        #[cfg(target_arch = "wasm32")]
+        {
+            with_web_object_prefetch(&self.inner, |state| {
                 Ok(state.host_mut()?.get_local_app_record(purpose, key)?)
             })
             .await
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.inner
+                .with_committed_state(|state| {
+                    Ok(state.host_mut()?.get_local_app_record(purpose, key)?)
+                })
+                .await
+        }
     }
 
     pub fn put_local_app_record(

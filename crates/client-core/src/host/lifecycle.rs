@@ -32,14 +32,11 @@ use protocol_types::{EndpointId, EntryName};
 #[cfg(target_arch = "wasm32")]
 use replica_kernel::repository::InstallationRepository;
 use space_apps::{ProcessManager, SpaceIconCache};
-use space_vfs::StaticTreeBackend;
 use zeroize::Zeroizing;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::helpers::rand_32;
-use super::helpers::{
-    collect_endpoint_addrs, map_event, map_lock_state, map_sync_phase, map_vfs_error,
-};
+use super::helpers::{collect_endpoint_addrs, map_event, map_lock_state, map_sync_phase};
 #[cfg(not(target_arch = "wasm32"))]
 use super::recovery::ensure_path_outside_dir;
 use super::recovery::validate_confirmed_handover;
@@ -781,10 +778,7 @@ pub(crate) async fn open_node_with_binding(
             name: data_dir.clone(),
         };
 
-        let sys = Arc::new(
-            StaticTreeBackend::from_assets(sys_apps::system_assets())
-                .map_err(|e| map_vfs_error("init sys assets", e))?,
-        );
+        let sys = crate::sys_backend::shared_sys_tree()?;
         #[cfg_attr(
             not(target_arch = "wasm32"),
             expect(unused_mut, reason = "cfg is mutated only in wasm32 builds")
@@ -834,7 +828,7 @@ pub(crate) async fn open_node_with_binding(
             NodeEntry {
                 data_dir: directory,
                 relay_enabled,
-                vfs_apps: Arc::new(ProcessManager::new(handle.clone(), sys)),
+                vfs_apps: Arc::new(ProcessManager::with_sys_tree(handle.clone(), sys)),
                 #[cfg(not(target_arch = "wasm32"))]
                 shell_state: Arc::new(ShellRuntimeState::new()),
                 space_icon_cache: Arc::new(SpaceIconCache::default()),

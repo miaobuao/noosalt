@@ -583,15 +583,109 @@ fn main() {
     let mut out = fs::File::create(&generated_path)
         .unwrap_or_else(|e| panic!("failed to create {}: {e}", generated_path.display()));
 
-    writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
+    let mut per_app_files: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
+    let mut asset_entries: Vec<(String, u64, [u8; 32], String)> = Vec::with_capacity(files.len());
+
     for (vfs_path, abs_path) in &files {
         println!("cargo:rerun-if-changed={}", abs_path.display());
+        let bytes = fs::read(abs_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", abs_path.display()));
+        let size = u64::try_from(bytes.len()).expect("asset size fits u64");
+        let digest = *blake3::hash(&bytes).as_bytes();
+        if let Some(rest) = vfs_path.strip_prefix("/apps/")
+            && let Some((app_id, rel_in_app)) = rest.split_once('/')
+        {
+            per_app_files
+                .entry(app_id.to_owned())
+                .or_default()
+                .push((rel_in_app.to_owned(), bytes));
+        }
         let abs_str = abs_path
             .canonicalize()
             .unwrap_or_else(|_| abs_path.clone())
             .to_string_lossy()
             .into_owned();
+        asset_entries.push((vfs_path.clone(), size, digest, abs_str));
+    }
+
+    writeln!(
+        out,
+        "/// Build-time metadata and BLAKE3 integrity digest for a `/sys` asset."
+    )
+    .unwrap();
+    writeln!(out, "#[derive(Clone, Copy, Debug, Eq, PartialEq)]").unwrap();
+    writeln!(out, "pub struct SystemAssetMeta {{").unwrap();
+    writeln!(out, "    pub path: &'static str,").unwrap();
+    writeln!(out, "    pub size: u64,").unwrap();
+    writeln!(out, "    pub blake3: [u8; 32],").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+    writeln!(
+        out,
+        "/// Build-time precomputed BLAKE3 tree hash for an embedded system application."
+    )
+    .unwrap();
+    writeln!(out, "#[derive(Clone, Copy, Debug, Eq, PartialEq)]").unwrap();
+    writeln!(out, "pub struct SystemAppMeta {{").unwrap();
+    writeln!(out, "    pub app_id: &'static str,").unwrap();
+    writeln!(out, "    pub tree_hash_hex: &'static str,").unwrap();
+    writeln!(out, "}}").unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(out, "const SYSTEM_ASSET_INDEX: &[SystemAssetMeta] = &[").unwrap();
+    for (vfs_path, size, digest, _) in &asset_entries {
+        writeln!(
+            out,
+            "    SystemAssetMeta {{ path: {vfs_path:?}, size: {size}_u64, blake3: {digest:?} }},"
+        )
+        .unwrap();
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(out, "const SYSTEM_APP_INDEX: &[SystemAppMeta] = &[").unwrap();
+    for (app_id, mut app_files) in per_app_files {
+        app_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noosalt-app-tree-v1\0");
+        for (rel, bytes) in app_files {
+            hasher.update(b"F\0");
+            hasher.update(rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(&(bytes.len() as u64).to_be_bytes());
+            hasher.update(&bytes);
+            hasher.update(b"\0");
+        }
+        let tree_digest = hasher.finalize();
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut hex_str = String::with_capacity(64);
+        for &b in tree_digest.as_bytes() {
+            hex_str.push(char::from(HEX[usize::from(b >> 4)]));
+            hex_str.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        writeln!(
+            out,
+            "    SystemAppMeta {{ app_id: {app_id:?}, tree_hash_hex: {hex_str:?} }},"
+        )
+        .unwrap();
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(out, "#[cfg(not(feature = \"web-lazy-assets\"))]").unwrap();
+    writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
+    for (vfs_path, _, _, abs_str) in &asset_entries {
         writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out).unwrap();
+
+    writeln!(out, "#[cfg(feature = \"web-lazy-assets\")]").unwrap();
+    writeln!(out, "const SYSTEM_ASSETS: &[(&str, &[u8])] = &[").unwrap();
+    for (vfs_path, _, _, abs_str) in &asset_entries {
+        if vfs_path.ends_with("/manifest.json") || vfs_path.ends_with("/assets/icon.svg") {
+            writeln!(out, "    ({vfs_path:?}, include_bytes!({abs_str:?})),").unwrap();
+        }
     }
     writeln!(out, "];").unwrap();
 }

@@ -168,6 +168,7 @@ where
                                 size: 0,
                                 readonly: !self.writable
                                     || !matches!(s.role, Some(role) if role != Role::Viewer),
+                                version_hex: None,
                                 resource_hex: Some(hex::encode(s.root_directory.as_bytes())),
                                 entry_hex: None,
                                 write_policy: None,

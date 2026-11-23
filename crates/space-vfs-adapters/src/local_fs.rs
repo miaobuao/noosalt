@@ -259,6 +259,7 @@ where
                         kind: Self::node_kind_for(&child_path, meta.kind),
                         size: meta.size,
                         readonly: false,
+                        version_hex: None,
                         resource_hex: None,
                         entry_hex: None,
                         write_policy: None,

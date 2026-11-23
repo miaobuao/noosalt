@@ -3,7 +3,7 @@ use protocol_types::SpaceId;
 use space_apps::{
     ApprovedMount, BindingMatchKind, MatchTier, OpenDecisionKind as CoreOpenDecision,
 };
-use space_vfs::VfsPath;
+use space_vfs::{VfsError, VfsPath};
 
 use super::helpers::{
     map_binding_match_kind, map_binding_scope, map_launched_process, map_mounts, map_open_target,
@@ -18,9 +18,15 @@ use crate::model::*;
 
 pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
     let vfs_path = VfsPath::parse(&path).map_err(|e| map_vfs_error("sys asset path", e))?;
-    let bytes = sys_apps::read_system_asset(vfs_path.as_str())
-        .ok_or_else(|| ClientError::not_found(format!("missing sys asset '{path}'")))?;
-    Ok(bytes.to_vec())
+    let rel_path = VfsPath::parse("/sys")
+        .ok()
+        .and_then(|prefix| vfs_path.strip_prefix(&prefix))
+        .unwrap_or(vfs_path);
+    let sys = crate::sys_backend::shared_sys_tree()?;
+    sys.backend().read(&rel_path).await.map_err(|e| match e {
+        VfsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
+        other => map_vfs_error("read sys asset", other),
+    })
 }
 
 pub async fn proc_spawn_desktop(
@@ -29,7 +35,7 @@ pub async fn proc_spawn_desktop(
     target: TargetKindInfo,
 ) -> Result<LaunchedProcessInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, handle, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let status = handle
             .status_committed()
             .await
@@ -54,6 +60,7 @@ pub async fn proc_spawn_desktop(
             .spawn_desktop(space, map_target_kind(target))
             .await
             .map_err(|e| map_vfs_error("spawn desktop", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(map_launched_process(launched))
     })
     .await
@@ -78,11 +85,12 @@ pub async fn proc_spawn_app(
     source_space_hex: Option<String>,
 ) -> Result<LaunchedProcessInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, _, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let launched = pm
             .spawn_app_from(desktop_pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| map_vfs_error("spawn app", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(map_launched_process(launched))
     })
     .await
@@ -361,9 +369,7 @@ pub async fn sys_commit_open(
             )
             .await
             .map_err(|e| map_vfs_error("commit open", e))?;
-        if save_binding.is_some() {
-            flush_if_web_for_handle(&dir, &handle).await?;
-        }
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(CommittedOpenInfo {
             reused_existing: committed.reused_existing,
             launched: committed.launched.map(map_launched_process),

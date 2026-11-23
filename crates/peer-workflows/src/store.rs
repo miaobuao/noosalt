@@ -2,7 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 use protocol_crypto::{
-    EntropySource, LocalStoreKey, ProtectablePrivateKey, open_local_record, seal_local_record,
+    AeadOpenedPlaintext, EntropySource, LocalStoreKey, ProtectablePrivateKey, open_local_record,
+    seal_local_record,
 };
 use protocol_types::codec::{Encoder, SchemaVersion, WireValue};
 use protocol_types::local::{
@@ -303,6 +304,38 @@ impl<R: Repository> EncryptedStore<R> {
     ) -> Result<T, IntentError> {
         let key = self.record_key(purpose, locator)?;
         self.open_value(key, purpose, RecordRevision::FIRST, record)
+    }
+
+    pub(crate) fn seal_raw_record(
+        &self,
+        key: LocalRecordId,
+        revision: RecordRevision,
+        purpose: LocalRecordPurpose,
+        plaintext: &[u8],
+        entropy: &mut impl EntropySource,
+    ) -> Result<EncryptedLocalRecordV1, IntentError> {
+        self.check_ready()?;
+        Ok(seal_local_record(
+            &self.key,
+            Self::binding(self.store, key, revision, purpose),
+            plaintext,
+            entropy,
+        )?)
+    }
+
+    pub(crate) fn open_raw_record(
+        &self,
+        key: LocalRecordId,
+        revision: RecordRevision,
+        purpose: LocalRecordPurpose,
+        encrypted: &EncryptedLocalRecordV1,
+    ) -> Result<AeadOpenedPlaintext, IntentError> {
+        self.check_ready()?;
+        Ok(open_local_record(
+            &self.key,
+            Self::binding(self.store, key, revision, purpose),
+            encrypted,
+        )?)
     }
 
     fn open_value<T: WireValue>(

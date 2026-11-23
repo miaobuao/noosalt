@@ -1774,3 +1774,106 @@ fn presealed_file_write_rejects_same_length_mismatched_bytes() {
     );
     assert_eq!(host.objects().bytes.borrow().len(), objects_before);
 }
+
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+#[cfg_attr(not(target_arch = "wasm32"), test)]
+fn local_app_records_offload_large_and_pkg_payloads_to_object_repository() {
+    use protocol_types::local::LocalRecordPurpose;
+
+    let (mut host, _, _, _) = new_in_memory_host(79);
+    let mut entropy = CounterEntropy::new(779);
+
+    let objects_before = host.objects().bytes.borrow().len();
+
+    // Small registry/metadata records stay inline (zero external objects added).
+    let reg_key = b"noosalt-localfs-v1:entry:/apps/registry.json";
+    host.put_local_app_record(
+        LocalRecordPurpose::LocalFsEntry,
+        reg_key,
+        br#"{"schema_version":1,"packages":[]}"#,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::LocalFsEntry, reg_key)
+            .unwrap()
+            .as_deref(),
+        Some(&br#"{"schema_version":1,"packages":[]}"#[..])
+    );
+
+    // Large AppVar (> 4 KiB) offloads to ObjectRepository.
+    let big_payload = vec![0x5a_u8; 8192];
+    host.put_local_app_record(
+        LocalRecordPurpose::AppVarEntry,
+        b"space/app/big",
+        &big_payload,
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before + 1);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::AppVarEntry, b"space/app/big")
+            .unwrap(),
+        Some(big_payload)
+    );
+
+    // Installed Space package payload (/apps/pkg/*) always offloads even when small.
+    let pkg_key = b"noosalt-localfs-v1:entry:/apps/pkg/aa/u.test.pkg/index.html";
+    host.put_local_app_record(
+        LocalRecordPurpose::LocalFsEntry,
+        pkg_key,
+        b"<h1>Pkg V1</h1>",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before + 2);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::LocalFsEntry, pkg_key)
+            .unwrap()
+            .as_deref(),
+        Some(&b"<h1>Pkg V1</h1>"[..])
+    );
+
+    // Overwriting an external record removes its superseded ObjectId cleanly.
+    host.put_local_app_record(
+        LocalRecordPurpose::LocalFsEntry,
+        pkg_key,
+        b"<h1>Pkg V2</h1>",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before + 2);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::LocalFsEntry, pkg_key)
+            .unwrap()
+            .as_deref(),
+        Some(&b"<h1>Pkg V2</h1>"[..])
+    );
+
+    // Shrinking a large external AppVar back to inline removes the external ObjectId.
+    host.put_local_app_record(
+        LocalRecordPurpose::AppVarEntry,
+        b"space/app/big",
+        b"small",
+        &mut entropy,
+    )
+    .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before + 1);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::AppVarEntry, b"space/app/big")
+            .unwrap()
+            .as_deref(),
+        Some(&b"small"[..])
+    );
+
+    // Tombstoning an external record removes its ObjectId and returns None.
+    host.delete_local_app_record(LocalRecordPurpose::LocalFsEntry, pkg_key, &mut entropy)
+        .unwrap();
+    assert_eq!(host.objects().bytes.borrow().len(), objects_before);
+    assert_eq!(
+        host.get_local_app_record(LocalRecordPurpose::LocalFsEntry, pkg_key)
+            .unwrap(),
+        None
+    );
+}

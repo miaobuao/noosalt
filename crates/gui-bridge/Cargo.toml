@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+web-lazy-sys-apps = ["client-core/web-lazy-sys-apps"]
+
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 

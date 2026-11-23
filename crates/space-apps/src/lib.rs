@@ -39,7 +39,7 @@ pub use open::{
 };
 pub use package::{
     InstalledPackageRecord, PackageAvailabilityScope, PackageInstallStatus, PackageSourceKind,
-    PackageSummary, UnitSummary,
+    PackageSummary, SysTree, UnitSummary,
 };
 pub use personal::{PersonalSpaceBookmark, list_space_bookmarks, record_space_bookmark};
 pub use process::{

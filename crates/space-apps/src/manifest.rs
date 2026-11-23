@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use space_vfs::{
-    MemoryBackend, Namespace, ScopedFuture, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind,
-    VfsPath,
+    MemoryBackend, Namespace, SubtreeBackend, VfsBackend, VfsError, VfsNodeKind, VfsPath,
 };
 
 pub const PKG_DESKTOP: &str = "com.noosalt.desktop";
@@ -322,39 +321,47 @@ impl AppManifest {
         expected_id: &str,
         allow_reserved_system: bool,
     ) -> Result<Self, VfsError> {
+        let manifest: Self = serde_json::from_slice(bytes)
+            .map_err(|e| VfsError::InvalidInput(format!("invalid manifest.json: {e}")))?;
+        manifest.validate_for_package(expected_id, allow_reserved_system)
+    }
+
+    pub fn validate_for_package(
+        mut self,
+        expected_id: &str,
+        allow_reserved_system: bool,
+    ) -> Result<Self, VfsError> {
         validate_package_id(expected_id)?;
         if !allow_reserved_system && is_reserved_system_package(expected_id) {
             return Err(VfsError::PermissionDenied);
         }
 
-        let mut manifest: Self = serde_json::from_slice(bytes)
-            .map_err(|e| VfsError::InvalidInput(format!("invalid manifest.json: {e}")))?;
-        if manifest.schema_version != 1 {
+        if self.schema_version != 1 {
             return Err(VfsError::InvalidInput(format!(
                 "unsupported manifest schema_version {}",
-                manifest.schema_version
+                self.schema_version
             )));
         }
-        let trimmed_id = manifest.id.trim();
+        let trimmed_id = self.id.trim();
         if !trimmed_id.is_empty() && trimmed_id != expected_id {
             return Err(VfsError::InvalidInput(format!(
                 "manifest id '{trimmed_id}' must match directory name '{expected_id}'"
             )));
         }
-        manifest.id = expected_id.to_owned();
+        self.id = expected_id.to_owned();
 
-        if manifest.name.trim().is_empty() {
+        if self.name.trim().is_empty() {
             return Err(VfsError::InvalidInput(
                 "manifest name must not be empty".into(),
             ));
         }
 
-        manifest.icon = manifest
+        self.icon = self
             .icon
             .take()
             .map(|raw| raw.trim().to_owned())
             .filter(|s| !s.is_empty());
-        if let Some(ref icon) = manifest.icon {
+        if let Some(ref icon) = self.icon {
             let icon_path = VfsPath::parse("/app")?.join(icon)?;
             let ext =
                 crate::content_type::normalize_extension(icon_path.file_name().unwrap_or_default());
@@ -365,12 +372,12 @@ impl AppManifest {
             }
         }
 
-        manifest.accent = manifest
+        self.accent = self
             .accent
             .take()
             .map(|raw| raw.trim().to_owned())
             .filter(|s| !s.is_empty());
-        if let Some(ref accent) = manifest.accent {
+        if let Some(ref accent) = self.accent {
             let valid = accent.len() == 7
                 && accent.starts_with('#')
                 && accent[1..].bytes().all(|b| b.is_ascii_hexdigit());
@@ -381,7 +388,7 @@ impl AppManifest {
             }
         }
 
-        for handler in &mut manifest.file_handlers {
+        for handler in &mut self.file_handlers {
             handler.actions = normalize_lowercase_list(std::mem::take(&mut handler.actions));
             handler.mime_types = normalize_lowercase_list(std::mem::take(&mut handler.mime_types));
             handler.extensions =
@@ -389,13 +396,13 @@ impl AppManifest {
         }
 
         // Normalize single-unit shorthand into canonical `units` IR when omitted.
-        if manifest.units.is_empty() {
-            if manifest.entry.trim().is_empty() {
+        if self.units.is_empty() {
+            if self.entry.trim().is_empty() {
                 return Err(VfsError::InvalidInput(
                     "manifest must define units or entry".into(),
                 ));
             }
-            let intent_triggers: Vec<UnitTrigger> = manifest
+            let intent_triggers: Vec<UnitTrigger> = self
                 .file_handlers
                 .iter()
                 .map(|h| UnitTrigger::Intent {
@@ -408,18 +415,18 @@ impl AppManifest {
             let mut units = vec![UnitSpec {
                 id: "main".to_owned(),
                 kind: UnitKind::Surface,
-                entry: manifest.entry.clone(),
-                ui_kit: manifest.ui_kit,
-                launch_mode: manifest.launch_mode,
+                entry: self.entry.clone(),
+                ui_kit: self.ui_kit,
+                launch_mode: self.launch_mode,
                 activation: UnitActivation::Manual,
                 provides: Vec::new(),
                 triggers: intent_triggers,
                 wants: Vec::new(),
                 after: Vec::new(),
-                capabilities: manifest.capabilities.clone(),
-                requested_mounts: manifest.requested_mounts.clone(),
+                capabilities: self.capabilities.clone(),
+                requested_mounts: self.requested_mounts.clone(),
             }];
-            for svc in &manifest.services {
+            for svc in &self.services {
                 units.push(UnitSpec {
                     id: svc.id.clone(),
                     kind: UnitKind::Service,
@@ -435,11 +442,11 @@ impl AppManifest {
                     requested_mounts: Vec::new(),
                 });
             }
-            manifest.units = units;
+            self.units = units;
         }
 
         let mut seen_units = BTreeSet::new();
-        for unit in &mut manifest.units {
+        for unit in &mut self.units {
             unit.id = unit.id.trim().to_owned();
             if unit.id.is_empty() || !seen_units.insert(unit.id.clone()) {
                 return Err(VfsError::InvalidInput(format!(
@@ -506,24 +513,24 @@ impl AppManifest {
             }
         }
 
-        detect_unit_cycles(&manifest.units)?;
+        detect_unit_cycles(&self.units)?;
 
         // Keep projection fields on AppManifest consistently populated from canonical `units`.
-        if let Some(primary) = manifest.primary_surface_unit().cloned() {
-            if manifest.entry.trim().is_empty() {
-                manifest.entry = primary.entry.clone();
+        if let Some(primary) = self.primary_surface_unit().cloned() {
+            if self.entry.trim().is_empty() {
+                self.entry = primary.entry.clone();
             }
-            manifest.ui_kit = primary.ui_kit;
-            manifest.launch_mode = primary.launch_mode;
-        } else if manifest.entry.trim().is_empty() {
-            manifest.entry = manifest.units[0].entry.clone();
+            self.ui_kit = primary.ui_kit;
+            self.launch_mode = primary.launch_mode;
+        } else if self.entry.trim().is_empty() {
+            self.entry = self.units[0].entry.clone();
         }
-        manifest.capabilities = manifest.all_capabilities();
-        manifest.requested_mounts = manifest.all_requested_mounts();
-        manifest.file_handlers = manifest.derived_file_handlers();
-        manifest.services = manifest.derived_services();
+        self.capabilities = self.all_capabilities();
+        self.requested_mounts = self.all_requested_mounts();
+        self.file_handlers = self.derived_file_handlers();
+        self.services = self.derived_services();
 
-        Ok(manifest)
+        Ok(self)
     }
 
     pub fn primary_surface_unit(&self) -> Option<&UnitSpec> {
@@ -684,91 +691,34 @@ pub(crate) fn collect_tree_entries<'a>(
     })
 }
 
-fn snapshot_dir_into<'a>(
-    src: &'a dyn VfsBackend,
-    src_path: &'a VfsPath,
-    dst_path: &'a VfsPath,
-    dst: &'a MemoryBackend,
+fn collect_tree_file_paths<'a>(
+    backend: &'a dyn VfsBackend,
+    dir: &'a VfsPath,
+    prefix: String,
+    out: &'a mut Vec<(String, VfsPath)>,
 ) -> WalkBoxFuture<'a> {
     Box::pin(async move {
-        let mut entries = src.readdir(src_path).await?;
+        let mut entries = backend.readdir(dir).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
-            let s_child = if src_path.is_root() {
+            let child_full = if dir.is_root() {
                 VfsPath::parse(&format!("/{}", entry.name))?
             } else {
-                src_path.join_segment(&entry.name)?
+                dir.join_segment(&entry.name)?
             };
-            let d_child = if dst_path.is_root() {
-                VfsPath::parse(&format!("/{}", entry.name))?
+            let child_rel = if prefix.is_empty() {
+                entry.name
             } else {
-                dst_path.join_segment(&entry.name)?
+                format!("{prefix}/{}", entry.name)
             };
             if entry.kind == VfsNodeKind::Directory {
-                dst.mkdir(&d_child).await?;
-                snapshot_dir_into(src, &s_child, &d_child, dst).await?;
+                collect_tree_file_paths(backend, &child_full, child_rel, out).await?;
             } else {
-                let bytes = src.read(&s_child).await?;
-                dst.write(&d_child, &bytes).await?;
+                out.push((child_rel, child_full));
             }
         }
         Ok(())
     })
-}
-
-struct MemShim(Arc<MemoryBackend>);
-
-impl VfsBackend for MemShim {
-    fn stat<'a>(
-        &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<space_vfs::VfsStat, VfsError>> {
-        self.0.stat(path)
-    }
-    fn readdir<'a>(
-        &'a self,
-        path: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<Vec<space_vfs::VfsDirEntry>, VfsError>> {
-        self.0.readdir(path)
-    }
-    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
-        self.0.read(path)
-    }
-    fn write<'a>(
-        &'a self,
-        path: &'a VfsPath,
-        data: &'a [u8],
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        self.0.write(path, data)
-    }
-    fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        self.0.mkdir(path)
-    }
-    fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
-        self.0.remove(path)
-    }
-    fn rename<'a>(
-        &'a self,
-        from: &'a VfsPath,
-        to: &'a VfsPath,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        self.0.rename(from, to)
-    }
-    fn mkdir_with_policy<'a>(
-        &'a self,
-        path: &'a VfsPath,
-        policy: space_vfs::VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<(), VfsError>> {
-        self.0.mkdir_with_policy(path, policy)
-    }
-    fn write_with_policy<'a>(
-        &'a self,
-        path: &'a VfsPath,
-        data: &'a [u8],
-        policy: space_vfs::VfsWritePolicy,
-    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
-        self.0.write_with_policy(path, data, policy)
-    }
 }
 
 /// Deterministically hash every file path and payload inside an app directory.
@@ -776,15 +726,13 @@ pub async fn compute_app_tree_hash(
     backend: &dyn VfsBackend,
     app_root: &VfsPath,
 ) -> Result<[u8; 32], VfsError> {
-    let mem = Arc::new(MemoryBackend::new());
-    snapshot_dir_into(backend, app_root, &VfsPath::root(), &mem).await?;
-    let sub = SubtreeBackend::new(Arc::new(MemShim(mem)), VfsPath::root());
     let mut files = Vec::new();
-    collect_tree_entries(&sub, &VfsPath::root(), &mut files).await?;
+    collect_tree_file_paths(backend, app_root, String::new(), &mut files).await?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"noosalt-app-tree-v1\0");
-    for (rel, bytes) in files {
+    for (rel, full_path) in files {
+        let bytes = backend.read(&full_path).await?;
         hasher.update(b"F\0");
         hasher.update(rel.as_bytes());
         hasher.update(b"\0");
@@ -926,5 +874,63 @@ mod tests {
             Some(VfsError::PermissionDenied)
         );
         assert!(validate_app_mount_point("/space/data").is_ok());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn compute_app_tree_hash_matches_canonical_lexicographic_format() {
+        let mem = Arc::new(MemoryBackend::new());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            mem.mkdir(&VfsPath::parse("/apps").unwrap()).await.unwrap();
+            mem.mkdir(&VfsPath::parse("/apps/u.test.hash").unwrap())
+                .await
+                .unwrap();
+            mem.mkdir(&VfsPath::parse("/apps/u.test.hash/a").unwrap())
+                .await
+                .unwrap();
+            mem.write(
+                &VfsPath::parse("/apps/u.test.hash/a-b.js").unwrap(),
+                b"hyphen-first",
+            )
+            .await
+            .unwrap();
+            mem.write(
+                &VfsPath::parse("/apps/u.test.hash/a/b.js").unwrap(),
+                b"slash-second",
+            )
+            .await
+            .unwrap();
+            mem.write(
+                &VfsPath::parse("/apps/u.test.hash/manifest.json").unwrap(),
+                b"{}",
+            )
+            .await
+            .unwrap();
+
+            let actual =
+                compute_app_tree_hash(&*mem, &VfsPath::parse("/apps/u.test.hash").unwrap())
+                    .await
+                    .unwrap();
+
+            // Canonical expected digest: sorted lexicographically by relative path string.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"noosalt-app-tree-v1\0");
+            for (rel, bytes) in [
+                ("a-b.js", &b"hyphen-first"[..]),
+                ("a/b.js", &b"slash-second"[..]),
+                ("manifest.json", &b"{}"[..]),
+            ] {
+                hasher.update(b"F\0");
+                hasher.update(rel.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(&(bytes.len() as u64).to_be_bytes());
+                hasher.update(bytes);
+                hasher.update(b"\0");
+            }
+            assert_eq!(actual, *hasher.finalize().as_bytes());
+        });
     }
 }

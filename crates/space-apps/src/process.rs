@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 
 use crdt_doc::{CrdtDoc, DocEdit};
 use peer_runtime::RuntimeHandle;
@@ -35,11 +35,12 @@ use crate::open::{
     resolve_open_candidates,
 };
 use crate::package::{
-    PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, inspect_catalog_package,
-    install_or_update_package, is_package_installed_in_any_space, list_catalog_packages,
-    list_installed_packages, parse_space_id_hex, reconcile_personal_packages,
-    resolve_runnable_package, uninstall_package,
+    CatalogSourceCache, PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage, SysTree,
+    inspect_catalog_package, install_or_update_package, is_package_installed_in_any_space,
+    list_catalog_packages, list_installed_packages, parse_space_id_hex,
+    reconcile_personal_packages, resolve_runnable_package, uninstall_package,
 };
+use crate::personal::{PERSONAL_PKG_BOOKMARKS_PATH, ready_personal_space};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TargetKind {
@@ -687,6 +688,15 @@ impl VfsBackend for NamespaceReadBridge {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct PersonalReconcileWatermark {
+    personal_space: SpaceId,
+    bookmarks_target: ResourceRef,
+    bookmarks_tips: Vec<String>,
+    ready_spaces: BTreeSet<SpaceId>,
+    registry_generation: u64,
+}
+
 /// L4.5 OS Process Tree, Package Manager, Local FS Preferences, and Capability
 /// Syscall Dispatcher (`sys.open` / `sys.saveAs`).
 pub struct ProcessManager<R, O>
@@ -695,11 +705,14 @@ where
     O: ObjectRepository + Send + 'static,
 {
     runtime: RuntimeHandle<R, O>,
-    sys: Arc<StaticTreeBackend>,
+    sys: Arc<SysTree>,
     local_fs: Arc<LocalFsBackend<R, O>>,
     processes: RwLock<BTreeMap<u64, Arc<AppProcess<R, O>>>>,
     next_pid: AtomicU64,
     registry_lock: Mutex<()>,
+    registry_generation: AtomicU64,
+    personal_reconcile_watermark: StdMutex<Option<PersonalReconcileWatermark>>,
+    catalog_cache: CatalogSourceCache,
 }
 
 impl<R, O> ProcessManager<R, O>
@@ -707,7 +720,7 @@ where
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 {
-    pub fn new(runtime: RuntimeHandle<R, O>, sys: Arc<StaticTreeBackend>) -> Self {
+    pub fn with_sys_tree(runtime: RuntimeHandle<R, O>, sys: Arc<SysTree>) -> Self {
         let local_fs = Arc::new(LocalFsBackend::for_user_local(runtime.clone()));
         Self {
             runtime,
@@ -716,11 +729,89 @@ where
             processes: RwLock::new(BTreeMap::new()),
             next_pid: AtomicU64::new(1),
             registry_lock: Mutex::new(()),
+            registry_generation: AtomicU64::new(1),
+            personal_reconcile_watermark: StdMutex::new(None),
+            catalog_cache: CatalogSourceCache::default(),
         }
     }
 
-    pub fn sys_backend(&self) -> &Arc<StaticTreeBackend> {
+    pub fn new(runtime: RuntimeHandle<R, O>, sys: Arc<StaticTreeBackend>) -> Self {
+        Self::with_sys_tree(runtime, Arc::new(SysTree::from_static(sys)))
+    }
+
+    pub fn sys_tree(&self) -> &Arc<SysTree> {
         &self.sys
+    }
+
+    pub fn sys_backend(&self) -> &Arc<dyn VfsBackend> {
+        self.sys.backend()
+    }
+
+    async fn reconcile_personal_cached(&self) -> Result<(), VfsError> {
+        let current_gen = self.registry_generation.load(Ordering::Acquire);
+        let Some(personal) = ready_personal_space(&self.runtime).await? else {
+            return Ok(());
+        };
+        let path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH)?;
+        let backend = SpaceBackend::new(self.runtime.clone(), personal);
+        let resolved = match backend.resolve_resource_ref(&path).await {
+            Ok((target, kind, _)) => {
+                if kind == VfsNodeKind::Directory {
+                    return Err(VfsError::IsADirectory);
+                }
+                let tips = self
+                    .runtime
+                    .list_file_tips_committed(target)
+                    .await
+                    .map_err(map_runtime_err)?;
+                let mut tip_hexes: Vec<String> = tips
+                    .into_iter()
+                    .map(|t| hex::encode(t.fact_id().object_id().as_bytes()))
+                    .collect();
+                tip_hexes.sort();
+                Some((target, tip_hexes))
+            }
+            Err(VfsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let Some((target, tip_hexes)) = resolved else {
+            return Ok(());
+        };
+        let spaces = self
+            .runtime
+            .list_spaces_committed()
+            .await
+            .map_err(map_runtime_err)?;
+        let ready_spaces: BTreeSet<SpaceId> = spaces
+            .into_iter()
+            .filter(|s| s.crypto_ready)
+            .map(|s| s.space)
+            .collect();
+
+        if let Ok(guard) = self.personal_reconcile_watermark.lock()
+            && let Some(ref wm) = *guard
+            && wm.personal_space == personal
+            && wm.bookmarks_target == target
+            && wm.bookmarks_tips == tip_hexes
+            && wm.ready_spaces == ready_spaces
+            && wm.registry_generation == current_gen
+        {
+            return Ok(());
+        }
+
+        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+
+        let after_gen = self.registry_generation.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.personal_reconcile_watermark.lock() {
+            *guard = Some(PersonalReconcileWatermark {
+                personal_space: personal,
+                bookmarks_target: target,
+                bookmarks_tips: tip_hexes,
+                ready_spaces,
+                registry_generation: after_gen,
+            });
+        }
+        Ok(())
     }
 
     pub fn invalidate_all(&self) {
@@ -841,10 +932,15 @@ where
         let ns = Arc::new(Namespace::new());
 
         if granted_caps.contains(CAP_WM) || granted_caps.contains(CAP_SHELL_EXEC) {
-            ns.bind(VfsPath::parse("/sys")?, self.sys.clone(), false, "sys")?;
+            ns.bind(
+                VfsPath::parse("/sys")?,
+                self.sys.backend().clone(),
+                false,
+                "sys",
+            )?;
         } else {
             let sdk_sub = Arc::new(SubtreeBackend::new(
-                self.sys.clone(),
+                self.sys.backend().clone(),
                 VfsPath::parse("/sdk")?,
             ));
             ns.bind(VfsPath::parse("/sys/sdk")?, sdk_sub, false, "sys-sdk")?;
@@ -954,7 +1050,7 @@ where
 
     pub async fn sync_personal_state(&self) -> Result<(), VfsError> {
         let _guard = self.registry_lock.lock().await;
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await
+        self.reconcile_personal_cached().await
     }
 
     pub async fn spawn_desktop(
@@ -966,17 +1062,28 @@ where
         let rescue_mode = target == TargetKind::SpaceRescue;
         let _guard = self.registry_lock.lock().await;
         if !rescue_mode {
-            reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+            self.reconcile_personal_cached().await?;
         }
         let resolved = if rescue_mode {
-            resolve_runnable_package(&self.sys, &self.local_fs, space, None, PKG_DESKTOP, true)
-                .await?
+            resolve_runnable_package(
+                &self.runtime,
+                &self.sys,
+                &self.local_fs,
+                &self.catalog_cache,
+                space,
+                None,
+                PKG_DESKTOP,
+                true,
+            )
+            .await?
         } else {
             let bindings = list_bindings(&self.runtime, &self.local_fs, space).await?;
             if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_DESKTOP) {
                 match resolve_runnable_package(
+                    &self.runtime,
                     &self.sys,
                     &self.local_fs,
+                    &self.catalog_cache,
                     space,
                     binding.target_source_space_hex.as_deref(),
                     &binding.target_package_id,
@@ -987,8 +1094,10 @@ where
                     Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => pkg,
                     _ => {
                         resolve_runnable_package(
+                            &self.runtime,
                             &self.sys,
                             &self.local_fs,
+                            &self.catalog_cache,
                             space,
                             None,
                             PKG_DESKTOP,
@@ -998,8 +1107,17 @@ where
                     }
                 }
             } else {
-                resolve_runnable_package(&self.sys, &self.local_fs, space, None, PKG_DESKTOP, false)
-                    .await?
+                resolve_runnable_package(
+                    &self.runtime,
+                    &self.sys,
+                    &self.local_fs,
+                    &self.catalog_cache,
+                    space,
+                    None,
+                    PKG_DESKTOP,
+                    false,
+                )
+                .await?
             }
         };
         drop(_guard);
@@ -1038,11 +1156,13 @@ where
         let can_write = self.space_is_writable(desktop.space).await?;
         let _guard = self.registry_lock.lock().await;
         if !desktop.safe_mode {
-            reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+            self.reconcile_personal_cached().await?;
         }
         let resolved = resolve_runnable_package(
+            &self.runtime,
             &self.sys,
             &self.local_fs,
+            &self.catalog_cache,
             desktop.space,
             source_space_hex,
             app_id,
@@ -1078,7 +1198,7 @@ where
         &self,
         space: SpaceId,
     ) -> Result<Vec<PackageSummary>, VfsError> {
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        self.reconcile_personal_cached().await?;
         list_installed_packages(&self.sys, &self.local_fs, space).await
     }
 
@@ -1103,8 +1223,15 @@ where
         space: SpaceId,
     ) -> Result<Vec<PackageSummary>, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
-        list_catalog_packages(&self.runtime, &self.sys, &self.local_fs, space).await
+        self.reconcile_personal_cached().await?;
+        list_catalog_packages(
+            &self.runtime,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            space,
+        )
+        .await
     }
 
     pub async fn list_catalog_packages_for_pid(
@@ -1122,11 +1249,12 @@ where
         app_id: &str,
     ) -> Result<PackageSummary, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        self.reconcile_personal_cached().await?;
         inspect_catalog_package(
             &self.runtime,
             &self.sys,
             &self.local_fs,
+            &self.catalog_cache,
             space,
             source_space_hex,
             app_id,
@@ -1161,11 +1289,12 @@ where
     ) -> Result<PackageInstallOutcome, VfsError> {
         let src_space = source_space.unwrap_or(target_space);
         let _guard = self.registry_lock.lock().await;
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        self.reconcile_personal_cached().await?;
         let summary = install_or_update_package(
             &self.runtime,
             &self.sys,
             &self.local_fs,
+            &self.catalog_cache,
             target_space,
             src_space,
             app_id,
@@ -1175,6 +1304,7 @@ where
             installed_at_ms,
         )
         .await?;
+        self.registry_generation.fetch_add(1, Ordering::AcqRel);
         let killed_pids = self.kill_processes_for_package(Some(src_space), app_id)?;
         Ok(PackageInstallOutcome {
             summary,
@@ -1219,11 +1349,12 @@ where
         app_id: &str,
     ) -> Result<PackageUninstallOutcome, VfsError> {
         let _guard = self.registry_lock.lock().await;
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        self.reconcile_personal_cached().await?;
         let removed =
             uninstall_package(&self.runtime, &self.local_fs, source_space, app_id, 0).await?;
         let mut killed_pids = Vec::new();
         if removed {
+            self.registry_generation.fetch_add(1, Ordering::AcqRel);
             let source_hex = hex::encode(source_space.as_bytes());
             purge_all_space_bindings_for_package(
                 &self.runtime,
@@ -1657,8 +1788,10 @@ where
         let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
 
         let resolved_pkg = resolve_runnable_package(
+            &self.runtime,
             &self.sys,
             &self.local_fs,
+            &self.catalog_cache,
             desktop.space,
             chosen_cand.source_space_hex.as_deref(),
             target_app_id,
@@ -3741,6 +3874,348 @@ mod tests {
                 .err(),
             Some(VfsError::PermissionDenied)
         );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_catalog_skips_body_reads_for_uninstalled_and_unchanged_installed_apps() {
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::package::{CatalogSourceCache, read_space_source_meta_cached};
+
+        struct ReadSpy {
+            inner: SpaceBackend<MemInstallationRepository, MemObjectRepository>,
+            reads: StdMutex<Vec<String>>,
+            readdir_calls: AtomicUsize,
+        }
+
+        impl VfsBackend for ReadSpy {
+            fn stat<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<space_vfs::VfsStat, VfsError>> {
+                self.inner.stat(path)
+            }
+            fn readdir<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<Vec<space_vfs::VfsDirEntry>, VfsError>> {
+                self.readdir_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.readdir(path)
+            }
+            fn read<'a>(
+                &'a self,
+                path: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+                if let Ok(mut log) = self.reads.lock() {
+                    log.push(path.as_str().to_owned());
+                }
+                self.inner.read(path)
+            }
+            fn write<'a>(
+                &'a self,
+                path: &'a VfsPath,
+                data: &'a [u8],
+            ) -> ScopedFuture<'a, Result<(), VfsError>> {
+                self.inner.write(path, data)
+            }
+            fn mkdir<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+                self.inner.mkdir(path)
+            }
+            fn remove<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+                self.inner.remove(path)
+            }
+            fn rename<'a>(
+                &'a self,
+                from: &'a VfsPath,
+                to: &'a VfsPath,
+            ) -> ScopedFuture<'a, Result<(), VfsError>> {
+                self.inner.rename(from, to)
+            }
+        }
+
+        let (_dir, rt, space) = spawn_rt("catalog-lazy").await;
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        for dir in [
+            "/space/apps/u.test.lazy",
+            "/space/apps/u.test.lazy/assets",
+            "/space/apps/u.test.lazy/src",
+        ] {
+            files_proc
+                .namespace
+                .mkdir(&VfsPath::parse(dir).unwrap())
+                .await
+                .unwrap();
+        }
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.lazy/manifest.json").unwrap(),
+                br##"{"schema_version":1,"id":"u.test.lazy","name":"Lazy App","version":"1","entry":"index.html","icon":"assets/icon.svg"}"##,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.lazy/assets/icon.svg").unwrap(),
+                br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>"##,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.lazy/index.html").unwrap(),
+                b"<h1>Lazy V1</h1>",
+            )
+            .await
+            .unwrap();
+        let bundle_v1 = vec![b'a'; 65536];
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.lazy/src/bundle.js").unwrap(),
+                &bundle_v1,
+            )
+            .await
+            .unwrap();
+
+        let spy = ReadSpy {
+            inner: SpaceBackend::new(rt.clone(), space),
+            reads: StdMutex::new(Vec::new()),
+            readdir_calls: AtomicUsize::new(0),
+        };
+        let cache = CatalogSourceCache::default();
+
+        // First scan reads manifest + icon ONLY, never index.html or bundle.js.
+        let meta1 = read_space_source_meta_cached(&spy, space, "u.test.lazy", &cache)
+            .await
+            .unwrap();
+        assert!(meta1.meta_fingerprint.is_some());
+        let first_reads = spy.reads.lock().unwrap().clone();
+        assert!(first_reads.iter().any(|p| p.ends_with("manifest.json")));
+        assert!(first_reads.iter().any(|p| p.ends_with("assets/icon.svg")));
+        assert!(
+            !first_reads
+                .iter()
+                .any(|p| p.ends_with("index.html") || p.ends_with("bundle.js")),
+            "catalog metadata scan must not read JS/HTML bodies: {first_reads:?}"
+        );
+
+        // Second scan on unchanged tree performs 0 file body reads.
+        spy.reads.lock().unwrap().clear();
+        let meta2 = read_space_source_meta_cached(&spy, space, "u.test.lazy", &cache)
+            .await
+            .unwrap();
+        assert_eq!(meta1.meta_fingerprint, meta2.meta_fingerprint);
+        assert!(spy.reads.lock().unwrap().is_empty());
+
+        // Install and verify same-size mutation on nested bundle.js is detected as UpdateAvailable.
+        pm.install_or_update_package(
+            space,
+            None,
+            "u.test.lazy",
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            100,
+        )
+        .await
+        .unwrap();
+        let cat1 = pm.list_catalog_packages(space).await.unwrap();
+        let item1 = cat1.iter().find(|p| p.app_id == "u.test.lazy").unwrap();
+        assert_eq!(item1.install_status, PackageInstallStatus::Installed);
+        assert_eq!(
+            item1.source_hash_hex,
+            item1.installed_hash_hex.clone().unwrap()
+        );
+
+        let bundle_v2 = vec![b'b'; 65536];
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.lazy/src/bundle.js").unwrap(),
+                &bundle_v2,
+            )
+            .await
+            .unwrap();
+        let cat2 = pm.list_catalog_packages(space).await.unwrap();
+        let item2 = cat2.iter().find(|p| p.app_id == "u.test.lazy").unwrap();
+        assert_eq!(item2.install_status, PackageInstallStatus::UpdateAvailable);
+        assert_ne!(item2.source_hash_hex, item1.source_hash_hex);
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn personal_bookmark_reconcile_is_lazy_and_materializes_on_first_spawn() {
+        use crate::manifest::compute_app_tree_hash;
+        use crate::personal::{PersonalPackageBookmark, upsert_personal_package_bookmark};
+
+        let (_dir, rt, space) = spawn_rt("lazy-bookmark").await;
+        let user = rt.status().unwrap().subject.unwrap().user;
+        let personal = SpaceId::personal(user);
+        let mut entropy = OsEntropy::open().unwrap();
+        rt.create_space(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            personal,
+            EntryName::new("Personal").unwrap(),
+        )
+        .unwrap();
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.bookmarked").unwrap())
+            .await
+            .unwrap();
+        let manifest_bytes = br#"{"schema_version":1,"id":"u.test.bookmarked","name":"Bookmarked App","version":"1","entry":"index.html","file_handlers":[{"id":"md","actions":["edit"],"extensions":[".md"]}]}"#;
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.bookmarked/manifest.json").unwrap(),
+                manifest_bytes,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.bookmarked/index.html").unwrap(),
+                b"<h1>Bookmark V1</h1>",
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(&VfsPath::parse("/space/note.md").unwrap(), b"md content")
+            .await
+            .unwrap();
+
+        let space_backend = SpaceBackend::new(rt.clone(), space);
+        let app_root = VfsPath::parse("/apps/u.test.bookmarked").unwrap();
+        let source_hash = hex::encode(
+            compute_app_tree_hash(&space_backend, &app_root)
+                .await
+                .unwrap(),
+        );
+        let parsed_manifest = crate::manifest::AppManifest::parse_validated(
+            manifest_bytes,
+            "u.test.bookmarked",
+            false,
+        )
+        .unwrap();
+
+        let space_hex = hex::encode(space.as_bytes());
+        upsert_personal_package_bookmark(
+            &rt,
+            personal,
+            PersonalPackageBookmark {
+                app_id: "u.test.bookmarked".to_owned(),
+                source_space_hex: space_hex.clone(),
+                source_path: "/space/apps/u.test.bookmarked".to_owned(),
+                availability: PackageAvailabilityScope::SpaceScoped,
+                enabled_spaces: vec![],
+                installed_hash_hex: source_hash.clone(),
+                installed_at_ms: 500,
+                updated_at_ms: 500,
+                removed: false,
+                approved_mounts: vec![],
+                space_approved_mounts: BTreeMap::new(),
+                approved_capabilities: vec![],
+                manifest: Some(parsed_manifest),
+            },
+        )
+        .await
+        .unwrap();
+
+        pm.sync_personal_state().await.unwrap();
+
+        // Sidebar/open-with associations are immediately available while /local/apps/pkg stays unmaterialized.
+        let installed = pm.list_installed_packages(space).await.unwrap();
+        assert!(installed.iter().any(|p| p.app_id == "u.test.bookmarked"));
+        let open_res = pm
+            .resolve_open(files.pid, "/space/note.md", "edit", false)
+            .await
+            .unwrap();
+        assert!(
+            open_res
+                .candidates
+                .iter()
+                .any(|c| c.app_id == "u.test.bookmarked")
+        );
+        let pkg_index_local = VfsPath::parse(&format!(
+            "/apps/pkg/{space_hex}/u.test.bookmarked/index.html"
+        ))
+        .unwrap();
+        assert_eq!(
+            pm.local_fs.stat(&pkg_index_local).await.err(),
+            Some(VfsError::NotFound),
+            "reconcile_personal_packages must not eagerly materialize /local/apps/pkg"
+        );
+
+        // Tampered source before first launch fails closed on BLAKE3 hash pin mismatch.
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.bookmarked/index.html").unwrap(),
+                b"<h1>TAMPERED</h1>",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pm.spawn_app(desk.pid, "u.test.bookmarked").await.err(),
+            Some(VfsError::PermissionDenied)
+        );
+        assert_eq!(
+            pm.local_fs.stat(&pkg_index_local).await.err(),
+            Some(VfsError::NotFound)
+        );
+
+        // Restoring authentic source allows lazy materialization on first spawn.
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.bookmarked/index.html").unwrap(),
+                b"<h1>Bookmark V1</h1>",
+            )
+            .await
+            .unwrap();
+        let launched = pm.spawn_app(desk.pid, "u.test.bookmarked").await.unwrap();
+        assert_eq!(launched.entry_html, "<h1>Bookmark V1</h1>");
+        assert!(pm.local_fs.stat(&pkg_index_local).await.is_ok());
 
         rt.shutdown().await;
     }

@@ -49,6 +49,7 @@ app.*.map.json
 
 # Generated WASM bridge output
 /web/pkg/
+/web/sys-apps/
 
 # Generated platform icons (built from assets/brand/logo.svg)
 /android/app/src/main/res/mipmap-*/ic_launcher.png

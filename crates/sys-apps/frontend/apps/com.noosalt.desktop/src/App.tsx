@@ -82,6 +82,9 @@ export function App() {
   let panesHostEl: HTMLDivElement | undefined;
   let spawning = false;
   let autoBootDone = false;
+  let catalogRefreshInFlight = false;
+  let catalogRefreshPending = false;
+  let lastCatalogSpaceHex: string | null = null;
 
   function syncActivePane(pid: number | null) {
     setActivePid(pid);
@@ -343,13 +346,9 @@ export function App() {
     }
   }
 
-  async function refreshPackages() {
-    const [list, cat] = await Promise.all([
-      noosalt.pkg.listInstalled(),
-      noosalt.pkg.listCatalog().catch(() => [] as PackageSummary[]),
-    ]);
+  async function refreshInstalled() {
+    const list = await noosalt.pkg.listInstalled();
     setInstalled(list || []);
-    setCatalog(cat || []);
     await syncLiveProcesses();
     if (!autoBootDone) {
       autoBootDone = true;
@@ -360,6 +359,32 @@ export function App() {
         }
       }
     }
+  }
+
+  async function refreshCatalog() {
+    if (catalogRefreshInFlight) {
+      catalogRefreshPending = true;
+      return;
+    }
+    catalogRefreshInFlight = true;
+    try {
+      do {
+        catalogRefreshPending = false;
+        const targetSpace = noosalt.env().spaceHex || "";
+        const cat = await noosalt.pkg
+          .listCatalog()
+          .catch(() => [] as PackageSummary[]);
+        setCatalog(cat || []);
+        lastCatalogSpaceHex = targetSpace;
+      } while (catalogRefreshPending);
+    } finally {
+      catalogRefreshInFlight = false;
+    }
+  }
+
+  async function refreshPackages() {
+    await refreshInstalled();
+    void refreshCatalog();
   }
 
   async function grantDirectory() {
@@ -434,7 +459,11 @@ export function App() {
       refreshPackages().catch(() => {});
     });
     const offSpace = noosalt.onSpaceChange(() => {
-      refreshPackages().catch(() => {});
+      refreshInstalled().catch(() => {});
+      const curSpace = noosalt.env().spaceHex || "";
+      if (curSpace !== lastCatalogSpaceHex) {
+        refreshCatalog().catch(() => {});
+      }
     });
     const offWm = noosalt.wm.onWindowEvent((ev) => {
       handleWmEvent(ev);

@@ -5,7 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = []
+web-lazy-sys-apps = ["sys-apps/web-lazy-assets"]
+
 [dependencies]
+blake3.workspace = true
 crdt-doc.workspace = true
 hex.workspace = true
 iroh.workspace = true
@@ -37,6 +42,8 @@ space-shell.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "net", "io-util"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+js-sys.workspace = true
+wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 
 [dev-dependencies]

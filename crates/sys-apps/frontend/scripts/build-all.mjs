@@ -41,7 +41,7 @@ async function buildSdk() {
       outDir: sdkOutDir,
       emptyOutDir: false,
       sourcemap: false,
-      minify: false,
+      minify: true,
       lib: {
         entry: path.join(frontendRoot, "packages/sdk/src/runtime.ts"),
         name: "NoosaltSdk",
@@ -58,7 +58,7 @@ async function buildSdk() {
       outDir: sdkOutDir,
       emptyOutDir: false,
       sourcemap: false,
-      minify: false,
+      minify: true,
       lib: {
         entry: path.join(frontendRoot, "packages/sdk/src/loader.ts"),
         name: "NoosaltBundleLoader",

@@ -1040,20 +1040,20 @@ where
             let mut meta_iter = batch_meta.into_iter();
             let mut out = Vec::with_capacity(children.len());
             for child in children {
-                let size = if child.kind == VfsNodeKind::Directory {
-                    0
+                let (size, file_version_hex) = if child.kind == VfsNodeKind::Directory {
+                    (0, None)
                 } else {
-                    meta_iter
-                        .next()
-                        .and_then(|(_, meta)| meta)
-                        .map(|(size, _)| size)
-                        .unwrap_or(0)
+                    match meta_iter.next().and_then(|(_, meta)| meta) {
+                        Some((size, version_id)) => (size, Some(version_hex(version_id))),
+                        None => (0, None),
+                    }
                 };
                 out.push(VfsDirEntry {
                     name: child.virtual_name,
                     kind: child.kind,
                     size,
                     readonly: false,
+                    version_hex: file_version_hex,
                     resource_hex: Some(hex::encode(child.target.resource.as_bytes())),
                     entry_hex: Some(hex::encode(child.entry_id.as_bytes())),
                     write_policy: child.write_policy.map(to_vfs_write_policy),

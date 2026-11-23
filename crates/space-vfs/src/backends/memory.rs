@@ -196,6 +196,7 @@ impl VfsBackend for MemoryBackend {
                         kind: Self::node_kind(candidate, child),
                         size,
                         readonly: false,
+                        version_hex: None,
                         resource_hex: None,
                         entry_hex: None,
                         write_policy: Some(child.write_policy()),

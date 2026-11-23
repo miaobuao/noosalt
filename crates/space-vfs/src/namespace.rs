@@ -237,6 +237,7 @@ impl Namespace {
                 kind: VfsNodeKind::Directory,
                 size: 0,
                 readonly: !writable,
+                version_hex: None,
                 resource_hex: None,
                 entry_hex: None,
                 write_policy: None,

@@ -609,6 +609,13 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
   });
   try {
     const page = await ctx.newPage();
+    const sysAppRequests = [];
+    page.on("request", (req) => {
+      const url = req.url();
+      if (url.includes("/sys-apps/")) {
+        sysAppRequests.push(url);
+      }
+    });
     await bootApp(page, `${baseUrl}/?profile=pw-desktop`);
     await createIdentity(page);
 
@@ -663,6 +670,17 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .locator("#spaceSidebar [data-app-launch] svg")
       .evaluateAll((svgs) => svgs.length === 6);
     assert(channelGlyphsOk, "Expected all 6 built-in Space sidebar channels to render crisp SVG glyphs");
+    for (const lazyApp of [
+      "com.noosalt.terminal",
+      "com.noosalt.members",
+      "com.noosalt.markdown",
+      "com.noosalt.text-editor",
+    ]) {
+      assert(
+        !sysAppRequests.some((u) => u.includes(`/sys-apps/apps/${lazyApp}/`)),
+        `${lazyApp} assets must not be fetched eagerly on boot, saw: ${JSON.stringify(sysAppRequests)}`,
+      );
+    }
 
     // 2b. Launch self-hosted Members app -> verify sandbox & Trusted Host invite flow with secret isolation.
     await desktopFrame.locator('[data-app-launch="com.noosalt.members"]').click();
@@ -1107,6 +1125,21 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).waitFor({ timeout: 10000 });
+
+    // Launch Terminal lazily -> fetches /sys-apps/apps/com.noosalt.terminal/... only on first spawn.
+    assert(
+      !sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.terminal/")),
+      `Terminal assets must stay unfetched until opened, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
+    await desktopFrame.locator('[data-app-launch="com.noosalt.terminal"]').click();
+    const termFrame = desktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.terminal"]')
+      .first();
+    await termFrame.locator("#terminalStage").waitFor({ state: "visible", timeout: 20000 });
+    assert(
+      sysAppRequests.some((u) => u.includes("/sys-apps/apps/com.noosalt.terminal/assets/main.js")),
+      `Expected Terminal main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
+    );
 
     // Resize to mobile (390x844) -> compact shell + single-pane + M3 bottom nav + slide-over Space drawer + Quick Switcher.
     await page.setViewportSize({ width: 390, height: 844 });

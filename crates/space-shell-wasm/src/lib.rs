@@ -242,6 +242,7 @@ mod wasm {
                         kind: parse_node_kind(&kind_raw)?,
                         size,
                         readonly,
+                        version_hex: read_optional_string(&item, "version_hex", "versionHex"),
                         resource_hex: read_optional_string(&item, "resource_hex", "resourceHex"),
                         entry_hex: read_optional_string(&item, "entry_hex", "entryHex"),
                         write_policy: parse_write_policy(&item),

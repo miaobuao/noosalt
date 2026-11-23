@@ -836,10 +836,12 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 name = "client-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "crdt-doc",
  "hex",
  "identity-root",
  "iroh",
+ "js-sys",
  "local-repository",
  "n0-future",
  "peer-runtime",
@@ -859,6 +861,7 @@ dependencies = [
  "sys-apps",
  "tokio",
  "unicode-normalization",
+ "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",
  "zeroize",
@@ -5254,6 +5257,9 @@ dependencies = [
 [[package]]
 name = "sys-apps"
 version = "0.1.0"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "system-configuration"
