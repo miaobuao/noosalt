@@ -54,6 +54,14 @@ export function formatRoleLabel(
   return dict.roles[role] || role;
 }
 
+export function filterSpaceInstalledPackages(
+  installed: PackageSummary[],
+  isPersonalSpace: boolean,
+): PackageSummary[] {
+  if (!isPersonalSpace) return installed;
+  return installed.filter((app) => app.appId !== PKG_MEMBERS);
+}
+
 export function splitWorkspacePackages(
   installed: PackageSummary[],
   currentSpaceHex: string,

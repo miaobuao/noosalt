@@ -24,7 +24,11 @@ import { MobileNavBar } from "./components/MobileNavBar";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SpaceSidebar } from "./components/SpaceSidebar";
 import { WorkspacePane } from "./components/WorkspacePane";
-import { displayAppName, splitWorkspacePackages } from "./components/appHelpers";
+import {
+  displayAppName,
+  filterSpaceInstalledPackages,
+  splitWorkspacePackages,
+} from "./components/appHelpers";
 import { getDesktopDict } from "./locales";
 import {
   NoosaltAppElement,
@@ -327,8 +331,12 @@ export function App() {
     }
   }
 
+  const visibleInstalled = createMemo(() =>
+    filterSpaceInstalledPackages(installed(), Boolean(env().isPersonalSpace)),
+  );
+
   async function launchByAppId(appId: string) {
-    const app = installed().find((a) => a.appId === appId);
+    const app = visibleInstalled().find((a) => a.appId === appId);
     if (app) {
       closeAllOverlays();
       await spawnPane(app, false);
@@ -483,7 +491,7 @@ export function App() {
   const hasVisiblePanes = () => visiblePanes().length > 0;
   const welcomeShortcuts = createMemo(() => {
     const { workspaceBuiltins, spaceApps } = splitWorkspacePackages(
-      installed(),
+      visibleInstalled(),
       env().spaceHex || "",
     );
     return [...workspaceBuiltins, ...spaceApps];
@@ -494,7 +502,7 @@ export function App() {
       <div class="ws-body">
         <SpaceSidebar
           env={env()}
-          installed={installed()}
+          installed={visibleInstalled()}
           recommendedApps={recommendedApps()}
           recommendDismissed={
             recommendDismissedSpace() === (env().spaceHex || "__default")
@@ -665,7 +673,7 @@ export function App() {
 
       <Show when={isNarrow()}>
         <MobileNavBar
-          installed={installed()}
+          installed={visibleInstalled()}
           activePane={activePane()}
           openCount={panes().length}
           recommendedCount={recommendedApps().length}
@@ -689,7 +697,7 @@ export function App() {
       <QuickSwitcher
         open={quickSwitcherOpen()}
         currentSpaceHex={env().spaceHex || ""}
-        installed={installed()}
+        installed={visibleInstalled()}
         recommendedApps={recommendedApps()}
         panes={panes()}
         activePid={activePid()}

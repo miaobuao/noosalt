@@ -67,6 +67,8 @@ export function App() {
     createSignal<VfsWritePolicy>("domain_editors");
   const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
 
+  const isPersonalSpace = createMemo(() => Boolean(meta().env?.isPersonalSpace));
+
   const canChooseManagersOnly = createMemo(() => {
     const role = meta().env?.spaceRole;
     return role === "Owner" || role === "Manager";
@@ -208,11 +210,11 @@ export function App() {
   async function promptNewFolder() {
     const cur = cwdPolicy();
     const initialPolicy: VfsWritePolicy =
-      cur === "managers_only" && !canChooseManagersOnly()
+      isPersonalSpace() || (cur === "managers_only" && !canChooseManagersOnly())
         ? "domain_editors"
         : cur;
     setNewFolderPolicy(initialPolicy);
-    setShowFolderPolicy(true);
+    setShowFolderPolicy(!isPersonalSpace());
     let res: string | boolean | null = null;
     try {
       res = await showModal({

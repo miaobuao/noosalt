@@ -1002,14 +1002,22 @@ class SpaceAvatar extends StatelessWidget {
   final String spaceHex;
   final String name;
   final String? iconDataUrl;
+  final bool isPersonal;
   final double size;
   final double? radius;
+
+  static const List<Color> _personalPalette = [
+    Color(0xFF6378F6),
+    Color(0xFF3E52D9),
+    Color(0xFF2836A6),
+  ];
 
   const SpaceAvatar({
     super.key,
     required this.spaceHex,
     required this.name,
     this.iconDataUrl,
+    this.isPersonal = false,
     this.size = 40,
     this.radius,
   });
@@ -1064,8 +1072,10 @@ class SpaceAvatar extends StatelessWidget {
     }
 
     final hash = _fnv1aHash(spaceHex);
-    final palette = _spaceJewelPalettes[hash % _spaceJewelPalettes.length];
-    final motifVariant = (hash >> 4) % 4;
+    final palette = isPersonal
+        ? _personalPalette
+        : _spaceJewelPalettes[hash % _spaceJewelPalettes.length];
+    final motifVariant = isPersonal ? 0 : (hash >> 4) % 4;
 
     return ExcludeSemantics(
       child: Container(
@@ -1108,9 +1118,10 @@ class SpaceAvatar extends StatelessWidget {
                   ),
                 ),
               ),
-              CustomPaint(
-                painter: _SpaceEmblemMotifPainter(variant: motifVariant),
-              ),
+              if (!isPersonal)
+                CustomPaint(
+                  painter: _SpaceEmblemMotifPainter(variant: motifVariant),
+                ),
               DecoratedBox(
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(effectiveRadius),
@@ -1121,23 +1132,36 @@ class SpaceAvatar extends StatelessWidget {
                 ),
               ),
               Center(
-                child: Text(
-                  spaceMonogram(name),
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: size * 0.44,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: -0.3,
-                    height: 1,
-                    shadows: [
-                      Shadow(
-                        color: Colors.black.withValues(alpha: 0.18),
-                        blurRadius: 4,
-                        offset: const Offset(0, 1),
+                child: isPersonal
+                    ? Icon(
+                        Icons.home_rounded,
+                        size: size * 0.54,
+                        color: Colors.white,
+                        shadows: [
+                          Shadow(
+                            color: Colors.black.withValues(alpha: 0.20),
+                            blurRadius: 4,
+                            offset: const Offset(0, 1),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        spaceMonogram(name),
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: size * 0.44,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: -0.3,
+                          height: 1,
+                          shadows: [
+                            Shadow(
+                              color: Colors.black.withValues(alpha: 0.18),
+                              blurRadius: 4,
+                              offset: const Offset(0, 1),
+                            ),
+                          ],
+                        ),
                       ),
-                    ],
-                  ),
-                ),
               ),
             ],
           ),

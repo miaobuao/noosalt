@@ -443,6 +443,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                   spaceHex: ctrl.selectedSpace!.spaceHex,
                                   name: ctrl.selectedSpace!.name,
                                   iconDataUrl: ctrl.selectedSpace!.iconDataUrl,
+                                  isPersonal: ctrl.selectedSpace!.isPersonal,
                                   size: 26,
                                   radius: 8,
                                 ),
@@ -1429,6 +1430,7 @@ class _MobileSpaceCard extends StatelessWidget {
                       spaceHex: space.spaceHex,
                       name: space.name,
                       iconDataUrl: space.iconDataUrl,
+                      isPersonal: space.isPersonal,
                       size: 46,
                       radius: 15,
                     ),
@@ -1451,30 +1453,30 @@ class _MobileSpaceCard extends StatelessWidget {
                           const SizedBox(height: 6),
                           Row(
                             children: [
-                              if (space.isPersonal) ...[
+                              if (space.isPersonal)
                                 StatusPill(
                                   label: l10n.personalSpaceBadge,
                                   color: cs.tertiary,
+                                )
+                              else ...[
+                                StatusPill(
+                                  label: roleLabel,
+                                  color: cs.primary,
                                 ),
-                                const SizedBox(width: 6),
-                              ],
-                              StatusPill(
-                                label: roleLabel,
-                                color: cs.primary,
-                              ),
-                              const SizedBox(width: 8),
-                              Flexible(
-                                child: Text(
-                                  memberCountLabel,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: cs.onSurfaceVariant,
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w500,
+                                const SizedBox(width: 8),
+                                Flexible(
+                                  child: Text(
+                                    memberCountLabel,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: cs.onSurfaceVariant,
+                                      fontSize: 12.5,
+                                      fontWeight: FontWeight.w500,
+                                    ),
                                   ),
                                 ),
-                              ),
+                              ],
                             ],
                           ),
                         ],
@@ -1535,7 +1537,7 @@ class _SpaceRailItem extends StatelessWidget {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
     final tooltipLabel = space.isPersonal
-        ? '${space.name} (${l10n.personalSpaceBadge}) · $roleLabel'
+        ? '${space.name} · ${l10n.personalSpaceBadge}'
         : '${space.name} · $roleLabel';
     return Semantics(
       button: true,
@@ -1577,6 +1579,7 @@ class _SpaceRailItem extends StatelessWidget {
                           spaceHex: space.spaceHex,
                           name: space.name,
                           iconDataUrl: space.iconDataUrl,
+                          isPersonal: space.isPersonal,
                           size: 42,
                           radius: selected ? 13 : 21,
                         ),
@@ -1661,6 +1664,7 @@ class _SpaceNavItemState extends State<_SpaceNavItem> {
                         spaceHex: widget.space.spaceHex,
                         name: widget.space.name,
                         iconDataUrl: widget.space.iconDataUrl,
+                        isPersonal: widget.space.isPersonal,
                         size: 28,
                         radius: 9,
                       ),
@@ -1682,18 +1686,18 @@ class _SpaceNavItemState extends State<_SpaceNavItem> {
                         ),
                       ),
                       const SizedBox(width: 6),
-                      if (widget.space.isPersonal) ...[
+                      if (widget.space.isPersonal)
                         StatusPill(
                           label: l10n.personalSpaceBadge,
                           color: cs.tertiary,
+                        )
+                      else
+                        StatusPill(
+                          label: widget.roleLabel,
+                          color: widget.selected
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
                         ),
-                        const SizedBox(width: 4),
-                      ],
-                      StatusPill(
-                        label: widget.roleLabel,
-                        color:
-                            widget.selected ? cs.primary : cs.onSurfaceVariant,
-                      ),
                     ],
                   ),
                 ),
