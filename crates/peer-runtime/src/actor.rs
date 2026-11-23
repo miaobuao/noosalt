@@ -66,7 +66,10 @@ use crate::cursor::{EventLog, SyncCoordinatorState};
 use crate::entropy::OsEntropy;
 #[cfg(all(test, target_arch = "wasm32"))]
 use types::{
-    BoundedBodyCache, DEFAULT_MAX_FRAME_BYTES, DEFAULT_POLL_INTERVAL, MAX_CONCURRENT_HANDSHAKES,
+    BoundedBodyCache, DEFAULT_BACKOFF_BASE, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_INVITATION_ENTRYPOINT_TIMEOUT, DEFAULT_INVITATION_RETRY_BASE, DEFAULT_MAX_FRAME_BYTES,
+    DEFAULT_POLL_INTERVAL, DEFAULT_REALTIME_IDLE_TIMEOUT, MAX_ACTIVE_REALTIME_CONNS,
+    MAX_CONCURRENT_HANDSHAKES,
 };
 #[cfg(all(test, target_arch = "wasm32"))]
 use web_storage::watch_storage_failure;

@@ -505,3 +505,177 @@ async fn live_group_barrier_and_write_grant_sync_without_phase_rotation() {
     bob.shutdown().await;
     alice.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_read_pull_rejects_forged_fact_before_following_unverified_parents() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    use peer_transport::{TransportConnection, TransportProtocol};
+    use protocol_types::cipher::{CipherProfile, ObjectNonce};
+    use protocol_types::fact::{
+        EncryptedFactMetadataV1, FactCipherHeaderV1, FactContextV1, SignedFactEnvelopeV1,
+    };
+    use protocol_types::replication::PublicReadRequest;
+    use protocol_types::{CanonicalSet, DeviceRef, Ed25519Signature, FactId, ResourceKind};
+    use replica_kernel::replication::PublicReadResponse;
+
+    let mut entropy = OsEntropy::open().unwrap();
+    let pub_dir = ScratchDir::new("rogue-pub-origin");
+    let reader_dir = ScratchDir::new("rogue-pub-reader");
+
+    let (pub_subj, publisher, _) = spawn_node(&pub_dir).await;
+    let (_read_subj, reader, _) = spawn_node(&reader_dir).await;
+
+    let pub_space_id = SpaceId::from_bytes(rand_32(&mut entropy));
+    let pub_space = publisher
+        .create_space_with_visibility(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            pub_space_id,
+            EntryName::new("Public Target").unwrap(),
+            DomainVisibility::PublicRead,
+        )
+        .unwrap();
+    let pub_domain = pub_space.default_domain;
+    let pub_file = ResourceRef {
+        domain: pub_domain,
+        resource: ResourceId::from_bytes(rand_32(&mut entropy)),
+    };
+    publisher
+        .create_mounted_file(
+            FileImportId::from_bytes(rand_32(&mut entropy)),
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            pub_space.space.root_ref(),
+            EntryName::new("doc.txt").unwrap(),
+            pub_file,
+            b"authentic content",
+        )
+        .unwrap();
+
+    let (pub_head_ctrl, pub_user_head) = publisher
+        .with_host(|h, _| {
+            let k = h.host().session()?.kernel()?;
+            let head = k.authority(pub_domain)?.qualified_control()?;
+            let uhead = *k
+                .identity(pub_subj.user)?
+                .heads()
+                .as_slice()
+                .first()
+                .unwrap();
+            Ok((head, uhead))
+        })
+        .unwrap();
+
+    // Construct a 16-deep chain of FORGED facts (bogus signature & ciphertext)
+    // linked through unverified `header.context.parents`.
+    const CHAIN_LEN: usize = 16;
+    let mut forged_map: BTreeMap<FactId, SignedFactEnvelopeV1> = BTreeMap::new();
+    let mut next_parent: Option<FactId> = None;
+    let mut tip_id = None;
+    for i in (0..CHAIN_LEN).rev() {
+        let parents = match next_parent {
+            Some(p) => CanonicalSet::new(vec![p]),
+            None => CanonicalSet::new(Vec::new()),
+        };
+        let env = SignedFactEnvelopeV1 {
+            encrypted: EncryptedFactMetadataV1 {
+                header: FactCipherHeaderV1 {
+                    context: FactContextV1 {
+                        domain: pub_domain,
+                        resource: pub_file.resource,
+                        profile: PROTO_PROFILE,
+                        author: DeviceRef {
+                            subject: pub_subj,
+                            control: pub_user_head,
+                        },
+                        policy: pub_head_ctrl,
+                        parents,
+                        kind: ResourceKind::File,
+                    },
+                    cipher_profile: CipherProfile::Blake3Ed25519XChaCha20Poly1305,
+                    plaintext_length: 16,
+                    nonce: ObjectNonce::from_bytes([u8::try_from(i).unwrap(); 24]),
+                },
+                ciphertext: vec![0xaa; 32],
+            },
+            signature: Ed25519Signature::from_bytes([0x55; 64]),
+        };
+        let id = env.id();
+        forged_map.insert(id, env);
+        next_parent = Some(id);
+        if i == 0 {
+            tip_id = Some(id);
+        }
+    }
+    let forged_tip = tip_id.unwrap();
+
+    let (rogue_ep, _) = bind_loopback().await;
+    let rogue_addr = rogue_ep.addr();
+    let mut anchor = publisher.public_read_anchor(pub_domain).unwrap();
+    anchor.publisher = rogue_ep.id();
+
+    let forged_fetches = Arc::new(AtomicUsize::new(0));
+    let forged_fetches_srv = Arc::clone(&forged_fetches);
+    let publisher_addr = publisher.endpoint_addr();
+
+    let srv_task = tokio::spawn(async move {
+        let Some(incoming) = rogue_ep.accept_incoming().await else {
+            return;
+        };
+        let Ok(net) = incoming.finish_net().await else {
+            return;
+        };
+        let Ok((transport, watcher)) = TransportConnection::from_net(net) else {
+            return;
+        };
+        let _watch = tokio::spawn(watcher);
+        if transport.protocol() != TransportProtocol::PublicRead {
+            return;
+        }
+        let Ok(mut server) = transport.accept_public_read() else {
+            return;
+        };
+        let (upstream_transport, upstream_watcher) =
+            rogue_ep.connect_public_read(publisher_addr).await.unwrap();
+        let _up_watch = tokio::spawn(upstream_watcher);
+        let mut upstream = upstream_transport
+            .into_public_read_client(16 * 1024 * 1024)
+            .unwrap();
+
+        while let Ok(Some(req)) = server.receive().await {
+            let resp = match &req {
+                PublicReadRequest::ResourceInventory { target, .. } if *target == pub_file => {
+                    PublicReadResponse::ResourceInventory(CanonicalSet::new(vec![forged_tip]))
+                }
+                PublicReadRequest::ResourceFact { target, fact } if *target == pub_file => {
+                    forged_fetches_srv.fetch_add(1, AtomicOrdering::SeqCst);
+                    if let Some(env) = forged_map.get(fact) {
+                        PublicReadResponse::ResourceFact(Box::new(env.clone()))
+                    } else {
+                        PublicReadResponse::Unavailable
+                    }
+                }
+                _ => upstream.exchange(&req).await.unwrap(),
+            };
+            if server.respond(&resp).await.is_err() {
+                break;
+            }
+        }
+        let _ = upstream.finish();
+        server.close();
+    });
+
+    let pull_res = reader.pull_public_read_domain(rogue_addr, anchor).await;
+    assert!(pull_res.is_err(), "forged public-read chain must fail");
+    let _ = tokio::time::timeout(Duration::from_secs(3), srv_task).await;
+
+    let fetched = forged_fetches.load(AtomicOrdering::SeqCst);
+    assert_eq!(
+        fetched, 1,
+        "reader followed unverified context.parents on forged facts: fetched {fetched} forged facts instead of rejecting on the 1st"
+    );
+
+    reader.shutdown().await;
+    publisher.shutdown().await;
+}

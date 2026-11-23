@@ -603,6 +603,12 @@ async fn pull_public_read_inner<
             {
                 return Err(RuntimeError::Transport(TransportError::UnexpectedReply));
             }
+            inner
+                .with_committed_state(|state| {
+                    state.session()?.verify_public_read_fact(&fact)?;
+                    Ok(())
+                })
+                .await?;
             for &parent in context.parents.as_slice() {
                 if !seen.contains(&parent) {
                     pending.push(parent);

@@ -23,8 +23,8 @@ use super::RuntimeHandle;
 use super::incoming::run_accept_loop;
 use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
 use super::types::{
-    BodySyncPolicy, BoundedBodyCache, DomainAreaSubscription, GcPolicy, MAX_CONCURRENT_HANDSHAKES,
-    RuntimeConfig, RuntimeError, SyncPolicy,
+    BodySyncPolicy, BoundedBodyCache, DomainAreaSubscription, GcPolicy, MAX_ACTIVE_REALTIME_CONNS,
+    MAX_CONCURRENT_HANDSHAKES, RuntimeConfig, RuntimeError, SyncPolicy,
 };
 #[cfg(target_arch = "wasm32")]
 use super::web_storage::watch_storage_failure;
@@ -90,6 +90,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 protocol_profile: config.protocol_profile,
                 max_frame_bytes: config.max_frame_bytes,
                 poll_interval: config.poll_interval,
+                connect_timeout: config.connect_timeout,
+                invitation_entrypoint_timeout: config.invitation_entrypoint_timeout,
+                invitation_retry_base: config.invitation_retry_base,
+                backoff_base: config.backoff_base,
+                realtime_idle_timeout: config.realtime_idle_timeout,
                 storage_namespace: config.storage_namespace,
                 #[cfg(target_arch = "wasm32")]
                 storage_generation,
@@ -103,6 +108,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             work_notify: Notify::new(),
             shutdown_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            realtime_incoming_permits: Arc::new(Semaphore::new(MAX_ACTIVE_REALTIME_CONNS)),
+            realtime_incoming_cancels: tokio::sync::Mutex::new(BTreeMap::new()),
             peer_conns: tokio::sync::Mutex::new(BTreeMap::new()),
             realtime_conns: tokio::sync::Mutex::new(BTreeMap::new()),
             enrollee_conn: tokio::sync::Mutex::new(None),
@@ -480,6 +487,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let finish = self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
+            state.domain_sync_index_cache.clear();
             let RuntimeState {
                 host,
                 entropy,
@@ -525,6 +533,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let local_ep = self.endpoint_id();
         let out = self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
+            state.domain_sync_index_cache.clear();
             let RuntimeState {
                 host,
                 entropy,
@@ -567,6 +576,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     pub fn lock(&self) -> Result<HostLockState, RuntimeError> {
         let (out, new_epoch) = self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
+            state.domain_sync_index_cache.clear();
             let RuntimeState {
                 host,
                 entropy,

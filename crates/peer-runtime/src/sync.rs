@@ -29,11 +29,7 @@ pub(crate) use onboarding::{poll_enrollee_once, try_claim_invitation_entrypoints
 
 const MAX_CONCURRENT_PEER_SYNCS: usize = 8;
 const PENDING_INVITATION_IDLE_CAP: Duration = Duration::from_secs(2);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-const INVITATION_MULTI_ENTRYPOINT_TIMEOUT: Duration = Duration::from_secs(5);
-const INVITATION_RETRY_BASE: Duration = Duration::from_secs(2);
 const INVITATION_RETRY_MAX: Duration = Duration::from_secs(15);
-const BACKOFF_BASE: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -58,13 +54,14 @@ pub struct DomainSyncProgress {
     pub bytes_total: u64,
 }
 
-fn next_invitation_retry_delay(failures: u32) -> Duration {
+fn next_invitation_retry_delay(base: Duration, failures: u32) -> Duration {
+    let cap = INVITATION_RETRY_MAX.max(base);
     let shift = failures.saturating_sub(1).min(4);
     1_u32
         .checked_shl(shift)
-        .and_then(|mult| INVITATION_RETRY_BASE.checked_mul(mult))
-        .unwrap_or(INVITATION_RETRY_MAX)
-        .min(INVITATION_RETRY_MAX)
+        .and_then(|mult| base.checked_mul(mult))
+        .unwrap_or(cap)
+        .min(cap)
 }
 
 pub(crate) fn parse_transport_addr(raw: &str) -> Option<TransportAddr> {
@@ -77,13 +74,14 @@ pub(crate) fn parse_transport_addr(raw: &str) -> Option<TransportAddr> {
     }
 }
 
-fn next_backoff_delay(failures: u32) -> Duration {
+fn next_backoff_delay(base: Duration, failures: u32) -> Duration {
+    let cap = BACKOFF_MAX.max(base);
     let shift = failures.saturating_sub(1).min(6);
     1_u32
         .checked_shl(shift)
-        .and_then(|mult| BACKOFF_BASE.checked_mul(mult))
-        .unwrap_or(BACKOFF_MAX)
-        .min(BACKOFF_MAX)
+        .and_then(|mult| base.checked_mul(mult))
+        .unwrap_or(cap)
+        .min(cap)
 }
 
 fn next_idle_delay(poll_interval: Duration, streak: u32) -> Duration {
@@ -261,8 +259,11 @@ pub(crate) async fn run_sync_loop<
                             .map(|(n, _)| n)
                             .unwrap_or(0)
                             .saturating_add(1);
-                        enrollee_backoff =
-                            Some((failures, Instant::now() + next_backoff_delay(failures)));
+                        let base = inner.backoff_base();
+                        enrollee_backoff = Some((
+                            failures,
+                            Instant::now() + next_backoff_delay(base, failures),
+                        ));
                     }
                 }
             }
@@ -323,7 +324,8 @@ pub(crate) async fn run_sync_loop<
                         .map(|(n, _)| *n)
                         .unwrap_or(0)
                         .saturating_add(1);
-                    let delay = next_invitation_retry_delay(failures);
+                    let delay =
+                        next_invitation_retry_delay(inner.invitation_retry_base(), failures);
                     inv_backoff.insert(inv_id, (failures, Instant::now() + delay));
                 }
                 Ok(_) => {
@@ -336,7 +338,8 @@ pub(crate) async fn run_sync_loop<
                         .map(|(n, _)| *n)
                         .unwrap_or(0)
                         .saturating_add(1);
-                    let delay = next_invitation_retry_delay(failures);
+                    let delay =
+                        next_invitation_retry_delay(inner.invitation_retry_base(), failures);
                     inv_backoff.insert(inv_id, (failures, Instant::now() + delay));
                 }
             }
@@ -424,7 +427,7 @@ pub(crate) async fn run_sync_loop<
                                     .map(|(n, _)| *n)
                                     .unwrap_or(0)
                                     .saturating_add(1);
-                                let delay = next_backoff_delay(failures);
+                                let delay = next_backoff_delay(state.backoff_base, failures);
                                 state
                                     .peer_backoff
                                     .insert(peer_ep, (failures, Instant::now() + delay));

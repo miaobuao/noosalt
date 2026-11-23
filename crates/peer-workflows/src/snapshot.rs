@@ -240,9 +240,10 @@ impl WireValue for KernelReplayEntry {
     }
 }
 
-/// Encrypted compacted session state at `sequence`. Replaying `kernel_replay`
-/// still performs full cryptographic `Kernel` verification on cold start while
-/// eliminating ephemeral journal entries up to `sequence`.
+/// Encrypted compacted session state at `sequence`. Control transitions in
+/// `kernel_replay` still undergo full signature verification on cold start,
+/// while already-compacted resource facts rely on `K_store` AEAD authenticity,
+/// `PhaseSecret` AEAD decryption, and kernel admission/history validation.
 pub(crate) struct SessionSnapshotV1 {
     pub sequence: u64,
     pub tail: ObjectId,

@@ -192,6 +192,20 @@ pub enum DomainSyncRangeResolution {
     },
 }
 
+impl DomainSyncRangeResolution {
+    /// Hard protocol bound on sub-range fanout in a single `Split` response so a
+    /// Byzantine peer cannot amplify one range request into unbounded claims.
+    pub const MAX_SPLIT_CLAIMS: usize = 64;
+
+    pub fn bounds(&self) -> (Option<DomainSyncKey>, Option<DomainSyncKey>) {
+        match self {
+            Self::Match { start, end }
+            | Self::Items { start, end, .. }
+            | Self::Split { start, end, .. } => (*start, *end),
+        }
+    }
+}
+
 impl WireValue for DomainSyncRangeResolution {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
@@ -254,7 +268,8 @@ impl WireValue for DomainSyncRangeResolution {
                 Ok(Self::Items { start, end, items })
             }
             (2, 5) => {
-                let (len, mut claims) = decoder.bounded_vec::<DomainSyncRangeClaim>()?;
+                let (len, mut claims) =
+                    decoder.bounded_vec_max::<DomainSyncRangeClaim>(Self::MAX_SPLIT_CLAIMS)?;
                 if len < 2 {
                     return Err(DecodeError::InvalidValue);
                 }
@@ -581,6 +596,10 @@ impl DomainSyncIndex {
     pub const SMALL_RANGE_THRESHOLD: usize = 64;
     pub const SPLIT_FANOUT: usize = 16;
     pub const MAX_COLD_ITEMS: usize = 1024;
+    /// Maximum recursive split depth tolerated from a remote peer during RBSR.
+    /// With 16-way honest splits, depth 32 spans up to 16^32 = 2^128 keys while
+    /// bounding DFS client memory to O(MAX_RECONCILE_DEPTH * MAX_SPLIT_CLAIMS).
+    pub const MAX_RECONCILE_DEPTH: u8 = 32;
 
     pub fn new(domain: AccessDomainId, mut items: Vec<DomainSyncItem>) -> Self {
         items.sort_unstable_by_key(|item| item.key);
@@ -761,35 +780,99 @@ impl DomainSyncIndex {
         }
     }
 
-    /// Compare received peer resolutions against this local index, recording any
-    /// items missing locally and next-round claims where sub-ranges still differ.
+    /// Strictly validate and apply a single peer range resolution against the
+    /// exact requested claim bounds. Rejects mismatched bounds, out-of-range or
+    /// non-canonical item lists, oversized or non-partitioning splits, and
+    /// non-shrinking splits from Byzantine peers.
+    pub fn apply_resolution_for(
+        &self,
+        requested: &DomainSyncRangeClaim,
+        resolution: &DomainSyncRangeResolution,
+        next_claims: &mut Vec<DomainSyncRangeClaim>,
+        missing: &mut Vec<DomainSyncItem>,
+        seen_missing: &mut BTreeSet<DomainSyncKey>,
+    ) -> Result<(), DecodeError> {
+        let (res_start, res_end) = resolution.bounds();
+        if res_start != requested.start || res_end != requested.end {
+            return Err(DecodeError::InvalidValue);
+        }
+        match resolution {
+            DomainSyncRangeResolution::Match { .. } => Ok(()),
+            DomainSyncRangeResolution::Items {
+                start, end, items, ..
+            } => {
+                let mut prev_key: Option<DomainSyncKey> = None;
+                for item in items {
+                    if !start.is_none_or(|s| item.key >= s) || !end.is_none_or(|e| item.key < e) {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    if prev_key.is_some_and(|prev| prev >= item.key) {
+                        return Err(DecodeError::NonCanonical);
+                    }
+                    prev_key = Some(item.key);
+                    if !self.contains(item.key) && seen_missing.insert(item.key) {
+                        missing.push(*item);
+                    }
+                }
+                Ok(())
+            }
+            DomainSyncRangeResolution::Split {
+                start, end, claims, ..
+            } => {
+                if claims.len() < 2 || claims.len() > DomainSyncRangeResolution::MAX_SPLIT_CLAIMS {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut prev_end: Option<DomainSyncKey> = None;
+                for (idx, sub) in claims.iter().enumerate() {
+                    validate_bounds(sub.start, sub.end)?;
+                    if sub.count == 0 && sub.fingerprint != DomainSyncFingerprint::ZERO {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    if idx == 0 {
+                        if sub.start != *start {
+                            return Err(DecodeError::InvalidValue);
+                        }
+                    } else if prev_end.is_none() || prev_end != sub.start {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    // Every child sub-range in a split of >= 2 contiguous non-empty
+                    // intervals must be strictly narrower than its parent.
+                    if sub.start == *start && sub.end == *end {
+                        return Err(DecodeError::InvalidValue);
+                    }
+                    prev_end = sub.end;
+                }
+                if claims.last().is_some_and(|last| last.end != *end) {
+                    return Err(DecodeError::InvalidValue);
+                }
+                for sub in claims {
+                    let local = self.range_claim(sub.start, sub.end);
+                    if local != *sub {
+                        next_claims.push(local);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Compare received peer resolutions 1:1 against the requested claims,
+    /// recording missing local items and strictly narrower follow-up claims.
     pub fn apply_resolutions(
         &self,
+        requested: &[DomainSyncRangeClaim],
         resolutions: &[DomainSyncRangeResolution],
         next_claims: &mut Vec<DomainSyncRangeClaim>,
         missing: &mut Vec<DomainSyncItem>,
         seen_missing: &mut BTreeSet<DomainSyncKey>,
-    ) {
-        for resolution in resolutions {
-            match resolution {
-                DomainSyncRangeResolution::Match { .. } => {}
-                DomainSyncRangeResolution::Items { items, .. } => {
-                    for item in items {
-                        if !self.contains(item.key) && seen_missing.insert(item.key) {
-                            missing.push(*item);
-                        }
-                    }
-                }
-                DomainSyncRangeResolution::Split { claims, .. } => {
-                    for sub in claims {
-                        let local = self.range_claim(sub.start, sub.end);
-                        if local != *sub {
-                            next_claims.push(local);
-                        }
-                    }
-                }
-            }
+    ) -> Result<(), DecodeError> {
+        if requested.len() != resolutions.len() {
+            return Err(DecodeError::InvalidValue);
         }
+        for (req, res) in requested.iter().zip(resolutions.iter()) {
+            self.apply_resolution_for(req, res, next_claims, missing, seen_missing)?;
+        }
+        Ok(())
     }
 }
 
@@ -852,7 +935,9 @@ mod tests {
                 resolutions.extend(decoded_res);
             }
             let mut next = Vec::new();
-            local.apply_resolutions(&resolutions, &mut next, &mut missing, &mut seen);
+            local
+                .apply_resolutions(&claims, &resolutions, &mut next, &mut missing, &mut seen)
+                .unwrap();
             claims = next;
         }
         missing.sort_unstable_by_key(|it| it.key);
@@ -940,5 +1025,121 @@ mod tests {
         let (diff, rounds) = run_rbsr(&clustered_local, &large_remote);
         assert_eq!(diff, large_remote_items[80..].to_vec());
         assert!(rounds <= 4, "expected <= 4 rounds, took {rounds}");
+    }
+
+    #[test]
+    fn rbsr_rejects_byzantine_split_amplification_bound_mismatch_and_out_of_range_items() {
+        let domain = AccessDomainId::from_bytes([9; 32]);
+        let local = DomainSyncIndex::new(domain, mk_items(&[(1, 10, ResourceKind::File)]));
+        let req = local.range_claim(None, None);
+
+        // 1. Over-fanout Split (> MAX_SPLIT_CLAIMS) is rejected at both wire decode and apply.
+        let oversized_len = DomainSyncRangeResolution::MAX_SPLIT_CLAIMS + 1;
+        let mut oversized_claims = Vec::with_capacity(oversized_len);
+        for i in 0..oversized_len {
+            let start = if i == 0 {
+                None
+            } else {
+                Some(mk_key(1, u16::try_from(i).unwrap()))
+            };
+            let end = if i + 1 == oversized_len {
+                None
+            } else {
+                Some(mk_key(1, u16::try_from(i + 1).unwrap()))
+            };
+            oversized_claims.push(DomainSyncRangeClaim {
+                start,
+                end,
+                count: 1,
+                fingerprint: DomainSyncFingerprint([0xaa; 32]),
+            });
+        }
+        let oversized = DomainSyncRangeResolution::Split {
+            start: None,
+            end: None,
+            claims: oversized_claims,
+        };
+        let wire = oversized.to_canonical_bytes();
+        assert_eq!(
+            DomainSyncRangeResolution::from_canonical_bytes(&wire),
+            Err(DecodeError::InvalidValue)
+        );
+        let mut next = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen = BTreeSet::new();
+        assert_eq!(
+            local.apply_resolution_for(&req, &oversized, &mut next, &mut missing, &mut seen),
+            Err(DecodeError::InvalidValue)
+        );
+        assert!(next.is_empty());
+
+        // 2. Response count != requested count is rejected.
+        let two_matches = vec![
+            DomainSyncRangeResolution::Match {
+                start: None,
+                end: None,
+            },
+            DomainSyncRangeResolution::Match {
+                start: None,
+                end: None,
+            },
+        ];
+        assert_eq!(
+            local.apply_resolutions(&[req], &two_matches, &mut next, &mut missing, &mut seen),
+            Err(DecodeError::InvalidValue)
+        );
+
+        // 3. Resolution with mismatched bounds (ignoring requested sub-range) is rejected.
+        let sub_req = local.range_claim(Some(mk_key(1, 5)), Some(mk_key(1, 20)));
+        let mismatched = DomainSyncRangeResolution::Match {
+            start: None,
+            end: None,
+        };
+        assert_eq!(
+            local.apply_resolution_for(&sub_req, &mismatched, &mut next, &mut missing, &mut seen),
+            Err(DecodeError::InvalidValue)
+        );
+
+        // 4. Non-shrinking / overlapping Split claims are rejected.
+        let non_partition = DomainSyncRangeResolution::Split {
+            start: None,
+            end: None,
+            claims: vec![
+                DomainSyncRangeClaim {
+                    start: None,
+                    end: Some(mk_key(1, 20)),
+                    count: 1,
+                    fingerprint: DomainSyncFingerprint([0x11; 32]),
+                },
+                DomainSyncRangeClaim {
+                    start: Some(mk_key(1, 10)), // overlaps previous!
+                    end: None,
+                    count: 1,
+                    fingerprint: DomainSyncFingerprint([0x22; 32]),
+                },
+            ],
+        };
+        assert_eq!(
+            local.apply_resolution_for(&req, &non_partition, &mut next, &mut missing, &mut seen),
+            Err(DecodeError::InvalidValue)
+        );
+
+        // 5. Out-of-range Items injection is rejected.
+        let out_of_range_items = DomainSyncRangeResolution::Items {
+            start: Some(mk_key(1, 5)),
+            end: Some(mk_key(1, 20)),
+            items: mk_items(&[(1, 25, ResourceKind::File)]),
+        };
+        assert_eq!(
+            local.apply_resolution_for(
+                &sub_req,
+                &out_of_range_items,
+                &mut next,
+                &mut missing,
+                &mut seen,
+            ),
+            Err(DecodeError::InvalidValue)
+        );
+        assert!(missing.is_empty());
     }
 }

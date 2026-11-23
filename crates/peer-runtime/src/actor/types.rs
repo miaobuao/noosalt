@@ -12,7 +12,13 @@ use replica_kernel::{RuleError, Subject};
 pub(super) const DEFAULT_EVENT_LOG_CAPACITY: usize = 4096;
 pub(super) const DEFAULT_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const DEFAULT_INVITATION_ENTRYPOINT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_INVITATION_RETRY_BASE: Duration = Duration::from_secs(2);
+pub(super) const DEFAULT_BACKOFF_BASE: Duration = Duration::from_secs(1);
+pub(super) const DEFAULT_REALTIME_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(super) const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+pub(super) const MAX_ACTIVE_REALTIME_CONNS: usize = 128;
 pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) const REALTIME_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const MAX_REALTIME_FANOUT_CONCURRENCY: usize = 16;
@@ -167,9 +173,16 @@ pub enum DomainAreaSubscription {
     },
 }
 
-pub(crate) struct CachedDomainSyncIndex {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DomainSyncIndexVersion {
     pub authority_generation: u64,
+    pub identities_epoch: u64,
     pub retained_fact_count: u64,
+    pub seal_cache_generation: u64,
+}
+
+pub(crate) struct CachedDomainSyncIndex {
+    pub version: DomainSyncIndexVersion,
     pub index: std::sync::Arc<protocol_types::replication::DomainSyncIndex>,
 }
 
@@ -200,6 +213,11 @@ pub struct RuntimeConfig {
     pub event_log_capacity: usize,
     pub max_frame_bytes: usize,
     pub poll_interval: Duration,
+    pub connect_timeout: Duration,
+    pub invitation_entrypoint_timeout: Duration,
+    pub invitation_retry_base: Duration,
+    pub backoff_base: Duration,
+    pub realtime_idle_timeout: Duration,
     pub sync_policy: SyncPolicy,
     pub body_sync_policy: BodySyncPolicy,
     pub gc_policy: GcPolicy,
@@ -214,6 +232,11 @@ impl RuntimeConfig {
             event_log_capacity: DEFAULT_EVENT_LOG_CAPACITY,
             max_frame_bytes: DEFAULT_MAX_FRAME_BYTES,
             poll_interval: DEFAULT_POLL_INTERVAL,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            invitation_entrypoint_timeout: DEFAULT_INVITATION_ENTRYPOINT_TIMEOUT,
+            invitation_retry_base: DEFAULT_INVITATION_RETRY_BASE,
+            backoff_base: DEFAULT_BACKOFF_BASE,
+            realtime_idle_timeout: DEFAULT_REALTIME_IDLE_TIMEOUT,
             sync_policy: SyncPolicy::FullDomainSeals,
             body_sync_policy: BodySyncPolicy::Eager,
             gc_policy: GcPolicy::default(),

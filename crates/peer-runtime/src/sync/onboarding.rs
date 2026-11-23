@@ -11,7 +11,7 @@ use protocol_types::{AccessDomainId, EndpointId, InvitationId, SpaceId};
 use replica_kernel::replication::InvitationClaimResponse;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 
-use super::{CONNECT_TIMEOUT, INVITATION_MULTI_ENTRYPOINT_TIMEOUT, peer_addr_for};
+use super::peer_addr_for;
 use crate::actor::{RuntimeError, RuntimeInner, RuntimeState, wait_for_shutdown};
 use crate::cursor::ProductEvent;
 
@@ -33,9 +33,9 @@ async fn claim_single_invitation_endpoint<
 ) -> Result<SingleClaimAttempt, RuntimeError> {
     let local_ep = inner.endpoint.id();
     let timeout = if candidate_count > 1 {
-        INVITATION_MULTI_ENTRYPOINT_TIMEOUT
+        inner.invitation_entrypoint_timeout()
     } else {
-        CONNECT_TIMEOUT
+        inner.connect_timeout()
     };
     let addr = peer_addr_for(inner, peer_ep)?;
     let mut shutdown_rx = inner.subscribe_shutdown();
@@ -258,10 +258,11 @@ pub(crate) async fn poll_enrollee_once<
     if slot.is_none() {
         let addr = peer_addr_for(inner, approver_ep)?;
         let mut shutdown_rx = inner.subscribe_shutdown();
+        let connect_timeout = inner.connect_timeout();
         let (transport, watcher) = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
-            () = sleep(CONNECT_TIMEOUT) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+            () = sleep(connect_timeout) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
             res = inner.endpoint.connect_pairing(addr) => res?,
         };
         let watch_task = spawn(watcher);

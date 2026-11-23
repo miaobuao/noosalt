@@ -14,7 +14,7 @@ use super::custody::sync_custody_with_peer;
 use super::domain::{
     ResourceSyncOutcome, collect_known_anchors, sync_domain_resources_only, sync_domain_with_peer,
 };
-use super::{CONNECT_TIMEOUT, peer_addr_for};
+use super::peer_addr_for;
 use crate::actor::{
     PooledPeerConnection, RuntimeError, RuntimeInner, RuntimeState, flush_web_namespace,
     wait_for_shutdown,
@@ -452,10 +452,11 @@ pub(super) async fn connect_device_session<
     }
     let addr = peer_addr_for(inner, peer_ep)?;
     let mut shutdown_rx = inner.subscribe_shutdown();
+    let connect_timeout = inner.connect_timeout();
     let (transport, watcher) = tokio::select! {
         biased;
         _ = wait_for_shutdown(&mut shutdown_rx) => return Err(RuntimeError::Shutdown),
-        () = sleep(CONNECT_TIMEOUT) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
+        () = sleep(connect_timeout) => return Err(RuntimeError::Io(std::io::ErrorKind::TimedOut)),
         res = inner.endpoint.connect(addr) => res?,
     };
     let watch_task = AbortOnDropHandle::new(spawn(watcher));

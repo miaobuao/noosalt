@@ -7,7 +7,6 @@ use peer_transport::{
 };
 use peer_workflows::{DomainBodyIntake, ProductError};
 use protocol_crypto::DomainIndexKey;
-use protocol_types::fact::SignedFactEnvelopeV1;
 use protocol_types::replication::{
     DomainSyncItem, DomainSyncKey, DomainSyncRequest, DomainSyncResponse,
 };
@@ -451,23 +450,17 @@ async fn sync_domain_via_rbsr<
         if !state.sync_state.is_current_epoch(epoch) {
             return Ok(None);
         }
-        let (local_user, auth_gen, fact_count, has_seals) = {
+        let (local_user, version, has_seals) = {
             let session = state.session()?;
             let kernel = session.kernel()?;
             let auth = kernel.authority(domain)?;
             let head = auth.qualified_control()?;
             let has_seals = !auth.seal_boundary_plan(head)?.controls().is_empty();
             let local_user = state.host()?.caller()?.subject().user;
-            (
-                local_user,
-                auth.generation(),
-                kernel.retained_fact_count(),
-                has_seals,
-            )
+            let version = state.domain_sync_index_version(domain)?;
+            (local_user, version, has_seals)
         };
-        let idx = if let Some(cached) =
-            state.get_cached_sync_index(domain, local_user, auth_gen, fact_count)
-        {
+        let idx = if let Some(cached) = state.get_cached_sync_index(domain, local_user, version) {
             cached
         } else {
             let built = Arc::new(state.session()?.build_local_domain_sync_index(
@@ -475,13 +468,7 @@ async fn sync_domain_via_rbsr<
                 client.observation(),
                 domain,
             )?);
-            state.put_cached_sync_index(
-                domain,
-                local_user,
-                auth_gen,
-                fact_count,
-                Arc::clone(&built),
-            );
+            state.put_cached_sync_index(domain, local_user, version, Arc::clone(&built));
             built
         };
         Ok(Some((idx, has_seals)))
@@ -490,42 +477,63 @@ async fn sync_domain_via_rbsr<
         return Ok((false, false));
     };
 
-    let mut claims = local_index.initial_claims();
+    let mut work_stack: Vec<(protocol_types::replication::DomainSyncRangeClaim, u8)> = local_index
+        .initial_claims()
+        .into_iter()
+        .rev()
+        .map(|claim| (claim, 0_u8))
+        .collect();
     let mut missing_items: Vec<DomainSyncItem> = Vec::new();
     let mut seen_missing = BTreeSet::new();
-    for _round in 0..32 {
-        if claims.is_empty() || !inner.is_current_epoch(epoch) {
-            break;
-        }
-        let mut resolutions = Vec::new();
-        for chunk in claims.chunks(DomainSyncRequest::MAX_RANGES_PER_REQUEST) {
-            let req = DomainSyncRequest::Reconcile {
-                ranges: chunk.to_vec(),
+    while !work_stack.is_empty() && inner.is_current_epoch(epoch) {
+        let mut batch: Vec<(protocol_types::replication::DomainSyncRangeClaim, u8)> =
+            Vec::with_capacity(DomainSyncRequest::MAX_RANGES_PER_REQUEST);
+        while batch.len() < DomainSyncRequest::MAX_RANGES_PER_REQUEST {
+            let Some(entry) = work_stack.pop() else {
+                break;
             };
-            let (next_client, resp) = match exchange_domain_sync(inner, epoch, client, &req).await {
-                Ok(Some(pair)) => pair,
-                Ok(None) => return Ok((false, false)),
-                Err(err) => {
-                    if detect_stale_control && is_control_stale_err(&err) {
-                        return Ok((false, true));
-                    }
-                    return Err(err);
+            batch.push(entry);
+        }
+        let req_ranges: Vec<_> = batch.iter().map(|(claim, _)| *claim).collect();
+        let req = DomainSyncRequest::Reconcile { ranges: req_ranges };
+        let (next_client, resp) = match exchange_domain_sync(inner, epoch, client, &req).await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return Ok((false, false)),
+            Err(err) => {
+                if detect_stale_control && is_control_stale_err(&err) {
+                    return Ok((false, true));
                 }
-            };
-            client = next_client;
-            let DomainSyncResponse::Reconcile { resolutions: batch } = resp else {
-                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
-            };
-            resolutions.extend(batch);
+                return Err(err);
+            }
+        };
+        client = next_client;
+        let DomainSyncResponse::Reconcile { resolutions } = resp else {
+            return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+        };
+        if resolutions.len() != batch.len() {
+            return Err(RuntimeError::Transport(TransportError::WrongProtocol));
         }
-        let mut next_claims = Vec::new();
-        local_index.apply_resolutions(
-            &resolutions,
-            &mut next_claims,
-            &mut missing_items,
-            &mut seen_missing,
-        );
-        claims = next_claims;
+        for ((req_claim, depth), resolution) in batch.into_iter().zip(resolutions.iter()) {
+            let mut child_claims = Vec::new();
+            local_index
+                .apply_resolution_for(
+                    &req_claim,
+                    resolution,
+                    &mut child_claims,
+                    &mut missing_items,
+                    &mut seen_missing,
+                )
+                .map_err(|_| RuntimeError::Transport(TransportError::WrongProtocol))?;
+            if !child_claims.is_empty() {
+                if depth >= protocol_types::replication::DomainSyncIndex::MAX_RECONCILE_DEPTH {
+                    return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+                }
+                let next_depth = depth + 1;
+                for sub in child_claims.into_iter().rev() {
+                    work_stack.push((sub, next_depth));
+                }
+            }
+        }
     }
 
     // Order missing items: space root dirs -> other dirs -> files.
@@ -601,14 +609,27 @@ async fn sync_domain_via_rbsr<
         else {
             return Err(RuntimeError::Transport(TransportError::WrongProtocol));
         };
-        if has_more {
-            if facts.is_empty() {
+        let requested_keys: BTreeSet<DomainSyncKey> = batch_keys.iter().copied().collect();
+        let mut returned_keys: BTreeSet<DomainSyncKey> = BTreeSet::new();
+        for fact in &facts {
+            let ctx = &fact.encrypted.header.context;
+            if ctx.domain != domain {
                 return Err(RuntimeError::Transport(TransportError::WrongProtocol));
             }
-            let returned_ids: BTreeSet<FactId> =
-                facts.iter().map(SignedFactEnvelopeV1::id).collect();
+            let key = DomainSyncKey {
+                resource: ctx.resource,
+                fact: fact.id(),
+            };
+            if !requested_keys.contains(&key) || !returned_keys.insert(key) {
+                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+            }
+        }
+        if has_more {
+            if returned_keys.is_empty() {
+                return Err(RuntimeError::Transport(TransportError::WrongProtocol));
+            }
             for key in batch_keys.into_iter().rev() {
-                if !returned_ids.contains(&key.fact) {
+                if !returned_keys.contains(&key) {
                     fetch_queue.push_front(key);
                 }
             }

@@ -74,10 +74,13 @@ pub struct FileHistoryListing {
 
 /// Pre-sealed whole-file ciphertext chunks and root manifest produced outside
 /// the session writer lock so heavy chunking and AEAD encryption never stall
-/// concurrent readers or sync tasks.
+/// concurrent readers or sync tasks. Bound to both the `DomainIndexKey`
+/// commitment and plaintext digest so mismatched keys or payloads fail closed.
 pub struct SealedWholeFile {
     domain: AccessDomainId,
+    index_commitment: protocol_types::envelope::DomainIndexCommitment,
     length: u64,
+    plaintext_digest: [u8; 32],
     root: ManifestDescriptor,
     objects: Vec<CipherObjectV1>,
 }
@@ -90,10 +93,17 @@ pub fn seal_whole_file(
     bytes: &[u8],
     entropy: &mut impl EntropySource,
 ) -> Result<SealedWholeFile, ProductError> {
+    if index.domain() != domain {
+        return Err(ProductError::Crypto(
+            protocol_crypto::CryptoError::DomainMismatch,
+        ));
+    }
     let (root, objects) = seal_whole_file_in_memory(domain, index, bytes, entropy)?;
     Ok(SealedWholeFile {
         domain,
+        index_commitment: index.commitment(),
         length: bytes.len() as u64,
+        plaintext_digest: *blake3::hash(bytes).as_bytes(),
         root,
         objects,
     })
@@ -1873,12 +1883,23 @@ fn commit_whole_file<R: Repository>(
                 .open_read(caller, mount.parent.domain, mount.parent.resource, &[])?;
         }
         let (root, cipher_objects) = match presealed {
-            Some(sealed)
-                if sealed.domain == target.domain && sealed.length == bytes.len() as u64 =>
-            {
+            Some(sealed) => {
+                let expected_commitment = session
+                    .kernel()?
+                    .authority(target.domain)?
+                    .domain_index_binding()
+                    .commitment;
+                let expected_digest = blake3::hash(bytes);
+                if sealed.domain != target.domain
+                    || sealed.length != bytes.len() as u64
+                    || sealed.index_commitment != expected_commitment
+                    || blake3::Hash::from_bytes(sealed.plaintext_digest) != expected_digest
+                {
+                    return Err(ProductError::InvalidInput);
+                }
                 (sealed.root, sealed.objects)
             }
-            _ => {
+            None => {
                 let handle = session
                     .kernel()?
                     .open_domain_index_handle(caller, target.domain)?;

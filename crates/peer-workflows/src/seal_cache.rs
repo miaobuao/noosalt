@@ -37,6 +37,7 @@ impl WireValue for CachedResourceSealProof {
 #[derive(Default)]
 pub(crate) struct ResourceSealProofIndex {
     proofs: BTreeMap<(AccessDomainId, ResourceId, DomainControlId), ResourceSealProof>,
+    generation: u64,
 }
 
 pub(crate) struct DomainSealProofContext<'a> {
@@ -87,7 +88,12 @@ impl ResourceSealProofIndex {
             (item.domain, item.proof.resource, item.control),
             item.proof.clone(),
         );
+        self.generation = self.generation.wrapping_add(1);
         Ok(())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn contains(
@@ -166,6 +172,9 @@ impl ResourceSealProofIndex {
                 return Err(DecodeError::InvalidValue);
             }
         }
-        Ok(Self { proofs })
+        Ok(Self {
+            proofs,
+            generation: 0,
+        })
     }
 }

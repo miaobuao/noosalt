@@ -676,7 +676,7 @@ async fn serve_replica_stream<
                     DomainSyncRequest::Reconcile { .. } => {
                         let (responder, ranges, idx) = inner
                             .with_committed_state(|state| {
-                                let (responder, ranges, peer_user, auth_gen, fact_count) = {
+                                let (responder, ranges, peer_user, version) = {
                                     let s = state.session()?;
                                     let kernel = s.kernel()?;
                                     let req = req.qualify(kernel)?;
@@ -691,12 +691,11 @@ async fn serve_replica_stream<
                                         responder.observation(),
                                         domain,
                                     )?;
-                                    let auth_gen = kernel.authority(domain)?.generation();
-                                    let fact_count = kernel.retained_fact_count();
-                                    (responder, ranges, peer.user, auth_gen, fact_count)
+                                    let version = state.domain_sync_index_version(domain)?;
+                                    (responder, ranges, peer.user, version)
                                 };
-                                let idx = if let Some(cached) = state
-                                    .get_cached_sync_index(domain, peer_user, auth_gen, fact_count)
+                                let idx = if let Some(cached) =
+                                    state.get_cached_sync_index(domain, peer_user, version)
                                 {
                                     cached
                                 } else {
@@ -710,8 +709,7 @@ async fn serve_replica_stream<
                                     state.put_cached_sync_index(
                                         domain,
                                         peer_user,
-                                        auth_gen,
-                                        fact_count,
+                                        version,
                                         Arc::clone(&built),
                                     );
                                     built

@@ -110,7 +110,11 @@ async fn spawn_initialized_with_secret(
     let subject = host.status().subject.unwrap();
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.event_log_capacity = 256;
-    config.poll_interval = Duration::from_millis(80);
+    config.poll_interval = Duration::from_millis(60);
+    config.connect_timeout = Duration::from_millis(400);
+    config.invitation_entrypoint_timeout = Duration::from_millis(350);
+    config.invitation_retry_base = Duration::from_millis(120);
+    config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();
     (subject, handle, addrs)
 }
@@ -143,7 +147,11 @@ async fn reopen_unlocked(
     .unwrap();
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.event_log_capacity = 256;
-    config.poll_interval = Duration::from_millis(80);
+    config.poll_interval = Duration::from_millis(60);
+    config.connect_timeout = Duration::from_millis(400);
+    config.invitation_entrypoint_timeout = Duration::from_millis(350);
+    config.invitation_retry_base = Duration::from_millis(120);
+    config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();
     let _ = handle
         .unlock(subject, key_host, KeyHostInteraction::UserInitiated)
@@ -552,7 +560,8 @@ async fn cancel_pending_invitation_stops_retries_and_revoke_blocks_claim() {
         .unwrap();
     assert_eq!(carol_claim.phase, ClaimerInvitationPhase::Rejected);
 
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Verify Bob remains un-admitted across several retry intervals after cancel.
+    tokio::time::sleep(Duration::from_millis(450)).await;
     assert!(bob.list_spaces().unwrap().is_empty());
     assert!(carol.list_spaces().unwrap().is_empty());
 

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use iroh::TransportAddr;
 use n0_future::task::{AbortOnDropHandle, spawn};
@@ -8,7 +10,7 @@ use protocol_crypto::EntropySource;
 use protocol_types::{EndpointId, ResourceRef};
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 use replica_kernel::{RuleError, Subject};
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 
 use super::RuntimeHandle;
 use super::state::{RuntimeInner, RuntimeState, wait_for_shutdown};
@@ -40,8 +42,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                         protocol_crypto::CryptoError::EntropyUnavailable,
                     ))
                 })?;
-                let mut nonce = [0_u8; 12];
-                nonce.copy_from_slice(&rand[..12]);
+                let mut nonce = [0_u8; 24];
+                nonce.copy_from_slice(&rand[..24]);
                 let envelope = crdt_doc::seal_realtime_payload(
                     target,
                     commitment,
@@ -347,16 +349,49 @@ pub(super) async fn handle_incoming_realtime_crdt<
     };
     drop(permit);
     let (mut connection, peer_subject) = auth_res?;
+    // Bound concurrent active realtime connections and allow at most one active
+    // inbound realtime loop per peer endpoint (newer connection evicts older).
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    {
+        let mut cancels = inner.realtime_incoming_cancels.lock().await;
+        if let Some(prev) = cancels.insert(peer_ep, cancel_tx.clone()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "previous inbound realtime loop may already have exited and dropped its watch receiver"
+            )]
+            let _ = prev.send(true);
+        }
+    }
+    let Ok(active_permit) = Arc::clone(&inner.realtime_incoming_permits).try_acquire_owned() else {
+        let mut cancels = inner.realtime_incoming_cancels.lock().await;
+        if cancels
+            .get(&peer_ep)
+            .is_some_and(|cur| cur.same_channel(&cancel_tx))
+        {
+            cancels.remove(&peer_ep);
+        }
+        connection.close();
+        return Err(TransportError::UnexpectedEnd);
+    };
+
     inner.update_state_if_active(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
     });
 
-    while !*shutdown_rx.borrow() && !inner.is_shutdown() {
+    let idle_timeout = inner.realtime_idle_timeout();
+    while !*shutdown_rx.borrow() && !inner.is_shutdown() && !*cancel_rx.borrow() {
         let recv = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            () = sleep(idle_timeout) => break,
             res = crdt_doc::recv_realtime_envelope(&connection) => res,
         };
         let Ok((target, envelope)) = recv else {
@@ -404,5 +439,15 @@ pub(super) async fn handle_incoming_realtime_crdt<
         }
     }
     connection.close();
+    drop(active_permit);
+    {
+        let mut cancels = inner.realtime_incoming_cancels.lock().await;
+        if cancels
+            .get(&peer_ep)
+            .is_some_and(|cur| cur.same_channel(&cancel_tx))
+        {
+            cancels.remove(&peer_ep);
+        }
+    }
     Ok(())
 }

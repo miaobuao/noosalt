@@ -546,4 +546,162 @@ mod tests {
         .await
         .unwrap();
     }
+
+    #[tokio::test]
+    async fn handshake_rejects_forged_proof_corrupted_hello_and_oversized_scope() {
+        const TEST_ALPN: &[u8] = b"noosalt/adversarial-handshake/1";
+        let profile = ProtocolProfileId::from_bytes([0xc1; 32]);
+        let id_profile = IdentityProfileId::from_bytes([0xd0; 32]);
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let ep_a = NetEndpoint::bind_alpns(loopback(), vec![TEST_ALPN.to_vec()])
+                .await
+                .unwrap();
+            let ep_b = NetEndpoint::bind_alpns(loopback(), vec![TEST_ALPN.to_vec()])
+                .await
+                .unwrap();
+            let peer_a = TestPeer::new(41, ep_a.id());
+            let peer_b = TestPeer::new(61, ep_b.id());
+
+            let mut k_a = Kernel::new(&mut TestEntropy(0xa0)).unwrap();
+            let mut k_b = Kernel::new(&mut TestEntropy(0xb0)).unwrap();
+            for k in [&mut k_a, &mut k_b] {
+                for p in [&peer_a, &peer_b] {
+                    k.add_identity(
+                        Identity::initialize(&p.genesis, p.subject.user, id_profile).unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            let caller_a = k_a.authenticate(peer_a.subject, &peer_a.device).unwrap();
+            let caller_b = k_b.authenticate(peer_b.subject, &peer_b.device).unwrap();
+
+            // 1. Rogue responder sends garbage bytes instead of a canonical DeviceSessionHello.
+            let (conn_a, conn_b) =
+                tokio::join!(ep_a.connect_alpn(ep_b.addr(), TEST_ALPN), ep_b.accept());
+            let (obs_a, wa) = ObservedConnection::observe(conn_a.unwrap());
+            let wa = tokio::spawn(wa);
+            let rogue_conn = conn_b.unwrap().unwrap();
+            let ha = obs_a
+                .begin_device_session_for_alpn(
+                    &k_a,
+                    &caller_a,
+                    profile,
+                    peer_b.subject,
+                    TEST_ALPN,
+                    &mut TestEntropy(0xc1),
+                )
+                .unwrap();
+            let (res_a, _) = tokio::join!(ha.exchange_hello(), async move {
+                let (mut send, _recv) = rogue_conn.accept_bi().await.unwrap();
+                send.write_all(&[0xff_u8; 256]).await.unwrap();
+                let _ = send.finish();
+                let _ = rogue_conn.weak_closed().await;
+            });
+            let err_a = res_a.err();
+            assert!(
+                matches!(err_a, Some(SessionError::Decode(_))),
+                "corrupted hello must fail decode, got {err_a:?}"
+            );
+            let _ = wa.await;
+
+            // 2. Rogue responder completes hello, then sends a forged proof (flipped signature byte).
+            let (conn_a, conn_b) =
+                tokio::join!(ep_a.connect_alpn(ep_b.addr(), TEST_ALPN), ep_b.accept());
+            let (obs_a, wa) = ObservedConnection::observe(conn_a.unwrap());
+            let (obs_b, wb) = ObservedConnection::observe(conn_b.unwrap().unwrap());
+            let wa = tokio::spawn(wa);
+            let wb = tokio::spawn(wb);
+            let ha = obs_a
+                .begin_device_session_for_alpn(
+                    &k_a,
+                    &caller_a,
+                    profile,
+                    peer_b.subject,
+                    TEST_ALPN,
+                    &mut TestEntropy(0xc2),
+                )
+                .unwrap();
+            let hb = obs_b
+                .begin_device_session_for_alpn(
+                    &k_b,
+                    &caller_b,
+                    profile,
+                    peer_a.subject,
+                    TEST_ALPN,
+                    &mut TestEntropy(0xc3),
+                )
+                .unwrap();
+            let (ha, hb) = tokio::join!(ha.exchange_hello(), hb.exchange_hello());
+            let pa = ha.unwrap().prove(&k_a, &peer_a.device).unwrap();
+            let mut pb = hb.unwrap().prove(&k_b, &peer_b.device).unwrap();
+            let mut tampered_proof = pb.pending.proof().to_canonical_bytes();
+            let last = tampered_proof.len() - 1;
+            tampered_proof[last] ^= 0xff;
+            let (pa_res, _) = tokio::join!(pa.exchange_proof(), async move {
+                let (mut send_half, _recv) = pb.streams.split_mut();
+                send_half.send.write_all(&tampered_proof).await.unwrap();
+                send_half.finish().unwrap();
+            });
+            let finish_err = pa_res.unwrap().finish(&k_a).err();
+            assert!(
+                finish_err.is_some(),
+                "forged signature proof must be rejected by kernel"
+            );
+            let (ra, rb) = tokio::join!(wa, wb);
+            let _ = (ra.is_ok(), rb.is_ok());
+
+            // 3. Authenticated peer opening a framed stream with scope > maximum_scope_bytes is rejected.
+            let (conn_a, conn_b) =
+                tokio::join!(ep_a.connect_alpn(ep_b.addr(), TEST_ALPN), ep_b.accept());
+            let (obs_a, wa) = ObservedConnection::observe(conn_a.unwrap());
+            let (obs_b, wb) = ObservedConnection::observe(conn_b.unwrap().unwrap());
+            let wa = tokio::spawn(wa);
+            let wb = tokio::spawn(wb);
+            let ha = obs_a
+                .begin_device_session_for_alpn(
+                    &k_a,
+                    &caller_a,
+                    profile,
+                    peer_b.subject,
+                    TEST_ALPN,
+                    &mut TestEntropy(0xc4),
+                )
+                .unwrap();
+            let hb = obs_b
+                .begin_device_session_for_alpn(
+                    &k_b,
+                    &caller_b,
+                    profile,
+                    peer_a.subject,
+                    TEST_ALPN,
+                    &mut TestEntropy(0xc5),
+                )
+                .unwrap();
+            let (ha, hb) = tokio::join!(ha.exchange_hello(), hb.exchange_hello());
+            let pa = ha.unwrap().prove(&k_a, &peer_a.device).unwrap();
+            let pb = hb.unwrap().prove(&k_b, &peer_b.device).unwrap();
+            let (pa, pb) = tokio::join!(pa.exchange_proof(), pb.exchange_proof());
+            let link_a = pa.unwrap().finish(&k_a).unwrap();
+            let link_b = pb.unwrap().finish(&k_b).unwrap();
+
+            let huge_scope = vec![0xab; 512];
+            let (_, accept_res) = tokio::join!(
+                link_a.open_framed_stream(&huge_scope),
+                link_b.accept_framed_stream(64),
+            );
+            assert!(matches!(
+                accept_res,
+                Err(SessionError::Net(NetError::ReceiveBudget { .. }))
+            ));
+
+            drop((link_a, link_b));
+            let (ra, rb) = tokio::join!(wa, wb);
+            let _ = (ra.is_ok(), rb.is_ok());
+            ep_a.close().await;
+            ep_b.close().await;
+        })
+        .await
+        .unwrap();
+    }
 }

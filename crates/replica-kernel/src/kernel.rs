@@ -739,6 +739,12 @@ impl Kernel {
         self.files.fact_count()
     }
 
+    /// Monotonic counter incremented whenever any user identity control state changes
+    /// (device enrollment, retirement, or user recovery).
+    pub fn identities_epoch(&self) -> u64 {
+        self.identities_epoch
+    }
+
     /// Recheck a fixed preparation between bounded host steps without admitting it.
     pub fn check_prepared_admission(&self, prepared: &PreparedAdmission) -> Result<(), RuleError> {
         self.check_generations(

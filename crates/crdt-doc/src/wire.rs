@@ -1,5 +1,5 @@
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use device_session::DeviceConnection;
 use hkdf::Hkdf;
 use protocol_crypto::PhaseSecret;
@@ -86,7 +86,9 @@ pub struct RealtimeEnvelope {
     pub target: ResourceRef,
     pub phase_commitment: PhaseSecretCommitment,
     pub kind: u8,
-    pub nonce: [u8; 12],
+    /// 192-bit XChaCha20-Poly1305 nonce safe for uncoordinated random generation
+    /// across 10k-member collaborative realtime channels.
+    pub nonce: [u8; 24],
     pub ciphertext: Vec<u8>,
 }
 
@@ -156,11 +158,11 @@ pub fn seal_realtime_payload(
     target: ResourceRef,
     phase_commitment: PhaseSecretCommitment,
     phase_secret: &PhaseSecret,
-    nonce: [u8; 12],
+    nonce: [u8; 24],
     payload: &RealtimePlaintext,
 ) -> Result<RealtimeEnvelope, CrdtError> {
     let key = derive_realtime_key(phase_secret, target, phase_commitment)?;
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let mut env = RealtimeEnvelope {
         target,
         phase_commitment,
@@ -172,7 +174,7 @@ pub fn seal_realtime_payload(
     let plaintext = Zeroizing::new(payload.to_canonical_bytes());
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce),
+            XNonce::from_slice(&nonce),
             Payload {
                 msg: plaintext.as_slice(),
                 aad: &aad,
@@ -188,12 +190,12 @@ pub fn open_realtime_payload(
     phase_secret: &PhaseSecret,
 ) -> Result<RealtimePlaintext, CrdtError> {
     let key = derive_realtime_key(phase_secret, envelope.target, envelope.phase_commitment)?;
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+    let cipher = XChaCha20Poly1305::new(key.as_ref().into());
     let aad = envelope.aad();
     let plaintext = Zeroizing::new(
         cipher
             .decrypt(
-                Nonce::from_slice(&envelope.nonce),
+                XNonce::from_slice(&envelope.nonce),
                 Payload {
                     msg: &envelope.ciphertext,
                     aad: &aad,
@@ -414,16 +416,46 @@ mod tests {
                 target,
                 commitment,
                 &phase_secret,
-                [0x42; 12],
+                [0x42; 24],
                 &RealtimePlaintext::Delta {
                     update: delta.clone(),
                 },
             )
             .unwrap();
 
-            // Wrong phase secret must fail AEAD immediately.
+            // Wrong phase secret, tampered AAD fields, tampered nonce, and tampered ciphertext must all fail closed.
             assert_eq!(
                 open_realtime_payload(&env, &wrong_secret),
+                Err(CrdtError::Crypto)
+            );
+            let mut wrong_target = env.clone();
+            wrong_target.target.resource = ResourceId::from_bytes([0x99; 32]);
+            assert_eq!(
+                open_realtime_payload(&wrong_target, &phase_secret),
+                Err(CrdtError::Crypto)
+            );
+            let mut wrong_commitment = env.clone();
+            wrong_commitment.phase_commitment = PhaseSecretCommitment::from_bytes([0x99; 32]);
+            assert_eq!(
+                open_realtime_payload(&wrong_commitment, &phase_secret),
+                Err(CrdtError::Crypto)
+            );
+            let mut wrong_kind = env.clone();
+            wrong_kind.kind = 1;
+            assert_eq!(
+                open_realtime_payload(&wrong_kind, &phase_secret),
+                Err(CrdtError::Crypto)
+            );
+            let mut flipped_ct = env.clone();
+            flipped_ct.ciphertext[0] ^= 0x01;
+            assert_eq!(
+                open_realtime_payload(&flipped_ct, &phase_secret),
+                Err(CrdtError::Crypto)
+            );
+            let mut flipped_nonce = env.clone();
+            flipped_nonce.nonce[23] ^= 0x80;
+            assert_eq!(
+                open_realtime_payload(&flipped_nonce, &phase_secret),
                 Err(CrdtError::Crypto)
             );
 

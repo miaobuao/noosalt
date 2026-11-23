@@ -290,6 +290,10 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self.seal_cache.for_domain(domain, self.kernel()?))
     }
 
+    pub fn seal_cache_generation(&self) -> u64 {
+        self.seal_cache.generation()
+    }
+
     pub fn replica_domain_catalog_page_response(
         &self,
         session: &DeviceSession,

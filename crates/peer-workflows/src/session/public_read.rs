@@ -519,6 +519,18 @@ impl<R: Repository> ResourceSession<R> {
         Ok(())
     }
 
+    pub fn verify_public_read_fact(&self, fact: &SignedResourceFact) -> Result<(), IntentError> {
+        self.check_ready()?;
+        let context = &fact.encrypted.header.context;
+        let kernel = self.kernel()?;
+        let _ = kernel.check_public_read_domain(context.domain)?;
+        if kernel.has_resource_fact(context.domain, context.resource, fact.id())? {
+            return Ok(());
+        }
+        let _ = crate::facts::open_original(kernel, &self.store, fact)?;
+        Ok(())
+    }
+
     pub fn retain_public_read_fact(
         &mut self,
         fact: &SignedResourceFact,

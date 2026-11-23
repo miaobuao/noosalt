@@ -23,10 +23,10 @@ use replica_kernel::{Caller, RuleError};
 use tokio::sync::{Notify, Semaphore, mpsc, watch};
 
 use super::types::{
-    BodySyncPolicy, BoundedBodyCache, CachedDomainSyncIndex, DomainAreaSubscription, GcPolicy,
-    MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH, MAX_CACHED_SYNC_INDICES,
-    MAX_UNLISTED_PEER_HINTS, PooledPeerConnection, PooledRealtimeConnection, RuntimeError,
-    SyncPolicy, product_to_transport, runtime_to_transport,
+    BodySyncPolicy, BoundedBodyCache, CachedDomainSyncIndex, DomainAreaSubscription,
+    DomainSyncIndexVersion, GcPolicy, MAX_ADDRS_PER_PEER, MAX_ANTI_ENTROPY_QUEUE_BATCH,
+    MAX_CACHED_SYNC_INDICES, MAX_UNLISTED_PEER_HINTS, PooledPeerConnection,
+    PooledRealtimeConnection, RuntimeError, SyncPolicy, product_to_transport, runtime_to_transport,
 };
 use crate::cursor::{EventLog, ProductEvent, RuntimeCursor, SyncCoordinatorState};
 use crate::entropy::OsEntropy;
@@ -61,6 +61,11 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub protocol_profile: ProtocolProfileId,
     pub max_frame_bytes: usize,
     pub poll_interval: Duration,
+    pub connect_timeout: Duration,
+    pub invitation_entrypoint_timeout: Duration,
+    pub invitation_retry_base: Duration,
+    pub backoff_base: Duration,
+    pub realtime_idle_timeout: Duration,
     #[cfg_attr(
         not(target_arch = "wasm32"),
         expect(dead_code, reason = "read only in wasm32 storage fencing paths")
@@ -114,19 +119,29 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         }
     }
 
+    pub(crate) fn domain_sync_index_version(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<DomainSyncIndexVersion, RuntimeError> {
+        let session = self.session()?;
+        let kernel = session.kernel()?;
+        Ok(DomainSyncIndexVersion {
+            authority_generation: kernel.authority(domain)?.generation(),
+            identities_epoch: kernel.identities_epoch(),
+            retained_fact_count: kernel.retained_fact_count(),
+            seal_cache_generation: session.seal_cache_generation(),
+        })
+    }
+
     pub(crate) fn get_cached_sync_index(
         &self,
         domain: AccessDomainId,
         user: UserId,
-        authority_generation: u64,
-        retained_fact_count: u64,
+        version: DomainSyncIndexVersion,
     ) -> Option<Arc<protocol_types::replication::DomainSyncIndex>> {
         self.domain_sync_index_cache
             .get(&(domain, user))
-            .filter(|entry| {
-                entry.authority_generation == authority_generation
-                    && entry.retained_fact_count == retained_fact_count
-            })
+            .filter(|entry| entry.version == version)
             .map(|entry| Arc::clone(&entry.index))
     }
 
@@ -134,8 +149,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         &mut self,
         domain: AccessDomainId,
         user: UserId,
-        authority_generation: u64,
-        retained_fact_count: u64,
+        version: DomainSyncIndexVersion,
         index: Arc<protocol_types::replication::DomainSyncIndex>,
     ) {
         if self.domain_sync_index_cache.len() >= MAX_CACHED_SYNC_INDICES
@@ -144,14 +158,8 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeState<R, O> {
         {
             self.domain_sync_index_cache.remove(&first_key);
         }
-        self.domain_sync_index_cache.insert(
-            (domain, user),
-            CachedDomainSyncIndex {
-                authority_generation,
-                retained_fact_count,
-                index,
-            },
-        );
+        self.domain_sync_index_cache
+            .insert((domain, user), CachedDomainSyncIndex { version, index });
     }
 
     /// Resolve all file `ResourceId`s in `domain` subscribed by `area`.
@@ -537,6 +545,8 @@ pub(crate) struct RuntimeInner<R: InstallationRepository, O: ObjectRepository> {
     pub work_notify: Notify,
     pub shutdown_tx: watch::Sender<bool>,
     pub handshake_permits: Arc<Semaphore>,
+    pub realtime_incoming_permits: Arc<Semaphore>,
+    pub realtime_incoming_cancels: tokio::sync::Mutex<BTreeMap<EndpointId, watch::Sender<bool>>>,
     pub peer_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledPeerConnection>>,
     pub realtime_conns: tokio::sync::Mutex<BTreeMap<EndpointId, PooledRealtimeConnection>>,
     pub enrollee_conn:
@@ -544,6 +554,41 @@ pub(crate) struct RuntimeInner<R: InstallationRepository, O: ObjectRepository> {
 }
 
 impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
+    pub(crate) fn connect_timeout(&self) -> Duration {
+        self.state
+            .lock()
+            .map(|s| s.connect_timeout)
+            .unwrap_or(super::types::DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    pub(crate) fn invitation_entrypoint_timeout(&self) -> Duration {
+        self.state
+            .lock()
+            .map(|s| s.invitation_entrypoint_timeout)
+            .unwrap_or(super::types::DEFAULT_INVITATION_ENTRYPOINT_TIMEOUT)
+    }
+
+    pub(crate) fn invitation_retry_base(&self) -> Duration {
+        self.state
+            .lock()
+            .map(|s| s.invitation_retry_base)
+            .unwrap_or(super::types::DEFAULT_INVITATION_RETRY_BASE)
+    }
+
+    pub(crate) fn backoff_base(&self) -> Duration {
+        self.state
+            .lock()
+            .map(|s| s.backoff_base)
+            .unwrap_or(super::types::DEFAULT_BACKOFF_BASE)
+    }
+
+    pub(crate) fn realtime_idle_timeout(&self) -> Duration {
+        self.state
+            .lock()
+            .map(|s| s.realtime_idle_timeout)
+            .unwrap_or(super::types::DEFAULT_REALTIME_IDLE_TIMEOUT)
+    }
+
     pub(crate) fn with_state<T>(
         &self,
         f: impl FnOnce(&mut RuntimeState<R, O>) -> Result<T, RuntimeError>,

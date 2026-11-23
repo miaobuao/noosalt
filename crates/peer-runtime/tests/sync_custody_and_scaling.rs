@@ -107,6 +107,8 @@ async fn spawn_initialized_node(
     let subject = host.status().subject.unwrap();
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.poll_interval = poll_interval;
+    config.connect_timeout = Duration::from_millis(400);
+    config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();
     (dir, subject, handle, addrs, key_host)
 }
@@ -139,6 +141,8 @@ async fn spawn_blank_node(
     .unwrap();
     let mut config = RuntimeConfig::new(ID_PROFILE, PROTO_PROFILE);
     config.poll_interval = poll_interval;
+    config.connect_timeout = Duration::from_millis(400);
+    config.backoff_base = Duration::from_millis(120);
     let handle = RuntimeHandle::spawn(host, endpoint, config).unwrap();
     (dir, handle, addrs)
 }
@@ -438,7 +442,7 @@ async fn offline_peer_backoff_does_not_starve_online_peer_and_write_wakes_idle()
 
     // Take alice3 offline and let alice2 settle into idle backoff while alice3 backs off on failures.
     alice3.shutdown().await;
-    tokio::time::sleep(Duration::from_millis(1600)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     // Local write must wake idle-backed-off alice2 immediately despite offline alice3.
     let wake_ref = ResourceRef {
