@@ -555,6 +555,7 @@ fn main() {
         "sdk/ui.css",
         "apps/com.noosalt.desktop/manifest.json",
         "apps/com.noosalt.files/manifest.json",
+        "apps/com.noosalt.markdown/manifest.json",
         "apps/com.noosalt.text-editor/manifest.json",
         "apps/com.noosalt.members/manifest.json",
         "apps/com.noosalt.app-store/manifest.json",

@@ -7,6 +7,7 @@ export * from "./prefs";
 
 export const PKG_DESKTOP = "com.noosalt.desktop" as const;
 export const PKG_FILES = "com.noosalt.files" as const;
+export const PKG_MARKDOWN = "com.noosalt.markdown" as const;
 export const PKG_TEXT_EDITOR = "com.noosalt.text-editor" as const;
 export const PKG_MEMBERS = "com.noosalt.members" as const;
 export const PKG_APP_STORE = "com.noosalt.app-store" as const;

@@ -1,6 +1,7 @@
 import {
   PKG_APP_STORE,
   PKG_FILES,
+  PKG_MARKDOWN,
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
@@ -56,6 +57,7 @@ export const desktopZh: DesktopDict = {
   dismiss: "忽略",
   appNames: {
     [PKG_FILES]: "文件",
+    [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "文本编辑器",
     [PKG_TERMINAL]: "终端",
     [PKG_MEMBERS]: "成员",

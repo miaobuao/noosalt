@@ -2,6 +2,7 @@ import {
   PKG_APP_STORE,
   PKG_DESKTOP,
   PKG_FILES,
+  PKG_MARKDOWN,
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
@@ -22,6 +23,7 @@ const WORKSPACE_CHANNEL_ORDER: Record<string, number> = {
 
 const BUILTIN_DEFAULT_NAMES = new Set([
   "Files",
+  "Markdown",
   "Text Editor",
   "Terminal",
   "Members",
@@ -111,7 +113,7 @@ export function isDocumentOrExtraPane(
   allPanes: WorkspacePaneModel[],
 ): boolean {
   if (pane.target() !== null) return true;
-  if (pane.appId === PKG_TEXT_EDITOR) return true;
+  if (pane.appId === PKG_TEXT_EDITOR || pane.appId === PKG_MARKDOWN) return true;
   const sameAppCount = allPanes.filter(
     (p) =>
       p.appId === pane.appId &&

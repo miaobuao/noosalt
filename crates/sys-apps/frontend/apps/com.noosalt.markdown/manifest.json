@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "id": "com.noosalt.markdown",
+  "name": "Markdown",
+  "version": "1",
+  "icon": "assets/icon.svg",
+  "accent": "#6366F1",
+  "description": "Obsidian-inspired Markdown editor with Live Preview, Code Mode, and Reading view",
+  "units": [
+    {
+      "id": "main",
+      "kind": "surface",
+      "entry": "index.html",
+      "ui_kit": true,
+      "launch_mode": "multi_instance",
+      "capabilities": ["com.noosalt.intent@1:save_as"],
+      "requested_mounts": [],
+      "triggers": [
+        {
+          "kind": "intent",
+          "id": "markdown-edit",
+          "actions": ["view", "edit"],
+          "mime_types": [
+            "text/markdown",
+            "text/x-markdown"
+          ],
+          "extensions": [
+            ".md",
+            ".markdown",
+            ".mdown",
+            ".mkd"
+          ]
+        }
+      ]
+    }
+  ]
+}

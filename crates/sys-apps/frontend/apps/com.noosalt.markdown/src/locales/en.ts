@@ -1,0 +1,107 @@
+export const markdownEn = {
+  untitled: "Untitled.md",
+  modeLive: "Live",
+  modeSource: "Source",
+  modeReading: "Read",
+  modeLiveFull: "Live Preview",
+  modeSourceFull: "Code Mode",
+  modeReadingFull: "Reading View",
+  history: "History",
+  save: "Save",
+  saveAs: "Save As…",
+  saveCopy: "Save Copy…",
+  saving: "Saving…",
+  reload: "Reload",
+  retry: "Retry",
+  unsaved: "Unsaved changes",
+  readOnly: "Read-only",
+  startWriting: "Start writing in Markdown…",
+  noHistory: "No version history yet",
+  latest: "Latest",
+  you: "You",
+  merged: (n: number) => `Merged (${n})`,
+  binaryLabel: (sz: string) => `Binary file (${sz})`,
+  binaryHint: "Markdown editor cannot edit binary content directly.",
+  tooLargeTitle: "Document is too large for inline editing",
+  tooLargeHint: (sz: string, max: string) =>
+    `Size ${sz} exceeds the ${max} Markdown editor limit.`,
+  remoteUpdated: "A newer synced version is available.",
+  remoteConflict:
+    "File changed externally before saving. Reload or save your edits as a copy.",
+  remoteRemoved:
+    "This file was removed remotely. Your unsaved edits are preserved.",
+  syncingBlocks: "Encrypted file blocks are still syncing…",
+  loadingFile: "Loading document…",
+
+  // Toolbar & actions
+  outlineTitle: "Toggle Outline (⌘⇧O / Ctrl+Shift+O)",
+  outlineHeading: "Outline",
+  outlineEmpty: "Add # headings to build an outline",
+  findTitle: "Find & Replace (⌘F / Ctrl+F)",
+  historyTitle: "Version History",
+  prefsTitle: "Markdown Settings",
+  toggleModeHint: "Switch Live Preview / Code Mode (⌘E / Ctrl+E)",
+
+  // Formatting bar
+  fmtHeading1: "Heading 1",
+  fmtHeading2: "Heading 2",
+  fmtHeading3: "Heading 3",
+  fmtBold: "Bold (⌘B / Ctrl+B)",
+  fmtItalic: "Italic (⌘I / Ctrl+I)",
+  fmtStrike: "Strikethrough (⌘⇧X / Ctrl+Shift+X)",
+  fmtInlineCode: "Inline Code",
+  fmtQuote: "Blockquote",
+  fmtBullet: "Bullet List",
+  fmtTask: "Task Checkbox",
+  fmtCodeBlock: "Code Block",
+  fmtTable: "Insert Table",
+  fmtLink: "Insert Link (⌘K / Ctrl+K)",
+  fmtHr: "Horizontal Rule",
+
+  // Find & Replace
+  findPlaceholder: "Find…",
+  replacePlaceholder: "Replace…",
+  toggleReplace: "Toggle Replace",
+  matchCase: "Match Case",
+  wholeWord: "Whole Word",
+  useRegex: "Regular Expression",
+  prevMatch: "Previous Match (Shift+Enter)",
+  nextMatch: "Next Match (Enter)",
+  replaceOne: "Replace",
+  replaceAll: "Replace All",
+  closeFind: "Close (Esc)",
+  matchCount: (active: number, total: number) => `${active} / ${total}`,
+  noMatches: "No matches",
+  invalidRegex: "Invalid regex",
+
+  // Go to line
+  gotoTitle: "Go to Line (⌘G / Ctrl+G)",
+  gotoPlaceholder: (max: number) => `Line or line:col (1–${max})`,
+  gotoAction: "Go",
+
+  // Status bar
+  wordsCount: (n: number) => (n === 1 ? "1 word" : `${n} words`),
+  charsCount: (n: number) => `${n} chars`,
+  readingTime: (mins: number) => (mins <= 1 ? "< 1 min read" : `${mins} min read`),
+  cursorPos: (line: number, col: number) => `Ln ${line}, Col ${col}`,
+  eolLabel: "Line ending",
+  utf8Bom: "UTF-8 BOM",
+  utf8: "UTF-8",
+  largeFileMode: "Fast mode",
+  largeFileTooltip:
+    "Large document (>1 MB): Live Preview decorations paused for smooth editing.",
+  clickToEditTable: "Click to edit Markdown table",
+
+  // Preferences
+  prefsFontSize: "Font Size",
+  prefsDecreaseFont: "Decrease font size",
+  prefsIncreaseFont: "Increase font size",
+  prefsReadableWidth: "Readable Line Width",
+  prefsShowOutline: "Show Outline",
+  prefsShowFormatBar: "Formatting Toolbar",
+  prefsSourceLineNumbers: "Line Numbers in Code Mode",
+  copyHash: "Copy version hash",
+  copiedHash: "Copied",
+};
+
+export type MarkdownDict = typeof markdownEn;

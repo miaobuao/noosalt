@@ -1,6 +1,7 @@
 import {
   PKG_APP_STORE,
   PKG_FILES,
+  PKG_MARKDOWN,
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
@@ -85,6 +86,26 @@ export function ChannelGlyph(props: { appId: string; size?: number }) {
         <rect x="3" y="4.5" width="18" height="15" rx="3" />
         <polyline points="7.5 10 10.5 12.5 7.5 15" />
         <line x1="12.5" y1="15" x2="16.5" y2="15" />
+      </svg>
+    );
+  }
+
+  if (props.appId === PKG_MARKDOWN) {
+    return (
+      <svg
+        width={s()}
+        height={s()}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="1.9"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        aria-hidden="true"
+      >
+        <rect x="3" y="5" width="18" height="14" rx="2.5" />
+        <path d="M6.5 15V9l3 3.5L12.5 9v6" />
+        <path d="M16.5 9v6m0 0-2-2m2 2 2-2" />
       </svg>
     );
   }

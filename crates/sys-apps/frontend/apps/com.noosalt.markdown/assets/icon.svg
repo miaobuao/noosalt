@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="md-bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#818CF8"/>
+      <stop offset="52%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#4338CA"/>
+    </linearGradient>
+    <linearGradient id="md-card" x1="14" y1="14" x2="50" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0E7FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#md-bg)"/>
+  <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="15.25" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.5"/>
+  <rect x="12" y="15" width="40" height="34" rx="7" fill="url(#md-card)"/>
+  <path d="M19 40V24L25.5 32.5L32 24V40" stroke="#3730A3" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M42 24V39M42 39L37.5 34.5M42 39L46.5 34.5" stroke="#6366F1" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

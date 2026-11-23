@@ -40,6 +40,7 @@ mod tests {
         for app in [
             "com.noosalt.desktop",
             "com.noosalt.files",
+            "com.noosalt.markdown",
             "com.noosalt.text-editor",
             "com.noosalt.members",
             "com.noosalt.app-store",

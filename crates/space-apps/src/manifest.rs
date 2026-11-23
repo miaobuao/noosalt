@@ -11,6 +11,7 @@ use space_vfs::{
 
 pub const PKG_DESKTOP: &str = "com.noosalt.desktop";
 pub const PKG_FILES: &str = "com.noosalt.files";
+pub const PKG_MARKDOWN: &str = "com.noosalt.markdown";
 pub const PKG_TEXT_EDITOR: &str = "com.noosalt.text-editor";
 pub const PKG_MEMBERS: &str = "com.noosalt.members";
 pub const PKG_APP_STORE: &str = "com.noosalt.app-store";

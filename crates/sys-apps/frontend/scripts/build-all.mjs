@@ -11,6 +11,7 @@ const distRoot = path.resolve(frontendRoot, "..", "dist");
 const SYSTEM_APPS = [
   "com.noosalt.desktop",
   "com.noosalt.files",
+  "com.noosalt.markdown",
   "com.noosalt.text-editor",
   "com.noosalt.members",
   "com.noosalt.app-store",
@@ -86,6 +87,10 @@ async function buildApp(appId) {
     plugins: [solidPlugin()],
     resolve: {
       alias: {
+        "@noosalt/editor-core": path.join(
+          frontendRoot,
+          "packages/editor-core/src/index.ts",
+        ),
         "@noosalt/sdk": path.join(frontendRoot, "packages/sdk/src/index.ts"),
         "@noosalt/sdk-solid": path.join(
           frontendRoot,

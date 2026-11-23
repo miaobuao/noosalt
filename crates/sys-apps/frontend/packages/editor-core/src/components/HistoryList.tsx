@@ -1,6 +1,6 @@
-import { For, Show } from "solid-js";
+import { For, Show, createSignal, onCleanup } from "solid-js";
 import type { FileVersion } from "@noosalt/sdk";
-import type { TextEditorDict } from "../locales";
+import { formatByteSize } from "../document";
 
 function shortHex(hexStr: string, head = 6, tail = 4): string {
   const s = String(hexStr || "");
@@ -8,15 +8,49 @@ function shortHex(hexStr: string, head = 6, tail = 4): string {
   return `${s.slice(0, head)}…${s.slice(-tail)}`;
 }
 
+export interface HistoryListDict {
+  noHistory: string;
+  latest: string;
+  you: string;
+  merged: (n: number) => string;
+  copyHash: string;
+  copiedHash: string;
+}
+
 export interface HistoryListProps {
   versions: FileVersion[];
   myUserHex: string;
-  dict: TextEditorDict;
+  dict: HistoryListDict;
   visible: boolean;
 }
 
 export function HistoryList(props: HistoryListProps) {
+  const [copiedHex, setCopiedHex] = createSignal<string | null>(null);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  onCleanup(() => {
+    if (copyTimer !== null) {
+      clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  });
+
   const ordered = () => props.versions.slice().reverse();
+
+  async function copyVersionHex(hex: string) {
+    if (!hex) return;
+    try {
+      await navigator.clipboard.writeText(hex);
+      setCopiedHex(hex);
+      if (copyTimer !== null) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copyTimer = null;
+        setCopiedHex(null);
+      }, 1400);
+    } catch {
+      // Clipboard may be unavailable inside restricted sandbox contexts.
+    }
+  }
 
   return (
     <div
@@ -35,7 +69,7 @@ export function HistoryList(props: HistoryListProps) {
             const subText = () => {
               const authorShort = shortHex(v.authorUserHex);
               const parts = [
-                props.dict.bytesExact(v.totalLength),
+                formatByteSize(v.totalLength),
                 isSelf() ? `${props.dict.you} · ${authorShort}` : authorShort,
               ];
               if (v.parentCount > 1) {
@@ -43,6 +77,7 @@ export function HistoryList(props: HistoryListProps) {
               }
               return parts.join(" · ");
             };
+            const isCopied = () => copiedHex() === v.versionHex;
             return (
               <div class="history-card">
                 <div class={`history-ico${idx() === 0 ? " latest" : ""}`}>
@@ -69,9 +104,18 @@ export function HistoryList(props: HistoryListProps) {
                         {props.dict.latest}
                       </span>
                     </Show>
-                    <span class="ns-mono history-sub" title={v.versionHex}>
-                      #{String(v.versionHex || "").slice(0, 8)}
-                    </span>
+                    <button
+                      type="button"
+                      class="history-hash-btn ns-mono"
+                      title={props.dict.copyHash}
+                      onClick={() => {
+                        void copyVersionHex(v.versionHex);
+                      }}
+                    >
+                      {isCopied()
+                        ? props.dict.copiedHash
+                        : `#${String(v.versionHex || "").slice(0, 8)}`}
+                    </button>
                   </div>
                   <div class="history-sub" title={v.authorUserHex}>
                     {subText()}

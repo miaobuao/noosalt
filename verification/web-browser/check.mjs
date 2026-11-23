@@ -656,13 +656,13 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .evaluateAll((els) => els.map((e) => e.getAttribute("data-app-launch")));
     assert(
       channelLaunchIds.join(",") ===
-        "com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.text-editor",
-      `Expected Space-First sidebar channels [com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.text-editor], got ${JSON.stringify(channelLaunchIds)}`,
+        "com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor",
+      `Expected Space-First sidebar channels [com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.markdown,com.noosalt.text-editor], got ${JSON.stringify(channelLaunchIds)}`,
     );
     const channelGlyphsOk = await desktopFrame
       .locator("#spaceSidebar [data-app-launch] svg")
-      .evaluateAll((svgs) => svgs.length === 5);
-    assert(channelGlyphsOk, "Expected all 5 built-in Space sidebar channels to render crisp SVG glyphs");
+      .evaluateAll((svgs) => svgs.length === 6);
+    assert(channelGlyphsOk, "Expected all 6 built-in Space sidebar channels to render crisp SVG glyphs");
 
     // 2b. Launch self-hosted Members app -> verify sandbox & Trusted Host invite flow with secret isolation.
     await desktopFrame.locator('[data-app-launch="com.noosalt.members"]').click();

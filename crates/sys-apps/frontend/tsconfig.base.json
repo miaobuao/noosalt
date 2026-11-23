@@ -18,6 +18,7 @@
     "noEmit": true,
     "resolveJsonModule": true,
     "paths": {
+      "@noosalt/editor-core": ["./packages/editor-core/src/index.ts"],
       "@noosalt/sdk": ["./packages/sdk/src/index.ts"],
       "@noosalt/sdk-solid": ["./packages/sdk-solid/src/index.ts"],
       "@noosalt/ui": ["./packages/ui/src/index.ts"]

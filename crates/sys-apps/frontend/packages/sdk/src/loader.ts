@@ -124,7 +124,7 @@ interface BundlePayload {
       (_m, pre: string, q: string, spec: string) => `${pre}${q}${mapSpec(spec)}${q}`,
     );
     out = out.replace(
-      /(\bimport\s*\(\s*)(["'])((?:\.{1,2}\/|\/)[^"']+)\2(\s*\))/g,
+      /(\bimport\s*\(\s*)(["'`])((?:\.{1,2}\/|\/)[^"'`$]+)\2(\s*\))/g,
       (_m, pre: string, q: string, spec: string, post: string) =>
         `${pre}${q}${mapSpec(spec)}${q}${post}`,
     );

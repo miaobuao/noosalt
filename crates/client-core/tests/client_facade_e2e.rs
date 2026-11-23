@@ -822,7 +822,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         let installed_init = host::pkg_list_installed(node, desk.pid)
             .await
             .expect("list installed");
-        assert_eq!(installed_init.len(), 6);
+        assert_eq!(installed_init.len(), 7);
 
         let files = host::proc_spawn_app(node, desk.pid, "com.noosalt.files".to_owned(), None)
             .await
@@ -911,7 +911,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         assert_eq!(before_open.decision, OpenDecisionKind::AutoLaunch);
         assert_eq!(
             before_open.auto_app_id.as_deref(),
-            Some("com.noosalt.text-editor")
+            Some("com.noosalt.markdown")
         );
 
         // Reserved com.noosalt.* impersonation install is rejected.
@@ -973,7 +973,7 @@ fn vfs_os_process_tree_package_store_open_with_and_crdt_lifecycle() {
         .await
         .expect("resolve choose");
         assert_eq!(resolve_choose.decision, OpenDecisionKind::Choose);
-        assert_eq!(resolve_choose.candidates.len(), 2);
+        assert_eq!(resolve_choose.candidates.len(), 3);
 
         let committed = host::sys_commit_open(
             node,

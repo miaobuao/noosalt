@@ -29,8 +29,8 @@ pub use manifest::{
     CAP_INTENT_PICK_FILES, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ,
     CAP_PKG_MANAGE, CAP_PKG_READ, CAP_REALTIME, CAP_SERVICE_BACKGROUND, CAP_SHELL_EXEC, CAP_WM,
     CONTRACT_BUILDER_STATIC, CONTRACT_BUILDER_TSX, CONTRACT_SURFACE_DESKTOP, FileHandlerSpec,
-    LaunchMode, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MEMBERS, PKG_TERMINAL, PKG_TEXT_EDITOR,
-    RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
+    LaunchMode, PKG_APP_STORE, PKG_DESKTOP, PKG_FILES, PKG_MARKDOWN, PKG_MEMBERS, PKG_TERMINAL,
+    PKG_TEXT_EDITOR, RequestedMount, ServiceSpec, UnitActivation, UnitKind, UnitSpec, UnitTrigger,
     build_app_sandboxed, compute_app_tree_hash, is_reserved_system_package,
     validate_app_mount_point, validate_package_id,
 };

@@ -222,18 +222,30 @@ pub fn resolve_open_candidates(
             active_pref_source_space_hex.clone(),
         )
     } else {
-        let non_fallback: Vec<&OpenHandlerCandidate> = candidates
+        let exact_matches: Vec<&OpenHandlerCandidate> = candidates
             .iter()
-            .filter(|c| c.tier != MatchTier::Fallback)
+            .filter(|c| c.tier == MatchTier::Exact)
             .collect();
-        if non_fallback.len() == 1 {
+        if exact_matches.len() == 1 {
             (
                 OpenDecisionKind::AutoLaunch,
-                Some(non_fallback[0].app_id.clone()),
-                non_fallback[0].source_space_hex.clone(),
+                Some(exact_matches[0].app_id.clone()),
+                exact_matches[0].source_space_hex.clone(),
             )
         } else {
-            (OpenDecisionKind::Choose, None, None)
+            let non_fallback: Vec<&OpenHandlerCandidate> = candidates
+                .iter()
+                .filter(|c| c.tier != MatchTier::Fallback)
+                .collect();
+            if non_fallback.len() == 1 {
+                (
+                    OpenDecisionKind::AutoLaunch,
+                    Some(non_fallback[0].app_id.clone()),
+                    non_fallback[0].source_space_hex.clone(),
+                )
+            } else {
+                (OpenDecisionKind::Choose, None, None)
+            }
         }
     };
 
@@ -388,5 +400,65 @@ mod tests {
         assert_eq!(chosen.decision, OpenDecisionKind::AutoLaunch);
         assert_eq!(chosen.auto_app_id.as_deref(), Some("u.test.md-pro"));
         assert_eq!(chosen.active_pref_scope, Some(BindingScope::Space));
+    }
+
+    #[test]
+    fn unique_exact_handler_auto_launches_over_family_handler() {
+        let installed = vec![
+            pkg_with_handlers(
+                "com.noosalt.markdown",
+                true,
+                vec![FileHandlerSpec {
+                    id: "md".into(),
+                    actions: vec!["view".into(), "edit".into()],
+                    mime_types: vec!["text/markdown".into()],
+                    extensions: vec![".md".into(), ".markdown".into()],
+                }],
+            ),
+            pkg_with_handlers(
+                "com.noosalt.text-editor",
+                true,
+                vec![FileHandlerSpec {
+                    id: "te".into(),
+                    actions: vec!["view".into(), "edit".into()],
+                    mime_types: vec!["text/*".into()],
+                    extensions: vec![".txt".into(), ".rs".into()],
+                }],
+            ),
+        ];
+        let md_content = ContentTypeInfo {
+            mime: "text/markdown".into(),
+            extension: ".md".into(),
+        };
+        let auto = resolve_open_candidates(
+            &installed,
+            &[],
+            &OpenResolveRequest {
+                path: "/space/README.md",
+                file_name: "README.md",
+                content: &md_content,
+                action: "edit",
+                writable: true,
+                force_chooser: false,
+            },
+        );
+        assert_eq!(auto.decision, OpenDecisionKind::AutoLaunch);
+        assert_eq!(auto.auto_app_id.as_deref(), Some("com.noosalt.markdown"));
+        assert_eq!(auto.candidates.len(), 2);
+
+        let chooser = resolve_open_candidates(
+            &installed,
+            &[],
+            &OpenResolveRequest {
+                path: "/space/README.md",
+                file_name: "README.md",
+                content: &md_content,
+                action: "edit",
+                writable: true,
+                force_chooser: true,
+            },
+        );
+        assert_eq!(chooser.decision, OpenDecisionKind::Choose);
+        assert_eq!(chooser.candidates.len(), 2);
     }
 }

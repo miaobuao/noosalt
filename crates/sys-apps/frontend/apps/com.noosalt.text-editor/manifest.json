@@ -29,7 +29,7 @@
             "application/yaml"
           ],
           "extensions": [
-            ".txt", ".md", ".markdown", ".json", ".toml", ".yaml", ".yml", ".xml",
+            ".txt", ".json", ".toml", ".yaml", ".yml", ".xml",
             ".csv", ".tsv", ".log", ".ini", ".cfg", ".conf", ".env", ".sh", ".bash",
             ".zsh", ".rs", ".dart", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
             ".html", ".htm", ".css", ".scss", ".svg", ".sql", ".py", ".go", ".c",

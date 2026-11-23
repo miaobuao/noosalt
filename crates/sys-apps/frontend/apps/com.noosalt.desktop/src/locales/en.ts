@@ -1,6 +1,7 @@
 import {
   PKG_APP_STORE,
   PKG_FILES,
+  PKG_MARKDOWN,
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
@@ -55,6 +56,7 @@ export const desktopEn = {
   dismiss: "Dismiss",
   appNames: {
     [PKG_FILES]: "Files",
+    [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "Text Editor",
     [PKG_TERMINAL]: "Terminal",
     [PKG_MEMBERS]: "Members",
