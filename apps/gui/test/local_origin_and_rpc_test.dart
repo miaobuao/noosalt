@@ -1091,4 +1091,173 @@ void main() {
       expect(() => parseVfsWritePolicy('group:short'), throwsArgumentError);
     },
   );
+
+  test(
+    'LocalOriginServer adversarial framing, host/method fuzzing, WS binary rejection, and concurrent RPC burst',
+    () async {
+      final gateway = _RpcTestGateway();
+      final controller = WorkspaceController(
+        gateway: gateway,
+        dataDir: '/tmp/noosalt-adversarial-origin-test',
+      );
+      await controller.bootstrap();
+      final uiDelegate = _StubUiDelegate();
+      final transport = AppWebSurfaceTransport(
+        sdkJsBytes: Uint8List.fromList(utf8.encode('// sdk')),
+        uiKitCssBytes: Uint8List.fromList(utf8.encode(':root{}')),
+      );
+      final dispatcher = HostRpcDispatcher(
+        controller: controller,
+        nodeId: BigInt.one,
+        space: gateway.space,
+        uiDelegate: uiDelegate,
+        transportDelegate: transport,
+        useWebShell: false,
+      );
+      final desktopProc = gateway.makeDesktopProc();
+      dispatcher.registerDesktop(desktopProc);
+      dispatcher.updateDesignState(
+        tokens: const {'--ns-primary': '#3366ff'},
+        env: const {'locale': 'en', 'isDark': true},
+        isDark: true,
+      );
+      transport.bindDispatcher(dispatcher);
+      final desktopServer = await transport.startDesktopOrigin(desktopProc);
+      final client = HttpClient();
+      addTearDown(() async {
+        client.close(force: true);
+        await dispatcher.dispose();
+        await transport.dispose();
+        controller.dispose();
+      });
+
+      // 1. Malformed binary frames over POST /_noosalt/rpc must fail closed with InvalidInput.
+      final malformedFrames = <Uint8List>[
+        Uint8List(0),
+        Uint8List.fromList([0x00, 0x01]),
+        // Claimed header length 0xFFFFFFFF (4 GiB) with 4 bytes payload.
+        Uint8List.fromList([0xff, 0xff, 0xff, 0xff, 1, 2, 3, 4]),
+        // Valid length prefix pointing to invalid UTF-8 bytes.
+        Uint8List.fromList([0x00, 0x00, 0x00, 0x03, 0xff, 0xfe, 0xfd]),
+        // Valid UTF-8 JSON array instead of JSON object header.
+        Uint8List.fromList([0x00, 0x00, 0x00, 0x05, ...utf8.encode('[1,2]')]),
+        // Truncated JSON object header.
+        Uint8List.fromList([0x00, 0x00, 0x00, 0x07, ...utf8.encode('{"metho')]),
+      ];
+      for (final badFrame in malformedFrames) {
+        final resp = await _postRpcRaw(
+          client: client,
+          server: desktopServer,
+          contentType: noosaltFrameMime,
+          body: badFrame,
+        );
+        expect(resp.status, HttpStatus.ok);
+        final decoded =
+            jsonDecode(utf8.decode(resp.body)) as Map<String, dynamic>;
+        expect(decoded['ok'], isFalse);
+        expect(decoded['errorCode'], 'InvalidInput');
+      }
+
+      // 2. Host DNS-rebinding, CORS OPTIONS, wrong method, unsupported media type, and path traversal.
+      final rebindReq = await client.getUrl(
+        Uri.parse('${desktopServer.origin}/assets/main.js'),
+      );
+      rebindReq.headers.set(HttpHeaders.hostHeader, 'evil.attacker.test');
+      final rebindRes = await rebindReq.close();
+      expect(rebindRes.statusCode, HttpStatus.forbidden);
+
+      final optReq = await client.openUrl(
+        'OPTIONS',
+        Uri.parse('${desktopServer.origin}/_noosalt/rpc'),
+      );
+      final optRes = await optReq.close();
+      expect(optRes.statusCode, HttpStatus.forbidden);
+
+      final getRpcReq = await client.getUrl(
+        Uri.parse('${desktopServer.origin}/_noosalt/rpc'),
+      );
+      final getRpcRes = await getRpcReq.close();
+      expect(getRpcRes.statusCode, HttpStatus.methodNotAllowed);
+
+      final badCt = await _postRpcRaw(
+        client: client,
+        server: desktopServer,
+        contentType: 'text/plain',
+        body: Uint8List.fromList(utf8.encode('hello')),
+      );
+      expect(badCt.status, HttpStatus.unsupportedMediaType);
+
+      final nonUpgradeWs = await client.getUrl(
+        Uri.parse('${desktopServer.origin}/_noosalt/events'),
+      );
+      nonUpgradeWs.headers.set('Origin', desktopServer.origin);
+      final nonUpgradeRes = await nonUpgradeWs.close();
+      expect(nonUpgradeRes.statusCode, HttpStatus.badRequest);
+
+      for (final badPath in [
+        '/../etc/passwd',
+        '/%2e%2e/secret',
+        '/_noosalt/unknown',
+      ]) {
+        final r = await client.getUrl(
+          Uri.parse('${desktopServer.origin}$badPath'),
+        );
+        final res = await r.close();
+        expect(res.statusCode, HttpStatus.notFound);
+      }
+
+      // 3. Binary first frame on /_noosalt/events WS must be closed with 4403 immediately.
+      final binWs = await WebSocket.connect(
+        'ws://localhost:${desktopServer.port}/_noosalt/events',
+        headers: {'Origin': desktopServer.origin},
+      );
+      try {
+        final binClosed = Completer<int?>();
+        binWs.listen((_) {}, onDone: () => binClosed.complete(binWs.closeCode));
+        binWs.add(Uint8List.fromList([0xde, 0xad, 0xbe, 0xef]));
+        expect(
+          await binClosed.future.timeout(const Duration(seconds: 2)),
+          4403,
+        );
+      } finally {
+        await binWs.close();
+      }
+
+      // 4. Concurrent binary RPC burst (24 simultaneous writes + reads) with zero corruption.
+      final writes = List.generate(24, (i) async {
+        final payload = Uint8List.fromList(utf8.encode('burst-payload-$i'));
+        final frame = encodeNoosaltFrame(<String, Object?>{
+          'method': 'vfs.write',
+          'params': {'path': '/space/burst-$i.bin'},
+          'binaryKey': 'bytes',
+        }, payload);
+        final resp = await _postRpcRaw(
+          client: client,
+          server: desktopServer,
+          contentType: noosaltFrameMime,
+          body: frame,
+        );
+        expect(resp.status, HttpStatus.ok);
+        final json = jsonDecode(utf8.decode(resp.body)) as Map<String, dynamic>;
+        expect(json['ok'], isTrue);
+      });
+      await Future.wait(writes);
+      for (var i = 0; i < 24; i++) {
+        expect(
+          utf8.decode(gateway.files['/space/burst-$i.bin']!),
+          'burst-payload-$i',
+        );
+      }
+
+      // 5. Server close during active state cleanly terminates listener and rejects new traffic.
+      await desktopServer.close();
+      expect(desktopServer.isClosed, isTrue);
+      final freshClient = HttpClient();
+      addTearDown(() => freshClient.close(force: true));
+      await expectLater(
+        freshClient.getUrl(Uri.parse('${desktopServer.origin}/assets/main.js')),
+        throwsA(isA<SocketException>()),
+      );
+    },
+  );
 }

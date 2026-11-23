@@ -22,6 +22,9 @@ path = "tests/replication.rs"
 name = "conformance"
 path = "tests/conformance.rs"
 
+[[test]]
+name = "dst_chaos"
+path = "tests/dst_chaos.rs"
 
 [dependencies]
 protocol-types.workspace = true
@@ -33,6 +36,7 @@ blake3.workspace = true
 
 [dev-dependencies]
 hex.workspace = true
+test-harness.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
 local-repository.workspace = true

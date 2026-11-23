@@ -1146,7 +1146,53 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.files"]').waitFor({ state: "visible", timeout: 10000 });
     await desktopFrame.locator("#appDrawerCloseBtn").click();
     await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
-    console.log("  -> Scenario 5 passed.");
+    // Adversarial sandbox penetration probes inside the running child iframe:
+    // Verify opaque-origin isolation, blocked parent DOM / localStorage / cookie access,
+    // and strict capability denial for privileged kernel syscalls (proc.spawn / members.list).
+    const probe = await filesFrame.locator("body").evaluate(async () => {
+      const result = {
+        origin: window.origin,
+        parentDomBlocked: false,
+        storageBlocked: false,
+        procSpawnDenied: false,
+        membersDenied: false,
+      };
+      try {
+        void window.top?.document?.title;
+      } catch {
+        result.parentDomBlocked = true;
+      }
+      try {
+        window.localStorage.setItem("__noosalt_probe", "1");
+      } catch {
+        result.storageBlocked = true;
+      }
+      if (globalThis.noosalt && typeof globalThis.noosalt.call === "function") {
+        try {
+          await globalThis.noosalt.call("proc.spawn", { appId: "com.noosalt.terminal" });
+        } catch {
+          result.procSpawnDenied = true;
+        }
+        try {
+          await globalThis.noosalt.call("members.list", {});
+        } catch {
+          result.membersDenied = true;
+        }
+      } else {
+        result.procSpawnDenied = true;
+        result.membersDenied = true;
+      }
+      return result;
+    });
+    assert(
+      probe.origin === "null" && probe.parentDomBlocked && probe.storageBlocked,
+      `Child iframe broke opaque sandbox isolation: ${JSON.stringify(probe)}`,
+    );
+    assert(
+      probe.procSpawnDenied && probe.membersDenied,
+      `Child iframe bypassed kernel capability denial: ${JSON.stringify(probe)}`,
+    );
+    console.log("  -> Scenario 5 passed (including sandbox penetration probes).");
   } finally {
     await ctx.close();
   }
