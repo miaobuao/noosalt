@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 //! Pure QUIC/iroh endpoint, framing, and ALPN router without identity,
 //! authorization, or replication protocol semantics.
 

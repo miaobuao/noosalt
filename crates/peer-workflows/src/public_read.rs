@@ -63,17 +63,15 @@ impl WireValue for PublicReadMirrorManifestV1 {
         };
         let resource_count = decoder.unsigned()?;
         let fact_count = decoder.unsigned()?;
-        let obj_len = decoder.array_len()?;
-        let mut body_object_ids = Vec::with_capacity(obj_len as usize);
         let mut prev: Option<ObjectId> = None;
-        for _ in 0..obj_len {
+        let body_object_ids = decoder.decode_vec(|decoder| {
             let id = ObjectId::decode(decoder)?;
             if prev.is_some_and(|p| p >= id) {
                 return Err(DecodeError::NonCanonical);
             }
             prev = Some(id);
-            body_object_ids.push(id);
-        }
+            Ok(id)
+        })?;
         Ok(Self {
             domain,
             domain_genesis,
@@ -180,65 +178,42 @@ impl WireValue for PublicReadMirrorBundleV1 {
         SchemaVersion::decode(decoder)?;
         let manifest = PublicReadMirrorManifestV1::decode(decoder)?;
 
-        let dc_len = decoder.array_len()?;
-        let mut domain_controls = Vec::with_capacity(dc_len as usize);
-        for _ in 0..dc_len {
-            domain_controls.push(ControlEvidence::decode(decoder)?);
-        }
-
-        let uc_len = decoder.array_len()?;
-        let mut user_controls = Vec::with_capacity(uc_len as usize);
-        for _ in 0..uc_len {
-            user_controls.push(ControlEvidence::decode(decoder)?);
-        }
+        let domain_controls = decoder.decode_vec(ControlEvidence::decode)?;
+        let user_controls = decoder.decode_vec(ControlEvidence::decode)?;
 
         let seal_index: Option<HistorySealIndex> = decoder.optional()?;
 
-        let sf_len = decoder.array_len()?;
-        let mut seal_facts = Vec::with_capacity(sf_len as usize);
-        for _ in 0..sf_len {
+        let seal_facts = decoder.decode_vec(|decoder| {
             decoder.array(2)?;
-            seal_facts.push((
+            Ok((
                 DomainControlId::decode(decoder)?,
                 SignedResourceFact::decode(decoder)?,
-            ));
-        }
+            ))
+        })?;
 
-        let f_len = decoder.array_len()?;
-        let mut facts = Vec::with_capacity(f_len as usize);
-        for _ in 0..f_len {
-            facts.push(SignedResourceFact::decode(decoder)?);
-        }
+        let facts = decoder.decode_vec(SignedResourceFact::decode)?;
 
-        let sp_len = decoder.array_len()?;
-        let mut seal_proofs = Vec::with_capacity(sp_len as usize);
-        for _ in 0..sp_len {
+        let seal_proofs = decoder.decode_vec(|decoder| {
             decoder.array(3)?;
-            seal_proofs.push((
+            Ok((
                 ResourceId::decode(decoder)?,
                 DomainControlId::decode(decoder)?,
                 ResourceSealProof::decode(decoder)?,
-            ));
-        }
+            ))
+        })?;
 
-        let bo_len = decoder.array_len()?;
-        let mut body_objects = Vec::with_capacity(bo_len as usize);
-        for _ in 0..bo_len {
-            body_objects.push(CipherObjectV1::decode(decoder)?);
-        }
+        let body_objects = decoder.decode_vec(CipherObjectV1::decode)?;
 
         let extra_seal_indexes = if len == 10 {
-            let extra_len = decoder.array_len()?;
-            if extra_len == 0 {
-                return Err(DecodeError::NonCanonical);
-            }
-            let mut extra = Vec::with_capacity(extra_len as usize);
-            for _ in 0..extra_len {
+            let extra = decoder.decode_vec(|decoder| {
                 decoder.array(2)?;
-                extra.push((
+                Ok((
                     DomainControlId::decode(decoder)?,
                     HistorySealIndex::decode(decoder)?,
-                ));
+                ))
+            })?;
+            if extra.is_empty() {
+                return Err(DecodeError::NonCanonical);
             }
             extra
         } else {
@@ -258,5 +233,80 @@ impl WireValue for PublicReadMirrorBundleV1 {
         };
         bundle.validate_objects()?;
         Ok(bundle)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRAFTED_GIANT_ARRAY_LENS: [u64; 3] = [u64::MAX, 1_000_000_000, (1_u64 << 32) + 1];
+
+    fn empty_manifest() -> PublicReadMirrorManifestV1 {
+        PublicReadMirrorManifestV1 {
+            domain: AccessDomainId::from_bytes([0x11; 32]),
+            domain_genesis: DomainControlId::from_object_id(ObjectId::from_bytes([0x22; 32])),
+            domain_control_head: DomainControlId::from_object_id(ObjectId::from_bytes([0x33; 32])),
+            seal_control: None,
+            seal_root_hash: None,
+            resource_count: 0,
+            fact_count: 0,
+            body_object_ids: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn mirror_manifest_decode_rejects_giant_array_lengths_without_oom() {
+        let mut prefix = empty_manifest().to_canonical_bytes();
+        assert_eq!(prefix.pop(), Some(0x80)); // empty body_object_ids array
+
+        for declared_len in CRAFTED_GIANT_ARRAY_LENS {
+            let mut tail = Encoder::default();
+            tail.array(declared_len);
+            let mut crafted = prefix.clone();
+            crafted.extend_from_slice(&tail.into_bytes());
+            assert_eq!(
+                PublicReadMirrorManifestV1::from_canonical_bytes(&crafted),
+                Err(DecodeError::Truncated)
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn mirror_bundle_decode_rejects_giant_array_lengths_without_oom() {
+        let manifest = empty_manifest();
+
+        for declared_len in CRAFTED_GIANT_ARRAY_LENS {
+            // Craft giant domain_controls array length.
+            let mut enc = Encoder::default();
+            enc.array(9);
+            SchemaVersion.encode(&mut enc);
+            manifest.encode(&mut enc);
+            enc.array(declared_len);
+            assert_eq!(
+                PublicReadMirrorBundleV1::from_canonical_bytes(&enc.into_bytes()),
+                Err(DecodeError::Truncated)
+            );
+
+            // Craft giant extra_seal_indexes array length on 10-element bundle.
+            let mut enc = Encoder::default();
+            enc.array(10);
+            SchemaVersion.encode(&mut enc);
+            manifest.encode(&mut enc);
+            enc.array(0); // domain_controls
+            enc.array(0); // user_controls
+            enc.null(); // seal_index
+            enc.array(0); // seal_facts
+            enc.array(0); // facts
+            enc.array(0); // seal_proofs
+            enc.array(0); // body_objects
+            enc.array(declared_len); // extra_seal_indexes
+            assert_eq!(
+                PublicReadMirrorBundleV1::from_canonical_bytes(&enc.into_bytes()),
+                Err(DecodeError::Truncated)
+            );
+        }
     }
 }

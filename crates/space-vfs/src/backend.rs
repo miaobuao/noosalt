@@ -38,10 +38,11 @@ pub enum VfsWritePolicy {
 
 impl VfsWritePolicy {
     pub fn format_group_hex(group: &[u8; 32]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(64);
-        for byte in group {
-            use std::fmt::Write as _;
-            let _ = write!(out, "{byte:02x}");
+        for &byte in group {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
         }
         out
     }

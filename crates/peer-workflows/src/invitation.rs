@@ -222,18 +222,12 @@ impl WireValue for StoredClaimerInvitation {
         decoder.array(4)?;
         SchemaVersion::decode(decoder)?;
         let invitation = DomainInvitationV1::decode(decoder)?;
-        let ep_len = decoder.array_len()?;
-        let mut entrypoints = Vec::with_capacity(ep_len as usize);
-        for _ in 0..ep_len {
+        let entrypoints = decoder.decode_vec(|decoder| {
             decoder.array(2)?;
             let ep = EndpointId::decode(decoder)?;
-            let addr_len = decoder.array_len()?;
-            let mut addrs = Vec::with_capacity(addr_len as usize);
-            for _ in 0..addr_len {
-                addrs.push(decoder.text()?.to_owned());
-            }
-            entrypoints.push((ep, addrs));
-        }
+            let addrs = decoder.decode_vec(|decoder| Ok(decoder.text()?.to_owned()))?;
+            Ok((ep, addrs))
+        })?;
         let hint_space_name = decoder.optional_text()?.map(str::to_owned);
         Ok(Self {
             invitation,
@@ -427,6 +421,8 @@ impl WireValue for InvitationEvent {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct InviterInvitationState {
     pub grant: SignedGrantV1,
+    pub domain: AccessDomainId,
+    pub role: Role,
     pub space: Option<SpaceId>,
     pub phase: InviterInvitationPhase,
     pub claimer: Option<Subject>,
@@ -435,15 +431,12 @@ pub(crate) struct InviterInvitationState {
 
 impl InviterInvitationState {
     pub fn status(&self) -> InviterInvitationStatus {
-        let Some(admit) = self.grant.admit_member() else {
-            panic!("inviter state must hold AdmitMember grant");
-        };
         InviterInvitationStatus {
             invitation: self.grant.grant_id,
             inviter: self.grant.issuer.subject,
-            domain: admit.domain,
+            domain: self.domain,
             space: self.space,
-            role: admit.role,
+            role: self.role,
             phase: self.phase,
             claimer: self.claimer,
             operation: self.operation,
@@ -534,6 +527,8 @@ impl InvitationIndex {
                     grant.grant_id,
                     InviterInvitationState {
                         grant: (**grant).clone(),
+                        domain: admit.domain,
+                        role: admit.role,
                         space: *space,
                         phase: InviterInvitationPhase::Active,
                         claimer: None,
@@ -752,9 +747,11 @@ impl InvitationIndex {
         for _ in 0..inviter_count {
             decoder.array(5)?;
             let grant = SignedGrantV1::decode(decoder)?;
-            if grant.admit_member().is_none() {
+            let Some(admit) = grant.admit_member() else {
                 return Err(DecodeError::InvalidValue);
-            }
+            };
+            let domain = admit.domain;
+            let role = admit.role;
             let space: Option<SpaceId> = decoder.optional()?;
             let phase = match decoder.unsigned()? {
                 0 => InviterInvitationPhase::Active,
@@ -770,6 +767,8 @@ impl InvitationIndex {
                     id,
                     InviterInvitationState {
                         grant,
+                        domain,
+                        role,
                         space,
                         phase,
                         claimer,
@@ -781,7 +780,7 @@ impl InvitationIndex {
                 return Err(DecodeError::InvalidValue);
             }
         }
-        let claimer_count = decoder.array_len()?;
+        let claimer_count = decoder.bounded_array_len()?;
         let mut claimer = BTreeMap::new();
         for _ in 0..claimer_count {
             decoder.array(15)?;
@@ -832,5 +831,84 @@ impl InvitationIndex {
             ephemeral_challenges: BTreeMap::new(),
             ephemeral_order: VecDeque::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use protocol_crypto::CeremonySecret;
+    use protocol_types::{
+        DeviceId, DeviceRef, Ed25519Signature, ObjectId, ProtocolProfileId, UserControlId, UserId,
+    };
+    use replica_kernel::GrantAction;
+
+    const CRAFTED_GIANT_ARRAY_LENS: [u64; 3] = [u64::MAX, 1_000_000_000, (1_u64 << 32) + 1];
+
+    fn sample_invitation() -> DomainInvitationV1 {
+        let secret = CeremonySecret::from_bytes([0x42; 32]);
+        let domain = AccessDomainId::from_bytes([0x11; 32]);
+        let domain_genesis = DomainControlId::from_object_id(ObjectId::from_bytes([0x22; 32]));
+        let issuer = DeviceRef {
+            subject: Subject {
+                user: UserId::from_bytes([0x33; 32]),
+                device: DeviceId::from_bytes([0x44; 32]),
+            },
+            control: UserControlId::from_object_id(ObjectId::from_bytes([0x55; 32])),
+        };
+        let grant = SignedGrantV1 {
+            grant_id: secret.invitation_id(),
+            protocol_profile: ProtocolProfileId::from_bytes([0x66; 32]),
+            issuer,
+            ticket_public_key: secret.ticket_public_key(),
+            expires_at_unix_secs: None,
+            action: GrantAction::AdmitMember {
+                domain,
+                domain_genesis,
+                space: None,
+                role: Role::Editor,
+                include_history: false,
+                audience: GrantAudience::Open { max_uses: None },
+            },
+            signature: Ed25519Signature::from_bytes([0x77; 64]),
+        };
+        DomainInvitationV1 {
+            grant,
+            secret,
+            issuer_endpoint: EndpointId::from_bytes([0x88; 32]),
+            issuer_controls: Vec::new(),
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn stored_claimer_invitation_decode_rejects_giant_array_lengths_without_oom() {
+        let invitation = sample_invitation();
+        for declared_len in CRAFTED_GIANT_ARRAY_LENS {
+            // Craft giant entrypoints outer array length.
+            let mut enc = Encoder::default();
+            enc.array(4);
+            SchemaVersion.encode(&mut enc);
+            invitation.encode(&mut enc);
+            enc.array(declared_len);
+            assert_eq!(
+                StoredClaimerInvitation::from_canonical_bytes(&enc.into_bytes()),
+                Err(DecodeError::Truncated)
+            );
+
+            // Craft giant nested addrs array length inside first entrypoint.
+            let mut enc = Encoder::default();
+            enc.array(4);
+            SchemaVersion.encode(&mut enc);
+            invitation.encode(&mut enc);
+            enc.array(1);
+            enc.array(2);
+            EndpointId::from_bytes([0x99; 32]).encode(&mut enc);
+            enc.array(declared_len);
+            assert_eq!(
+                StoredClaimerInvitation::from_canonical_bytes(&enc.into_bytes()),
+                Err(DecodeError::Truncated)
+            );
+        }
     }
 }

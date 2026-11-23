@@ -69,7 +69,7 @@ impl NamespaceLock {
 
 impl Drop for NamespaceLock {
     fn drop(&mut self) {
-        let _ = self.request_release();
+        if let Err(_err) = self.request_release() {}
     }
 }
 
@@ -123,7 +123,7 @@ pub(super) async fn request_exclusive_lock(
     let on_reject = Closure::once(move |_err: JsValue| {
         resolve_oneshot(&rej_slot, Err(RepositoryError::Unavailable));
     });
-    let _ = lock_promise.catch(&on_reject);
+    drop(lock_promise.catch(&on_reject));
 
     let releaser = match fut.await {
         Ok(releaser) => releaser,
@@ -471,9 +471,9 @@ impl NamespaceLease {
 
 impl Drop for NamespaceLease {
     fn drop(&mut self) {
-        if self.armed {
-            let _ = self.start_cleanup();
-        }
+        if self.armed
+            && let Err(_err) = self.start_cleanup()
+        {}
     }
 }
 

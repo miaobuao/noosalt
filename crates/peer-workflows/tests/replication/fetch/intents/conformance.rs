@@ -89,14 +89,17 @@ impl<'a> Replay<'a> {
             .len();
         [
             status,
-            self.receiver
-                .session
-                .pending_file_fetches(&handle)
-                .unwrap()
-                .count() as i64,
-            self.receiver.session.file_fetches(&handle).unwrap().count() as i64,
-            collectible as i64,
-            self.receiver.audit.commits.get() as i64,
+            i64::try_from(
+                self.receiver
+                    .session
+                    .pending_file_fetches(&handle)
+                    .unwrap()
+                    .count(),
+            )
+            .unwrap(),
+            i64::try_from(self.receiver.session.file_fetches(&handle).unwrap().count()).unwrap(),
+            i64::try_from(collectible).unwrap(),
+            i64::try_from(self.receiver.audit.commits.get()).unwrap(),
             self.result,
             self.value,
             self.round.as_ref().map_or(-1, |round| {

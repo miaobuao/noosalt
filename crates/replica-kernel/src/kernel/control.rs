@@ -320,7 +320,7 @@ impl Kernel {
                 .map(|(resource, ids)| (resource, CanonicalSet::new(ids)))
                 .collect(),
         )
-        .unwrap();
+        .map_err(|_| RuleError::NonClosedSeal)?;
         if seal.commitment() != record.request.body.action.seal {
             return Err(RuleError::NonClosedSeal);
         }
@@ -351,7 +351,13 @@ impl Kernel {
                 let mut pending = vec![(*id, false)];
                 while let Some((id, expanded)) = pending.pop() {
                     if expanded {
-                        facts.push(self.files.fact(id).unwrap().original().clone());
+                        facts.push(
+                            self.files
+                                .fact(id)
+                                .ok_or(RuleError::MissingFact(id))?
+                                .original()
+                                .clone(),
+                        );
                     } else if visited.insert(id) {
                         let fact = self.files.fact(id).ok_or(RuleError::MissingFact(id))?;
                         pending.push((id, true));

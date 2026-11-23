@@ -767,7 +767,7 @@ mod tests {
 
         const MEMBER_COUNT: u32 = 2_048;
         let mut predecessor = dom_gen.id();
-        let mut control_ids = Vec::with_capacity(MEMBER_COUNT as usize);
+        let mut control_ids = Vec::with_capacity(usize::try_from(MEMBER_COUNT).unwrap());
         for i in 0..MEMBER_COUNT {
             let user = member_user(i);
             let change = if i % 2 == 0 {

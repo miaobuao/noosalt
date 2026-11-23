@@ -50,7 +50,7 @@ fn responses_wrap_original_encodings_and_reject_shape_namespace_or_version_chang
     for (tag, value) in responses().into_iter().enumerate() {
         // The envelope framing is specified independently of its implementation;
         // original signature bytes retain their existing encoding and identity.
-        let mut expected = vec![0x83, 1, tag as u8];
+        let mut expected = vec![0x83, 1, u8::try_from(tag).unwrap()];
         match &value {
             ReplicaUserControlResponse::Head(id) => {
                 expected.extend([0x58, 0x20]);
@@ -163,7 +163,7 @@ fn recovery_responses_share_original_encodings_and_reject_empty_heads_or_mismatc
         to_recovery(unavailable),
     ];
     for (tag, value) in values.iter().enumerate() {
-        let mut expected = vec![0x83, 1, tag as u8];
+        let mut expected = vec![0x83, 1, u8::try_from(tag).unwrap()];
         match value {
             RecoveryUserControlResponse::Heads(ids) => {
                 expected.push(0x82);

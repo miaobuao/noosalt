@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use peer_workflows::ResourceSession;
 use protocol_crypto::DomainIndexKey;
@@ -50,7 +50,7 @@ impl<'h> FileFetchAttempts<'h> {
         if !self
             .active
             .lock()
-            .expect("file-fetch attempt index poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key)
         {
             return Ok(None);
@@ -78,7 +78,7 @@ impl Drop for AttemptSlot {
         if let Some(registry) = self.registry.upgrade() {
             registry
                 .lock()
-                .expect("file-fetch attempt index poisoned")
+                .unwrap_or_else(PoisonError::into_inner)
                 .remove(&self.key);
         }
     }

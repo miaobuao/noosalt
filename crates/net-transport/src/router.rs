@@ -80,14 +80,14 @@ impl NetRouter {
     }
 
     pub async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.send(true);
+        if let Err(_err) = self.shutdown_tx.send(true) {}
         for handler in self.protocols.values() {
             handler.shutdown().await;
         }
         self.endpoint.close().await;
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
-        }
+        if let Some(task) = self.task.take()
+            && let Err(_err) = task.await
+        {}
     }
 }
 
@@ -130,7 +130,7 @@ async fn dispatch_incoming(
         conn.close_with_code(0, b"unsupported protocol");
         return;
     };
-    let _ = handler.accept(conn).await;
+    if let Err(_err) = handler.accept(conn).await {}
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

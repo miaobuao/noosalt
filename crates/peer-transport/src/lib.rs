@@ -4,6 +4,11 @@
 //! borrowing its kernel across network waits. A completed device connection
 //! still requires ordinary kernel qualifications for every resource operation.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 mod body;
 mod catalog;
 mod connection;

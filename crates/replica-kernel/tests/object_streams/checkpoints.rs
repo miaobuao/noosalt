@@ -4,7 +4,7 @@ use super::*;
 
 fn resume_chunker(chunker: FileChunker, key: &DomainIndexKey) -> FileChunker {
     let bytes = Zeroizing::new(chunker.checkpoint().to_canonical_bytes());
-    assert!(bytes.len() <= MAX_CHUNK_BYTES as usize + 100);
+    assert!(bytes.len() <= usize::try_from(MAX_CHUNK_BYTES).unwrap() + 100);
     let checkpoint = ChunkingCheckpoint::from_canonical_bytes(&bytes).unwrap();
     let resumed = FileChunker::resume(checkpoint, key).unwrap();
     assert_eq!(resumed.received_length(), chunker.received_length());
@@ -19,11 +19,13 @@ fn resume_chunker(chunker: FileChunker, key: &DomainIndexKey) -> FileChunker {
 fn chunker_checkpoints_preserve_unprocessed_bytes_pending_cuts_and_explicit_eof() {
     let key = index();
     let input = fixture();
-    let expected = boundaries(&input, &[MAX_CHUNK_BYTES as usize]);
+    let max_chunk = usize::try_from(MAX_CHUNK_BYTES).unwrap();
+    let min_chunk = usize::try_from(MIN_CHUNK_BYTES).unwrap();
+    let expected = boundaries(&input, &[max_chunk]);
     let mut chunker = resume_chunker(FileChunker::new(&key), &key);
     let mut cursor = 0;
     let mut cuts = Vec::new();
-    let packets = [17, MIN_CHUNK_BYTES as usize + 3, MAX_CHUNK_BYTES as usize];
+    let packets = [17, min_chunk + 3, max_chunk];
     let mut packet = 0;
     while cursor < input.len() {
         let end = (cursor + packets[packet % packets.len()]).min(input.len());
@@ -46,7 +48,7 @@ fn chunker_checkpoints_preserve_unprocessed_bytes_pending_cuts_and_explicit_eof(
     assert!(chunker.is_complete());
     assert_eq!(cuts, expected);
     assert_eq!(chunker.push(b"late"), Err(ObjectError::InputFinished));
-    for short in [&b""[..], &b"x"[..], &input[..MAX_CHUNK_BYTES as usize]] {
+    for short in [&b""[..], &b"x"[..], &input[..max_chunk]] {
         let mut chunker = FileChunker::new(&key);
         assert_eq!(chunker.push(short).unwrap(), short.len());
         chunker.finish_input();
@@ -98,7 +100,7 @@ fn chunker_checkpoint_rejects_wrong_keys_bad_lengths_and_impossible_progress() {
     trailing.push(0);
     assert!(ChunkingCheckpoint::from_canonical_bytes(&trailing).is_err());
 
-    let oversized = vec![0; MAX_CHUNK_BYTES as usize + 1];
+    let oversized = vec![0; usize::try_from(MAX_CHUNK_BYTES).unwrap() + 1];
     for (processed, eof, buffer) in [
         (1, 0, &b""[..]),
         (0, 2, &b""[..]),

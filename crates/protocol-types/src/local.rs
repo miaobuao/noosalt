@@ -207,6 +207,7 @@ pub struct RecordRevision(u64);
 
 impl RecordRevision {
     pub const FIRST: Self = Self(1);
+    pub const SECOND: Self = Self(2);
 
     pub fn from_u64(value: u64) -> Option<Self> {
         (value != 0).then_some(Self(value))

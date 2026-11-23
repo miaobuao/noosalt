@@ -347,7 +347,12 @@ impl Kernel {
         // fabricate a different resource state. Every contributor must pass.
         let mut last_policy = None;
         for id in &history {
-            let policy = self.files.fact(*id).unwrap().body().policy;
+            let policy = self
+                .files
+                .fact(*id)
+                .ok_or(RuleError::MissingFact(*id))?
+                .body()
+                .policy;
             if last_policy == Some(policy) {
                 continue;
             }

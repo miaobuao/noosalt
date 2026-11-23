@@ -216,7 +216,12 @@ fn constructing_and_submitting_an_edit_does_not_complete_guarded_commit_with_mis
     let mut objects = CountObjects::default();
     let key = index();
     let mut entropy = Entropy(0x40);
-    let prefix = seal_chunk(&key, &vec![0; MAX_CHUNK_BYTES as usize], &mut entropy).unwrap();
+    let prefix = seal_chunk(
+        &key,
+        &vec![0; usize::try_from(MAX_CHUNK_BYTES).unwrap()],
+        &mut entropy,
+    )
+    .unwrap();
     let tail = seal_chunk(&key, b"untouched private tail", &mut entropy).unwrap();
     let missing = tail.object.id();
     session

@@ -461,7 +461,7 @@ impl Kernel {
         let seal = self
             .files
             .validate_seal(authority.domain_seal_basis(base)?, additions)?;
-        let authority = self.domains.get_mut(&domain).unwrap();
+        let authority = self.domains.get_mut(&domain).ok_or(RuleError::WrongScope)?;
         authority.finish(id, &seal)?;
         let is_forked = authority.status() == ControlStatus::Fork;
         let still_in_scope = removed_user.is_some_and(|user| authority.is_user_in_scope(user));
@@ -497,14 +497,14 @@ impl Kernel {
             }
             claims.entry(fact.body().resource).or_default().push(*id);
         }
-        Ok(HistorySealIndex::new(
+        HistorySealIndex::new(
             domain,
             claims
                 .into_iter()
                 .map(|(resource, ids)| (resource, protocol_types::CanonicalSet::new(ids)))
                 .collect(),
         )
-        .unwrap())
+        .map_err(|_| RuleError::NonClosedSeal)
     }
 
     /// Build and validate the additions to the current completed seal.
@@ -856,7 +856,7 @@ impl Kernel {
                 .collect();
         let mut suspended_any = false;
         for domain in affected {
-            let authority = self.domains.get_mut(&domain).unwrap();
+            let authority = self.domains.get_mut(&domain).ok_or(RuleError::WrongScope)?;
             let was_suspended = authority.management_suspended();
             authority.suspend_management()?;
             if !was_suspended && authority.management_suspended() {

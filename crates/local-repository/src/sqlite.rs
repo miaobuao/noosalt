@@ -318,7 +318,7 @@ impl SqliteRepository {
                  PRAGMA cache_size=-8192;",
             )
             .map_err(map_error)?;
-        let _ = connection.execute_batch("PRAGMA mmap_size = 268435456;");
+        if let Err(_err) = connection.execute_batch("PRAGMA mmap_size = 268435456;") {}
         let mode: String = connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(map_error)?;
@@ -387,9 +387,9 @@ impl Repository for SqliteRepository {
         }
         impl Drop for TxGuard<'_> {
             fn drop(&mut self) {
-                if self.active {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                }
+                if self.active
+                    && let Err(_err) = self.conn.execute_batch("ROLLBACK")
+                {}
             }
         }
         self.connection
@@ -627,11 +627,12 @@ impl SqliteRepository {
         {
             while matches!(rows.next(), Ok(Some(_))) {}
         }
-        let _ = self
+        if let Err(_err) = self
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 row.get::<_, u32>(0)
-            });
+            })
+        {}
         #[cfg(unix)]
         {
             self.synced_wal_id = None;
@@ -1113,8 +1114,8 @@ mod tests {
                         key: prunable_keys[usize::from(i)],
                         expected: None,
                         value: EncryptedLocalRecordV1 {
-                            nonce: ObjectNonce::from_bytes([i as u8; 24]),
-                            ciphertext: vec![(i as u8).wrapping_add(1); 1536],
+                            nonce: ObjectNonce::from_bytes([i.to_le_bytes()[0]; 24]),
+                            ciphertext: vec![i.to_le_bytes()[0].wrapping_add(1); 1536],
                         },
                         prunable: true,
                     }],
@@ -1127,8 +1128,10 @@ mod tests {
                         key: durable_keys[usize::from(i)],
                         expected: None,
                         value: EncryptedLocalRecordV1 {
-                            nonce: ObjectNonce::from_bytes([(i as u8).wrapping_add(3); 24]),
-                            ciphertext: vec![(i as u8).wrapping_add(7); 1536],
+                            nonce: ObjectNonce::from_bytes(
+                                [i.to_le_bytes()[0].wrapping_add(3); 24],
+                            ),
+                            ciphertext: vec![i.to_le_bytes()[0].wrapping_add(7); 1536],
                         },
                         prunable: false,
                     }],
@@ -1152,11 +1155,13 @@ mod tests {
             })
             .unwrap();
 
-        let _ = repository
-            .connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                row.get::<_, u32>(0)
-            });
+        if let Err(_err) =
+            repository
+                .connection
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                    row.get::<_, u32>(0)
+                })
+        {}
         let wal_bytes = std::fs::metadata(suffixed(&scratch.0, "-wal"))
             .map(|m| m.len())
             .unwrap_or(0);

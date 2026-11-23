@@ -82,7 +82,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -246,7 +248,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -325,7 +329,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -485,7 +491,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -573,7 +581,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -676,7 +686,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 
@@ -764,7 +776,9 @@ impl<R: Repository> ResourceSession<R> {
         self.outbox.apply(&event, &self.kernel)?;
         self.persist_event(SessionEvent::ManagementOutbox(event), Vec::new(), entropy)?;
         Ok(OutboxExecution::Queued(
-            self.outbox.status(id).expect("enqueued outbox entry"),
+            self.outbox
+                .status(id)
+                .ok_or(IntentError::InvalidOutboxOperation)?,
         ))
     }
 }

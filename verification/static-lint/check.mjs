@@ -376,6 +376,50 @@ export function checkCrateLintParity(rootTomlText, memberManifests) {
   return errors;
 }
 
+const REQUIRED_PANIC_FREE_LINTS = [
+  'clippy::unwrap_used',
+  'clippy::expect_used',
+  'clippy::panic',
+];
+
+export function checkPanicFreeCrates(crateLibs) {
+  const errors = [];
+  for (const { crateName, relPath, text } of crateLibs) {
+    const clean = stripRustTestsAndComments(text);
+    const denied = new Set();
+    const attrRe = /#!\s*\[\s*(?:cfg_attr\s*\(\s*not\s*\(\s*test\s*\)\s*,\s*)?deny\s*\(([^)]*)\)\s*\)?\s*\]/g;
+    for (const m of clean.matchAll(attrRe)) {
+      for (const item of m[1].split(',')) {
+        const trimmed = item.trim();
+        if (trimmed) denied.add(trimmed);
+      }
+    }
+    const missing = REQUIRED_PANIC_FREE_LINTS.filter((lint) => !denied.has(lint));
+    if (missing.length > 0) {
+      errors.push(
+        `${relPath} (${crateName}): missing #![cfg_attr(not(test), deny(${missing.join(', ')}))]`,
+      );
+    }
+  }
+  return errors;
+}
+
+export function checkBoundedDecoderAllocations(rustFiles) {
+  const errors = [];
+  const re = /\bVec\s*::\s*with_capacity\s*\([^;{}]*\bas\s+usize\b/g;
+  for (const { relPath, text } of rustFiles) {
+    if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;
+    const clean = stripRustTestsAndComments(text);
+    for (const m of clean.matchAll(re)) {
+      const line = clean.slice(0, m.index).split('\n').length;
+      errors.push(
+        `${relPath}:${line}: unbounded \`Vec::with_capacity(... as usize)\` is forbidden in production Rust; use Decoder::decode_vec / Decoder::bounded_vec or usize::try_from`,
+      );
+    }
+  }
+  return errors;
+}
+
 export function checkRustPurity(rustFiles) {
   const errors = [];
   for (const { crateName, relPath, text } of rustFiles) {
@@ -690,8 +734,17 @@ export function runAllStaticLintChecks(repoRoot = root) {
   }));
 
   const rustFiles = [];
+  const crateLibs = [];
   for (const pkg of wsPackages) {
     const srcDir = join(pkg.manifest_path.replace(/\/Cargo\.toml$/, ''), 'src');
+    const libPath = join(srcDir, 'lib.rs');
+    if (existsSync(libPath)) {
+      crateLibs.push({
+        crateName: pkg.name,
+        relPath: relative(repoRoot, libPath).replaceAll('\\', '/'),
+        text: readFileSync(libPath, 'utf8'),
+      });
+    }
     for (const file of walkFiles(srcDir, (f) => f.endsWith('.rs'))) {
       rustFiles.push({
         crateName: pkg.name,
@@ -750,6 +803,8 @@ export function runAllStaticLintChecks(repoRoot = root) {
   const allErrors = [
     ...checkWorkspaceDag(wsPackages),
     ...checkCrateLintParity(rootTomlText, memberManifests),
+    ...checkPanicFreeCrates(crateLibs),
+    ...checkBoundedDecoderAllocations(rustFiles),
     ...checkRustPurity(rustFiles),
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),

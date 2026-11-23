@@ -148,7 +148,9 @@ impl<'h> FileFetchSchedule<'h> {
             }
             self.remaining = count;
         }
-        let source = self.source.as_ref().unwrap();
+        let Some(source) = self.source.as_ref() else {
+            return Ok(None);
+        };
         if let Err(error) = session
             .kernel()?
             .check_device_session(source.session(), source.observation())
@@ -158,10 +160,12 @@ impl<'h> FileFetchSchedule<'h> {
             self.remaining = 0;
             return Err(error.into());
         }
-        let id = session
-            .next_file_fetch(self.handle)?
-            .expect("nonempty pending index")
-            .id;
+        let Some(next) = session.next_file_fetch(self.handle)? else {
+            self.source = None;
+            self.remaining = 0;
+            return Ok(None);
+        };
+        let id = next.id;
         self.remaining -= 1;
         Ok(Some(FileFetchTurn {
             id,

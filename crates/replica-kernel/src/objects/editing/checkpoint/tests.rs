@@ -234,7 +234,7 @@ fn edit_checkpoints_reject_changed_contexts_phase_drift_and_inconsistent_lengths
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn edit_recovery_keeps_only_unconsumed_source_bytes_and_rederives_pending_cuts() {
-    let fixture = Fixture::new(&vec![0x5a; MAX_CHUNK_BYTES as usize]);
+    let fixture = Fixture::new(&vec![0x5a; usize::try_from(MAX_CHUNK_BYTES).unwrap()]);
     let mut edit = fixture.edit(0..0);
     edit.push(b"x").unwrap();
     edit.finish_input();

@@ -164,7 +164,7 @@ impl<'a> SourceReplay<'a> {
                             &object,
                             next.expect("source output outside selected traversal")
                         );
-                        self.value = self.position as i64;
+                        self.value = i64::try_from(self.position).unwrap();
                         self.position += 1;
                         2
                     }
@@ -203,7 +203,7 @@ impl<'a> SourceReplay<'a> {
             }
             _ => panic!("unknown source replay action"),
         }
-        self.reads = (self.source.objects.inner.reads.get() - before) as i64;
+        self.reads = i64::try_from(self.source.objects.inner.reads.get() - before).unwrap();
     }
 
     fn observation(&mut self) -> [i64; 6] {
@@ -215,7 +215,7 @@ impl<'a> SourceReplay<'a> {
             (0, 0)
         );
         [
-            self.position as i64,
+            i64::try_from(self.position).unwrap(),
             i64::from(is_invalidated(&mut self.invalidated)),
             i64::from(self.source.objects.store_id() == STORE),
             self.result,

@@ -108,6 +108,7 @@ pub struct ValidatedResourceSealChain<'a> {
     domain: AccessDomainId,
     resource: ResourceId,
     base: DomainControlId,
+    through: DomainControlId,
     proofs: &'a [(DomainControlId, ResourceSealProof)],
 }
 
@@ -125,7 +126,7 @@ impl ValidatedResourceSealChain<'_> {
     }
 
     pub fn through(&self) -> DomainControlId {
-        self.proofs.last().unwrap().0
+        self.through
     }
 
     pub fn proofs(&self) -> &[(DomainControlId, ResourceSealProof)] {
@@ -193,6 +194,7 @@ impl ResourceHistory {
             domain: validated.domain,
             resource: validated.resource,
             base: validated.base,
+            through: validated.through,
             proofs: path.proofs(),
         })
     }
@@ -213,7 +215,7 @@ impl ResourceHistory {
             domain: path.anchor().domain,
             resource: path.anchor().resource,
             base: path.anchor().policy,
-            through: path.proofs().last().unwrap().0,
+            through: path.proofs().last().ok_or(RuleError::NonClosedSeal)?.0,
             facts: prefix,
         })
     }

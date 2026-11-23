@@ -912,7 +912,9 @@ async fn sync_domain_via_rbsr<
                 && inner.is_current_epoch(epoch)
                 && !conn.is_closed()
             {
-                let client_ref = client.as_ref().expect("active domain sync client");
+                let client_ref = client
+                    .as_ref()
+                    .ok_or(RuntimeError::Transport(TransportError::Finished))?;
                 let (cursors, already_complete) =
                     with_web_object_prefetch_unflushed(inner, |state| {
                         if !state.sync_state.is_current_epoch(epoch) {
@@ -926,21 +928,19 @@ async fn sync_domain_via_rbsr<
                             ..
                         } = state;
                         let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                        let mut out = None;
-                        host.with_session_and_objects(|session, objects, _| {
-                            out = Some(session.prepare_domain_body_cursors(
-                                objects,
-                                client_ref.session(),
-                                client_ref.observation(),
-                                &index,
-                                domain,
-                                &remaining_targets,
-                                BODY_BATCH_MAX_CURSORS,
-                                &mut body_intake,
-                            )?);
-                            Ok(())
-                        })?;
-                        let (cursors, already_complete) = out.unwrap();
+                        let (cursors, already_complete) =
+                            host.with_session_and_objects(|session, objects, _| {
+                                Ok(session.prepare_domain_body_cursors(
+                                    objects,
+                                    client_ref.session(),
+                                    client_ref.observation(),
+                                    &index,
+                                    domain,
+                                    &remaining_targets,
+                                    BODY_BATCH_MAX_CURSORS,
+                                    &mut body_intake,
+                                )?)
+                            })?;
                         for key in &already_complete {
                             verified_complete_bodies.insert((domain, key.resource, key.fact));
                         }
@@ -984,7 +984,9 @@ async fn sync_domain_via_rbsr<
                     max_bytes: BODY_BATCH_MAX_BYTES,
                     max_objects: BODY_BATCH_MAX_OBJECTS,
                 };
-                let active_client = client.take().expect("active domain sync client");
+                let active_client = client
+                    .take()
+                    .ok_or(RuntimeError::Transport(TransportError::Finished))?;
                 let Some((next_client, resp)) =
                     exchange_domain_sync(inner, epoch, active_client, &req).await?
                 else {
@@ -1001,7 +1003,9 @@ async fn sync_domain_via_rbsr<
                     return Err(RuntimeError::Transport(TransportError::WrongProtocol));
                 };
 
-                let client_ref = client.as_ref().expect("active domain sync client");
+                let client_ref = client
+                    .as_ref()
+                    .ok_or(RuntimeError::Transport(TransportError::Finished))?;
                 let outcome = inner.with_state(|state| {
                     if !state.sync_state.is_current_epoch(epoch) {
                         return Err(RuntimeError::Rule(
@@ -1016,8 +1020,7 @@ async fn sync_domain_via_rbsr<
                         ..
                     } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                    let mut out = None;
-                    host.with_session_and_objects(|session, objects, _| {
+                    let outcome = host.with_session_and_objects(|session, objects, _| {
                         let res = session.receive_domain_body_chunks(
                             objects,
                             client_ref.observation(),
@@ -1038,10 +1041,8 @@ async fn sync_domain_via_rbsr<
                                 &res.incomplete_claimed,
                             )?;
                         }
-                        out = Some(res);
-                        Ok(())
+                        Ok(res)
                     })?;
-                    let outcome = out.unwrap();
                     for key in &outcome.completed {
                         verified_complete_bodies.insert((domain, key.resource, key.fact));
                     }
@@ -1106,27 +1107,27 @@ async fn sync_domain_via_rbsr<
         }
         .await;
 
-        let _ = inner.with_state(|state| {
+        if let Err(_err) = inner.with_state(|state| {
             let host = state.host_mut()?;
             host.with_session_and_objects(|session, _, _| {
                 session.cancel_domain_body_intake(body_intake)?;
                 Ok(())
             })?;
             Ok(())
-        });
+        }) {}
 
         match body_loop_res {
             Ok(_) => {}
             Err(RuntimeError::Rule(replica_kernel::RuleError::StaleGeneration)) => {
-                if let Some(client) = client {
-                    let _ = client.finish();
-                }
+                if let Some(client) = client
+                    && let Err(_err) = client.finish()
+                {}
                 return Ok((changed, false));
             }
             Err(err) if detect_stale_control && is_control_stale_err(&err) => {
-                if let Some(client) = client {
-                    let _ = client.finish();
-                }
+                if let Some(client) = client
+                    && let Err(_err) = client.finish()
+                {}
                 return Ok((changed, true));
             }
             Err(err) => return Err(err),
@@ -1150,7 +1151,7 @@ async fn sync_domain_via_rbsr<
                 if state.gc_policy.auto_collect_superseded {
                     let any_superseded = state.host.as_mut().is_some_and(|host| {
                         let mut superseded = false;
-                        let _ = host.with_session_and_objects(|session, _, caller| {
+                        if let Err(_err) = host.with_session_and_objects(|session, _, caller| {
                             let kernel = session.kernel()?;
                             for key in &completed_versions {
                                 let target = ResourceRef {
@@ -1168,24 +1169,24 @@ async fn sync_domain_via_rbsr<
                                 }
                             }
                             Ok(())
-                        });
+                        }) {}
                         superseded
                     });
                     if any_superseded && let Ok(keep) = state.resolve_gc_keep_roots() {
                         let RuntimeState { host, entropy, .. } = state;
-                        if let Some(host) = host.as_mut() {
-                            let _ = host.collect_garbage(&keep, entropy);
+                        if let Some(host) = host.as_mut()
+                            && let Err(_err) = host.collect_garbage(&keep, entropy)
+                        {
                         }
                     }
                 }
                 Ok(())
             })?;
         }
-        if let Some(client) = client {
-            let _ = client.finish();
-        }
-    } else {
-        let _ = client.finish();
+        if let Some(client) = client
+            && let Err(_err) = client.finish()
+        {}
+    } else if let Err(_err) = client.finish() {
     }
 
     Ok((changed && inner.is_current_epoch(epoch), false))
@@ -1354,9 +1355,9 @@ async fn fetch_single_body_on_connection<
         Ok(Some(state.session()?.begin_domain_body_intake(domain)))
     })?
     else {
-        if let Some(c) = client {
-            let _ = c.finish();
-        }
+        if let Some(c) = client
+            && let Err(_err) = c.finish()
+        {}
         return Ok(false);
     };
 
@@ -1364,7 +1365,9 @@ async fn fetch_single_body_on_connection<
     let mut complete = false;
     let loop_res: Result<(), RuntimeError> = async {
         while !complete && inner.is_current_epoch(epoch) && !conn.is_closed() {
-            let client_ref = client.as_ref().expect("active client");
+            let client_ref = client
+                .as_ref()
+                .ok_or(RuntimeError::Transport(TransportError::Finished))?;
             let (cursors, already_complete) = with_web_object_prefetch_unflushed(inner, |state| {
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Err(RuntimeError::Rule(
@@ -1377,9 +1380,8 @@ async fn fetch_single_body_on_connection<
                     ..
                 } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, objects, _| {
-                    out = Some(session.prepare_domain_body_cursors(
+                let (cursors, done) = host.with_session_and_objects(|session, objects, _| {
+                    Ok(session.prepare_domain_body_cursors(
                         objects,
                         client_ref.session(),
                         client_ref.observation(),
@@ -1388,10 +1390,8 @@ async fn fetch_single_body_on_connection<
                         &targets,
                         1,
                         &mut body_intake,
-                    )?);
-                    Ok(())
+                    )?)
                 })?;
-                let (cursors, done) = out.unwrap();
                 for key in &done {
                     verified_complete_bodies.insert((domain, key.resource, key.fact));
                 }
@@ -1410,7 +1410,9 @@ async fn fetch_single_body_on_connection<
                 max_bytes: BODY_BATCH_MAX_BYTES,
                 max_objects: BODY_BATCH_MAX_OBJECTS,
             };
-            let active = client.take().expect("active client");
+            let active = client
+                .take()
+                .ok_or(RuntimeError::Transport(TransportError::Finished))?;
             let Some((next_client, resp)) =
                 exchange_domain_sync(inner, epoch, active, &req).await?
             else {
@@ -1429,7 +1431,9 @@ async fn fetch_single_body_on_connection<
             if !unavailable.is_empty() {
                 break;
             }
-            let client_ref = client.as_ref().expect("active client");
+            let client_ref = client
+                .as_ref()
+                .ok_or(RuntimeError::Transport(TransportError::Finished))?;
             let outcome = inner.with_state(|state| {
                 if !state.sync_state.is_current_epoch(epoch) {
                     return Err(RuntimeError::Rule(
@@ -1443,19 +1447,16 @@ async fn fetch_single_body_on_connection<
                     ..
                 } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, objects, _| {
-                    out = Some(session.receive_domain_body_chunks(
+                let outcome = host.with_session_and_objects(|session, objects, _| {
+                    Ok(session.receive_domain_body_chunks(
                         objects,
                         client_ref.observation(),
                         &mut body_intake,
                         chunks,
                         &completed_by_peer,
                         entropy,
-                    )?);
-                    Ok(())
+                    )?)
                 })?;
-                let outcome = out.unwrap();
                 for key in &outcome.completed {
                     verified_complete_bodies.insert((domain, key.resource, key.fact));
                 }
@@ -1474,17 +1475,17 @@ async fn fetch_single_body_on_connection<
     }
     .await;
 
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         let host = state.host_mut()?;
         host.with_session_and_objects(|session, _, _| {
             session.cancel_domain_body_intake(body_intake)?;
             Ok(())
         })?;
         Ok(())
-    });
-    if let Some(c) = client {
-        let _ = c.finish();
-    }
+    }) {}
+    if let Some(c) = client
+        && let Err(_err) = c.finish()
+    {}
     loop_res?;
     Ok(complete)
 }

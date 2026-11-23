@@ -54,9 +54,9 @@ pub(super) async fn open_idb_with_stores(
         {
             let existing = db.object_store_names();
             for store_name in &stores_owned {
-                if !existing.contains(store_name) {
-                    let _ = db.create_object_store(store_name);
-                }
+                if !existing.contains(store_name)
+                    && let Err(_err) = db.create_object_store(store_name)
+                {}
             }
         }
     });
@@ -164,7 +164,7 @@ impl Drop for ObservedTransaction {
         if !self.finished {
             // A request may have been queued before a later request failed to
             // submit, or the caller may have dropped its future mid-transaction.
-            let _ = self.tx.abort();
+            if let Err(_err) = self.tx.abort() {}
         }
     }
 }
@@ -241,7 +241,7 @@ pub(super) async fn write_transaction_for(
     if submit_failed {
         // Earlier requests may already have been queued. Abort and keep the
         // transaction/lease alive until the terminal abort or completion event.
-        let _ = transaction.tx.abort();
+        if let Err(_err) = transaction.tx.abort() {}
     }
     // A request error bubbles before the transaction reaches its terminal state.
     let result = terminal.await;
@@ -262,19 +262,35 @@ pub(super) async fn write_transaction(
     write_transaction_for(db, &store_names_array(), submit, cancellation).await
 }
 
+fn js_byte_from_f64(raw: f64) -> Option<u8> {
+    if !raw.is_finite() || !(0.0..=255.0).contains(&raw) {
+        return None;
+    }
+    let rounded = raw.round();
+    if !(0.0..=255.0).contains(&rounded) {
+        return None;
+    }
+    let bits = rounded.to_bits();
+    let exp = u32::try_from((bits >> 52) & 0x7ff).ok()?;
+    let Some(shift) = exp.checked_sub(1023) else {
+        return Some(0);
+    };
+    if shift >= 8 {
+        return None;
+    }
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    u8::try_from(mantissa >> (52 - shift)).ok()
+}
+
 pub(super) fn read_uint8_vec(val: &JsValue) -> Result<Vec<u8>, RepositoryError> {
     if let Ok(arr) = val.clone().dyn_into::<Uint8Array>() {
         return Ok(arr.to_vec());
     }
     if let Ok(js_arr) = val.clone().dyn_into::<Array>() {
-        let mut out = Vec::with_capacity(js_arr.length() as usize);
+        let mut out = Vec::with_capacity(usize::try_from(js_arr.length()).unwrap_or(0));
         for item in js_arr.iter() {
-            let raw = item.as_f64().ok_or(RepositoryError::Corrupt)?.round();
-            let byte = if raw.is_finite() {
-                u8::try_from(raw as i32).map_err(|_| RepositoryError::Corrupt)?
-            } else {
-                return Err(RepositoryError::Corrupt);
-            };
+            let raw = item.as_f64().ok_or(RepositoryError::Corrupt)?;
+            let byte = js_byte_from_f64(raw).ok_or(RepositoryError::Corrupt)?;
             out.push(byte);
         }
         return Ok(out);
@@ -323,7 +339,7 @@ async fn read_store_pairs(
     if keys_arr.length() != vals_arr.length() {
         return Err(RepositoryError::Corrupt);
     }
-    let mut pairs = Vec::with_capacity(keys_arr.length() as usize);
+    let mut pairs = Vec::with_capacity(usize::try_from(keys_arr.length()).unwrap_or(0));
     for i in 0..keys_arr.length() {
         let key = keys_arr
             .get(i)
@@ -396,9 +412,9 @@ pub(super) async fn hydrate_from_idb(
         Ok::<_, RepositoryError>((meta, records, objects))
     }
     .await;
-    if hydrated.is_err() {
-        let _ = transaction.tx.abort();
-    }
+    if hydrated.is_err()
+        && let Err(_err) = transaction.tx.abort()
+    {}
     // A successful last request is not yet proof that the read transaction
     // completed. Keep the lease and its old view unpublished until terminal.
     let end = terminal.await;

@@ -85,7 +85,8 @@ impl NetIncoming {
 
 /// Non-cloneable owner of a single QUIC connection.
 pub struct NetConnection {
-    connection: Option<Connection>,
+    connection: Connection,
+    close_on_drop: bool,
     local: EndpointId,
     alpn: Vec<u8>,
 }
@@ -94,14 +95,15 @@ impl NetConnection {
     fn from_raw(local: EndpointId, connection: Connection) -> Self {
         let alpn = connection.alpn().to_vec();
         Self {
-            connection: Some(connection),
+            connection,
+            close_on_drop: true,
             local,
             alpn,
         }
     }
 
     fn conn(&self) -> &Connection {
-        self.connection.as_ref().expect("live NetConnection")
+        &self.connection
     }
 
     pub fn alpn(&self) -> &[u8] {
@@ -164,15 +166,11 @@ impl NetConnection {
     }
 
     pub fn close(&mut self) {
-        if let Some(conn) = &self.connection {
-            conn.close(VarInt::from_u32(0), b"");
-        }
+        self.connection.close(VarInt::from_u32(0), b"");
     }
 
     pub fn close_with_code(&mut self, code: u32, reason: &[u8]) {
-        if let Some(conn) = &self.connection {
-            conn.close(VarInt::from_u32(code), reason);
-        }
+        self.connection.close(VarInt::from_u32(code), reason);
     }
 
     pub fn raw(&self) -> &Connection {
@@ -182,14 +180,15 @@ impl NetConnection {
     /// Transfers ownership of the underlying `iroh::endpoint::Connection`
     /// without closing it on [`NetConnection`] drop (e.g. handoff to `iroh-gossip`).
     pub fn into_raw(mut self) -> Connection {
-        self.connection.take().expect("live NetConnection")
+        self.close_on_drop = false;
+        self.connection.clone()
     }
 }
 
 impl Drop for NetConnection {
     fn drop(&mut self) {
-        if let Some(conn) = self.connection.take() {
-            conn.close(VarInt::from_u32(0), b"");
+        if self.close_on_drop {
+            self.connection.close(VarInt::from_u32(0), b"");
         }
     }
 }

@@ -588,7 +588,7 @@ fn publication_and_index_failures_keep_the_pending_original_and_never_acknowledg
                 receiver.advance(&mut round, &mut NoEntropy),
                 Err(IntentError::Rule(RuleError::StaleGeneration))
             );
-            let _ = receiver.session.cancel_replica_body_fetch(round);
+            if let Err(_err) = receiver.session.cancel_replica_body_fetch(round) {}
             receiver.reconnect(&fixtures);
             round = receiver.round(&fixtures, false);
             assert_eq!(

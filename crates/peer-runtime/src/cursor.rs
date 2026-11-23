@@ -222,10 +222,7 @@ impl EventLog {
             self.events.pop_front();
         }
         let cursor = RuntimeCursor(self.next_seq);
-        self.next_seq = self
-            .next_seq
-            .checked_add(1)
-            .expect("monotonic 64-bit event sequence exhausted");
+        self.next_seq = self.next_seq.saturating_add(1);
         self.events.push_back(SequencedEvent { cursor, event });
         cursor
     }
@@ -311,13 +308,13 @@ impl SyncCoordinatorState {
     }
 
     pub fn bump_epoch(&mut self) -> u64 {
-        self.epoch = self.epoch.checked_add(1).expect("sync epoch overflow");
+        self.epoch = self.epoch.saturating_add(1);
         self.epoch
     }
 
     pub fn retire(&mut self) {
         self.retired = true;
-        self.epoch = self.epoch.checked_add(1).expect("sync epoch overflow");
+        self.epoch = self.epoch.saturating_add(1);
         self.in_flight.clear();
         self.pending.clear();
     }

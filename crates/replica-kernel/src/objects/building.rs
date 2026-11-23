@@ -97,7 +97,7 @@ impl ManifestBuilder {
     pub fn accept_manifest(&mut self, sealed: SealedManifest) -> Result<(), ObjectError> {
         let pending = self.pending.as_ref().ok_or(ObjectError::NoPendingOutput)?;
         pending.manifest.check_sealed(self.domain, &sealed)?;
-        let pending = self.pending.take().unwrap();
+        let pending = self.pending.take().ok_or(ObjectError::NoPendingOutput)?;
         if pending.manifest.position == ManifestPosition::Root {
             debug_assert_eq!(sealed.descriptor.content_length(), self.length);
             self.root = Some(sealed.descriptor);

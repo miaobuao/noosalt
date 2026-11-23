@@ -283,6 +283,6 @@ fn startup_exit_worker() {
             Ok(ProtectedStoreKey::system_software(STORE, store_key())),
         )
         .unwrap();
-    let _ = startup.finish(&mut Entropy(0x60));
+    if let Err(_err) = startup.finish(&mut Entropy(0x60)) {}
     panic!("expected abrupt startup exit")
 }

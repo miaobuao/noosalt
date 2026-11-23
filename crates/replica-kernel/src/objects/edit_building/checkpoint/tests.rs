@@ -260,7 +260,11 @@ fn a_full_manifest_frontier_blocks_input_and_reads_until_its_original_proposal_i
     index.fingerprint(&[]).encode(&mut encoded);
     encoded.unsigned(processed);
     encoded.unsigned(0);
-    encoded.bytes(&Zeroizing::new(vec![0; MAX_CHUNK_BYTES as usize]));
+    encoded.bytes(&Zeroizing::new(vec![
+        0;
+        usize::try_from(MAX_CHUNK_BYTES)
+            .unwrap()
+    ]));
     encoded.array(1);
     encoded.unsigned(1);
     encoded.array(1);

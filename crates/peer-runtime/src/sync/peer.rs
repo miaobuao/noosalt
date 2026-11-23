@@ -362,9 +362,9 @@ async fn ensure_device_connection<
                     return Err(RuntimeError::Rule(RuleError::StaleGeneration));
                 }
                 let host = state.host_mut()?;
-                if host.caller().is_err() {
-                    let _ = host.reauthenticate_caller();
-                }
+                if host.caller().is_err()
+                    && let Err(_err) = host.reauthenticate_caller()
+                {}
                 let session = host.host().session()?;
                 if let Ok(kernel) = session.kernel() {
                     Ok(kernel
@@ -476,7 +476,7 @@ pub(super) async fn connect_device_session<
                         entropy,
                     ))
                 });
-            let _ = host.reauthenticate_caller();
+            if let Err(_err) = host.reauthenticate_caller() {}
             Ok(r??)
         })
         .await?;
@@ -492,7 +492,7 @@ pub(super) async fn connect_device_session<
             let r = host
                 .host_mut()
                 .with_local_device(|session, _, signer| Ok(hello.prove(session.kernel()?, signer)));
-            let _ = host.reauthenticate_caller();
+            if let Err(_err) = host.reauthenticate_caller() {}
             Ok(r??)
         })
         .await?;

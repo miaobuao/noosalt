@@ -207,7 +207,7 @@ impl PhaseMaterialEvidence<'_> {
             }
             PhaseMaterialEvidenceKind::PublicRead(_) => self
                 .open_public_read()
-                .expect("public read evidence checked above"),
+                .ok_or(crate::RuleError::InvalidChange)?,
         }
     }
 }
@@ -252,7 +252,7 @@ impl PhaseKeySource {
         let mut shards = self
             .installed_shards
             .lock()
-            .expect("phase key installed shards poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if shards
             .get(&shard.shard_index)
             .is_some_and(|existing| **existing == shard)
@@ -264,7 +264,7 @@ impl PhaseKeySource {
         *self
             .verified_revision
             .lock()
-            .expect("phase key verified revision poisoned") = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         true
     }
 
@@ -272,7 +272,7 @@ impl PhaseKeySource {
         let shards = self
             .installed_shards
             .lock()
-            .expect("phase key installed shards poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         shards
             .values()
             .find(|shard| shard.covers_user(user) && shard.identities.contains_key(&user))
@@ -290,7 +290,7 @@ impl PhaseKeySource {
     pub fn installed_shards_snapshot(&self) -> Vec<Arc<KeyEnvelopeShardV1>> {
         self.installed_shards
             .lock()
-            .expect("phase key installed shards poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .map(Arc::clone)
             .collect()
@@ -299,7 +299,7 @@ impl PhaseKeySource {
     pub fn is_verified_at(&self, revision: &crate::lifetime::Revision) -> bool {
         self.verified_revision
             .lock()
-            .expect("phase key verified revision poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|cached| cached == revision)
     }
@@ -308,7 +308,7 @@ impl PhaseKeySource {
         *self
             .verified_revision
             .lock()
-            .expect("phase key verified revision poisoned") = Some(revision);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revision);
     }
 }
 

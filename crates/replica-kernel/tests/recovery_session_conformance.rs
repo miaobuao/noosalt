@@ -55,7 +55,12 @@ impl Fixtures {
             next_manager: None,
         };
         let controls = std::array::from_fn(|index| {
-            user_record(alice, alice.genesis.id(), changes.clone(), index as u8 + 1)
+            user_record(
+                alice,
+                alice.genesis.id(),
+                changes.clone(),
+                u8::try_from(index).unwrap() + 1,
+            )
         });
         let kernel = kernel(&actors, 0xf0);
         let link = connection();
@@ -241,7 +246,7 @@ impl Replay {
                     }
                     _ => unreachable!(),
                 }
-                self.disturbed = kind as i64 + 1;
+                self.disturbed = i64::try_from(kind).unwrap() + 1;
                 self.result = 1;
             }
             5 => {

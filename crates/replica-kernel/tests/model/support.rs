@@ -196,7 +196,7 @@ pub fn make_ready_in(
 ) {
     let seal = seal_index(kernel, domain, seal);
     let authority = kernel.authority(domain).unwrap();
-    let seed = authority.current_phase().unwrap() as u8;
+    let seed = authority.current_phase().unwrap().to_le_bytes()[0];
     let prepared = kernel
         .prepare_key_distribution(
             &host.caller(kernel),

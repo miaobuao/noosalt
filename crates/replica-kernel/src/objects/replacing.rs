@@ -159,24 +159,25 @@ impl ManifestReplace {
 
     fn settle(&mut self) {
         let next = match &self.step {
-            ReplaceStep::End(split) => split.roots().map(|roots| {
+            ReplaceStep::End(split) => split.roots().and_then(|roots| {
                 let (prefix, suffix) = roots.into_roots();
-                ReplaceStep::Start {
-                    split: Box::new(
-                        ManifestSplit::new(prefix, self.range.start)
-                            .expect("the start lies within the validated end prefix"),
-                    ),
+                let split = ManifestSplit::new(prefix, self.range.start).ok()?;
+                Some(ReplaceStep::Start {
+                    split: Box::new(split),
                     suffix,
-                }
+                })
             }),
-            ReplaceStep::Start { split, suffix } => {
-                split.roots().map(|roots| ReplaceStep::Prefix {
-                    concat: Self::join(Arc::clone(roots.left()), Arc::clone(&self.replacement)),
+            ReplaceStep::Start { split, suffix } => split.roots().and_then(|roots| {
+                Some(ReplaceStep::Prefix {
+                    concat: Self::join(Arc::clone(roots.left()), Arc::clone(&self.replacement))?,
                     suffix: Arc::clone(suffix),
                 })
-            }
-            ReplaceStep::Prefix { concat, suffix } => concat.root().map(|prefix| {
-                ReplaceStep::Suffix(Self::join(Arc::clone(prefix), Arc::clone(suffix)))
+            }),
+            ReplaceStep::Prefix { concat, suffix } => concat.root().and_then(|prefix| {
+                Some(ReplaceStep::Suffix(Self::join(
+                    Arc::clone(prefix),
+                    Arc::clone(suffix),
+                )?))
             }),
             ReplaceStep::Suffix(concat) => concat
                 .root()
@@ -188,9 +189,12 @@ impl ManifestReplace {
         }
     }
 
-    fn join(left: Arc<ManifestDescriptor>, right: Arc<ManifestDescriptor>) -> Box<ManifestConcat> {
+    fn join(
+        left: Arc<ManifestDescriptor>,
+        right: Arc<ManifestDescriptor>,
+    ) -> Option<Box<ManifestConcat>> {
         // The immutable request and recovery checks bound both intermediate
         // concatenations by the already checked final file length.
-        Box::new(ManifestConcat::new(left, right).expect("validated replacement spans fit"))
+        ManifestConcat::new(left, right).ok().map(Box::new)
     }
 }

@@ -493,9 +493,9 @@ impl<R: Repository> ResourceSession<R> {
                     cursors.push(cursor);
                 }
                 Err(err) => {
-                    if let Some(lease) = lease.take() {
-                        let _ = self.release_object_lease(lease);
-                    }
+                    if let Some(lease) = lease.take()
+                        && let Err(_err) = self.release_object_lease(lease)
+                    {}
                     return Err(err);
                 }
             }

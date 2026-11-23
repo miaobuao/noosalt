@@ -114,7 +114,9 @@ impl<'a> FileBodyTraversal<'a> {
         };
         let id = pending.binding().object_id;
         self.state.verified.insert(pending.context());
-        let completed = self.state.pending.pop().unwrap();
+        let Some(completed) = self.state.pending.pop() else {
+            return Err(ObjectError::ValidationComplete);
+        };
         if matches!(completed, ObjectRequest::Root(_)) {
             self.state.opened = true;
         }

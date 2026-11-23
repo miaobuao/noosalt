@@ -184,7 +184,7 @@ fn domain_recovery_removes_dependencies_from_discarded_fork_members() {
                     role: Some(Role::Viewer),
                 },
                 vec![],
-                i as u8,
+                u8::try_from(i).unwrap(),
             )
         })
         .collect();

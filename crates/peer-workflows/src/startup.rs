@@ -208,10 +208,14 @@ impl<R: InstallationRepository> InstallationStartup<R> {
                     let Some(Storage::Creation(creation)) = &mut self.storage else {
                         unreachable!()
                     };
-                    if self.plan.is_none() {
-                        self.plan = Some(creation.prepare_plan(entropy)?.to_canonical_bytes());
-                    }
-                    creation.persist_startup_plan(self.plan.as_deref().expect("prepared plan"))?;
+                    let plan = match self.plan.as_deref() {
+                        Some(plan) => plan,
+                        None => self
+                            .plan
+                            .insert(creation.prepare_plan(entropy)?.to_canonical_bytes())
+                            .as_slice(),
+                    };
+                    creation.persist_startup_plan(plan)?;
                     let Some(Storage::Creation(creation)) = self.storage.take() else {
                         unreachable!()
                     };
@@ -227,7 +231,7 @@ impl<R: InstallationRepository> InstallationStartup<R> {
                 }
                 InstallationStartupState::Finishing { .. } => {
                     let plan = LocalBootstrapPlanId::for_plan(
-                        self.plan.as_deref().expect("authenticated original plan"),
+                        self.plan.as_deref().ok_or(StartupError::InvalidState)?,
                     );
                     let Some(Storage::Session(session)) = &mut self.storage else {
                         unreachable!()

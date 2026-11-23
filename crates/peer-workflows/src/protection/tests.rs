@@ -24,7 +24,7 @@ impl protocol_crypto::EntropySource for FixedEntropy {
         out: &mut [u8; 32],
     ) -> Result<(), protocol_crypto::EntropyUnavailable> {
         for (i, byte) in out.iter_mut().enumerate() {
-            *byte = self.0.wrapping_add(i as u8);
+            *byte = self.0.wrapping_add(u8::try_from(i).unwrap());
         }
         self.0 = self.0.wrapping_add(17);
         Ok(())

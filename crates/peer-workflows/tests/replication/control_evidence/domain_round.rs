@@ -119,7 +119,7 @@ fn sync_participant_from_source<R: Repository>(
         {
             ReplicaUserControlStep::Fetch(id) => {
                 let resp = participant_user_response(source, user, id);
-                let _ = receiver
+                let _input = receiver
                     .supply_domain_user_control(&mut user_round, &link.1, &link.0, domain, id, resp)
                     .unwrap();
             }

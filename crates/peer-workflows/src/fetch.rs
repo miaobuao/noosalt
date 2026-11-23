@@ -164,7 +164,7 @@ impl FetchIndex {
         self.pending
             .get(&subject)
             .into_iter()
-            .flat_map(move |pending| pending.ids().map(move |id| self.get(subject, id).unwrap()))
+            .flat_map(move |pending| pending.ids().filter_map(move |id| self.get(subject, id)))
     }
 
     pub fn pending_count(&self, subject: Subject) -> usize {
@@ -173,7 +173,7 @@ impl FetchIndex {
 
     pub fn next(&mut self, subject: Subject) -> Option<&FileFetchStatus> {
         let id = self.pending.get_mut(&subject)?.next()?;
-        Some(self.get(subject, id).expect("pending fetch status"))
+        self.get(subject, id)
     }
 
     pub fn encode_snapshot(&self, encoder: &mut Encoder) {

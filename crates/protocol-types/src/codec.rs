@@ -116,21 +116,21 @@ impl Encoder {
         let mut bytes = [0; 9];
         let length = match value {
             0..=23 => {
-                bytes[0] = major | value as u8;
+                bytes[0] = major | value.to_be_bytes()[7];
                 1
             }
             24..=0xff => {
-                bytes[..2].copy_from_slice(&[major | 24, value as u8]);
+                bytes[..2].copy_from_slice(&[major | 24, value.to_be_bytes()[7]]);
                 2
             }
             0x100..=0xffff => {
                 bytes[0] = major | 25;
-                bytes[1..3].copy_from_slice(&(value as u16).to_be_bytes());
+                bytes[1..3].copy_from_slice(&value.to_be_bytes()[6..]);
                 3
             }
             0x10000..=0xffffffff => {
                 bytes[0] = major | 26;
-                bytes[1..5].copy_from_slice(&(value as u32).to_be_bytes());
+                bytes[1..5].copy_from_slice(&value.to_be_bytes()[4..]);
                 5
             }
             _ => {
@@ -258,8 +258,94 @@ impl<'a> Decoder<'a> {
         Ok(())
     }
 
+    pub const MAX_DECODE_PREALLOC_BYTES: usize = 64 * 1024;
+
     pub fn array_len(&mut self) -> Result<u64, DecodeError> {
         self.head(4)
+    }
+
+    /// Computes a safe upfront `Vec::with_capacity` hint bounded both by
+    /// `declared_count` and by `MAX_DECODE_PREALLOC_BYTES / size_of::<T>()`
+    /// so untrusted wire lengths can never trigger OOM amplification while
+    /// still permitting arbitrarily large valid payloads to grow dynamically.
+    pub fn prealloc_capacity<T>(declared_count: usize) -> usize {
+        if declared_count == 0 {
+            return 0;
+        }
+        let item_size = std::mem::size_of::<T>().max(1);
+        let cap = (Self::MAX_DECODE_PREALLOC_BYTES / item_size).max(1);
+        declared_count.min(cap)
+    }
+
+    /// Decodes a CBOR array length guaranteed to fit in `usize` and not exceed
+    /// `self.remaining_len()` (every CBOR item requires at least 1 wire byte).
+    pub fn bounded_array_len(&mut self) -> Result<usize, DecodeError> {
+        let len = self.array_len()?;
+        let count = usize::try_from(len).map_err(|_| DecodeError::Truncated)?;
+        if count > self.remaining.len() {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(count)
+    }
+
+    /// Decodes a CBOR array length bounded by a protocol-defined `max_items`
+    /// (`InvalidValue`) and remaining wire bytes (`Truncated`).
+    pub fn bounded_array_len_max(&mut self, max_items: usize) -> Result<usize, DecodeError> {
+        let len = self.array_len()?;
+        if len > max_items as u64 {
+            return Err(DecodeError::InvalidValue);
+        }
+        let count = usize::try_from(len).map_err(|_| DecodeError::InvalidValue)?;
+        if count > self.remaining.len() {
+            return Err(DecodeError::Truncated);
+        }
+        Ok(count)
+    }
+
+    /// Decodes a CBOR array length and returns `(count, Vec::with_capacity(prealloc))`
+    /// using `prealloc_capacity::<T>(count)`.
+    pub fn bounded_vec<T>(&mut self) -> Result<(usize, Vec<T>), DecodeError> {
+        let count = self.bounded_array_len()?;
+        Ok((
+            count,
+            Vec::with_capacity(Self::prealloc_capacity::<T>(count)),
+        ))
+    }
+
+    /// Decodes a CBOR array length bounded by `max_items` and returns
+    /// `(count, Vec::with_capacity(prealloc))`.
+    pub fn bounded_vec_max<T>(&mut self, max_items: usize) -> Result<(usize, Vec<T>), DecodeError> {
+        let count = self.bounded_array_len_max(max_items)?;
+        Ok((
+            count,
+            Vec::with_capacity(Self::prealloc_capacity::<T>(count)),
+        ))
+    }
+
+    /// Decodes a CBOR array of items into a `Vec<T>` with bounded upfront preallocation.
+    pub fn decode_vec<T>(
+        &mut self,
+        mut decode_item: impl FnMut(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
+        let (count, mut items) = self.bounded_vec::<T>()?;
+        for _ in 0..count {
+            items.push(decode_item(self)?);
+        }
+        Ok(items)
+    }
+
+    /// Decodes a CBOR array of at most `max_items` items into a `Vec<T>` with
+    /// bounded upfront preallocation.
+    pub fn decode_vec_max<T>(
+        &mut self,
+        max_items: usize,
+        mut decode_item: impl FnMut(&mut Self) -> Result<T, DecodeError>,
+    ) -> Result<Vec<T>, DecodeError> {
+        let (count, mut items) = self.bounded_vec_max::<T>(max_items)?;
+        for _ in 0..count {
+            items.push(decode_item(self)?);
+        }
+        Ok(items)
     }
 
     fn string(&mut self, major: u8) -> Result<&'a [u8], DecodeError> {

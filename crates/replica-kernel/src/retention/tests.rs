@@ -517,7 +517,7 @@ fn deep_graphs_use_an_explicit_stack_and_small_updates_do_not_rescan_protected_h
     let mut top = object(1, vec![]);
     retention.record_object(&top).unwrap();
     for depth in 0_u32..4096 {
-        top = object(depth as u8, vec![top.id()]);
+        top = object(depth.to_le_bytes()[0], vec![top.id()]);
         retention.record_object(&top).unwrap();
     }
     let lease = retention.acquire(top.id()).unwrap();

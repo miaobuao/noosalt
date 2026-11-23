@@ -47,7 +47,10 @@ impl PhaseSecretCache {
             .into());
         }
         self.entries.push((source.clone(), secret));
-        Ok(&self.entries.last().expect("just pushed").1)
+        self.entries
+            .last()
+            .map(|(_, secret)| secret)
+            .ok_or(IntentError::UnknownPhaseSecret)
     }
 }
 

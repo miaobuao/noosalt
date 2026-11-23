@@ -126,7 +126,16 @@ impl WireValue for ReplicaUserControlResponse {
     fn encode(&self, encoder: &mut Encoder) {
         match self {
             Self::Head(id) => encode_control_envelope(encoder, 0, |encoder| id.encode(encoder)),
-            other => encode_user_original(encoder, other.as_original().unwrap()),
+            Self::Genesis(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Genesis(value))
+            }
+            Self::Control(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Control(value))
+            }
+            Self::Recovery(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Recovery(value))
+            }
+            Self::Unavailable => encode_user_original(encoder, UserOriginalEnvelope::Unavailable),
         }
     }
 
@@ -202,7 +211,16 @@ impl WireValue for RecoveryUserControlResponse {
             Self::Heads(heads) => {
                 encode_user_heads(encoder, heads, "recovery heads cannot be empty")
             }
-            other => encode_user_original(encoder, other.as_original().unwrap()),
+            Self::Genesis(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Genesis(value))
+            }
+            Self::Control(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Control(value))
+            }
+            Self::Recovery(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Recovery(value))
+            }
+            Self::Unavailable => encode_user_original(encoder, UserOriginalEnvelope::Unavailable),
         }
     }
 
@@ -266,7 +284,16 @@ impl WireValue for ReplicaDomainUserControlResponse {
             Self::Heads(heads) => {
                 encode_user_heads(encoder, heads, "domain participant heads cannot be empty")
             }
-            other => encode_user_original(encoder, other.as_original().unwrap()),
+            Self::Genesis(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Genesis(value))
+            }
+            Self::Control(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Control(value))
+            }
+            Self::Recovery(value) => {
+                encode_user_original(encoder, UserOriginalEnvelope::Recovery(value))
+            }
+            Self::Unavailable => encode_user_original(encoder, UserOriginalEnvelope::Unavailable),
         }
     }
 

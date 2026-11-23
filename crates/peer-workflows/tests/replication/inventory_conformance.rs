@@ -22,8 +22,8 @@ const SCENARIOS: usize = 8;
 fn prefix(node: usize) -> InventoryPrefix {
     let (bits, depth) = match node {
         0 => (0, 0),
-        1 | 2 => (((node - 1) as u8) << 7, 1),
-        3..=6 => (((node - 3) as u8) << 6, 2),
+        1 | 2 => (u8::try_from(node - 1).unwrap() << 7, 1),
+        3..=6 => (u8::try_from(node - 3).unwrap() << 6, 2),
         _ => panic!("unknown model inventory node"),
     };
     let mut key = [0; 32];
@@ -266,7 +266,9 @@ impl Replay {
             {
                 Ok(ReplicaInventoryStep::Probe(wanted)) => {
                     self.result = 1;
-                    self.value = (0..7).find(|node| prefix(*node) == wanted).unwrap() as i64;
+                    self.value =
+                        i64::try_from((0..7).find(|node| prefix(*node) == wanted).unwrap())
+                            .unwrap();
                 }
                 Ok(ReplicaInventoryStep::Complete) => {
                     self.result = 4;
@@ -307,11 +309,11 @@ impl Replay {
                 ) {
                     Ok(ReplicaInventoryInput::Expanded) => {
                         self.result = 2;
-                        self.value = node as i64;
+                        self.value = i64::try_from(node).unwrap();
                     }
                     Ok(ReplicaInventoryInput::Duplicate) => {
                         self.result = 3;
-                        self.value = node as i64;
+                        self.value = i64::try_from(node).unwrap();
                     }
                     Err(IntentError::Decode(_)) | Err(IntentError::Rule(RuleError::WrongScope)) => {
                         self.result = 0
@@ -415,7 +417,7 @@ impl Replay {
             i64::from(self.arrived),
             i64::from(self.done),
             hints,
-            kernel.retained_fact_count() as i64,
+            i64::try_from(kernel.retained_fact_count()).unwrap(),
             0,
             0,
             self.result,

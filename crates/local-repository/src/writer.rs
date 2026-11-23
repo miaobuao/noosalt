@@ -91,7 +91,7 @@ impl Drop for WriterLock {
     fn drop(&mut self) {
         // A concurrent spawn can inherit this file description until exec.
         // Closing only our fd would leave the writer spuriously locked.
-        let _ = self.file.unlock();
+        if let Err(_err) = self.file.unlock() {}
     }
 }
 

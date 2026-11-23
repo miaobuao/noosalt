@@ -51,9 +51,8 @@ mod native {
                 Some(path) => {
                     if let Some(parent) = path.parent()
                         && !parent.as_os_str().is_empty()
-                    {
-                        let _ = std::fs::create_dir_all(parent);
-                    }
+                        && let Err(_err) = std::fs::create_dir_all(parent)
+                    {}
                     Ok(Self::File(FileStoreKeyHost::approve_target(path)?))
                 }
                 None => {
@@ -396,7 +395,7 @@ mod native {
         })?;
         let mut tmp_name = leaf.to_os_string();
         tmp_name.push(".tmp");
-        let _ = unlinkat(&parent, &tmp_name, AtFlags::empty());
+        if let Err(_err) = unlinkat(&parent, &tmp_name, AtFlags::empty()) {}
         let mut tmp = File::from(
             openat(
                 &parent,

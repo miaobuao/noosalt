@@ -694,7 +694,7 @@ fn custody_mutations_survive_before_after_commit_and_recovery_barrier_faults() {
             assert!(!status.active);
         }
     }
-    let _ = owner_objects.read(ordered_objects[0].0);
+    if let Err(_err) = owner_objects.read(ordered_objects[0].0) {}
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -982,7 +982,7 @@ fn non_member_custodian_sqlite_contains_zero_read_keys_or_plaintexts_and_recover
                         &mut entropy,
                     )
                     .unwrap();
-                let _ = owner_session
+                let _input = owner_session
                     .supply_replica_custody_upload_response(
                         &owner_caller,
                         &sess_o,

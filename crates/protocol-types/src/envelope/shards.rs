@@ -417,11 +417,11 @@ impl WireValue for KeyShardProofLevelV1 {
         SchemaVersion::decode(decoder)?;
         let child_index =
             u8::try_from(decoder.unsigned()?).map_err(|_| DecodeError::IntegerOverflow)?;
-        let len = decoder.array_len()?;
-        if len == 0 || len > KEY_SHARD_MERKLE_FANOUT as u64 {
+        let (len, mut children) =
+            decoder.bounded_vec_max::<KeyShardNodeRefV1>(KEY_SHARD_MERKLE_FANOUT)?;
+        if len == 0 {
             return Err(DecodeError::InvalidValue);
         }
-        let mut children = Vec::with_capacity(len as usize);
         for _ in 0..len {
             let child = KeyShardNodeRefV1::decode(decoder)?;
             if children
@@ -465,7 +465,7 @@ impl KeyShardProofV1 {
         {
             return false;
         }
-        let fanout = KEY_SHARD_MERKLE_FANOUT as u32;
+        let fanout = u32::try_from(KEY_SHARD_MERKLE_FANOUT).unwrap_or(16);
         let mut level_width = expected_shard_count;
         let mut expected_idx = self.shard.shard_index;
         let mut current = self.shard.node_ref();
@@ -663,7 +663,8 @@ mod tests {
         let mut index_envelopes = Vec::new();
         for i in start_user..(start_user + count) {
             let u = user(i);
-            let ctrl = UserControlId::from_object_id(ObjectId::from_bytes([i as u8; 32]));
+            let ctrl =
+                UserControlId::from_object_id(ObjectId::from_bytes([i.to_le_bytes()[0]; 32]));
             identities.insert(u, ctrl);
             let recipient = EnvelopeRecipientV1 {
                 user: u,
@@ -726,6 +727,8 @@ mod tests {
         assert_eq!(manifest.shard_index_for_user(user(72)), Some(17));
         assert_eq!(manifest.shard_index_for_user(user(73)), None);
 
+        let shard_count = u32::try_from(shards.len()).unwrap();
+        let fanout = u32::try_from(KEY_SHARD_MERKLE_FANOUT).unwrap();
         for (idx, shard) in shards.iter().enumerate() {
             let proof = manifest.build_proof(shard.clone()).unwrap();
             assert_eq!(proof.levels.len(), 2);
@@ -735,7 +738,7 @@ mod tests {
             assert!(decoded.verify(
                 root.plan_digest,
                 root.shard_digest,
-                shards.len() as u32,
+                shard_count,
                 root.member_count,
                 root.recipient_count,
             ));
@@ -748,7 +751,7 @@ mod tests {
             assert!(!tampered.verify(
                 root.plan_digest,
                 root.shard_digest,
-                shards.len() as u32,
+                shard_count,
                 root.member_count,
                 root.recipient_count,
             ));
@@ -757,14 +760,14 @@ mod tests {
             assert!(!decoded.verify(
                 root.plan_digest,
                 root.shard_digest,
-                KEY_SHARD_MERKLE_FANOUT as u32,
+                fanout,
                 root.member_count,
                 root.recipient_count,
             ));
             assert!(!decoded.verify(
                 root.plan_digest,
                 root.shard_digest,
-                (KEY_SHARD_MERKLE_FANOUT * KEY_SHARD_MERKLE_FANOUT + 1) as u32,
+                fanout * fanout + 1,
                 root.member_count,
                 root.recipient_count,
             ));
@@ -773,7 +776,7 @@ mod tests {
                 assert!(!decoded.verify(
                     root.plan_digest,
                     root.shard_digest,
-                    (shards.len() as u32) + 1,
+                    shard_count + 1,
                     root.member_count,
                     root.recipient_count,
                 ));
@@ -781,11 +784,11 @@ mod tests {
 
             // Swapping shard_index fails verify.
             let mut wrong_idx = decoded;
-            wrong_idx.shard.shard_index = ((idx + 1) % shards.len()) as u32;
+            wrong_idx.shard.shard_index = u32::try_from((idx + 1) % shards.len()).unwrap();
             assert!(!wrong_idx.verify(
                 root.plan_digest,
                 root.shard_digest,
-                shards.len() as u32,
+                shard_count,
                 root.member_count,
                 root.recipient_count,
             ));

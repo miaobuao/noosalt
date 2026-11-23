@@ -378,8 +378,13 @@ impl KeyShardTree {
                 u32::try_from(identities.len()).map_err(|_| DecodeError::IntegerOverflow)?;
             let recipient_count =
                 u32::try_from(recipients.len()).map_err(|_| DecodeError::IntegerOverflow)?;
+            let shard_index = u32::try_from(idx).map_err(|_| DecodeError::IntegerOverflow)?;
             let plan_digest = KeyEnvelopeShardV1::plan_leaf_id_for_parts(
-                idx as u32, first_user, last_user, identities, recipients,
+                shard_index,
+                first_user,
+                last_user,
+                identities,
+                recipients,
             );
             leaves.push(KeyShardNodeRefV1 {
                 first_user,
@@ -411,7 +416,7 @@ impl KeyShardTree {
     }
 
     pub fn shard_count(&self) -> u32 {
-        self.shards.len() as u32
+        u32::try_from(self.shards.len()).unwrap_or(u32::MAX)
     }
 
     pub fn shards(&self) -> &[KeyEnvelopeShardV1] {

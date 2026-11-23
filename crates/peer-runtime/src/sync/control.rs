@@ -61,12 +61,9 @@ pub(super) async fn sync_user_control_once<
             state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let mut out = None;
-            host.with_session_and_objects(|session, _, _| {
-                out = Some(fetch.advance(session, entropy));
-                Ok(())
-            })?;
-            Ok(Some(out.unwrap()?))
+            let out =
+                host.with_session_and_objects(|session, _, _| Ok(fetch.advance(session, entropy)))?;
+            Ok(Some(out?))
         })?
         else {
             return Ok(false);
@@ -282,12 +279,9 @@ pub(super) async fn drain_outbox_over_link<
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
                 let previous = host.outbox_status(op)?.phase;
-                let mut result = None;
-                host.with_session_and_objects(|session, _, caller| {
-                    result = Some(session.prepare_outbox_submission(caller, op, entropy));
-                    Ok(())
+                let result = host.with_session_and_objects(|session, _, caller| {
+                    Ok(session.prepare_outbox_submission(caller, op, entropy))
                 })?;
-                let result = result.expect("outbox preparation invoked");
                 let phase = host.outbox_status(op).ok().map(|status| status.phase);
                 let changed_phase = phase.filter(|phase| *phase != previous || result.is_err());
                 Ok(Some((result, changed_phase)))
@@ -364,12 +358,9 @@ pub(super) async fn drain_outbox_over_link<
                 state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, _, caller| {
-                    out = Some(session.apply_outbox_response(caller, op, resp, entropy));
-                    Ok(())
+                let status = host.with_session_and_objects(|session, _, caller| {
+                    Ok(session.apply_outbox_response(caller, op, resp, entropy)?)
                 })?;
-                let status = out.expect("outbox response applied")?;
                 let retired = status.phase == OutboxPhase::FailedClosed
                     && matches!(
                         host.reauthenticate_caller(),

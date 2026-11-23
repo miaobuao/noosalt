@@ -280,7 +280,7 @@ pub fn export_recovery_card_file(
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
                 .open(target)
                 .map_err(|e| {
                     ClientError::new(
@@ -325,9 +325,8 @@ pub fn export_recovery_card_file(
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
             && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
+            && let Err(_err) = dir.sync_all()
+        {}
         Ok(())
     }
 }
@@ -620,9 +619,9 @@ pub async fn join_pairing(
             .map_err(|e| ClientError::from_runtime("join pairing", &e))?;
         if status.phase == EnrolleePairingPhase::Enrolled {
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = save_subject_hint(Path::new(&dir), status.local_subject);
+            if let Err(_err) = save_subject_hint(Path::new(&dir), status.local_subject) {}
             #[cfg(target_arch = "wasm32")]
-            let _ = save_subject_hint(&dir, status.local_subject);
+            if let Err(_err) = save_subject_hint(&dir, status.local_subject) {}
         }
         flush_if_web_for_handle(&dir, &handle).await?;
         if status.phase == EnrolleePairingPhase::Enrolled {

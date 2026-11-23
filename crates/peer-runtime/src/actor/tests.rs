@@ -119,7 +119,7 @@ mod native_tests {
                 "noosalt-peer-runtime-unit-{}-{tag}-{seq}",
                 std::process::id()
             ));
-            let _ = std::fs::remove_dir_all(&path);
+            if let Err(_err) = std::fs::remove_dir_all(&path) {}
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -127,7 +127,7 @@ mod native_tests {
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
         }
     }
 
@@ -268,7 +268,9 @@ mod native_tests {
         );
         assert_eq!(
             state.anti_entropy_cursor,
-            Some(endpoint_from_u32(MAX_ANTI_ENTROPY_QUEUE_BATCH as u32))
+            Some(endpoint_from_u32(
+                u32::try_from(MAX_ANTI_ENTROPY_QUEUE_BATCH).unwrap(),
+            ))
         );
         while let Some((epoch, ep)) = state.sync_state.begin_next_sync() {
             assert_ne!(ep, local_ep);
@@ -289,7 +291,9 @@ mod native_tests {
         );
         assert_eq!(
             state.anti_entropy_cursor,
-            Some(endpoint_from_u32((MAX_ANTI_ENTROPY_QUEUE_BATCH * 2) as u32))
+            Some(endpoint_from_u32(
+                u32::try_from(MAX_ANTI_ENTROPY_QUEUE_BATCH * 2).unwrap(),
+            ))
         );
         while let Some((epoch, ep)) = state.sync_state.begin_next_sync() {
             seen_queued.insert(ep);

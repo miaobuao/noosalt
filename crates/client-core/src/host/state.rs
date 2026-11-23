@@ -194,7 +194,7 @@ impl Drop for NodeEntry {
     fn drop(&mut self) {
         self.vfs_apps.invalidate_all();
         if let Some(lease) = self.lease.take() {
-            let _ = lease.begin_close();
+            if let Err(_err) = lease.begin_close() {}
             self.handle.begin_shutdown();
             let handle = self.handle.clone();
             // An unexpected registry/close drop must stop the host before the
@@ -211,16 +211,19 @@ static NODES: OnceLock<Mutex<BTreeMap<u64, NodeEntry>>> = OnceLock::new();
 pub(super) static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(not(target_arch = "wasm32"))]
-static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn tokio_rt() -> &'static tokio::runtime::Runtime {
-    TOKIO_RT.get_or_init(|| {
+pub(super) fn tokio_rt() -> Result<&'static tokio::runtime::Runtime, ClientError> {
+    match TOKIO_RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
-            .expect("build client-core tokio runtime")
-    })
+            .map_err(|err| format!("build client-core tokio runtime: {err}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(ClientError::internal(msg.clone())),
+    }
 }
 
 pub(super) fn nodes_map() -> &'static Mutex<BTreeMap<u64, NodeEntry>> {
@@ -232,7 +235,7 @@ pub(crate) fn run_on_runtime<T: Send + 'static>(
     fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
 ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send>> {
     Box::pin(async move {
-        tokio_rt()
+        tokio_rt()?
             .spawn(fut)
             .await
             .map_err(|err| ClientError::internal(format!("runtime task join error: {err}")))?

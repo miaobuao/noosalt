@@ -37,7 +37,7 @@ mod writer_error_tests {
 #[cfg(unix)]
 mod unix_host {
     use super::map_writer_error;
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom, Write};
     use std::os::unix::fs::MetadataExt;
@@ -59,8 +59,10 @@ mod unix_host {
     /// encryption at rest, a completed setup, or any backup of file contents.
     pub struct FileRecoveryMaterialHost {
         pub(super) target: RecoveryTargetId,
-        pub(super) path: PathBuf,
+        #[cfg(all(test, target_os = "linux"))]
         pub(super) staging: PathBuf,
+        path_name: OsString,
+        staging_name: OsString,
         pub(super) parent_path: PathBuf,
         pub(super) parent: File,
         pub(super) writer: WriterLock,
@@ -95,9 +97,13 @@ mod unix_host {
                 .canonicalize()
                 .map_err(|_| Error::Unavailable)?;
             let path = parent_path.join(name);
+            let path_name = name.to_os_string();
             let mut auxiliary = name.to_os_string();
             auxiliary.push(".noosalt-recovery-v1");
-            let staging = parent_path.join(&auxiliary).with_added_extension("pending");
+            let mut staging_name = auxiliary.clone();
+            staging_name.push(".pending");
+            #[cfg(all(test, target_os = "linux"))]
+            let staging = parent_path.join(&staging_name);
             let writer =
                 WriterLock::acquire(parent_path.join(auxiliary).with_added_extension("writer"))
                     .map_err(map_writer_error)?;
@@ -107,8 +113,10 @@ mod unix_host {
             hasher.update(path.as_os_str().as_encoded_bytes());
             Ok(Self {
                 target: RecoveryTargetId::from_bytes(*hasher.finalize().as_bytes()),
-                path,
+                #[cfg(all(test, target_os = "linux"))]
                 staging,
+                path_name,
+                staging_name,
                 parent_path,
                 parent,
                 writer,
@@ -185,14 +193,14 @@ mod unix_host {
             entropy: &mut impl EntropySource,
         ) -> Result<RecoveryMaterial, Error> {
             self.check_namespace()?;
-            if let Some(card) = read_card(&self.parent, name(&self.path))? {
+            if let Some(card) = read_card(&self.parent, self.path_name.as_os_str())? {
                 self.observe(request, &card.card)?;
                 return self.finish(card);
             }
             if self.prepared.is_some() {
                 self.write_prepared()?;
             }
-            let staged = match read_card(&self.parent, name(&self.staging))? {
+            let staged = match read_card(&self.parent, self.staging_name.as_os_str())? {
                 Some(card) => card,
                 None => {
                     if self.known.is_some() {
@@ -212,7 +220,8 @@ mod unix_host {
                     });
                     drop(card);
                     self.write_prepared()?;
-                    read_card(&self.parent, name(&self.staging))?.ok_or(Error::UnknownMaterial)?
+                    read_card(&self.parent, self.staging_name.as_os_str())?
+                        .ok_or(Error::UnknownMaterial)?
                 }
             };
             self.publish_staged(request, staged)
@@ -231,14 +240,14 @@ mod unix_host {
             self.parent.sync_all().map_err(uncertain)?;
             #[cfg(all(test, target_os = "linux"))]
             self.inject(super::tests::Boundary::Staged)?;
-            check_file(&self.parent, &staged.file, name(&self.staging))?;
+            check_file(&self.parent, &staged.file, self.staging_name.as_os_str())?;
             #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
             {
                 rustix::fs::renameat_with(
                     &self.parent,
-                    name(&self.staging),
+                    self.staging_name.as_os_str(),
                     &self.parent,
-                    name(&self.path),
+                    self.path_name.as_os_str(),
                     rustix::fs::RenameFlags::NOREPLACE,
                 )
                 .map_err(|err| {
@@ -253,27 +262,33 @@ mod unix_host {
             {
                 rustix::fs::linkat(
                     &self.parent,
-                    name(&self.staging),
+                    self.staging_name.as_os_str(),
                     &self.parent,
-                    name(&self.path),
+                    self.path_name.as_os_str(),
                     AtFlags::empty(),
                 )
                 .map_err(|_| Error::OutcomeUnknown)?;
             }
             #[cfg(all(test, target_os = "linux"))]
             self.inject(super::tests::Boundary::Linked)?;
-            let published =
-                read_card(&self.parent, name(&self.path))?.ok_or(Error::OutcomeUnknown)?;
+            let published = read_card(&self.parent, self.path_name.as_os_str())?
+                .ok_or(Error::OutcomeUnknown)?;
             self.observe(request, &published.card)?;
             self.finish(published)
         }
 
         fn write_prepared(&mut self) -> Result<(), Error> {
-            if self.prepared.as_ref().unwrap().file.is_none() {
+            let needs_open = self
+                .prepared
+                .as_ref()
+                .ok_or(Error::Unavailable)?
+                .file
+                .is_none();
+            if needs_open {
                 let file = File::from(
                     openat(
                         &self.parent,
-                        name(&self.staging),
+                        self.staging_name.as_os_str(),
                         OFlags::CREATE
                             | OFlags::EXCL
                             | OFlags::RDWR
@@ -289,33 +304,35 @@ mod unix_host {
                         }
                     })?,
                 );
-                self.prepared.as_mut().unwrap().file = Some(file);
+                if let Some(prepared) = self.prepared.as_mut() {
+                    prepared.file = Some(file);
+                }
                 #[cfg(all(test, target_os = "linux"))]
                 self.inject(super::tests::Boundary::StageCreated)?;
             }
-            let prepared = self.prepared.as_mut().unwrap();
-            let file = prepared.file.as_mut().unwrap();
-            check_file(&self.parent, file, name(&self.staging))?;
-            let length = file.metadata().map_err(unavailable)?.len();
-            if length > prepared.bytes.as_bytes().len() as u64
-                || file.metadata().map_err(unavailable)?.nlink() != 1
-            {
+            let prepared = self.prepared.as_mut().ok_or(Error::Unavailable)?;
+            let file = prepared.file.as_mut().ok_or(Error::Unavailable)?;
+            check_file(&self.parent, file, self.staging_name.as_os_str())?;
+            let meta = file.metadata().map_err(unavailable)?;
+            let length_u64 = meta.len();
+            if length_u64 > prepared.bytes.as_bytes().len() as u64 || meta.nlink() != 1 {
                 return Err(Error::InvalidMaterial);
             }
-            let mut prefix = Zeroizing::new(vec![0; length as usize]);
+            let length = usize::try_from(length_u64).map_err(|_| Error::InvalidMaterial)?;
+            let mut prefix = Zeroizing::new(vec![0; length]);
             file.seek(SeekFrom::Start(0)).map_err(unavailable)?;
             file.read_exact(&mut prefix).map_err(unavailable)?;
-            if *prefix != prepared.bytes.as_bytes()[..length as usize] {
+            if *prefix != prepared.bytes.as_bytes()[..length] {
                 return Err(Error::InvalidMaterial);
             }
-            file.write_all(&prepared.bytes.as_bytes()[length as usize..])
+            file.write_all(&prepared.bytes.as_bytes()[length..])
                 .map_err(uncertain)?;
             file.sync_all().map_err(uncertain)?;
-            check_file(&self.parent, file, name(&self.staging))
+            check_file(&self.parent, file, self.staging_name.as_os_str())
         }
 
         fn finish(&mut self, published: CardFile) -> Result<RecoveryMaterial, Error> {
-            if let Some(staged) = read_card(&self.parent, name(&self.staging))? {
+            if let Some(staged) = read_card(&self.parent, self.staging_name.as_os_str())? {
                 let a = published.file.metadata().map_err(unavailable)?;
                 let b = staged.file.metadata().map_err(unavailable)?;
                 if a.dev() != b.dev() || a.ino() != b.ino() || a.nlink() != 2 {
@@ -323,9 +340,13 @@ mod unix_host {
                 }
                 published.file.sync_all().map_err(uncertain)?;
                 self.parent.sync_all().map_err(uncertain)?;
-                check_file(&self.parent, &staged.file, name(&self.staging))?;
-                unlinkat(&self.parent, name(&self.staging), AtFlags::empty())
-                    .map_err(|_| Error::OutcomeUnknown)?;
+                check_file(&self.parent, &staged.file, self.staging_name.as_os_str())?;
+                unlinkat(
+                    &self.parent,
+                    self.staging_name.as_os_str(),
+                    AtFlags::empty(),
+                )
+                .map_err(|_| Error::OutcomeUnknown)?;
                 #[cfg(all(test, target_os = "linux"))]
                 self.inject(super::tests::Boundary::Unlinked)?;
             }
@@ -335,7 +356,7 @@ mod unix_host {
             published.file.sync_all().map_err(uncertain)?;
             self.parent.sync_all().map_err(uncertain)?;
             self.check_namespace()?;
-            check_file(&self.parent, &published.file, name(&self.path))?;
+            check_file(&self.parent, &published.file, self.path_name.as_os_str())?;
             #[cfg(all(test, target_os = "linux"))]
             self.inject(super::tests::Boundary::Finished)?;
             self.prepared = None;
@@ -377,15 +398,15 @@ mod unix_host {
             self.known = Some(receipt);
             let result = (|| {
                 self.check_namespace()?;
-                if let Some(card) = read_card(&self.parent, name(&self.path))? {
+                if let Some(card) = read_card(&self.parent, self.path_name.as_os_str())? {
                     self.observe(receipt.request, &card.card)?;
                     return self.finish(card);
                 }
                 if self.prepared.is_some() {
                     self.write_prepared()?;
                 }
-                let staged =
-                    read_card(&self.parent, name(&self.staging))?.ok_or(Error::UnknownMaterial)?;
+                let staged = read_card(&self.parent, self.staging_name.as_os_str())?
+                    .ok_or(Error::UnknownMaterial)?;
                 self.publish_staged(receipt.request, staged)
             })();
             self.remember(result)
@@ -420,7 +441,8 @@ mod unix_host {
         {
             return Err(Error::InvalidMaterial);
         }
-        let mut bytes = Zeroizing::new(vec![0; metadata.len() as usize]);
+        let encoded_len = usize::try_from(metadata.len()).map_err(|_| Error::InvalidMaterial)?;
+        let mut bytes = Zeroizing::new(vec![0; encoded_len]);
         file.read_exact(&mut bytes).map_err(unavailable)?;
         if file.read(&mut [0]).map_err(unavailable)? != 0 {
             return Err(Error::InvalidMaterial);
@@ -442,10 +464,6 @@ mod unix_host {
             return Err(Error::InvalidMaterial);
         }
         Ok(())
-    }
-
-    pub(super) fn name(path: &Path) -> &OsStr {
-        path.file_name().expect("approved leaf name")
     }
 
     fn unavailable(_: std::io::Error) -> Error {
@@ -552,7 +570,7 @@ mod windows_host {
                 {
                     return Err(Error::Conflict);
                 }
-                let _ = std::fs::remove_file(&self.staging);
+                if let Err(_err) = std::fs::remove_file(&self.staging) {}
                 return Ok(RecoveryMaterial::from_persisted_card(self.target, card));
             }
             if let Some(staged_card) = read_card_path(&self.staging)? {
@@ -631,7 +649,7 @@ mod windows_host {
     ) -> Result<(), Error> {
         match std::fs::hard_link(staging, path) {
             Ok(()) => {
-                let _ = std::fs::remove_file(staging);
+                if let Err(_err) = std::fs::remove_file(staging) {}
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -639,7 +657,7 @@ mod windows_host {
                 if existing.id() != expected_card_id {
                     return Err(Error::Conflict);
                 }
-                let _ = std::fs::remove_file(staging);
+                if let Err(_err) = std::fs::remove_file(staging) {}
                 Ok(())
             }
             Err(_) => Err(Error::OutcomeUnknown),
@@ -655,8 +673,9 @@ mod windows_host {
         if !meta.is_file() || meta.len() > RecoveryCard::maximum_encoded_length() as u64 {
             return Err(Error::InvalidMaterial);
         }
+        let len = usize::try_from(meta.len()).map_err(|_| Error::InvalidMaterial)?;
         let mut file = File::open(path).map_err(|_| Error::Unavailable)?;
-        let mut bytes = Zeroizing::new(vec![0; meta.len() as usize]);
+        let mut bytes = Zeroizing::new(vec![0; len]);
         file.read_exact(&mut bytes)
             .map_err(|_| Error::Unavailable)?;
         let card = RecoveryCard::import(&bytes).map_err(|_| Error::InvalidMaterial)?;

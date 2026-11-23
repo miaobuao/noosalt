@@ -17,17 +17,17 @@ mod formal {
         let t1 = coord.tab(1);
         [
             holders_mask,
-            coord.writer_epoch() as i64,
-            t0.epoch as i64,
-            t1.epoch as i64,
+            i64::try_from(coord.writer_epoch()).unwrap(),
+            i64::try_from(t0.epoch).unwrap(),
+            i64::try_from(t1.epoch).unwrap(),
             i64::from(t0.phase as u8),
             i64::from(t1.phase as u8),
-            t0.view_rev as i64,
-            t1.view_rev as i64,
-            coord.persisted_rev() as i64,
-            coord.persisted_epoch() as i64,
-            coord.commit_count() as i64,
-            (t0.pending_rev + t1.pending_rev) as i64,
+            i64::try_from(t0.view_rev).unwrap(),
+            i64::try_from(t1.view_rev).unwrap(),
+            i64::try_from(coord.persisted_rev()).unwrap(),
+            i64::try_from(coord.persisted_epoch()).unwrap(),
+            i64::try_from(coord.commit_count()).unwrap(),
+            i64::try_from(t0.pending_rev + t1.pending_rev).unwrap(),
             coord.last_result(),
         ]
     }
@@ -35,26 +35,28 @@ mod formal {
     fn apply(coord: &mut NamespaceFencingCoordinator<TABS>, event: [i64; 4]) {
         match event {
             [1, tab, 0, 0] => {
-                let _ = coord.acquire_lock(tab as usize);
+                if let Err(_err) = coord.acquire_lock(usize::try_from(tab).unwrap()) {}
             }
             [2, tab, 0, 0] => {
-                let _ = coord.begin_write(tab as usize);
+                if let Err(_err) = coord.begin_write(usize::try_from(tab).unwrap()) {}
             }
-            [3, tab, 0, 0] => {
-                let _ = coord.commit_ok(tab as usize);
-            }
+            [3, tab, 0, 0] => if let Err(_err) = coord.commit_ok(usize::try_from(tab).unwrap()) {},
             [4, tab, persisted, 0] => {
-                let _ = coord.commit_outcome_unknown(tab as usize, persisted == 1);
-                assert_eq!(coord.tab(tab as usize).phase, TabPhase::Blocked);
+                let tab = usize::try_from(tab).unwrap();
+                let _ = coord.commit_outcome_unknown(tab, persisted == 1);
+                assert_eq!(coord.tab(tab).phase, TabPhase::Blocked);
             }
             [5, tab, 0, 0] => {
-                let _ = coord.release_lock(tab as usize);
+                if let Err(_err) = coord.release_lock(usize::try_from(tab).unwrap()) {}
             }
             [6, tab, used_epoch, 0] => {
-                let _ = coord.stale_write_attempt(tab as usize, used_epoch as u64);
+                if let Err(_err) =
+                    coord.stale_write_attempt(usize::try_from(tab).unwrap(), used_epoch as u64)
+                {
+                }
             }
             [7, tab, 0, 0] => {
-                let _ = coord.recover_tab(tab as usize);
+                if let Err(_err) = coord.recover_tab(usize::try_from(tab).unwrap()) {}
             }
             other => panic!("unexpected WebStorage trace event: {other:?}"),
         }

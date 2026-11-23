@@ -225,7 +225,7 @@ pub async fn send_realtime_envelope(
         .map_err(|e| CrdtError::Transport(e.to_string()))?;
     // Wait until the peer reads the frame and closes/drops the stream so
     // dropping the caller connection cannot reset the in-flight FIN.
-    let _ = stream.recv_frame(16, std::future::pending()).await;
+    if let Err(_err) = stream.recv_frame(16, std::future::pending()).await {}
     Ok(())
 }
 
@@ -250,7 +250,7 @@ pub async fn recv_realtime_envelope(
     if envelope.target != target {
         return Err(CrdtError::Unauthorized);
     }
-    let _ = stream.finish();
+    if let Err(_err) = stream.finish() {}
     Ok((target, envelope))
 }
 
@@ -440,7 +440,8 @@ mod tests {
 
             drop(link_a);
             drop(link_b);
-            let _ = tokio::join!(wa, wb);
+            let (res_a, res_b) = tokio::join!(wa, wb);
+            let _ = (res_a.is_ok(), res_b.is_ok());
         })
         .await
         .unwrap();

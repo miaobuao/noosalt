@@ -435,7 +435,7 @@ fn early_pending_management_hosts_remain_dependencies_after_later_handoffs_and_r
                 host: next_host.reference(&remote),
             },
             vec![],
-            3 + index as u8,
+            3 + u8::try_from(index).unwrap(),
         );
         apply_domain(&mut remote, &record);
         ids.push(local.observe_domain(DOMAIN, &record).unwrap());
@@ -537,7 +537,7 @@ fn recovery_cannot_erase_an_intermediate_pending_ownership_transfer() {
                 host: target.reference(&remote),
             },
             vec![],
-            term as u8 + 1,
+            u8::try_from(term).unwrap() + 1,
         );
         apply_domain(&mut remote, &record);
         ids.push(local.observe_domain(DOMAIN, &record).unwrap());
@@ -600,7 +600,7 @@ fn siblings_of_a_pending_control_remain_a_fork_before_and_after_membership_compl
                 role: Some(role),
             },
             vec![],
-            index as u8 + 2,
+            u8::try_from(index).unwrap() + 2,
         )
     })
     .collect();

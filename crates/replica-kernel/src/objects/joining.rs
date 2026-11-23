@@ -149,7 +149,10 @@ impl ManifestConcat {
         })?;
         let (descriptor, position) = reading.expected();
         let node = open_manifest(object, descriptor, position)?.into_node();
-        match self.reading.take().unwrap() {
+        let Some(reading) = self.reading.take() else {
+            return Err(ObjectError::ValidationComplete);
+        };
+        match reading {
             Reading::IdentityEmpty { keep, .. } => {
                 self.reading = Some(Reading::IdentityKeep(keep));
             }
@@ -161,7 +164,9 @@ impl ManifestConcat {
                 let ManifestNode::Branch(mut children) = node else {
                     unreachable!("a validated taller node is a branch")
                 };
-                let edge = children.pop().unwrap();
+                let Some(edge) = children.pop() else {
+                    unreachable!("a validated branch has children")
+                };
                 self.frames.push(JoinFrame {
                     siblings: children,
                     prefix: true,
@@ -173,7 +178,9 @@ impl ManifestConcat {
                     unreachable!("a validated taller node is a branch")
                 };
                 let mut children = children.into_iter();
-                let edge = children.next().unwrap();
+                let Some(edge) = children.next() else {
+                    unreachable!("a validated branch has children")
+                };
                 self.frames.push(JoinFrame {
                     siblings: children.collect(),
                     prefix: false,
@@ -212,13 +219,17 @@ impl ManifestConcat {
         {
             return Err(ObjectError::PreparationMismatch);
         }
-        let output = self.output.as_mut().unwrap();
+        let output = self.output.as_mut().ok_or(ObjectError::NoPendingOutput)?;
         output.pending.pop_front();
         output.accepted.push(sealed.descriptor);
         if !output.pending.is_empty() {
             return Ok(());
         }
-        let accepted = self.output.take().unwrap().accepted;
+        let accepted = self
+            .output
+            .take()
+            .ok_or(ObjectError::NoPendingOutput)?
+            .accepted;
         if let Some(frame) = self.frames.pop() {
             let children = if frame.prefix {
                 frame.siblings.into_iter().chain(accepted).collect()
@@ -227,7 +238,9 @@ impl ManifestConcat {
             };
             self.schedule(ManifestNode::Branch(children));
         } else if accepted.len() == 1 {
-            self.root = Some(Arc::new(accepted.into_iter().next().unwrap()));
+            if let Some(root) = accepted.into_iter().next() {
+                self.root = Some(Arc::new(root));
+            }
         } else {
             self.schedule(ManifestNode::Branch(accepted));
         }

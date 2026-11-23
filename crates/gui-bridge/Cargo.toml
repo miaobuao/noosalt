@@ -27,11 +27,15 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(frb_expand)', 'cfg(kani)']
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 await_holding_lock = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
 cast_sign_loss = "deny"
 dbg_macro = "deny"
 exit = "deny"
 fn_to_numeric_cast_any = "deny"
 large_futures = "deny"
+let_underscore_future = "deny"
+let_underscore_must_use = "deny"
 lossy_float_literal = "deny"
 mem_forget = "deny"
 multiple_unsafe_ops_per_block = "deny"

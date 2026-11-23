@@ -96,10 +96,11 @@ impl ResourceHistory {
             versions.push(id);
             if let Some(children) = dependents.remove(&id) {
                 for child in children {
-                    let count = remaining.get_mut(&child).unwrap();
-                    *count -= 1;
-                    if *count == 0 {
-                        ready.insert((candidates[&child].body().author.subject.device, child));
+                    if let Some(count) = remaining.get_mut(&child) {
+                        *count -= 1;
+                        if *count == 0 {
+                            ready.insert((candidates[&child].body().author.subject.device, child));
+                        }
                     }
                 }
             }

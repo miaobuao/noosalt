@@ -38,7 +38,7 @@ impl ScratchDir {
             "noosalt-grants-e2e-{}-{tag}-{seq}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&path);
+        if let Err(_err) = std::fs::remove_dir_all(&path) {}
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -46,7 +46,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(_err) = std::fs::remove_dir_all(&self.path) {}
     }
 }
 

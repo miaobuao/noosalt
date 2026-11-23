@@ -258,7 +258,7 @@ impl Kernel {
                 .map(|r| seal_index_envelope(&index_context, r, index, entropy))
                 .collect::<Result<Vec<_>, _>>()?;
             shards.push(KeyEnvelopeShardV1 {
-                shard_index: idx as u32,
+                shard_index: u32::try_from(idx).map_err(|_| RuleError::RecipientsMismatch)?,
                 first_user,
                 last_user,
                 identities,

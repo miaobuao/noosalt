@@ -41,7 +41,7 @@ impl<R: Repository> ResourceSession<R> {
         let event = UserSetupEvent::Requested(request);
         self.user_setup.apply(event, &self.kernel)?;
         self.persist_event(SessionEvent::UserSetup(event), Vec::new(), entropy)?;
-        Ok(self.user_setup.status.expect("applied setup request"))
+        self.user_setup.status.ok_or(IntentError::InvalidUserSetup)
     }
 
     pub fn user_setup_status(&self) -> Result<Option<UserSetupStatus>, IntentError> {

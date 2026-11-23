@@ -256,9 +256,9 @@ impl FileObjectRepository {
             return Err(RepositoryError::Corrupt);
         }
         let mut bytes = Vec::new();
-        if let Ok(length) = usize::try_from(metadata.len()) {
-            let _ = bytes.try_reserve_exact(length.saturating_add(1));
-        }
+        if let Ok(length) = usize::try_from(metadata.len())
+            && let Err(_err) = bytes.try_reserve_exact(length.saturating_add(1))
+        {}
         File::open(&path)
             .map_err(unavailable)?
             .read_to_end(&mut bytes)
@@ -400,7 +400,7 @@ impl FileObjectRepository {
                         if self.read(id)?.as_ref() != Some(object) {
                             return Err(RepositoryError::Corrupt);
                         }
-                        let _ = std::fs::remove_file(&staged);
+                        if let Err(_err) = std::fs::remove_file(&staged) {}
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -413,14 +413,12 @@ impl FileObjectRepository {
             )))]
             {
                 match std::fs::hard_link(&staged, &target) {
-                    Ok(()) => {
-                        let _ = std::fs::remove_file(&staged);
-                    }
+                    Ok(()) => if let Err(_err) = std::fs::remove_file(&staged) {},
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         if self.read(id)?.as_ref() != Some(object) {
                             return Err(RepositoryError::Corrupt);
                         }
-                        let _ = std::fs::remove_file(&staged);
+                        if let Err(_err) = std::fs::remove_file(&staged) {}
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -590,7 +588,7 @@ impl FileObjectRepository {
                     Ok(()) => {}
                     Err(rustix::io::Errno::EXIST) => {
                         self.verify_existing_and_sync(entry.id, &entry.target, entry.object)?;
-                        let _ = std::fs::remove_file(&entry.staged);
+                        if let Err(_err) = std::fs::remove_file(&entry.staged) {}
                     }
                     Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
                         match std::fs::hard_link(&entry.staged, &entry.target) {
@@ -604,7 +602,7 @@ impl FileObjectRepository {
                             }
                             Err(_) => return Err(RepositoryError::OutcomeUnknown),
                         }
-                        let _ = std::fs::remove_file(&entry.staged);
+                        if let Err(_err) = std::fs::remove_file(&entry.staged) {}
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -623,7 +621,7 @@ impl FileObjectRepository {
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
-                let _ = std::fs::remove_file(&entry.staged);
+                if let Err(_err) = std::fs::remove_file(&entry.staged) {}
             }
         }
         self.objects
@@ -709,11 +707,12 @@ impl FileObjectRepository {
                 .commit()
                 .map_err(|_| RepositoryError::OutcomeUnknown)?;
             self.drain_inline_vacuum();
-            let _ = self
-                .inline_db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    row.get::<_, u32>(0)
-                });
+            if let Err(_err) =
+                self.inline_db
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        row.get::<_, u32>(0)
+                    })
+            {}
             #[cfg(unix)]
             {
                 self.synced_inline_wal_id = None;
@@ -751,13 +750,13 @@ impl FileObjectRepository {
 
 impl Drop for FileObjectRepository {
     fn drop(&mut self) {
-        if !self.recovery_required {
-            let _ = self
-                .inline_db
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    row.get::<_, u32>(0)
-                });
-        }
+        if !self.recovery_required
+            && let Err(_err) =
+                self.inline_db
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        row.get::<_, u32>(0)
+                    })
+        {}
     }
 }
 
@@ -816,7 +815,7 @@ impl ObjectRepository for FileObjectRepository {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
-        let _ = inline_db.busy_timeout(Duration::from_millis(50));
+        if let Err(_err) = inline_db.busy_timeout(Duration::from_millis(50)) {}
         Some(Box::new(FileObjectReader {
             root: self.root.clone(),
             store: self.store,
@@ -890,9 +889,9 @@ impl ConcurrentObjectReader for FileObjectReader {
             return Err(RepositoryError::Corrupt);
         }
         let mut bytes = Vec::new();
-        if let Ok(length) = usize::try_from(metadata.len()) {
-            let _ = bytes.try_reserve_exact(length.saturating_add(1));
-        }
+        if let Ok(length) = usize::try_from(metadata.len())
+            && let Err(_err) = bytes.try_reserve_exact(length.saturating_add(1))
+        {}
         File::open(&path)
             .map_err(unavailable)?
             .read_to_end(&mut bytes)
@@ -979,10 +978,11 @@ fn map_inline_error(error: rusqlite::Error) -> RepositoryError {
 }
 
 fn object_name(id: ObjectId) -> String {
-    use std::fmt::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut name = String::with_capacity(64);
-    for byte in id.as_bytes() {
-        write!(name, "{byte:02x}").expect("writing to a String cannot fail");
+    for &byte in id.as_bytes() {
+        name.push(char::from(HEX[usize::from(byte >> 4)]));
+        name.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
     name
 }

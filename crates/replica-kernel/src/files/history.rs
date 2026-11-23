@@ -211,7 +211,7 @@ impl ResourceHistory {
                 }
                 genesis = Some(previous.genesis);
             }
-            genesis.unwrap()
+            genesis.ok_or(RuleError::InvalidResourceMetadata)?
         };
         let entry = self.validate_directory(fact, genesis)?;
         let has_valid_write_grant = authorization.has_valid_write_grant(body)?;

@@ -85,7 +85,7 @@ impl DomainSyncFingerprint {
             let a = u64::from_le_bytes(a_chunks[idx]) as u128;
             let b = u64::from_le_bytes(b_chunks[idx]) as u128;
             let sum = a + b + carry;
-            *chunk = (sum as u64).to_le_bytes();
+            *chunk = sum.to_le_bytes().as_chunks::<8>().0[0];
             carry = sum >> 64;
         }
         Self(out)
@@ -100,7 +100,7 @@ impl DomainSyncFingerprint {
             let a = u64::from_le_bytes(a_chunks[idx]) as u128;
             let b = u64::from_le_bytes(b_chunks[idx]) as u128;
             let sub = (1_u128 << 64) + a - b - borrow;
-            *chunk = (sub as u64).to_le_bytes();
+            *chunk = sub.to_le_bytes().as_chunks::<8>().0[0];
             borrow = 1 - (sub >> 64);
         }
         Self(out)
@@ -237,11 +237,7 @@ impl WireValue for DomainSyncRangeResolution {
         match (tag, fields) {
             (0, 4) => Ok(Self::Match { start, end }),
             (1, 5) => {
-                let len = decoder.array_len()?;
-                if len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut items = Vec::with_capacity(len as usize);
+                let (len, mut items) = decoder.bounded_vec::<DomainSyncItem>()?;
                 for _ in 0..len {
                     let item = DomainSyncItem::decode(decoder)?;
                     if !start.is_none_or(|s| item.key >= s) || !end.is_none_or(|e| item.key < e) {
@@ -258,15 +254,10 @@ impl WireValue for DomainSyncRangeResolution {
                 Ok(Self::Items { start, end, items })
             }
             (2, 5) => {
-                let len = decoder.array_len()?;
-                if len < 2 || len > decoder.remaining_len() as u64 {
-                    return Err(if len < 2 {
-                        DecodeError::InvalidValue
-                    } else {
-                        DecodeError::Truncated
-                    });
+                let (len, mut claims) = decoder.bounded_vec::<DomainSyncRangeClaim>()?;
+                if len < 2 {
+                    return Err(DecodeError::InvalidValue);
                 }
-                let mut claims = Vec::with_capacity(len as usize);
                 for _ in 0..len {
                     let claim = DomainSyncRangeClaim::decode(decoder)?;
                     if let Some(prev) = claims.last() {
@@ -413,54 +404,33 @@ impl WireValue for DomainSyncRequest {
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, fields) {
             (0, 3) => {
-                let len = decoder.array_len()?;
-                if len == 0
-                    || len > Self::MAX_RANGES_PER_REQUEST as u64
-                    || len > decoder.remaining_len() as u64
-                {
-                    return Err(if len > decoder.remaining_len() as u64 {
-                        DecodeError::Truncated
-                    } else {
-                        DecodeError::InvalidValue
-                    });
+                let (len, mut ranges) = decoder
+                    .bounded_vec_max::<DomainSyncRangeClaim>(Self::MAX_RANGES_PER_REQUEST)?;
+                if len == 0 {
+                    return Err(DecodeError::InvalidValue);
                 }
-                let mut ranges = Vec::with_capacity(len as usize);
                 for _ in 0..len {
                     ranges.push(DomainSyncRangeClaim::decode(decoder)?);
                 }
                 Ok(Self::Reconcile { ranges })
             }
             (1, 3) => {
-                let len = decoder.array_len()?;
-                if len == 0
-                    || len > Self::MAX_FACT_KEYS_PER_REQUEST as u64
-                    || len > decoder.remaining_len() as u64
-                {
-                    return Err(if len > decoder.remaining_len() as u64 {
-                        DecodeError::Truncated
-                    } else {
-                        DecodeError::InvalidValue
-                    });
+                let (len, mut keys) =
+                    decoder.bounded_vec_max::<DomainSyncKey>(Self::MAX_FACT_KEYS_PER_REQUEST)?;
+                if len == 0 {
+                    return Err(DecodeError::InvalidValue);
                 }
-                let mut keys = Vec::with_capacity(len as usize);
                 for _ in 0..len {
                     keys.push(DomainSyncKey::decode(decoder)?);
                 }
                 Ok(Self::FetchFacts { keys })
             }
             (2, 5) => {
-                let len = decoder.array_len()?;
-                if len == 0
-                    || len > Self::MAX_CURSORS_PER_REQUEST as u64
-                    || len > decoder.remaining_len() as u64
-                {
-                    return Err(if len > decoder.remaining_len() as u64 {
-                        DecodeError::Truncated
-                    } else {
-                        DecodeError::InvalidValue
-                    });
+                let (len, mut cursors) = decoder
+                    .bounded_vec_max::<DomainSyncBodyCursor>(Self::MAX_CURSORS_PER_REQUEST)?;
+                if len == 0 {
+                    return Err(DecodeError::InvalidValue);
                 }
-                let mut cursors = Vec::with_capacity(len as usize);
                 for _ in 0..len {
                     cursors.push(DomainSyncBodyCursor::decode(decoder)?);
                 }
@@ -557,22 +527,14 @@ impl WireValue for DomainSyncResponse {
         SchemaVersion::decode(decoder)?;
         match (decoder.unsigned()?, fields) {
             (0, 3) => {
-                let len = decoder.array_len()?;
-                if len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut resolutions = Vec::with_capacity(len as usize);
+                let (len, mut resolutions) = decoder.bounded_vec::<DomainSyncRangeResolution>()?;
                 for _ in 0..len {
                     resolutions.push(DomainSyncRangeResolution::decode(decoder)?);
                 }
                 Ok(Self::Reconcile { resolutions })
             }
             (1, 4) => {
-                let len = decoder.array_len()?;
-                if len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut facts = Vec::with_capacity(len as usize);
+                let (len, mut facts) = decoder.bounded_vec::<SignedFactEnvelopeV1>()?;
                 for _ in 0..len {
                     facts.push(SignedFactEnvelopeV1::decode(decoder)?);
                 }
@@ -580,27 +542,15 @@ impl WireValue for DomainSyncResponse {
                 Ok(Self::Facts { facts, has_more })
             }
             (2, 6) => {
-                let chunk_len = decoder.array_len()?;
-                if chunk_len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut chunks = Vec::with_capacity(chunk_len as usize);
+                let (chunk_len, mut chunks) = decoder.bounded_vec::<DomainSyncBodyChunk>()?;
                 for _ in 0..chunk_len {
                     chunks.push(DomainSyncBodyChunk::decode(decoder)?);
                 }
-                let comp_len = decoder.array_len()?;
-                if comp_len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut completed = Vec::with_capacity(comp_len as usize);
+                let (comp_len, mut completed) = decoder.bounded_vec::<DomainSyncKey>()?;
                 for _ in 0..comp_len {
                     completed.push(DomainSyncKey::decode(decoder)?);
                 }
-                let unavail_len = decoder.array_len()?;
-                if unavail_len > decoder.remaining_len() as u64 {
-                    return Err(DecodeError::Truncated);
-                }
-                let mut unavailable = Vec::with_capacity(unavail_len as usize);
+                let (unavail_len, mut unavailable) = decoder.bounded_vec::<DomainSyncKey>()?;
                 for _ in 0..unavail_len {
                     unavailable.push(DomainSyncKey::decode(decoder)?);
                 }
@@ -916,7 +866,7 @@ mod tests {
         let all: Vec<_> = (0_u16..350)
             .map(|i| {
                 (
-                    (i / 50) as u8,
+                    u8::try_from(i / 50).unwrap(),
                     i,
                     if i % 7 == 0 {
                         ResourceKind::Directory

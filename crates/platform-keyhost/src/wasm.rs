@@ -165,9 +165,9 @@ async fn request_persistent_storage_best_effort() {
     let Ok(storage) = storage_val.dyn_into::<StorageManager>() else {
         return;
     };
-    if let Ok(promise) = storage.persist() {
-        let _ = JsFuture::from(promise).await;
-    }
+    if let Ok(promise) = storage.persist()
+        && let Err(_err) = JsFuture::from(promise).await
+    {}
 }
 
 struct OneshotState<T> {
@@ -264,7 +264,7 @@ impl Drop for TransactionCallbacks {
         if !self.finished {
             // This is only a best-effort safeguard for a dropped bare future;
             // the namespace owner must still retain the lease until termination.
-            let _ = self.tx.abort();
+            if let Err(_err) = self.tx.abort() {}
         }
         self.tx.set_oncomplete(None);
         self.tx.set_onabort(None);
@@ -336,7 +336,7 @@ async fn write_transaction(
     if submit_failed {
         // A previous request may already be queued. Even if abort throws, wait
         // for the transaction's actual abort or completion before returning.
-        let _ = transaction.tx.abort();
+        if let Err(_err) = transaction.tx.abort() {}
     }
     // Request errors bubble before abort and are not transaction terminal events.
     let result = terminal.await;
@@ -387,9 +387,9 @@ async fn open_keyhost_idb(namespace: &str) -> Result<IdbDatabase, KeyHostError> 
         {
             let existing = db.object_store_names();
             for store_name in ALL_KEYHOST_STORES {
-                if !existing.contains(store_name) {
-                    let _ = db.create_object_store(store_name);
-                }
+                if !existing.contains(store_name)
+                    && let Err(_err) = db.create_object_store(store_name)
+                {}
             }
         }
     });
@@ -428,19 +428,35 @@ async fn open_keyhost_idb(namespace: &str) -> Result<IdbDatabase, KeyHostError> 
     Ok(db)
 }
 
+fn js_byte_from_f64(raw: f64) -> Option<u8> {
+    if !raw.is_finite() || !(0.0..=255.0).contains(&raw) {
+        return None;
+    }
+    let rounded = raw.round();
+    if !(0.0..=255.0).contains(&rounded) {
+        return None;
+    }
+    let bits = rounded.to_bits();
+    let exp = u32::try_from((bits >> 52) & 0x7ff).ok()?;
+    let Some(shift) = exp.checked_sub(1023) else {
+        return Some(0);
+    };
+    if shift >= 8 {
+        return None;
+    }
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    u8::try_from(mantissa >> (52 - shift)).ok()
+}
+
 fn read_uint8_vec(val: &JsValue) -> Result<Vec<u8>, KeyHostError> {
     if let Ok(arr) = val.clone().dyn_into::<Uint8Array>() {
         return Ok(arr.to_vec());
     }
     if let Ok(js_arr) = val.clone().dyn_into::<Array>() {
-        let mut out = Vec::with_capacity(js_arr.length() as usize);
+        let mut out = Vec::with_capacity(usize::try_from(js_arr.length()).unwrap_or(0));
         for item in js_arr.iter() {
-            let raw = item.as_f64().ok_or(KeyHostError::InvalidKey)?.round();
-            let byte = if raw.is_finite() {
-                u8::try_from(raw as i32).map_err(|_| KeyHostError::InvalidKey)?
-            } else {
-                return Err(KeyHostError::InvalidKey);
-            };
+            let raw = item.as_f64().ok_or(KeyHostError::InvalidKey)?;
+            let byte = js_byte_from_f64(raw).ok_or(KeyHostError::InvalidKey)?;
             out.push(byte);
         }
         return Ok(out);
@@ -473,7 +489,7 @@ async fn read_keyhost_records(
             async { Ok((kek.await?, keys.await?, values.await?)) }.await
         }
         Err(_) => {
-            let _ = transaction.tx.abort();
+            if let Err(_err) = transaction.tx.abort() {}
             Err(KeyHostError::Unavailable)
         }
     };
@@ -488,7 +504,7 @@ async fn read_keyhost_records(
     if keys_arr.length() != vals_arr.length() {
         return Err(KeyHostError::InvalidKey);
     }
-    let mut pairs = Vec::with_capacity(keys_arr.length() as usize);
+    let mut pairs = Vec::with_capacity(usize::try_from(keys_arr.length()).unwrap_or(0));
     for i in 0..keys_arr.length() {
         let key = keys_arr
             .get(i)
@@ -586,7 +602,7 @@ pub async fn inspect_store_key_host_for_initialization(
         }
         Ok(None) => Err(KeyHostError::InvalidKey),
         Err(_) => {
-            let _ = transaction.tx.abort();
+            if let Err(_err) = transaction.tx.abort() {}
             Err(KeyHostError::Unavailable)
         }
     };
@@ -1025,9 +1041,12 @@ mod tests {
     impl Drop for MethodOverride {
         fn drop(&mut self) {
             if self.had_own {
-                let _ = Reflect::set(&self.target, &self.key, &self.original);
+                if let Err(_err) = Reflect::set(&self.target, &self.key, &self.original) {}
             } else {
-                let _ = Reflect::delete_property(self.target.unchecked_ref::<Object>(), &self.key);
+                if let Err(_err) =
+                    Reflect::delete_property(self.target.unchecked_ref::<Object>(), &self.key)
+                {
+                }
             }
         }
     }

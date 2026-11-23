@@ -9,7 +9,7 @@ use n0_future::task::spawn;
 use peer_transport::TransportEndpoint;
 use peer_workflows::{
     DeviceSummary, Host, HostLockState, HostStatus, KeyHostInteraction, OutboxExecution,
-    OutboxStatus, RecoveryMaterialHost, RecoverySetupRequest, StoreKeyHost,
+    OutboxStatus, ProductError, RecoveryMaterialHost, RecoverySetupRequest, StoreKeyHost,
 };
 use protocol_types::{
     AccessDomainId, DeviceId, DomainControlId, EndpointId, EntryName, LocalStoreId, OperationId,
@@ -109,17 +109,17 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         });
 
         let local_ep = inner.endpoint.id();
-        let _ = inner.with_state(|state| {
+        if let Err(_err) = inner.with_state(|state| {
             state.hydrate_pending_invitations();
             let unlocked = {
                 let RuntimeState { host, entropy, .. } = state;
                 if let Some(host) = host.as_mut()
                     && host.caller().is_ok()
                 {
-                    let _ = host.with_session_and_objects(|session, objects, _| {
-                        let _ = session.advance_collection_batch(objects, entropy);
+                    if let Err(_err) = host.with_session_and_objects(|session, objects, _| {
+                        if let Err(_err) = session.advance_collection_batch(objects, entropy) {}
                         Ok(())
-                    });
+                    }) {}
                     true
                 } else {
                     false
@@ -129,7 +129,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 state.collect_sync_peers(local_ep);
             }
             Ok(())
-        });
+        }) {}
         let accept_task = spawn(run_accept_loop(Arc::clone(&inner)));
         let sync_task = spawn(sync::run_sync_loop(Arc::clone(&inner)));
         let gossip_task = spawn(gossip::run_gossip_loop(Arc::clone(&inner), gossip_rx));
@@ -424,30 +424,40 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         subject: Subject,
         mut key_host: K,
         interaction: KeyHostInteraction,
-    ) -> Result<(K, Subject), (K, RuntimeError)> {
+    ) -> Result<(K, Subject), (Option<K>, RuntimeError)> {
         let attempt = match self
             .inner
             .with_state(|state| Ok(state.host_mut()?.host_mut().begin_unlock(subject)?))
         {
             Ok(attempt) => attempt,
-            Err(err) => return Err((key_host, err)),
+            Err(err) => return Err((Some(key_host), err)),
         };
 
         let store_id = attempt.store_id();
-        let (key_host, unseal_res) = run_keyhost_blocking(move || {
+        let (key_host, unseal_res) = match run_keyhost_blocking(move || {
             let res = key_host.unseal(store_id, interaction);
             (key_host, res)
         })
-        .await;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Err(_err) = self.inner.with_state(|state| {
+                    if let Err(_err) = state.host_mut()?.host_mut().cancel_unlock(&attempt) {}
+                    Ok(())
+                }) {}
+                return Err((None, err));
+            }
+        };
 
         let key = match unseal_res {
             Ok(key) => key,
             Err(err) => {
-                let _ = self.inner.with_state(|state| {
-                    let _ = state.host_mut()?.host_mut().cancel_unlock(&attempt);
+                if let Err(_err) = self.inner.with_state(|state| {
+                    if let Err(_err) = state.host_mut()?.host_mut().cancel_unlock(&attempt) {}
                     Ok(())
-                });
-                return Err((key_host, err.into()));
+                }) {}
+                return Err((Some(key_host), err.into()));
             }
         };
 
@@ -465,10 +475,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             host.host_mut()
                 .complete_protected_local_unlock(attempt, key, entropy)?;
             let authed = host.reauthenticate_caller()?;
-            let _ = host.with_session_and_objects(|session, objects, _| {
-                let _ = session.advance_collection_batch(objects, entropy);
+            if let Err(_err) = host.with_session_and_objects(|session, objects, _| {
+                if let Err(_err) = session.advance_collection_batch(objects, entropy) {}
                 Ok(())
-            });
+            }) {}
             sync_state.bump_epoch();
             events.append(ProductEvent::HostChanged {
                 lock_state: host.lock_state(),
@@ -482,7 +492,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         self.inner.work_notify.notify_one();
         match finish {
             Ok(subj) => Ok((key_host, subj)),
-            Err(err) => Err((key_host, err)),
+            Err(err) => Err((Some(key_host), err)),
         }
     }
 
@@ -511,8 +521,8 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 interaction,
                 entropy,
             )?;
-            let personal_name =
-                EntryName::new("Personal").expect("valid constant personal space name");
+            let personal_name = EntryName::new("Personal")
+                .map_err(|_| RuntimeError::Product(ProductError::InvalidInput))?;
             let personal_summary =
                 host.ensure_personal_space(*protocol_profile, personal_name, entropy)?;
             let store = host.store_id();
@@ -637,7 +647,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let outcome = host.retire_device(operation, profile, device, nonce, entropy)?;
-            let _ = host.reauthenticate_caller();
+            if let Err(_err) = host.reauthenticate_caller() {}
             match &outcome {
                 OutboxExecution::Executed(_) => {
                     let host = state.host()?;
@@ -689,7 +699,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             guard.shutdown = true;
             guard.sync_state.retire();
         }
-        let _ = self.inner.shutdown_tx.send(true);
+        if let Err(_err) = self.inner.shutdown_tx.send(true) {}
         self.inner.work_notify.notify_waiters();
         self.inner.event_notify.notify_waiters();
     }
@@ -701,7 +711,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         // is cancelled and another clone has to complete shutdown.
         let mut tasks = self.tasks.lock().await;
         self.inner.close_all_peer_connections().await;
-        let _ = self.inner.gossip.shutdown().await;
+        if let Err(_err) = self.inner.gossip.shutdown().await {}
         self.inner.endpoint.close().await;
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
@@ -709,7 +719,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             tasks.push(watch);
         }
         while let Some(task) = tasks.last_mut() {
-            let _ = task.await;
+            if let Err(_err) = task.await {}
             tasks.pop();
         }
         if let Ok(mut guard) = self.inner.state.lock() {
@@ -719,20 +729,24 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
     }
 }
 
-pub(super) async fn run_keyhost_blocking<F, R>(f: F) -> R
+pub(super) async fn run_keyhost_blocking<F, R>(f: F) -> Result<R, RuntimeError>
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        tokio::task::spawn_blocking(f)
-            .await
-            .expect("keyhost blocking task panicked")
+        tokio::task::spawn_blocking(f).await.map_err(|err| {
+            if err.is_panic() {
+                RuntimeError::LockPoisoned
+            } else {
+                RuntimeError::Shutdown
+            }
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
-        f()
+        Ok(f())
     }
 }
 

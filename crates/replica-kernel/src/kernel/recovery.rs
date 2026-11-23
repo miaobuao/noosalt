@@ -557,15 +557,15 @@ impl Kernel {
         let user = caller.subject.user;
         let authority = self.authority(target.domain)?;
 
-        let anchor_policy = if proofs.is_empty() {
-            authority.current_control()?
-        } else {
-            if proofs.last().unwrap().0 != authority.qualified_head()?.control() {
+        let anchor_policy = if let Some(&(last_control, _)) = proofs.last() {
+            if last_control != authority.qualified_head()?.control() {
                 return Err(RuleError::StaleGeneration);
             }
             let path = authority.resource_seal_validation_path(target.resource, proofs)?;
             self.files.validate_resource_path(&path)?;
             path.anchor().policy
+        } else {
+            authority.current_control()?
         };
         let read_tip = proofs.last().map(|(c, _)| *c).unwrap_or(anchor_policy);
 
@@ -1149,16 +1149,19 @@ fn retain_topologically(
     }
 
     while let Some(id) = ready.pop_front() {
-        let (opened, writer) = opened_facts.remove(&id).unwrap();
+        let Some((opened, writer)) = opened_facts.remove(&id) else {
+            return Err(RuleError::MissingFact(id));
+        };
         let validated = files.validate(&opened, &writer)?;
         files.retain(validated);
         if let Some(dependents) = children.remove(&id) {
             for child in dependents {
-                let count = unmet_parents.get_mut(&child).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    unmet_parents.remove(&child);
-                    ready.push_back(child);
+                if let Some(count) = unmet_parents.get_mut(&child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        unmet_parents.remove(&child);
+                        ready.push_back(child);
+                    }
                 }
             }
         }
@@ -1426,17 +1429,20 @@ fn stage_opened_facts_for_seal(
     }
 
     while let Some(id) = ready.pop_front() {
-        let (opened, writer) = with_writers.remove(&id).unwrap();
+        let Some((opened, writer)) = with_writers.remove(&id) else {
+            return Err(RuleError::MissingFact(id));
+        };
         let validated = staged_files.validate(&opened, &writer)?;
         newly_validated.push(validated.clone());
         staged_files.retain(validated);
         if let Some(dependents) = children.remove(&id) {
             for child in dependents {
-                let count = unmet.get_mut(&child).unwrap();
-                *count -= 1;
-                if *count == 0 {
-                    unmet.remove(&child);
-                    ready.push_back(child);
+                if let Some(count) = unmet.get_mut(&child) {
+                    *count -= 1;
+                    if *count == 0 {
+                        unmet.remove(&child);
+                        ready.push_back(child);
+                    }
                 }
             }
         }
@@ -1480,7 +1486,7 @@ fn check_completion_evidence_on(
             .map(|(resource, ids)| (resource, CanonicalSet::new(ids)))
             .collect(),
     )
-    .unwrap();
+    .map_err(|_| RuleError::NonClosedSeal)?;
     if seal.commitment() != record.request.body.action.seal {
         return Err(RuleError::NonClosedSeal);
     }

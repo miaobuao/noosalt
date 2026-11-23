@@ -550,8 +550,9 @@ fn recompacting_increments_revision_and_auto_compaction_triggers_at_256_commits(
 
     // Explicit re-compactions increment RecordRevision: 1 -> 2 -> 3.
     for expected_rev in 1..=3_u64 {
+        let rev_byte = u8::try_from(expected_rev).unwrap();
         let mut id_bytes = [0u8; 32];
-        id_bytes[0] = expected_rev as u8;
+        id_bytes[0] = rev_byte;
         session
             .stage_object_work(
                 &mut objects_repo,
@@ -562,14 +563,14 @@ fn recompacting_increments_revision_and_auto_compaction_triggers_at_256_commits(
                     base: None,
                     kind: CipherKind::DataChunk,
                     storage_children: CanonicalSet::new(vec![]),
-                    plaintext: &[expected_rev as u8; 8],
+                    plaintext: &[rev_byte; 8],
                 },
-                &mut Entropy(0x60 + expected_rev as u8),
+                &mut Entropy(0x60 + rev_byte),
             )
             .unwrap();
         assert!(
             session
-                .compact_snapshot(&mut Entropy(0x70 + expected_rev as u8))
+                .compact_snapshot(&mut Entropy(0x70 + rev_byte))
                 .unwrap()
         );
         let snap_rec = repo.records.borrow()[&snapshot_record_key()].clone();
@@ -890,7 +891,7 @@ fn compact_snapshot_prunes_compacted_entries_and_reclaims_sqlite_space() {
                     base: None,
                     kind: CipherKind::DataChunk,
                     storage_children: CanonicalSet::new(vec![]),
-                    plaintext: &[i as u8; 1024],
+                    plaintext: &[i.to_le_bytes()[0]; 1024],
                 },
                 &mut entropy,
             )

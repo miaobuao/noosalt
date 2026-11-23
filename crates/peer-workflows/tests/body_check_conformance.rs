@@ -283,7 +283,7 @@ impl<'a> Replay<'a> {
         match action {
             1 => {
                 let ids = scenario.ids();
-                let id = ids[self.position.min(ids.len() as i64 - 1) as usize];
+                let id = ids[usize::try_from(self.position).unwrap().min(ids.len() - 1)];
                 let original = if kind == 2 {
                     let mut bytes = self.objects.inner.bytes.borrow_mut();
                     let original = bytes[&id].clone();
@@ -489,7 +489,7 @@ impl<'a> Replay<'a> {
             }
             _ => panic!("unknown body-check action"),
         }
-        self.reads = (self.objects.reads.get() - before) as i64;
+        self.reads = i64::try_from(self.objects.reads.get() - before).unwrap();
         assert_eq!(self.objects.recoveries, 1, "step repeated object recovery");
         assert_eq!(self.objects.inner.publications.get(), 0);
         assert_eq!(self.objects.inner.removals.get(), 0);
@@ -504,7 +504,7 @@ impl<'a> Replay<'a> {
 fn replays_tlc_body_check_graph() {
     let path = std::env::var_os("NOOSALT_BODY_CHECK_TRACES").expect("missing body-check graph");
     let counts = trace_replay::replay::<_, 8>(path, Fixtures::new, |fixtures, trace| {
-        let scenario = &fixtures.scenarios[trace[0].event[1] as usize];
+        let scenario = &fixtures.scenarios[usize::try_from(trace[0].event[1]).unwrap()];
         let mut replay = Replay::new(fixtures, scenario);
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

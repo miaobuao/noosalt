@@ -628,7 +628,11 @@ impl Replay {
     }
 
     fn apply(&mut self, scenario: &Scenario, event: [i64; 4]) {
-        let mut entropy = Entropy(0xa0 + event[0] as u8 + event[1] as u8);
+        let mut entropy = Entropy(
+            0xa0_u8
+                .wrapping_add(u8::try_from(event[0]).unwrap())
+                .wrapping_add(u8::try_from(event[1]).unwrap()),
+        );
         let action = event[0];
         let arg = event[1];
         let caller = self.custodian_caller(scenario);
@@ -729,7 +733,7 @@ impl Replay {
                             .iter()
                             .position(|(obj_id, _)| *obj_id == id)
                         {
-                            assert_ne!(pos as i64, arg);
+                            assert_ne!(i64::try_from(pos).unwrap(), arg);
                         }
                         if arg == 0 {
                             self.obj_mask |= 1;
@@ -774,7 +778,8 @@ impl Replay {
                         self.result = 1;
                     }
                     Ok(ReplicaCustodyResponse::BodyObject(obj)) => {
-                        let expected_id = scenario.ordered_objects[(arg - 1) as usize].0;
+                        let expected_id =
+                            scenario.ordered_objects[usize::try_from(arg - 1).unwrap()].0;
                         assert_eq!(obj.id(), expected_id);
                         self.result = 1;
                     }
@@ -970,7 +975,7 @@ fn replays_tlc_custody_service_graph() {
     let path =
         std::env::var_os("NOOSALT_CUSTODY_SERVICE_TRACES").expect("missing custody-service graph");
     let counts = trace_replay::replay::<_, 9>(path, Fixtures::new, |fixtures, trace| {
-        let scenario = &fixtures.scenarios[trace[0].event[1] as usize];
+        let scenario = &fixtures.scenarios[usize::try_from(trace[0].event[1]).unwrap()];
         let mut replay = Replay::new(scenario);
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

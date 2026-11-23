@@ -186,7 +186,11 @@ impl<'c> MetadataFetch<'c> {
         let owner = &self.client.channel.owner;
         let connection = owner.observation();
         if let Phase::Response { request, response } = &self.phase {
-            let progress = match (self.work.as_mut().unwrap(), request, response) {
+            let progress = match (
+                self.work.as_mut().ok_or(TransportError::Finished)?,
+                request,
+                response,
+            ) {
                 (
                     Work::Commitment(_),
                     ReplicaMetadataRequest::Commitment,
@@ -244,14 +248,14 @@ impl<'c> MetadataFetch<'c> {
         if !matches!(self.phase, Phase::Unavailable) {
             self.phase = Phase::Local;
         }
-        let command = match self.work.as_mut().unwrap() {
+        let command = match self.work.as_mut().ok_or(TransportError::Finished)? {
             Work::Commitment(_) => ReplicaMetadataRequest::Commitment,
             Work::Inventory(round) => match session.advance_replica_inventory(round, connection)? {
                 ReplicaInventoryStep::Probe(prefix) => ReplicaMetadataRequest::Probe(prefix),
                 ReplicaInventoryStep::Complete => {
                     let seeds = session
                         .replica_inventory_difference(round, connection)?
-                        .unwrap();
+                        .ok_or(TransportError::Finished)?;
                     let intake = self.client.intake(session)?;
                     let round = session.begin_replica_metadata(intake, connection, seeds)?;
                     self.work = Some(Work::Facts(round));

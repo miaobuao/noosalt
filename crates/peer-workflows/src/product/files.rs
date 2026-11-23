@@ -587,7 +587,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(error) => {
-                            let _ = session.cancel_file_edit(assembly);
+                            if let Err(_err) = session.cancel_file_edit(assembly) {}
                             return Err(error.into());
                         }
                     }
@@ -1517,13 +1517,13 @@ fn stream_source_into_import<R: Repository>(
                             fragment.as_bytes(),
                             entropy,
                         ) {
-                            let _ = session.cancel_file_range(stream);
+                            if let Err(_err) = session.cancel_file_range(stream) {}
                             return Err(error);
                         }
                     }
                     Ok(FileReadStep::Complete) => break,
                     Err(error) => {
-                        let _ = session.cancel_file_range(stream);
+                        if let Err(_err) = session.cancel_file_range(stream) {}
                         return Err(error.into());
                     }
                 }
@@ -2236,7 +2236,7 @@ fn finalize_submitted_file_intent<R: Repository>(
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(error) => {
-                let _ = files.cancel_file_commit(session, validation);
+                if let Err(_err) = files.cancel_file_commit(session, validation) {}
                 return Err(error.into());
             }
         }
@@ -2345,7 +2345,7 @@ fn read_range_into_vec<R: Repository>(
             Ok(FileReadStep::Fragment(fragment)) => out.extend_from_slice(fragment.as_bytes()),
             Ok(FileReadStep::Complete) => break,
             Err(error) => {
-                let _ = session.cancel_file_range(stream);
+                if let Err(_err) = session.cancel_file_range(stream) {}
                 return Err(error.into());
             }
         }

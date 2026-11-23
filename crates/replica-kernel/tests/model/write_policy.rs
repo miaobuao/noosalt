@@ -132,7 +132,7 @@ fn add_space_domain(
             predecessor: authority.current_control().unwrap(),
             term: authority.manager().unwrap().term,
             requester: owner.reference(kernel),
-            nonce: IntentNonce::from_bytes([0x50 + idx as u8; 32]),
+            nonce: IntentNonce::from_bytes([0x50 + u8::try_from(idx).unwrap(); 32]),
             action: DomainProposal {
                 change: DomainChange::SetMember {
                     user: actor.user,

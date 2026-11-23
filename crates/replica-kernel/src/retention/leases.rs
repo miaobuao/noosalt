@@ -114,14 +114,11 @@ impl Retention {
         self.leases.remove(&lease);
         let mut pending = vec![object];
         while let Some(id) = pending.pop() {
-            let entry = self
-                .objects
-                .get_mut(&id)
-                .expect("protected edges have index entries");
-            entry.references = entry
-                .references
-                .checked_sub(1)
-                .expect("each protected edge is released once");
+            let Some(entry) = self.objects.get_mut(&id) else {
+                continue;
+            };
+            debug_assert!(entry.references > 0, "each protected edge is released once");
+            entry.references = entry.references.saturating_sub(1);
             entry.revision = generation;
             if entry.references == 0 {
                 self.unresolved.remove(&id);

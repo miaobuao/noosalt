@@ -265,7 +265,7 @@ impl<'c, 'k> BodyReply<'c, 'k> {
         let body = &state.server.body;
         // Invalidation must wake flow-controlled output so its
         // ordinary service qualification can reject and consume the owner.
-        let _ = Pin::new(&mut state.invalidated).poll(cx);
+        let _ = Pin::new(&mut state.invalidated).poll(cx).is_ready();
         match state
             .frame
             .poll_send(&mut state.server.channel.streams.send, cx, || {
@@ -274,7 +274,12 @@ impl<'c, 'k> BodyReply<'c, 'k> {
                     .map_err(Into::into)
             }) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.state.take().unwrap().server)),
+            Poll::Ready(Ok(())) => Poll::Ready(
+                self.state
+                    .take()
+                    .map(|state| state.server)
+                    .ok_or(TransportError::Finished),
+            ),
             Poll::Ready(Err(error)) => {
                 self.state.take();
                 Poll::Ready(Err(error))

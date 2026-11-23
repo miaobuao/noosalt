@@ -280,7 +280,7 @@ async fn space_bootstrap_fetches_third_party_participant_concurrently_over_udp_a
                     DOMAIN,
                     id,
                     &HistorySealIndex::empty(DOMAIN),
-                    &mut Entropy(0x48 + idx as u8),
+                    &mut Entropy(0x48 + u8::try_from(idx).unwrap()),
                 )
                 .unwrap();
         }
@@ -488,7 +488,7 @@ async fn space_bootstrap_fetches_third_party_participant_concurrently_over_udp_a
                     DOMAIN,
                     id,
                     &HistorySealIndex::empty(DOMAIN),
-                    &mut Entropy(0x55 + idx as u8),
+                    &mut Entropy(0x55 + u8::try_from(idx).unwrap()),
                 )
                 .unwrap();
         }
@@ -783,7 +783,7 @@ async fn domain_control_fetch_enforces_anchor_unavailable_latch_and_lock_cancel_
                 RuleError::NotAuthorized
             )))
         ));
-        let _ = s0_send.finish();
+        if let Err(_err) = s0_send.finish() {}
 
         // 2. Wrong expected_genesis rejects real Genesis without mutating storage.
         let wrong_client = link
@@ -977,7 +977,7 @@ async fn domain_control_fetch_enforces_anchor_unavailable_latch_and_lock_cancel_
                 exchange_res,
                 Err(TransportError::Rule(RuleError::StaleGeneration))
             ));
-            let _ = lock_srv_send.finish();
+            if let Err(_err) = lock_srv_send.finish() {}
         }
         drop(link);
         watcher.await.unwrap();

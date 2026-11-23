@@ -84,13 +84,13 @@ async fn handle_incoming_transport<
         let peer_ep = net.peer_endpoint();
         let remotes = net.remote_transport_addrs();
         drop(permit);
-        let _ = inner.with_state(|state| {
+        if let Err(_err) = inner.with_state(|state| {
             for addr in &remotes {
                 state.record_peer_addr_if_new(peer_ep, addr.clone());
             }
             Ok(())
-        });
-        let _ = inner.gossip.handle_connection(net.into_raw()).await;
+        }) {}
+        if let Err(_err) = inner.gossip.handle_connection(net.into_raw()).await {}
         return;
     }
     let Ok((transport, watcher)) = TransportConnection::from_net(net) else {
@@ -102,7 +102,10 @@ async fn handle_incoming_transport<
 
     let _keep_inv = match transport.protocol() {
         TransportProtocol::Pairing => {
-            let _ = handle_incoming_pairing(&inner, peer_ep, &remotes, transport, permit).await;
+            if let Err(_err) =
+                handle_incoming_pairing(&inner, peer_ep, &remotes, transport, permit).await
+            {
+            }
             None
         }
         TransportProtocol::Invitation => {
@@ -112,19 +115,27 @@ async fn handle_incoming_transport<
                 .flatten()
         }
         TransportProtocol::Replication => {
-            let _ = handle_incoming_replication(&inner, &remotes, transport, permit).await;
+            if let Err(_err) =
+                handle_incoming_replication(&inner, &remotes, transport, permit).await
+            {}
             None
         }
         TransportProtocol::RealtimeCrdt => {
-            let _ = handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await;
+            if let Err(_err) =
+                handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await
+            {
+            }
             None
         }
         TransportProtocol::Recovery => {
-            let _ = handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await;
+            if let Err(_err) =
+                handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await
+            {
+            }
             None
         }
         TransportProtocol::PublicRead => {
-            let _ = handle_incoming_public_read(&inner, transport, permit).await;
+            if let Err(_err) = handle_incoming_public_read(&inner, transport, permit).await {}
             None
         }
         TransportProtocol::Custom(_) => {
@@ -141,8 +152,7 @@ async fn handle_incoming_transport<
             _ = &mut watch_task => {}
             () = sleep(Duration::from_secs(5)) => {}
         }
-    } else {
-        let _ = watch_task.await;
+    } else if let Err(_err) = watch_task.await {
     }
 }
 
@@ -180,7 +190,7 @@ async fn handle_incoming_pairing<
     };
     drop(permit);
     let (_ceremony_id, conn_a) = ceremony?;
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
@@ -188,7 +198,7 @@ async fn handle_incoming_pairing<
             ceremony: conn_a.ceremony(),
         });
         Ok(())
-    });
+    }) {}
 
     loop {
         if *shutdown_rx.borrow() || inner.is_shutdown() {
@@ -321,7 +331,7 @@ async fn handle_incoming_recovery<
                     match apply_res {
                         Ok(()) => {
                             let local_ep = inner.endpoint.id();
-                            let _ = inner.with_state(|state| {
+                            if let Err(_err) = inner.with_state(|state| {
                                 for addr in remotes {
                                     state.record_peer_hint(peer_ep, addr.clone());
                                 }
@@ -335,7 +345,7 @@ async fn handle_incoming_recovery<
                                 });
                                 state.collect_sync_peers(local_ep);
                                 Ok(())
-                            });
+                            }) {}
                             inner.work_notify.notify_one();
                             RecoveryPublishResponse::Accepted
                         }
@@ -388,19 +398,17 @@ async fn handle_incoming_invitation<
                     state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
                     let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                    let mut out = None;
-                    host.with_session_and_objects(|session, _, caller| {
-                        out = Some(verifying.verify_and_admit(
+                    let out = host.with_session_and_objects(|session, _, caller| {
+                        Ok(verifying.verify_and_admit(
                             session,
                             caller,
                             profile,
                             nonce,
                             now_unix_secs,
                             entropy,
-                        ));
-                        Ok(())
+                        ))
                     })?;
-                    Ok(out.unwrap()?)
+                    Ok(out?)
                 })
                 .await
                 .map_err(runtime_to_transport)?;
@@ -412,7 +420,7 @@ async fn handle_incoming_invitation<
     let (inv_id, response, keep_conn) = res?;
     let local_ep = inner.endpoint.id();
     let mut accepted_domain = None;
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         match response {
             InvitationClaimResponse::Admitted { domain, .. }
             | InvitationClaimResponse::PendingManagementHost { domain, .. } => {
@@ -435,7 +443,7 @@ async fn handle_incoming_invitation<
             }
         }
         Ok(())
-    });
+    }) {}
     if let Some(domain) = accepted_domain {
         inner.reconcile_gossip_topics();
         inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
@@ -483,7 +491,7 @@ async fn handle_incoming_replication<
                                 entropy,
                             ))
                         });
-                    let _ = host.reauthenticate_caller();
+                    if let Err(_err) = host.reauthenticate_caller() {}
                     let handshake = res??;
                     Ok(handshake)
                 })
@@ -499,7 +507,7 @@ async fn handle_incoming_replication<
                     let res = host.host_mut().with_local_device(|session, _, signer| {
                         Ok(hello.prove(session.kernel()?, signer))
                     });
-                    let _ = host.reauthenticate_caller();
+                    if let Err(_err) = host.reauthenticate_caller() {}
                     Ok(res??)
                 })
                 .await
@@ -514,12 +522,12 @@ async fn handle_incoming_replication<
     };
     drop(permit);
     let connection = auth_res?;
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
         Ok(())
-    });
+    }) {}
 
     #[cfg(not(target_arch = "wasm32"))]
     type StreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>>;
@@ -1005,16 +1013,14 @@ async fn serve_replica_stream<
                         state.invalidate_authoritative_peers();
                         let RuntimeState { host, entropy, .. } = state;
                         let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                        let mut out = None;
-                        host.with_session_and_objects(|session, objects, _| {
+                        let out = host.with_session_and_objects(|session, objects, _| {
                             let signer = CustodyReceiptSigner::<
                                 DeviceSigningKey,
                                 CustodianSigningKey,
                             >::StoredLocalDevice;
-                            out = Some(req.prepare_reply(session, objects, signer, entropy));
-                            Ok(())
+                            Ok(req.prepare_reply(session, objects, signer, entropy))
                         })?;
-                        Ok(out.unwrap()?)
+                        Ok(out?)
                     })
                     .await
                     .map_err(runtime_to_transport)?

@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use peer_workflows::{CustodyTaskKey, ResourceSession};
 use protocol_crypto::DomainIndexKey;
@@ -31,7 +31,7 @@ impl<'c> ProtectionAttempts<'c> {
     pub fn contains(&self, key: CustodyTaskKey) -> bool {
         self.active
             .lock()
-            .expect("protection attempt index poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .contains(&key)
     }
 
@@ -49,7 +49,7 @@ impl<'c> ProtectionAttempts<'c> {
         if !self
             .active
             .lock()
-            .expect("protection attempt index poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(key)
         {
             return Ok(None);
@@ -74,7 +74,7 @@ impl Drop for AttemptSlot {
         if let Some(registry) = self.registry.upgrade() {
             registry
                 .lock()
-                .expect("protection attempt index poisoned")
+                .unwrap_or_else(PoisonError::into_inner)
                 .remove(&self.key);
         }
     }

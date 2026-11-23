@@ -54,9 +54,12 @@ impl Part {
     fn children(mut children: Vec<ManifestDescriptor>) -> Self {
         match children.len() {
             0 => Self::node(ManifestNode::EmptyRoot),
-            1 => Self::Promoting {
-                descriptor: children.pop().unwrap(),
-                attachment: None,
+            1 => match children.pop() {
+                Some(descriptor) => Self::Promoting {
+                    descriptor,
+                    attachment: None,
+                },
+                None => Self::node(ManifestNode::EmptyRoot),
             },
             _ => Self::node(ManifestNode::Branch(children)),
         }
@@ -87,7 +90,7 @@ impl Part {
         sibling: Arc<ManifestDescriptor>,
         edge: Arc<ManifestDescriptor>,
         prefix: bool,
-    ) -> Box<ManifestConcat> {
+    ) -> Result<Box<ManifestConcat>, ObjectError> {
         let (left, right) = if prefix {
             (sibling, edge)
         } else {
@@ -95,7 +98,7 @@ impl Part {
         };
         // All spans came from the same authenticated source node. Their sum
         // is bounded by that node, and child descriptors are valid as roots.
-        Box::new(ManifestConcat::new(left, right).expect("validated split spans fit their source"))
+        Ok(Box::new(ManifestConcat::new(left, right)?))
     }
 
     fn pending_manifest(&self) -> Option<&PendingManifest> {
@@ -235,7 +238,7 @@ impl ManifestSplit {
             let (descriptor, position) = reading.input.expected();
             let node = open_manifest(object, descriptor, position)?.into_node();
             if self.offset == 0 || self.offset == self.content_length() {
-                let ManifestInput::Root(root) = self.reading.take().unwrap().input else {
+                let Some(ManifestInput::Root(root)) = self.reading.take().map(|r| r.input) else {
                     unreachable!("endpoint cuts never descend")
                 };
                 self.parts = Some(if self.content_length() == 0 {
@@ -289,7 +292,7 @@ impl ManifestSplit {
                     };
                     let root = Arc::new(descriptor);
                     *part = if let Some((edge, prefix)) = next {
-                        Part::Joining(Part::join(root, edge, prefix))
+                        Part::Joining(Part::join(root, edge, prefix)?)
                     } else {
                         Part::Ready(root)
                     };
@@ -327,7 +330,7 @@ impl ManifestSplit {
                         root,
                         Arc::clone(&attachment.edge),
                         attachment.prefix,
-                    ))
+                    )?)
                 } else {
                     Part::Ready(root)
                 };
@@ -356,12 +359,12 @@ impl ManifestSplit {
         if !self.is_complete() {
             return None;
         }
-        let Parts {
+        let Some(Parts {
             left: Part::Ready(left),
             right: Part::Ready(right),
-        } = self.parts.as_ref().unwrap()
+        }) = self.parts.as_ref()
         else {
-            unreachable!()
+            return None;
         };
         Some(SplitManifestRoots {
             left: Arc::clone(left),
@@ -373,12 +376,12 @@ impl ManifestSplit {
         if !self.is_complete() {
             return Err(ObjectError::IncompleteBuild);
         }
-        let Parts {
+        let Some(Parts {
             left: Part::Ready(left),
             right: Part::Ready(right),
-        } = self.parts.unwrap()
+        }) = self.parts
         else {
-            unreachable!()
+            return Err(ObjectError::IncompleteBuild);
         };
         Ok(SplitManifestRoots { left, right })
     }
@@ -422,7 +425,9 @@ impl ManifestSplit {
                     let end = start + children[index].content_length();
                     if offset < end {
                         let after = children.split_off(index + 1);
-                        let edge = children.pop().unwrap();
+                        let Some(edge) = children.pop() else {
+                            unreachable!("index < children.len() guarantees a non-empty prefix")
+                        };
                         return Ok(Partition::Descend {
                             frame: SplitFrame {
                                 before: children,
@@ -447,14 +452,16 @@ impl ManifestSplit {
         if parts.active().is_some() || self.frames.is_empty() {
             return;
         }
-        let Parts {
+        let Some(Parts {
             left: Part::Ready(left),
             right: Part::Ready(right),
-        } = self.parts.take().unwrap()
+        }) = self.parts.take()
         else {
             unreachable!()
         };
-        let frame = self.frames.pop().unwrap();
+        let Some(frame) = self.frames.pop() else {
+            unreachable!()
+        };
         self.parts = Some(Parts {
             left: Part::attach(frame.before, left, true),
             right: Part::attach(frame.after, right, false),

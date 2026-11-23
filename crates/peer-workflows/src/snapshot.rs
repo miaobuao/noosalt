@@ -109,12 +109,8 @@ impl WireValue for SessionReplaySegmentV1 {
         if up_to_sequence == 0 {
             return Err(DecodeError::InvalidValue);
         }
-        let replay_len = decoder.array_len()?;
-        let mut kernel_replay = Vec::with_capacity(replay_len as usize);
-        for _ in 0..replay_len {
-            kernel_replay.push(KernelReplayEntry::decode(decoder)?);
-        }
-        let effects_len = decoder.array_len()?;
+        let kernel_replay = decoder.decode_vec(KernelReplayEntry::decode)?;
+        let effects_len = decoder.bounded_array_len()?;
         let mut effects = BTreeMap::new();
         for _ in 0..effects_len {
             decoder.array(3)?;
@@ -456,7 +452,7 @@ impl WireValue for SessionSnapshotV1 {
         if retention_events != checkpoint.retention {
             return Err(DecodeError::InvalidValue);
         }
-        let effects_len = decoder.array_len()?;
+        let effects_len = decoder.bounded_array_len()?;
         let mut effects = BTreeMap::new();
         for _ in 0..effects_len {
             decoder.array(3)?;
@@ -472,26 +468,10 @@ impl WireValue for SessionSnapshotV1 {
                 (RecordRevision::decode(decoder)?, ObjectId::decode(decoder)?),
             );
         }
-        let replay_len = decoder.array_len()?;
-        let mut kernel_replay = Vec::new();
-        for _ in 0..replay_len {
-            kernel_replay.push(KernelReplayEntry::decode(decoder)?);
-        }
-        let objects_len = decoder.array_len()?;
-        let mut retention_objects = Vec::new();
-        for _ in 0..objects_len {
-            retention_objects.push(ObjectDescriptor::decode(decoder)?);
-        }
-        let roots_len = decoder.array_len()?;
-        let mut retention_roots = Vec::new();
-        for _ in 0..roots_len {
-            retention_roots.push(ProtectionRoot::decode(decoder)?);
-        }
-        let deleting_len = decoder.array_len()?;
-        let mut retention_deleting = Vec::new();
-        for _ in 0..deleting_len {
-            retention_deleting.push(ObjectId::decode(decoder)?);
-        }
+        let kernel_replay = decoder.decode_vec(KernelReplayEntry::decode)?;
+        let retention_objects = decoder.decode_vec(ObjectDescriptor::decode)?;
+        let retention_roots = decoder.decode_vec(ProtectionRoot::decode)?;
+        let retention_deleting = decoder.decode_vec(ObjectId::decode)?;
         let work = WorkIndex::decode_snapshot(decoder)?;
         let user_setup = UserSetupState::decode_snapshot(decoder)?;
         let control_work = DomainControlWorkIndex::decode_snapshot(decoder)?;
@@ -512,13 +492,9 @@ impl WireValue for SessionSnapshotV1 {
             WriteResourceGrantIndex::default()
         };
         let replay_segments = if len == 22 {
-            let seg_len = decoder.array_len()?;
-            if seg_len == 0 {
+            let segments = decoder.decode_vec(ObjectId::decode)?;
+            if segments.is_empty() {
                 return Err(DecodeError::NonCanonical);
-            }
-            let mut segments = Vec::with_capacity(seg_len as usize);
-            for _ in 0..seg_len {
-                segments.push(ObjectId::decode(decoder)?);
             }
             segments
         } else {
@@ -547,5 +523,86 @@ impl WireValue for SessionSnapshotV1 {
             write_grants,
             replay_segments,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRAFTED_GIANT_ARRAY_LENS: [u64; 3] = [u64::MAX, 1_000_000_000, (1_u64 << 32) + 1];
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn replay_segment_decode_rejects_giant_array_lengths_without_oom() {
+        for declared_len in CRAFTED_GIANT_ARRAY_LENS {
+            // Craft giant kernel_replay array length.
+            let mut enc = Encoder::default();
+            enc.array(5);
+            SchemaVersion.encode(&mut enc);
+            enc.unsigned(0);
+            enc.unsigned(1);
+            enc.array(declared_len);
+            assert_eq!(
+                SessionReplaySegmentV1::from_canonical_bytes(&enc.into_bytes()).err(),
+                Some(DecodeError::Truncated)
+            );
+
+            // Craft giant effects array length after empty kernel_replay.
+            let mut enc = Encoder::default();
+            enc.array(5);
+            SchemaVersion.encode(&mut enc);
+            enc.unsigned(0);
+            enc.unsigned(1);
+            enc.array(0);
+            enc.array(declared_len);
+            assert_eq!(
+                SessionReplaySegmentV1::from_canonical_bytes(&enc.into_bytes()).err(),
+                Some(DecodeError::Truncated)
+            );
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), test)]
+    fn snapshot_decode_rejects_giant_replay_segments_length_without_oom() {
+        let base = SessionSnapshotV1 {
+            sequence: 1,
+            tail: ObjectId::from_bytes([0x11; 32]),
+            checkpoint: SessionCheckpoint::default(),
+            retention_events: 0,
+            effects: BTreeMap::new(),
+            kernel_replay: Vec::new(),
+            retention_objects: Vec::new(),
+            retention_roots: Vec::new(),
+            retention_deleting: Vec::new(),
+            work: WorkIndex::default(),
+            user_setup: UserSetupState::default(),
+            control_work: DomainControlWorkIndex::default(),
+            protection: ProtectionIndex::default(),
+            custody: CustodyIndex::default(),
+            outbox: ManagementOutboxIndex::default(),
+            pairing: PairingIndex::default(),
+            invitations: InvitationIndex::default(),
+            seal_cache: ResourceSealProofIndex::default(),
+            key_shards: InstalledKeyShardIndex::default(),
+            write_grants: WriteResourceGrantIndex::default(),
+            replay_segments: vec![ObjectId::from_bytes([0x22; 32])],
+        };
+        let encoded = base.to_canonical_bytes();
+        // Tail encodes replay_segments: 1-byte array(1) header (0x81) + 34-byte ObjectId.
+        assert_eq!(encoded[encoded.len() - 35], 0x81);
+        let prefix = &encoded[..encoded.len() - 35];
+
+        for declared_len in CRAFTED_GIANT_ARRAY_LENS {
+            let mut tail = Encoder::default();
+            tail.array(declared_len);
+            let mut crafted = prefix.to_vec();
+            crafted.extend_from_slice(&tail.into_bytes());
+            assert_eq!(
+                SessionSnapshotV1::from_canonical_bytes(&crafted).err(),
+                Some(DecodeError::Truncated)
+            );
+        }
     }
 }

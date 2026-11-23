@@ -25,9 +25,13 @@ impl PendingFetches {
     pub(super) fn insert(&mut self, id: FileFetchId) {
         debug_assert!(!self.links.contains_key(&id));
         let links = if let Some(head) = self.head {
-            let tail = self.links[&head].previous;
-            self.links.get_mut(&tail).unwrap().next = id;
-            self.links.get_mut(&head).unwrap().previous = id;
+            let tail = self.links.get(&head).map_or(head, |link| link.previous);
+            if let Some(tail_links) = self.links.get_mut(&tail) {
+                tail_links.next = id;
+            }
+            if let Some(head_links) = self.links.get_mut(&head) {
+                head_links.previous = id;
+            }
             Links {
                 previous: tail,
                 next: head,
@@ -43,12 +47,18 @@ impl PendingFetches {
     }
 
     pub(super) fn remove(&mut self, id: FileFetchId) {
-        let links = self.links.remove(&id).expect("pending fetch link");
+        let Some(links) = self.links.remove(&id) else {
+            return;
+        };
         if links.next == id {
             self.head = None;
         } else {
-            self.links.get_mut(&links.previous).unwrap().next = links.next;
-            self.links.get_mut(&links.next).unwrap().previous = links.previous;
+            if let Some(previous_links) = self.links.get_mut(&links.previous) {
+                previous_links.next = links.next;
+            }
+            if let Some(next_links) = self.links.get_mut(&links.next) {
+                next_links.previous = links.previous;
+            }
             if self.head == Some(id) {
                 self.head = Some(links.next);
             }

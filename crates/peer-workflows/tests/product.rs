@@ -390,7 +390,7 @@ fn multi_chunk_file_lifecycle_edit_history_and_restore_audit() {
     let size = 5 * 1024 * 1024;
     let mut v1_bytes = vec![0u8; size];
     for (idx, byte) in v1_bytes.iter_mut().enumerate() {
-        *byte = ((idx.wrapping_mul(31) ^ (idx >> 8)) & 0xff) as u8;
+        *byte = (idx.wrapping_mul(31) ^ (idx >> 8)).to_le_bytes()[0];
     }
     let v1 = host
         .create_file(import_id(1), target, PROFILE, &v1_bytes, &mut entropy)
@@ -408,7 +408,8 @@ fn multi_chunk_file_lifecycle_edit_history_and_restore_audit() {
         .unwrap();
     assert_eq!(
         slice,
-        v1_bytes[cross_range.start as usize..cross_range.end as usize]
+        v1_bytes[usize::try_from(cross_range.start).unwrap()
+            ..usize::try_from(cross_range.end).unwrap()]
     );
 
     let replacement = vec![0xab; 770];
@@ -446,7 +447,9 @@ fn multi_chunk_file_lifecycle_edit_history_and_restore_audit() {
         .unwrap();
 
     let mut expected_v2 = v1_bytes.clone();
-    expected_v2[cross_range.start as usize..cross_range.end as usize].copy_from_slice(&replacement);
+    expected_v2
+        [usize::try_from(cross_range.start).unwrap()..usize::try_from(cross_range.end).unwrap()]
+        .copy_from_slice(&replacement);
     assert_eq!(host.read_file(target).unwrap().bytes, expected_v2);
     assert_eq!(
         host.read_file_version(target, v1.version).unwrap().bytes,
@@ -860,9 +863,9 @@ fn sync_domain_controls_only<
 
     // Pass 1: cache phase secrets (works even while WaitingSeal).
     receiver.reauthenticate_caller().unwrap();
-    let _ = receiver.with_session_and_objects(|session, _, caller| {
+    if let Err(_err) = receiver.with_session_and_objects(|session, _, caller| {
         Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
-    });
+    }) {}
 
     if !pending_seals.is_empty() {
         let r_session = receiver.host_mut().session_mut().unwrap();
@@ -887,9 +890,9 @@ fn sync_domain_controls_only<
         }
         receiver.reauthenticate_caller().unwrap();
         // Pass 2: cache DomainIndexKey once membership is admitted.
-        let _ = receiver.with_session_and_objects(|session, _, caller| {
+        if let Err(_err) = receiver.with_session_and_objects(|session, _, caller| {
             Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
-        });
+        }) {}
     }
 }
 
@@ -1540,7 +1543,7 @@ fn atomic_file_fast_path_handles_empty_small_multi_chunk_merge_and_reopen() {
     // 3. Multi-chunk (>1 MiB) mounted file
     let large_len = 1024 * 1024 + 777;
     let large_bytes: Vec<u8> = (0..large_len)
-        .map(|i: usize| ((i.wrapping_mul(17) ^ (i >> 7)) & 0xff) as u8)
+        .map(|i: usize| (i.wrapping_mul(17) ^ (i >> 7)).to_le_bytes()[0])
         .collect();
     let large_target = ResourceRef {
         domain,

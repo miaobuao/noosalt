@@ -79,7 +79,7 @@ impl Fixtures {
         for scenario_id in 0..3 {
             let repository = TestRepository::default();
             let (mut session, manager) = setup_repository(repository.clone(), &[&actor], 0xf0);
-            let mut entropy = Entropy(0x40 + scenario_id as u8 * 0x10);
+            let mut entropy = Entropy(0x40 + u8::try_from(scenario_id).unwrap() * 0x10);
 
             let peer_retirement = if scenario_id == 1 {
                 let registration = DeviceRegistration::sign(
@@ -356,7 +356,7 @@ impl<'a> Replay<'a> {
         let [action, mode, extra, reserved] = event;
         assert_eq!((extra, reserved), (0, 0));
         let before_reads = self.local_objects.reads.get();
-        let mut entropy = Entropy(0xb0 + action as u8);
+        let mut entropy = Entropy(0xb0 + u8::try_from(action).unwrap());
 
         match action {
             // Approve(mode)
@@ -544,7 +544,7 @@ impl<'a> Replay<'a> {
             _ => panic!("unknown file-protection action {action}"),
         }
 
-        self.local_reads = (self.local_objects.reads.get() - before_reads) as i64;
+        self.local_reads = i64::try_from(self.local_objects.reads.get() - before_reads).unwrap();
         assert_eq!(self.local_reads, 0, "unexpected local object read");
         assert_eq!(self.local_objects.inner.publications.get(), 0);
         assert_eq!(self.local_objects.inner.removals.get(), 0);
@@ -641,7 +641,7 @@ fn replays_tlc_file_protection_graph() {
     let path =
         std::env::var_os("NOOSALT_FILE_PROTECTION_TRACES").expect("missing file-protection graph");
     let counts = trace_replay::replay::<_, 10>(path, Fixtures::new, |fixtures, trace| {
-        let scenario = &fixtures.scenarios[trace[0].event[1] as usize];
+        let scenario = &fixtures.scenarios[usize::try_from(trace[0].event[1]).unwrap()];
         let mut replay = Replay::new(fixtures, scenario);
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

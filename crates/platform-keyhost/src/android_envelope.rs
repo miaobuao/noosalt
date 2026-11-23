@@ -45,7 +45,7 @@ pub(crate) fn encode_sealed_blob(
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(BLOB_MAGIC);
     out.extend_from_slice(store.as_bytes());
-    out.push(ANDROID_GCM_IV_LEN as u8);
+    out.push(u8::try_from(ANDROID_GCM_IV_LEN).map_err(|_| KeyHostError::InvalidKey)?);
     out.extend_from_slice(iv);
     out.extend_from_slice(&ct_len.to_be_bytes());
     out.extend_from_slice(ciphertext);

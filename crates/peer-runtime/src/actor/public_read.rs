@@ -393,7 +393,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let mut client = transport.into_public_read_client(max_frame)?;
 
         let result = pull_public_read_inner(&self.inner, &mut client, &anchor).await;
-        let _ = client.finish();
+        if let Err(_err) = client.finish() {}
         drop(watch_task);
         result
     }

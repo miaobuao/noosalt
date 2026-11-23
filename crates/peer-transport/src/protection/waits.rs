@@ -77,7 +77,9 @@ impl<'a> Future for Waiting<'a> {
                 Poll::Pending
             }
             Poll::Ready(result) => {
-                let state = self.state.take().unwrap();
+                let Some(state) = self.state.take() else {
+                    return Poll::Ready(None);
+                };
                 self.waker = None;
                 Poll::Ready(Some(ProtectionReady {
                     key: state.key,

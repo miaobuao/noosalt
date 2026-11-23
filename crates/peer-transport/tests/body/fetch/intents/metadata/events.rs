@@ -144,7 +144,7 @@ impl World {
                             }
                             owner = 0;
                         }
-                        removed as i64
+                        i64::try_from(removed).unwrap()
                     }
                     6 | 8 => {
                         let observed = pin!(waits.next_or_changed(&mut changed))
@@ -208,7 +208,7 @@ impl World {
                     owner,
                     notified,
                     result,
-                    waits.len() as i64,
+                    i64::try_from(waits.len()).unwrap(),
                     admitted,
                     i64::from(timer.as_ref().is_some_and(|send| !send.is_closed())),
                     0,

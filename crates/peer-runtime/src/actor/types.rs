@@ -85,10 +85,22 @@ pub(crate) fn current_unix_secs() -> u64 {
     #[cfg(target_arch = "wasm32")]
     {
         let secs = js_sys::Date::now() / 1000.0;
-        if secs.is_finite() && secs >= 0.0 {
-            u64::try_from(secs as i64).unwrap_or(u64::MAX)
+        if !secs.is_finite() || secs <= 0.0 {
+            return 0;
+        }
+        let bits = secs.floor().to_bits();
+        let exp = (bits >> 52) & 0x7ff;
+        let Some(shift) = exp.checked_sub(1023) else {
+            return 0;
+        };
+        if shift >= 64 {
+            return u64::MAX;
+        }
+        let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+        if shift >= 52 {
+            mantissa << (shift - 52)
         } else {
-            0
+            mantissa >> (52 - shift)
         }
     }
 }

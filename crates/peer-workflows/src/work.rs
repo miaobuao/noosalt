@@ -190,7 +190,7 @@ impl ObjectWork {
     pub fn revision(&self) -> RecordRevision {
         match self.payload {
             WorkPayload::Staged(_) => RecordRevision::FIRST,
-            WorkPayload::Published(_) => RecordRevision::FIRST.next().unwrap(),
+            WorkPayload::Published(_) => RecordRevision::SECOND,
         }
     }
 
@@ -384,10 +384,9 @@ impl WorkIndex {
             return Err(IntentError::InvalidObjectWork);
         }
         entry.1 = ObjectWorkPhase::Published;
-        self.pending
-            .get_mut(&binding.subject)
-            .unwrap()
-            .remove(&binding.id);
+        if let Some(pending) = self.pending.get_mut(&binding.subject) {
+            pending.remove(&binding.id);
+        }
         Ok(())
     }
 

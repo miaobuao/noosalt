@@ -46,7 +46,7 @@ fn independent_worlds_run_in_parallel_but_every_trace_stays_ordered_and_checked(
             let first = if steps[0].event[1] == 0 { 1 } else { 3 };
             for (index, step) in steps.iter().enumerate() {
                 assert_eq!(step.line, first + index);
-                assert_eq!(step.event[0], index as i64);
+                assert_eq!(step.event[0], i64::try_from(index).unwrap());
                 assert_eq!(step.observation, [0; 11]);
                 checked.fetch_add(1, Ordering::SeqCst);
             }

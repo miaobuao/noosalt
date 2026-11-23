@@ -345,7 +345,7 @@ pub(crate) async fn run_sync_loop<
 
         // 2. Gather ready peers when unlocked and launch up to MAX_CONCURRENT_PEER_SYNCS.
         let local_ep = inner.endpoint.id();
-        let _ = inner.with_state(|state| {
+        if let Err(_err) = inner.with_state(|state| {
             let unlocked = state.host.as_ref().is_some_and(|h| h.caller().is_ok());
             let launchable = state
                 .sync_state
@@ -357,7 +357,7 @@ pub(crate) async fn run_sync_loop<
                 state.collect_sync_peers_with_backoff(local_ep, true);
             }
             Ok(())
-        });
+        }) {}
 
         while in_flight.len() < MAX_CONCURRENT_PEER_SYNCS {
             let Some((epoch, peer_ep)) = next_sync_task(&inner) else {
@@ -387,7 +387,7 @@ pub(crate) async fn run_sync_loop<
             biased;
             _ = wait_for_shutdown(&mut shutdown_rx) => break,
             Some((epoch, peer_ep, res)) = in_flight.next(), if !in_flight.is_empty() => {
-                let _ = inner.with_state(|state| {
+                if let Err(_err) = inner.with_state(|state| {
                     let poll_interval = state.poll_interval;
                     let completion = state.sync_state.complete_sync(epoch, peer_ep);
                     if completion == SyncCompletion::Completed {
@@ -433,7 +433,7 @@ pub(crate) async fn run_sync_loop<
                         }
                     }
                     Ok(())
-                });
+                }) {}
             }
             () = inner.work_notify.notified() => {}
             () = sleep(next_sleep) => {}

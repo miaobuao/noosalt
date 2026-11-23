@@ -110,7 +110,8 @@ fn nonce(seed: u64) -> IntentNonce {
 #[cfg_attr(not(target_arch = "wasm32"), test)]
 fn scale_10000_member_sharded_key_distribution_tree_bounds_and_proofs() {
     const TOTAL_MEMBERS: u32 = 10_000;
-    let shard_count = TOTAL_MEMBERS.div_ceil(KEY_SHARD_TARGET_RECIPIENTS as u32);
+    let target_recipients = u32::try_from(KEY_SHARD_TARGET_RECIPIENTS).unwrap();
+    let shard_count = TOTAL_MEMBERS.div_ceil(target_recipients);
     assert_eq!(shard_count, 157);
 
     let user_id = |idx: u32| {
@@ -128,8 +129,8 @@ fn scale_10000_member_sharded_key_distribution_tree_bounds_and_proofs() {
 
     let mut shards = Vec::with_capacity(shard_count as usize);
     for s in 0..shard_count {
-        let start = s * (KEY_SHARD_TARGET_RECIPIENTS as u32);
-        let end = (start + KEY_SHARD_TARGET_RECIPIENTS as u32).min(TOTAL_MEMBERS);
+        let start = s * target_recipients;
+        let end = (start + target_recipients).min(TOTAL_MEMBERS);
         let mut identities = BTreeMap::new();
         let mut recipients = Vec::with_capacity((end - start) as usize);
         let mut envelopes = Vec::with_capacity((end - start) as usize);
@@ -361,8 +362,9 @@ fn sharded_external_key_distribution_real_hpke_waiting_keys_retirement_and_addit
         .unwrap();
     let dist = prepared.distribution().clone();
     assert!(dist.is_external());
-    assert_eq!(dist.member_count, TOTAL_ACTORS as u32);
-    assert_eq!(dist.recipient_count, TOTAL_ACTORS as u32);
+    let total_actors = u32::try_from(TOTAL_ACTORS).unwrap();
+    assert_eq!(dist.member_count, total_actors);
+    assert_eq!(dist.recipient_count, total_actors);
     assert_eq!(dist.shard_count, 2);
     assert!(dist.to_canonical_bytes().len() < 512);
 

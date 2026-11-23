@@ -324,7 +324,10 @@ impl Retention {
         let increments = self.prepare_references(&additions)?;
         let generation = self.next_generation()?;
         self.add_references(increments, generation);
-        self.roots.get_mut(&id).unwrap().objects = combined;
+        self.roots
+            .get_mut(&id)
+            .ok_or(RetentionError::MissingRoot)?
+            .objects = combined;
         self.generation = generation;
         Ok(())
     }
@@ -343,7 +346,10 @@ impl Retention {
             _ => return Err(RetentionError::InvalidRootTransition),
         }
         let generation = self.next_generation()?;
-        self.roots.get_mut(&id).unwrap().reason = ProtectionReason::LocalOriginal;
+        self.roots
+            .get_mut(&id)
+            .ok_or(RetentionError::MissingRoot)?
+            .reason = ProtectionReason::LocalOriginal;
         self.generation = generation;
         Ok(())
     }
@@ -396,21 +402,21 @@ impl Retention {
             return Ok(Vec::new());
         }
         let generation = self.next_generation()?;
-        let tickets = plan
-            .objects
-            .into_keys()
-            .map(|object| {
-                let entry = self.objects.get_mut(&object).unwrap();
-                entry.deleting = Some(generation);
-                entry.revision = generation;
-                self.deleting.insert(object);
-                DeletionTicket {
-                    instance: self.instance,
-                    mark: generation,
-                    object,
-                }
-            })
-            .collect();
+        let mut tickets = Vec::with_capacity(plan.objects.len());
+        for object in plan.objects.into_keys() {
+            let entry = self
+                .objects
+                .get_mut(&object)
+                .ok_or(RetentionError::StalePlan)?;
+            entry.deleting = Some(generation);
+            entry.revision = generation;
+            self.deleting.insert(object);
+            tickets.push(DeletionTicket {
+                instance: self.instance,
+                mark: generation,
+                object,
+            });
+        }
         self.generation = generation;
         Ok(tickets)
     }
@@ -579,7 +585,10 @@ impl Retention {
                 return Err(RetentionError::StalePlan);
             }
             let generation = retention.next_generation()?;
-            let entry = retention.objects.get_mut(&id).unwrap();
+            let entry = retention
+                .objects
+                .get_mut(&id)
+                .ok_or(RetentionError::MissingObject(id))?;
             entry.deleting = Some(generation);
             entry.revision = generation;
             retention.deleting.insert(id);

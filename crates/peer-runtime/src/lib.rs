@@ -1,6 +1,11 @@
 //! L3 single-writer async runtime over the synchronous product host,
 //! monotonic cursor event log, and zero-oracle peer anti-entropy coordinator.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 pub mod cursor;
 pub use cursor::{
     EventLog, ObservationBatch, ObserveScope, ProductEvent, RuntimeCursor, SequencedEvent,

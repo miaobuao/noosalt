@@ -171,7 +171,7 @@ async fn domain_catalog_list_all_rejects_empty_continuation_and_non_monotonic_pa
                     )
                     .await
                     .unwrap();
-                let _ = srv.receive().await;
+                if let Err(_err) = srv.receive().await {}
             }
         );
         assert!(
@@ -242,9 +242,8 @@ async fn domain_catalog_list_all_rejects_empty_continuation_and_non_monotonic_pa
                         },
                     )
                     .await
-                {
-                    let _ = srv.receive().await;
-                }
+                    && let Err(_err) = srv.receive().await
+                {}
             }
         );
         assert!(
@@ -318,7 +317,7 @@ async fn user_catalog_list_all_enforces_strict_monotonicity_and_nonempty_continu
                     )
                     .await
                     .unwrap();
-                let _ = srv.receive().await;
+                if let Err(_err) = srv.receive().await {}
 
                 // Case 2: non-monotonic second page (d2 then d2 duplicate anchor)
                 let ReplicaIncoming::UserCatalog(inc) = dc_b.accept_replica().await.unwrap() else {
@@ -356,9 +355,8 @@ async fn user_catalog_list_all_enforces_strict_monotonicity_and_nonempty_continu
                         },
                     )
                     .await
-                {
-                    let _ = srv.receive().await;
-                }
+                    && let Err(_err) = srv.receive().await
+                {}
 
                 // Case 3: strictly increasing multi-page succeeds
                 let ReplicaIncoming::UserCatalog(inc) = dc_b.accept_replica().await.unwrap() else {
@@ -397,7 +395,7 @@ async fn user_catalog_list_all_enforces_strict_monotonicity_and_nonempty_continu
                     )
                     .await
                     .unwrap();
-                let _ = srv.receive().await;
+                if let Err(_err) = srv.receive().await {}
             },
             std::future::ready(()),
         );

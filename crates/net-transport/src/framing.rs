@@ -55,10 +55,10 @@ impl Drop for StreamPair {
     fn drop(&mut self) {
         // QUIC's default send drop finishes queued bytes. Cancellation or a
         // failed check must instead reset this entire stream.
-        if !self.finished {
-            let _ = self.send.reset(VarInt::from_u32(0));
-        }
-        let _ = self.recv.stop(VarInt::from_u32(0));
+        if !self.finished
+            && let Err(_err) = self.send.reset(VarInt::from_u32(0))
+        {}
+        if let Err(_err) = self.recv.stop(VarInt::from_u32(0)) {}
     }
 }
 

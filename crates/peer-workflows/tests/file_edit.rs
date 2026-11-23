@@ -290,7 +290,7 @@ fn a_partially_consumed_input_chunk_survives_restart_without_replaying_or_losing
     let mut objects = CountObjects::default();
     let fact = baseline(&mut session, &mut objects, &alice, b"abcdef");
     let owner = handle(&session, &alice);
-    let replacement = vec![0; MAX_CHUNK_BYTES as usize + 1];
+    let replacement = vec![0; usize::try_from(MAX_CHUNK_BYTES).unwrap() + 1];
     preserve(
         &mut session,
         &mut objects,

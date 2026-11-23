@@ -99,6 +99,7 @@ struct HostDevice {
 /// Cancel/drop external tasks and secrets too; closing this host cannot revoke
 /// copies already returned to those owners.
 pub struct ResourceHost<R: Repository> {
+    store_id: LocalStoreId,
     // Taken only during synchronous ownership transfers and restored on every
     // returned error. No asynchronous platform call runs inside a transfer.
     storage: Option<HostStorage<R>>,
@@ -110,6 +111,7 @@ impl<R: Repository> ResourceHost<R> {
     /// An existing encrypted installation, without reading or unsealing it.
     pub fn new(repository: R, store: LocalStoreId) -> Self {
         Self {
+            store_id: store,
             storage: Some(HostStorage::Closed(ClosedStore::new(repository, store))),
             attempt: None,
             local_device: None,
@@ -120,6 +122,7 @@ impl<R: Repository> ResourceHost<R> {
     /// This does not itself provide that platform protection.
     pub fn from_session(session: ResourceSession<R>) -> Self {
         Self {
+            store_id: session.store_id(),
             storage: Some(HostStorage::Live(Box::new(session))),
             attempt: None,
             local_device: None,
@@ -127,30 +130,27 @@ impl<R: Repository> ResourceHost<R> {
     }
 
     pub fn store_id(&self) -> LocalStoreId {
-        match self.storage() {
-            HostStorage::Live(session) => session.store_id(),
-            HostStorage::Closed(store) => store.store_id(),
-        }
+        self.store_id
     }
 
     pub fn lock_state(&self) -> HostLockState {
-        match self.storage() {
-            HostStorage::Live(session) if !session.is_locked() => HostLockState::Unlocked,
-            HostStorage::Live(_) => HostLockState::LockedPendingCleanup,
-            HostStorage::Closed(_) => HostLockState::Locked,
+        match self.storage.as_ref() {
+            Some(HostStorage::Live(session)) if !session.is_locked() => HostLockState::Unlocked,
+            Some(HostStorage::Live(_)) => HostLockState::LockedPendingCleanup,
+            Some(HostStorage::Closed(_)) | None => HostLockState::Locked,
         }
     }
 
     pub fn session(&self) -> Result<&ResourceSession<R>, HostError> {
-        match self.storage() {
-            HostStorage::Live(session) if !session.is_locked() => Ok(session),
+        match self.storage.as_ref() {
+            Some(HostStorage::Live(session)) if !session.is_locked() => Ok(session),
             _ => Err(HostError::Locked),
         }
     }
 
     pub fn session_mut(&mut self) -> Result<&mut ResourceSession<R>, HostError> {
-        match self.storage.as_mut().expect("host ownership restored") {
-            HostStorage::Live(session) if !session.is_locked() => Ok(session),
+        match self.storage.as_mut() {
+            Some(HostStorage::Live(session)) if !session.is_locked() => Ok(session),
             _ => Err(HostError::Locked),
         }
     }
@@ -404,9 +404,8 @@ impl<R: Repository> ResourceHost<R> {
         entropy: &mut impl EntropySource,
         authenticate: impl FnOnce(&ResourceSession<R>) -> Result<(T, Option<HostDevice>), IntentError>,
     ) -> Result<T, HostError> {
-        let HostStorage::Closed(store) = self.storage.take().expect("host ownership restored")
-        else {
-            unreachable!("an unlock attempt exists only for a closed store")
+        let Some(HostStorage::Closed(store)) = self.storage.take() else {
+            return Err(HostError::AlreadyUnlocked);
         };
         match ResourceSession::reopen(store, key, entropy) {
             Ok(session) => {
@@ -460,10 +459,6 @@ impl<R: Repository> ResourceHost<R> {
         } else {
             Err(HostError::StaleUnlock)
         }
-    }
-
-    fn storage(&self) -> &HostStorage<R> {
-        self.storage.as_ref().expect("host ownership restored")
     }
 
     fn close_if_settled(&mut self) {

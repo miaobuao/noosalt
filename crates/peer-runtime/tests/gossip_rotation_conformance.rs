@@ -14,7 +14,7 @@ mod formal {
 
     fn phase_commitment(phase: i64) -> PhaseSecretCommitment {
         assert!((1..=3).contains(&phase), "invalid modeled phase: {phase}");
-        PhaseSecretCommitment::from_bytes([phase as u8; 32])
+        PhaseSecretCommitment::from_bytes([u8::try_from(phase).unwrap(); 32])
     }
 
     fn phase_index(commitment: Option<PhaseSecretCommitment>) -> i64 {
@@ -33,7 +33,7 @@ mod formal {
             (0..=1).contains(&sender),
             "invalid modeled sender: {sender}"
         );
-        EndpointId::from_bytes([sender as u8 + 1; 32])
+        EndpointId::from_bytes([u8::try_from(sender).unwrap() + 1; 32])
     }
 
     struct Replay {
@@ -97,8 +97,8 @@ mod formal {
                 self.scenario,
                 phase_index(self.model.active()),
                 drain_mask,
-                self.model.last_seen_seq(sender_endpoint(0)) as i64,
-                self.model.last_seen_seq(sender_endpoint(1)) as i64,
+                i64::try_from(self.model.last_seen_seq(sender_endpoint(0))).unwrap(),
+                i64::try_from(self.model.last_seen_seq(sender_endpoint(1))).unwrap(),
                 i64::from(self.model.control_dirty()),
                 i64::from(self.model.catalog_dirty()),
                 self.last_result,

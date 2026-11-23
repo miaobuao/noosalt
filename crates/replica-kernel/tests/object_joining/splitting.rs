@@ -130,11 +130,11 @@ fn binary_chunk_boundaries_preserve_both_halves_and_endpoint_cuts_reuse_the_orig
         assert_eq!(read.len(), 1);
         assert_eq!(
             arena.bytes(&left, 0..left.content_length()),
-            bytes[..offset as usize]
+            bytes[..usize::try_from(offset).unwrap()]
         );
         assert_eq!(
             arena.bytes(&right, 0..right.content_length()),
-            bytes[offset as usize..]
+            bytes[usize::try_from(offset).unwrap()..]
         );
         assert_eq!(
             written.len(),
@@ -196,11 +196,11 @@ fn heterogeneous_boundary_paths_preserve_prefix_and_suffix_order_through_join_re
         let (left, right, _, _) = split(&mut arena, Arc::clone(&source), offset);
         assert_eq!(
             arena.bytes(&left, 0..left.content_length()),
-            expected[..offset as usize]
+            expected[..usize::try_from(offset).unwrap()]
         );
         assert_eq!(
             arena.bytes(&right, 0..right.content_length()),
-            expected[offset as usize..]
+            expected[usize::try_from(offset).unwrap()..]
         );
     }
 }

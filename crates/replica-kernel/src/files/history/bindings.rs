@@ -2,7 +2,7 @@
 //! Never resource existence, an authority index or persistent history.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use protocol_types::{AccessDomainId, ResourceId, ResourceRef};
 
@@ -46,7 +46,7 @@ pub(crate) struct MissingBinding {
 
 impl MissingBindings {
     pub(super) fn observe(&self, target: ResourceRef) -> ResourceBinding {
-        let mut waiting = self.0.0.lock().expect("missing bindings poisoned");
+        let mut waiting = self.0.0.lock().unwrap_or_else(PoisonError::into_inner);
         let key = (target.domain, target.resource);
         let binding = waiting
             .get(&key)
@@ -68,7 +68,7 @@ impl MissingBindings {
             .0
             .0
             .lock()
-            .expect("missing bindings poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&(target.domain, target.resource));
         // No waker callbacks, including cancellation/reentry, under the map lock.
         if let Some(binding) = binding.and_then(|binding| binding.upgrade()) {
@@ -80,7 +80,7 @@ impl MissingBindings {
 impl Drop for MissingBinding {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            let mut waiting = registry.0.lock().expect("missing bindings poisoned");
+            let mut waiting = registry.0.lock().unwrap_or_else(PoisonError::into_inner);
             let key = (self.target.domain, self.target.resource);
             if waiting
                 .get(&key)
@@ -94,7 +94,7 @@ impl Drop for MissingBinding {
 
 impl Drop for Registry {
     fn drop(&mut self) {
-        let waiting = std::mem::take(self.0.get_mut().expect("missing bindings poisoned"));
+        let waiting = std::mem::take(self.0.get_mut().unwrap_or_else(PoisonError::into_inner));
         for binding in waiting
             .into_values()
             .filter_map(|binding| binding.upgrade())

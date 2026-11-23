@@ -288,7 +288,7 @@ impl Replay {
                     Ok(ReplicaMetadataStep::Fetch(id)) => {
                         let fact = fixtures.fact_index(id);
                         self.asked.insert(fact);
-                        self.value = fact as i64;
+                        self.value = i64::try_from(fact).unwrap();
                         no_io = true;
                         1
                     }
@@ -296,7 +296,7 @@ impl Replay {
                         let fact = fixtures.fact_index(id);
                         self.acknowledged |= 1 << fact;
                         self.waiting.remove(&fact);
-                        self.value = fact as i64;
+                        self.value = i64::try_from(fact).unwrap();
                         no_io = present & (1 << fact) != 0;
                         2
                     }
@@ -343,7 +343,7 @@ impl Replay {
                     Ok(ReplicaMetadataInput::Retained) => {
                         self.acknowledged |= 1 << fact;
                         self.waiting.remove(&fact);
-                        self.value = fact as i64;
+                        self.value = i64::try_from(fact).unwrap();
                         2
                     }
                     Ok(ReplicaMetadataInput::WaitingDependencies) => {
@@ -544,7 +544,7 @@ impl Replay {
             i64::from(self.session_open),
             self.result,
             self.value,
-            self.audit.commits.get() as i64,
+            i64::try_from(self.audit.commits.get()).unwrap(),
         ]
     }
 }

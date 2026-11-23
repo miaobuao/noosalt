@@ -6,20 +6,19 @@ use crate::SessionCreationPlan;
 
 impl<R: InstallationRepository> InstallationStartup<R> {
     pub(super) fn inspect_evidence(&mut self) -> Result<InstallationStartupState, StartupError> {
-        let Some(Storage::Repository(repository)) = &mut self.storage else {
-            return match self
-                .storage
-                .as_ref()
-                .expect("ownership restored after synchronous transfer")
-            {
-                Storage::Creation(creation) => Ok(InstallationStartupState::Initializing {
+        let repository = match &mut self.storage {
+            Some(Storage::Repository(repository)) => repository,
+            Some(Storage::Creation(creation)) => {
+                return Ok(InstallationStartupState::Initializing {
                     store: creation.store_id(),
-                }),
-                Storage::Session(session) => Ok(InstallationStartupState::Finishing {
+                });
+            }
+            Some(Storage::Session(session)) => {
+                return Ok(InstallationStartupState::Finishing {
                     store: session.store_id(),
-                }),
-                _ => unreachable!(),
-            };
+                });
+            }
+            None => return Err(StartupError::InvalidState),
         };
         let database = repository.database_state();
         let binding = repository.installation_id()?;

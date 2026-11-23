@@ -25,10 +25,11 @@ impl ScopeDependencies {
                 return;
             }
             for user in previous.users.difference(&users) {
-                let domains = self.dependents.get_mut(user).unwrap();
-                domains.remove(&domain);
-                if domains.is_empty() {
-                    self.dependents.remove(user);
+                if let Some(domains) = self.dependents.get_mut(user) {
+                    domains.remove(&domain);
+                    if domains.is_empty() {
+                        self.dependents.remove(user);
+                    }
                 }
             }
             for user in users.difference(&previous.users) {
@@ -91,7 +92,9 @@ impl ScopeDependencies {
     pub fn invalidate(&mut self, user: UserId) {
         if let Some(domains) = self.dependents.get(&user) {
             for domain in domains {
-                self.scopes.get_mut(domain).unwrap().revision = Lifetime::default();
+                if let Some(scope) = self.scopes.get_mut(domain) {
+                    scope.revision = Lifetime::default();
+                }
             }
         }
     }

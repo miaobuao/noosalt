@@ -222,12 +222,10 @@ pub(super) async fn ensure_resource_seal_proofs<
                 state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, _, _| {
-                    out = Some(facts_fetch.advance(session, entropy));
-                    Ok(())
+                let out = host.with_session_and_objects(|session, _, _| {
+                    Ok(facts_fetch.advance(session, entropy))
                 })?;
-                Ok(Some(out.unwrap()?))
+                Ok(Some(out?))
             })?
             else {
                 return Ok(());

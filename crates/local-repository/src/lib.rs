@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 //! Durable opaque-record adapters. No resource or authorization decisions live
 //! here. Unsupported platforms have no in-memory durability fallback.
 

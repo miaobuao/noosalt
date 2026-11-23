@@ -1,6 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, PoisonError, Weak};
 use std::task::{Context, Poll};
 
 use protocol_types::ObjectId;
@@ -23,17 +23,20 @@ pub struct ReplicaBodyWait {
 impl ReplicaBodyWait {
     pub(super) fn new(
         registry: &Weak<Registry>,
-        request: &Arc<Request>,
+        object: ObjectId,
+        request: Option<&Arc<Request>>,
         publication: &Weak<()>,
     ) -> Self {
         let wait = Self {
             registry: registry.clone(),
-            request: Arc::downgrade(request),
-            object: request.object,
+            request: request.map(Arc::downgrade).unwrap_or_default(),
+            object,
             notification: Arc::default(),
         };
-        let registered = if let Some(registry) = registry.upgrade() {
-            let mut registry = registry.lock().expect("body-demand index poisoned");
+        let registered = if request.is_some()
+            && let Some(registry) = registry.upgrade()
+        {
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = registry.get_mut(&wait.object)
                 && Weak::ptr_eq(&entry.request, &wait.request)
                 && entry.transferring
@@ -79,7 +82,7 @@ impl Future for ReplicaBodyWait {
 impl Drop for ReplicaBodyWait {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            let mut registry = registry.lock().expect("body-demand index poisoned");
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = registry.get_mut(&self.object)
                 && Weak::ptr_eq(&entry.request, &self.request)
             {

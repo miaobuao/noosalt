@@ -258,7 +258,7 @@ async fn proof_signatures_transcripts_roles_and_exact_stream_end_are_verified() 
                 send.write_all(&encoded).await.unwrap();
                 send.finish().unwrap();
                 // The tested side may close after rejecting our bytes.
-                let _ = recv.read_to_end(385).await;
+                if let Err(_err) = recv.read_to_end(385).await {}
             });
             match fault {
                 ProofFault::Signature => assert!(matches!(

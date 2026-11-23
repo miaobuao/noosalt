@@ -1098,7 +1098,7 @@ async fn wait_while_flushing_wakes_on_failed_generation() {
     wasm_bindgen_futures::spawn_local(async move {
         let (slot, fut) = oneshot_pair::<()>();
         resolve_oneshot(&slot, Ok(()));
-        let _ = fut.await;
+        if let Err(_err) = fut.await {}
         drop(guard_to_drop);
     });
     assert_eq!(
@@ -1212,7 +1212,7 @@ async fn destroy_namespace_and_web_registry_roundtrip() {
         return;
     }
     let root = "wasm-account-registry-root-v1";
-    let _ = delete_idb_by_name(&registry_db_name(root)).await;
+    if let Err(_err) = delete_idb_by_name(&registry_db_name(root)).await {}
     assert_eq!(read_web_registry(root).await.unwrap(), None);
 
     let val = update_web_registry::<_, (), _>(root, |existing| {

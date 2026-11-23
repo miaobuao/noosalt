@@ -106,12 +106,10 @@ async fn run_custody_upload_task<
                 return Ok(None);
             }
             let host = state.host_mut()?;
-            let mut out = None;
-            host.with_session_and_objects(|session, _, caller| {
-                out = Some(client.begin_upload(session, caller, task.key.target, task.key.version));
-                Ok(())
+            let out = host.with_session_and_objects(|session, _, caller| {
+                Ok(client.begin_upload(session, caller, task.key.target, task.key.version))
             })?;
-            Ok(Some(out.unwrap()?))
+            Ok(Some(out?))
         })
         .await?
     else {
@@ -129,12 +127,10 @@ async fn run_custody_upload_task<
                 state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, objects, caller| {
-                    out = Some(upload.advance(session, caller, objects, entropy));
-                    Ok(())
+                let out = host.with_session_and_objects(|session, objects, caller| {
+                    Ok(upload.advance(session, caller, objects, entropy))
                 })?;
-                Ok(Some(out.unwrap()?))
+                Ok(Some(out?))
             })
             .await??
         else {
@@ -172,8 +168,8 @@ async fn run_custody_upload_task<
         changed = true;
     }
     client.finish()?;
-    if changed {
-        let _ = inner
+    if changed
+        && let Err(_err) = inner
             .with_committed_state(|state| {
                 if state.sync_state.is_current_epoch(epoch) {
                     state.emit(ProductEvent::ResourceUpdated {
@@ -183,8 +179,8 @@ async fn run_custody_upload_task<
                 }
                 Ok(())
             })
-            .await;
-    }
+            .await
+    {}
     Ok((!unavailable, changed))
 }
 
@@ -238,8 +234,7 @@ async fn run_custody_verify_task<
                 return Ok(None);
             }
             let host = state.host_mut()?;
-            let mut out = None;
-            host.with_session_and_objects(|session, _, caller| {
+            let out = host.with_session_and_objects(|session, _, caller| {
                 let proofs = session.cached_resource_seal_proofs(task.key.target)?;
                 let check = session.begin_custody_replica_check(
                     caller,
@@ -251,10 +246,9 @@ async fn run_custody_verify_task<
                     },
                     &index,
                 )?;
-                out = Some(client.begin_replica_check(session, caller, check));
-                Ok(())
+                Ok(client.begin_replica_check(session, caller, check))
             })?;
-            Ok(Some(out.unwrap()?))
+            Ok(Some(out?))
         })
         .await?
     else {
@@ -270,12 +264,10 @@ async fn run_custody_verify_task<
                 state.invalidate_authoritative_peers();
                 let RuntimeState { host, entropy, .. } = state;
                 let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-                let mut out = None;
-                host.with_session_and_objects(|session, _, caller| {
-                    out = Some(fetch.advance(session, caller, entropy));
-                    Ok(())
+                let out = host.with_session_and_objects(|session, _, caller| {
+                    Ok(fetch.advance(session, caller, entropy))
                 })?;
-                Ok(Some(out.unwrap()?))
+                Ok(Some(out?))
             })
             .await??
         else {
@@ -295,8 +287,8 @@ async fn run_custody_verify_task<
         return Ok(false);
     }
     fetch.into_client()?.finish()?;
-    if changed {
-        let _ = inner
+    if changed
+        && let Err(_err) = inner
             .with_committed_state(|state| {
                 if state.sync_state.is_current_epoch(epoch) {
                     state.emit(ProductEvent::ResourceUpdated {
@@ -306,7 +298,7 @@ async fn run_custody_verify_task<
                 }
                 Ok(())
             })
-            .await;
-    }
+            .await
+    {}
     Ok(changed)
 }

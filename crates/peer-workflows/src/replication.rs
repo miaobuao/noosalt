@@ -216,7 +216,9 @@ impl<R: Repository> ResourceSession<R> {
                     return Ok(ReplicaMetadataStep::Retained(id));
                 }
                 Err(IntentError::Rule(RuleError::MissingFact(id))) => {
-                    round.pending.last_mut().unwrap().dependencies.push(id);
+                    if let Some(pending) = round.pending.last_mut() {
+                        pending.dependencies.push(id);
+                    }
                 }
                 Err(error) => return Err(error),
             }

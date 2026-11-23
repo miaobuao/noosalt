@@ -35,7 +35,7 @@ impl Replay {
             match self
                 .receiver
                 .session
-                .file_fetch_status(&handle, id(task as u8))
+                .file_fetch_status(&handle, id(u8::try_from(task).unwrap()))
             {
                 Ok(status) => {
                     assert_eq!(
@@ -60,11 +60,14 @@ impl Replay {
             phases[0],
             phases[1],
             phases[2],
-            self.receiver
-                .session
-                .pending_file_fetch_count(&handle)
-                .unwrap() as i64,
-            self.receiver.audit.commits.get() as i64,
+            i64::try_from(
+                self.receiver
+                    .session
+                    .pending_file_fetch_count(&handle)
+                    .unwrap(),
+            )
+            .unwrap(),
+            i64::try_from(self.receiver.audit.commits.get()).unwrap(),
             self.result,
             self.value,
             self.epoch,
@@ -101,7 +104,7 @@ impl Replay {
                     .session
                     .request_file_fetch(
                         &handle,
-                        id(task as u8),
+                        id(u8::try_from(task).unwrap()),
                         intent(fixtures, 0, ReplicaBodySelection::Range(0..0)),
                         &mut entropy,
                     )
@@ -119,11 +122,11 @@ impl Replay {
                     });
             }
             3 => {
-                match self
-                    .receiver
-                    .session
-                    .cancel_file_fetch(&handle, id(task as u8), &mut entropy)
-                {
+                match self.receiver.session.cancel_file_fetch(
+                    &handle,
+                    id(u8::try_from(task).unwrap()),
+                    &mut entropy,
+                ) {
                     Ok(_) => {}
                     Err(IntentError::UnknownFileFetch) => self.result = 0,
                     Err(error) => panic!("unexpected schedule cancellation: {error:?}"),
@@ -137,7 +140,7 @@ impl Replay {
                     .begin_file_fetch(
                         &mut self.receiver.objects,
                         &handle,
-                        id(task as u8),
+                        id(u8::try_from(task).unwrap()),
                         intake,
                         &self.receiver.connection,
                         &fixtures.key,

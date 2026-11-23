@@ -84,8 +84,9 @@ impl PinnedObjectsGuard {
 #[cfg(target_arch = "wasm32")]
 impl Drop for PinnedObjectsGuard {
     fn drop(&mut self) {
-        if !self.pinned.is_empty() {
-            let _ = local_repository::wasm::unpin_objects(&self.namespace, &self.pinned);
+        if !self.pinned.is_empty()
+            && let Err(_err) = local_repository::wasm::unpin_objects(&self.namespace, &self.pinned)
+        {
         }
     }
 }
@@ -208,7 +209,7 @@ pub(super) async fn read_file_range_streaming<
                                 }));
                                 return Ok(());
                             }
-                            let _ = session.cancel_file_range(stream);
+                            if let Err(_err) = session.cancel_file_range(stream) {}
                             step_out = Some(Err(RuntimeError::Intent(err)));
                             return Ok(());
                         }

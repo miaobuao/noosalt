@@ -35,7 +35,11 @@ impl SelectedHistory {
             .ok_or(RuleError::MissingControl(parent.object_id()))?;
         let mut ancestors = vec![parent];
         for level in 0.. {
-            let entry = self.entries.get(&ancestors[level]).unwrap();
+            let ancestor_id = ancestors[level];
+            let entry = self
+                .entries
+                .get(&ancestor_id)
+                .ok_or(RuleError::MissingControl(ancestor_id.object_id()))?;
             let Some(ancestor) = entry.ancestors.get(level) else {
                 break;
             };
@@ -65,7 +69,14 @@ impl SelectedHistory {
         };
         while distance != 0 {
             let level = distance.trailing_zeros() as usize;
-            base = self.entries.get(&base).unwrap().ancestors[level];
+            let Some(&next_base) = self
+                .entries
+                .get(&base)
+                .and_then(|entry| entry.ancestors.get(level))
+            else {
+                return false;
+            };
+            base = next_base;
             distance &= distance - 1;
         }
         base == policy
@@ -79,10 +90,18 @@ impl SelectedHistory {
             .entries
             .get(&current)
             .ok_or(RuleError::MissingControl(current.object_id()))?;
-        let mut chain = Vec::with_capacity((entry.depth as usize).saturating_add(1));
+        let capacity = usize::try_from(entry.depth)
+            .unwrap_or(self.entries.len())
+            .saturating_add(1)
+            .min(self.entries.len());
+        let mut chain = Vec::with_capacity(capacity);
         loop {
             chain.push(current);
-            let Some(&parent) = self.entries.get(&current).unwrap().ancestors.first() else {
+            let Some(&parent) = self
+                .entries
+                .get(&current)
+                .and_then(|entry| entry.ancestors.first())
+            else {
                 break;
             };
             current = parent;
@@ -248,12 +267,17 @@ impl Authority {
         let Some(source) = self.history_grants.get(&control) else {
             return;
         };
-        if !self.journal.get(control.object_id()).unwrap().ready
+        let Some(&head) = self.journal.heads().first() else {
+            return;
+        };
+        if !self
+            .journal
+            .get(control.object_id())
+            .is_ok_and(|entry| entry.ready)
             || self.status() == ControlStatus::Fork
-            || !self.selected_history.contains(
-                DomainControlId::from_object_id(*self.journal.heads().first().unwrap()),
-                control,
-            )
+            || !self
+                .selected_history
+                .contains(DomainControlId::from_object_id(head), control)
         {
             return;
         }
@@ -274,12 +298,17 @@ impl Authority {
         let Some(source) = self.phase_grants.get(&control) else {
             return;
         };
-        if !self.journal.get(control.object_id()).unwrap().ready
+        let Some(&head) = self.journal.heads().first() else {
+            return;
+        };
+        if !self
+            .journal
+            .get(control.object_id())
+            .is_ok_and(|entry| entry.ready)
             || self.status() == ControlStatus::Fork
-            || !self.selected_history.contains(
-                DomainControlId::from_object_id(*self.journal.heads().first().unwrap()),
-                control,
-            )
+            || !self
+                .selected_history
+                .contains(DomainControlId::from_object_id(head), control)
         {
             return;
         }
@@ -304,7 +333,11 @@ impl Authority {
         let completed: Vec<_> = self
             .history_grants
             .keys()
-            .filter(|id| self.journal.get(id.object_id()).unwrap().ready)
+            .filter(|id| {
+                self.journal
+                    .get(id.object_id())
+                    .is_ok_and(|entry| entry.ready)
+            })
             .copied()
             .collect();
         for control in completed {
@@ -320,7 +353,11 @@ impl Authority {
         let completed: Vec<_> = self
             .phase_grants
             .keys()
-            .filter(|id| self.journal.get(id.object_id()).unwrap().ready)
+            .filter(|id| {
+                self.journal
+                    .get(id.object_id())
+                    .is_ok_and(|entry| entry.ready)
+            })
             .copied()
             .collect();
         for control in completed {
@@ -394,7 +431,7 @@ impl Authority {
         if self.status() == ControlStatus::Fork {
             return Err(RuleError::ControlFork);
         }
-        let current = *self.journal.heads().first().unwrap();
+        let &current = self.journal.heads().first().ok_or(RuleError::ControlFork)?;
         let source =
             self.selected_history_grant_source(DomainControlId::from_object_id(current), control)?;
         let state = &self.journal.get(current)?.state;

@@ -159,15 +159,15 @@ impl<I: Copy + Ord, T> CausalStaging<I, T> {
         &'a self,
         plan: &'a StagingPlan<I, T>,
     ) -> impl Iterator<Item = &'a T> {
-        plan.ready.iter().map(|id| {
+        plan.ready.iter().filter_map(|id| {
             let entry = if *id == plan.id {
                 &plan.incoming
             } else {
-                self.entries.get(id).expect("planned active ancestor")
+                self.entries.get(id)?
             };
             match entry {
-                Entry::Active { transition, .. } => transition,
-                Entry::Ready(_) => unreachable!("planned active ancestor"),
+                Entry::Active { transition, .. } => Some(transition),
+                Entry::Ready(_) => None,
             }
         })
     }
@@ -256,7 +256,14 @@ mod tests {
     fn discarded_preview_and_cycle_leave_diamond_frontier_unchanged() {
         let mut staging = CausalStaging::new([4]);
         let prepare = |staging: &CausalStaging<u32, u32>, id, parents| {
-            staging.prepare(id, vec![id as u8], parents, id, |_| false, object_id)
+            staging.prepare(
+                id,
+                vec![u8::try_from(id).unwrap()],
+                parents,
+                id,
+                |_| false,
+                object_id,
+            )
         };
         assert_eq!(staging.next_missing(|_| false).unwrap(), Some(4));
         let plan = prepare(&staging, 4, vec![2, 3]).unwrap();
@@ -282,8 +289,8 @@ mod tests {
         let plan = prepare(&staging, 3, vec![1]).unwrap();
         assert_eq!(staging.commit(plan), [(3, 3), (4, 4)]);
         assert_eq!(staging.next_missing(|_| false).unwrap(), None);
-        for id in 1..=4 {
-            assert!(staging.matches(id, &[id as u8]));
+        for id in 1_u32..=4 {
+            assert!(staging.matches(id, &[u8::try_from(id).unwrap()]));
         }
     }
 }

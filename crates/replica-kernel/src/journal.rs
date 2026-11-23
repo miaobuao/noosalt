@@ -89,7 +89,12 @@ impl<S: Clone> Journal<S> {
     pub fn status(&self) -> ControlStatus {
         if self.heads.len() != 1 {
             ControlStatus::Fork
-        } else if !self.entries.get(self.heads.first().unwrap()).unwrap().ready {
+        } else if self
+            .heads
+            .first()
+            .and_then(|id| self.entries.get(id))
+            .is_none_or(|entry| !entry.ready)
+        {
             ControlStatus::WaitingSeal
         } else {
             ControlStatus::Ready
@@ -101,8 +106,8 @@ impl<S: Clone> Journal<S> {
             ControlStatus::Fork => Err(RuleError::ControlFork),
             ControlStatus::WaitingSeal => Err(RuleError::WaitingSeal),
             ControlStatus::Ready => {
-                let id = *self.heads.first().unwrap();
-                Ok((id, &self.entries.get(&id).unwrap().state))
+                let &id = self.heads.first().ok_or(RuleError::ControlFork)?;
+                Ok((id, &self.get(id)?.state))
             }
         }
     }
@@ -148,7 +153,10 @@ impl<S: Clone> Journal<S> {
             return Ok(());
         }
         let generation = next(self.generation)?;
-        self.entries.get_mut(&id).unwrap().ready = true;
+        self.entries
+            .get_mut(&id)
+            .ok_or(RuleError::MissingControl(id))?
+            .ready = true;
         self.unready_count -= 1;
         self.generation = generation;
         self.lifetime = Lifetime::default();

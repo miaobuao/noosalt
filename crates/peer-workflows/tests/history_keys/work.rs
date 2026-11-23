@@ -74,7 +74,7 @@ fn setup_work<R: Repository>(
                     &caller,
                     DOMAIN,
                     &alice.receiving,
-                    &mut Entropy(0x81 + position as u8),
+                    &mut Entropy(0x81 + u8::try_from(position).unwrap()),
                 )
                 .unwrap();
         }

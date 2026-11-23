@@ -103,9 +103,10 @@ fn import_piece_vectors_keep_the_full_ordinal_and_local_record_purposes_are_clos
     .into_iter()
     .enumerate()
     {
-        assert_eq!(purpose.to_canonical_bytes(), [tag as u8]);
+        let tag = u8::try_from(tag).unwrap();
+        assert_eq!(purpose.to_canonical_bytes(), [tag]);
         assert_eq!(
-            LocalRecordPurpose::from_canonical_bytes(&[tag as u8]),
+            LocalRecordPurpose::from_canonical_bytes(&[tag]),
             Ok(purpose)
         );
     }

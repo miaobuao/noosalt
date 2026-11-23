@@ -36,14 +36,14 @@ mod formal {
                 "noosalt-pm-conformance-{}-{seq}",
                 std::process::id()
             ));
-            let _ = std::fs::remove_dir_all(&p);
+            if let Err(_err) = std::fs::remove_dir_all(&p) {}
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
     }
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
         }
     }
 
@@ -200,7 +200,7 @@ mod formal {
                         .await
                         .unwrap();
                     }
-                    let _ = pm.kill_process(desk.pid);
+                    if let Err(_err) = pm.kill_process(desk.pid) {}
                 }
                 (handle, sys_tree, [space0, space1])
             });
@@ -328,8 +328,8 @@ mod formal {
         fn step(&mut self, event: [i64; 4]) {
             match event {
                 [1, p, sp, app] => {
-                    let p = p as usize;
-                    let s = sp as usize;
+                    let p = usize::try_from(p).unwrap();
+                    let s = usize::try_from(sp).unwrap();
                     let app_id = format!("u.pm.app{app}");
                     let launched = self
                         .fixture
@@ -346,7 +346,7 @@ mod formal {
                     self.last_result = 1;
                 }
                 [2, p, source, 0] => {
-                    let p = p as usize;
+                    let p = usize::try_from(p).unwrap();
                     let pid = self.pids[p].unwrap();
                     if self.pm.process(pid).is_err() {
                         self.last_result = 5;
@@ -366,7 +366,7 @@ mod formal {
                     self.last_result = 1;
                 }
                 [3, p, dir, 0] => {
-                    let p = p as usize;
+                    let p = usize::try_from(p).unwrap();
                     let pid = self.pids[p].unwrap();
                     let mount = format!("/d{dir}");
                     self.fixture
@@ -376,9 +376,9 @@ mod formal {
                     self.last_result = 1;
                 }
                 [4, p, dir, 0] => {
-                    let p = p as usize;
+                    let p = usize::try_from(p).unwrap();
                     let pid = self.pids[p].unwrap();
-                    let d = dir as usize;
+                    let d = usize::try_from(dir).unwrap();
                     let mount = format!("/d{dir}");
                     let old_handles = std::mem::take(&mut self.handles[p][d]);
                     self.pm.revoke_process_mount(pid, &mount).unwrap();
@@ -398,8 +398,8 @@ mod formal {
                     self.last_result = 1;
                 }
                 [5, p, space, dir] => {
-                    let p = p as usize;
-                    let d = dir as usize;
+                    let p = usize::try_from(p).unwrap();
+                    let d = usize::try_from(dir).unwrap();
                     let pid = self.pids[p].unwrap();
                     let proc_ref = self.procs[p].as_ref().unwrap();
                     if self.pm.process(pid).is_err() {
@@ -423,7 +423,10 @@ mod formal {
                         return;
                     }
                     if space != self.proc_space[p] {
-                        assert_ne!(proc_ref.space, self.fixture.spaces[space as usize]);
+                        assert_ne!(
+                            proc_ref.space,
+                            self.fixture.spaces[usize::try_from(space).unwrap()]
+                        );
                         self.last_result = 6;
                         return;
                     }
@@ -456,13 +459,13 @@ mod formal {
                     }
                 }
                 [6, p, 0, 0] => {
-                    let p = p as usize;
+                    let p = usize::try_from(p).unwrap();
                     assert!(self.pending_call[p]);
                     self.pending_call[p] = false;
                     self.last_result = 9;
                 }
                 [7, p, 0, 0] => {
-                    let p = p as usize;
+                    let p = usize::try_from(p).unwrap();
                     let pid = self.pids[p].unwrap();
                     let pre_kill_mask = self.dir_mask_for_mounts(p);
                     let killed = self.pm.kill_process(pid).unwrap();

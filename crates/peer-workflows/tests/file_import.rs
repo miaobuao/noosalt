@@ -117,7 +117,7 @@ fn bounded_prefix_retries_survive_piece_progress_and_never_turn_construction_int
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            state as u8
+            state.to_le_bytes()[0]
         })
         .collect();
     assert!(matches!(

@@ -502,7 +502,7 @@ impl ResourceHistory {
                     ) {
                         return Err(RuleError::InvalidDirectoryMetadata);
                     }
-                    let origin = previous.entry.unwrap();
+                    let origin = previous.entry.ok_or(RuleError::InvalidDirectoryMetadata)?;
                     if origin.entry != *entry || lineage.is_some_and(|value| value != origin) {
                         return Err(RuleError::InvalidDirectoryMetadata);
                     }
@@ -594,7 +594,9 @@ impl ResourceHistory {
                 | DirectoryChange::Rename { .. }
                 | DirectoryChange::Remove { .. } => {}
             }
-            let lineage = validated.entry.unwrap();
+            let Some(lineage) = validated.entry else {
+                continue;
+            };
             let entry = entries
                 .entry((lineage.entry, lineage.creation))
                 .or_insert_with(|| DirectoryEntry {
@@ -993,7 +995,7 @@ mod tests {
                 target,
                 &[tip],
                 DirectoryChange::Create {
-                    entry: entry_id(i as u32),
+                    entry: entry_id(u32::try_from(i).unwrap()),
                     name: entry_name(&format!("entry-{i}")),
                     target: child_target,
                 },

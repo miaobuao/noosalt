@@ -264,7 +264,9 @@ impl<'a> FileEditChunker<'a> {
             return Err(ObjectError::IncompleteRead);
         }
         let buffered = active.chunker.received_length() - active.chunker.processed_length();
-        let count = input.len().min((MAX_CHUNK_BYTES - buffered) as usize);
+        let count = input
+            .len()
+            .min(usize::try_from(MAX_CHUNK_BYTES.saturating_sub(buffered)).unwrap_or(usize::MAX));
         let length = self
             .data
             .replacement_length
@@ -317,10 +319,7 @@ impl<'a> FileEditChunker<'a> {
             } else {
                 let fragment = fragment.into_chunk_prefix(self.data.range.start);
                 active.anchor = Some(fragment.offset());
-                let accepted = active
-                    .chunker
-                    .push(fragment.as_bytes())
-                    .expect("the starting prefix fits the empty chunking window");
+                let accepted = active.chunker.push(fragment.as_bytes())?;
                 debug_assert_eq!(accepted, fragment.as_bytes().len());
                 active.phase = EditSource::Replacement;
             }
@@ -360,11 +359,8 @@ impl<'a> FileEditChunker<'a> {
         };
         if active.chunker.boundary().is_none()
             && let Some(pending) = &mut active.pending
+            && let Ok(count) = active.chunker.push(pending.remaining())
         {
-            let count = active
-                .chunker
-                .push(pending.remaining())
-                .expect("authenticated source bytes fit the checked edit length");
             pending.bytes[pending.consumed..pending.consumed + count].zeroize();
             pending.consumed += count;
             active.tail_position += count as u64;
@@ -372,15 +368,15 @@ impl<'a> FileEditChunker<'a> {
                 active.pending = None;
             }
         }
-        if self.data.input_eof && matches!(active.phase, EditSource::Replacement) {
-            active.phase = EditSource::Suffix(
-                RangeReadCheckpoint::new(
-                    Arc::clone(&self.data.source),
-                    self.index,
-                    self.data.range.end..self.data.source.content_length(),
-                )
-                .expect("the fixed edit suffix lies within its source"),
-            );
+        if self.data.input_eof
+            && matches!(active.phase, EditSource::Replacement)
+            && let Ok(reader) = RangeReadCheckpoint::new(
+                Arc::clone(&self.data.source),
+                self.index,
+                self.data.range.end..self.data.source.content_length(),
+            )
+        {
+            active.phase = EditSource::Suffix(reader);
         }
         if let EditSource::Suffix(reader) = &active.phase
             && reader.next_object().is_none()

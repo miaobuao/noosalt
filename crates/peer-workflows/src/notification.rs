@@ -1,4 +1,4 @@
-use std::sync::{Mutex, Weak};
+use std::sync::{Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 
 #[derive(Default)]
@@ -15,7 +15,7 @@ impl Notification {
         // Waker callbacks, including clone/drop, must run outside our locks.
         let replacement = cx.waker().clone();
         let previous = {
-            let mut state = self.0.lock().expect("service notification poisoned");
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             if state.ready {
                 return Poll::Ready(());
             }
@@ -27,7 +27,7 @@ impl Notification {
 
     pub(crate) fn notify(&self) {
         let waker = {
-            let mut state = self.0.lock().expect("service notification poisoned");
+            let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             state.ready = true;
             state.waker.take()
         };

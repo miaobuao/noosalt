@@ -101,7 +101,7 @@ impl PhaseAccessGrantSource {
     pub fn is_verified_at(&self, revision: &crate::lifetime::Revision) -> bool {
         self.verified_revision
             .lock()
-            .expect("phase grant verified revision poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .is_some_and(|cached| cached == revision)
     }
@@ -110,6 +110,6 @@ impl PhaseAccessGrantSource {
         *self
             .verified_revision
             .lock()
-            .expect("phase grant verified revision poisoned") = Some(revision);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(revision);
     }
 }

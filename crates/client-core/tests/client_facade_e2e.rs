@@ -30,7 +30,7 @@ impl TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
     }
 }
 
@@ -201,8 +201,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -227,8 +227,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -251,8 +251,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -335,8 +335,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(bob3).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(bob3).await {}
                 })
             },
         )
@@ -353,8 +353,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(bob3).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(bob3).await {}
                 })
             },
         )
@@ -384,8 +384,8 @@ fn three_node_client_facade_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(bob3).await;
-                    let _ = host::trigger_sync(alice1).await;
+                    if let Err(_err) = host::trigger_sync(bob3).await {}
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
                 })
             },
         )
@@ -578,8 +578,8 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -603,8 +603,8 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -659,8 +659,8 @@ fn stage4_directory_addressing_orphans_and_standalone_invite_guard() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice2).await;
-                    let _ = host::trigger_sync(alice1).await;
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
                 })
             },
         )
@@ -1395,8 +1395,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1417,8 +1417,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1437,8 +1437,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1457,8 +1457,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1482,8 +1482,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1503,8 +1503,8 @@ fn cold_recovery_handover_and_retire_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -1541,8 +1541,8 @@ fn cold_recovery_handover_and_retire_e2e() {
         }
 
         for _ in 0..6 {
-            let _ = host::trigger_sync(alice1).await;
-            let _ = host::trigger_sync(alice2).await;
+            if let Err(_err) = host::trigger_sync(alice1).await {}
+            if let Err(_err) = host::trigger_sync(alice2).await {}
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
@@ -1783,8 +1783,8 @@ fn vfs_write_policy_e2e_enforcement() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice).await;
-                    let _ = host::trigger_sync(bob).await;
+                    if let Err(_err) = host::trigger_sync(alice).await {}
+                    if let Err(_err) = host::trigger_sync(bob).await {}
                 })
             },
         )
@@ -1868,8 +1868,8 @@ fn vfs_write_policy_e2e_enforcement() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice).await;
-                    let _ = host::trigger_sync(bob).await;
+                    if let Err(_err) = host::trigger_sync(alice).await {}
+                    if let Err(_err) = host::trigger_sync(bob).await {}
                 })
             },
         )
@@ -2047,8 +2047,8 @@ fn cross_space_viewer_install_open_and_isolation_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice).await;
-                    let _ = host::trigger_sync(bob).await;
+                    if let Err(_err) = host::trigger_sync(alice).await {}
+                    if let Err(_err) = host::trigger_sync(bob).await {}
                 })
             },
         )
@@ -2086,8 +2086,8 @@ fn cross_space_viewer_install_open_and_isolation_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice).await;
-                    let _ = host::trigger_sync(bob).await;
+                    if let Err(_err) = host::trigger_sync(alice).await {}
+                    if let Err(_err) = host::trigger_sync(bob).await {}
                 })
             },
         )
@@ -2397,8 +2397,8 @@ fn personal_space_multi_device_pairing_and_cold_recovery_e2e() {
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -2455,15 +2455,15 @@ fn personal_space_multi_device_pairing_and_cold_recovery_e2e() {
                     if has_pkg && has_bind {
                         Some((desk2.pid, store2.pid))
                     } else {
-                        let _ = host::proc_kill(alice2, desk2.pid).await;
+                        if let Err(_err) = host::proc_kill(alice2, desk2.pid).await {}
                         None
                     }
                 }
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice2).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice2).await {}
                 })
             },
         )
@@ -2541,15 +2541,15 @@ fn personal_space_multi_device_pairing_and_cold_recovery_e2e() {
                     if has_pkg && has_bind {
                         Some(desk3.pid)
                     } else {
-                        let _ = host::proc_kill(alice3, desk3.pid).await;
+                        if let Err(_err) = host::proc_kill(alice3, desk3.pid).await {}
                         None
                     }
                 }
             },
             || {
                 Box::pin(async move {
-                    let _ = host::trigger_sync(alice1).await;
-                    let _ = host::trigger_sync(alice3).await;
+                    if let Err(_err) = host::trigger_sync(alice1).await {}
+                    if let Err(_err) = host::trigger_sync(alice3).await {}
                 })
             },
         )

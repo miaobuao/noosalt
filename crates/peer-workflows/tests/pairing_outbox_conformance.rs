@@ -1193,10 +1193,14 @@ impl Replay {
         let approver_active = host_identity
             .current_device(scenario.approver_subject.device)
             .is_ok();
-        let host_head =
-            (user_control_count(host_sess, scenario.user) - scenario.base_user_controls + 1) as i64;
-        let sync_head =
-            (user_control_count(approver, scenario.user) - scenario.base_user_controls + 1) as i64;
+        let host_head = i64::try_from(
+            user_control_count(host_sess, scenario.user) - scenario.base_user_controls + 1,
+        )
+        .unwrap();
+        let sync_head = i64::try_from(
+            user_control_count(approver, scenario.user) - scenario.base_user_controls + 1,
+        )
+        .unwrap();
 
         let enrollee_state = self
             .enrollee_session
@@ -1256,7 +1260,7 @@ fn replays_tlc_pairing_outbox_graph() {
     let path =
         std::env::var_os("NOOSALT_PAIRING_OUTBOX_TRACES").expect("missing pairing-outbox graph");
     let counts = trace_replay::replay::<_, 12>(path, Fixtures::new, |fixtures, trace| {
-        let scenario = &fixtures.scenarios[trace[0].event[1] as usize];
+        let scenario = &fixtures.scenarios[usize::try_from(trace[0].event[1]).unwrap()];
         let mut replay = Replay::new(scenario);
         for (index, step) in trace.iter().enumerate() {
             if index > 0 {

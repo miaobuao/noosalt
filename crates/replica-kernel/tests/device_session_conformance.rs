@@ -67,31 +67,33 @@ impl Fixtures {
     fn new(actors: &[Actor; 3]) -> Self {
         let enrollments = std::array::from_fn(|index| {
             let actor = &actors[index];
-            let key = DeviceSigningKey::generate(&mut Entropy(0x70 + index as u8)).unwrap();
+            let idx = u8::try_from(index).unwrap();
+            let key = DeviceSigningKey::generate(&mut Entropy(0x70 + idx)).unwrap();
             user_record(
                 actor,
                 actor.genesis.id(),
                 DeviceChanges {
-                    enroll: vec![registration(actor.user, &key, 0x73 + index as u8)],
+                    enroll: vec![registration(actor.user, &key, 0x73 + idx)],
                     retire: CanonicalSet::new(vec![]),
                     next_manager: None,
                 },
-                0x76 + index as u8,
+                0x76 + idx,
             )
         });
         let retirements = std::array::from_fn(|index| {
             let actor = &actors[index];
-            let key = DeviceSigningKey::generate(&mut Entropy(0x80 + index as u8)).unwrap();
+            let idx = u8::try_from(index).unwrap();
+            let key = DeviceSigningKey::generate(&mut Entropy(0x80 + idx)).unwrap();
             let manager = ManagementSigningKey::generate(
                 ControlScope::User(actor.user),
-                &mut Entropy(0x82 + index as u8),
+                &mut Entropy(0x82 + idx),
             )
             .unwrap();
             user_record(
                 actor,
                 actor.genesis.id(),
                 DeviceChanges {
-                    enroll: vec![registration(actor.user, &key, 0x84 + index as u8)],
+                    enroll: vec![registration(actor.user, &key, 0x84 + idx)],
                     retire: CanonicalSet::new(vec![actor.subject().device]),
                     next_manager: Some(
                         Appointment::new(
@@ -105,7 +107,7 @@ impl Fixtures {
                         .unwrap(),
                     ),
                 },
-                0x86 + index as u8,
+                0x86 + idx,
             )
         });
         let initial = kernel(actors, 0xf0);
@@ -175,7 +177,7 @@ impl Fixtures {
 }
 
 fn nonce(attempt: usize) -> u8 {
-    0x90 + 2 * attempt as u8
+    0x90 + 2 * u8::try_from(attempt).unwrap()
 }
 
 fn challenge(proof: &mut DeviceSessionProof, role: SessionRole) -> &mut [u8; 32] {
@@ -587,7 +589,7 @@ impl Replay {
         }
         [
             self.stage(),
-            self.attempts as i64,
+            i64::try_from(self.attempts).unwrap(),
             self.change,
             i64::from(self.session.is_some()),
             i64::from(usable),
@@ -595,7 +597,7 @@ impl Replay {
             self.session_stamp,
             self.sign_calls,
             self.result,
-            self.role() as i64,
+            i64::try_from(self.role()).unwrap(),
             i64::from(self.session_open),
         ]
     }

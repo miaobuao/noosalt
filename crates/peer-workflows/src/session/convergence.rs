@@ -161,10 +161,12 @@ impl<R: Repository> ResourceSession<R> {
             let secret = if let Some(secret) = public_read_secret {
                 secret
             } else {
-                if receiving.is_none() {
-                    receiving = Some(self.local_receiving_key_with_guard(caller, &mut check)?);
-                }
-                let key = receiving.as_ref().unwrap();
+                let key = match receiving.as_ref() {
+                    Some(key) => key,
+                    None => {
+                        receiving.insert(self.local_receiving_key_with_guard(caller, &mut check)?)
+                    }
+                };
                 check(&self.kernel)?;
                 match source {
                     PhaseMaterialSource::Current => self

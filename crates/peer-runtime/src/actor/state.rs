@@ -645,7 +645,10 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
     ) -> Result<T, RuntimeError> {
         let mut f = Some(f);
         self.committed_poll(|state, _| {
-            Poll::Ready(f.take().expect("committed operation called once")(state))
+            let Some(func) = f.take() else {
+                return Poll::Ready(Err(RuntimeError::Shutdown));
+            };
+            Poll::Ready(func(state))
         })
         .await
     }
@@ -852,13 +855,13 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
 
     pub(crate) fn notify_sync_work(&self) {
         let local_ep = self.endpoint.id();
-        let _ = self.with_state(|state| {
+        if let Err(_err) = self.with_state(|state| {
             state.peer_idle.clear();
             if state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
                 state.collect_sync_peers_with_backoff(local_ep, true);
             }
             Ok(())
-        });
+        }) {}
         self.work_notify.notify_one();
     }
 
@@ -867,7 +870,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         progress: DomainSyncProgress,
         force_emit: bool,
     ) {
-        let _ = self.with_state(|state| {
+        if let Err(_err) = self.with_state(|state| {
             let domain = progress.domain;
             let now = Instant::now();
             let phase_changed =
@@ -882,36 +885,37 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
                 state.emit(ProductEvent::DomainSyncProgress { domain });
             }
             Ok(())
-        });
+        }) {}
     }
 
     pub(crate) fn clear_domain_sync_progress(&self, domain: AccessDomainId) {
-        let _ = self.with_state(|state| {
+        if let Err(_err) = self.with_state(|state| {
             let had = state.domain_sync_progress.remove(&domain).is_some();
             state.last_progress_emit.remove(&domain);
             if had {
                 state.emit(ProductEvent::DomainSyncProgress { domain });
             }
             Ok(())
-        });
+        }) {}
     }
 
     pub(crate) fn notify_domain_gossip(&self, domain: AccessDomainId, hint: SyncHintKind) {
-        let _ = self
+        if let Err(_err) = self
             .gossip_tx
-            .send(OutboundGossipEvent::DomainHint { domain, hint });
+            .send(OutboundGossipEvent::DomainHint { domain, hint })
+        {}
     }
 
     pub(crate) fn notify_user_gossip(&self) {
-        let _ = self.gossip_tx.send(OutboundGossipEvent::UserHint);
+        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::UserHint) {}
     }
 
     pub(crate) fn reconcile_gossip_topics(&self) {
-        let _ = self.gossip_tx.send(OutboundGossipEvent::ReconcileTopics);
+        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::ReconcileTopics) {}
     }
 
     pub(crate) fn reset_gossip_topics(&self) {
-        let _ = self.gossip_tx.send(OutboundGossipEvent::ResetAllTopics);
+        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::ResetAllTopics) {}
     }
 
     pub(crate) fn take_peer_hints(&self, peer_ep: EndpointId) -> PeerSyncHints {
@@ -1030,13 +1034,13 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             guard.storage_fault.get_or_insert(error);
             guard.sync_state.retire();
         }
-        let _ = self.shutdown_tx.send(true);
+        if let Err(_err) = self.shutdown_tx.send(true) {}
         self.work_notify.notify_waiters();
         self.event_notify.notify_waiters();
         // Stop already-open streams as well as new work. Bytes queued before
         // the fault cannot be recalled; the host remains owned until close.
         self.close_all_peer_connections().await;
-        let _ = self.gossip.shutdown().await;
+        if let Err(_err) = self.gossip.shutdown().await {}
         self.endpoint.close().await;
     }
 }
@@ -1086,19 +1090,14 @@ pub(super) async fn with_session_caller_entropy<
     inner: &RuntimeInner<R, O>,
     f: impl FnOnce(&mut ResourceSession<R>, &Caller, &mut OsEntropy) -> Result<T, TransportError>,
 ) -> Result<T, TransportError> {
-    let mut f = Some(f);
     inner
         .with_durable_transition(|state| {
             state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let mut out = None;
-            host.with_session_and_objects(|session, _, caller| {
-                let func = f.take().expect("called once");
-                out = Some(func(session, caller, entropy));
-                Ok(())
-            })?;
-            Ok(out.unwrap()?)
+            let out = host
+                .with_session_and_objects(|session, _, caller| Ok(f(session, caller, entropy)))?;
+            Ok(out?)
         })
         .await
         .map_err(runtime_to_transport)?

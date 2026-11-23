@@ -121,7 +121,8 @@ fn session_claims_have_one_strict_schema_one_encoding_and_explicit_roles() {
     body.extend(transcript_bytes);
     body.push(1);
     assert_eq!(proof.body_bytes(), body);
-    let mut bytes = vec![0x82, 0x59, (body.len() >> 8) as u8, body.len() as u8];
+    let body_len = u16::try_from(body.len()).unwrap().to_be_bytes();
+    let mut bytes = vec![0x82, 0x59, body_len[0], body_len[1]];
     bytes.extend(body);
     bytes.extend([0x58, 0x40]);
     bytes.extend([0x77; 64]);

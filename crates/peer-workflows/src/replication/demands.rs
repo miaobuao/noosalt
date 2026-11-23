@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use protocol_types::ObjectId;
 
@@ -28,6 +28,7 @@ pub(crate) struct BodyDemands(Arc<Registry>);
 
 pub(super) struct BodyInterest {
     registry: Weak<Registry>,
+    object: ObjectId,
     request: Option<Arc<Request>>,
     publication: Weak<()>,
 }
@@ -60,7 +61,7 @@ impl ReplicaBodyTransfer {
         let Some(registry) = self.registry.upgrade() else {
             return false;
         };
-        let registry = registry.lock().expect("body-demand index poisoned");
+        let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
         registry.get(&self.object).is_some_and(|entry| {
             Weak::ptr_eq(&entry.request, &self.request) && entry.request.strong_count() > 0
         })
@@ -69,33 +70,37 @@ impl ReplicaBodyTransfer {
 
 impl BodyDemands {
     pub(super) fn subscribe(&self, object: ObjectId) -> BodyInterest {
-        let mut registry = self.0.lock().expect("body-demand index poisoned");
-        let request = registry
-            .get(&object)
-            .and_then(|entry| entry.request.upgrade())
-            .unwrap_or_else(|| {
-                let request = Arc::new(Request { object });
-                registry.insert(
-                    object,
-                    Entry {
-                        request: Arc::downgrade(&request),
-                        transferring: false,
-                        publication: Arc::new(()),
-                        waiting: BTreeMap::new(),
-                    },
-                );
-                request
-            });
+        let mut registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (request, publication) = if let Some(entry) = registry.get(&object)
+            && let Some(request) = entry.request.upgrade()
+        {
+            (request, Arc::downgrade(&entry.publication))
+        } else {
+            let request = Arc::new(Request { object });
+            let publication = Arc::new(());
+            let weak_publication = Arc::downgrade(&publication);
+            registry.insert(
+                object,
+                Entry {
+                    request: Arc::downgrade(&request),
+                    transferring: false,
+                    publication,
+                    waiting: BTreeMap::new(),
+                },
+            );
+            (request, weak_publication)
+        };
         BodyInterest {
             registry: Arc::downgrade(&self.0),
+            object,
             request: Some(request),
-            publication: Arc::downgrade(&registry.get(&object).unwrap().publication),
+            publication,
         }
     }
 
     pub(crate) fn published(&self, object: ObjectId) {
         let waiting = {
-            let mut registry = self.0.lock().expect("body-demand index poisoned");
+            let mut registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             registry
                 .get_mut(&object)
                 .map(|entry| {
@@ -110,7 +115,7 @@ impl BodyDemands {
 
 impl Drop for BodyDemands {
     fn drop(&mut self) {
-        let entries = std::mem::take(&mut *self.0.lock().expect("body-demand index poisoned"));
+        let entries = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         notify_all(
             entries
                 .into_values()
@@ -121,9 +126,11 @@ impl Drop for BodyDemands {
 
 impl BodyInterest {
     pub fn observe(&mut self) {
+        let Some(request) = self.request.as_ref() else {
+            return;
+        };
         if let Some(registry) = self.registry.upgrade() {
-            let registry = registry.lock().expect("body-demand index poisoned");
-            let request = self.request.as_ref().expect("live body interest");
+            let registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = registry.get(&request.object)
                 && Weak::ptr_eq(&entry.request, &Arc::downgrade(request))
             {
@@ -135,7 +142,7 @@ impl BodyInterest {
     pub fn claim(&self) -> Option<ReplicaBodyTransfer> {
         let request = self.request.as_ref()?;
         let registry = self.registry.upgrade()?;
-        let mut registry = registry.lock().expect("body-demand index poisoned");
+        let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
         let entry = registry.get_mut(&request.object)?;
         if !Weak::ptr_eq(&entry.request, &Arc::downgrade(request)) || entry.transferring {
             return None;
@@ -151,7 +158,8 @@ impl BodyInterest {
     pub fn wait(&self) -> ReplicaBodyWait {
         ReplicaBodyWait::new(
             &self.registry,
-            self.request.as_ref().expect("live body interest"),
+            self.object,
+            self.request.as_ref(),
             &self.publication,
         )
     }
@@ -159,9 +167,11 @@ impl BodyInterest {
 
 impl Drop for BodyInterest {
     fn drop(&mut self) {
-        let request = self.request.take().expect("live body interest");
+        let Some(request) = self.request.take() else {
+            return;
+        };
         let waiting = if let Some(registry) = self.registry.upgrade() {
-            let mut registry = registry.lock().expect("body-demand index poisoned");
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             // Only subscribers hold strong request references outside this
             // lock. Last cancellation removes the entry in O(log active work),
             // even when a transport still owns its weak scheduling guard.
@@ -183,7 +193,7 @@ impl Drop for BodyInterest {
 impl Drop for ReplicaBodyTransfer {
     fn drop(&mut self) {
         let waiting = if let Some(registry) = self.registry.upgrade() {
-            let mut registry = registry.lock().expect("body-demand index poisoned");
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(entry) = registry.get_mut(&self.object)
                 && Weak::ptr_eq(&entry.request, &self.request)
             {

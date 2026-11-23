@@ -541,7 +541,7 @@ impl<R: Repository> ResourceSession<R> {
                     return Ok(self
                         .invitations
                         .get_claimer(grant_id)
-                        .expect("reopened claimer invitation")
+                        .ok_or(IntentError::InvalidSessionState)?
                         .status());
                 }
                 return Ok(existing.status());
@@ -589,7 +589,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .invitations
             .get_claimer(grant_id)
-            .expect("imported claimer invitation")
+            .ok_or(IntentError::InvalidSessionState)?
             .status())
     }
 
@@ -839,7 +839,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .invitations
             .get_claimer(invitation)
-            .expect("updated claimer invitation")
+            .ok_or(IntentError::InvalidSessionState)?
             .status())
     }
 

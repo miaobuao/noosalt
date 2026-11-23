@@ -149,7 +149,10 @@ fn ranges_keep_exact_version_offsets_and_one_object_steps_without_persistent_rea
         let before = objects.reads.get();
         let recoveries = objects.recoveries;
         let (bytes, visited) = drain(&session, &objects, &caller, &mut stream);
-        assert_eq!(bytes, expected[range.start as usize..range.end as usize]);
+        assert_eq!(
+            bytes,
+            expected[usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap()]
+        );
         let expected_reads = if range.is_empty() {
             0
         } else if range == (2..3) {

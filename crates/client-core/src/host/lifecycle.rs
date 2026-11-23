@@ -99,9 +99,8 @@ fn cleanup_blank_native_dir(dir: &Path, key_file: Option<&str>) -> Result<(), Cl
         for entry in entries.flatten() {
             if let Some(s) = entry.file_name().to_str()
                 && (s == kname || s.starts_with(&format!("{kname}.noosalt-store-key-v1")))
-            {
-                let _ = std::fs::remove_file(entry.path());
-            }
+                && let Err(_err) = std::fs::remove_file(entry.path())
+            {}
         }
     }
     Ok(())
@@ -239,7 +238,8 @@ pub async fn init_node(
 
             host.ensure_personal_space(
                 CLIENT_PROTOCOL_PROFILE,
-                EntryName::new("Personal").expect("valid constant personal space name"),
+                EntryName::new("Personal")
+                    .map_err(|e| ClientError::internal(format!("default personal space name: {e:?}")))?,
                 &mut entropy,
             )
             .map_err(|e| {
@@ -329,7 +329,9 @@ pub async fn init_node(
                     })?;
                     host.ensure_personal_space(
                         CLIENT_PROTOCOL_PROFILE,
-                        EntryName::new("Personal").expect("valid constant personal space name"),
+                        EntryName::new("Personal").map_err(|e| {
+                            ClientError::internal(format!("default personal space name: {e:?}"))
+                        })?,
                         &mut entropy,
                     )
                     .map_err(|e| {
@@ -520,9 +522,9 @@ pub(crate) async fn open_node_with_binding(
                         &mut entropy,
                     ) {
                         Ok(status) => {
-                            if status.phase == EnrolleePairingPhase::Enrolled {
-                                let _ = save_subject_hint(&dir, status.local_subject);
-                            }
+                            if status.phase == EnrolleePairingPhase::Enrolled
+                                && let Err(_err) = save_subject_hint(&dir, status.local_subject)
+                            {}
                             host
                         }
                         Err(ProductError::Host(HostError::Session(
@@ -708,9 +710,10 @@ pub(crate) async fn open_node_with_binding(
                         &mut entropy,
                     ) {
                         Ok(status) => {
-                            if status.phase == EnrolleePairingPhase::Enrolled {
-                                let _ = save_subject_hint(&data_dir, status.local_subject);
-                            }
+                            if status.phase == EnrolleePairingPhase::Enrolled
+                                && let Err(_err) =
+                                    save_subject_hint(&data_dir, status.local_subject)
+                            {}
                             host
                         }
                         Err(ProductError::Host(HostError::Session(
@@ -845,7 +848,9 @@ async fn close_entry(
     {
         let result = match closing {
             Ok(access) => {
-                let lease = entry.lease.as_ref().expect("node owns namespace lease");
+                let Some(lease) = entry.lease.as_ref() else {
+                    return Err(ClientError::internal("node missing namespace lease"));
+                };
                 match lease.wait_for_operations().await {
                     Ok(()) => {
                         let mut directory = entry.data_dir.clone();
@@ -857,7 +862,9 @@ async fn close_entry(
             }
             Err(error) => Err(error),
         };
-        let lease = entry.lease.take().expect("node owns namespace lease");
+        let Some(lease) = entry.lease.take() else {
+            return result;
+        };
         finish_namespace(lease, result).await
     }
 }
@@ -874,12 +881,12 @@ pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
             return Ok(());
         };
         #[cfg(target_arch = "wasm32")]
-        let closing = entry
-            .lease
-            .as_ref()
-            .expect("node owns namespace lease")
-            .begin_close()
-            .map_err(|error| ClientError::repository("close storage", error));
+        let closing = match entry.lease.as_ref() {
+            Some(lease) => lease
+                .begin_close()
+                .map_err(|error| ClientError::repository("close storage", error)),
+            None => Err(ClientError::internal("node missing namespace lease")),
+        };
         // Only a committed identity may become the reopen hint. Do not wait
         // for a dirty view here: stop other handle clones before yielding.
         let hint_result = if let Ok(status) = entry.handle.status()
@@ -931,7 +938,7 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             .map_err(|e| ClientError::from_runtime("status", &e))?;
         if let Some(subj) = status.subject {
             #[cfg(not(target_arch = "wasm32"))]
-            let _ = save_subject_hint(Path::new(&dir), subj);
+            if let Err(_err) = save_subject_hint(Path::new(&dir), subj) {}
             #[cfg(target_arch = "wasm32")]
             if save_subject_hint(&dir, subj).unwrap_or(false) {
                 flush_if_web_for_handle(&dir, &handle).await?;
@@ -1056,7 +1063,7 @@ pub fn subscribe_events(
     };
     #[cfg(not(target_arch = "wasm32"))]
     {
-        tokio_rt().spawn(task_fut);
+        tokio_rt()?.spawn(task_fut);
     }
     #[cfg(target_arch = "wasm32")]
     {

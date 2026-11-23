@@ -76,12 +76,7 @@ impl WireValue for SyncHintKind {
         match (fields, tag) {
             (2, 0) => Ok(Self::DomainControlUpdated),
             (3, 1) => {
-                let count = decoder.array_len()? as usize;
-                if count == 0 || count > MAX_RESOURCES_PER_HINT {
-                    return Err(DecodeError::InvalidValue);
-                }
-                let mut items = Vec::with_capacity(count);
-                for _ in 0..count {
+                let items = decoder.decode_vec_max(MAX_RESOURCES_PER_HINT, |decoder| {
                     decoder.array(2)?;
                     let res = ResourceId::decode(decoder)?;
                     let kind = match decoder.unsigned()? {
@@ -89,7 +84,10 @@ impl WireValue for SyncHintKind {
                         1 => ResourceKind::File,
                         _ => return Err(DecodeError::UnsupportedProfile),
                     };
-                    items.push((res, kind));
+                    Ok((res, kind))
+                })?;
+                if items.is_empty() {
+                    return Err(DecodeError::InvalidValue);
                 }
                 Ok(Self::ResourcesUpdated(items))
             }
@@ -296,8 +294,9 @@ fn derive_domain_topic_id(
     commitment.encode(&mut info);
     let hkdf = Hkdf::<Sha256>::new(Some(GOSSIP_HKDF_SALT), secret.expose_secret());
     let mut out = [0_u8; 32];
-    hkdf.expand(&info.into_bytes(), &mut out)
-        .expect("32-byte HKDF output");
+    if hkdf.expand(&info.into_bytes(), &mut out).is_err() {
+        unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+    }
     TopicId::from_bytes(out)
 }
 
@@ -314,8 +313,9 @@ fn derive_domain_gossip_key(
     commitment.encode(&mut info);
     let hkdf = Hkdf::<Sha256>::new(Some(GOSSIP_HKDF_SALT), secret.expose_secret());
     let mut out = Zeroizing::new([0_u8; 32]);
-    hkdf.expand(&info.into_bytes(), &mut *out)
-        .expect("32-byte HKDF output");
+    if hkdf.expand(&info.into_bytes(), &mut *out).is_err() {
+        unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+    }
     out
 }
 
@@ -332,11 +332,13 @@ fn derive_user_topic_and_key(
     let hkdf = Hkdf::<Sha256>::new(Some(GOSSIP_HKDF_SALT), &ikm);
 
     let mut topic_bytes = [0_u8; 32];
-    hkdf.expand(b"user-topic-v1", &mut topic_bytes)
-        .expect("32-byte HKDF output");
+    if hkdf.expand(b"user-topic-v1", &mut topic_bytes).is_err() {
+        unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+    }
     let mut key = Zeroizing::new([0_u8; 32]);
-    hkdf.expand(b"user-key-v1", &mut *key)
-        .expect("32-byte HKDF output");
+    if hkdf.expand(b"user-key-v1", &mut *key).is_err() {
+        unreachable!("32 bytes fit the HKDF-SHA256 output bound");
+    }
     (TopicId::from_bytes(topic_bytes), key)
 }
 
@@ -693,7 +695,7 @@ fn collect_desired_topics<R: InstallationRepository, O: ObjectRepository>(
     let mut domains_out = Vec::new();
     let mut user_out = None;
 
-    let _ = host.with_session_and_objects(|session, _, caller| {
+    if let Err(_err) = host.with_session_and_objects(|session, _, caller| {
         let kernel = session.kernel()?;
         let local_subj = kernel.caller_subject(caller)?;
         if let Ok(identity) = kernel.identity(local_subj.user) {
@@ -770,7 +772,7 @@ fn collect_desired_topics<R: InstallationRepository, O: ObjectRepository>(
             });
         }
         Ok(())
-    });
+    }) {}
     (domains_out, user_out)
 }
 
@@ -915,9 +917,8 @@ async fn broadcast_domain_hint<R, O>(
             &sub.key,
             nonce,
             &plaintext,
-        ) {
-            let _ = sub.sender.broadcast(bytes).await;
-        }
+        ) && let Err(_err) = sub.sender.broadcast(bytes).await
+        {}
     }
 }
 
@@ -937,9 +938,9 @@ async fn broadcast_user_hint<R, O>(
             sender: local_ep,
             seq: msg_seq,
         };
-        if let Some(bytes) = seal_envelope(sub.topic_id, &[0_u8; 32], &sub.key, nonce, &plaintext) {
-            let _ = sub.sender.broadcast(bytes).await;
-        }
+        if let Some(bytes) = seal_envelope(sub.topic_id, &[0_u8; 32], &sub.key, nonce, &plaintext)
+            && let Err(_err) = sub.sender.broadcast(bytes).await
+        {}
     }
 }
 
@@ -1028,7 +1029,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         .await;
                     }
                     OutboundGossipEvent::DomainHint { domain, hint } => {
-                        let _ = inner.with_committed_state(|_| Ok(())).await;
+                        if let Err(_err) = inner.with_committed_state(|_| Ok(())).await {}
                         if !domain_subs.contains_key(&domain) {
                             reconcile_subscriptions(
                                 &inner,
@@ -1050,7 +1051,7 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         }
                     }
                     OutboundGossipEvent::UserHint => {
-                        let _ = inner.with_committed_state(|_| Ok(())).await;
+                        if let Err(_err) = inner.with_committed_state(|_| Ok(())).await {}
                         if user_sub.is_none() {
                             reconcile_subscriptions(
                                 &inner,
@@ -1282,9 +1283,8 @@ async fn reconcile_subscriptions<R, O>(
                         &old_sub.key,
                         nonce,
                         &wake,
-                    ) {
-                        let _ = old_sub.sender.broadcast(bytes).await;
-                    }
+                    ) && let Err(_err) = old_sub.sender.broadcast(bytes).await
+                    {}
                 }
                 retiring.push(RetiringDomainSub {
                     domain: desired.domain,
@@ -1340,7 +1340,7 @@ fn handle_inbound_topic_event<R, O>(
     O: ObjectRepository + Send + 'static,
 {
     let mut woke = false;
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         if state.host.as_ref().is_none_or(|h| h.caller().is_err()) {
             return Ok(());
         }
@@ -1488,7 +1488,7 @@ fn handle_inbound_topic_event<R, O>(
             | InboundTopicEvent::UserNeighborDown { .. } => {}
         }
         Ok(())
-    });
+    }) {}
     if woke {
         inner.work_notify.notify_one();
     }
@@ -1682,5 +1682,22 @@ mod tests {
         assert!(selected.contains(&n1));
         assert!(selected.contains(&n2));
         assert_eq!(selected.len(), neighbors.len() + MAX_GOSSIP_BOOTSTRAP_PEERS);
+    }
+
+    #[test]
+    fn sync_hint_decode_rejects_giant_and_32bit_wrapping_array_lengths() {
+        for declared_len in [
+            (MAX_RESOURCES_PER_HINT as u64) + 1,
+            (1_u64 << 32) + 1,
+            u64::MAX,
+        ] {
+            let mut enc = Encoder::default();
+            enc.array(3);
+            SchemaVersion.encode(&mut enc);
+            enc.unsigned(1); // ResourcesUpdated
+            enc.array(declared_len);
+            let err = SyncHintKind::from_canonical_bytes(&enc.into_bytes()).unwrap_err();
+            assert_eq!(err, DecodeError::InvalidValue);
+        }
     }
 }

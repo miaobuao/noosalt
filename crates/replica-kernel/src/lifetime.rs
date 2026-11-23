@@ -93,7 +93,12 @@ impl State {
         if !self.open.swap(false, Ordering::AcqRel) {
             return;
         }
-        let waiting = std::mem::take(&mut *self.waiting.lock().expect("lifetime waits poisoned"));
+        let waiting = std::mem::take(
+            &mut *self
+                .waiting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
         for notification in waiting.into_values().filter_map(|wait| wait.upgrade()) {
             notification.notify();
         }
@@ -114,7 +119,10 @@ impl Notification {
         // All waker callbacks, including clone/drop, stay outside our locks.
         let replacement = cx.waker().clone();
         let previous = {
-            let mut state = self.0.lock().expect("lifetime notification poisoned");
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.ready {
                 return Poll::Ready(());
             }
@@ -126,7 +134,10 @@ impl Notification {
 
     fn notify(&self) {
         let waker = {
-            let mut state = self.0.lock().expect("lifetime notification poisoned");
+            let mut state = self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.ready = true;
             state.waker.take()
         };
@@ -156,7 +167,10 @@ impl Invalidated {
             notification: Arc::default(),
         };
         if let Some(binding) = closed.state.upgrade() {
-            let mut waiting = binding.waiting.lock().expect("lifetime waits poisoned");
+            let mut waiting = binding
+                .waiting
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if binding.is_open() {
                 waiting.insert(closed.key(), Arc::downgrade(&closed.notification));
             }
@@ -191,7 +205,7 @@ impl Drop for Invalidated {
             binding
                 .waiting
                 .lock()
-                .expect("lifetime waits poisoned")
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&self.key());
         }
     }

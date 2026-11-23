@@ -71,10 +71,10 @@ fn nibble_at(bytes: &[u8; 32], depth: u8) -> u8 {
 
 #[inline]
 fn first_diff_nibble(a: &[u8; 32], b: &[u8; 32]) -> Option<u8> {
-    for i in 0..32 {
-        let diff = a[i] ^ b[i];
+    for (i, (&byte_a, &byte_b)) in (0_u8..32).zip(a.iter().zip(b.iter())) {
+        let diff = byte_a ^ byte_b;
         if diff != 0 {
-            let high = (i as u8) << 1;
+            let high = i << 1;
             return Some(if diff & 0xf0 != 0 { high } else { high | 1 });
         }
     }
@@ -259,7 +259,7 @@ impl<K: FixedKey32, V: Clone> PersistentMap<K, V> {
         let key_bytes = key.key_bytes();
         let root_arc = self.root.as_mut()?;
         if matches!(root_arc.as_ref(), Node::Leaf { .. }) {
-            let owned = self.root.take().unwrap();
+            let owned = self.root.take()?;
             self.len = 0;
             return Some(take_leaf_value(owned));
         }
@@ -309,7 +309,9 @@ fn insert_node<K: FixedKey32, V: Clone>(
                 return Some(std::mem::replace(slot, value));
             }
             let existing_bytes = existing_key.key_bytes();
-            let diff = first_diff_nibble(&existing_bytes, key_bytes).unwrap();
+            let Some(diff) = first_diff_nibble(&existing_bytes, key_bytes) else {
+                unreachable!("distinct keys must differ in at least one nibble");
+            };
             let existing_nib = nibble_at(&existing_bytes, diff);
             let new_nib = nibble_at(key_bytes, diff);
             debug_assert_ne!(existing_nib, new_nib);
@@ -395,8 +397,9 @@ fn remove_from_branch<K: FixedKey32, V: Clone>(
         let removed_leaf = children.remove(idx);
         *bitmap &= !nibble_bit(nib);
         let value = take_leaf_value(removed_leaf);
-        if children.len() == 1 {
-            let sole_child = children.pop().unwrap();
+        if children.len() == 1
+            && let Some(sole_child) = children.pop()
+        {
             *branch_arc = sole_child;
         }
         value
@@ -428,19 +431,19 @@ fn retain_node<K: FixedKey32, V: Clone>(
                 let mut old_children = children.drain(..);
                 for nib in 0..16u8 {
                     let mask = nibble_bit(nib);
-                    if (old_bitmap & mask) != 0 {
-                        let mut child = old_children.next().unwrap();
-                        if retain_node(&mut child, predicate, removed) {
-                            new_bitmap |= mask;
-                            new_children.push(child);
-                        }
+                    if (old_bitmap & mask) != 0
+                        && let Some(mut child) = old_children.next()
+                        && retain_node(&mut child, predicate, removed)
+                    {
+                        new_bitmap |= mask;
+                        new_children.push(child);
                     }
                 }
                 debug_assert!(old_children.next().is_none());
             }
             match new_children.len() {
                 0 => return false,
-                1 => Some(new_children.pop().unwrap()),
+                1 => new_children.pop(),
                 _ => {
                     *bitmap = new_bitmap;
                     *children = new_children;
@@ -870,7 +873,7 @@ mod tests {
         let mut snapshots = Vec::new();
 
         for step in 0..4_000usize {
-            let key = pool[(next_u64() as usize) % pool.len()];
+            let key = pool[usize::try_from(next_u64() % (pool.len() as u64)).unwrap()];
             match next_u64() % 10 {
                 0..=4 => {
                     assert_eq!(map.insert(key, step), model.insert(key, step));

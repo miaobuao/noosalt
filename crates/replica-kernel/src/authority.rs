@@ -861,8 +861,9 @@ impl Authority {
     pub(crate) fn management_hosts(&self) -> BTreeSet<Subject> {
         let mut hosts = BTreeSet::new();
         for head in self.journal.heads() {
-            let entry = self.journal.get(*head).unwrap();
-            hosts.insert(entry.state.manager.host);
+            if let Ok(entry) = self.journal.get(*head) {
+                hosts.insert(entry.state.manager.host);
+            }
         }
         for record in self.pending.values() {
             hosts.insert(record.host.subject);
@@ -895,8 +896,9 @@ impl Authority {
     pub(crate) fn scope_users(&self) -> BTreeSet<UserId> {
         let mut users = BTreeSet::new();
         for head in self.journal.heads() {
-            let entry = self.journal.get(*head).unwrap();
-            users.extend(entry.state.members.keys());
+            if let Ok(entry) = self.journal.get(*head) {
+                users.extend(entry.state.members.keys());
+            }
         }
         // Only removal drops a branch member. Its pending record retains that
         // dependency without rescanning every predecessor's complete member map.
@@ -1043,7 +1045,7 @@ impl Authority {
         if self.status() == ControlStatus::Fork {
             return Err(RuleError::ControlFork);
         }
-        let id = *self.journal.heads().first().unwrap();
+        let &id = self.journal.heads().first().ok_or(RuleError::ControlFork)?;
         Ok(QualifiedDomainHead {
             domain: self.domain,
             control: DomainControlId::from_object_id(id),
@@ -1709,7 +1711,9 @@ impl Authority {
             {
                 return Err(RuleError::WrongScope);
             }
-            let (&target_user, _) = grant.plan.identities.iter().next().unwrap();
+            let Some((&target_user, _)) = grant.plan.identities.iter().next() else {
+                return Err(RuleError::WrongScope);
+            };
             if !previous.state.members.contains_key(&target_user) {
                 return Err(RuleError::NotAuthorized);
             }
@@ -2088,8 +2092,16 @@ impl Authority {
                 {
                     return Err(RuleError::NotAuthorized);
                 }
-                state.members.get_mut(&requester).unwrap().role = Role::Editor;
-                state.members.get_mut(to).unwrap().role = Role::Owner;
+                state
+                    .members
+                    .get_mut(&requester)
+                    .ok_or(RuleError::NotAuthorized)?
+                    .role = Role::Editor;
+                state
+                    .members
+                    .get_mut(to)
+                    .ok_or(RuleError::NotAuthorized)?
+                    .role = Role::Owner;
                 state.owner = *to;
                 self.verify_host_checked(
                     &state,
@@ -2239,7 +2251,9 @@ impl Authority {
                 {
                     return Err(RuleError::WrongScope);
                 }
-                let (&target_user, _) = grant.plan.identities.iter().next().unwrap();
+                let Some((&target_user, _)) = grant.plan.identities.iter().next() else {
+                    return Err(RuleError::WrongScope);
+                };
                 if !previous.members.contains_key(&target_user) {
                     return Err(RuleError::NotAuthorized);
                 }

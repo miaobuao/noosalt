@@ -263,7 +263,7 @@ impl<R: Repository> ResourceSession<R> {
             return Ok(ReplicaDomainSealStep::FetchFact { control, fact });
         }
         if !round.staged.is_empty() {
-            let id = round
+            let (id, opened) = round
                 .staged
                 .iter()
                 .find_map(|(&id, opened)| {
@@ -273,10 +273,10 @@ impl<R: Repository> ResourceSession<R> {
                         .as_slice()
                         .iter()
                         .any(|parent| round.staged.contains_key(parent)))
-                    .then_some(id)
+                    .then_some((id, opened))
                 })
                 .ok_or(RuleError::InvalidResourceMetadata)?;
-            let opened = round.staged.get(&id).unwrap().clone();
+            let opened = opened.clone();
             self.retain_opened_history_candidate_with_guard(&opened, entropy, &mut |kernel| {
                 kernel.check_replica_domain_seal_intake(&round.intake, session, connection)?;
                 Ok(())
@@ -318,15 +318,15 @@ impl<R: Repository> ResourceSession<R> {
                 let opened = round
                     .staged
                     .get(id)
-                    .expect("topologically sorted staged fact exists");
+                    .ok_or(RuleError::InvalidResourceMetadata)?;
                 match self.kernel.retain_history_candidate(opened) {
                     Ok(retained_id) => {
                         originals.push(opened.original_arc());
                         last_id = Some(retained_id);
                     }
                     Err(err) => {
-                        if !originals.is_empty() {
-                            let _ = self.persist_event_with_guard(
+                        if !originals.is_empty()
+                            && let Err(_err) = self.persist_event_with_guard(
                                 super::SessionEvent::RetainReplicaBatch(originals),
                                 Vec::new(),
                                 None,
@@ -339,8 +339,8 @@ impl<R: Repository> ResourceSession<R> {
                                     )?;
                                     Ok(())
                                 },
-                            );
-                        }
+                            )
+                        {}
                         return Err(err.into());
                     }
                 }
@@ -356,9 +356,8 @@ impl<R: Repository> ResourceSession<R> {
                 },
             )?;
             round.staged.clear();
-            return Ok(ReplicaDomainSealStep::RetainedFact(
-                last_id.expect("non-empty staged batch produced last_id"),
-            ));
+            let last_id = last_id.ok_or(RuleError::InvalidResourceMetadata)?;
+            return Ok(ReplicaDomainSealStep::RetainedFact(last_id));
         }
         self.settle_replica_domain_seal(round, session, connection, entropy)
     }
@@ -450,12 +449,11 @@ fn topo_sort_staged_facts(
         ordered.push(id);
         if let Some(deps) = children.get(&id) {
             for &child in deps {
-                let deg = in_degree
-                    .get_mut(&child)
-                    .expect("child of staged node exists in in_degree");
-                *deg -= 1;
-                if *deg == 0 {
-                    queue.push_back(child);
+                if let Some(deg) = in_degree.get_mut(&child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(child);
+                    }
                 }
             }
         }

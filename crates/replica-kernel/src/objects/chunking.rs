@@ -71,7 +71,9 @@ impl WireValue for ChunkingCheckpoint {
         }
         // Reserve before copying plaintext, so later pushes do not reallocate
         // and leave an unzeroized former window in the allocator.
-        let mut buffer = Zeroizing::new(Vec::with_capacity(MAX_CHUNK_BYTES as usize));
+        let mut buffer = Zeroizing::new(Vec::with_capacity(
+            usize::try_from(MAX_CHUNK_BYTES).unwrap_or(usize::MAX),
+        ));
         buffer.extend_from_slice(bytes);
         Ok(Self {
             domain,
@@ -103,7 +105,9 @@ impl FileChunker {
                 // Empty chunks are forbidden; this private empty fingerprint
                 // binds the exact index key without storing another key copy.
                 index: index.fingerprint(&[]),
-                buffer: Zeroizing::new(Vec::with_capacity(MAX_CHUNK_BYTES as usize)),
+                buffer: Zeroizing::new(Vec::with_capacity(
+                    usize::try_from(MAX_CHUNK_BYTES).unwrap_or(usize::MAX),
+                )),
                 processed: 0,
                 eof: false,
             },
@@ -128,7 +132,10 @@ impl FileChunker {
 
     fn with_state(state: ChunkingCheckpoint, index: &DomainIndexKey) -> Self {
         let (gear, gear_ls) = get_gear_with_seed(index.chunking_seed());
-        let (mask_s, mask_l) = select_masks(AVERAGE_CHUNK_BYTES as usize, Normalization::Level2);
+        let (mask_s, mask_l) = select_masks(
+            usize::try_from(AVERAGE_CHUNK_BYTES).unwrap_or(usize::MAX),
+            Normalization::Level2,
+        );
         let mut chunker = Self {
             state,
             gear: Zeroizing::new(gear.into_owned()),
@@ -137,7 +144,9 @@ impl FileChunker {
             mask_l,
             ready: None,
         };
-        if chunker.state.eof || chunker.state.buffer.len() == MAX_CHUNK_BYTES as usize {
+        if chunker.state.eof
+            || chunker.state.buffer.len() == usize::try_from(MAX_CHUNK_BYTES).unwrap_or(usize::MAX)
+        {
             chunker.find_boundary();
         }
         chunker
@@ -169,16 +178,17 @@ impl FileChunker {
         if self.ready.is_some() {
             return Err(ObjectError::PendingOutput);
         }
+        let max_chunk_bytes = usize::try_from(MAX_CHUNK_BYTES).unwrap_or(usize::MAX);
         let count = input
             .len()
-            .min(MAX_CHUNK_BYTES as usize - self.state.buffer.len());
+            .min(max_chunk_bytes.saturating_sub(self.state.buffer.len()));
         self.state
             .processed
             .checked_add(self.state.buffer.len() as u64)
             .and_then(|length| length.checked_add(count as u64))
             .ok_or(ObjectError::LengthOverflow)?;
         self.state.buffer.extend_from_slice(&input[..count]);
-        if self.state.buffer.len() == MAX_CHUNK_BYTES as usize {
+        if self.state.buffer.len() == max_chunk_bytes {
             self.find_boundary();
         }
         Ok(count)
@@ -222,7 +232,7 @@ impl FileChunker {
 
     pub fn consume_chunk(&mut self) -> Result<ChunkBoundary, ObjectError> {
         let boundary = self.boundary().ok_or(ObjectError::NoPendingOutput)?;
-        let count = self.ready.unwrap();
+        let count = self.ready.ok_or(ObjectError::NoPendingOutput)?;
         self.state.processed += boundary.length;
         self.state.buffer.copy_within(count.., 0);
         let remaining = self.state.buffer.len() - count;
@@ -241,9 +251,9 @@ impl FileChunker {
         }
         let (_, count) = cut_gear(
             &self.state.buffer,
-            MIN_CHUNK_BYTES as usize,
-            AVERAGE_CHUNK_BYTES as usize,
-            MAX_CHUNK_BYTES as usize,
+            usize::try_from(MIN_CHUNK_BYTES).unwrap_or(usize::MAX),
+            usize::try_from(AVERAGE_CHUNK_BYTES).unwrap_or(usize::MAX),
+            usize::try_from(MAX_CHUNK_BYTES).unwrap_or(usize::MAX),
             self.mask_s,
             self.mask_l,
             self.mask_s << 1,

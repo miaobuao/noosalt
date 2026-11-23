@@ -73,7 +73,7 @@ impl ActorKeys {
             ManagementSigningKey::generate(ControlScope::User(user), &mut entropy).unwrap();
         let reg0 = DeviceRegistration::sign(
             user,
-            EndpointId::from_bytes([seed as u8; 32]),
+            EndpointId::from_bytes([seed.to_le_bytes()[0]; 32]),
             d0_receiving.public_key(),
             &d0_device,
         )
@@ -96,7 +96,7 @@ impl ActorKeys {
         let d1_receiving = HpkeReceivingKey::generate(&mut entropy).unwrap();
         let reg1 = DeviceRegistration::sign(
             user,
-            EndpointId::from_bytes([(seed + 100) as u8; 32]),
+            EndpointId::from_bytes([(seed + 100).to_le_bytes()[0]; 32]),
             d1_receiving.public_key(),
             &d1_device,
         )
@@ -267,7 +267,7 @@ fn build_external_distribution(
         planned.push((identities, recipients));
     }
 
-    let shard_count = planned.len() as u32;
+    let shard_count = u32::try_from(planned.len()).unwrap();
     assert_eq!(shard_count, 2);
     let (plan_root, member_count, recipient_count) =
         KeyShardTree::compute_plan_root(&planned).unwrap();
@@ -309,7 +309,7 @@ fn build_external_distribution(
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         shards.push(KeyEnvelopeShardV1 {
-            shard_index: idx as u32,
+            shard_index: u32::try_from(idx).unwrap(),
             first_user,
             last_user,
             identities,
@@ -594,7 +594,7 @@ impl Replay {
         match event[0] {
             1 => {
                 // EnrollDevice(user, dev=1)
-                let user_idx = event[1] as usize;
+                let user_idx = usize::try_from(event[1]).unwrap();
                 self.kernel
                     .observe_user(&fixtures.actors[user_idx].enroll_record)
                     .unwrap();
@@ -602,7 +602,7 @@ impl Replay {
             }
             2 => {
                 // RetireDevice(user, dev)
-                let user_idx = event[1] as usize;
+                let user_idx = usize::try_from(event[1]).unwrap();
                 let rec = match event[2] {
                     0 => fixtures.actors[user_idx].retire_d0_record.as_ref().unwrap(),
                     1 => fixtures.actors[user_idx].retire_d1_record.as_ref().unwrap(),
@@ -614,7 +614,7 @@ impl Replay {
             }
             3 => {
                 // GrantPhaseAccess(user)
-                let target_idx = event[1] as usize;
+                let target_idx = usize::try_from(event[1]).unwrap();
                 let user_ctrl = self
                     .kernel
                     .identity(fixtures.actors[target_idx].user)
@@ -758,8 +758,8 @@ impl Replay {
             }
             6 => {
                 // InstallShard(actor, shardIdx, proofKind)
-                let actor_idx = event[1] as usize;
-                let shard_idx = event[2] as u32;
+                let actor_idx = usize::try_from(event[1]).unwrap();
+                let shard_idx = u32::try_from(event[2]).unwrap();
                 let proof_kind = event[3];
                 let authority = self.kernel.authority(DOMAIN).unwrap();
                 if let Err(err) = authority.can_read(fixtures.actors[actor_idx].user) {
@@ -801,8 +801,8 @@ impl Replay {
             }
             7 => {
                 // PeerFetchShard(requester, target)
-                let req_idx = event[1] as usize;
-                let tgt_idx = event[2] as usize;
+                let req_idx = usize::try_from(event[1]).unwrap();
+                let tgt_idx = usize::try_from(event[2]).unwrap();
                 let req_user = fixtures.actors[req_idx].user;
                 let tgt_user = fixtures.actors[tgt_idx].user;
                 let authority = self.kernel.authority(DOMAIN).unwrap();
@@ -837,8 +837,8 @@ impl Replay {
             }
             8 => {
                 // OpenSecret(actor, dev)
-                let actor_idx = event[1] as usize;
-                let dev_idx = event[2] as usize;
+                let actor_idx = usize::try_from(event[1]).unwrap();
+                let dev_idx = usize::try_from(event[2]).unwrap();
                 let actor = &fixtures.actors[actor_idx];
                 let subject = actor.subject(dev_idx);
                 let caller = match self.kernel.authenticate(subject, actor.device_key(dev_idx)) {

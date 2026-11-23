@@ -100,7 +100,11 @@ impl<'c> RecoveryControlFetch<'c> {
         self.check(session)?;
         let connection = self.client.connection.observation();
         if let FetchPhase::Response { request, response } = &self.phase {
-            match (self.work.as_mut().unwrap(), request, response) {
+            match (
+                self.work.as_mut().ok_or(TransportError::Finished)?,
+                request,
+                response,
+            ) {
                 (
                     Work::DiscoverHeads(slot),
                     RecoveryUserControlRequest::Heads,
@@ -147,7 +151,7 @@ impl<'c> RecoveryControlFetch<'c> {
         if !matches!(self.phase, FetchPhase::Unavailable) {
             self.phase = FetchPhase::Local;
         }
-        match self.work.as_mut().unwrap() {
+        match self.work.as_mut().ok_or(TransportError::Finished)? {
             Work::DiscoverHeads(_) => {
                 let request = RecoveryUserControlRequest::Heads;
                 self.phase = FetchPhase::Network(request);

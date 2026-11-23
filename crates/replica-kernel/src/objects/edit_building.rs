@@ -257,10 +257,8 @@ impl<'a> FileEditBuilder<'a> {
         if descriptor.binding().plaintext_length != boundary.length {
             return Err(ObjectError::PreparationMismatch);
         }
-        if !self
-            .index
-            .verify(self.pending_bytes().unwrap(), descriptor.fingerprint())
-        {
+        let pending = self.pending_bytes().ok_or(ObjectError::NoPendingOutput)?;
+        if !self.index.verify(pending, descriptor.fingerprint()) {
             return Err(ObjectError::FingerprintMismatch);
         }
         let EditBuildStep::Rechunk(rewrite) = &mut self.step else {
@@ -315,22 +313,23 @@ impl<'a> FileEditBuilder<'a> {
                 if rewrite.builder.root().is_none() {
                     return;
                 }
-                let rewritten = RewrittenSpan::of(
-                    rewrite
-                        .editor
-                        .result()
-                        .expect("completed construction has a rechunked interval"),
-                );
+                let Some(rewritten) = rewrite.editor.result().map(RewrittenSpan::of) else {
+                    return;
+                };
                 let old = std::mem::replace(
                     &mut rewrite.builder,
                     ManifestBuilder::new(self.index.domain()),
                 );
-                let replace = ManifestReplace::new(
+                let Ok(root) = old.into_root() else {
+                    return;
+                };
+                let Ok(replace) = ManifestReplace::new(
                     Arc::clone(&self.data.source),
                     rewritten.source.clone(),
-                    old.into_root().unwrap(),
-                )
-                .expect("rechunking preserves the checked final edit length");
+                    root,
+                ) else {
+                    return;
+                };
                 EditBuildStep::Replace {
                     rewritten,
                     replace: Box::new(replace),

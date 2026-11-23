@@ -5,6 +5,11 @@
 //! Neither is an encrypted transport protocol. File roots are opaque:
 //! body/key availability, durable save and recoverable backup are not established.
 
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 pub mod authority;
 mod control;
 mod control_evidence;

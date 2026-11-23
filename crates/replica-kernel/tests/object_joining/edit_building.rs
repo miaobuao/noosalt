@@ -147,7 +147,7 @@ fn integrated_byte_edits_recover_all_io_and_publication_boundaries_without_a_sec
     ] {
         let mut expected = original.to_vec();
         expected.splice(
-            range.start as usize..range.end as usize,
+            usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap(),
             input.iter().copied(),
         );
         let (root, _, _, _) = construct(&mut arena, Arc::clone(&source), range, input, None);
@@ -164,7 +164,7 @@ fn integrated_byte_edits_recover_all_io_and_publication_boundaries_without_a_sec
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            state as u8
+            state.to_le_bytes()[0]
         })
         .collect();
     let (source, old_cuts, old_ids) = editing::import(&mut arena, &original);
@@ -172,7 +172,10 @@ fn integrated_byte_edits_recover_all_io_and_publication_boundaries_without_a_sec
     let range = old_cuts[1].offset..old_cuts[2].offset + 1;
     let missing = arena.objects.remove(&old_ids[1]).unwrap();
     let mut expected = original;
-    expected.splice(range.start as usize..range.end as usize, [0, 0xff]);
+    expected.splice(
+        usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap(),
+        [0, 0xff],
+    );
     let (root, rewritten, emitted, reads) = construct(&mut arena, source, range, &[0, 0xff], None);
     assert!(!reads.iter().any(|b| b.object_id == old_ids[1]));
     arena.objects.insert(missing.id(), missing);
@@ -212,7 +215,7 @@ fn integrated_edits_at_two_to_the_sixty_third_byte_only_read_boundary_paths() {
         length - 1..length - 1,
         b"\0\xff",
         // Fail while reading, not after a regressed whole-file traversal.
-        Some(12 * (source.height() as usize + 1)),
+        Some(12 * (usize::try_from(source.height()).unwrap() + 1)),
     );
     assert_eq!(rewritten, length - 2..length);
     assert_eq!(emitted.iter().map(|b| b.length).sum::<u64>(), 4);

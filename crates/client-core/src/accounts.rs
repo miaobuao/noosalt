@@ -299,10 +299,13 @@ fn generate_account_id() -> Result<String, ClientError> {
 fn now_epoch_ms() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
+        u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX)
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -693,7 +696,7 @@ async fn open_or_reuse_account_node(
             let device_hex = hex::encode(subject.device.as_bytes());
             record.user_hex = Some(user_hex);
             record.device_hex = Some(device_hex);
-            let _ = host::mark_recorded_subject(node_id, subject);
+            if let Err(_err) = host::mark_recorded_subject(node_id, subject) {}
         }
     }
     Ok(node_id)

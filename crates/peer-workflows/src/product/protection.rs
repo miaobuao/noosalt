@@ -111,7 +111,7 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(error) => {
-                    let _ = self.cancel_file_protection_check(check);
+                    if let Err(_err) = self.cancel_file_protection_check(check) {}
                     return Err(error);
                 }
             }

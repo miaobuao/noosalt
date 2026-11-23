@@ -32,54 +32,45 @@ impl SqliteInstallation {
 impl SqliteInstallationRepository {
     fn metadata(
         &mut self,
-    ) -> (
-        &mut BootstrapMetadata,
-        &mut InstallationMetadata,
-        &DirectoryHandle,
-    ) {
-        match self
-            .state
-            .as_mut()
-            .expect("ownership restored after synchronous transfer")
-        {
-            State::Unformatted(reservation) => (
+    ) -> Result<
+        (
+            &mut BootstrapMetadata,
+            &mut InstallationMetadata,
+            &DirectoryHandle,
+        ),
+        RepositoryError,
+    > {
+        match self.state.as_mut().ok_or(RepositoryError::OutcomeUnknown)? {
+            State::Unformatted(reservation) => Ok((
                 &mut reservation.access.bootstrap,
                 &mut reservation.access.installation,
                 &reservation.access.directory,
-            ),
-            State::Existing(reservation) => (
+            )),
+            State::Existing(reservation) => Ok((
                 &mut reservation.access.bootstrap,
                 &mut reservation.access.installation,
                 &reservation.access.directory,
-            ),
-            State::Open(repository) => (
+            )),
+            State::Open(repository) => Ok((
                 &mut repository.bootstrap,
                 &mut repository.installation,
                 &repository.directory,
-            ),
+            )),
         }
     }
 }
 
 impl InstallationRepository for SqliteInstallationRepository {
     fn database_state(&self) -> InstallationDatabaseState {
-        match self
-            .state
-            .as_ref()
-            .expect("ownership restored after synchronous transfer")
-        {
-            State::Unformatted(_) => InstallationDatabaseState::Absent,
-            State::Existing(_) => InstallationDatabaseState::Existing,
-            State::Open(_) => InstallationDatabaseState::Open,
+        match &self.state {
+            Some(State::Unformatted(_)) | None => InstallationDatabaseState::Absent,
+            Some(State::Existing(_)) => InstallationDatabaseState::Existing,
+            Some(State::Open(_)) => InstallationDatabaseState::Open,
         }
     }
 
     fn installation_id(&mut self) -> Result<Option<LocalStoreId>, RepositoryError> {
-        match self
-            .state
-            .as_mut()
-            .expect("ownership restored after synchronous transfer")
-        {
+        match self.state.as_mut().ok_or(RepositoryError::OutcomeUnknown)? {
             State::Unformatted(reservation) => reservation.installation_id(),
             State::Existing(reservation) => reservation.installation_id(),
             State::Open(repository) => repository.installation_id(),
@@ -87,7 +78,7 @@ impl InstallationRepository for SqliteInstallationRepository {
     }
 
     fn bind_installation(&mut self, store: LocalStoreId) -> Result<(), RepositoryError> {
-        let (bootstrap, _, directory) = self.metadata();
+        let (bootstrap, _, directory) = self.metadata()?;
         bootstrap.check(directory)?;
         if bootstrap
             .read_intent(directory)?
@@ -102,8 +93,8 @@ impl InstallationRepository for SqliteInstallationRepository {
                 Err(RepositoryError::Corrupt)
             };
         }
-        let State::Unformatted(reservation) = self.state.as_mut().unwrap() else {
-            unreachable!()
+        let Some(State::Unformatted(reservation)) = self.state.as_mut() else {
+            return Err(RepositoryError::OutcomeUnknown);
         };
         reservation.bind_installation(store)
     }
@@ -112,7 +103,7 @@ impl InstallationRepository for SqliteInstallationRepository {
         &mut self,
         expected_plan_length: usize,
     ) -> Result<BootstrapSnapshot, RepositoryError> {
-        let (bootstrap, _, directory) = self.metadata();
+        let (bootstrap, _, directory) = self.metadata()?;
         bootstrap.snapshot(expected_plan_length, directory)
     }
 
@@ -120,7 +111,7 @@ impl InstallationRepository for SqliteInstallationRepository {
         if self.database_state() != InstallationDatabaseState::Absent {
             return Err(RepositoryError::Conflict);
         }
-        let (bootstrap, installation, directory) = self.metadata();
+        let (bootstrap, installation, directory) = self.metadata()?;
         if let Some(existing) = installation.read(directory)?
             && (existing != store
                 || bootstrap
@@ -137,7 +128,7 @@ impl InstallationRepository for SqliteInstallationRepository {
         store: LocalStoreId,
         plan: &[u8],
     ) -> Result<(), RepositoryError> {
-        let (bootstrap, installation, directory) = self.metadata();
+        let (bootstrap, installation, directory) = self.metadata()?;
         if installation.read(directory)? != Some(store) {
             return Err(RepositoryError::Corrupt);
         }
@@ -164,16 +155,13 @@ impl InstallationRepository for SqliteInstallationRepository {
 
     fn prepare_database(&mut self) -> Result<(), RepositoryError> {
         if self.database_state() == InstallationDatabaseState::Absent {
-            let (bootstrap, installation, directory) = self.metadata();
+            let (bootstrap, installation, directory) = self.metadata()?;
             let store = bootstrap.format_store(directory)?;
             if installation.read(directory)? != Some(store) {
                 return Err(RepositoryError::Corrupt);
             }
         }
-        let state = self
-            .state
-            .take()
-            .expect("ownership restored after synchronous transfer");
+        let state = self.state.take().ok_or(RepositoryError::OutcomeUnknown)?;
         let (state, result) = match state {
             State::Unformatted(reservation) => match reservation.finish() {
                 Ok(repository) => (State::Open(repository), Ok(())),

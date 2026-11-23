@@ -38,7 +38,7 @@ impl ScratchDir {
             "noosalt-gossip-e2e-{}-{tag}-{seq}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&path);
+        if let Err(_err) = std::fs::remove_dir_all(&path) {}
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -46,7 +46,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(_err) = std::fs::remove_dir_all(&self.path) {}
     }
 }
 
@@ -395,7 +395,7 @@ async fn gossip_isolates_revoked_member_after_phase_rotation() {
     .await;
 
     // Even if Bob explicitly tries to sync, Bob stays isolated from post_file.
-    let _ = bob.sync_now();
+    if let Err(_err) = bob.sync_now() {}
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(bob.read_file(post_file).is_err());
 

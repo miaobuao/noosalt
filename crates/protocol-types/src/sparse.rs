@@ -218,7 +218,7 @@ impl<H: Hashing> Tree<H> {
             if different < depth.min(node.depth) {
                 if let Some(siblings) = siblings {
                     siblings.push(Sibling {
-                        depth: different as u8,
+                        depth: u8::try_from(different).unwrap_or(u8::MAX),
                         root: node.at(&self.hashing, different + 1, &self.empty),
                     });
                 }
@@ -241,7 +241,7 @@ impl<H: Hashing> Tree<H> {
             };
             if let Some(siblings) = &mut siblings {
                 siblings.push(Sibling {
-                    depth: node.depth as u8,
+                    depth: u8::try_from(node.depth).unwrap_or(u8::MAX),
                     root: sibling_root,
                 });
             }

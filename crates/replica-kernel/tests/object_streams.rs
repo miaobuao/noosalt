@@ -48,7 +48,7 @@ fn fixture() -> Vec<u8> {
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            state as u8
+            state.to_le_bytes()[0]
         })
         .collect()
 }
@@ -69,8 +69,8 @@ fn boundaries(data: &[u8], packets: &[usize]) -> Vec<ChunkBoundary> {
         while cursor < end {
             cursor += chunker.push(&data[cursor..end]).unwrap();
             if let Some(boundary) = chunker.boundary() {
-                let expected =
-                    &data[boundary.offset as usize..(boundary.offset + boundary.length) as usize];
+                let expected = &data[usize::try_from(boundary.offset).unwrap()
+                    ..usize::try_from(boundary.offset + boundary.length).unwrap()];
                 assert_eq!(chunker.pending_bytes().unwrap(), expected);
                 assert_eq!(chunker.push(&[]), Err(ObjectError::PendingOutput));
                 assert_eq!(chunker.pending_bytes().unwrap(), expected);
@@ -88,7 +88,8 @@ fn boundaries(data: &[u8], packets: &[usize]) -> Vec<ChunkBoundary> {
     while let Some(boundary) = chunker.boundary() {
         assert_eq!(
             chunker.pending_bytes().unwrap(),
-            &data[boundary.offset as usize..(boundary.offset + boundary.length) as usize]
+            &data[usize::try_from(boundary.offset).unwrap()
+                ..usize::try_from(boundary.offset + boundary.length).unwrap()]
         );
         result.push(chunker.consume_chunk().unwrap());
     }
@@ -110,7 +111,13 @@ fn seeded_v2020_boundaries_match_scalar_vectors_independently_of_input_read_size
     for packets in [
         &[usize::MAX][..],
         &[65_537][..],
-        &[1, 3, 257, 65_537, 2 * MAX_CHUNK_BYTES as usize][..],
+        &[
+            1,
+            3,
+            257,
+            65_537,
+            2 * usize::try_from(MAX_CHUNK_BYTES).unwrap(),
+        ][..],
     ] {
         let chunks = boundaries(&data, packets);
         assert_eq!(
@@ -139,10 +146,11 @@ fn short_reads_empty_files_maximum_windows_and_entropy_failures_preserve_exact_p
             length: 1
         }]
     );
-    let short = vec![0; MIN_CHUNK_BYTES as usize - 1];
+    let max_chunk = usize::try_from(MAX_CHUNK_BYTES).unwrap();
+    let short = vec![0; usize::try_from(MIN_CHUNK_BYTES).unwrap() - 1];
     assert_eq!(boundaries(&short, &[1]).len(), 1);
-    let constant = vec![0; 2 * MAX_CHUNK_BYTES as usize + 1];
-    let chunks = boundaries(&constant, &[3, MAX_CHUNK_BYTES as usize]);
+    let constant = vec![0; 2 * max_chunk + 1];
+    let chunks = boundaries(&constant, &[3, max_chunk]);
     assert_eq!(
         chunks.iter().map(|chunk| chunk.length).sum::<u64>(),
         constant.len() as u64

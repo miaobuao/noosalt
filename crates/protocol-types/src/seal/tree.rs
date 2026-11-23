@@ -26,7 +26,8 @@ impl Hashing for SealHashing {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"resource-history-seal-branch-v1");
         hasher.update(self.0.as_bytes());
-        hasher.update(&(depth as u16).to_be_bytes());
+        let depth_u16 = u16::try_from(depth).unwrap_or(u16::MAX);
+        hasher.update(&depth_u16.to_be_bytes());
         hasher.update(left.as_bytes());
         hasher.update(right.as_bytes());
         HistorySealId::from_bytes(*hasher.finalize().as_bytes())
@@ -233,7 +234,7 @@ mod tests {
                 (
                     ResourceId::from_bytes(key),
                     CanonicalSet::new(vec![FactId::from_object_id(ObjectId::from_bytes(
-                        [ordinal as u8; 32],
+                        [u8::try_from(ordinal).unwrap(); 32],
                     ))]),
                 )
             })

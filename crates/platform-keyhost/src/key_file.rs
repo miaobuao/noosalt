@@ -1,6 +1,6 @@
 #[cfg(unix)]
 mod platform {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::io::{Read, Write};
     use std::os::unix::fs::MetadataExt;
@@ -22,8 +22,8 @@ mod platform {
     /// Explicitly operator-approved local key file using `0o600` non-following file
     /// descriptors and an exclusive writer lock. Never used as a silent fallback.
     pub struct FileStoreKeyHost {
-        path: PathBuf,
-        staging: PathBuf,
+        path_name: OsString,
+        staging_name: OsString,
         parent_path: PathBuf,
         parent: File,
         writer: WriterLock,
@@ -42,17 +42,17 @@ mod platform {
                 .unwrap_or(Path::new("."))
                 .canonicalize()
                 .map_err(|_| KeyHostError::Unavailable)?;
-            let path = parent_path.join(name);
-            let mut auxiliary = name.to_os_string();
-            auxiliary.push(".noosalt-store-key-v1");
-            let staging = parent_path.join(&auxiliary).with_added_extension("pending");
+            let path_name = name.to_os_string();
+            let mut staging_name = name.to_os_string();
+            staging_name.push(".noosalt-store-key-v1.pending");
+            let mut writer_name = name.to_os_string();
+            writer_name.push(".noosalt-store-key-v1.writer");
             let writer =
-                WriterLock::acquire(parent_path.join(auxiliary).with_added_extension("writer"))
-                    .map_err(map_writer_error)?;
+                WriterLock::acquire(parent_path.join(writer_name)).map_err(map_writer_error)?;
             let parent = File::open(&parent_path).map_err(|_| KeyHostError::Unavailable)?;
             Ok(Self {
-                path,
-                staging,
+                path_name,
+                staging_name,
                 parent_path,
                 parent,
                 writer,
@@ -80,14 +80,14 @@ mod platform {
             self.parent
                 .sync_all()
                 .map_err(|_| KeyHostError::OutcomeUnknown)?;
-            check_file(&self.parent, staged_file, leaf(&self.staging))?;
+            check_file(&self.parent, staged_file, self.staging_name.as_os_str())?;
             #[cfg(any(target_vendor = "apple", target_os = "android", target_os = "redox"))]
             {
                 rustix::fs::renameat_with(
                     &self.parent,
-                    leaf(&self.staging),
+                    self.staging_name.as_os_str(),
                     &self.parent,
-                    leaf(&self.path),
+                    self.path_name.as_os_str(),
                     rustix::fs::RenameFlags::NOREPLACE,
                 )
                 .map_err(|err| {
@@ -102,20 +102,25 @@ mod platform {
             {
                 rustix::fs::linkat(
                     &self.parent,
-                    leaf(&self.staging),
+                    self.staging_name.as_os_str(),
                     &self.parent,
-                    leaf(&self.path),
+                    self.path_name.as_os_str(),
                     AtFlags::empty(),
                 )
                 .map_err(|_| KeyHostError::OutcomeUnknown)?;
-                unlinkat(&self.parent, leaf(&self.staging), AtFlags::empty())
-                    .map_err(|_| KeyHostError::OutcomeUnknown)?;
+                unlinkat(
+                    &self.parent,
+                    self.staging_name.as_os_str(),
+                    AtFlags::empty(),
+                )
+                .map_err(|_| KeyHostError::OutcomeUnknown)?;
             }
             self.parent
                 .sync_all()
                 .map_err(|_| KeyHostError::OutcomeUnknown)?;
-            let (published_file, bytes) = read_secret_file(&self.parent, leaf(&self.path))?
-                .ok_or(KeyHostError::OutcomeUnknown)?;
+            let (published_file, bytes) =
+                read_secret_file(&self.parent, self.path_name.as_os_str())?
+                    .ok_or(KeyHostError::OutcomeUnknown)?;
             if published_file.metadata().map_err(unavailable)?.nlink() != 1 {
                 return Err(KeyHostError::InvalidKey);
             }
@@ -127,8 +132,8 @@ mod platform {
 
         pub fn delete(&mut self, _store: LocalStoreId) -> Result<(), KeyHostError> {
             self.check_namespace()?;
-            for target in [&self.staging, &self.path] {
-                match unlinkat(&self.parent, leaf(target), AtFlags::empty()) {
+            for target in [self.staging_name.as_os_str(), self.path_name.as_os_str()] {
+                match unlinkat(&self.parent, target, AtFlags::empty()) {
                     Ok(()) | Err(rustix::io::Errno::NOENT) => {}
                     Err(_) => return Err(KeyHostError::Unavailable),
                 }
@@ -148,9 +153,11 @@ mod platform {
             entropy: &mut impl EntropySource,
         ) -> Result<ProtectedStoreKey, KeyHostError> {
             self.check_namespace()?;
-            if let Some((published_file, bytes)) = read_secret_file(&self.parent, leaf(&self.path))?
+            if let Some((published_file, bytes)) =
+                read_secret_file(&self.parent, self.path_name.as_os_str())?
             {
-                if let Some((staged_file, _)) = read_secret_file(&self.parent, leaf(&self.staging))?
+                if let Some((staged_file, _)) =
+                    read_secret_file(&self.parent, self.staging_name.as_os_str())?
                 {
                     let pub_meta = published_file.metadata().map_err(unavailable)?;
                     let stg_meta = staged_file.metadata().map_err(unavailable)?;
@@ -160,8 +167,12 @@ mod platform {
                     {
                         return Err(KeyHostError::InvalidKey);
                     }
-                    unlinkat(&self.parent, leaf(&self.staging), AtFlags::empty())
-                        .map_err(|_| KeyHostError::OutcomeUnknown)?;
+                    unlinkat(
+                        &self.parent,
+                        self.staging_name.as_os_str(),
+                        AtFlags::empty(),
+                    )
+                    .map_err(|_| KeyHostError::OutcomeUnknown)?;
                     self.parent
                         .sync_all()
                         .map_err(|_| KeyHostError::OutcomeUnknown)?;
@@ -170,7 +181,8 @@ mod platform {
                 return Ok(ProtectedStoreKey::explicit_key_file(store, key));
             }
 
-            if let Some((staged_file, bytes)) = read_secret_file(&self.parent, leaf(&self.staging))?
+            if let Some((staged_file, bytes)) =
+                read_secret_file(&self.parent, self.staging_name.as_os_str())?
             {
                 let expected = secret::decode(store, &bytes)?;
                 let published_bytes = self.publish_staged(&staged_file)?;
@@ -191,7 +203,7 @@ mod platform {
             let mut staged = File::from(
                 openat(
                     &self.parent,
-                    leaf(&self.staging),
+                    self.staging_name.as_os_str(),
                     OFlags::CREATE
                         | OFlags::EXCL
                         | OFlags::RDWR
@@ -207,7 +219,7 @@ mod platform {
                     }
                 })?,
             );
-            check_file(&self.parent, &staged, leaf(&self.staging))?;
+            check_file(&self.parent, &staged, self.staging_name.as_os_str())?;
             staged
                 .write_all(&payload)
                 .map_err(|_| KeyHostError::OutcomeUnknown)?;
@@ -225,7 +237,8 @@ mod platform {
             _interaction: KeyHostInteraction,
         ) -> Result<ProtectedStoreKey, KeyHostError> {
             self.check_namespace()?;
-            let Some((_file, bytes)) = read_secret_file(&self.parent, leaf(&self.path))? else {
+            let Some((_file, bytes)) = read_secret_file(&self.parent, self.path_name.as_os_str())?
+            else {
                 return Err(KeyHostError::UnknownKey);
             };
             let key = secret::decode(store, &bytes)?;
@@ -260,7 +273,8 @@ mod platform {
         if meta.len() > MAX_PAYLOAD_LEN || !(1..=2).contains(&meta.nlink()) {
             return Err(KeyHostError::InvalidKey);
         }
-        let mut bytes = Zeroizing::new(vec![0_u8; meta.len() as usize]);
+        let payload_len = usize::try_from(meta.len()).map_err(|_| KeyHostError::InvalidKey)?;
+        let mut bytes = Zeroizing::new(vec![0_u8; payload_len]);
         file.read_exact(&mut bytes).map_err(unavailable)?;
         if file.read(&mut [0]).map_err(unavailable)? != 0 {
             return Err(KeyHostError::InvalidKey);
@@ -284,10 +298,6 @@ mod platform {
         Ok(())
     }
 
-    fn leaf(path: &Path) -> &OsStr {
-        path.file_name().expect("approved leaf name")
-    }
-
     fn unavailable(_: std::io::Error) -> KeyHostError {
         KeyHostError::Unavailable
     }
@@ -306,7 +316,7 @@ mod platform {
         impl EntropySource for DeterministicEntropy {
             fn fill_256_bits(&mut self, dest: &mut [u8; 32]) -> Result<(), EntropyUnavailable> {
                 for (idx, byte) in dest.iter_mut().enumerate() {
-                    *byte = self.0.wrapping_add(idx as u8);
+                    *byte = self.0.wrapping_add(u8::try_from(idx).unwrap());
                 }
                 self.0 = self.0.wrapping_add(1);
                 Ok(())
@@ -349,7 +359,7 @@ mod platform {
                 .provision(store, KeyHostInteraction::UserInitiated, &mut entropy)
                 .unwrap();
             assert_eq!(first.store_id(), store);
-            let (_file, raw_first) = read_secret_file(&host.parent, leaf(&host.path))
+            let (_file, raw_first) = read_secret_file(&host.parent, host.path_name.as_os_str())
                 .unwrap()
                 .unwrap();
             let decoded_first = secret::decode(store, &raw_first).unwrap();
@@ -381,13 +391,14 @@ mod platform {
                 .unseal(store, KeyHostInteraction::NonInteractive)
                 .unwrap();
             assert_eq!(unsealed2.store_id(), store);
-            let (_file, raw_reopened) = read_secret_file(&reopened.parent, leaf(&reopened.path))
-                .unwrap()
-                .unwrap();
+            let (_file, raw_reopened) =
+                read_secret_file(&reopened.parent, reopened.path_name.as_os_str())
+                    .unwrap()
+                    .unwrap();
             let decoded_reopened = secret::decode(store, &raw_reopened).unwrap();
             assert!(secret::same(&decoded_first, &decoded_reopened));
 
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
         }
 
         #[test]
@@ -417,7 +428,7 @@ mod platform {
                 Some(KeyHostError::UnsupportedProtection)
             );
 
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
         }
 
         #[test]
@@ -440,7 +451,7 @@ mod platform {
                 Some(KeyHostError::UnknownKey)
             );
 
-            let _ = std::fs::remove_dir_all(&dir);
+            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
         }
     }
 }
@@ -565,7 +576,7 @@ mod platform {
                 })?;
             if staged.write_all(&payload).is_err() || staged.sync_all().is_err() {
                 drop(staged);
-                let _ = std::fs::remove_file(&self.staging);
+                if let Err(_err) = std::fs::remove_file(&self.staging) {}
                 return Err(KeyHostError::OutcomeUnknown);
             }
             drop(staged);
@@ -605,7 +616,7 @@ mod platform {
     ) -> Result<(), KeyHostError> {
         let publish_res = match std::fs::hard_link(staging, path) {
             Ok(()) => {
-                let _ = std::fs::remove_file(staging);
+                if let Err(_err) = std::fs::remove_file(staging) {}
                 Ok(())
             }
             Err(err)
@@ -625,7 +636,7 @@ mod platform {
                 if !secret::same(expected, &restored) {
                     return Err(KeyHostError::InvalidKey);
                 }
-                let _ = std::fs::remove_file(staging);
+                if let Err(_err) = std::fs::remove_file(staging) {}
                 Ok(())
             }
             Err(_) => Err(KeyHostError::OutcomeUnknown),
@@ -666,7 +677,7 @@ mod platform {
                 "destination key file already exists",
             ));
         }
-        Err(std::io::Error::from_raw_os_error(code as i32))
+        Err(std::io::Error::from_raw_os_error(code.cast_signed()))
     }
 
     #[cfg(not(windows))]
@@ -689,8 +700,9 @@ mod platform {
         if meta.len() > MAX_PAYLOAD_LEN {
             return Err(KeyHostError::InvalidKey);
         }
+        let len = usize::try_from(meta.len()).map_err(|_| KeyHostError::InvalidKey)?;
         let mut file = File::open(path).map_err(|_| KeyHostError::Unavailable)?;
-        let mut bytes = Zeroizing::new(vec![0_u8; meta.len() as usize]);
+        let mut bytes = Zeroizing::new(vec![0_u8; len]);
         file.read_exact(&mut bytes)
             .map_err(|_| KeyHostError::Unavailable)?;
         Ok(Some(bytes))

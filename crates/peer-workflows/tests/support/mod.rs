@@ -195,7 +195,12 @@ pub fn make_ready(
 ) {
     let kernel = session.kernel().unwrap();
     let evidence = seal_index(kernel, seal.clone());
-    let seed = kernel.authority(DOMAIN).unwrap().current_phase().unwrap() as u8;
+    let seed = kernel
+        .authority(DOMAIN)
+        .unwrap()
+        .current_phase()
+        .unwrap()
+        .to_le_bytes()[0];
     let mut entropy = Entropy(seed);
     let prepared = kernel
         .prepare_key_distribution(

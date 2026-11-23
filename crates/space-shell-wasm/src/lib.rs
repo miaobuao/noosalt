@@ -33,10 +33,22 @@ mod wasm {
     }
 
     fn js_nonnegative_u64(raw: f64) -> u64 {
-        if raw.is_finite() && raw >= 0.0 {
-            u64::try_from(raw as i64).unwrap_or(u64::MAX)
+        if !raw.is_finite() || raw < 1.0 {
+            return 0;
+        }
+        let bits = raw.to_bits();
+        let exp = u32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+        let Some(shift) = exp.checked_sub(1023) else {
+            return 0;
+        };
+        if shift >= 64 {
+            return u64::MAX;
+        }
+        let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+        if shift >= 52 {
+            mantissa << (shift - 52)
         } else {
-            0
+            mantissa >> (52 - shift)
         }
     }
 
@@ -200,7 +212,7 @@ mod wasm {
                 let arr: js_sys::Array = val
                     .dyn_into()
                     .map_err(|_| VfsError::Backend("readdir did not return an array".into()))?;
-                let mut out = Vec::with_capacity(arr.length() as usize);
+                let mut out = Vec::with_capacity(usize::try_from(arr.length()).unwrap_or(0));
                 for item in arr.iter() {
                     let name = js_sys::Reflect::get(&item, &JsValue::from_str("name"))
                         .ok()

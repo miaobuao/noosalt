@@ -349,7 +349,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .pairing
             .get_approver(ceremony)
-            .expect("approved ceremony")
+            .ok_or(IntentError::UnknownPairingCeremony)?
             .status())
     }
 
@@ -382,7 +382,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .pairing
             .get_approver(ceremony)
-            .expect("rejected ceremony")
+            .ok_or(IntentError::UnknownPairingCeremony)?
             .status())
     }
 
@@ -579,7 +579,7 @@ impl<R: Repository> ResourceSession<R> {
         Ok(self
             .pairing
             .enrollee()
-            .expect("enrollee initialized")
+            .ok_or(IntentError::UnknownPairingCeremony)?
             .status())
     }
 
@@ -702,7 +702,11 @@ impl<R: Repository> ResourceSession<R> {
             self.pairing.apply(&event, &self.kernel)?;
             self.persist_event(SessionEvent::Pairing(event), Vec::new(), entropy)?;
         }
-        Ok(self.pairing.enrollee().expect("enrollee state").status())
+        Ok(self
+            .pairing
+            .enrollee()
+            .ok_or(IntentError::UnknownPairingCeremony)?
+            .status())
     }
 
     pub fn apply_enrollee_pairing_poll(

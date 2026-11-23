@@ -56,12 +56,13 @@ impl RecoveryUserControlDiscovery {
 /// ```
 #[must_use = "supply discovered domain-participant heads or drop this discovery handle"]
 pub struct DomainUserControlDiscovery {
+    domain: AccessDomainId,
     intake: ReplicaUserControlIntake,
 }
 
 impl DomainUserControlDiscovery {
     pub fn domain(&self) -> AccessDomainId {
-        self.intake.domain().expect("domain participant discovery")
+        self.domain
     }
 
     pub fn user(&self) -> UserId {
@@ -222,7 +223,7 @@ impl<R: Repository> ResourceSession<R> {
         {
             return Err(IntentError::UserSetupConflict);
         }
-        Ok(DomainUserControlDiscovery { intake })
+        Ok(DomainUserControlDiscovery { domain, intake })
     }
 
     pub fn check_domain_user_control_discovery(

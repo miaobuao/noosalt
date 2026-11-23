@@ -223,7 +223,10 @@ impl ManifestConcat {
         let (mut height, mut length) = if let Some(reading) = &self.reading {
             self.check_reading(reading)?
         } else {
-            self.check_output(self.output.as_ref().unwrap())?
+            let Some(output) = self.output.as_ref() else {
+                return Err(invalid);
+            };
+            self.check_output(output)?
         };
         let direction = self.frames.first().map(|frame| frame.prefix);
         for (index, frame) in self.frames.iter().enumerate().rev() {
@@ -370,7 +373,7 @@ impl ManifestConcat {
             }
             length = length.checked_add(span).ok_or(invalid)?;
         }
-        Ok((height.unwrap(), length))
+        Ok((height.ok_or(invalid)?, length))
     }
 }
 

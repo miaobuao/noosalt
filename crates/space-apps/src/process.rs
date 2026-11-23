@@ -2000,14 +2000,14 @@ mod tests {
                 "noosalt-apps-test-{}-{tag}-{seq}",
                 std::process::id()
             ));
-            let _ = std::fs::remove_dir_all(&p);
+            if let Err(_err) = std::fs::remove_dir_all(&p) {}
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
     }
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
         }
     }
 

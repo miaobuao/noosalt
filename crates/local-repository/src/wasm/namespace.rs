@@ -141,9 +141,9 @@ impl Drop for TransactionWaitGuard {
             control.cancelled = true;
             control.transaction.clone()
         };
-        if let Some(transaction) = transaction {
-            let _ = transaction.abort();
-        }
+        if let Some(transaction) = transaction
+            && let Err(_err) = transaction.abort()
+        {}
         if let Ok(mut guard) = self.state.lock()
             && guard.failure_generation == self.generation
         {
@@ -335,7 +335,7 @@ pub(super) async fn flush_scheduled_background(
             return;
         }
     }
-    let _ = flush_namespace(&namespace).await;
+    if let Err(_err) = flush_namespace(&namespace).await {}
 }
 
 /// Inspect the hydrated, quiescent view owned by this exact lease. Only a
@@ -518,9 +518,9 @@ async fn read_registry_bytes(db: &IdbDatabase) -> Result<Option<Vec<u8>>, Reposi
         }
     }
     .await;
-    if read_res.is_err() {
-        let _ = transaction.tx.abort();
-    }
+    if read_res.is_err()
+        && let Err(_err) = transaction.tx.abort()
+    {}
     let end = terminal.await;
     transaction.finished = true;
     let out = read_res?;
@@ -602,11 +602,23 @@ where
 }
 
 pub fn now_epoch_ms() -> u64 {
-    let now = js_sys::Date::now();
-    if now.is_finite() && now >= 0.0 {
-        u64::try_from(now as i64).unwrap_or(u64::MAX)
+    let raw = js_sys::Date::now();
+    if !raw.is_finite() || raw < 1.0 {
+        return 0;
+    }
+    let bits = raw.to_bits();
+    let exp = u32::try_from((bits >> 52) & 0x7ff).unwrap_or(0);
+    let Some(shift) = exp.checked_sub(1023) else {
+        return 0;
+    };
+    if shift >= 64 {
+        return u64::MAX;
+    }
+    let mantissa = (bits & ((1_u64 << 52) - 1)) | (1_u64 << 52);
+    if shift >= 52 {
+        mantissa << (shift - 52)
     } else {
-        0
+        mantissa >> (52 - shift)
     }
 }
 

@@ -554,33 +554,19 @@ impl WireValue for SessionEvent {
             )?)),
             26 => {
                 decoder.array(2)?;
-                let obj_len = decoder.array_len()?;
-                let mut objects = Vec::with_capacity(obj_len.min(1024) as usize);
-                for _ in 0..obj_len {
-                    objects.push(ObjectDescriptor::decode(decoder)?);
-                }
-                let adm_len = decoder.array_len()?;
-                let mut admitted = Vec::with_capacity(adm_len.min(64) as usize);
-                for _ in 0..adm_len {
-                    admitted.push(Arc::new(SignedResourceFact::decode(decoder)?));
-                }
+                let objects = decoder.decode_vec(ObjectDescriptor::decode)?;
+                let admitted = decoder
+                    .decode_vec(|decoder| Ok(Arc::new(SignedResourceFact::decode(decoder)?)))?;
                 if objects.is_empty() && admitted.is_empty() {
                     return Err(DecodeError::InvalidValue);
                 }
                 Ok(Self::CommitBundle { objects, admitted })
             }
             27 => {
-                let len = decoder.array_len()?;
-                if len == 0 || len > decoder.remaining_len() as u64 {
-                    return Err(if len == 0 {
-                        DecodeError::InvalidValue
-                    } else {
-                        DecodeError::Truncated
-                    });
-                }
-                let mut facts = Vec::with_capacity(len.min(128) as usize);
-                for _ in 0..len {
-                    facts.push(Arc::new(SignedResourceFact::decode(decoder)?));
+                let facts = decoder
+                    .decode_vec(|decoder| Ok(Arc::new(SignedResourceFact::decode(decoder)?)))?;
+                if facts.is_empty() {
+                    return Err(DecodeError::InvalidValue);
                 }
                 Ok(Self::RetainReplicaBatch(facts))
             }

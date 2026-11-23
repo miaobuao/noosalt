@@ -89,7 +89,7 @@ impl World {
         self.runtime.block_on(tokio::task::yield_now());
         let ids: [FileFetchId; 2] = std::array::from_fn(|task| {
             let mut bytes = [0xc1; 32];
-            bytes[0] = task as u8;
+            bytes[0] = u8::try_from(task).unwrap();
             bytes[1..9].copy_from_slice(&self.trace.to_le_bytes());
             FileFetchId::from_bytes(bytes)
         });
@@ -108,7 +108,7 @@ impl World {
             } else {
                 assert!((1..=5).contains(&action));
                 assert!((0..if action == 5 { 1 } else { 2 }).contains(&item));
-                let item = item as usize;
+                let item = usize::try_from(item).unwrap();
                 task_value = -1;
                 source_value = -1;
                 result = match action {
@@ -151,12 +151,16 @@ impl World {
                     }
                     5 => match schedule.next(&mut self.receiver).unwrap() {
                         Some(turn) => {
-                            task_value = ids.iter().position(|id| *id == turn.id).unwrap() as i64;
-                            source_value = self
-                                .sources
-                                .iter()
-                                .position(|source| Arc::ptr_eq(source, &turn.connection))
-                                .unwrap() as i64;
+                            task_value =
+                                i64::try_from(ids.iter().position(|id| *id == turn.id).unwrap())
+                                    .unwrap();
+                            source_value = i64::try_from(
+                                self.sources
+                                    .iter()
+                                    .position(|source| Arc::ptr_eq(source, &turn.connection))
+                                    .unwrap(),
+                            )
+                            .unwrap();
                             1
                         }
                         None => 0,
@@ -178,8 +182,9 @@ impl World {
                 [
                     phases[0],
                     phases[1],
-                    self.receiver.pending_file_fetch_count(&handle).unwrap() as i64,
-                    present.len() as i64,
+                    i64::try_from(self.receiver.pending_file_fetch_count(&handle).unwrap())
+                        .unwrap(),
+                    i64::try_from(present.len()).unwrap(),
                     result,
                     task_value,
                     source_value,
@@ -224,7 +229,7 @@ impl World {
         }
         assert_eq!(seen, expected);
         assert_eq!(
-            self.receiver.pending_file_fetch_count(&handle).unwrap() as i64,
+            i64::try_from(self.receiver.pending_file_fetch_count(&handle).unwrap()).unwrap(),
             final_state[2]
         );
         // Perturb each reached state inside one borrowed scan. Source edits

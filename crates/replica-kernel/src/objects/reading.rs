@@ -48,7 +48,7 @@ impl FileRangeFragment {
         let length = end - boundary.offset;
         debug_assert!(length <= boundary.length);
         self.offset = boundary.offset;
-        self.selection = 0..length as usize;
+        self.selection = 0..usize::try_from(length).unwrap_or(self.plaintext.as_bytes().len());
         self
     }
 

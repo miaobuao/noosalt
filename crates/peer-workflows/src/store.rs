@@ -43,10 +43,6 @@ impl<R: Repository> ClosedStore<R> {
         }
     }
 
-    pub fn store_id(&self) -> LocalStoreId {
-        self.store
-    }
-
     pub fn open(self, key: LocalStoreKey) -> EncryptedStore<R> {
         EncryptedStore {
             repository: self.repository,

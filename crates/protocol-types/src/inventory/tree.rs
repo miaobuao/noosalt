@@ -52,7 +52,8 @@ impl Hashing for InventoryHashing {
         right: ReplicaInventoryId,
     ) -> ReplicaInventoryId {
         let mut hash = self.branch.clone();
-        hash.update(&(depth as u16).to_be_bytes());
+        let depth_u16 = u16::try_from(depth).unwrap_or(u16::MAX);
+        hash.update(&depth_u16.to_be_bytes());
         hash.update(left.as_bytes());
         hash.update(right.as_bytes());
         ReplicaInventoryId::from_bytes(*hash.finalize().as_bytes())
@@ -93,7 +94,7 @@ impl Tree {
             } => InventoryNode::Branch {
                 split: InventoryPrefix::for_fact(
                     FactId::from_object_id(ObjectId::from_bytes(key)),
-                    depth as u16,
+                    u16::try_from(depth).unwrap_or(u16::MAX),
                 )
                 .unwrap_or_else(|_| unreachable!("branch depth < 256 is a valid prefix depth")),
                 left,

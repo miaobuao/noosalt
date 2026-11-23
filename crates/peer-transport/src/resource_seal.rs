@@ -201,7 +201,9 @@ impl ResourceSealReply<'_> {
         match result {
             Poll::Pending => Poll::Pending,
             Poll::Ready(result) => {
-                let mut state = self.state.take().unwrap();
+                let Some(mut state) = self.state.take() else {
+                    return Poll::Ready(Err(TransportError::Finished));
+                };
                 Poll::Ready(result.and_then(|()| state.channel.streams.finish()))
             }
         }

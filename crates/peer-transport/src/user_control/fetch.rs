@@ -95,7 +95,11 @@ impl<'c> UserControlFetch<'c> {
         let device = owner.session();
         let connection = owner.observation();
         if let FetchPhase::Response { request, response } = &self.phase {
-            match (self.work.as_mut().unwrap(), request, response) {
+            match (
+                self.work.as_mut().ok_or(TransportError::Finished)?,
+                request,
+                response,
+            ) {
                 (
                     Work::DiscoverHead,
                     ReplicaUserControlRequest::Head,
@@ -145,7 +149,7 @@ impl<'c> UserControlFetch<'c> {
         if !matches!(self.phase, FetchPhase::Unavailable) {
             self.phase = FetchPhase::Local;
         }
-        match self.work.as_mut().unwrap() {
+        match self.work.as_mut().ok_or(TransportError::Finished)? {
             Work::DiscoverHead => {
                 let request = ReplicaUserControlRequest::Head;
                 self.phase = FetchPhase::Network(request);

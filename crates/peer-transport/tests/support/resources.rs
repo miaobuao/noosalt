@@ -156,7 +156,7 @@ pub fn setup<R: Repository, const N: usize>(
                     role: Some(Role::Viewer),
                 },
                 vec![],
-                0x60_u8.wrapping_add(2 * index as u8),
+                0x60_u8.wrapping_add(2 * u8::try_from(index).unwrap()),
             );
         }
     }
@@ -370,7 +370,7 @@ pub async fn authenticate_peers(
                 &actors[i].caller(kernels[i]),
                 PROFILE,
                 actors[1 - i].subject,
-                &mut Entropy(0x90 + i as u8),
+                &mut Entropy(0x90 + u8::try_from(i).unwrap()),
             )
             .unwrap()
     };

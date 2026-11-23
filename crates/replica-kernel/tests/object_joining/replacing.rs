@@ -295,11 +295,11 @@ fn aligned_range_replacement_insertion_and_deletion_preserve_binary_prefixes_and
                     Arc::clone(replacement),
                     false,
                 );
-                let expected: Vec<_> = bytes[..start as usize]
+                let expected: Vec<_> = bytes[..usize::try_from(start).unwrap()]
                     .iter()
                     .copied()
                     .chain(arena.bytes(replacement, 0..replacement.content_length()))
-                    .chain(bytes[end as usize..].iter().copied())
+                    .chain(bytes[usize::try_from(end).unwrap()..].iter().copied())
                     .collect();
                 assert_eq!(arena.bytes(&root, 0..root.content_length()), expected);
                 arena.validate(&root);

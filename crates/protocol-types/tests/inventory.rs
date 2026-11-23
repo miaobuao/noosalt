@@ -57,13 +57,10 @@ fn hash(label: &[u8], parts: &[&[u8]]) -> ReplicaInventoryId {
 }
 
 fn branch(depth: usize, left: ReplicaInventoryId, right: ReplicaInventoryId) -> ReplicaInventoryId {
+    let depth = u16::try_from(depth).unwrap();
     hash(
         b"resource-replica-inventory-branch-v1",
-        &[
-            &(depth as u16).to_be_bytes(),
-            left.as_bytes(),
-            right.as_bytes(),
-        ],
+        &[&depth.to_be_bytes(), left.as_bytes(), right.as_bytes()],
     )
 }
 

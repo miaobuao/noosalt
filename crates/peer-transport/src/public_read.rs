@@ -72,11 +72,13 @@ impl PublicReadClient {
         let bytes = self
             .transport
             .while_current(std::future::pending(), async {
-                if self.streams.is_none() {
-                    let (send, recv) = self.transport.open_bi().await?;
-                    self.streams = Some(StreamPair::new(send, recv));
-                }
-                let streams = self.streams.as_mut().expect("stream initialized");
+                let streams = match self.streams.as_mut() {
+                    Some(streams) => streams,
+                    None => {
+                        let (send, recv) = self.transport.open_bi().await?;
+                        self.streams.insert(StreamPair::new(send, recv))
+                    }
+                };
                 write_frame(&mut streams.send, &frame).await?;
                 read_frame(&mut streams.recv, max_response)
                     .await?
@@ -87,9 +89,9 @@ impl PublicReadClient {
     }
 
     pub fn finish(mut self) -> Result<(), TransportError> {
-        if let Some(mut streams) = self.streams.take() {
-            let _ = streams.finish();
-        }
+        if let Some(mut streams) = self.streams.take()
+            && let Err(_err) = streams.finish()
+        {}
         self.transport.close();
         Ok(())
     }
@@ -100,18 +102,20 @@ impl PublicReadIncoming {
         let next = self
             .transport
             .while_current(std::future::pending(), async {
-                if self.streams.is_none() {
-                    let (send, recv) = self.transport.accept_bi().await?;
-                    self.streams = Some(StreamPair::new(send, recv));
-                }
-                let streams = self.streams.as_mut().expect("stream initialized");
+                let streams = match self.streams.as_mut() {
+                    Some(streams) => streams,
+                    None => {
+                        let (send, recv) = self.transport.accept_bi().await?;
+                        self.streams.insert(StreamPair::new(send, recv))
+                    }
+                };
                 read_frame(&mut streams.recv, PublicReadRequest::MAX_ENCODED_LEN).await
             })
             .await?;
         let Some(bytes) = next else {
-            if let Some(mut streams) = self.streams.take() {
-                let _ = streams.finish();
-            }
+            if let Some(mut streams) = self.streams.take()
+                && let Err(_err) = streams.finish()
+            {}
             return Ok(None);
         };
         Ok(Some(PublicReadRequest::from_canonical_bytes(&bytes)?))
@@ -128,9 +132,9 @@ impl PublicReadIncoming {
     }
 
     pub fn close(mut self) {
-        if let Some(mut streams) = self.streams.take() {
-            let _ = streams.finish();
-        }
+        if let Some(mut streams) = self.streams.take()
+            && let Err(_err) = streams.finish()
+        {}
         self.transport.close();
     }
 }

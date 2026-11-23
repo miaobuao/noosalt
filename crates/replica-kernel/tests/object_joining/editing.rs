@@ -91,7 +91,8 @@ pub(super) fn import(
         .iter()
         .map(|boundary| {
             arena.chunk(
-                &data[boundary.offset as usize..(boundary.offset + boundary.length) as usize],
+                &data[usize::try_from(boundary.offset).unwrap()
+                    ..usize::try_from(boundary.offset + boundary.length).unwrap()],
             )
         })
         .collect();
@@ -230,7 +231,7 @@ fn arbitrary_binary_edits_include_empty_input_full_deletion_and_original_eof() {
     ] {
         let mut expected = original.to_vec();
         expected.splice(
-            range.start as usize..range.end as usize,
+            usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap(),
             input.iter().copied(),
         );
         let (root, result, emitted, _) =
@@ -254,7 +255,7 @@ fn resynchronized_edits_match_full_reimport_without_reading_deleted_interiors_or
             state ^= state << 13;
             state ^= state >> 17;
             state ^= state << 5;
-            state as u8
+            state.to_le_bytes()[0]
         })
         .collect();
     let mut arena = Arena::new();
@@ -269,7 +270,7 @@ fn resynchronized_edits_match_full_reimport_without_reading_deleted_interiors_or
     ] {
         let mut expected = original.clone();
         expected.splice(
-            range.start as usize..range.end as usize,
+            usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap(),
             input.iter().copied(),
         );
         let absent = if range.start == 17 {
@@ -405,7 +406,7 @@ fn failed_authentication_overflow_and_publication_preparation_preserve_the_pendi
     }
     let empty = arena.leaf(0, 0);
     let mut edit = FileEditChunker::new(Arc::clone(&empty), &arena.index, 0..0).unwrap();
-    let input = vec![0xff; MAX_CHUNK_BYTES as usize];
+    let input = vec![0xff; usize::try_from(MAX_CHUNK_BYTES).unwrap()];
     assert_eq!(edit.push(&input), Ok(input.len()));
     let boundary = edit.boundary().unwrap();
     let fingerprint = blake3::hash(edit.pending_bytes().unwrap());

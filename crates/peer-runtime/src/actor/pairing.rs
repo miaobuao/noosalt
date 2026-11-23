@@ -36,7 +36,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         &self,
         mut key_host: K,
         interaction: KeyHostInteraction,
-    ) -> Result<(K, EnrolleePairingStatus), (K, RuntimeError)> {
+    ) -> Result<(K, EnrolleePairingStatus), (Option<K>, RuntimeError)> {
         let attempt = match self.inner.with_state(|state| {
             Ok(state
                 .host_mut()?
@@ -44,27 +44,42 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 .begin_enrollee_pairing_unlock()?)
         }) {
             Ok(attempt) => attempt,
-            Err(err) => return Err((key_host, err)),
+            Err(err) => return Err((Some(key_host), err)),
         };
 
         let store_id = attempt.store_id();
-        let (key_host, unseal_res) = run_keyhost_blocking(move || {
+        let (key_host, unseal_res) = match run_keyhost_blocking(move || {
             let res = key_host.unseal(store_id, interaction);
             (key_host, res)
         })
-        .await;
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                if let Err(_err) = self.inner.with_state(|state| {
+                    if let Err(_err) = state
+                        .host_mut()?
+                        .host_mut()
+                        .cancel_enrollee_pairing_unlock(&attempt)
+                    {}
+                    Ok(())
+                }) {}
+                return Err((None, err));
+            }
+        };
 
         let key = match unseal_res {
             Ok(key) => key,
             Err(err) => {
-                let _ = self.inner.with_state(|state| {
-                    let _ = state
+                if let Err(_err) = self.inner.with_state(|state| {
+                    if let Err(_err) = state
                         .host_mut()?
                         .host_mut()
-                        .cancel_enrollee_pairing_unlock(&attempt);
+                        .cancel_enrollee_pairing_unlock(&attempt)
+                    {}
                     Ok(())
-                });
-                return Err((key_host, err.into()));
+                }) {}
+                return Err((Some(key_host), err.into()));
             }
         };
 
@@ -104,7 +119,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         self.inner.work_notify.notify_one();
         match res {
             Ok(status) => Ok((key_host, status)),
-            Err(err) => Err((key_host, err)),
+            Err(err) => Err((Some(key_host), err)),
         }
     }
 
@@ -210,7 +225,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
             drop(conn);
-            let _ = watch.await;
+            if let Err(_err) = watch.await {}
         }
         self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
@@ -285,7 +300,7 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             Ok::<_, RuntimeError>(())
         })?;
 
-        let _ = sync::poll_enrollee_once(&self.inner, approver_ep).await;
+        if let Err(_err) = sync::poll_enrollee_once(&self.inner, approver_ep).await {}
         self.inner.work_notify.notify_one();
         self.inner.with_state(|state| {
             state
@@ -910,17 +925,18 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 })
                 .await??;
 
-            let _ = self
+            if let Err(_err) = self
                 .inner
                 .committed_transport(None, prover_conn.publish_user_recovery(&user_recovery))
-                .await;
+                .await
+            {}
             prover_conn.close();
             drop(prover_conn);
             Ok::<_, RuntimeError>((store, subject))
         }
         .await;
 
-        let _ = watch_task.await;
+        if let Err(_err) = watch_task.await {}
         if recovery_res.is_ok() {
             self.inner.reconcile_gossip_topics();
             self.inner.notify_user_gossip();

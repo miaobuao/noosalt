@@ -136,7 +136,7 @@ impl<'a> Replay<'a> {
             self.receiver.objects.inner.inner.publications.get(),
             self.receiver.session.retention().unwrap().generation(),
         );
-        self.value = consumer as i64;
+        self.value = i64::try_from(consumer).unwrap();
         match action {
             1 => {
                 let connection = if consumer == 0 {

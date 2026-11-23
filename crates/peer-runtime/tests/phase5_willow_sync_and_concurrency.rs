@@ -37,7 +37,7 @@ impl ScratchDir {
         let seq = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("noosalt-rt-p5-{}-{tag}-{seq}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
+        if let Err(_err) = std::fs::remove_dir_all(&path) {}
         std::fs::create_dir_all(&path).unwrap();
         Self { path }
     }
@@ -45,7 +45,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        if let Err(_err) = std::fs::remove_dir_all(&self.path) {}
     }
 }
 
@@ -493,7 +493,7 @@ async fn concurrent_leased_reads_and_off_lock_sealing_work_in_parallel() {
         resource: ResourceId::from_bytes(rand_32(&mut entropy)),
     };
     let big_payload: Vec<u8> = (0_usize..(2 * 1024 * 1024))
-        .map(|i| ((i * 31) & 0xff) as u8)
+        .map(|i| i.wrapping_mul(31).to_le_bytes()[0])
         .collect();
     let (v1, _, _) = node
         .create_mounted_file(

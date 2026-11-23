@@ -183,7 +183,7 @@ impl Replay {
         assert_eq!((kind, extra), (0, 0));
         let slot = usize::try_from(slot).unwrap();
         assert!(slot < if [2, 3, 8].contains(&action) { 3 } else { 1 });
-        self.value = slot as i64;
+        self.value = i64::try_from(slot).unwrap();
         match action {
             1 => {
                 assert!(!self.used && self.owned[2].is_none());
@@ -208,7 +208,7 @@ impl Replay {
                 Err(error) => panic!("unexpected release failure: {error:?}"),
             },
             4 => {
-                self.value = self.retention.reap_dropped_leases().unwrap() as i64;
+                self.value = i64::try_from(self.retention.reap_dropped_leases().unwrap()).unwrap();
                 self.result = 1;
             }
             5 => {
@@ -264,7 +264,7 @@ fn replays_tlc_retention_lease_graph() {
         let mut replay = Replay::new(fixtures, scenario);
         for (index, step) in trace.iter().enumerate() {
             if index == 0 {
-                assert_eq!(step.event, [0, scenario as i64, 0, 0]);
+                assert_eq!(step.event, [0, i64::try_from(scenario).unwrap(), 0, 0]);
             } else {
                 replay.apply(fixtures, step.event);
             }
@@ -280,7 +280,7 @@ fn replays_tlc_retention_lease_graph() {
         // changing any prefix before its next model action.
         let expected = trace.last().unwrap().observation[10];
         assert_eq!(
-            replay.retention.reap_dropped_leases().unwrap() as i64,
+            i64::try_from(replay.retention.reap_dropped_leases().unwrap()).unwrap(),
             expected,
             "cleanup probe mismatch at trace line {}",
             trace.last().unwrap().line

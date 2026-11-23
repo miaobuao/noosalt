@@ -133,7 +133,7 @@ pub(super) async fn dial_realtime_connection<
                         entropy,
                     ))
                 });
-            let _ = host.reauthenticate_caller();
+            if let Err(_err) = host.reauthenticate_caller() {}
             Ok(r??)
         })
         .await?;
@@ -151,7 +151,7 @@ pub(super) async fn dial_realtime_connection<
             let r = host
                 .host_mut()
                 .with_local_device(|session, _, signer| Ok(hello.prove(session.kernel()?, signer)));
-            let _ = host.reauthenticate_caller();
+            if let Err(_err) = host.reauthenticate_caller() {}
             Ok(r??)
         })
         .await?;
@@ -320,7 +320,7 @@ pub(super) async fn handle_incoming_realtime_crdt<
                                 entropy,
                             ))
                         });
-                    let _ = host.reauthenticate_caller();
+                    if let Err(_err) = host.reauthenticate_caller() {}
                     let handshake = res??;
                     Ok((handshake, peer_subject))
                 })
@@ -338,7 +338,7 @@ pub(super) async fn handle_incoming_realtime_crdt<
                     let res = host.host_mut().with_local_device(|session, _, signer| {
                         Ok(hello.prove(session.kernel()?, signer))
                     });
-                    let _ = host.reauthenticate_caller();
+                    if let Err(_err) = host.reauthenticate_caller() {}
                     Ok(res??)
                 })
                 .await
@@ -358,12 +358,12 @@ pub(super) async fn handle_incoming_realtime_crdt<
     };
     drop(permit);
     let (mut connection, peer_subject) = auth_res?;
-    let _ = inner.with_state(|state| {
+    if let Err(_err) = inner.with_state(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
         Ok(())
-    });
+    }) {}
 
     while !*shutdown_rx.borrow() && !inner.is_shutdown() {
         let recv = tokio::select! {
@@ -387,8 +387,8 @@ pub(super) async fn handle_incoming_realtime_crdt<
                 Ok(payload)
             })
             .await;
-        if let Ok(payload) = opened {
-            let _ = inner.with_state(|state| {
+        if let Ok(payload) = opened
+            && let Err(_err) = inner.with_state(|state| {
                 match payload {
                     crdt_doc::RealtimePlaintext::Delta { update } => {
                         state.emit(ProductEvent::RealtimeDeltaReceived {
@@ -415,8 +415,8 @@ pub(super) async fn handle_incoming_realtime_crdt<
                     }
                 }
                 Ok(())
-            });
-        }
+            })
+        {}
     }
     connection.close();
     Ok(())

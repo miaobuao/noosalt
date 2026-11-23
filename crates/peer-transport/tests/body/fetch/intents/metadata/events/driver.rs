@@ -7,7 +7,7 @@ impl World {
         self.runtime.block_on(tokio::task::yield_now());
         let ids: [FileFetchId; 2] = std::array::from_fn(|task| {
             let mut bytes = [0xc3; 32];
-            bytes[0] = task as u8;
+            bytes[0] = u8::try_from(task).unwrap();
             bytes[1..9].copy_from_slice(&self.trace.to_le_bytes());
             FileFetchId::from_bytes(bytes)
         });
@@ -34,7 +34,7 @@ impl World {
             } else {
                 assert!((1..=8).contains(&action));
                 assert!((0..if [1, 2, 6].contains(&action) { 2 } else { 1 }).contains(&item));
-                let item = item as usize;
+                let item = usize::try_from(item).unwrap();
                 task = -1;
                 result = match action {
                     1 => {
@@ -80,7 +80,10 @@ impl World {
                         match action {
                             Poll::Pending => 0,
                             Poll::Ready(FileFetchAction::Ready(ready)) => {
-                                task = ids.iter().position(|id| *id == ready.id).unwrap() as i64;
+                                task = i64::try_from(
+                                    ids.iter().position(|id| *id == ready.id).unwrap(),
+                                )
+                                .unwrap();
                                 assert!(std::ptr::eq(ready.connection(), &*self.source));
                                 // Preserve admission and cycle the actual local
                                 // FIFO without opening any network stream.
@@ -109,7 +112,7 @@ impl World {
                             }
                         }
                     }
-                    6 => driver.waits_mut().cancel(ids[item]) as i64,
+                    6 => i64::try_from(driver.waits_mut().cancel(ids[item])).unwrap(),
                     7 => {
                         driver.rescan();
                         1
@@ -140,10 +143,11 @@ impl World {
                     phases[0],
                     phases[1],
                     i64::from(present),
-                    driver.waits_mut().len() as i64,
+                    i64::try_from(driver.waits_mut().len()).unwrap(),
                     result,
                     task,
-                    self.receiver.pending_file_fetch_count(&handle).unwrap() as i64,
+                    i64::try_from(self.receiver.pending_file_fetch_count(&handle).unwrap())
+                        .unwrap(),
                     0
                 ],
                 step.observation,

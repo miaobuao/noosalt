@@ -276,7 +276,7 @@ impl ManifestSplit {
             }
             (reading.offset, descriptor.content_length() - reading.offset)
         } else {
-            let parts = self.parts.as_ref().unwrap();
+            let parts = self.parts.as_ref().ok_or(invalid)?;
             if !matches!(parts.left, Part::Ready(_)) && matches!(parts.right, Part::Joining(_)) {
                 return Err(invalid);
             }

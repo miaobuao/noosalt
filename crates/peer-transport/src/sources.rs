@@ -58,8 +58,9 @@ impl DeviceSourceQueue {
         if let Err(error) =
             kernel.check_device_session(connection.session(), connection.observation())
         {
-            let connection = self.connections.pop_front().unwrap();
-            self.peers.remove(&connection.peer_endpoint());
+            if let Some(connection) = self.connections.pop_front() {
+                self.peers.remove(&connection.peer_endpoint());
+            }
             return Err(error.into());
         }
         let connection = Arc::clone(connection);

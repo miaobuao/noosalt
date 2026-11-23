@@ -147,7 +147,7 @@ async fn claim_single_invitation_endpoint<
 
     match claim_res {
         Ok(status) => {
-            let _ = watch_task.await;
+            if let Err(_err) = watch_task.await {}
             if status.phase != ClaimerInvitationPhase::Rejected {
                 inner.reconcile_gossip_topics();
             }
@@ -222,7 +222,7 @@ async fn close_enrollee_slot(
     if let Some((_, mut conn, watch)) = slot.take() {
         conn.close();
         drop(conn);
-        let _ = watch.await;
+        if let Err(_err) = watch.await {}
     }
 }
 
@@ -293,7 +293,7 @@ pub(crate) async fn poll_enrollee_once<
             Ok(conn) => *slot = Some((approver_ep, conn, watch_task)),
             Err(err) => {
                 watch_task.abort();
-                let _ = watch_task.await;
+                if let Err(_err) = watch_task.await {}
                 return Err(err);
             }
         }
@@ -305,10 +305,10 @@ pub(crate) async fn poll_enrollee_once<
         .map_err(|_| RuntimeError::LockPoisoned)?
         .max_frame_bytes;
 
-    let poll_resp = match inner
-        .committed_transport(None, slot.as_ref().unwrap().1.poll(max_frame))
-        .await
-    {
+    let Some((_, conn, _)) = slot.as_ref() else {
+        return Err(RuntimeError::Transport(TransportError::Finished));
+    };
+    let poll_resp = match inner.committed_transport(None, conn.poll(max_frame)).await {
         Ok(resp) => resp,
         Err(err) => {
             close_enrollee_slot(&mut slot).await;

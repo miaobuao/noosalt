@@ -110,10 +110,13 @@ impl<'a> Replay<'a> {
 
     fn index(&self, fixtures: &Fixtures, id: ObjectId) -> i64 {
         let body = self.body(fixtures);
-        std::iter::once(&body.root)
-            .chain(&body.chunks)
-            .position(|object| object.id() == id)
-            .expect("unexpected body replay object") as i64
+        i64::try_from(
+            std::iter::once(&body.root)
+                .chain(&body.chunks)
+                .position(|object| object.id() == id)
+                .expect("unexpected body replay object"),
+        )
+        .unwrap()
     }
 
     fn record_error(&mut self, error: IntentError) {
@@ -212,11 +215,11 @@ impl<'a> Replay<'a> {
                 match self.receiver.supply(&mut self.round, expected, supplied) {
                     Ok(ReplicaBodyInput::WaitingPublication) => {
                         self.result = 3;
-                        self.pending = object as i64;
+                        self.pending = i64::try_from(object).unwrap();
                     }
                     Ok(ReplicaBodyInput::Retained) => {
                         self.result = 2;
-                        self.value = object as i64;
+                        self.value = i64::try_from(object).unwrap();
                         self.acknowledged |= 1 << object;
                     }
                     Err(error) => self.record_error(error),
@@ -483,7 +486,7 @@ impl<'a> Replay<'a> {
             self.pending,
             self.result,
             self.value,
-            self.receiver.audit.commits.get() as i64,
+            i64::try_from(self.receiver.audit.commits.get()).unwrap(),
             request,
         ]
     }

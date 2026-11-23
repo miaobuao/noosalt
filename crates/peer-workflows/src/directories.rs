@@ -903,7 +903,7 @@ impl DirectoryIntentService {
         let tip_profile = kernel.read_fact(&handle, first_tip)?.body().profile;
         match intent {
             DirectoryWriteIntent::RenameSpace { name, observed, .. } => {
-                let view = view.as_ref().unwrap();
+                let view = view.as_ref().ok_or(RuleError::InvalidDirectoryMetadata)?;
                 let header = view.space().ok_or(RuleError::InvalidDirectoryMetadata)?;
                 let observed = match observed {
                     Some(observed) => observed.clone(),
@@ -975,7 +975,7 @@ impl DirectoryIntentService {
                 ))
             }
             DirectoryWriteIntent::RestoreEntry { entry, name, .. } => {
-                let view = view.as_ref().unwrap();
+                let view = view.as_ref().ok_or(RuleError::InvalidDirectoryMetadata)?;
                 let removed = view
                     .entry(*entry)?
                     .ok_or(RuleError::InvalidDirectoryMetadata)?;
@@ -1033,7 +1033,7 @@ impl DirectoryIntentService {
         let (parents, observed) = match basis {
             Some(basis) => (basis.parents.clone(), basis.observed.clone()),
             None => {
-                let view = view.unwrap();
+                let view = view.ok_or(RuleError::InvalidDirectoryMetadata)?;
                 let entry = view
                     .entry(entry)?
                     .ok_or(RuleError::InvalidDirectoryMetadata)?;

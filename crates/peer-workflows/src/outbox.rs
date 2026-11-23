@@ -52,18 +52,6 @@ pub enum OutboxIntent {
 }
 
 impl OutboxIntent {
-    pub fn scope(&self) -> ControlScope {
-        match self {
-            Self::UserChanges { .. } => panic!("use scope_for(requester) for UserChanges"),
-            Self::DomainMember { domain, .. }
-            | Self::DomainSeal { domain }
-            | Self::DomainGrantAdmission { domain, .. }
-            | Self::DomainRevokeGrant { domain, .. }
-            | Self::DomainSetGroupMember { domain, .. }
-            | Self::DomainRevokeWriteGrant { domain, .. } => ControlScope::Domain(*domain),
-        }
-    }
-
     pub fn scope_for(&self, requester: Subject) -> ControlScope {
         match self {
             Self::UserChanges { .. } => ControlScope::User(requester.user),

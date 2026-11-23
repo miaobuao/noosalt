@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import {
+  checkBoundedDecoderAllocations,
   checkCrateLintParity,
   checkGeneratedDrift,
   checkI18nAndFlutterText,
+  checkPanicFreeCrates,
   checkRustPurity,
   checkSchemaVersion,
   checkWebSandbox,
@@ -167,4 +169,52 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
     distAppIds: [],
   });
   assert.equal(errs.length, 3);
+});
+
+test('checkPanicFreeCrates requires unwrap_used, expect_used, and panic deny on every crate lib.rs', () => {
+  assert.deepEqual(
+    checkPanicFreeCrates([
+      {
+        crateName: 'demo',
+        relPath: 'crates/demo/src/lib.rs',
+        text: '#![cfg_attr(\n    not(test),\n    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)\n)]\npub fn ok() {}',
+      },
+    ]),
+    [],
+  );
+
+  const missing = checkPanicFreeCrates([
+    {
+      crateName: 'demo',
+      relPath: 'crates/demo/src/lib.rs',
+      text: '// #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]\npub fn oops() {}',
+    },
+  ]);
+  assert.equal(missing.length, 1);
+  assert.match(missing[0], /clippy::unwrap_used/);
+});
+
+test('checkBoundedDecoderAllocations rejects production Vec::with_capacity(... as usize) while ignoring tests and generated FRB', () => {
+  assert.deepEqual(
+    checkBoundedDecoderAllocations([
+      {
+        relPath: 'crates/demo/src/codec.rs',
+        text: 'pub fn ok() { let _v: Vec<u8> = Vec::with_capacity(64); }\n#[cfg(test)]\nmod tests { fn t() { let n: u64 = 4; let _v: Vec<u8> = Vec::with_capacity(n as usize); } }',
+      },
+      {
+        relPath: 'crates/gui-bridge/src/frb_generated.rs',
+        text: 'fn gen(len_: i32) { let _v: Vec<u8> = Vec::with_capacity(len_ as usize); }',
+      },
+    ]),
+    [],
+  );
+
+  const bad = checkBoundedDecoderAllocations([
+    {
+      relPath: 'crates/demo/src/wire.rs',
+      text: 'pub fn bad(len: u64) -> Vec<u8> { Vec::with_capacity(len as usize) }',
+    },
+  ]);
+  assert.equal(bad.length, 1);
+  assert.match(bad[0], /Vec::with_capacity\(\.\.\. as usize\)/);
 });

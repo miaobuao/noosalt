@@ -1,3 +1,8 @@
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+)]
+
 //! Peripheral platform key protection and explicitly approved recovery targets.
 //! No resource authorization or implicit repository fallback lives here.
 

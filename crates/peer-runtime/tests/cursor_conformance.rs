@@ -42,7 +42,7 @@ impl Replay {
     fn apply(&mut self, event: [i64; 4]) {
         match event[0] {
             1 => {
-                let domain = AccessDomainId::from_bytes([event[1] as u8 + 1; 32]);
+                let domain = AccessDomainId::from_bytes([u8::try_from(event[1]).unwrap() + 1; 32]);
                 self.log.append(ProductEvent::DomainConverged {
                     domain,
                     deferred_seals: Vec::new(),
@@ -70,7 +70,7 @@ impl Replay {
                         next_cursor,
                     } => {
                         self.reader_dom = next_cursor;
-                        self.match_count = events.len() as i64;
+                        self.match_count = i64::try_from(events.len()).unwrap();
                         self.last_result = 1;
                     }
                     ObservationBatch::Lagged { resumed_at, .. } => {
@@ -88,17 +88,20 @@ impl Replay {
                 };
                 match self.log.read_since(ObserveScope::All, probe) {
                     ObservationBatch::Events { next_cursor, .. } => {
-                        self.aux = next_cursor.0 as i64;
+                        self.aux = i64::try_from(next_cursor.0).unwrap();
                         self.last_result = 1;
                     }
                     ObservationBatch::Lagged { resumed_at, .. } => {
-                        self.aux = resumed_at.0 as i64;
+                        self.aux = i64::try_from(resumed_at.0).unwrap();
                         self.last_result = 2;
                     }
                 }
             }
             5 => {
-                self.last_result = i64::from(self.coord.request_sync(peer(event[1] as u8)));
+                self.last_result = i64::from(
+                    self.coord
+                        .request_sync(peer(u8::try_from(event[1]).unwrap())),
+                );
             }
             6 => {
                 if let Some((epoch, chosen)) = self.coord.begin_next_sync() {
@@ -111,7 +114,9 @@ impl Replay {
             }
             7 => {
                 let call_epoch = event[2] as u64;
-                self.last_result = match self.coord.complete_sync(call_epoch, peer(event[1] as u8))
+                self.last_result = match self
+                    .coord
+                    .complete_sync(call_epoch, peer(u8::try_from(event[1]).unwrap()))
                 {
                     SyncCompletion::Ignored => 0,
                     SyncCompletion::Completed => 1,
@@ -139,12 +144,12 @@ impl Replay {
             + 2 * i64::from(self.coord.pending().contains(&peer(1)));
         [
             self.scenario,
-            next_seq as i64,
-            log_len as i64,
-            self.reader_all.0 as i64,
-            self.reader_dom.0 as i64,
+            i64::try_from(next_seq).unwrap(),
+            i64::try_from(log_len).unwrap(),
+            i64::try_from(self.reader_all.0).unwrap(),
+            i64::try_from(self.reader_dom.0).unwrap(),
             self.match_count,
-            self.coord.epoch() as i64,
+            i64::try_from(self.coord.epoch()).unwrap(),
             i64::from(self.coord.is_retired()),
             in_flight_mask,
             pending_mask,

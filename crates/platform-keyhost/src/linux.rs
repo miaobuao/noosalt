@@ -173,7 +173,7 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        let _ = self.connection.release_name(self.name.as_str());
+        if let Err(_err) = self.connection.release_name(self.name.as_str()) {}
     }
 }
 

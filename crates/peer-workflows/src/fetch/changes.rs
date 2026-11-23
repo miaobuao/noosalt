@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll};
 
 use replica_kernel::Subject;
@@ -24,7 +24,7 @@ impl FetchChanges {
         };
         self.0
             .lock()
-            .expect("file-fetch changes poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(subject)
             .or_default()
             .insert(wait.key(), Arc::downgrade(&wait.notification));
@@ -35,7 +35,7 @@ impl FetchChanges {
         let waiting = self
             .0
             .lock()
-            .expect("file-fetch changes poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .remove(&subject)
             .unwrap_or_default();
         notify_all(waiting.into_values());
@@ -44,7 +44,7 @@ impl FetchChanges {
 
 impl Drop for FetchChanges {
     fn drop(&mut self) {
-        let waiting = std::mem::take(&mut *self.0.lock().expect("file-fetch changes poisoned"));
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
         notify_all(waiting.into_values().flat_map(BTreeMap::into_values));
     }
 }
@@ -84,7 +84,7 @@ impl Future for FileFetchChanged {
 impl Drop for FileFetchChanged {
     fn drop(&mut self) {
         if let Some(registry) = self.registry.upgrade() {
-            let mut registry = registry.lock().expect("file-fetch changes poisoned");
+            let mut registry = registry.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(waiters) = registry.get_mut(&self.subject) {
                 waiters.remove(&self.key());
                 if waiters.is_empty() {
