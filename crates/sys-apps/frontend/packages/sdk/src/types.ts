@@ -47,6 +47,8 @@ export interface AppEnv {
   spaceName: string;
   spaceRole: MemberRole;
   canWriteSpace: boolean;
+  isPersonalSpace?: boolean;
+  memberCount?: number;
   userHex?: string | null;
 }
 

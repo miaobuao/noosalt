@@ -651,24 +651,18 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       (await page.getByRole("button", { name: /^Members/ }).count()) === 0,
       "Outer Flutter chrome must not render a Space Members button once self-hosted",
     );
-    const dockLaunchIds = await desktopFrame
-      .locator("[data-app-launch]")
+    const channelLaunchIds = await desktopFrame
+      .locator("#spaceSidebar [data-app-launch]")
       .evaluateAll((els) => els.map((e) => e.getAttribute("data-app-launch")));
     assert(
-      dockLaunchIds.join(",") ===
-        "com.noosalt.files,com.noosalt.text-editor,com.noosalt.terminal,com.noosalt.members,com.noosalt.app-store",
-      `Expected only built-in dock [com.noosalt.files,com.noosalt.text-editor,com.noosalt.terminal,com.noosalt.members,com.noosalt.app-store], got ${JSON.stringify(dockLaunchIds)}`,
+      channelLaunchIds.join(",") ===
+        "com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.text-editor",
+      `Expected Space-First sidebar channels [com.noosalt.files,com.noosalt.members,com.noosalt.app-store,com.noosalt.terminal,com.noosalt.text-editor], got ${JSON.stringify(channelLaunchIds)}`,
     );
-    const dockIconsOk = await desktopFrame
-      .locator("[data-app-launch] img")
-      .evaluateAll(
-        (imgs) =>
-          imgs.length === 5 &&
-          imgs.every((img) =>
-            (img.getAttribute("src") || "").startsWith("data:image/svg+xml;base64,"),
-          ),
-      );
-    assert(dockIconsOk, "Expected all 5 built-in dock buttons to render SVG data-URL icons");
+    const channelGlyphsOk = await desktopFrame
+      .locator("#spaceSidebar [data-app-launch] svg")
+      .evaluateAll((svgs) => svgs.length === 5);
+    assert(channelGlyphsOk, "Expected all 5 built-in Space sidebar channels to render crisp SVG glyphs");
 
     // 2b. Launch self-hosted Members app -> verify sandbox & Trusted Host invite flow with secret isolation.
     await desktopFrame.locator('[data-app-launch="com.noosalt.members"]').click();
@@ -735,12 +729,12 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     );
 
     // 4. Multi-instance blank Text Editor + Trusted Save As modal.
-    await desktopFrame.locator('[data-app-launch="com.noosalt.text-editor"]').click();
+    const textEditorRow = desktopFrame
+      .locator('.ws-nav-row:has([data-app-launch="com.noosalt.text-editor"])')
+      .first();
+    await textEditorRow.hover();
     await desktopFrame
-      .locator('#appStackPopover [data-app-new-window="com.noosalt.text-editor"]')
-      .waitFor({ state: "visible", timeout: 10000 });
-    await desktopFrame
-      .locator('#appStackPopover [data-app-new-window="com.noosalt.text-editor"]')
+      .locator('[data-app-new-window="com.noosalt.text-editor"]')
       .click();
     await desktopFrame
       .locator('noosalt-app iframe[data-app-id="com.noosalt.text-editor"]')
@@ -965,13 +959,14 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await helperEditor.locator("#saveBtn").click();
     await helperEditor.locator("#saveBtn[disabled]").waitFor({ timeout: 20000 });
 
-    await desktopFrame.locator("#winSwitcherBtn").click();
+    await desktopFrame.locator("#appDrawerBtn").click();
+    await desktopFrame.locator("#appDrawer").waitFor({ state: "visible", timeout: 10000 });
     await desktopFrame
-      .locator('#winSwitcherPopover [data-window-app="org.example.custom-editor"] [data-window-close]')
+      .locator('#appDrawer [data-window-app="org.example.custom-editor"] [data-window-close]')
       .first()
       .click();
     await page.keyboard.press("Escape");
-    await desktopFrame.locator("#winSwitcherPopover").waitFor({ state: "detached", timeout: 5000 });
+    await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 5000 });
     await desktopFrame.locator('[data-app-launch="org.example.custom-editor"]').click();
     await customFrame.locator("#snap").getByText("SNAP_V1").waitFor({ timeout: 20000 });
     assert(
@@ -982,7 +977,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await desktopFrame.locator('[data-app-launch="com.noosalt.app-store"]').click();
     await customCard.getByText("Update Available", { exact: true }).waitFor({ timeout: 20000 });
 
-    // 10. Reset Default Bindings + Uninstall org.example.custom-editor -> disappears from Dock & notes.md reverts to Text Editor.
+    // 10. Reset Default Bindings + Uninstall org.example.custom-editor -> disappears from Space Apps & recommended banner surfaces it.
     await storeFrame.locator("#tabDefaultsBtn").click();
     const clearBtn = storeFrame.locator('[data-clear-pref*=".md"]').first();
     await clearBtn.waitFor({ timeout: 15000 });
@@ -994,8 +989,9 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await sleep(250);
     assert(
       (await desktopFrame.locator('[data-app-launch="org.example.custom-editor"]').count()) === 0,
-      "Uninstalled app must disappear from Desktop Dock",
+      "Uninstalled app must disappear from Space Apps sidebar",
     );
+    await desktopFrame.locator("#spaceRecommendBanner").waitFor({ state: "visible", timeout: 10000 });
 
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#breadcrumbs button").first().click();
@@ -1006,35 +1002,33 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       "After uninstalling org.example.custom-editor, clicking notes.md must auto-open built-in Text Editor",
     );
 
-    // 11. Pareto-optimal bottom bar, multi-window stack popover, App Drawer, Folder Access shield popover, OS windowing modes, and Mobile.
+    // 11. Space-First Discord/Slack sidebar, Open Documents list, Quick Switcher (⌘K), Folder Access shield, Split View (no floating OS windows), and Mobile nav.
     assert(
-      (await desktopFrame.locator("#winBar").count()) === 0 &&
-        (await desktopFrame.locator("#winTabs").count()) === 0,
-      "Expected zero redundant top #winBar and zero sausage-pill #winTabs",
+      (await desktopFrame.locator("#spaceSidebar").count()) === 1 &&
+        (await desktopFrame.locator("#layoutFloatBtn").count()) === 0,
+      "Expected Space-First sidebar and zero floating OS window mode",
     );
 
-    // Close Members via global switcher so we can cleanly verify unpin/repin on an unopened app.
-    await desktopFrame.locator("#winSwitcherBtn").click();
-    await desktopFrame
-      .locator('#winSwitcherPopover [data-window-app="com.noosalt.members"] [data-window-close]')
-      .first()
-      .click();
+    // Close Members via Quick Switcher so we can cleanly verify unpin/repin on an unopened channel.
+    await desktopFrame.locator("#appDrawerBtn").click();
+    await desktopFrame.locator("#appDrawer").waitFor({ state: "visible", timeout: 10000 });
+    const membersClose = desktopFrame.locator(
+      '#appDrawer [data-window-app="com.noosalt.members"] [data-window-close]',
+    );
+    if ((await membersClose.count()) > 0) {
+      await membersClose.first().click();
+    }
     await page.keyboard.press("Escape");
-    await desktopFrame.locator("#winSwitcherPopover").waitFor({ state: "detached", timeout: 10000 });
+    await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
 
-    // Multi-window stack popover on Text Editor (has multiple windows open).
-    await desktopFrame.locator('[data-app-launch="com.noosalt.text-editor"]').click();
-    const stackPopover = desktopFrame.locator('#appStackPopover[data-stack-app="com.noosalt.text-editor"]');
-    await stackPopover.waitFor({ state: "visible", timeout: 10000 });
+    // Open Documents section lists open Text Editor document tabs directly in the sidebar.
+    await desktopFrame.locator("#openPanesSection [data-open-pane-app='com.noosalt.text-editor']").first().waitFor({ state: "visible", timeout: 10000 });
     assert(
-      (await stackPopover.locator("[data-stack-pid]").count()) >= 2,
-      "Expected Text Editor stack popover to list multiple open windows",
+      (await desktopFrame.locator("#openPanesSection [data-open-pane-app='com.noosalt.text-editor']").count()) >= 2,
+      "Expected Open section in Space Sidebar to list multiple open document panes",
     );
-    await stackPopover.locator("[data-app-new-window='com.noosalt.text-editor']").waitFor({ state: "visible", timeout: 5000 });
-    await stackPopover.locator("[data-stack-pid] .pop-row-focus").first().click();
-    await stackPopover.waitFor({ state: "detached", timeout: 10000 });
 
-    // App Drawer: subsequence fuzzy search (apps + open windows), pin/unpin toggle, Enter launch & Escape close.
+    // Quick Switcher: subsequence fuzzy search (apps + open documents), pin/unpin toggle, Enter launch & Escape close.
     await desktopFrame.locator("#appDrawerBtn").click();
     await desktopFrame.locator("#appDrawer").waitFor({ state: "visible", timeout: 10000 });
     await desktopFrame.locator("#appDrawerSearch").fill("nmd");
@@ -1043,20 +1037,20 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.text-editor"]').waitFor({ state: "visible", timeout: 5000 });
     assert(
       (await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.app-store"]').count()) === 0,
-      "Expected App Drawer fuzzy search 'ted' to filter out 'com.noosalt.app-store'",
+      "Expected Quick Switcher fuzzy search 'ted' to filter out 'com.noosalt.app-store'",
     );
     await desktopFrame.locator("#appDrawerSearch").fill("as");
     await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.app-store"]').waitFor({ state: "visible", timeout: 5000 });
     assert(
       (await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.files"]').count()) === 0,
-      "Expected App Drawer fuzzy search 'as' to filter out 'com.noosalt.files'",
+      "Expected Quick Switcher fuzzy search 'as' to filter out 'com.noosalt.files'",
     );
     await desktopFrame.locator("#appDrawerSearch").fill("");
     await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.members"]').hover();
     await desktopFrame.locator('#appDrawer [data-pin-toggle="com.noosalt.members"]').click();
     assert(
       (await desktopFrame.locator('[data-app-launch="com.noosalt.members"]').count()) === 0,
-      "Expected unpinning Members to remove its launcher from the taskbar",
+      "Expected unpinning Members to remove its channel from the sidebar",
     );
     await desktopFrame.locator('#appDrawer [data-pin-toggle="com.noosalt.members"]').click();
     await desktopFrame.locator('[data-app-launch="com.noosalt.members"]').waitFor({ state: "visible", timeout: 5000 });
@@ -1067,7 +1061,7 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       .locator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.app-store"]')
       .waitFor({ state: "visible", timeout: 10000 });
 
-    // Folder Access icon-only shield popover (#activePermPill -> #permPopover + #grantDirBtn).
+    // Folder Access shield popover (#activePermPill -> #permPopover + #grantDirBtn).
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await desktopFrame.locator("#activePermPill").click();
     await desktopFrame.locator("#permPopover").waitFor({ state: "visible", timeout: 10000 });
@@ -1089,63 +1083,49 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
     await page.keyboard.press("Escape");
     await filesFrame.locator(".ql-modal").waitFor({ state: "detached", timeout: 10000 });
 
-    // Split View with 2+ open windows -> 2 visible frames + draggable divider.
+    // Sidebar collapse -> mini-rail -> expand.
+    await desktopFrame.locator("#sidebarToggleBtn").click();
+    await desktopFrame.locator("#spaceSidebar.mini").waitFor({ state: "visible", timeout: 5000 });
+    await desktopFrame.locator("#sidebarToggleBtn").click();
+    await desktopFrame.locator("#spaceSidebar:not(.mini)").waitFor({ state: "visible", timeout: 5000 });
+
+    // Split View with 2+ open panes -> 2 visible panes + draggable divider.
     await desktopFrame.locator("#layoutSplitBtn").click();
     await desktopFrame.locator(".windows-host.mode-split").waitFor({ timeout: 10000 });
     await desktopFrame.locator(".split-divider").waitFor({ timeout: 10000 });
     assert(
-      (await desktopFrame.locator(".os-window:not(.hidden)").count()) === 2,
-      "Expected Split View to display exactly 2 windows side-by-side",
+      (await desktopFrame.locator(".ws-pane:not(.hidden)").count()) === 2,
+      "Expected Split View to display exactly 2 panes side-by-side",
     );
 
-    // Floating Windows -> drag window header and verify coordinates change.
-    await desktopFrame.locator("#layoutFloatBtn").click();
-    await desktopFrame.locator(".windows-host.mode-float").waitFor({ timeout: 10000 });
-    const floatWin = desktopFrame.locator(".os-window.mode-float.active").first();
-    const headerEl = floatWin.locator(".os-win-header.draggable");
-    const boxBefore = await floatWin.boundingBox();
-    const hdrBox = await headerEl.boundingBox();
-    assert(boxBefore && hdrBox, "Expected floating window and header bounding boxes");
-    await page.mouse.move(hdrBox.x + hdrBox.width / 2, hdrBox.y + hdrBox.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(hdrBox.x + hdrBox.width / 2 + 48, hdrBox.y + hdrBox.height / 2 + 36, {
-      steps: 4,
-    });
-    await page.mouse.up();
-    const boxAfter = await floatWin.boundingBox();
-    assert(
-      boxAfter &&
-        (Math.abs(boxAfter.x - boxBefore.x) > 15 || Math.abs(boxAfter.y - boxBefore.y) > 15),
-      `Expected floating window drag to move window, before=${JSON.stringify(boxBefore)}, after=${JSON.stringify(boxAfter)}`,
-    );
-
-    // Back to Focus View -> 1 visible window, and all background windows stay alive when switched back.
+    // Back to Single View -> 1 visible pane, and all background panes stay alive when switched back.
     await desktopFrame.locator("#layoutSingleBtn").click();
     await desktopFrame.locator(".windows-host.mode-single").waitFor({ timeout: 10000 });
     assert(
-      (await desktopFrame.locator(".os-window:not(.hidden)").count()) === 1,
-      "Expected Focus View to show 1 visible window",
+      (await desktopFrame.locator(".ws-pane:not(.hidden)").count()) === 1,
+      "Expected Single View to show 1 visible pane",
     );
     await desktopFrame.locator('[data-app-launch="com.noosalt.files"]').click();
     await filesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).waitFor({ timeout: 10000 });
 
-    // Resize to mobile (390x844) -> compact shell + single-window taskbar + fit-to-screen launcher + switcher/drawer.
+    // Resize to mobile (390x844) -> compact shell + single-pane + M3 bottom nav + slide-over Space drawer + Quick Switcher.
     await page.setViewportSize({ width: 390, height: 844 });
     await desktopFrame.locator(".windows-host.mode-single").waitFor({ timeout: 15000 });
-    await desktopFrame.locator("#layoutSplitBtn").waitFor({ state: "hidden", timeout: 10000 });
-    const mobileTaskbarBox = await desktopFrame.locator("#launcher").boundingBox();
+    await desktopFrame.locator("#mobileNavBar").waitFor({ state: "visible", timeout: 10000 });
+    const mobileBarBox = await desktopFrame.locator("#mobileNavBar").boundingBox();
     assert(
-      mobileTaskbarBox && mobileTaskbarBox.x >= 0 && mobileTaskbarBox.x + mobileTaskbarBox.width <= 391,
-      `Expected mobile Taskbar to fit cleanly within 390px viewport, got ${JSON.stringify(mobileTaskbarBox)}`,
+      mobileBarBox && mobileBarBox.x >= 0 && mobileBarBox.x + mobileBarBox.width <= 391,
+      `Expected mobile navigation bar to fit cleanly within 390px viewport, got ${JSON.stringify(mobileBarBox)}`,
     );
-    await desktopFrame.locator("#winSwitcherBtn").click();
-    await desktopFrame.locator("#winSwitcherPopover [data-switcher-pid]").first().waitFor({ state: "visible", timeout: 10000 });
-    await page.keyboard.press("Escape");
-    await desktopFrame.locator("#winSwitcherPopover").waitFor({ state: "detached", timeout: 10000 });
-    await desktopFrame.locator("#appDrawerBtn").click();
+    await desktopFrame.locator("#mobileDrawerBtn").click();
+    await desktopFrame.locator("#spaceSidebar.mobile-drawer.open").waitFor({ state: "visible", timeout: 10000 });
+    await desktopFrame.locator("#sidebarToggleBtn").click();
+    await desktopFrame.locator("#spaceSidebar.mobile-drawer.open").waitFor({ state: "detached", timeout: 10000 });
+    await desktopFrame.locator("#mobileSwitchBtn").click();
     await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.files"]').waitFor({ state: "visible", timeout: 10000 });
     await desktopFrame.locator("#appDrawerCloseBtn").click();
     await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
+
     // Adversarial sandbox penetration probes inside the running child iframe:
     // Verify opaque-origin isolation, blocked parent DOM / localStorage / cookie access,
     // and strict capability denial for privileged kernel syscalls (proc.spawn / members.list).

@@ -109,6 +109,8 @@ Map<String, Object?> buildAppEnv(
     'spaceName': space.name,
     'spaceRole': _roleWire(space.role),
     'canWriteSpace': space.role != MemberRoleDto.viewer,
+    'isPersonalSpace': space.isPersonal,
+    'memberCount': space.memberCount.toInt(),
     'userHex': userHex,
   };
 }

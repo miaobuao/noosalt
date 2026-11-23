@@ -288,9 +288,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
         final bool isCompact = width < 640;
         final bool isExpanded = width >= 1024;
         final double expandedSidebarWidth =
-            width >= 1200 ? 272 : (isExpanded ? 256 : 256);
+            width >= 1200 ? 268 : (isExpanded ? 252 : 252);
         final double sidebarWidth =
-            _sidebarExpanded ? expandedSidebarWidth : 76;
+            _sidebarExpanded ? expandedSidebarWidth : 72;
 
         if (!isCompact &&
             ctrl.selectedSpace == null &&
@@ -334,7 +334,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                   ),
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 4),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -348,7 +348,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                             'desktop_surface_stage_${ctrl.selectedSpace!.spaceHex}',
                           ),
                           color: cs.surface,
-                          borderRadius: BorderRadius.circular(24),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(18),
+                            side: BorderSide(
+                              color: cs.outlineVariant.withValues(alpha: 0.45),
+                              width: 1,
+                            ),
+                          ),
                           clipBehavior: Clip.antiAlias,
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -433,6 +439,14 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                   label: Text(l10n.spaces),
                                 ),
                                 const SizedBox(width: 4),
+                                SpaceAvatar(
+                                  spaceHex: ctrl.selectedSpace!.spaceHex,
+                                  name: ctrl.selectedSpace!.name,
+                                  iconDataUrl: ctrl.selectedSpace!.iconDataUrl,
+                                  size: 26,
+                                  radius: 8,
+                                ),
+                                const SizedBox(width: 8),
                                 Expanded(
                                   child: Text(
                                     ctrl.selectedSpace!.name,
@@ -488,7 +502,9 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
           backgroundColor: isCompact ? cs.surface : cs.surfaceContainer,
           body: SafeArea(
             child: Padding(
-              padding: isCompact ? EdgeInsets.zero : const EdgeInsets.all(12),
+              padding: isCompact
+                  ? EdgeInsets.zero
+                  : const EdgeInsets.fromLTRB(0, 8, 8, 8),
               child: Column(
                 children: [
                   if (ctrl.hasError &&
@@ -949,33 +965,52 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
             child: ListView(
               padding: const EdgeInsets.symmetric(vertical: 4),
               children: [
-                for (final space in ctrl.spaces)
+                for (int i = 0; i < ctrl.spaces.length; i++) ...[
+                  if (i > 0 &&
+                      ctrl.spaces[i - 1].isPersonal &&
+                      !ctrl.spaces[i].isPersonal)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(22, 2, 22, 8),
+                      child: Container(
+                        height: 2,
+                        decoration: BoxDecoration(
+                          color: cs.outlineVariant.withValues(alpha: 0.55),
+                          borderRadius: BorderRadius.circular(2),
+                        ),
+                      ),
+                    ),
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.only(bottom: 8),
                     child: Builder(
                       builder: (itemContext) => _SpaceRailItem(
-                        space: space,
-                        selected:
-                            ctrl.selectedSpace?.spaceHex == space.spaceHex,
-                        roleLabel: localizeRole(l10n, space.role),
-                        progress: ctrl.domainSyncProgress[space.domainHex],
-                        onTap: () => unawaited(_selectSpace(space)),
+                        space: ctrl.spaces[i],
+                        selected: ctrl.selectedSpace?.spaceHex ==
+                            ctrl.spaces[i].spaceHex,
+                        roleLabel: localizeRole(l10n, ctrl.spaces[i].role),
+                        progress:
+                            ctrl.domainSyncProgress[ctrl.spaces[i].domainHex],
+                        onTap: () => unawaited(_selectSpace(ctrl.spaces[i])),
                         onLongPress: () => unawaited(
-                          _showSpaceContextMenu(itemContext, space, null),
+                          _showSpaceContextMenu(
+                            itemContext,
+                            ctrl.spaces[i],
+                            null,
+                          ),
                         ),
                         onSecondaryTapUp: (details) => unawaited(
                           _showSpaceContextMenu(
                             itemContext,
-                            space,
+                            ctrl.spaces[i],
                             details.globalPosition,
                           ),
                         ),
                       ),
                     ),
                   ),
+                ],
                 for (final pending in ctrl.pendingInvitations)
                   Padding(
-                    padding: const EdgeInsets.only(bottom: 6),
+                    padding: const EdgeInsets.only(bottom: 8),
                     child: _PendingSpaceRailItem(
                       pending: pending,
                       progress: ctrl.domainSyncProgress[pending.domainHex],
@@ -1282,7 +1317,13 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
 
     return Material(
       color: cs.surface,
-      borderRadius: BorderRadius.circular(24),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: BorderSide(
+          color: cs.outlineVariant.withValues(alpha: 0.45),
+          width: 1,
+        ),
+      ),
       clipBehavior: Clip.antiAlias,
       child: Center(
         child: ConstrainedBox(
@@ -1493,20 +1534,25 @@ class _SpaceRailItem extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
+    final tooltipLabel = space.isPersonal
+        ? '${space.name} (${l10n.personalSpaceBadge}) · $roleLabel'
+        : '${space.name} · $roleLabel';
     return Semantics(
       button: true,
       selected: selected,
+      label: tooltipLabel,
       child: Tooltip(
-        message: space.isPersonal
-            ? '${space.name} (${l10n.personalSpaceBadge}) · $roleLabel'
-            : '${space.name} · $roleLabel',
-        child: Stack(
-          alignment: Alignment.centerLeft,
-          children: [
-            if (selected)
-              Container(
-                width: 3.5,
-                height: 24,
+        message: tooltipLabel,
+        child: SizedBox(
+          height: 46,
+          child: Stack(
+            alignment: Alignment.centerLeft,
+            children: [
+              AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                curve: Curves.easeOutCubic,
+                width: 4,
+                height: selected ? 28 : 0,
                 decoration: BoxDecoration(
                   color: cs.primary,
                   borderRadius: const BorderRadius.horizontal(
@@ -1514,68 +1560,38 @@ class _SpaceRailItem extends StatelessWidget {
                   ),
                 ),
               ),
-            Center(
-              child: Material(
-                key: ValueKey('space_nav_item_${space.spaceHex}'),
-                color: selected
-                    ? cs.secondaryContainer.withValues(alpha: 0.7)
-                    : const Color(0x00000000),
-                borderRadius: BorderRadius.circular(16),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  onTap: onTap,
-                  onLongPress: onLongPress,
-                  onSecondaryTapUp: onSecondaryTapUp,
-                  child: Stack(
-                    children: [
-                      SizedBox(
-                        width: 60,
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 4,
-                            vertical: 5,
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              SpaceAvatar(
-                                spaceHex: space.spaceHex,
-                                name: space.name,
-                                iconDataUrl: space.iconDataUrl,
-                                size: 38,
-                                radius: selected ? 12 : 16,
-                              ),
-                              const SizedBox(height: 3),
-                              Text(
-                                space.name,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: selected
-                                      ? FontWeight.w700
-                                      : FontWeight.w500,
-                                  color: selected
-                                      ? cs.onSecondaryContainer
-                                      : cs.onSurfaceVariant,
-                                ),
-                              ),
-                            ],
-                          ),
+              Center(
+                child: Material(
+                  key: ValueKey('space_nav_item_${space.spaceHex}'),
+                  color: Colors.transparent,
+                  borderRadius: BorderRadius.circular(selected ? 13 : 21),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: onTap,
+                    onLongPress: onLongPress,
+                    onSecondaryTapUp: onSecondaryTapUp,
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        SpaceAvatar(
+                          spaceHex: space.spaceHex,
+                          name: space.name,
+                          iconDataUrl: space.iconDataUrl,
+                          size: 42,
+                          radius: selected ? 13 : 21,
                         ),
-                      ),
-                      _SpaceBottomProgressBar(
-                        progress: progress,
-                        progressKey:
-                            ValueKey('space_rail_progress_${space.spaceHex}'),
-                      ),
-                    ],
+                        _SpaceBottomProgressBar(
+                          progress: progress,
+                          progressKey:
+                              ValueKey('space_rail_progress_${space.spaceHex}'),
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

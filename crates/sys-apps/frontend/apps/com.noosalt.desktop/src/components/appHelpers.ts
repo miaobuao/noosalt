@@ -5,18 +5,19 @@ import {
   PKG_MEMBERS,
   PKG_TERMINAL,
   PKG_TEXT_EDITOR,
+  type MemberRole,
   type PackageSummary,
   type VfsMountInfo,
 } from "@noosalt/sdk";
 import type { DesktopDict } from "../locales";
-import type { DesktopWindowModel } from "../windowModel";
+import type { WorkspacePaneModel } from "../workspaceModel";
 
-const SYSTEM_APP_ORDER: Record<string, number> = {
+/** Primary Space-First channel order inside the Workspace sidebar. */
+const WORKSPACE_CHANNEL_ORDER: Record<string, number> = {
   [PKG_FILES]: 0,
-  [PKG_TEXT_EDITOR]: 1,
-  [PKG_TERMINAL]: 2,
-  [PKG_MEMBERS]: 3,
-  [PKG_APP_STORE]: 4,
+  [PKG_MEMBERS]: 1,
+  [PKG_APP_STORE]: 2,
+  [PKG_TERMINAL]: 3,
 };
 
 const BUILTIN_DEFAULT_NAMES = new Set([
@@ -28,6 +29,13 @@ const BUILTIN_DEFAULT_NAMES = new Set([
   "Desktop",
 ]);
 
+export function packageIdentityKey(app: {
+  appId: string;
+  sourceSpaceHex?: string | null;
+}): string {
+  return app.sourceSpaceHex ? `${app.sourceSpaceHex}:${app.appId}` : app.appId;
+}
+
 export function displayAppName(
   app: { appId: string; name: string; builtIn: boolean },
   dict: DesktopDict,
@@ -38,30 +46,79 @@ export function displayAppName(
   return dict.appNames[app.appId] || app.name || app.appId;
 }
 
-export function splitPackagesByGroup(installed: PackageSummary[]): {
-  builtins: PackageSummary[];
-  customApps: PackageSummary[];
-} {
-  const visible = installed.filter((a) => a.appId !== PKG_DESKTOP);
-  const builtins = visible
-    .filter((a) => a.builtIn)
-    .slice()
-    .sort((a, b) => {
-      const oa = SYSTEM_APP_ORDER[a.appId] ?? 99;
-      const ob = SYSTEM_APP_ORDER[b.appId] ?? 99;
-      if (oa !== ob) return oa - ob;
-      return a.appId.localeCompare(b.appId);
-    });
-  const customApps = visible.filter((a) => !a.builtIn);
-  return { builtins, customApps };
-}
-
-export function formatWindowTitle(
-  win: DesktopWindowModel,
+export function formatRoleLabel(
+  role: MemberRole | undefined,
   dict: DesktopDict,
 ): string {
-  const launch = win.launch();
-  const target = win.target();
+  if (!role) return "";
+  return dict.roles[role] || role;
+}
+
+export function splitWorkspacePackages(
+  installed: PackageSummary[],
+  currentSpaceHex: string,
+): {
+  workspaceBuiltins: PackageSummary[];
+  spaceApps: PackageSummary[];
+  globalTools: PackageSummary[];
+} {
+  const visible = installed.filter((a) => a.appId !== PKG_DESKTOP);
+
+  const workspaceBuiltins = visible
+    .filter((a) => a.builtIn && a.appId in WORKSPACE_CHANNEL_ORDER)
+    .slice()
+    .sort((a, b) => {
+      const oa = WORKSPACE_CHANNEL_ORDER[a.appId] ?? 99;
+      const ob = WORKSPACE_CHANNEL_ORDER[b.appId] ?? 99;
+      return oa - ob;
+    });
+
+  const spaceApps = visible
+    .filter(
+      (a) =>
+        !a.builtIn &&
+        Boolean(a.sourceSpaceHex) &&
+        a.sourceSpaceHex === currentSpaceHex,
+    )
+    .slice()
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  const globalTools = visible
+    .filter(
+      (a) =>
+        (a.builtIn && !(a.appId in WORKSPACE_CHANNEL_ORDER)) ||
+        (!a.builtIn && (!a.sourceSpaceHex || a.sourceSpaceHex !== currentSpaceHex)),
+    )
+    .slice()
+    .sort((a, b) => {
+      if (a.builtIn !== b.builtIn) return a.builtIn ? 1 : -1;
+      return a.name.localeCompare(b.name);
+    });
+
+  return { workspaceBuiltins, spaceApps, globalTools };
+}
+
+export function isDocumentOrExtraPane(
+  pane: WorkspacePaneModel,
+  allPanes: WorkspacePaneModel[],
+): boolean {
+  if (pane.target() !== null) return true;
+  if (pane.appId === PKG_TEXT_EDITOR) return true;
+  const sameAppCount = allPanes.filter(
+    (p) =>
+      p.appId === pane.appId &&
+      (p.launch().sourceSpaceHex ?? null) ===
+        (pane.launch().sourceSpaceHex ?? null),
+  ).length;
+  return sameAppCount > 1;
+}
+
+export function formatPaneTitle(
+  pane: WorkspacePaneModel,
+  dict: DesktopDict,
+): string {
+  const launch = pane.launch();
+  const target = pane.target();
   const appTitle = displayAppName(launch, dict);
   if (target && target.name) {
     return `${target.name} · ${appTitle}`;
@@ -69,15 +126,15 @@ export function formatWindowTitle(
   return appTitle;
 }
 
-export function formatShortWindowLabel(
-  win: DesktopWindowModel,
+export function formatShortPaneLabel(
+  pane: WorkspacePaneModel,
   dict: DesktopDict,
 ): string {
-  const target = win.target();
+  const target = pane.target();
   if (target && target.name) {
     return target.name;
   }
-  return displayAppName(win.launch(), dict);
+  return displayAppName(pane.launch(), dict);
 }
 
 export function countMountedDirs(mounts: VfsMountInfo[]): number {
