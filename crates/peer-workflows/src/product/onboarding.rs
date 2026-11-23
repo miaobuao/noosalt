@@ -161,7 +161,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         Ok(outcome)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_space_invitation(
         &mut self,
         protocol_profile: ProtocolProfileId,
@@ -192,7 +195,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_domain_invitation(
         &mut self,
         protocol_profile: ProtocolProfileId,
@@ -415,7 +421,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn propose_domain_member(
         &mut self,
         operation: OperationId,

@@ -56,14 +56,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         {
             Ok(res) => res,
             Err(err) => {
-                if let Err(_err) = self.inner.with_state(|state| {
-                    if let Err(_err) = state
-                        .host_mut()?
-                        .host_mut()
-                        .cancel_enrollee_pairing_unlock(&attempt)
-                    {}
-                    Ok(())
-                }) {}
+                self.inner.update_state_if_active(|state| {
+                    if let Ok(host) = state.host_mut() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback cleanup of pending pairing unlock while returning primary error"
+                        )]
+                        let _ = host.host_mut().cancel_enrollee_pairing_unlock(&attempt);
+                    }
+                });
                 return Err((None, err));
             }
         };
@@ -71,14 +72,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let key = match unseal_res {
             Ok(key) => key,
             Err(err) => {
-                if let Err(_err) = self.inner.with_state(|state| {
-                    if let Err(_err) = state
-                        .host_mut()?
-                        .host_mut()
-                        .cancel_enrollee_pairing_unlock(&attempt)
-                    {}
-                    Ok(())
-                }) {}
+                self.inner.update_state_if_active(|state| {
+                    if let Ok(host) = state.host_mut() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback cleanup of pending pairing unlock while returning unseal error"
+                        )]
+                        let _ = host.host_mut().cancel_enrollee_pairing_unlock(&attempt);
+                    }
+                });
                 return Err((Some(key_host), err.into()));
             }
         };
@@ -225,7 +227,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
             drop(conn);
-            if let Err(_err) = watch.await {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watcher join completes cleanup after closing enrollee connection"
+            )]
+            let _ = watch.await;
         }
         self.inner.with_state(|state| {
             state.invalidate_authoritative_peers();
@@ -300,7 +306,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             Ok::<_, RuntimeError>(())
         })?;
 
-        if let Err(_err) = sync::poll_enrollee_once(&self.inner, approver_ep).await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "opportunistic immediate poll; background sync loop retries on transient failure"
+        )]
+        let _ = sync::poll_enrollee_once(&self.inner, approver_ep).await;
         self.inner.work_notify.notify_one();
         self.inner.with_state(|state| {
             state
@@ -718,7 +728,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                     .filter_map(|addr| match addr {
                         TransportAddr::Ip(sock) => Some(sock.to_string()),
                         TransportAddr::Relay(relay) => Some(relay.to_string()),
-                        #[allow(unreachable_patterns)]
+                        #[allow(
+                            unreachable_patterns,
+                            reason = "iroh::TransportAddr is non_exhaustive across transport updates"
+                        )]
                         _ => None,
                     })
                     .collect();
@@ -925,18 +938,25 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
                 })
                 .await??;
 
-            if let Err(_err) = self
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "local recovery is already durably committed; pushing recovery record back to prover is best-effort"
+            )]
+            let _ = self
                 .inner
                 .committed_transport(None, prover_conn.publish_user_recovery(&user_recovery))
-                .await
-            {}
+                .await;
             prover_conn.close();
             drop(prover_conn);
             Ok::<_, RuntimeError>((store, subject))
         }
         .await;
 
-        if let Err(_err) = watch_task.await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "transport watcher join completes cleanup after closing prover connection"
+        )]
+        let _ = watch_task.await;
         if recovery_res.is_ok() {
             self.inner.reconcile_gossip_topics();
             self.inner.notify_user_gossip();

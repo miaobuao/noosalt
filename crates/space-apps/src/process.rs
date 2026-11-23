@@ -1145,7 +1145,10 @@ where
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
     pub async fn install_or_update_package(
         &self,
         target_space: SpaceId,
@@ -1179,7 +1182,10 @@ where
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
     pub async fn install_or_update_package_for_pid(
         &self,
         pid: u64,
@@ -1297,7 +1303,10 @@ where
         self.list_bindings(proc_ref.space).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
     pub async fn set_binding_for_pid(
         &self,
         pid: u64,
@@ -1540,7 +1549,10 @@ where
         Ok(resolution)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
     pub async fn commit_open(
         &self,
         caller_pid: u64,
@@ -2000,14 +2012,14 @@ mod tests {
                 "noosalt-apps-test-{}-{tag}-{seq}",
                 std::process::id()
             ));
-            if let Err(_err) = std::fs::remove_dir_all(&p) {}
+            let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
     }
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

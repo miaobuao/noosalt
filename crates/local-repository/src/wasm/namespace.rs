@@ -141,9 +141,9 @@ impl Drop for TransactionWaitGuard {
             control.cancelled = true;
             control.transaction.clone()
         };
-        if let Some(transaction) = transaction
-            && let Err(_err) = transaction.abort()
-        {}
+        if let Some(transaction) = transaction {
+            super::idb::abort_tx_best_effort(&transaction);
+        }
         if let Ok(mut guard) = self.state.lock()
             && guard.failure_generation == self.generation
         {
@@ -335,7 +335,11 @@ pub(super) async fn flush_scheduled_background(
             return;
         }
     }
-    if let Err(_err) = flush_namespace(&namespace).await {}
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "background microtask flush records any failure in namespace state for subsequent operations"
+    )]
+    let _ = flush_namespace(&namespace).await;
 }
 
 /// Inspect the hydrated, quiescent view owned by this exact lease. Only a
@@ -518,9 +522,9 @@ async fn read_registry_bytes(db: &IdbDatabase) -> Result<Option<Vec<u8>>, Reposi
         }
     }
     .await;
-    if read_res.is_err()
-        && let Err(_err) = transaction.tx.abort()
-    {}
+    if read_res.is_err() {
+        super::idb::abort_tx_best_effort(&transaction.tx);
+    }
     let end = terminal.await;
     transaction.finished = true;
     let out = read_res?;

@@ -27,7 +27,10 @@ use replica_kernel::{
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 fn sign_domain_control(
     domain: AccessDomainId,
     predecessor: DomainControlId,
@@ -783,7 +786,7 @@ async fn domain_control_fetch_enforces_anchor_unavailable_latch_and_lock_cancel_
                 RuleError::NotAuthorized
             )))
         ));
-        if let Err(_err) = s0_send.finish() {}
+        let _ = s0_send.finish();
 
         // 2. Wrong expected_genesis rejects real Genesis without mutating storage.
         let wrong_client = link
@@ -977,7 +980,7 @@ async fn domain_control_fetch_enforces_anchor_unavailable_latch_and_lock_cancel_
                 exchange_res,
                 Err(TransportError::Rule(RuleError::StaleGeneration))
             ));
-            if let Err(_err) = lock_srv_send.finish() {}
+            let _ = lock_srv_send.finish();
         }
         drop(link);
         watcher.await.unwrap();

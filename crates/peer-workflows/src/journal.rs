@@ -160,7 +160,10 @@ impl SessionEvent {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn apply(
         &self,
         kernel: &mut Kernel,
@@ -198,7 +201,10 @@ impl SessionEvent {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub(crate) fn apply_cached(
         &self,
         kernel: &mut Kernel,

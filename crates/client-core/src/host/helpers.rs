@@ -152,7 +152,10 @@ pub(super) fn format_transport_addrs(addrs: &[iroh::TransportAddr]) -> Vec<Strin
         .filter_map(|addr| match addr {
             iroh::TransportAddr::Ip(sock) => Some(sock.to_string()),
             iroh::TransportAddr::Relay(relay) => Some(relay.to_string()),
-            #[allow(unreachable_patterns)]
+            #[allow(
+                unreachable_patterns,
+                reason = "iroh::TransportAddr is non_exhaustive across transport updates"
+            )]
             _ => None,
         })
         .collect()

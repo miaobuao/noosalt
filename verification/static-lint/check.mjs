@@ -380,6 +380,7 @@ const REQUIRED_PANIC_FREE_LINTS = [
   'clippy::unwrap_used',
   'clippy::expect_used',
   'clippy::panic',
+  'clippy::let_underscore_must_use',
 ];
 
 export function checkPanicFreeCrates(crateLibs) {
@@ -415,6 +416,65 @@ export function checkBoundedDecoderAllocations(rustFiles) {
       errors.push(
         `${relPath}:${line}: unbounded \`Vec::with_capacity(... as usize)\` is forbidden in production Rust; use Decoder::decode_vec / Decoder::bounded_vec or usize::try_from`,
       );
+    }
+  }
+  return errors;
+}
+
+const TEST_ONLY_SRC_FILE_RE = /(?:^|\/)(?:tests\.rs|tests\/.*|[^/]+_tests\.rs)$/;
+
+export function checkNoEmptyErrDiscard(rustFiles) {
+  const errors = [];
+  const patRe = /(?:\bif|&&)\s+let\s+Err\s*\(/g;
+  for (const { relPath, text } of rustFiles) {
+    if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;
+    if (TEST_ONLY_SRC_FILE_RE.test(relPath)) continue;
+    const clean = stripRustTestsAndComments(text);
+    const n = clean.length;
+    for (const m of clean.matchAll(patRe)) {
+      // Advance past the `Err(...)` pattern and `=`, then scan balanced tokens to the `if` body `{`.
+      let i = m.index + m[0].length - 1; // points at '(' of `Err(`
+      let pDepth = 0;
+      let bDepth = 0;
+      let cDepth = 0;
+      let seenEq = false;
+      while (i < n) {
+        const ch = clean[i];
+        if (ch === '"' || (ch === 'b' && clean[i + 1] === '"')) {
+          i = skipQuoted(clean, ch === 'b' ? i + 1 : i, '"') + 1;
+          continue;
+        }
+        if ((ch === 'r' || (ch === 'b' && clean[i + 1] === 'r')) && /^b?r#*"/.test(clean.slice(i, i + 16))) {
+          i = skipRawString(clean, i) + 1;
+          continue;
+        }
+        if (ch === '(') pDepth += 1;
+        else if (ch === ')') pDepth -= 1;
+        else if (ch === '[') bDepth += 1;
+        else if (ch === ']') bDepth -= 1;
+        else if (ch === '=' && pDepth === 0 && bDepth === 0 && cDepth === 0 && !seenEq) {
+          seenEq = true;
+        } else if (ch === ';' && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+          break;
+        } else if (ch === '{') {
+          if (seenEq && pDepth === 0 && bDepth === 0 && cDepth === 0) {
+            let k = i + 1;
+            while (k < n && /\s/.test(clean[k])) k += 1;
+            if (k < n && clean[k] === '}') {
+              const line = clean.slice(0, m.index).split('\n').length;
+              errors.push(
+                `${relPath}:${line}: empty \`if let Err(...) = ... {}\` error-discard bypass is forbidden in production Rust; propagate/handle the error or document a best-effort discard with #[expect(clippy::let_underscore_must_use, reason = "...")]`,
+              );
+            }
+            break;
+          }
+          cDepth += 1;
+        } else if (ch === '}') {
+          if (cDepth === 0) break;
+          cDepth -= 1;
+        }
+        i += 1;
+      }
     }
   }
   return errors;
@@ -805,6 +865,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkCrateLintParity(rootTomlText, memberManifests),
     ...checkPanicFreeCrates(crateLibs),
     ...checkBoundedDecoderAllocations(rustFiles),
+    ...checkNoEmptyErrDiscard(rustFiles),
     ...checkRustPurity(rustFiles),
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),

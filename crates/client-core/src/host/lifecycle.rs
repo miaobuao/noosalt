@@ -99,8 +99,13 @@ fn cleanup_blank_native_dir(dir: &Path, key_file: Option<&str>) -> Result<(), Cl
         for entry in entries.flatten() {
             if let Some(s) = entry.file_name().to_str()
                 && (s == kname || s.starts_with(&format!("{kname}.noosalt-store-key-v1")))
-                && let Err(_err) = std::fs::remove_file(entry.path())
-            {}
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort removal of stale key files during local account purge"
+                )]
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
     Ok(())
@@ -522,9 +527,13 @@ pub(crate) async fn open_node_with_binding(
                         &mut entropy,
                     ) {
                         Ok(status) => {
-                            if status.phase == EnrolleePairingPhase::Enrolled
-                                && let Err(_err) = save_subject_hint(&dir, status.local_subject)
-                            {}
+                            if status.phase == EnrolleePairingPhase::Enrolled {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "subject hint is an optional UI cache; authoritative state is in the store"
+                                )]
+                                let _ = save_subject_hint(&dir, status.local_subject);
+                            }
                             host
                         }
                         Err(ProductError::Host(HostError::Session(
@@ -710,10 +719,13 @@ pub(crate) async fn open_node_with_binding(
                         &mut entropy,
                     ) {
                         Ok(status) => {
-                            if status.phase == EnrolleePairingPhase::Enrolled
-                                && let Err(_err) =
-                                    save_subject_hint(&data_dir, status.local_subject)
-                            {}
+                            if status.phase == EnrolleePairingPhase::Enrolled {
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "subject hint is an optional UI cache; authoritative state is in the store"
+                                )]
+                                let _ = save_subject_hint(&data_dir, status.local_subject);
+                            }
                             host
                         }
                         Err(ProductError::Host(HostError::Session(
@@ -773,7 +785,10 @@ pub(crate) async fn open_node_with_binding(
             StaticTreeBackend::from_assets(sys_apps::system_assets())
                 .map_err(|e| map_vfs_error("init sys assets", e))?,
         );
-        #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))]
+        #[cfg_attr(
+            not(target_arch = "wasm32"),
+            expect(unused_mut, reason = "cfg is mutated only in wasm32 builds")
+        )]
         let mut cfg = RuntimeConfig::new(CLIENT_IDENTITY_PROFILE, CLIENT_PROTOCOL_PROFILE);
         #[cfg(target_arch = "wasm32")]
         {
@@ -836,7 +851,11 @@ pub(crate) async fn open_node_with_binding(
 }
 
 async fn close_entry(
-    #[cfg_attr(not(target_arch = "wasm32"), expect(unused_mut))] mut entry: NodeEntry,
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(unused_mut, reason = "entry is mutated only in wasm32 builds")
+    )]
+    mut entry: NodeEntry,
     #[cfg(target_arch = "wasm32")] closing: Result<NamespaceAccess, ClientError>,
 ) -> Result<(), ClientError> {
     entry.handle.shutdown().await;
@@ -938,7 +957,13 @@ pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
             .map_err(|e| ClientError::from_runtime("status", &e))?;
         if let Some(subj) = status.subject {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Err(_err) = save_subject_hint(Path::new(&dir), subj) {}
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "subject hint is an optional UI cache; authoritative state is in the store"
+                )]
+                let _ = save_subject_hint(Path::new(&dir), subj);
+            }
             #[cfg(target_arch = "wasm32")]
             if save_subject_hint(&dir, subj).unwrap_or(false) {
                 flush_if_web_for_handle(&dir, &handle).await?;

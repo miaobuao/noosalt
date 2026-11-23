@@ -1,4 +1,7 @@
-#![allow(clippy::large_futures)]
+#![allow(
+    clippy::large_futures,
+    reason = "async integration tests combine multi-peer handshake and transfer futures inline"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use peer_transport::TransportError;
@@ -258,7 +261,7 @@ async fn proof_signatures_transcripts_roles_and_exact_stream_end_are_verified() 
                 send.write_all(&encoded).await.unwrap();
                 send.finish().unwrap();
                 // The tested side may close after rejecting our bytes.
-                if let Err(_err) = recv.read_to_end(385).await {}
+                let _ = recv.read_to_end(385).await;
             });
             match fault {
                 ProofFault::Signature => assert!(matches!(

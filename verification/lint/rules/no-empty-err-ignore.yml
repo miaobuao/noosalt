@@ -1,0 +1,31 @@
+id: no-empty-err-ignore
+language: Rust
+severity: error
+message: Empty `if let Err(...) = ... {}` error-discard bypass is forbidden in production Rust; propagate/handle the error or document a deliberate best-effort discard with `#[expect(clippy::let_underscore_must_use, reason = "...")] let _ = ...;`.
+files:
+  - crates/*/src/**/*.rs
+ignores:
+  - crates/gui-bridge/src/frb_generated.rs
+  - crates/*/src/**/tests.rs
+  - crates/*/src/**/tests/**
+  - crates/*/src/**/*_tests.rs
+rule:
+  kind: if_expression
+  all:
+    - has:
+        field: consequence
+        kind: block
+        regex: "^\\{\\s*\\}$"
+    - has:
+        field: condition
+        any:
+          - kind: let_condition
+            has:
+              field: pattern
+              regex: "^Err\\("
+          - has:
+              stopBy: end
+              kind: let_condition
+              has:
+                field: pattern
+                regex: "^Err\\("

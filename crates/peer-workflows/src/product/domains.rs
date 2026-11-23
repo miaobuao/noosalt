@@ -383,7 +383,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn set_domain_group_member(
         &mut self,
         operation: OperationId,
@@ -416,7 +419,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn issue_write_resource_grant(
         &mut self,
         domain: AccessDomainId,
@@ -586,7 +592,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn set_domain_member(
         &mut self,
         rotation_operation: OperationId,
@@ -747,7 +756,10 @@ pub(crate) fn ensure_domain_created<R: Repository>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 pub(crate) fn ensure_domain_and_phase_ready<R: Repository>(
     session: &mut ResourceSession<R>,
     caller: &Caller,
@@ -847,7 +859,10 @@ pub(crate) fn seal_domain_with_nonce<R: Repository>(
     Ok(Some(control))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 pub(crate) fn set_domain_member_inner<R: Repository>(
     session: &mut ResourceSession<R>,
     caller: &Caller,

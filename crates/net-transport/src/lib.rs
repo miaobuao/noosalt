@@ -1,6 +1,11 @@
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::let_underscore_must_use
+    )
 )]
 
 //! Pure QUIC/iroh endpoint, framing, and ALPN router without identity,

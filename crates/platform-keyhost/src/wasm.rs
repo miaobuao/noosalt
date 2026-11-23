@@ -165,9 +165,13 @@ async fn request_persistent_storage_best_effort() {
     let Ok(storage) = storage_val.dyn_into::<StorageManager>() else {
         return;
     };
-    if let Ok(promise) = storage.persist()
-        && let Err(_err) = JsFuture::from(promise).await
-    {}
+    if let Ok(promise) = storage.persist() {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "StorageManager.persist() is an advisory browser durability request"
+        )]
+        let _ = JsFuture::from(promise).await;
+    }
 }
 
 struct OneshotState<T> {
@@ -259,12 +263,20 @@ struct TransactionCallbacks {
     _on_abort: Closure<dyn FnMut(Event)>,
 }
 
+fn abort_tx_best_effort(tx: &IdbTransaction) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "IDB abort throws InvalidStateError if the transaction has already entered its terminal state"
+    )]
+    let _ = tx.abort();
+}
+
 impl Drop for TransactionCallbacks {
     fn drop(&mut self) {
         if !self.finished {
             // This is only a best-effort safeguard for a dropped bare future;
             // the namespace owner must still retain the lease until termination.
-            if let Err(_err) = self.tx.abort() {}
+            abort_tx_best_effort(&self.tx);
         }
         self.tx.set_oncomplete(None);
         self.tx.set_onabort(None);
@@ -336,7 +348,7 @@ async fn write_transaction(
     if submit_failed {
         // A previous request may already be queued. Even if abort throws, wait
         // for the transaction's actual abort or completion before returning.
-        if let Err(_err) = transaction.tx.abort() {}
+        abort_tx_best_effort(&transaction.tx);
     }
     // Request errors bubble before abort and are not transaction terminal events.
     let result = terminal.await;
@@ -387,9 +399,13 @@ async fn open_keyhost_idb(namespace: &str) -> Result<IdbDatabase, KeyHostError> 
         {
             let existing = db.object_store_names();
             for store_name in ALL_KEYHOST_STORES {
-                if !existing.contains(store_name)
-                    && let Err(_err) = db.create_object_store(store_name)
-                {}
+                if !existing.contains(store_name) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "IDB onupgradeneeded JS callback returns (); missing stores surface when opening transactions"
+                    )]
+                    let _ = db.create_object_store(store_name);
+                }
             }
         }
     });
@@ -489,7 +505,7 @@ async fn read_keyhost_records(
             async { Ok((kek.await?, keys.await?, values.await?)) }.await
         }
         Err(_) => {
-            if let Err(_err) = transaction.tx.abort() {}
+            abort_tx_best_effort(&transaction.tx);
             Err(KeyHostError::Unavailable)
         }
     };
@@ -602,7 +618,7 @@ pub async fn inspect_store_key_host_for_initialization(
         }
         Ok(None) => Err(KeyHostError::InvalidKey),
         Err(_) => {
-            if let Err(_err) = transaction.tx.abort() {}
+            abort_tx_best_effort(&transaction.tx);
             Err(KeyHostError::Unavailable)
         }
     };
@@ -1041,12 +1057,9 @@ mod tests {
     impl Drop for MethodOverride {
         fn drop(&mut self) {
             if self.had_own {
-                if let Err(_err) = Reflect::set(&self.target, &self.key, &self.original) {}
+                let _ = Reflect::set(&self.target, &self.key, &self.original);
             } else {
-                if let Err(_err) =
-                    Reflect::delete_property(self.target.unchecked_ref::<Object>(), &self.key)
-                {
-                }
+                let _ = Reflect::delete_property(self.target.unchecked_ref::<Object>(), &self.key);
             }
         }
     }

@@ -570,7 +570,7 @@ mod windows_host {
                 {
                     return Err(Error::Conflict);
                 }
-                if let Err(_err) = std::fs::remove_file(&self.staging) {}
+                remove_staging_best_effort(&self.staging);
                 return Ok(RecoveryMaterial::from_persisted_card(self.target, card));
             }
             if let Some(staged_card) = read_card_path(&self.staging)? {
@@ -642,6 +642,14 @@ mod windows_host {
         }
     }
 
+    fn remove_staging_best_effort(path: &Path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "recovery card is already published or aborted; unlinking staging file is best-effort cleanup"
+        )]
+        let _ = std::fs::remove_file(path);
+    }
+
     fn publish_recovery_hard_link(
         staging: &Path,
         path: &Path,
@@ -649,7 +657,7 @@ mod windows_host {
     ) -> Result<(), Error> {
         match std::fs::hard_link(staging, path) {
             Ok(()) => {
-                if let Err(_err) = std::fs::remove_file(staging) {}
+                remove_staging_best_effort(staging);
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -657,7 +665,7 @@ mod windows_host {
                 if existing.id() != expected_card_id {
                     return Err(Error::Conflict);
                 }
-                if let Err(_err) = std::fs::remove_file(staging) {}
+                remove_staging_best_effort(staging);
                 Ok(())
             }
             Err(_) => Err(Error::OutcomeUnknown),

@@ -51,8 +51,13 @@ mod native {
                 Some(path) => {
                     if let Some(parent) = path.parent()
                         && !parent.as_os_str().is_empty()
-                        && let Err(_err) = std::fs::create_dir_all(parent)
-                    {}
+                    {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "approve_target validates the parent directory and reports the canonical KeyHostError"
+                        )]
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     Ok(Self::File(FileStoreKeyHost::approve_target(path)?))
                 }
                 None => {
@@ -395,7 +400,11 @@ mod native {
         })?;
         let mut tmp_name = leaf.to_os_string();
         tmp_name.push(".tmp");
-        if let Err(_err) = unlinkat(&parent, &tmp_name, AtFlags::empty()) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "stale staging file may not exist before atomic openat(O_CREAT|O_EXCL)"
+        )]
+        let _ = unlinkat(&parent, &tmp_name, AtFlags::empty());
         let mut tmp = File::from(
             openat(
                 &parent,
@@ -595,7 +604,10 @@ mod wasm_host {
         flush_store_key_host(namespace).await
     }
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "compile-time trait-bound assertion that ClientKeyHost implements StoreKeyHost"
+    )]
     fn _assert_store_key_host(
         host: &mut ClientKeyHost,
         store: LocalStoreId,

@@ -20,7 +20,7 @@ fn temp_root(name: &str) -> PathBuf {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(_err) = std::fs::remove_dir_all(&dir) {}
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp root");
     dir
 }
@@ -288,8 +288,8 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
             },
             || {
                 Box::pin(async move {
-                    if let Err(_err) = host::trigger_sync(node_a2).await {}
-                    if let Err(_err) = host::trigger_sync(remote_node).await {}
+                    let _ = host::trigger_sync(node_a2).await;
+                    let _ = host::trigger_sync(remote_node).await;
                 })
             },
         )
@@ -306,8 +306,8 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
             },
             || {
                 Box::pin(async move {
-                    if let Err(_err) = host::trigger_sync(node_a2).await {}
-                    if let Err(_err) = host::trigger_sync(remote_node).await {}
+                    let _ = host::trigger_sync(node_a2).await;
+                    let _ = host::trigger_sync(remote_node).await;
                 })
             },
         )
@@ -328,8 +328,8 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
             },
             || {
                 Box::pin(async move {
-                    if let Err(_err) = host::trigger_sync(remote_node).await {}
-                    if let Err(_err) = host::trigger_sync(node_a2).await {}
+                    let _ = host::trigger_sync(remote_node).await;
+                    let _ = host::trigger_sync(node_a2).await;
                 })
             },
         )
@@ -391,7 +391,7 @@ fn multi_account_isolation_background_sync_duplicate_guard_and_purge() {
         close_accounts_workspace(root_str)
             .await
             .expect("close final workspace");
-        if let Err(_err) = std::fs::remove_dir_all(&root) {}
+        let _ = std::fs::remove_dir_all(&root);
     });
 }
 
@@ -549,7 +549,7 @@ fn space_custom_logo_manifest_cache_and_role_guard() {
         );
 
         host::close_node(node).await.expect("close node");
-        if let Err(_err) = std::fs::remove_dir_all(&root) {}
+        let _ = std::fs::remove_dir_all(&root);
     });
 }
 
@@ -640,6 +640,6 @@ fn client_preferences_persist_across_reopen_account_switch_and_last_removal() {
         close_accounts_workspace(root_str)
             .await
             .expect("close final");
-        if let Err(_err) = std::fs::remove_dir_all(&root) {}
+        let _ = std::fs::remove_dir_all(&root);
     });
 }

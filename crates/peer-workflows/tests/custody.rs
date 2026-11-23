@@ -694,7 +694,7 @@ fn custody_mutations_survive_before_after_commit_and_recovery_barrier_faults() {
             assert!(!status.active);
         }
     }
-    if let Err(_err) = owner_objects.read(ordered_objects[0].0) {}
+    let _ = owner_objects.read(ordered_objects[0].0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

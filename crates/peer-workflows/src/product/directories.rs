@@ -105,7 +105,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_directory(
         &mut self,
         create_operation: OperationId,
@@ -128,7 +131,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_directory_with_policy(
         &mut self,
         create_operation: OperationId,

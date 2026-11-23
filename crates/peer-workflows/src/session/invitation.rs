@@ -55,7 +55,10 @@ impl<R: Repository> ResourceSession<R> {
         self.store.verify_effect(key, *revision, *fingerprint)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_domain_invitation(
         &mut self,
         caller: &Caller,
@@ -351,7 +354,10 @@ impl<R: Repository> ResourceSession<R> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn claim_domain_invitation(
         &mut self,
         caller: &Caller,

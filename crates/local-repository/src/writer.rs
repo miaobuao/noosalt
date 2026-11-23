@@ -91,7 +91,11 @@ impl Drop for WriterLock {
     fn drop(&mut self) {
         // A concurrent spawn can inherit this file description until exec.
         // Closing only our fd would leave the writer spuriously locked.
-        if let Err(_err) = self.file.unlock() {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate errors while releasing the advisory writer lock"
+        )]
+        let _ = self.file.unlock();
     }
 }
 

@@ -254,7 +254,7 @@ fn format_exit_worker() {
     let mut reservation = SqliteRepository::reserve_create(database).unwrap();
     reservation.bind_installation(STORE).unwrap();
     reservation.fault.set(Some((BOUNDARIES[boundary], true)));
-    if let Err(_err) = reservation.finish() {}
+    let _ = reservation.finish();
     panic!("expected abrupt exit at the format boundary")
 }
 

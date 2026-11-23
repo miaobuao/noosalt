@@ -28,7 +28,10 @@ fn copy_repository(repository: &TestRepository) -> TestRepository {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 fn sign_domain_control_on(
     domain: AccessDomainId,
     predecessor: DomainControlId,

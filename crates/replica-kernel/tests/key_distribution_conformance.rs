@@ -1,4 +1,8 @@
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
@@ -235,7 +239,10 @@ fn recipient_for_device(device: &replica_kernel::identity::VerifiedDevice) -> En
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn build_external_distribution(
     kernel: &Kernel,
     actors: &[ActorKeys; 4],

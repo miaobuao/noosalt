@@ -1,4 +1,7 @@
-#![allow(clippy::large_futures)]
+#![allow(
+    clippy::large_futures,
+    reason = "async integration tests combine multi-peer handshake and transfer futures inline"
+)]
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
@@ -62,7 +65,7 @@ impl ScratchDir {
             "noosalt-pairing-test-{}-{tag}-{seq}",
             std::process::id()
         ));
-        if let Err(_err) = std::fs::remove_dir_all(&path) {}
+        let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).unwrap();
         #[cfg(unix)]
         {
@@ -79,7 +82,7 @@ impl ScratchDir {
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        if let Err(_err) = std::fs::remove_dir_all(&self.path) {}
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -863,7 +866,10 @@ async fn sync_file_body(
     sender.host().reauthenticate_caller().unwrap();
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 async fn sync_directory_and_files(
     client_link: &DeviceConnection,
     server_link: &DeviceConnection,

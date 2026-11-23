@@ -17,7 +17,10 @@ use replica_kernel::{
 
 use super::*;
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 fn sign_domain_control(
     domain: AccessDomainId,
     predecessor: DomainControlId,

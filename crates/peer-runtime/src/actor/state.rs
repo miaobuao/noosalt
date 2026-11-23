@@ -61,7 +61,10 @@ pub(crate) struct RuntimeState<R: InstallationRepository, O: ObjectRepository> {
     pub protocol_profile: ProtocolProfileId,
     pub max_frame_bytes: usize,
     pub poll_interval: Duration,
-    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(dead_code, reason = "read only in wasm32 storage fencing paths")
+    )]
     pub storage_namespace: Option<String>,
     #[cfg(target_arch = "wasm32")]
     pub storage_generation: Option<local_repository::wasm::NamespaceGeneration>,
@@ -845,7 +848,10 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             .unwrap_or(false)
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), expect(dead_code))]
+    #[cfg_attr(
+        not(target_arch = "wasm32"),
+        expect(dead_code, reason = "used only in wasm32 storage fencing paths")
+    )]
     pub(crate) fn storage_namespace(&self) -> Option<String> {
         self.state
             .lock()
@@ -853,15 +859,25 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             .and_then(|guard| guard.storage_namespace.clone())
     }
 
+    pub(crate) fn update_state_if_active(&self, f: impl FnOnce(&mut RuntimeState<R, O>)) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background state updates are intentionally skipped once the runtime is shut down or faulted"
+        )]
+        let _ = self.with_state(|state| {
+            f(state);
+            Ok(())
+        });
+    }
+
     pub(crate) fn notify_sync_work(&self) {
         let local_ep = self.endpoint.id();
-        if let Err(_err) = self.with_state(|state| {
+        self.update_state_if_active(|state| {
             state.peer_idle.clear();
             if state.host.as_ref().is_some_and(|h| h.caller().is_ok()) {
                 state.collect_sync_peers_with_backoff(local_ep, true);
             }
-            Ok(())
-        }) {}
+        });
         self.work_notify.notify_one();
     }
 
@@ -870,7 +886,7 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
         progress: DomainSyncProgress,
         force_emit: bool,
     ) {
-        if let Err(_err) = self.with_state(|state| {
+        self.update_state_if_active(|state| {
             let domain = progress.domain;
             let now = Instant::now();
             let phase_changed =
@@ -884,38 +900,41 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
                 state.last_progress_emit.insert(domain, now);
                 state.emit(ProductEvent::DomainSyncProgress { domain });
             }
-            Ok(())
-        }) {}
+        });
     }
 
     pub(crate) fn clear_domain_sync_progress(&self, domain: AccessDomainId) {
-        if let Err(_err) = self.with_state(|state| {
+        self.update_state_if_active(|state| {
             let had = state.domain_sync_progress.remove(&domain).is_some();
             state.last_progress_emit.remove(&domain);
             if had {
                 state.emit(ProductEvent::DomainSyncProgress { domain });
             }
-            Ok(())
-        }) {}
+        });
+    }
+
+    fn send_gossip(&self, event: OutboundGossipEvent) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "gossip worker receiver is dropped only during runtime shutdown"
+        )]
+        let _ = self.gossip_tx.send(event);
     }
 
     pub(crate) fn notify_domain_gossip(&self, domain: AccessDomainId, hint: SyncHintKind) {
-        if let Err(_err) = self
-            .gossip_tx
-            .send(OutboundGossipEvent::DomainHint { domain, hint })
-        {}
+        self.send_gossip(OutboundGossipEvent::DomainHint { domain, hint });
     }
 
     pub(crate) fn notify_user_gossip(&self) {
-        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::UserHint) {}
+        self.send_gossip(OutboundGossipEvent::UserHint);
     }
 
     pub(crate) fn reconcile_gossip_topics(&self) {
-        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::ReconcileTopics) {}
+        self.send_gossip(OutboundGossipEvent::ReconcileTopics);
     }
 
     pub(crate) fn reset_gossip_topics(&self) {
-        if let Err(_err) = self.gossip_tx.send(OutboundGossipEvent::ResetAllTopics) {}
+        self.send_gossip(OutboundGossipEvent::ResetAllTopics);
     }
 
     pub(crate) fn take_peer_hints(&self, peer_ep: EndpointId) -> PeerSyncHints {
@@ -1034,13 +1053,21 @@ impl<R: InstallationRepository, O: ObjectRepository> RuntimeInner<R, O> {
             guard.storage_fault.get_or_insert(error);
             guard.sync_state.retire();
         }
-        if let Err(_err) = self.shutdown_tx.send(true) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background tasks may already have exited and dropped their shutdown watch receivers"
+        )]
+        let _ = self.shutdown_tx.send(true);
         self.work_notify.notify_waiters();
         self.event_notify.notify_waiters();
         // Stop already-open streams as well as new work. Bytes queued before
         // the fault cannot be recalled; the host remains owned until close.
         self.close_all_peer_connections().await;
-        if let Err(_err) = self.gossip.shutdown().await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "gossip shutdown during storage fault teardown is best-effort"
+        )]
+        let _ = self.gossip.shutdown().await;
         self.endpoint.close().await;
     }
 }

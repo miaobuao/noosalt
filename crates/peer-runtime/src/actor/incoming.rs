@@ -84,13 +84,16 @@ async fn handle_incoming_transport<
         let peer_ep = net.peer_endpoint();
         let remotes = net.remote_transport_addrs();
         drop(permit);
-        if let Err(_err) = inner.with_state(|state| {
+        inner.update_state_if_active(|state| {
             for addr in &remotes {
                 state.record_peer_addr_if_new(peer_ep, addr.clone());
             }
-            Ok(())
-        }) {}
-        if let Err(_err) = inner.gossip.handle_connection(net.into_raw()).await {}
+        });
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "per-connection gossip handler failures terminate only that accepted peer connection"
+        )]
+        let _ = inner.gossip.handle_connection(net.into_raw()).await;
         return;
     }
     let Ok((transport, watcher)) = TransportConnection::from_net(net) else {
@@ -102,10 +105,11 @@ async fn handle_incoming_transport<
 
     let _keep_inv = match transport.protocol() {
         TransportProtocol::Pairing => {
-            if let Err(_err) =
-                handle_incoming_pairing(&inner, peer_ep, &remotes, transport, permit).await
-            {
-            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "incoming peer connection errors terminate only this peer session"
+            )]
+            let _ = handle_incoming_pairing(&inner, peer_ep, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::Invitation => {
@@ -115,27 +119,35 @@ async fn handle_incoming_transport<
                 .flatten()
         }
         TransportProtocol::Replication => {
-            if let Err(_err) =
-                handle_incoming_replication(&inner, &remotes, transport, permit).await
-            {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "incoming peer connection errors terminate only this peer session"
+            )]
+            let _ = handle_incoming_replication(&inner, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::RealtimeCrdt => {
-            if let Err(_err) =
-                handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await
-            {
-            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "incoming peer connection errors terminate only this peer session"
+            )]
+            let _ = handle_incoming_realtime_crdt(&inner, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::Recovery => {
-            if let Err(_err) =
-                handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await
-            {
-            }
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "incoming peer connection errors terminate only this peer session"
+            )]
+            let _ = handle_incoming_recovery(&inner, peer_ep, &remotes, transport, permit).await;
             None
         }
         TransportProtocol::PublicRead => {
-            if let Err(_err) = handle_incoming_public_read(&inner, transport, permit).await {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "incoming peer connection errors terminate only this peer session"
+            )]
+            let _ = handle_incoming_public_read(&inner, transport, permit).await;
             None
         }
         TransportProtocol::Custom(_) => {
@@ -152,7 +164,12 @@ async fn handle_incoming_transport<
             _ = &mut watch_task => {}
             () = sleep(Duration::from_secs(5)) => {}
         }
-    } else if let Err(_err) = watch_task.await {
+    } else {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "connection watcher join completes cleanup regardless of cancellation"
+        )]
+        let _ = watch_task.await;
     }
 }
 
@@ -190,15 +207,14 @@ async fn handle_incoming_pairing<
     };
     drop(permit);
     let (_ceremony_id, conn_a) = ceremony?;
-    if let Err(_err) = inner.with_state(|state| {
+    inner.update_state_if_active(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
         state.emit(ProductEvent::PairingUpdated {
             ceremony: conn_a.ceremony(),
         });
-        Ok(())
-    }) {}
+    });
 
     loop {
         if *shutdown_rx.borrow() || inner.is_shutdown() {
@@ -331,21 +347,21 @@ async fn handle_incoming_recovery<
                     match apply_res {
                         Ok(()) => {
                             let local_ep = inner.endpoint.id();
-                            if let Err(_err) = inner.with_state(|state| {
+                            inner.update_state_if_active(|state| {
                                 for addr in remotes {
                                     state.record_peer_hint(peer_ep, addr.clone());
                                 }
-                                let host = state.host()?;
-                                let lock_state = host.lock_state();
-                                let subject = host.status().subject;
-                                state.sync_state.bump_epoch();
-                                state.events.append(ProductEvent::HostChanged {
-                                    lock_state,
-                                    subject,
-                                });
-                                state.collect_sync_peers(local_ep);
-                                Ok(())
-                            }) {}
+                                if let Ok(host) = state.host() {
+                                    let lock_state = host.lock_state();
+                                    let subject = host.status().subject;
+                                    state.sync_state.bump_epoch();
+                                    state.events.append(ProductEvent::HostChanged {
+                                        lock_state,
+                                        subject,
+                                    });
+                                    state.collect_sync_peers(local_ep);
+                                }
+                            });
                             inner.work_notify.notify_one();
                             RecoveryPublishResponse::Accepted
                         }
@@ -420,30 +436,31 @@ async fn handle_incoming_invitation<
     let (inv_id, response, keep_conn) = res?;
     let local_ep = inner.endpoint.id();
     let mut accepted_domain = None;
-    if let Err(_err) = inner.with_state(|state| {
-        match response {
-            InvitationClaimResponse::Admitted { domain, .. }
-            | InvitationClaimResponse::PendingManagementHost { domain, .. } => {
-                for addr in remotes {
-                    state.record_peer_hint(peer_ep, addr.clone());
-                }
-                state.emit(ProductEvent::InvitationUpdated {
-                    invitation: inv_id,
-                    domain,
-                    space: None,
-                });
-                state.collect_sync_peers(local_ep);
-                accepted_domain = Some(domain);
+    inner.update_state_if_active(|state| match response {
+        InvitationClaimResponse::Admitted { domain, .. }
+        | InvitationClaimResponse::PendingManagementHost { domain, .. } => {
+            for addr in remotes {
+                state.record_peer_hint(peer_ep, addr.clone());
             }
-            InvitationClaimResponse::Rejected => {
+            state.emit(ProductEvent::InvitationUpdated {
+                invitation: inv_id,
+                domain,
+                space: None,
+            });
+            state.collect_sync_peers(local_ep);
+            accepted_domain = Some(domain);
+        }
+        InvitationClaimResponse::Rejected => {
+            if let Ok(host) = state.host() {
+                let lock_state = host.lock_state();
+                let subject = host.status().subject;
                 state.emit(ProductEvent::HostChanged {
-                    lock_state: state.host()?.lock_state(),
-                    subject: state.host()?.status().subject,
+                    lock_state,
+                    subject,
                 });
             }
         }
-        Ok(())
-    }) {}
+    });
     if let Some(domain) = accepted_domain {
         inner.reconcile_gossip_topics();
         inner.notify_domain_gossip(domain, SyncHintKind::DomainControlUpdated);
@@ -472,27 +489,22 @@ async fn handle_incoming_replication<
             let handshake = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
-                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
-                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
                     let peer_subject = host
                         .host()
                         .session()?
                         .kernel()?
                         .subject_for_endpoint(peer_ep)?;
-                    let res = host
-                        .host_mut()
-                        .with_local_device(|session, caller, _signer| {
-                            Ok(transport.begin_device_session(
-                                session.kernel()?,
-                                caller,
-                                profile,
-                                peer_subject,
-                                entropy,
-                            ))
-                        });
-                    if let Err(_err) = host.reauthenticate_caller() {}
-                    let handshake = res??;
+                    let handshake = host.with_local_device_ref(|session, caller, _signer| {
+                        Ok(transport.begin_device_session(
+                            session.kernel()?,
+                            caller,
+                            profile,
+                            peer_subject,
+                            entropy,
+                        ))
+                    })??;
                     Ok(handshake)
                 })
                 .await
@@ -503,12 +515,11 @@ async fn handle_incoming_replication<
                 .await?;
             let proving = inner
                 .with_committed_state(|state| {
-                    let host = state.host_mut()?;
-                    let res = host.host_mut().with_local_device(|session, _, signer| {
+                    let host = state.host()?;
+                    let proving = host.with_local_device_ref(|session, _, signer| {
                         Ok(hello.prove(session.kernel()?, signer))
-                    });
-                    if let Err(_err) = host.reauthenticate_caller() {}
-                    Ok(res??)
+                    })??;
+                    Ok(proving)
                 })
                 .await
                 .map_err(runtime_to_transport)?;
@@ -522,12 +533,11 @@ async fn handle_incoming_replication<
     };
     drop(permit);
     let connection = auth_res?;
-    if let Err(_err) = inner.with_state(|state| {
+    inner.update_state_if_active(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
-        Ok(())
-    }) {}
+    });
 
     #[cfg(not(target_arch = "wasm32"))]
     type StreamFuture<'a> = Pin<Box<dyn Future<Output = Result<(), TransportError>> + Send + 'a>>;

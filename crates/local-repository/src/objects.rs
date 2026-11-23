@@ -256,9 +256,13 @@ impl FileObjectRepository {
             return Err(RepositoryError::Corrupt);
         }
         let mut bytes = Vec::new();
-        if let Ok(length) = usize::try_from(metadata.len())
-            && let Err(_err) = bytes.try_reserve_exact(length.saturating_add(1))
-        {}
+        if let Ok(length) = usize::try_from(metadata.len()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "preallocation hint only; read_to_end handles exact growth and IO errors"
+            )]
+            let _ = bytes.try_reserve_exact(length.saturating_add(1));
+        }
         File::open(&path)
             .map_err(unavailable)?
             .read_to_end(&mut bytes)
@@ -400,7 +404,7 @@ impl FileObjectRepository {
                         if self.read(id)?.as_ref() != Some(object) {
                             return Err(RepositoryError::Corrupt);
                         }
-                        if let Err(_err) = std::fs::remove_file(&staged) {}
+                        remove_staged_best_effort(&staged);
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -413,12 +417,12 @@ impl FileObjectRepository {
             )))]
             {
                 match std::fs::hard_link(&staged, &target) {
-                    Ok(()) => if let Err(_err) = std::fs::remove_file(&staged) {},
+                    Ok(()) => remove_staged_best_effort(&staged),
                     Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                         if self.read(id)?.as_ref() != Some(object) {
                             return Err(RepositoryError::Corrupt);
                         }
-                        if let Err(_err) = std::fs::remove_file(&staged) {}
+                        remove_staged_best_effort(&staged);
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -588,7 +592,7 @@ impl FileObjectRepository {
                     Ok(()) => {}
                     Err(rustix::io::Errno::EXIST) => {
                         self.verify_existing_and_sync(entry.id, &entry.target, entry.object)?;
-                        if let Err(_err) = std::fs::remove_file(&entry.staged) {}
+                        remove_staged_best_effort(&entry.staged);
                     }
                     Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL) => {
                         match std::fs::hard_link(&entry.staged, &entry.target) {
@@ -602,7 +606,7 @@ impl FileObjectRepository {
                             }
                             Err(_) => return Err(RepositoryError::OutcomeUnknown),
                         }
-                        if let Err(_err) = std::fs::remove_file(&entry.staged) {}
+                        remove_staged_best_effort(&entry.staged);
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
@@ -621,7 +625,7 @@ impl FileObjectRepository {
                     }
                     Err(_) => return Err(RepositoryError::OutcomeUnknown),
                 }
-                if let Err(_err) = std::fs::remove_file(&entry.staged) {}
+                remove_staged_best_effort(&entry.staged);
             }
         }
         self.objects
@@ -707,12 +711,7 @@ impl FileObjectRepository {
                 .commit()
                 .map_err(|_| RepositoryError::OutcomeUnknown)?;
             self.drain_inline_vacuum();
-            if let Err(_err) =
-                self.inline_db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                        row.get::<_, u32>(0)
-                    })
-            {}
+            checkpoint_wal_best_effort(&self.inline_db);
             #[cfg(unix)]
             {
                 self.synced_inline_wal_id = None;
@@ -748,15 +747,29 @@ impl FileObjectRepository {
     }
 }
 
+fn remove_staged_best_effort(path: &Path) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "target object is already published; unlinking the staging path is best-effort cleanup"
+    )]
+    let _ = std::fs::remove_file(path);
+}
+
+fn checkpoint_wal_best_effort(conn: &Connection) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "WAL checkpoint truncation is best-effort compaction; concurrent readers may keep WAL busy"
+    )]
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, u32>(0)
+    });
+}
+
 impl Drop for FileObjectRepository {
     fn drop(&mut self) {
-        if !self.recovery_required
-            && let Err(_err) =
-                self.inline_db
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                        row.get::<_, u32>(0)
-                    })
-        {}
+        if !self.recovery_required {
+            checkpoint_wal_best_effort(&self.inline_db);
+        }
     }
 }
 
@@ -815,7 +828,11 @@ impl ObjectRepository for FileObjectRepository {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .ok()?;
-        if let Err(_err) = inline_db.busy_timeout(Duration::from_millis(50)) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "busy_timeout is an advisory contention hint for read-only snapshot connections"
+        )]
+        let _ = inline_db.busy_timeout(Duration::from_millis(50));
         Some(Box::new(FileObjectReader {
             root: self.root.clone(),
             store: self.store,
@@ -889,9 +906,13 @@ impl ConcurrentObjectReader for FileObjectReader {
             return Err(RepositoryError::Corrupt);
         }
         let mut bytes = Vec::new();
-        if let Ok(length) = usize::try_from(metadata.len())
-            && let Err(_err) = bytes.try_reserve_exact(length.saturating_add(1))
-        {}
+        if let Ok(length) = usize::try_from(metadata.len()) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "preallocation hint only; read_to_end handles exact growth and IO errors"
+            )]
+            let _ = bytes.try_reserve_exact(length.saturating_add(1));
+        }
         File::open(&path)
             .map_err(unavailable)?
             .read_to_end(&mut bytes)

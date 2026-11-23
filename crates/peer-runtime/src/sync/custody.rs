@@ -168,8 +168,8 @@ async fn run_custody_upload_task<
         changed = true;
     }
     client.finish()?;
-    if changed
-        && let Err(_err) = inner
+    if changed {
+        inner
             .with_committed_state(|state| {
                 if state.sync_state.is_current_epoch(epoch) {
                     state.emit(ProductEvent::ResourceUpdated {
@@ -179,8 +179,8 @@ async fn run_custody_upload_task<
                 }
                 Ok(())
             })
-            .await
-    {}
+            .await?;
+    }
     Ok((!unavailable, changed))
 }
 
@@ -287,8 +287,8 @@ async fn run_custody_verify_task<
         return Ok(false);
     }
     fetch.into_client()?.finish()?;
-    if changed
-        && let Err(_err) = inner
+    if changed {
+        inner
             .with_committed_state(|state| {
                 if state.sync_state.is_current_epoch(epoch) {
                     state.emit(ProductEvent::ResourceUpdated {
@@ -298,7 +298,7 @@ async fn run_custody_verify_task<
                 }
                 Ok(())
             })
-            .await
-    {}
+            .await?;
+    }
     Ok(changed)
 }

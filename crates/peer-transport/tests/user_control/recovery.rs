@@ -541,7 +541,7 @@ async fn bad_stream_frames_leave_recovery_connection_usable_and_into_transport_r
             cli_res,
             Err(TransportError::ReceiveBudget { maximum: 2, .. })
         ));
-        if let Err(_err) = srv_res {}
+        let _ = srv_res;
 
         // Verify a new stream on the exact same recovery connection succeeds.
         let opening = p_conn.begin_user_control(BUDGET).unwrap();

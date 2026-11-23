@@ -118,23 +118,19 @@ pub(super) async fn dial_realtime_connection<
     let handshake = inner
         .with_committed_state(|state| {
             let profile = state.protocol_profile;
-            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let r = host
-                .host_mut()
-                .with_local_device(|session, caller, _signer| {
-                    Ok(transport.into_observed().begin_device_session_for_alpn(
-                        session.kernel()?,
-                        caller,
-                        profile,
-                        peer_subject,
-                        crdt_doc::REALTIME_CRDT_ALPN,
-                        entropy,
-                    ))
-                });
-            if let Err(_err) = host.reauthenticate_caller() {}
-            Ok(r??)
+            let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
+            let handshake = host.with_local_device_ref(|session, caller, _signer| {
+                Ok(transport.into_observed().begin_device_session_for_alpn(
+                    session.kernel()?,
+                    caller,
+                    profile,
+                    peer_subject,
+                    crdt_doc::REALTIME_CRDT_ALPN,
+                    entropy,
+                ))
+            })??;
+            Ok(handshake)
         })
         .await?;
     let hello = inner
@@ -147,12 +143,11 @@ pub(super) async fn dial_realtime_connection<
         .await?;
     let proving = inner
         .with_committed_state(|state| {
-            let host = state.host_mut()?;
-            let r = host
-                .host_mut()
-                .with_local_device(|session, _, signer| Ok(hello.prove(session.kernel()?, signer)));
-            if let Err(_err) = host.reauthenticate_caller() {}
-            Ok(r??)
+            let host = state.host()?;
+            let proving = host.with_local_device_ref(|session, _, signer| {
+                Ok(hello.prove(session.kernel()?, signer))
+            })??;
+            Ok(proving)
         })
         .await?;
     let proof = inner
@@ -300,28 +295,23 @@ pub(super) async fn handle_incoming_realtime_crdt<
             let (handshake, peer_subject) = inner
                 .with_committed_state(|state| {
                     let profile = state.protocol_profile;
-                    state.invalidate_authoritative_peers();
                     let RuntimeState { host, entropy, .. } = state;
-                    let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
+                    let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
                     let peer_subject = host
                         .host()
                         .session()?
                         .kernel()?
                         .subject_for_endpoint(peer_ep)?;
-                    let res = host
-                        .host_mut()
-                        .with_local_device(|session, caller, _signer| {
-                            Ok(observed.begin_device_session_for_alpn(
-                                session.kernel()?,
-                                caller,
-                                profile,
-                                peer_subject,
-                                crdt_doc::REALTIME_CRDT_ALPN,
-                                entropy,
-                            ))
-                        });
-                    if let Err(_err) = host.reauthenticate_caller() {}
-                    let handshake = res??;
+                    let handshake = host.with_local_device_ref(|session, caller, _signer| {
+                        Ok(observed.begin_device_session_for_alpn(
+                            session.kernel()?,
+                            caller,
+                            profile,
+                            peer_subject,
+                            crdt_doc::REALTIME_CRDT_ALPN,
+                            entropy,
+                        ))
+                    })??;
                     Ok((handshake, peer_subject))
                 })
                 .await
@@ -334,12 +324,11 @@ pub(super) async fn handle_incoming_realtime_crdt<
                 .await?;
             let proving = inner
                 .with_committed_state(|state| {
-                    let host = state.host_mut()?;
-                    let res = host.host_mut().with_local_device(|session, _, signer| {
+                    let host = state.host()?;
+                    let proving = host.with_local_device_ref(|session, _, signer| {
                         Ok(hello.prove(session.kernel()?, signer))
-                    });
-                    if let Err(_err) = host.reauthenticate_caller() {}
-                    Ok(res??)
+                    })??;
+                    Ok(proving)
                 })
                 .await
                 .map_err(runtime_to_transport)?;
@@ -358,12 +347,11 @@ pub(super) async fn handle_incoming_realtime_crdt<
     };
     drop(permit);
     let (mut connection, peer_subject) = auth_res?;
-    if let Err(_err) = inner.with_state(|state| {
+    inner.update_state_if_active(|state| {
         for addr in remotes {
             state.record_peer_hint(peer_ep, addr.clone());
         }
-        Ok(())
-    }) {}
+    });
 
     while !*shutdown_rx.borrow() && !inner.is_shutdown() {
         let recv = tokio::select! {
@@ -387,36 +375,33 @@ pub(super) async fn handle_incoming_realtime_crdt<
                 Ok(payload)
             })
             .await;
-        if let Ok(payload) = opened
-            && let Err(_err) = inner.with_state(|state| {
-                match payload {
-                    crdt_doc::RealtimePlaintext::Delta { update } => {
-                        state.emit(ProductEvent::RealtimeDeltaReceived {
+        if let Ok(payload) = opened {
+            inner.update_state_if_active(|state| match payload {
+                crdt_doc::RealtimePlaintext::Delta { update } => {
+                    state.emit(ProductEvent::RealtimeDeltaReceived {
+                        target,
+                        author: peer_subject,
+                        update,
+                    });
+                }
+                crdt_doc::RealtimePlaintext::Presence {
+                    author,
+                    cursor,
+                    selection_end,
+                    status,
+                } => {
+                    if author == peer_subject {
+                        state.emit(ProductEvent::RealtimePresenceReceived {
                             target,
-                            author: peer_subject,
-                            update,
+                            author,
+                            cursor,
+                            selection_end,
+                            status,
                         });
                     }
-                    crdt_doc::RealtimePlaintext::Presence {
-                        author,
-                        cursor,
-                        selection_end,
-                        status,
-                    } => {
-                        if author == peer_subject {
-                            state.emit(ProductEvent::RealtimePresenceReceived {
-                                target,
-                                author,
-                                cursor,
-                                selection_end,
-                                status,
-                            });
-                        }
-                    }
                 }
-                Ok(())
-            })
-        {}
+            });
+        }
     }
     connection.close();
     Ok(())

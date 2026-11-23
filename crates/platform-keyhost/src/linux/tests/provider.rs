@@ -37,7 +37,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Err(_err) = fs::remove_dir_all(&self.0) {}
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -134,7 +134,7 @@ impl OwnerWatch {
             let message = signals.next().unwrap().unwrap();
             let (name, _, new): (String, String, String) = message.body().deserialize().unwrap();
             assert_eq!(name, SERVICE);
-            if let Err(_err) = sender.send(!new.is_empty()) {}
+            let _ = sender.send(!new.is_empty());
         });
         Self { changed, worker }
     }
@@ -196,8 +196,8 @@ impl Provider {
 impl Drop for Provider {
     fn drop(&mut self) {
         if let Some(child) = &mut self.child {
-            if let Err(_err) = child.kill() {}
-            if let Err(_err) = child.wait() {}
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }

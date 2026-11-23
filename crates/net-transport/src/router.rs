@@ -80,14 +80,22 @@ impl NetRouter {
     }
 
     pub async fn shutdown(mut self) {
-        if let Err(_err) = self.shutdown_tx.send(true) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "accept loop may already have exited and dropped its watch receiver"
+        )]
+        let _ = self.shutdown_tx.send(true);
         for handler in self.protocols.values() {
             handler.shutdown().await;
         }
         self.endpoint.close().await;
-        if let Some(task) = self.task.take()
-            && let Err(_err) = task.await
-        {}
+        if let Some(task) = self.task.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "shutdown joins accept loop to completion regardless of task cancellation"
+            )]
+            let _ = task.await;
+        }
     }
 }
 
@@ -130,7 +138,11 @@ async fn dispatch_incoming(
         conn.close_with_code(0, b"unsupported protocol");
         return;
     };
-    if let Err(_err) = handler.accept(conn).await {}
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "per-connection protocol handler failures terminate only that accepted peer connection"
+    )]
+    let _ = handler.accept(conn).await;
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

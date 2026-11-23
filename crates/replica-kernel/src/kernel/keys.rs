@@ -377,7 +377,10 @@ impl Kernel {
 
     /// Build an O(1) incremental `PhaseAccessGrant` for `target_user`'s current
     /// devices covering both the active `PhaseSecret` and `DomainIndexKey`.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn prepare_phase_access_grant(
         &self,
         caller: &Caller,

@@ -398,7 +398,7 @@ mod platform {
             let decoded_reopened = secret::decode(store, &raw_reopened).unwrap();
             assert!(secret::same(&decoded_first, &decoded_reopened));
 
-            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -428,7 +428,7 @@ mod platform {
                 Some(KeyHostError::UnsupportedProtection)
             );
 
-            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
+            let _ = std::fs::remove_dir_all(&dir);
         }
 
         #[test]
@@ -451,7 +451,7 @@ mod platform {
                 Some(KeyHostError::UnknownKey)
             );
 
-            if let Err(_err) = std::fs::remove_dir_all(&dir) {}
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -576,7 +576,7 @@ mod platform {
                 })?;
             if staged.write_all(&payload).is_err() || staged.sync_all().is_err() {
                 drop(staged);
-                if let Err(_err) = std::fs::remove_file(&self.staging) {}
+                remove_staging_best_effort(&self.staging);
                 return Err(KeyHostError::OutcomeUnknown);
             }
             drop(staged);
@@ -608,6 +608,14 @@ mod platform {
         }
     }
 
+    fn remove_staging_best_effort(path: &Path) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "key file is already published or aborted; unlinking staging file is best-effort cleanup"
+        )]
+        let _ = std::fs::remove_file(path);
+    }
+
     fn publish_staging(
         staging: &Path,
         path: &Path,
@@ -616,7 +624,7 @@ mod platform {
     ) -> Result<(), KeyHostError> {
         let publish_res = match std::fs::hard_link(staging, path) {
             Ok(()) => {
-                if let Err(_err) = std::fs::remove_file(staging) {}
+                remove_staging_best_effort(staging);
                 Ok(())
             }
             Err(err)
@@ -636,7 +644,7 @@ mod platform {
                 if !secret::same(expected, &restored) {
                     return Err(KeyHostError::InvalidKey);
                 }
-                if let Err(_err) = std::fs::remove_file(staging) {}
+                remove_staging_best_effort(staging);
                 Ok(())
             }
             Err(_) => Err(KeyHostError::OutcomeUnknown),
@@ -661,14 +669,20 @@ mod platform {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths for MoveFileExW;
         // omitting MOVEFILE_REPLACE_EXISTING fails if `dst` already exists.
         let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
         if ok != 0 {
             return Ok(());
         }
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: Reads thread-local Win32 last error set by MoveFileExW.
         let code = unsafe { GetLastError() };
         if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {

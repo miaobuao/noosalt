@@ -89,9 +89,13 @@ impl PublicReadClient {
     }
 
     pub fn finish(mut self) -> Result<(), TransportError> {
-        if let Some(mut streams) = self.streams.take()
-            && let Err(_err) = streams.finish()
-        {}
+        if let Some(mut streams) = self.streams.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort FIN before closing the underlying public-read transport"
+            )]
+            let _ = streams.finish();
+        }
         self.transport.close();
         Ok(())
     }
@@ -113,9 +117,13 @@ impl PublicReadIncoming {
             })
             .await?;
         let Some(bytes) = next else {
-            if let Some(mut streams) = self.streams.take()
-                && let Err(_err) = streams.finish()
-            {}
+            if let Some(mut streams) = self.streams.take() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort FIN after client closed public-read request stream"
+                )]
+                let _ = streams.finish();
+            }
             return Ok(None);
         };
         Ok(Some(PublicReadRequest::from_canonical_bytes(&bytes)?))
@@ -132,9 +140,13 @@ impl PublicReadIncoming {
     }
 
     pub fn close(mut self) {
-        if let Some(mut streams) = self.streams.take()
-            && let Err(_err) = streams.finish()
-        {}
+        if let Some(mut streams) = self.streams.take() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort FIN before closing public-read responder transport"
+            )]
+            let _ = streams.finish();
+        }
         self.transport.close();
     }
 }

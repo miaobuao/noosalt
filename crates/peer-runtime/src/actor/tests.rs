@@ -119,7 +119,7 @@ mod native_tests {
                 "noosalt-peer-runtime-unit-{}-{tag}-{seq}",
                 std::process::id()
             ));
-            if let Err(_err) = std::fs::remove_dir_all(&path) {}
+            let _ = std::fs::remove_dir_all(&path);
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }
@@ -127,7 +127,7 @@ mod native_tests {
 
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
-            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 

@@ -84,20 +84,35 @@ impl PinnedObjectsGuard {
 #[cfg(target_arch = "wasm32")]
 impl Drop for PinnedObjectsGuard {
     fn drop(&mut self) {
-        if !self.pinned.is_empty()
-            && let Err(_err) = local_repository::wasm::unpin_objects(&self.namespace, &self.pinned)
-        {
+        if !self.pinned.is_empty() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate errors while releasing temporary web-storage object pins"
+            )]
+            let _ = local_repository::wasm::unpin_objects(&self.namespace, &self.pinned);
         }
     }
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "wasm32", test)),
+    allow(
+        dead_code,
+        reason = "used by wasm32 web-storage prefetch and unit tests"
+    )
+)]
 #[derive(Default)]
 pub(super) struct PrefetchProgressGuard {
     last_misses: Vec<[u8; 32]>,
 }
 
-#[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_arch = "wasm32", test)),
+    allow(
+        dead_code,
+        reason = "used by wasm32 web-storage prefetch and unit tests"
+    )
+)]
 impl PrefetchProgressGuard {
     pub(super) fn check_and_record(
         &mut self,
@@ -209,7 +224,11 @@ pub(super) async fn read_file_range_streaming<
                                 }));
                                 return Ok(());
                             }
-                            if let Err(_err) = session.cancel_file_range(stream) {}
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "rollback cleanup while returning the primary file-range read error"
+                            )]
+                            let _ = session.cancel_file_range(stream);
                             step_out = Some(Err(RuntimeError::Intent(err)));
                             return Ok(());
                         }

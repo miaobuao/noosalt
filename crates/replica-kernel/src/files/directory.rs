@@ -291,7 +291,10 @@ impl ResourceHistory {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub(crate) fn validate_directory_proposal(
         &self,
         target: ResourceRef,

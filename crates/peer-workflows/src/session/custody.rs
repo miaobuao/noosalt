@@ -441,7 +441,10 @@ impl<R: Repository> ResourceSession<R> {
 
     /// Serve one single-flight custody upload or live replica-check request on
     /// the custodian installation without holding any Space or file read keys.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn serve_replica_custody_request<D: DeviceSigner, C: CustodianSigner>(
         &mut self,
         session: &DeviceSession,
@@ -626,7 +629,10 @@ impl<R: Repository> ResourceSession<R> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     fn finish_or_request_next_custody_object<D: DeviceSigner, C: CustodianSigner>(
         &mut self,
         session: &DeviceSession,

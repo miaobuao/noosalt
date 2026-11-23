@@ -289,7 +289,10 @@ impl ResourceHistory {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub(crate) fn authorize_metadata_write(
         &self,
         is_genesis: bool,

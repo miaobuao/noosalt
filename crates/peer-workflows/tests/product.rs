@@ -1,4 +1,8 @@
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
@@ -22,7 +26,10 @@ use replica_kernel::{
     RuleError, SignedRequest,
 };
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared test fixture or helper included across multiple integration tests"
+)]
 #[path = "startup/model.rs"]
 mod model;
 mod support;
@@ -863,9 +870,9 @@ fn sync_domain_controls_only<
 
     // Pass 1: cache phase secrets (works even while WaitingSeal).
     receiver.reauthenticate_caller().unwrap();
-    if let Err(_err) = receiver.with_session_and_objects(|session, _, caller| {
+    let _ = receiver.with_session_and_objects(|session, _, caller| {
         Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
-    }) {}
+    });
 
     if !pending_seals.is_empty() {
         let r_session = receiver.host_mut().session_mut().unwrap();
@@ -890,9 +897,9 @@ fn sync_domain_controls_only<
         }
         receiver.reauthenticate_caller().unwrap();
         // Pass 2: cache DomainIndexKey once membership is admitted.
-        if let Err(_err) = receiver.with_session_and_objects(|session, _, caller| {
+        let _ = receiver.with_session_and_objects(|session, _, caller| {
             Ok(session.reconcile_domain_materials(caller, domain, entropy)?)
-        }) {}
+        });
     }
 }
 

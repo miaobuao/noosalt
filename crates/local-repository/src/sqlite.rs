@@ -318,7 +318,11 @@ impl SqliteRepository {
                  PRAGMA cache_size=-8192;",
             )
             .map_err(map_error)?;
-        if let Err(_err) = connection.execute_batch("PRAGMA mmap_size = 268435456;") {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "mmap_size is an optional performance hint unsupported on some platforms/filesystems"
+        )]
+        let _ = connection.execute_batch("PRAGMA mmap_size = 268435456;");
         let mode: String = connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .map_err(map_error)?;
@@ -387,9 +391,13 @@ impl Repository for SqliteRepository {
         }
         impl Drop for TxGuard<'_> {
             fn drop(&mut self) {
-                if self.active
-                    && let Err(_err) = self.conn.execute_batch("ROLLBACK")
-                {}
+                if self.active {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "Drop cannot propagate errors while rolling back an aborted SQLite transaction"
+                    )]
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                }
             }
         }
         self.connection
@@ -627,12 +635,15 @@ impl SqliteRepository {
         {
             while matches!(rows.next(), Ok(Some(_))) {}
         }
-        if let Err(_err) = self
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "WAL checkpoint truncation is best-effort compaction after commit; concurrent readers may keep WAL busy"
+        )]
+        let _ = self
             .connection
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
                 row.get::<_, u32>(0)
-            })
-        {}
+            });
         #[cfg(unix)]
         {
             self.synced_wal_id = None;
@@ -1155,13 +1166,11 @@ mod tests {
             })
             .unwrap();
 
-        if let Err(_err) =
-            repository
-                .connection
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                    row.get::<_, u32>(0)
-                })
-        {}
+        let _ = repository
+            .connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, u32>(0)
+            });
         let wal_bytes = std::fs::metadata(suffixed(&scratch.0, "-wal"))
             .map(|m| m.len())
             .unwrap_or(0);

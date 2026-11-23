@@ -6,6 +6,7 @@ import {
   checkCrateLintParity,
   checkGeneratedDrift,
   checkI18nAndFlutterText,
+  checkNoEmptyErrDiscard,
   checkPanicFreeCrates,
   checkRustPurity,
   checkSchemaVersion,
@@ -171,13 +172,13 @@ test('checkGeneratedDrift detects missing FRB exports and missing dist bundles',
   assert.equal(errs.length, 3);
 });
 
-test('checkPanicFreeCrates requires unwrap_used, expect_used, and panic deny on every crate lib.rs', () => {
+test('checkPanicFreeCrates requires unwrap_used, expect_used, panic, and let_underscore_must_use deny on every crate lib.rs', () => {
   assert.deepEqual(
     checkPanicFreeCrates([
       {
         crateName: 'demo',
         relPath: 'crates/demo/src/lib.rs',
-        text: '#![cfg_attr(\n    not(test),\n    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)\n)]\npub fn ok() {}',
+        text: '#![cfg_attr(\n    not(test),\n    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::let_underscore_must_use)\n)]\npub fn ok() {}',
       },
     ]),
     [],
@@ -187,11 +188,11 @@ test('checkPanicFreeCrates requires unwrap_used, expect_used, and panic deny on 
     {
       crateName: 'demo',
       relPath: 'crates/demo/src/lib.rs',
-      text: '// #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]\npub fn oops() {}',
+      text: '#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]\npub fn oops() {}',
     },
   ]);
   assert.equal(missing.length, 1);
-  assert.match(missing[0], /clippy::unwrap_used/);
+  assert.match(missing[0], /clippy::let_underscore_must_use/);
 });
 
 test('checkBoundedDecoderAllocations rejects production Vec::with_capacity(... as usize) while ignoring tests and generated FRB', () => {
@@ -217,4 +218,49 @@ test('checkBoundedDecoderAllocations rejects production Vec::with_capacity(... a
   ]);
   assert.equal(bad.length, 1);
   assert.match(bad[0], /Vec::with_capacity\(\.\.\. as usize\)/);
+});
+
+test('checkNoEmptyErrDiscard rejects empty if/&& let Err(...) = ... {} in production Rust while allowing handled errors and tests', () => {
+  assert.deepEqual(
+    checkNoEmptyErrDiscard([
+      {
+        relPath: 'crates/demo/src/worker.rs',
+        text: `
+pub fn handled() {
+    if let Err(err) = fallible() {
+        handle(err);
+    }
+    #[expect(clippy::let_underscore_must_use, reason = "best-effort cleanup")]
+    let _ = fallible();
+}
+#[cfg(test)]
+mod tests {
+    fn t() { if let Err(_) = fallible() {} }
+}
+`,
+      },
+      {
+        relPath: 'crates/demo/src/tests.rs',
+        text: 'fn t() { if let Err(_) = fallible() {} }',
+      },
+    ]),
+    [],
+  );
+
+  const bad = checkNoEmptyErrDiscard([
+    {
+      relPath: 'crates/demo/src/worker.rs',
+      text: `
+pub fn bypass1() {
+    if let Err(_err) = fallible() {}
+}
+pub fn bypass2(cond: bool) {
+    if cond && let Err(_) = fallible_with_closure(|| { Ok(()) }) {}
+}
+`,
+    },
+  ]);
+  assert.equal(bad.length, 2);
+  assert.match(bad[0], /empty `if let Err\(\.\.\.\) = \.\.\. \{\}`/);
+  assert.match(bad[1], /empty `if let Err\(\.\.\.\) = \.\.\. \{\}`/);
 });

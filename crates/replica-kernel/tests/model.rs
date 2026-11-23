@@ -1,4 +1,8 @@
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 #[path = "model/authority.rs"]
 mod authority;
 #[path = "model/capabilities.rs"]

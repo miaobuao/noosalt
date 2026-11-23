@@ -1,4 +1,7 @@
-#![allow(clippy::print_stdout)]
+#![allow(
+    clippy::print_stdout,
+    reason = "Cargo build script emits cargo::rerun-if-changed directives on stdout"
+)]
 
 use std::collections::BTreeMap;
 use std::env;

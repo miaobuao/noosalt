@@ -1,6 +1,10 @@
 // Edge-covering public-API replay of a finite, read-only validation path. This
 // is not an exhaustive Rust refinement proof or a proof of the commitment hash.
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::collections::BTreeSet;
@@ -13,7 +17,10 @@ use replica_kernel::authority::{Authority, DomainChange, DomainProposal, DomainR
 use replica_kernel::files::OpenedResourceFact;
 use replica_kernel::*;
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared test fixture or helper included across multiple integration tests"
+)]
 #[path = "model/support.rs"]
 mod support;
 use support::*;

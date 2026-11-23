@@ -36,7 +36,10 @@ impl<R: Repository> ResourceSession<R> {
         self.store.verify_effect(key, *revision, *fingerprint)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn issue_write_resource_grant(
         &mut self,
         caller: &Caller,

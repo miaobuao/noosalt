@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration-test harness module; not every test binary uses every helper"
+)]
 
 use std::net::Ipv4Addr;
 use std::time::Duration;
@@ -25,7 +28,10 @@ pub const PROFILE: ProtocolProfileId = ProtocolProfileId::from_bytes([0xc0; 32])
 pub const IDENTITY_PROFILE: IdentityProfileId = IdentityProfileId::from_bytes([0xd0; 32]);
 
 mod wakes;
-#[allow(unused_imports)]
+#[allow(
+    unused_imports,
+    reason = "re-exported test helpers consumed selectively by individual integration test binaries"
+)]
 pub use wakes::Wakes;
 
 pub struct Entropy(pub u8);

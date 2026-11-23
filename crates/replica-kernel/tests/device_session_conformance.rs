@@ -1,6 +1,10 @@
 // Finite public-API conformance, not a transport/cryptographic proof or a
 // complete refinement of arbitrary Rust executions.
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::Cell;
@@ -25,7 +29,10 @@ use replica_kernel::replication::{
 };
 use replica_kernel::*;
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared test fixture or helper included across multiple integration tests"
+)]
 #[path = "model/support.rs"]
 mod support;
 use support::*;

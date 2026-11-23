@@ -69,7 +69,11 @@ impl NamespaceLock {
 
 impl Drop for NamespaceLock {
     fn drop(&mut self) {
-        if let Err(_err) = self.request_release() {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate errors when requesting Web Locks release"
+        )]
+        let _ = self.request_release();
     }
 }
 
@@ -471,9 +475,13 @@ impl NamespaceLease {
 
 impl Drop for NamespaceLease {
     fn drop(&mut self) {
-        if self.armed
-            && let Err(_err) = self.start_cleanup()
-        {}
+        if self.armed {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate errors while launching background lease cleanup"
+            )]
+            let _ = self.start_cleanup();
+        }
     }
 }
 

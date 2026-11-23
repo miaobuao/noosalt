@@ -88,7 +88,10 @@ impl<R: Repository> ResourceSession<R> {
         ))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn execute_or_enqueue_domain_member(
         &mut self,
         caller: &Caller,
@@ -335,7 +338,10 @@ impl<R: Repository> ResourceSession<R> {
         ))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn execute_or_enqueue_domain_grant_admission(
         &mut self,
         caller: &Caller,
@@ -587,7 +593,10 @@ impl<R: Repository> ResourceSession<R> {
         ))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn execute_or_enqueue_domain_group_member(
         &mut self,
         caller: &Caller,

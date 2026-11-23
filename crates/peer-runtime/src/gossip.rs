@@ -695,7 +695,11 @@ fn collect_desired_topics<R: InstallationRepository, O: ObjectRepository>(
     let mut domains_out = Vec::new();
     let mut user_out = None;
 
-    if let Err(_err) = host.with_session_and_objects(|session, _, caller| {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort topic discovery; empty lists simply defer subscription until host is unlocked"
+    )]
+    let _ = host.with_session_and_objects(|session, _, caller| {
         let kernel = session.kernel()?;
         let local_subj = kernel.caller_subject(caller)?;
         if let Ok(identity) = kernel.identity(local_subj.user) {
@@ -772,7 +776,7 @@ fn collect_desired_topics<R: InstallationRepository, O: ObjectRepository>(
             });
         }
         Ok(())
-    }) {}
+    });
     (domains_out, user_out)
 }
 
@@ -917,8 +921,13 @@ async fn broadcast_domain_hint<R, O>(
             &sub.key,
             nonce,
             &plaintext,
-        ) && let Err(_err) = sub.sender.broadcast(bytes).await
-        {}
+        ) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "gossip domain hint broadcast is advisory; anti-entropy guarantees convergence"
+            )]
+            let _ = sub.sender.broadcast(bytes).await;
+        }
     }
 }
 
@@ -938,9 +947,13 @@ async fn broadcast_user_hint<R, O>(
             sender: local_ep,
             seq: msg_seq,
         };
-        if let Some(bytes) = seal_envelope(sub.topic_id, &[0_u8; 32], &sub.key, nonce, &plaintext)
-            && let Err(_err) = sub.sender.broadcast(bytes).await
-        {}
+        if let Some(bytes) = seal_envelope(sub.topic_id, &[0_u8; 32], &sub.key, nonce, &plaintext) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "gossip user hint broadcast is advisory; anti-entropy guarantees convergence"
+            )]
+            let _ = sub.sender.broadcast(bytes).await;
+        }
     }
 }
 
@@ -1029,7 +1042,9 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         .await;
                     }
                     OutboundGossipEvent::DomainHint { domain, hint } => {
-                        if let Err(_err) = inner.with_committed_state(|_| Ok(())).await {}
+                        if inner.with_committed_state(|_| Ok(())).await.is_err() {
+                            continue;
+                        }
                         if !domain_subs.contains_key(&domain) {
                             reconcile_subscriptions(
                                 &inner,
@@ -1051,7 +1066,9 @@ pub(crate) async fn run_gossip_loop<R, O>(
                         }
                     }
                     OutboundGossipEvent::UserHint => {
-                        if let Err(_err) = inner.with_committed_state(|_| Ok(())).await {}
+                        if inner.with_committed_state(|_| Ok(())).await.is_err() {
+                            continue;
+                        }
                         if user_sub.is_none() {
                             reconcile_subscriptions(
                                 &inner,
@@ -1138,7 +1155,10 @@ pub(crate) async fn run_gossip_loop<R, O>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 async fn reconcile_subscriptions<R, O>(
     inner: &RuntimeInner<R, O>,
     local_ep: EndpointId,
@@ -1283,8 +1303,13 @@ async fn reconcile_subscriptions<R, O>(
                         &old_sub.key,
                         nonce,
                         &wake,
-                    ) && let Err(_err) = old_sub.sender.broadcast(bytes).await
-                    {}
+                    ) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "gossip rotation wake on retiring topic is advisory; anti-entropy guarantees convergence"
+                        )]
+                        let _ = old_sub.sender.broadcast(bytes).await;
+                    }
                 }
                 retiring.push(RetiringDomainSub {
                     domain: desired.domain,
@@ -1340,9 +1365,9 @@ fn handle_inbound_topic_event<R, O>(
     O: ObjectRepository + Send + 'static,
 {
     let mut woke = false;
-    if let Err(_err) = inner.with_state(|state| {
+    inner.update_state_if_active(|state| {
         if state.host.as_ref().is_none_or(|h| h.caller().is_err()) {
-            return Ok(());
+            return;
         }
         match event {
             InboundTopicEvent::DomainMessage {
@@ -1352,10 +1377,10 @@ fn handle_inbound_topic_event<R, O>(
                 delivered_from,
             } => {
                 let Some(model) = domain_models.get_mut(&domain) else {
-                    return Ok(());
+                    return;
                 };
                 if !model.is_open(commitment) {
-                    return Ok(());
+                    return;
                 }
                 let Some((topic_id, key)) = domain_subs
                     .get(&domain)
@@ -1368,18 +1393,18 @@ fn handle_inbound_topic_event<R, O>(
                             .map(|entry| (entry.topic_id, &entry.key))
                     })
                 else {
-                    return Ok(());
+                    return;
                 };
                 let Some(GossipPlaintextV1::DomainHint { sender, seq, hint }) =
                     open_envelope(topic_id, commitment.as_bytes(), key, &content)
                 else {
-                    return Ok(());
+                    return;
                 };
                 if sender == local_ep {
-                    return Ok(());
+                    return;
                 }
                 if !model.deliver_hint(commitment, sender, seq) {
-                    return Ok(());
+                    return;
                 }
                 model.clear_dirty();
                 let target_peer =
@@ -1400,10 +1425,10 @@ fn handle_inbound_topic_event<R, O>(
             }
             InboundTopicEvent::DomainLagged { domain, commitment } => {
                 let Some(model) = domain_models.get_mut(&domain) else {
-                    return Ok(());
+                    return;
                 };
                 if !model.handle_lag(commitment) {
-                    return Ok(());
+                    return;
                 }
                 let full_dirty = model.is_full_dirty();
                 model.clear_dirty();
@@ -1436,21 +1461,21 @@ fn handle_inbound_topic_event<R, O>(
                 delivered_from,
             } => {
                 let Some(sub) = user_sub.as_deref_mut() else {
-                    return Ok(());
+                    return;
                 };
                 if sub.user != user {
-                    return Ok(());
+                    return;
                 }
                 let Some(GossipPlaintextV1::UserHint { sender, seq }) =
                     open_envelope(sub.topic_id, &[0_u8; 32], &sub.key, &content)
                 else {
-                    return Ok(());
+                    return;
                 };
                 if sender == local_ep {
-                    return Ok(());
+                    return;
                 }
                 if !accept_inbound_seq(&mut sub.last_seen_seq, sender, seq) {
-                    return Ok(());
+                    return;
                 }
                 if is_active_user_device(state, user, delivered_from)
                     && is_active_user_device(state, user, sender)
@@ -1487,8 +1512,7 @@ fn handle_inbound_topic_event<R, O>(
             | InboundTopicEvent::UserNeighborUp { .. }
             | InboundTopicEvent::UserNeighborDown { .. } => {}
         }
-        Ok(())
-    }) {}
+    });
     if woke {
         inner.work_notify.notify_one();
     }

@@ -2,7 +2,12 @@
 //! isolation and domain-bound real-time deltas over authenticated device sessions.
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::let_underscore_must_use
+    )
 )]
 
 pub mod doc;

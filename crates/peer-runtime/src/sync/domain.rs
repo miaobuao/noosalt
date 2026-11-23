@@ -399,7 +399,10 @@ async fn exchange_domain_sync<
     Ok(Some(inner.epoch_transport(epoch, fut).await?))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 async fn sync_domain_via_rbsr<
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
@@ -1107,27 +1110,27 @@ async fn sync_domain_via_rbsr<
         }
         .await;
 
-        if let Err(_err) = inner.with_state(|state| {
-            let host = state.host_mut()?;
-            host.with_session_and_objects(|session, _, _| {
-                session.cancel_domain_body_intake(body_intake)?;
-                Ok(())
-            })?;
-            Ok(())
-        }) {}
+        inner.update_state_if_active(|state| {
+            if let Ok(host) = state.host_mut() {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort release of body intake lease after body pull loop ends"
+                )]
+                let _ = host.with_session_and_objects(|session, _, _| {
+                    session.cancel_domain_body_intake(body_intake)?;
+                    Ok(())
+                });
+            }
+        });
 
         match body_loop_res {
             Ok(_) => {}
             Err(RuntimeError::Rule(replica_kernel::RuleError::StaleGeneration)) => {
-                if let Some(client) = client
-                    && let Err(_err) = client.finish()
-                {}
+                finish_client_best_effort(client);
                 return Ok((changed, false));
             }
             Err(err) if detect_stale_control && is_control_stale_err(&err) => {
-                if let Some(client) = client
-                    && let Err(_err) = client.finish()
-                {}
+                finish_client_best_effort(client);
                 return Ok((changed, true));
             }
             Err(err) => return Err(err),
@@ -1151,7 +1154,11 @@ async fn sync_domain_via_rbsr<
                 if state.gc_policy.auto_collect_superseded {
                     let any_superseded = state.host.as_mut().is_some_and(|host| {
                         let mut superseded = false;
-                        if let Err(_err) = host.with_session_and_objects(|session, _, caller| {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "opportunistic check for superseded versions; GC runs again on future syncs"
+                        )]
+                        let _ = host.with_session_and_objects(|session, _, caller| {
                             let kernel = session.kernel()?;
                             for key in &completed_versions {
                                 let target = ResourceRef {
@@ -1169,24 +1176,26 @@ async fn sync_domain_via_rbsr<
                                 }
                             }
                             Ok(())
-                        }) {}
+                        });
                         superseded
                     });
                     if any_superseded && let Ok(keep) = state.resolve_gc_keep_roots() {
                         let RuntimeState { host, entropy, .. } = state;
-                        if let Some(host) = host.as_mut()
-                            && let Err(_err) = host.collect_garbage(&keep, entropy)
-                        {
+                        if let Some(host) = host.as_mut() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "opportunistic auto-GC of superseded file versions; non-fatal if deferred"
+                            )]
+                            let _ = host.collect_garbage(&keep, entropy);
                         }
                     }
                 }
                 Ok(())
             })?;
         }
-        if let Some(client) = client
-            && let Err(_err) = client.finish()
-        {}
-    } else if let Err(_err) = client.finish() {
+        finish_client_best_effort(client);
+    } else {
+        finish_client_best_effort(Some(client));
     }
 
     Ok((changed && inner.is_current_epoch(epoch), false))
@@ -1355,9 +1364,7 @@ async fn fetch_single_body_on_connection<
         Ok(Some(state.session()?.begin_domain_body_intake(domain)))
     })?
     else {
-        if let Some(c) = client
-            && let Err(_err) = c.finish()
-        {}
+        finish_client_best_effort(client);
         return Ok(false);
     };
 
@@ -1475,17 +1482,29 @@ async fn fetch_single_body_on_connection<
     }
     .await;
 
-    if let Err(_err) = inner.with_state(|state| {
-        let host = state.host_mut()?;
-        host.with_session_and_objects(|session, _, _| {
-            session.cancel_domain_body_intake(body_intake)?;
-            Ok(())
-        })?;
-        Ok(())
-    }) {}
-    if let Some(c) = client
-        && let Err(_err) = c.finish()
-    {}
+    inner.update_state_if_active(|state| {
+        if let Ok(host) = state.host_mut() {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort release of body intake lease after on-demand fetch ends"
+            )]
+            let _ = host.with_session_and_objects(|session, _, _| {
+                session.cancel_domain_body_intake(body_intake)?;
+                Ok(())
+            });
+        }
+    });
+    finish_client_best_effort(client);
     loop_res?;
     Ok(complete)
+}
+
+fn finish_client_best_effort(client: Option<DomainSyncClient<'_>>) {
+    if let Some(client) = client {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort replication stream FIN during loop exit or early bailout"
+        )]
+        let _ = client.finish();
+    }
 }

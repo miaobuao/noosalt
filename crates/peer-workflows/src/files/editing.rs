@@ -33,7 +33,10 @@ impl FileIntentService {
         self.submit_file_edit_with_grant(session, objects, caller, handle, assembly, None, entropy)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn submit_file_edit_with_grant(
         &mut self,
         session: &mut ResourceSession<impl Repository>,

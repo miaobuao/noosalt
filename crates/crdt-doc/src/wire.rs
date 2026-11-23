@@ -225,7 +225,11 @@ pub async fn send_realtime_envelope(
         .map_err(|e| CrdtError::Transport(e.to_string()))?;
     // Wait until the peer reads the frame and closes/drops the stream so
     // dropping the caller connection cannot reset the in-flight FIN.
-    if let Err(_err) = stream.recv_frame(16, std::future::pending()).await {}
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "only awaiting peer stream close/EOF after our FIN was already sent"
+    )]
+    let _ = stream.recv_frame(16, std::future::pending()).await;
     Ok(())
 }
 
@@ -250,7 +254,11 @@ pub async fn recv_realtime_envelope(
     if envelope.target != target {
         return Err(CrdtError::Unauthorized);
     }
-    if let Err(_err) = stream.finish() {}
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "best-effort FIN acknowledgement after valid envelope was already decoded"
+    )]
+    let _ = stream.finish();
     Ok((target, envelope))
 }
 

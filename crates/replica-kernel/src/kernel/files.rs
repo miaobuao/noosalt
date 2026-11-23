@@ -170,7 +170,10 @@ impl Kernel {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn prepare_directory_admission(
         &self,
         caller: &Caller,

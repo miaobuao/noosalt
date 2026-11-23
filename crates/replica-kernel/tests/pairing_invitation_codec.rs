@@ -18,7 +18,10 @@ use replica_kernel::replication::{
 };
 use replica_kernel::*;
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared test fixture or helper included across multiple integration tests"
+)]
 #[path = "model/support.rs"]
 mod support;
 use support::*;

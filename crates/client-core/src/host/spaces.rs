@@ -79,7 +79,11 @@ pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, Clien
             .map_err(|e| ClientError::from_runtime("create space", &e))?;
         let mut info = build_space_info_base(s, None);
         info.name = name;
-        if let Err(_err) = space_apps::record_space_bookmark(&handle, space, &info.name, 0).await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "space is already durably created; desktop bookmark metadata is best-effort"
+        )]
+        let _ = space_apps::record_space_bookmark(&handle, space, &info.name, 0).await;
         flush_if_web_for_handle(&dir, &handle).await?;
         Ok(info)
     })

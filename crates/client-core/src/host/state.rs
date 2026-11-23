@@ -194,7 +194,11 @@ impl Drop for NodeEntry {
     fn drop(&mut self) {
         self.vfs_apps.invalidate_all();
         if let Some(lease) = self.lease.take() {
-            if let Err(_err) = lease.begin_close() {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "Drop cannot propagate errors while initiating namespace lease shutdown"
+            )]
+            let _ = lease.begin_close();
             self.handle.begin_shutdown();
             let handle = self.handle.clone();
             // An unexpected registry/close drop must stop the host before the
@@ -347,7 +351,10 @@ pub(crate) fn open_nodes_for_root(root_key: &str) -> Result<Vec<u64>, ClientErro
         .collect())
 }
 
-#[expect(clippy::type_complexity)]
+#[expect(
+    clippy::type_complexity,
+    reason = "boxed async web namespace factory closure captures platform-generic handles"
+)]
 pub(crate) fn other_bound_handles(
     binding: &AccountBinding,
 ) -> Result<Vec<(AccountBinding, RuntimeHandle<HostRepo, HostObjects>)>, ClientError> {

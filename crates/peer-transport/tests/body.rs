@@ -1,4 +1,9 @@
-#![allow(clippy::large_futures, clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::large_futures,
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints TLC trace summaries and awaits multi-peer async transport futures"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::future::{Future, poll_fn};

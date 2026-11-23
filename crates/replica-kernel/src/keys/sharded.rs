@@ -147,7 +147,10 @@ impl KeyDistribution {
 
     /// Derive the acyclic `EnvelopeContextV1` for `DomainPhase` from plan-only fields
     /// (zero ciphertexts), matching `KeyDistribution::context()`.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn context_for_parts(
         domain: AccessDomainId,
         base: DomainControlId,
@@ -181,7 +184,10 @@ impl KeyDistribution {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn index_context_for_parts(
         domain: AccessDomainId,
         base: DomainControlId,

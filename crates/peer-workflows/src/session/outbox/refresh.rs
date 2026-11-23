@@ -36,7 +36,10 @@ fn derive_id(
     *hasher.finalize().as_bytes()
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 pub(crate) fn refresh_domain_for_member<R: Repository>(
     session: &mut ResourceSession<R>,
     caller: &Caller,

@@ -648,7 +648,10 @@ fn commit_bundle_roundtrips_across_tail_and_compact_snapshot_reopen() {
         RecoveryMaterialReceipt, RecoverySetupRequest,
     };
 
-    #[allow(dead_code)]
+    #[allow(
+        dead_code,
+        reason = "shared test fixture or helper included across multiple integration tests"
+    )]
     #[path = "startup/model.rs"]
     mod model;
 

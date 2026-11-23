@@ -197,7 +197,10 @@ pub fn normalize_binding_key(kind: BindingMatchKind, raw: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 pub async fn set_binding<R, O>(
     runtime: &RuntimeHandle<R, O>,
     local_fs: &LocalFsBackend<R, O>,

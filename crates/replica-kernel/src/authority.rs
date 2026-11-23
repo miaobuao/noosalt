@@ -368,7 +368,10 @@ impl DomainGenesis {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn sign_with_visibility(
         domain: AccessDomainId,
         owner: DeviceRef,

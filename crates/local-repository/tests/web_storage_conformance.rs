@@ -1,4 +1,8 @@
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 
 #[path = "../../../verification/trace-replay.rs"]
 mod trace_replay;
@@ -35,28 +39,27 @@ mod formal {
     fn apply(coord: &mut NamespaceFencingCoordinator<TABS>, event: [i64; 4]) {
         match event {
             [1, tab, 0, 0] => {
-                if let Err(_err) = coord.acquire_lock(usize::try_from(tab).unwrap()) {}
+                let _ = coord.acquire_lock(usize::try_from(tab).unwrap());
             }
             [2, tab, 0, 0] => {
-                if let Err(_err) = coord.begin_write(usize::try_from(tab).unwrap()) {}
+                let _ = coord.begin_write(usize::try_from(tab).unwrap());
             }
-            [3, tab, 0, 0] => if let Err(_err) = coord.commit_ok(usize::try_from(tab).unwrap()) {},
+            [3, tab, 0, 0] => {
+                let _ = coord.commit_ok(usize::try_from(tab).unwrap());
+            }
             [4, tab, persisted, 0] => {
                 let tab = usize::try_from(tab).unwrap();
                 let _ = coord.commit_outcome_unknown(tab, persisted == 1);
                 assert_eq!(coord.tab(tab).phase, TabPhase::Blocked);
             }
             [5, tab, 0, 0] => {
-                if let Err(_err) = coord.release_lock(usize::try_from(tab).unwrap()) {}
+                let _ = coord.release_lock(usize::try_from(tab).unwrap());
             }
             [6, tab, used_epoch, 0] => {
-                if let Err(_err) =
-                    coord.stale_write_attempt(usize::try_from(tab).unwrap(), used_epoch as u64)
-                {
-                }
+                let _ = coord.stale_write_attempt(usize::try_from(tab).unwrap(), used_epoch as u64);
             }
             [7, tab, 0, 0] => {
-                if let Err(_err) = coord.recover_tab(usize::try_from(tab).unwrap()) {}
+                let _ = coord.recover_tab(usize::try_from(tab).unwrap());
             }
             other => panic!("unexpected WebStorage trace event: {other:?}"),
         }

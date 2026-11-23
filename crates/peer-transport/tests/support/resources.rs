@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration-test harness module; not every test binary uses every helper"
+)]
 
 use std::collections::BTreeMap;
 

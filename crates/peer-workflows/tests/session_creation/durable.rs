@@ -212,6 +212,6 @@ fn session_creation_exit_worker() {
     file.write_all(&plan.to_canonical_bytes()).unwrap();
     file.sync_all().unwrap();
     std::fs::File::open(parent).unwrap().sync_all().unwrap();
-    if let Err(_err) = creation.finish(&mut NeverEntropy) {}
+    let _ = creation.finish(&mut NeverEntropy);
     panic!("expected abrupt exit at the original initial session transaction")
 }

@@ -719,7 +719,10 @@ fn run_worker(name: &str) {
 
 #[test]
 #[ignore = "subprocess helper exits without destructors"]
-#[allow(clippy::exit)]
+#[allow(
+    clippy::exit,
+    reason = "crash-consistency subprocess helper intentionally terminates without destructors"
+)]
 fn provision_exit_worker() {
     child_root();
     SecretServiceKeyHost::new()

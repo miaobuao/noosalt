@@ -532,7 +532,10 @@ impl<R: Repository> ResourceSession<R> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn receive_management_request(
         &mut self,
         caller: &Caller,
@@ -860,8 +863,12 @@ impl<R: Repository> ResourceSession<R> {
                     .is_control_ready(ctrl_id)?
                     && let Ok(seal) = self.kernel()?.seal_index_for(caller, domain, predecessor)
                     && seal.commitment() == expected_seal
-                    && let Err(_err) = self.finish_domain(domain, ctrl_id, &seal, entropy)
                 {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "opportunistic local seal finalization; anti-entropy retries if prerequisites are not yet ready"
+                    )]
+                    let _ = self.finish_domain(domain, ctrl_id, &seal, entropy);
                 }
                 let event = OutboxEvent::Complete { id };
                 self.outbox.apply(&event, &self.kernel)?;

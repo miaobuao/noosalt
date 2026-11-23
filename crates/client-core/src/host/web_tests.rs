@@ -551,7 +551,7 @@ async fn startup_publication_orders_real_key_commit_and_discards_rejected_creati
             flush_client_key_host(namespace)
                 .await
                 .map_err(|error| ClientError::key_host("flush key host", &error))?;
-            if let Err(_err) = sealed.send(()) {}
+            let _ = sealed.send(());
             wait_proceed
                 .await
                 .map_err(|_| ClientError::internal("test key-host release dropped"))?;
@@ -632,8 +632,8 @@ async fn startup_publication_orders_real_key_commit_and_discards_rejected_creati
             Ok(status.store)
         },
         async move {
-            if let Err(_err) = started.send(()) {}
-            if let Err(_err) = wait_proceed.await {}
+            let _ = started.send(());
+            let _ = wait_proceed.await;
             Err(rejected)
         },
     ));
@@ -702,7 +702,7 @@ async fn cancelled_startup_waits_for_key_host_and_preserves_key_only_evidence() 
             Ok(store)
         },
         async move {
-            if let Err(_err) = started.send(()) {}
+            let _ = started.send(());
             wait_proceed
                 .await
                 .map_err(|_| ClientError::internal("test key-host release dropped"))?;
@@ -794,7 +794,7 @@ async fn cancelled_startup_waits_for_key_host_and_preserves_key_only_evidence() 
             flush_client_key_host(namespace)
                 .await
                 .map_err(|error| ClientError::key_host("flush key host", &error))?;
-            if let Err(_err) = sealed.send(()) {}
+            let _ = sealed.send(());
             Ok(())
         },
     ));
@@ -803,7 +803,9 @@ async fn cancelled_startup_waits_for_key_host_and_preserves_key_only_evidence() 
     let store = created_store.lock().unwrap().unwrap();
     assert!(operation.as_mut().poll(&mut cx).is_pending());
     let (yielded, wait_yielded) = tokio::sync::oneshot::channel();
-    wasm_bindgen_futures::spawn_local(async move { if let Err(_err) = yielded.send(()) {} });
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = yielded.send(());
+    });
     wait_yielded.await.unwrap();
     drop(operation);
     assert_eq!(
@@ -847,8 +849,8 @@ async fn cancelled_key_host_work_finishes_before_release_without_replay() {
     let (started, wait_started) = tokio::sync::oneshot::channel();
     let (finish, wait_finish) = tokio::sync::oneshot::channel();
     let mut operation = Box::pin(directory.run_key_host(async move {
-        if let Err(_err) = started.send(()) {}
-        if let Err(_err) = wait_finish.await {}
+        let _ = started.send(());
+        let _ = wait_finish.await;
         Err::<(), _>(reported)
     }));
     let mut cx = Context::from_waker(Waker::noop());
@@ -1012,7 +1014,7 @@ async fn preconfirmed_handover_open_key_only_guard_and_typed_fault_events() {
         if let Some(fault) = batch.fault
             && let Some(tx) = fault_slot.lock().unwrap().take()
         {
-            if let Err(_err) = tx.send(fault) {}
+            let _ = tx.send(fault);
             return false;
         }
         true
@@ -1024,16 +1026,15 @@ async fn preconfirmed_handover_open_key_only_guard_and_typed_fault_events() {
         ClientErrorCode::KeyHostUnavailable,
         "injected key-host flush fault",
     );
-    if let Err(_err) = dir
+    let _ = dir
         .run_key_host(async move { Err::<(), _>(injected) })
-        .await
-    {}
+        .await;
     let flush_err = flush_if_web_for_handle(&dir, &handle).await.unwrap_err();
     assert_eq!(flush_err.code, ClientErrorCode::KeyHostUnavailable);
 
     let batch_fault = fault_rx.await.unwrap();
     assert_eq!(batch_fault.code, ClientErrorCode::StorageError);
-    if let Err(_err) = close_node(node).await {}
+    let _ = close_node(node).await;
     let lease = open_namespace(fault_ns).await.unwrap();
     lease.release().await.unwrap();
 }

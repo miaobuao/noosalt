@@ -73,7 +73,7 @@ impl Scratch {
 }
 impl Drop for Scratch {
     fn drop(&mut self) {
-        if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

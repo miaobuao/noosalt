@@ -283,7 +283,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_file(
         &mut self,
         import: FileImportId,
@@ -308,7 +311,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_file_with_policy_presealed(
         &mut self,
         import: FileImportId,
@@ -356,7 +362,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_file_with_policy(
         &mut self,
         import: FileImportId,
@@ -517,7 +526,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     fn write_whole_file_presealed(
         &mut self,
         import: FileImportId,
@@ -587,7 +599,11 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                         Ok(Some(_)) => {}
                         Ok(None) => break,
                         Err(error) => {
-                            if let Err(_err) = session.cancel_file_edit(assembly) {}
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "rollback cleanup while returning the primary file-edit error"
+                            )]
+                            let _ = session.cancel_file_edit(assembly);
                             return Err(error.into());
                         }
                     }
@@ -1061,7 +1077,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn share_file_isolated(
         &mut self,
         operation: OperationId,
@@ -1095,7 +1114,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn share_file_isolated_inner<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -1448,7 +1470,10 @@ fn set_domain_member_only<R: Repository>(
     Ok(())
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn stream_source_into_import<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -1517,13 +1542,21 @@ fn stream_source_into_import<R: Repository>(
                             fragment.as_bytes(),
                             entropy,
                         ) {
-                            if let Err(_err) = session.cancel_file_range(stream) {}
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "rollback cleanup while returning the primary file-import error"
+                            )]
+                            let _ = session.cancel_file_range(stream);
                             return Err(error);
                         }
                     }
                     Ok(FileReadStep::Complete) => break,
                     Err(error) => {
-                        if let Err(_err) = session.cancel_file_range(stream) {}
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback cleanup while returning the primary file-read error"
+                        )]
+                        let _ = session.cancel_file_range(stream);
                         return Err(error.into());
                     }
                 }
@@ -1539,7 +1572,10 @@ fn stream_source_into_import<R: Repository>(
     Ok(session.read_file_import_result(objects, work, import)?)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn ingest_bytes_and_construct<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -1789,7 +1825,10 @@ fn seal_whole_file_in_memory(
     Ok((builder.into_root()?, objects))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn commit_whole_file<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -2089,7 +2128,10 @@ fn commit_whole_file<R: Repository>(
     Ok((receipt, mount_ids))
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn write_whole_file_in_services<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -2118,7 +2160,10 @@ fn write_whole_file_in_services<R: Repository>(
     Ok(receipt)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn write_whole_file_resumable<R: Repository>(
     session: &mut ResourceSession<R>,
     objects: &mut impl ObjectRepository,
@@ -2236,7 +2281,11 @@ fn finalize_submitted_file_intent<R: Repository>(
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(error) => {
-                if let Err(_err) = files.cancel_file_commit(session, validation) {}
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rollback cleanup while returning the primary commit-validation error"
+                )]
+                let _ = files.cancel_file_commit(session, validation);
                 return Err(error.into());
             }
         }
@@ -2345,7 +2394,11 @@ fn read_range_into_vec<R: Repository>(
             Ok(FileReadStep::Fragment(fragment)) => out.extend_from_slice(fragment.as_bytes()),
             Ok(FileReadStep::Complete) => break,
             Err(error) => {
-                if let Err(_err) = session.cancel_file_range(stream) {}
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rollback cleanup while returning the primary file-read error"
+                )]
+                let _ = session.cancel_file_range(stream);
                 return Err(error.into());
             }
         }

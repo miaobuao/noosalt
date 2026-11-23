@@ -195,7 +195,10 @@ pub async fn pkg_inspect_catalog(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 pub async fn pkg_install_or_update(
     node_id: u64,
     pid: u64,
@@ -324,7 +327,10 @@ pub async fn sys_resolve_open(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 pub async fn sys_commit_open(
     node_id: u64,
     caller_pid: u64,
@@ -409,7 +415,10 @@ pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryInf
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 pub async fn bindings_set(
     node_id: u64,
     pid: u64,

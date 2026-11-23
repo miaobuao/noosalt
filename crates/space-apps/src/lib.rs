@@ -3,7 +3,12 @@
 //! and capability-delegated `sys.open` / `sys.saveAs`.
 #![cfg_attr(
     not(test),
-    deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)
+    deny(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::let_underscore_must_use
+    )
 )]
 
 pub mod bindings;

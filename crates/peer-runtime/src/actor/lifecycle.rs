@@ -109,17 +109,21 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         });
 
         let local_ep = inner.endpoint.id();
-        if let Err(_err) = inner.with_state(|state| {
+        inner.update_state_if_active(|state| {
             state.hydrate_pending_invitations();
             let unlocked = {
                 let RuntimeState { host, entropy, .. } = state;
                 if let Some(host) = host.as_mut()
                     && host.caller().is_ok()
                 {
-                    if let Err(_err) = host.with_session_and_objects(|session, objects, _| {
-                        if let Err(_err) = session.advance_collection_batch(objects, entropy) {}
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "opportunistic startup GC batch; remaining work runs on future cycles"
+                    )]
+                    let _ = host.with_session_and_objects(|session, objects, _| {
+                        let _ = session.advance_collection_batch(objects, entropy)?;
                         Ok(())
-                    }) {}
+                    });
                     true
                 } else {
                     false
@@ -128,12 +132,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             if unlocked {
                 state.collect_sync_peers(local_ep);
             }
-            Ok(())
-        }) {}
+        });
         let accept_task = spawn(run_accept_loop(Arc::clone(&inner)));
         let sync_task = spawn(sync::run_sync_loop(Arc::clone(&inner)));
         let gossip_task = spawn(gossip::run_gossip_loop(Arc::clone(&inner), gossip_rx));
-        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        #[cfg_attr(
+            not(target_arch = "wasm32"),
+            allow(unused_mut, reason = "tasks vec is mutated only in wasm32 builds")
+        )]
         let mut tasks = vec![accept_task, sync_task, gossip_task];
         #[cfg(target_arch = "wasm32")]
         if let Some((namespace, generation)) = inner.storage_namespace().zip(storage_generation) {
@@ -442,10 +448,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         {
             Ok(res) => res,
             Err(err) => {
-                if let Err(_err) = self.inner.with_state(|state| {
-                    if let Err(_err) = state.host_mut()?.host_mut().cancel_unlock(&attempt) {}
-                    Ok(())
-                }) {}
+                self.inner.update_state_if_active(|state| {
+                    if let Ok(host) = state.host_mut() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback cleanup of pending unlock attempt while returning primary error"
+                        )]
+                        let _ = host.host_mut().cancel_unlock(&attempt);
+                    }
+                });
                 return Err((None, err));
             }
         };
@@ -453,10 +464,15 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         let key = match unseal_res {
             Ok(key) => key,
             Err(err) => {
-                if let Err(_err) = self.inner.with_state(|state| {
-                    if let Err(_err) = state.host_mut()?.host_mut().cancel_unlock(&attempt) {}
-                    Ok(())
-                }) {}
+                self.inner.update_state_if_active(|state| {
+                    if let Ok(host) = state.host_mut() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "rollback cleanup of pending unlock attempt while returning unseal error"
+                        )]
+                        let _ = host.host_mut().cancel_unlock(&attempt);
+                    }
+                });
                 return Err((Some(key_host), err.into()));
             }
         };
@@ -475,10 +491,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             host.host_mut()
                 .complete_protected_local_unlock(attempt, key, entropy)?;
             let authed = host.reauthenticate_caller()?;
-            if let Err(_err) = host.with_session_and_objects(|session, objects, _| {
-                if let Err(_err) = session.advance_collection_batch(objects, entropy) {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "opportunistic post-unlock GC batch; remaining work runs on future cycles"
+            )]
+            let _ = host.with_session_and_objects(|session, objects, _| {
+                let _ = session.advance_collection_batch(objects, entropy)?;
                 Ok(())
-            }) {}
+            });
             sync_state.bump_epoch();
             events.append(ProductEvent::HostChanged {
                 lock_state: host.lock_state(),
@@ -647,7 +667,14 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             let RuntimeState { host, entropy, .. } = state;
             let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
             let outcome = host.retire_device(operation, profile, device, nonce, entropy)?;
-            if let Err(_err) = host.reauthenticate_caller() {}
+            match host.reauthenticate_caller() {
+                Ok(_)
+                | Err(peer_workflows::ProductError::Rule(
+                    replica_kernel::RuleError::DeviceRetired,
+                ))
+                | Err(peer_workflows::ProductError::Host(peer_workflows::HostError::Locked)) => {}
+                Err(err) => return Err(err.into()),
+            }
             match &outcome {
                 OutboxExecution::Executed(_) => {
                     let host = state.host()?;
@@ -699,7 +726,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             guard.shutdown = true;
             guard.sync_state.retire();
         }
-        if let Err(_err) = self.inner.shutdown_tx.send(true) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "background tasks may already have exited and dropped their shutdown watch receivers"
+        )]
+        let _ = self.inner.shutdown_tx.send(true);
         self.inner.work_notify.notify_waiters();
         self.inner.event_notify.notify_waiters();
     }
@@ -711,7 +742,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         // is cancelled and another clone has to complete shutdown.
         let mut tasks = self.tasks.lock().await;
         self.inner.close_all_peer_connections().await;
-        if let Err(_err) = self.inner.gossip.shutdown().await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "gossip shutdown during runtime teardown is best-effort"
+        )]
+        let _ = self.inner.gossip.shutdown().await;
         self.inner.endpoint.close().await;
         if let Some((_, mut conn, watch)) = self.inner.enrollee_conn.lock().await.take() {
             conn.close();
@@ -719,7 +754,11 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
             tasks.push(watch);
         }
         while let Some(task) = tasks.last_mut() {
-            if let Err(_err) = task.await {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "shutdown joins all owned actor tasks to completion regardless of cancellation"
+            )]
+            let _ = task.await;
             tasks.pop();
         }
         if let Ok(mut guard) = self.inner.state.lock() {

@@ -298,7 +298,10 @@ impl SignedGrantV1 {
         Ok(())
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn sign_write_resource(
         grant_id: InvitationId,
         protocol_profile: ProtocolProfileId,

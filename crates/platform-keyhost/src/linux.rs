@@ -173,7 +173,11 @@ impl Lease {
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Err(_err) = self.connection.release_name(self.name.as_str()) {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "Drop cannot propagate errors while releasing D-Bus lease name"
+        )]
+        let _ = self.connection.release_name(self.name.as_str());
     }
 }
 

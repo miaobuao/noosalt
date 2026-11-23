@@ -147,7 +147,11 @@ async fn claim_single_invitation_endpoint<
 
     match claim_res {
         Ok(status) => {
-            if let Err(_err) = watch_task.await {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "transport watcher join completes cleanup regardless of cancellation"
+            )]
+            let _ = watch_task.await;
             if status.phase != ClaimerInvitationPhase::Rejected {
                 inner.reconcile_gossip_topics();
             }
@@ -222,7 +226,11 @@ async fn close_enrollee_slot(
     if let Some((_, mut conn, watch)) = slot.take() {
         conn.close();
         drop(conn);
-        if let Err(_err) = watch.await {}
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "enrollee watcher join completes cleanup after closing connection"
+        )]
+        let _ = watch.await;
     }
 }
 
@@ -293,7 +301,11 @@ pub(crate) async fn poll_enrollee_once<
             Ok(conn) => *slot = Some((approver_ep, conn, watch_task)),
             Err(err) => {
                 watch_task.abort();
-                if let Err(_err) = watch_task.await {}
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "joining aborted watcher always yields JoinError::Cancelled"
+                )]
+                let _ = watch_task.await;
                 return Err(err);
             }
         }

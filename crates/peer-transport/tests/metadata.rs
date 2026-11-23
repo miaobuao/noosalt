@@ -1,4 +1,7 @@
-#![allow(clippy::large_futures)]
+#![allow(
+    clippy::large_futures,
+    reason = "async integration tests combine multi-peer handshake and transfer futures inline"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;

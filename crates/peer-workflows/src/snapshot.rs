@@ -293,7 +293,10 @@ pub(crate) struct SessionSnapshotRef<'a> {
     pub replay_segments: &'a [ObjectId],
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn encode_snapshot_fields(
     encoder: &mut Encoder,
     sequence: u64,

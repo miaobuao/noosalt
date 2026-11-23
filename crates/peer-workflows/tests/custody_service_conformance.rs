@@ -1,4 +1,8 @@
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::cell::RefCell;
@@ -172,7 +176,10 @@ fn clone_repo(repo: &TestRepository) -> TestRepository {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 fn connect_subjects(
     a_kernel: &Kernel,
     a_subject: Subject,

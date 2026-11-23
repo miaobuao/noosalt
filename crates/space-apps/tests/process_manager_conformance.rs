@@ -1,5 +1,9 @@
 #![cfg(not(target_arch = "wasm32"))]
-#![allow(clippy::print_stdout, clippy::cast_sign_loss)]
+#![allow(
+    clippy::print_stdout,
+    clippy::cast_sign_loss,
+    reason = "conformance test harness prints trace diagnostics and converts non-negative trace indices"
+)]
 
 #[path = "../../../verification/trace-replay.rs"]
 mod trace_replay;
@@ -36,14 +40,14 @@ mod formal {
                 "noosalt-pm-conformance-{}-{seq}",
                 std::process::id()
             ));
-            if let Err(_err) = std::fs::remove_dir_all(&p) {}
+            let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             Self(p)
         }
     }
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            if let Err(_err) = std::fs::remove_dir_all(&self.0) {}
+            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -200,7 +204,7 @@ mod formal {
                         .await
                         .unwrap();
                     }
-                    if let Err(_err) = pm.kill_process(desk.pid) {}
+                    let _ = pm.kill_process(desk.pid);
                 }
                 (handle, sys_tree, [space0, space1])
             });

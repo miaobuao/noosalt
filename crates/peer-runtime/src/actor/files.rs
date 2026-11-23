@@ -538,7 +538,10 @@ impl<R: InstallationRepository + Send + 'static, O: ObjectRepository + Send + 's
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_mounted_file_with_policy(
         &self,
         import: FileImportId,

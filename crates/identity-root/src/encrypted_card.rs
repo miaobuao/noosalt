@@ -446,7 +446,10 @@ fn encode_aad(
     encoder.into_bytes()
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+)]
 fn encode_header(
     encoder: &mut Encoder,
     card_type: &str,

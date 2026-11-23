@@ -1,4 +1,7 @@
-#![allow(clippy::exit)]
+#![allow(
+    clippy::exit,
+    reason = "crash-consistency integration tests spawn subprocesses that exit abruptly at fault boundaries"
+)]
 #![cfg(unix)]
 
 use std::path::PathBuf;

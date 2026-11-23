@@ -111,7 +111,11 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(error) => {
-                    if let Err(_err) = self.cancel_file_protection_check(check) {}
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "rollback cleanup while returning the primary body-check error"
+                    )]
+                    let _ = self.cancel_file_protection_check(check);
                     return Err(error);
                 }
             }

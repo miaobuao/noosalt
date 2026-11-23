@@ -161,7 +161,10 @@ impl<R: Repository> ResourceSession<R> {
         Ok((out, has_more))
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn replica_domain_sync_body_batch(
         &mut self,
         objects: &mut impl ObjectRepository,
@@ -291,7 +294,10 @@ impl<R: Repository> ResourceSession<R> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     fn stream_cursor_chunks(
         &self,
         objects: &impl ObjectRepository,
@@ -371,7 +377,10 @@ impl<R: Repository> ResourceSession<R> {
         }
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn prepare_domain_body_cursors<'a>(
         &mut self,
         objects: &mut impl ObjectRepository,
@@ -493,9 +502,13 @@ impl<R: Repository> ResourceSession<R> {
                     cursors.push(cursor);
                 }
                 Err(err) => {
-                    if let Some(lease) = lease.take()
-                        && let Err(_err) = self.release_object_lease(lease)
-                    {}
+                    if let Some(lease) = lease.take() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort object lease release while returning the primary intake error"
+                        )]
+                        let _ = self.release_object_lease(lease);
+                    }
                     return Err(err);
                 }
             }

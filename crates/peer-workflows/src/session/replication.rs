@@ -185,7 +185,10 @@ impl<R: Repository> ResourceSession<R> {
         )
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     fn record_missing_deps(
         kernel: &Kernel,
         intake: &ReplicaIntake,

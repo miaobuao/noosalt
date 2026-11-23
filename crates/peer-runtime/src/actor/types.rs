@@ -334,5 +334,8 @@ pub(super) fn runtime_to_transport(error: RuntimeError) -> TransportError {
     }
 }
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "compile-time type visibility assertion for HostError mapping"
+)]
 fn _assert_host_error_variant(_: HostError) {}

@@ -501,7 +501,10 @@ impl Kernel {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
     fn check_device_intake_session(
         &self,
         intake: &ReplicaUserControlIntake,

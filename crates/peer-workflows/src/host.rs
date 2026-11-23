@@ -381,6 +381,29 @@ impl<R: Repository> ResourceHost<R> {
         Ok(work(session, &caller, &device.signing)?)
     }
 
+    /// Read-only scoped access to the live session and local device signing key
+    /// (for signing transport handshakes without mutating session or clearing caller state).
+    pub fn with_local_device_ref<T>(
+        &self,
+        work: impl FnOnce(&ResourceSession<R>, &Caller, &DeviceSigningKey) -> Result<T, IntentError>,
+    ) -> Result<T, HostError> {
+        let Some(HostStorage::Live(session)) = &self.storage else {
+            return Err(HostError::Locked);
+        };
+        if session.is_locked() {
+            return Err(HostError::Locked);
+        }
+        let device = self
+            .local_device
+            .as_ref()
+            .ok_or(HostError::NoLocalDeviceKey)?;
+        let caller = session
+            .kernel()?
+            .authenticate(device.reference.subject, &device.signing)
+            .map_err(IntentError::from)?;
+        Ok(work(session, &caller, &device.signing)?)
+    }
+
     fn complete_unlock_with<T>(
         &mut self,
         attempt: UnlockAttempt,

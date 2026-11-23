@@ -9,7 +9,10 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "shared test fixture or helper included across multiple integration tests"
+)]
 #[path = "../../../verification/trace-replay.rs"]
 mod trace_replay;
 

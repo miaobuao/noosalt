@@ -35,7 +35,10 @@ const ERR_SEC_INTERACTION_NOT_ALLOWED: i32 = -25308;
 const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
 const ERR_SEC_USER_CANCELED: i32 = -128;
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+)]
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     static kSecAttrAccessible: CFStringRef;
@@ -66,7 +69,10 @@ impl AppleKeychainKeyHost {
     pub fn delete(&mut self, store: LocalStoreId) -> Result<(), KeyHostError> {
         self.writer.check().map_err(map_writer_error)?;
         let account = Self::account(store);
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: Static kSec* CFStringRef symbols are read-only Security constants.
         let pairs: Vec<(CFString, CFType)> = unsafe {
             vec![
@@ -86,7 +92,10 @@ impl AppleKeychainKeyHost {
             ]
         };
         let query = CFDictionary::from_CFType_pairs(&pairs);
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: `query` is a valid immutable CFDictionary matching only this local store item.
         let status = unsafe { SecItemDelete(query.as_concrete_TypeRef()) };
         if status == 0 || status == ERR_SEC_ITEM_NOT_FOUND {
@@ -140,13 +149,19 @@ impl StoreKeyHost for AppleKeychainKeyHost {
     }
 }
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+)]
 fn cf_key(constant: CFStringRef) -> CFString {
     // SAFETY: `constant` is a static immutable Security.framework CFStringRef.
     unsafe { CFString::wrap_under_get_rule(constant) }
 }
 
-#[allow(unsafe_code)]
+#[allow(
+    unsafe_code,
+    reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+)]
 fn cf_val(constant: CFStringRef) -> CFType {
     cf_key(constant).into_CFType()
 }
@@ -155,7 +170,10 @@ fn read_item_opt(
     account: &str,
     interaction: KeyHostInteraction,
 ) -> Result<Option<Zeroizing<Vec<u8>>>, KeyHostError> {
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: Static kSec* CFStringRef symbols are read-only Security constants.
     let mut pairs: Vec<(CFString, CFType)> = unsafe {
         vec![
@@ -180,7 +198,10 @@ fn read_item_opt(
         ]
     };
     if interaction == KeyHostInteraction::NonInteractive {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: `kSecUseAuthenticationUI` / `kSecUseAuthenticationUIFail` are static Security constants.
         unsafe {
             pairs.push((
@@ -191,7 +212,10 @@ fn read_item_opt(
     }
     let query = CFDictionary::from_CFType_pairs(&pairs);
     let mut ret: CFTypeRef = std::ptr::null();
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `query` is a valid immutable CFDictionary and `ret` receives an owned CF object if status == 0.
     let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut ret) };
     if status == ERR_SEC_ITEM_NOT_FOUND {
@@ -204,7 +228,10 @@ fn read_item_opt(
         return Err(KeyHostError::InvalidKey);
     }
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `ret` is non-null and follows CoreFoundation Create rule on success.
     unsafe {
         let type_id = CFGetTypeID(ret);
@@ -237,7 +264,10 @@ fn add_item(
     payload: &[u8],
     interaction: KeyHostInteraction,
 ) -> Result<(), KeyHostError> {
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: Static kSec* CFStringRef symbols are read-only Security constants.
     let mut pairs: Vec<(CFString, CFType)> = unsafe {
         vec![
@@ -265,7 +295,10 @@ fn add_item(
         ]
     };
     if interaction == KeyHostInteraction::NonInteractive {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: `kSecUseAuthenticationUI` / `kSecUseAuthenticationUIFail` are static Security constants.
         unsafe {
             pairs.push((
@@ -275,7 +308,10 @@ fn add_item(
         }
     }
     let attrs = CFDictionary::from_CFType_pairs(&pairs);
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `attrs` is a valid immutable CFDictionary passed to SecItemAdd without overwriting duplicates.
     let status = unsafe { SecItemAdd(attrs.as_concrete_TypeRef(), std::ptr::null_mut()) };
     if status == 0 {

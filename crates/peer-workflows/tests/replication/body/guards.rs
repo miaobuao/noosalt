@@ -330,7 +330,7 @@ fn namespace_authority_genesis_identity_lock_and_kernel_changes_fence_even_compl
                 RuleError::Locked | RuleError::StaleGeneration
             ))
         ));
-        if let Err(_err) = sender.cancel_replica_body(pending) {}
+        let _ = sender.cancel_replica_body(pending);
         assert_eq!(objects.reads.get(), reads);
         if change == 0 {
             sender.unlock(alice.subject, &alice.device).unwrap();

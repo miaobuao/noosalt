@@ -33,13 +33,19 @@ struct DpapiBuffer {
 impl Drop for DpapiBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
-            #[allow(unsafe_code)]
+            #[allow(
+                unsafe_code,
+                reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+            )]
             // SAFETY: `self.ptr` and `self.len` come directly from a successful
             // CryptProtectData or CryptUnprotectData output CRYPT_INTEGER_BLOB.
             unsafe {
                 std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
             }
-            #[allow(unsafe_code)]
+            #[allow(
+                unsafe_code,
+                reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+            )]
             // SAFETY: `self.ptr` was allocated by LocalAlloc and is freed once on Drop.
             unsafe {
                 LocalFree(self.ptr.cast());
@@ -217,7 +223,10 @@ fn dpapi_protect(
         KeyHostInteraction::UserInitiated => 0,
     };
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `in_blob` and `entropy_blob` reference immutable valid slices for
     // the duration of this synchronous FFI call; `out_blob` receives a LocalAlloc
     // buffer owned and freed by `DpapiBuffer`.
@@ -233,7 +242,10 @@ fn dpapi_protect(
         )
     };
     if ok == 0 || out_blob.pbData.is_null() {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: Reads thread-local Win32 last error set by CryptProtectData.
         let code = unsafe { GetLastError() };
         return Err(map_dpapi_error(code));
@@ -242,7 +254,10 @@ fn dpapi_protect(
         ptr: out_blob.pbData,
         len: out_blob.cbData as usize,
     };
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `guard.ptr` is valid for `guard.len` bytes until `guard` drops.
     let bytes = unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) }.to_vec();
     drop(guard);
@@ -274,7 +289,10 @@ fn dpapi_unprotect(
         KeyHostInteraction::UserInitiated => 0,
     };
 
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `in_blob` and `entropy_blob` reference immutable valid slices for
     // this synchronous FFI call; `out_blob` receives a LocalAlloc plaintext buffer
     // wiped and freed by `DpapiBuffer`.
@@ -290,7 +308,10 @@ fn dpapi_unprotect(
         )
     };
     if ok == 0 || out_blob.pbData.is_null() {
-        #[allow(unsafe_code)]
+        #[allow(
+            unsafe_code,
+            reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+        )]
         // SAFETY: Reads thread-local Win32 last error set by CryptUnprotectData.
         let code = unsafe { GetLastError() };
         return Err(map_dpapi_error(code));
@@ -299,7 +320,10 @@ fn dpapi_unprotect(
         ptr: out_blob.pbData,
         len: out_blob.cbData as usize,
     };
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `guard.ptr` is valid for `guard.len` bytes until `guard` drops.
     let plain =
         Zeroizing::new(unsafe { std::slice::from_raw_parts(guard.ptr, guard.len) }.to_vec());
@@ -382,14 +406,20 @@ fn move_file_no_replace(staging: &Path, path: &Path) -> std::io::Result<()> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths for MoveFileExW;
     // omitting MOVEFILE_REPLACE_EXISTING fails if `dst` already exists.
     let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
     if ok != 0 {
         return Ok(());
     }
-    #[allow(unsafe_code)]
+    #[allow(
+        unsafe_code,
+        reason = "FFI call to OS keystore / filesystem API with documented SAFETY invariants"
+    )]
     // SAFETY: Reads thread-local Win32 last error set by MoveFileExW.
     let code = unsafe { GetLastError() };
     if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS {

@@ -175,7 +175,10 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
         Self::assemble(host, objects)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn create_installation(
         repository: R,
         objects: impl FnOnce(LocalStoreId) -> Result<O, RepositoryError>,
@@ -436,6 +439,16 @@ impl<R: InstallationRepository, O: ObjectRepository> Host<R, O> {
 
     pub fn host(&self) -> &ResourceHost<R> {
         &self.host
+    }
+    pub fn with_local_device_ref<T>(
+        &self,
+        work: impl FnOnce(
+            &ResourceSession<R>,
+            &Caller,
+            &protocol_crypto::DeviceSigningKey,
+        ) -> Result<T, IntentError>,
+    ) -> Result<T, ProductError> {
+        Ok(self.host.with_local_device_ref(work)?)
     }
     pub fn host_mut(&mut self) -> &mut ResourceHost<R> {
         self.caller = None;

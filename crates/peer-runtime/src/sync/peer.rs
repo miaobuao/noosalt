@@ -362,9 +362,13 @@ async fn ensure_device_connection<
                     return Err(RuntimeError::Rule(RuleError::StaleGeneration));
                 }
                 let host = state.host_mut()?;
-                if host.caller().is_err()
-                    && let Err(_err) = host.reauthenticate_caller()
-                {}
+                if host.caller().is_err() {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort caller refresh before session check; DeviceRetired is handled below"
+                    )]
+                    let _ = host.reauthenticate_caller();
+                }
                 let session = host.host().session()?;
                 if let Ok(kernel) = session.kernel() {
                     Ok(kernel
@@ -462,22 +466,18 @@ pub(super) async fn connect_device_session<
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
             let profile = state.protocol_profile;
-            state.invalidate_authoritative_peers();
             let RuntimeState { host, entropy, .. } = state;
-            let host = host.as_mut().ok_or(RuntimeError::NoHost)?;
-            let r = host
-                .host_mut()
-                .with_local_device(|session, caller, _signer| {
-                    Ok(transport.begin_device_session(
-                        session.kernel()?,
-                        caller,
-                        profile,
-                        peer_subject,
-                        entropy,
-                    ))
-                });
-            if let Err(_err) = host.reauthenticate_caller() {}
-            Ok(r??)
+            let host = host.as_ref().ok_or(RuntimeError::NoHost)?;
+            let handshake = host.with_local_device_ref(|session, caller, _signer| {
+                Ok(transport.begin_device_session(
+                    session.kernel()?,
+                    caller,
+                    profile,
+                    peer_subject,
+                    entropy,
+                ))
+            })??;
+            Ok(handshake)
         })
         .await?;
     let hello = inner
@@ -488,12 +488,11 @@ pub(super) async fn connect_device_session<
             if !state.sync_state.is_current_epoch(epoch) {
                 return Err(RuntimeError::Rule(RuleError::StaleGeneration));
             }
-            let host = state.host_mut()?;
-            let r = host
-                .host_mut()
-                .with_local_device(|session, _, signer| Ok(hello.prove(session.kernel()?, signer)));
-            if let Err(_err) = host.reauthenticate_caller() {}
-            Ok(r??)
+            let host = state.host()?;
+            let proving = host.with_local_device_ref(|session, _, signer| {
+                Ok(hello.prove(session.kernel()?, signer))
+            })??;
+            Ok(proving)
         })
         .await?;
     let proof = inner

@@ -325,8 +325,13 @@ pub fn export_recovery_card_file(
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
             && let Ok(dir) = std::fs::File::open(parent)
-            && let Err(_err) = dir.sync_all()
-        {}
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort parent directory fsync after recovery card rename; some filesystems disallow directory fsync"
+            )]
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
@@ -619,9 +624,21 @@ pub async fn join_pairing(
             .map_err(|e| ClientError::from_runtime("join pairing", &e))?;
         if status.phase == EnrolleePairingPhase::Enrolled {
             #[cfg(not(target_arch = "wasm32"))]
-            if let Err(_err) = save_subject_hint(Path::new(&dir), status.local_subject) {}
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "subject hint is an optional UI cache; authoritative state is in the store"
+                )]
+                let _ = save_subject_hint(Path::new(&dir), status.local_subject);
+            }
             #[cfg(target_arch = "wasm32")]
-            if let Err(_err) = save_subject_hint(&dir, status.local_subject) {}
+            {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "subject hint is an optional UI cache; authoritative state is in the store"
+                )]
+                let _ = save_subject_hint(&dir, status.local_subject);
+            }
         }
         flush_if_web_for_handle(&dir, &handle).await?;
         if status.phase == EnrolleePairingPhase::Enrolled {

@@ -948,7 +948,10 @@ where
 /// Build and install (or update) a Space package into the user's immutable `/local`
 /// snapshot repository after explicit approval, and mirror its bookmark to the
 /// encrypted Personal Space when available. Rejects reserved `com.noosalt.*`.
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
 pub async fn install_or_update_package<R, O>(
     runtime: &RuntimeHandle<R, O>,
     _sys: &StaticTreeBackend,

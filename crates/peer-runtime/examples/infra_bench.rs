@@ -3,7 +3,8 @@
     clippy::print_stdout,
     clippy::print_stderr,
     clippy::cast_sign_loss,
-    clippy::exit
+    clippy::exit,
+    reason = "CLI benchmark harness prints JSON metrics and exits with status codes"
 )]
 
 #[cfg(target_arch = "wasm32")]
@@ -67,7 +68,7 @@ mod native {
                 "noosalt-infra-bench-{}-{tag}-{seq}",
                 std::process::id()
             ));
-            if let Err(_err) = fs::remove_dir_all(&path) {}
+            let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path)
                 .map_err(|e| format!("create_dir_all {}: {e}", path.display()))?;
             Ok(Self { path })
@@ -76,7 +77,7 @@ mod native {
 
     impl Drop for ScratchDir {
         fn drop(&mut self) {
-            if let Err(_err) = fs::remove_dir_all(&self.path) {}
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 
@@ -868,7 +869,7 @@ mod native {
         }
 
         let t_delta = Instant::now();
-        if let Err(_err) = bob.sync_now() {}
+        let _ = bob.sync_now();
         let mut remaining_delta = delta_targets;
         poll_until_async("delta sync", Duration::from_secs(60), || {
             let listing = bob.list_directory(root_ref).ok()?;
@@ -1492,7 +1493,7 @@ mod native {
             }
         }
         stop.store(true, Ordering::Relaxed);
-        if let Err(_err) = writer_task.await {}
+        let _ = writer_task.await;
         handle.shutdown().await;
 
         Ok(ConcurrentReadStats {
@@ -1753,7 +1754,7 @@ mod native {
         );
 
         let mut json = String::from("{");
-        if let Err(_err) = write!(
+        let _ = write!(
             json,
             "\"quick\":{},\"write_small_files\":[{{\"count\":{},\"total_ms\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"files_per_sec\":{:.3},\"sqlite_bytes\":{},\"object_bytes\":{},\"object_count\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},{{\"count\":{},\"total_ms\":{:.3},\"p50_ms\":{:.3},\"p95_ms\":{:.3},\"p99_ms\":{:.3},\"files_per_sec\":{:.3},\"sqlite_bytes\":{},\"object_bytes\":{},\"object_count\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}],",
             cfg.quick,
@@ -1779,8 +1780,8 @@ mod native {
             small_b.disk.object_count,
             small_b.vm_rss_kib,
             small_b.vm_hwm_kib,
-        ) {}
-        if let Err(_err) = write!(
+        );
+        let _ = write!(
             json,
             "\"large_file_io\":{{\"bytes\":{},\"write_ms\":{:.3},\"write_mib_s\":{:.3},\"cold_full_read_ms\":{:.3},\"read_mib_s\":{:.3},\"range_64k_ms\":{:.3},\"sqlite_bytes\":{},\"object_bytes\":{},\"object_count\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},",
             large.bytes,
@@ -1794,8 +1795,8 @@ mod native {
             large.disk.object_count,
             large.vm_rss_kib,
             large.vm_hwm_kib,
-        ) {}
-        if let Err(_err) = write!(json, "\"cold_start\":[") {}
+        );
+        let _ = write!(json, "\"cold_start\":[");
         for (idx, c) in [&cold_pre_a, &cold_post_a, &cold_pre_b, &cold_post_b]
             .into_iter()
             .enumerate()
@@ -1803,7 +1804,7 @@ mod native {
             if idx > 0 {
                 json.push(',');
             }
-            if let Err(_err) = write!(
+            let _ = write!(
                 json,
                 "{{\"count\":{},\"compacted\":{},\"repo_open_ms\":{:.3},\"host_open_unlock_ms\":{:.3},\"first_list_ms\":{:.3},\"total_ms\":{:.3},\"sqlite_bytes\":{},\"vm_rss_kib\":{}}}",
                 c.count,
@@ -1814,9 +1815,9 @@ mod native {
                 c.total_ms,
                 c.sqlite_bytes,
                 c.vm_rss_kib,
-            ) {}
+            );
         }
-        if let Err(_err) = write!(
+        let _ = write!(
             json,
             "],\"delta_reconnect_sync\":{{\"initial_files\":{},\"initial_sync_ms\":{:.3},\"delta_files\":{},\"delta_sync_ms\":{:.3},\"reconnect_1_delta_ms\":{:.3},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},",
             sync.initial_files,
@@ -1826,8 +1827,8 @@ mod native {
             sync.reconnect_1_delta_ms,
             sync.vm_rss_kib,
             sync.vm_hwm_kib,
-        ) {}
-        if let Err(_err) = write!(
+        );
+        let _ = write!(
             json,
             "\"history_growth\":{{\"edits\":{},\"early_avg_ms\":{:.3},\"late_avg_ms\":{:.3},\"list_history_ms\":{:.3},\"pre_cold_ms\":{:.3},\"post_cold_ms\":{:.3},\"pre_sqlite_bytes\":{},\"post_sqlite_bytes\":{},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}},\"on_demand_area_sync\":{{\"total_files\":{},\"area_files\":{},\"on_demand_meta_ms\":{:.3},\"single_file_fetch_ms\":{:.3},\"area_sync_ms\":{:.3}}},\"gc_reclamation\":{{\"reclaimed_objects\":{},\"reclaimed_bytes\":{},\"gc_ms\":{:.3},\"before_obj_bytes\":{},\"after_obj_bytes\":{}}},\"concurrent_read_under_load\":{{\"read_p50_ms\":{:.3},\"read_p99_ms\":{:.3},\"list_p50_ms\":{:.3},\"list_p99_ms\":{:.3}}},\"large_membership_10k\":{{\"members\":{},\"shards\":{},\"tree_build_ms\":{:.3},\"proof_extract_us\":{:.3},\"proof_verify_us\":{:.3},\"vm_rss_kib\":{},\"vm_hwm_kib\":{}}}}}",
             history.edits,
@@ -1861,7 +1862,7 @@ mod native {
             mem10k.proof_verify_us,
             mem10k.vm_rss_kib,
             mem10k.vm_hwm_kib,
-        ) {}
+        );
         println!("INFRA_BENCH_JSON={json}");
         Ok(())
     }

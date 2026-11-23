@@ -325,8 +325,12 @@ impl<R: Repository> ResourceSession<R> {
                         last_id = Some(retained_id);
                     }
                     Err(err) => {
-                        if !originals.is_empty()
-                            && let Err(_err) = self.persist_event_with_guard(
+                        if !originals.is_empty() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort flush of already-validated prefix before returning the primary history error"
+                            )]
+                            let _ = self.persist_event_with_guard(
                                 super::SessionEvent::RetainReplicaBatch(originals),
                                 Vec::new(),
                                 None,
@@ -339,8 +343,8 @@ impl<R: Repository> ResourceSession<R> {
                                     )?;
                                     Ok(())
                                 },
-                            )
-                        {}
+                            );
+                        }
                         return Err(err.into());
                     }
                 }

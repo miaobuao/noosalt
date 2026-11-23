@@ -14,7 +14,10 @@ impl Kernel {
     /// Verify the un-enrolled `Enrollee`'s pairing proof against this open
     /// responder connection, active user identity, and `CeremonySecret`, then
     /// counter-sign `PairingApproverProof` with this local device key.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "explicit protocol/kernel parameters avoid transient parameter structs"
+    )]
     pub fn verify_pairing_enrollee_proof(
         &self,
         caller: &Caller,

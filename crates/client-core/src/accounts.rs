@@ -696,7 +696,11 @@ async fn open_or_reuse_account_node(
             let device_hex = hex::encode(subject.device.as_bytes());
             record.user_hex = Some(user_hex);
             record.device_hex = Some(device_hex);
-            if let Err(_err) = host::mark_recorded_subject(node_id, subject) {}
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cache annotation after account record is already updated"
+            )]
+            let _ = host::mark_recorded_subject(node_id, subject);
         }
     }
     Ok(node_id)

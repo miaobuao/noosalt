@@ -54,9 +54,13 @@ pub(super) async fn open_idb_with_stores(
         {
             let existing = db.object_store_names();
             for store_name in &stores_owned {
-                if !existing.contains(store_name)
-                    && let Err(_err) = db.create_object_store(store_name)
-                {}
+                if !existing.contains(store_name) {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "IDB onupgradeneeded JS callback returns (); missing stores surface when opening transactions"
+                    )]
+                    let _ = db.create_object_store(store_name);
+                }
             }
         }
     });
@@ -157,6 +161,14 @@ pub(super) struct ObservedTransaction {
     _on_abort: Closure<dyn FnMut(Event)>,
 }
 
+pub(super) fn abort_tx_best_effort(tx: &IdbTransaction) {
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "IDB abort throws InvalidStateError if the transaction has already entered its terminal state"
+    )]
+    let _ = tx.abort();
+}
+
 impl Drop for ObservedTransaction {
     fn drop(&mut self) {
         self.tx.set_oncomplete(None);
@@ -164,7 +176,7 @@ impl Drop for ObservedTransaction {
         if !self.finished {
             // A request may have been queued before a later request failed to
             // submit, or the caller may have dropped its future mid-transaction.
-            if let Err(_err) = self.tx.abort() {}
+            abort_tx_best_effort(&self.tx);
         }
     }
 }
@@ -241,7 +253,7 @@ pub(super) async fn write_transaction_for(
     if submit_failed {
         // Earlier requests may already have been queued. Abort and keep the
         // transaction/lease alive until the terminal abort or completion event.
-        if let Err(_err) = transaction.tx.abort() {}
+        abort_tx_best_effort(&transaction.tx);
     }
     // A request error bubbles before the transaction reaches its terminal state.
     let result = terminal.await;
@@ -412,9 +424,9 @@ pub(super) async fn hydrate_from_idb(
         Ok::<_, RepositoryError>((meta, records, objects))
     }
     .await;
-    if hydrated.is_err()
-        && let Err(_err) = transaction.tx.abort()
-    {}
+    if hydrated.is_err() {
+        abort_tx_best_effort(&transaction.tx);
+    }
     // A successful last request is not yet proof that the read transaction
     // completed. Keep the lease and its old view unpublished until terminal.
     let end = terminal.await;

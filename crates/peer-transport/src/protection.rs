@@ -239,9 +239,13 @@ impl ProtectionAttempt<'_, '_> {
                         let Some(Phase::Upload(upload)) = self.phase.take() else {
                             unreachable!();
                         };
-                        if let Ok((client, _)) = upload.finish()
-                            && let Err(_err) = client.finish()
-                        {}
+                        if let Ok((client, _)) = upload.finish() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort stream close after peer reported custody unavailable"
+                            )]
+                            let _ = client.finish();
+                        }
                         self.phase = Some(Phase::Unavailable);
                         return Ok(ProtectionProgress::Unavailable);
                     }
@@ -268,9 +272,13 @@ impl ProtectionAttempt<'_, '_> {
                     let Some(Phase::Check(check)) = self.phase.take() else {
                         unreachable!();
                     };
-                    if let Ok(client) = check.into_client()
-                        && let Err(_err) = client.finish()
-                    {}
+                    if let Ok(client) = check.into_client() {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort stream close after custody verification failed"
+                        )]
+                        let _ = client.finish();
+                    }
                     self.phase = Some(Phase::CheckFailed(status));
                     return Ok(ProtectionProgress::CheckFailed);
                 }
