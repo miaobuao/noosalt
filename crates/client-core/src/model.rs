@@ -463,7 +463,7 @@ pub struct PackageSummaryInfo {
     pub source_path: String,
     pub install_status: PackageInstallStatusKind,
     pub installed_hash_hex: Option<String>,
-    pub source_hash_hex: String,
+    pub source_hash_hex: Option<String>,
     pub requested_mounts: Vec<AppMountSpec>,
     pub approved_mounts: Vec<AppMountSpec>,
     pub requested_capabilities: Vec<String>,

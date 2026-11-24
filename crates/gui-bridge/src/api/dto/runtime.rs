@@ -226,7 +226,7 @@ pub struct PackageSummaryDto {
     pub source_path: String,
     pub install_status: PackageInstallStatusDto,
     pub installed_hash_hex: Option<String>,
-    pub source_hash_hex: String,
+    pub source_hash_hex: Option<String>,
     pub requested_mounts: Vec<AppMountSpecDto>,
     pub approved_mounts: Vec<AppMountSpecDto>,
     pub requested_capabilities: Vec<String>,

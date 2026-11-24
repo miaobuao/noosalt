@@ -103,7 +103,8 @@ description = "Check and execute shared rule vectors on WebAssembly"
 depends = ["build-sys-apps"]
 run = [
   "cargo clippy --workspace --all-targets --target wasm32-unknown-unknown --locked -- -D warnings",
-  "cargo clippy -p gui-bridge --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked -- -D warnings",
+  "cargo clippy -p gui-bridge -p client-core --all-targets --target wasm32-unknown-unknown --features web-lazy-sys-apps --locked -- -D warnings",
+  "cargo clippy -p client-core --all-targets --features web-lazy-sys-apps --locked -- -D warnings",
   "cargo test --workspace --lib --tests --target wasm32-unknown-unknown --locked",
 ]
 

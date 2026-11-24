@@ -298,7 +298,7 @@ mod tests {
                 PackageInstallStatus::Installed
             },
             installed_hash_hex: None,
-            source_hash_hex: "00".to_owned(),
+            source_hash_hex: Some("00".to_owned()),
             requested_mounts: Vec::new(),
             approved_mounts: Vec::new(),
             requested_capabilities: Vec::new(),

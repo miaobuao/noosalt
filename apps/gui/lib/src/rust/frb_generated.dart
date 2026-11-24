@@ -4902,7 +4902,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
       sourcePath: dco_decode_String(arr[12]),
       installStatus: dco_decode_package_install_status_dto(arr[13]),
       installedHashHex: dco_decode_opt_String(arr[14]),
-      sourceHashHex: dco_decode_String(arr[15]),
+      sourceHashHex: dco_decode_opt_String(arr[15]),
       requestedMounts: dco_decode_list_app_mount_spec_dto(arr[16]),
       approvedMounts: dco_decode_list_app_mount_spec_dto(arr[17]),
       requestedCapabilities: dco_decode_list_String(arr[18]),
@@ -6644,7 +6644,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     var var_sourcePath = sse_decode_String(deserializer);
     var var_installStatus = sse_decode_package_install_status_dto(deserializer);
     var var_installedHashHex = sse_decode_opt_String(deserializer);
-    var var_sourceHashHex = sse_decode_String(deserializer);
+    var var_sourceHashHex = sse_decode_opt_String(deserializer);
     var var_requestedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
     var var_approvedMounts = sse_decode_list_app_mount_spec_dto(deserializer);
     var var_requestedCapabilities = sse_decode_list_String(deserializer);
@@ -8328,7 +8328,7 @@ class GuiBridgeLibApiImpl extends GuiBridgeLibApiImplPlatform
     sse_encode_String(self.sourcePath, serializer);
     sse_encode_package_install_status_dto(self.installStatus, serializer);
     sse_encode_opt_String(self.installedHashHex, serializer);
-    sse_encode_String(self.sourceHashHex, serializer);
+    sse_encode_opt_String(self.sourceHashHex, serializer);
     sse_encode_list_app_mount_spec_dto(self.requestedMounts, serializer);
     sse_encode_list_app_mount_spec_dto(self.approvedMounts, serializer);
     sse_encode_list_String(self.requestedCapabilities, serializer);

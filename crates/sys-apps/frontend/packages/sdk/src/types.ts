@@ -111,7 +111,7 @@ export interface PackageSummary {
   sourcePath: string;
   installStatus: PackageInstallStatus;
   installedHashHex?: string | null;
-  sourceHashHex: string;
+  sourceHashHex: string | null;
   requestedMounts: AppMountSpec[];
   approvedMounts: AppMountSpec[];
   requestedCapabilities: string[];

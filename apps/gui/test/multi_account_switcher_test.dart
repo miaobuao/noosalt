@@ -386,6 +386,9 @@ class _MultiAccountFakeGateway implements ClientGateway {
       const [];
 
   @override
+  Future<Uint8List> readSysAsset({required String path}) async => Uint8List(0);
+
+  @override
   Future<void> triggerSync({required BigInt nodeId}) async {
     triggerSyncCount++;
   }

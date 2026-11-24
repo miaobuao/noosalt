@@ -464,7 +464,7 @@ class PackageSummaryDto {
   final String sourcePath;
   final PackageInstallStatusDto installStatus;
   final String? installedHashHex;
-  final String sourceHashHex;
+  final String? sourceHashHex;
   final List<AppMountSpecDto> requestedMounts;
   final List<AppMountSpecDto> approvedMounts;
   final List<String> requestedCapabilities;
@@ -490,7 +490,7 @@ class PackageSummaryDto {
     required this.sourcePath,
     required this.installStatus,
     this.installedHashHex,
-    required this.sourceHashHex,
+    this.sourceHashHex,
     required this.requestedMounts,
     required this.approvedMounts,
     required this.requestedCapabilities,

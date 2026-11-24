@@ -161,11 +161,12 @@ pub async fn pkg_list_installed(
     pid: u64,
 ) -> Result<Vec<PackageSummaryInfo>, ClientError> {
     run_on_runtime(async move {
-        let (_, _, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let list = pm
             .list_installed_packages_for_pid(pid)
             .await
             .map_err(|e| map_vfs_error("list installed packages", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(list.into_iter().map(map_package_summary).collect())
     })
     .await
@@ -176,11 +177,12 @@ pub async fn pkg_list_catalog(
     pid: u64,
 ) -> Result<Vec<PackageSummaryInfo>, ClientError> {
     run_on_runtime(async move {
-        let (_, _, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let list = pm
             .list_catalog_packages_for_pid(pid)
             .await
             .map_err(|e| map_vfs_error("list package catalog", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(list.into_iter().map(map_package_summary).collect())
     })
     .await
@@ -193,11 +195,12 @@ pub async fn pkg_inspect_catalog(
     app_id: String,
 ) -> Result<PackageSummaryInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, _, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let pkg = pm
             .inspect_catalog_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
             .await
             .map_err(|e| map_vfs_error("inspect package", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(map_package_summary(pkg))
     })
     .await
@@ -289,11 +292,12 @@ pub async fn sys_resolve_open(
     force_chooser: bool,
 ) -> Result<OpenResolutionInfo, ClientError> {
     run_on_runtime(async move {
-        let (_, _, pm) = get_node_vfs(node_id)?;
+        let (dir, handle, pm) = get_node_vfs(node_id)?;
         let res = pm
             .resolve_open(caller_pid, &path, &action, force_chooser)
             .await
             .map_err(|e| map_vfs_error("resolve open", e))?;
+        flush_if_web_for_handle(&dir, &handle).await?;
         Ok(OpenResolutionInfo {
             path: res.path,
             file_name: res.file_name,

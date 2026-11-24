@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
@@ -253,6 +254,9 @@ class DesktopSurfaceState extends State<DesktopSurface>
     });
   }
 
+  Future<Uint8List> _readSysAssetAsync(String path) async =>
+      widget.controller.readSysAsset(path);
+
   Future<void> _initDesktop() async {
     if (_disposed) return;
     if (mounted) {
@@ -264,10 +268,20 @@ class DesktopSurfaceState extends State<DesktopSurface>
     final targetSpaceHex = widget.space.spaceHex;
     final targetNodeId = widget.nodeId;
     try {
-      final launched = await _spawnDesktopWithFallback(
+      final desktopFuture = _spawnDesktopWithFallback(
         targetSpaceHex,
         targetNodeId,
       );
+      unawaited(desktopFuture.then<void>((_) {}, onError: (_) {}));
+      final sdkFuture = _readSysAssetAsync('/sys/sdk/noosalt.js');
+      final loaderFuture = kAppWebSurfaceUsesWebShell
+          ? _readSysAssetAsync('/sys/sdk/loader.js')
+          : Future<Uint8List?>.value(null);
+      final uiKitFuture = _readSysAssetAsync('/sys/sdk/ui.css');
+      final assetsFuture = (sdkFuture, loaderFuture, uiKitFuture).wait;
+      unawaited(assetsFuture.then<void>((_) {}, onError: (_) {}));
+
+      final launched = await desktopFuture;
       if (_disposed ||
           widget.space.spaceHex != targetSpaceHex ||
           widget.nodeId != targetNodeId) {
@@ -276,11 +290,18 @@ class DesktopSurfaceState extends State<DesktopSurface>
       }
       _activeDesktopPid = launched.pid;
 
-      final sdkBytes = await widget.controller.readSysAsset('/sys/sdk/noosalt.js');
-      final loaderBytes = kAppWebSurfaceUsesWebShell
-          ? await widget.controller.readSysAsset('/sys/sdk/loader.js')
-          : null;
-      final uiKitBytes = await widget.controller.readSysAsset('/sys/sdk/ui.css');
+      final Uint8List sdkBytes;
+      final Uint8List? loaderBytes;
+      final Uint8List uiKitBytes;
+      try {
+        (sdkBytes, loaderBytes, uiKitBytes) = await assetsFuture;
+      } catch (_) {
+        _activeDesktopPid = null;
+        try {
+          await widget.controller.procKill(launched.pid, nodeId: targetNodeId);
+        } catch (_) {}
+        rethrow;
+      }
 
       if (_disposed ||
           widget.space.spaceHex != targetSpaceHex ||

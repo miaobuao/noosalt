@@ -5145,7 +5145,7 @@ impl SseDecode for crate::api::dto::runtime::PackageSummaryDto {
         let mut var_installStatus =
             <crate::api::dto::runtime::PackageInstallStatusDto>::sse_decode(deserializer);
         let mut var_installedHashHex = <Option<String>>::sse_decode(deserializer);
-        let mut var_sourceHashHex = <String>::sse_decode(deserializer);
+        let mut var_sourceHashHex = <Option<String>>::sse_decode(deserializer);
         let mut var_requestedMounts =
             <Vec<crate::api::dto::runtime::AppMountSpecDto>>::sse_decode(deserializer);
         let mut var_approvedMounts =
@@ -8876,7 +8876,7 @@ impl SseEncode for crate::api::dto::runtime::PackageSummaryDto {
             serializer,
         );
         <Option<String>>::sse_encode(self.installed_hash_hex, serializer);
-        <String>::sse_encode(self.source_hash_hex, serializer);
+        <Option<String>>::sse_encode(self.source_hash_hex, serializer);
         <Vec<crate::api::dto::runtime::AppMountSpecDto>>::sse_encode(
             self.requested_mounts,
             serializer,

@@ -203,10 +203,6 @@ fn default_schema_version() -> u64 {
     1
 }
 
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
 pub enum PackageAvailabilityScope {
     Global,
@@ -259,7 +255,6 @@ pub struct InstalledPackageRecord {
     pub approved_capabilities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_source_meta_fingerprint: Option<String>,
-    #[serde(default = "default_true")]
     pub materialized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_icon_data_url: Option<String>,
@@ -320,7 +315,7 @@ pub struct PackageSummary {
     pub source_path: String,
     pub install_status: PackageInstallStatus,
     pub installed_hash_hex: Option<String>,
-    pub source_hash_hex: String,
+    pub source_hash_hex: Option<String>,
     pub requested_mounts: Vec<RequestedMount>,
     pub approved_mounts: Vec<ApprovedMount>,
     pub requested_capabilities: Vec<String>,
@@ -456,7 +451,7 @@ async fn inspect_builtin_summary(sys: &SysTree, app_id: &str) -> Result<PackageS
         source_path: format!("/sys/apps/{app_id}"),
         install_status: PackageInstallStatus::BuiltIn,
         installed_hash_hex: Some(hash_hex.clone()),
-        source_hash_hex: hash_hex,
+        source_hash_hex: Some(hash_hex),
         requested_mounts: manifest.requested_mounts,
         approved_mounts: default_mounts,
         requested_capabilities: manifest.capabilities.clone(),
@@ -527,7 +522,7 @@ fn summary_from_installed(
         ),
         install_status: status,
         installed_hash_hex: Some(record.installed_hash_hex.clone()),
-        source_hash_hex: latest_hash,
+        source_hash_hex: Some(latest_hash),
         requested_mounts: latest_manifest.requested_mounts,
         approved_mounts: record.approved_mounts_for_space(target_space_hex),
         requested_capabilities: latest_manifest.capabilities,
@@ -723,17 +718,17 @@ fn is_valid_hash_hex(raw: &str) -> bool {
 pub(crate) async fn reconcile_personal_packages<R, O>(
     runtime: &RuntimeHandle<R, O>,
     local_fs: &LocalFsBackend<R, O>,
-) -> Result<(), VfsError>
+) -> Result<bool, VfsError>
 where
     R: InstallationRepository + Send + 'static,
     O: ObjectRepository + Send + 'static,
 {
     let Some(personal) = ready_personal_space(runtime).await? else {
-        return Ok(());
+        return Ok(true);
     };
     let bookmarks_doc = load_personal_package_bookmarks(runtime, personal).await?;
     if bookmarks_doc.packages.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     let mut registry = load_registry(local_fs).await?;
     let spaces = runtime
@@ -741,6 +736,7 @@ where
         .await
         .map_err(map_runtime_err)?;
     let mut changed = false;
+    let mut all_settled = true;
 
     for bm in bookmarks_doc.packages {
         if validate_package_id(&bm.app_id).is_err() || is_reserved_system_package(&bm.app_id) {
@@ -766,6 +762,7 @@ where
             continue;
         }
 
+        let mut existing_materialized = false;
         if let Some(existing) = registry
             .packages
             .iter_mut()
@@ -819,41 +816,46 @@ where
             if existing.installed_at_ms > bm.installed_at_ms {
                 continue;
             }
+            existing_materialized = existing.materialized;
         }
+
+        let Ok(manifest) = bm.manifest.validate_for_package(&bm.app_id, false) else {
+            continue;
+        };
 
         if !spaces
             .iter()
             .any(|s| s.space == src_space && s.crypto_ready)
         {
+            all_settled = false;
             continue;
         }
 
-        let manifest = if let Some(bm_manifest) = bm.manifest {
-            let Ok(validated) = bm_manifest.validate_for_package(&bm.app_id, false) else {
-                continue;
-            };
-            validated
-        } else {
-            let src_backend = SpaceBackend::new(runtime.clone(), src_space);
-            let app_src = VfsPath::parse("/apps")?.join_segment(&bm.app_id)?;
-            if verify_and_fingerprint_vfs_package(&src_backend, &app_src)
-                .await
-                .is_err()
-            {
+        let src_backend = SpaceBackend::new(runtime.clone(), src_space);
+        let app_src = VfsPath::parse("/apps")?.join_segment(&bm.app_id)?;
+        let Ok(current_fp) = verify_and_fingerprint_vfs_package(&src_backend, &app_src).await
+        else {
+            all_settled = false;
+            continue;
+        };
+        if let Some(ref expected_fp) = bm.source_meta_fingerprint {
+            if current_fp.as_deref() != Some(expected_fp.as_str()) {
+                all_settled = false;
                 continue;
             }
-            let Ok(manifest_bytes) = src_backend
-                .read(&app_src.join_segment("manifest.json")?)
-                .await
-            else {
+        } else if existing_materialized {
+            let Ok(tree_bytes) = compute_app_tree_hash(&src_backend, &app_src).await else {
+                all_settled = false;
                 continue;
             };
-            let Ok(manifest) = AppManifest::parse_validated(&manifest_bytes, &bm.app_id, false)
-            else {
+            if hex::encode(tree_bytes) != bm.installed_hash_hex {
+                all_settled = false;
                 continue;
-            };
-            manifest
-        };
+            }
+        }
+
+        let cached_icon =
+            load_safe_icon_data_url(&src_backend, &app_src, manifest.icon.as_deref()).await;
 
         let Ok(granted_mounts) = validate_and_clamp_approved_mounts(
             &manifest.requested_mounts,
@@ -898,9 +900,9 @@ where
             approved_mounts: granted_mounts,
             space_approved_mounts: granted_space_mounts,
             approved_capabilities: granted_caps,
-            installed_source_meta_fingerprint: None,
+            installed_source_meta_fingerprint: current_fp,
             materialized: false,
-            cached_icon_data_url: None,
+            cached_icon_data_url: cached_icon,
         });
         changed = true;
     }
@@ -908,7 +910,7 @@ where
     if changed {
         save_registry(local_fs, &registry).await?;
     }
-    Ok(())
+    Ok(all_settled)
 }
 
 /// Return installed packages visible in `space`: all immutable built-in `/sys/apps/com.noosalt.*`
@@ -1032,7 +1034,7 @@ where
                 source_path: format!("/space/apps/{app_id}"),
                 install_status: PackageInstallStatus::NotInstalled,
                 installed_hash_hex: None,
-                source_hash_hex: meta.tree_hash_hex.clone().unwrap_or_default(),
+                source_hash_hex: meta.tree_hash_hex.clone(),
                 requested_mounts: meta.manifest.requested_mounts.clone(),
                 approved_mounts: Vec::new(),
                 requested_capabilities: meta.manifest.capabilities.clone(),
@@ -1171,7 +1173,7 @@ where
                     source_path: display_source_path_for_space(&source_hex, app_id, &target_hex),
                     install_status: PackageInstallStatus::NotInstalled,
                     installed_hash_hex: None,
-                    source_hash_hex: source_hash,
+                    source_hash_hex: Some(source_hash),
                     requested_mounts: manifest.requested_mounts,
                     approved_mounts: Vec::new(),
                     requested_capabilities: manifest.capabilities,
@@ -1313,7 +1315,7 @@ where
         approved_mounts: source_mounts.clone(),
         space_approved_mounts: space_approved_mounts.clone(),
         approved_capabilities: granted_caps.clone(),
-        installed_source_meta_fingerprint: meta_fp,
+        installed_source_meta_fingerprint: meta_fp.clone(),
         materialized: true,
         cached_icon_data_url: cached_icon.clone(),
     };
@@ -1337,7 +1339,8 @@ where
             approved_mounts: source_mounts,
             space_approved_mounts,
             approved_capabilities: granted_caps,
-            manifest: Some(manifest.clone()),
+            manifest: manifest.clone(),
+            source_meta_fingerprint: meta_fp,
         };
         upsert_personal_package_bookmark(runtime, personal, bookmark).await?;
     }

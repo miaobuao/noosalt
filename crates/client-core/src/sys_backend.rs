@@ -69,11 +69,17 @@ pub(crate) trait SysAssetFetcher: Send + Sync {
     all(target_arch = "wasm32", feature = "web-lazy-sys-apps"),
     all(test, not(target_arch = "wasm32"))
 ))]
+type InFlightResult = Option<Result<Arc<[u8]>, String>>;
+
+#[cfg(any(
+    all(target_arch = "wasm32", feature = "web-lazy-sys-apps"),
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) struct LazySysBackend {
     dirs: BTreeSet<VfsPath>,
     files: BTreeMap<VfsPath, LazyAssetMeta>,
     cache: StdMutex<BTreeMap<VfsPath, Arc<[u8]>>>,
-    in_flight: StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<bool>)>>,
+    in_flight: StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightResult>)>>,
     next_inflight_id: AtomicU64,
     fetcher: Arc<dyn SysAssetFetcher>,
 }
@@ -83,10 +89,10 @@ pub(crate) struct LazySysBackend {
     all(test, not(target_arch = "wasm32"))
 ))]
 struct InFlightGuard<'a> {
-    in_flight: &'a StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<bool>)>>,
+    in_flight: &'a StdMutex<BTreeMap<VfsPath, (u64, watch::Receiver<InFlightResult>)>>,
     path: &'a VfsPath,
     token: u64,
-    tx: watch::Sender<bool>,
+    tx: watch::Sender<InFlightResult>,
 }
 
 #[cfg(any(
@@ -102,7 +108,6 @@ impl Drop for InFlightGuard<'_> {
         {
             guard.remove(self.path);
         }
-        self.tx.send_modify(|done| *done = true);
     }
 }
 
@@ -263,8 +268,8 @@ impl LazySysBackend {
             }
 
             enum WaitOrFetch {
-                Wait(watch::Receiver<bool>),
-                Fetch(u64, watch::Sender<bool>),
+                Wait(watch::Receiver<InFlightResult>),
+                Fetch(u64, watch::Sender<InFlightResult>),
             }
 
             let action = {
@@ -275,7 +280,7 @@ impl LazySysBackend {
                 if let Some((_, rx)) = map.get(path) {
                     WaitOrFetch::Wait(rx.clone())
                 } else {
-                    let (tx, rx) = watch::channel(false);
+                    let (tx, rx) = watch::channel(None);
                     let token = self.next_inflight_id.fetch_add(1, Ordering::Relaxed);
                     map.insert(path.clone(), (token, rx));
                     WaitOrFetch::Fetch(token, tx)
@@ -283,35 +288,61 @@ impl LazySysBackend {
             };
 
             match action {
-                WaitOrFetch::Wait(mut rx) => {
-                    while !*rx.borrow_and_update() {
-                        if rx.changed().await.is_err() {
-                            break;
-                        }
+                WaitOrFetch::Wait(mut rx) => loop {
+                    if let Some(outcome) = rx.borrow_and_update().clone() {
+                        return match outcome {
+                            Ok(bytes) => Ok(bytes.as_ref().to_vec()),
+                            Err(msg) => Err(VfsError::Backend(msg)),
+                        };
                     }
-                }
+                    if rx.changed().await.is_err() {
+                        if let Some(outcome) = rx.borrow().clone() {
+                            return match outcome {
+                                Ok(bytes) => Ok(bytes.as_ref().to_vec()),
+                                Err(msg) => Err(VfsError::Backend(msg)),
+                            };
+                        }
+                        break;
+                    }
+                },
                 WaitOrFetch::Fetch(token, tx) => {
-                    let _guard = InFlightGuard {
+                    let guard = InFlightGuard {
                         in_flight: &self.in_flight,
                         path,
                         token,
                         tx,
                     };
-                    let prefix = blake3_hex_prefix(&meta.blake3);
-                    let bytes = self.fetcher.fetch(path.as_str(), &prefix).await?;
-                    let actual_len = u64::try_from(bytes.len()).map_err(|_| {
-                        VfsError::Backend("fetched sys asset exceeds size limit".into())
-                    })?;
-                    if actual_len != meta.size || *blake3::hash(&bytes).as_bytes() != meta.blake3 {
-                        return Err(VfsError::Backend(format!(
-                            "sys asset integrity mismatch for '{}'",
-                            path.as_str()
-                        )));
+                    let outcome: Result<Vec<u8>, VfsError> = async {
+                        let prefix = blake3_hex_prefix(&meta.blake3);
+                        let bytes = self.fetcher.fetch(path.as_str(), &prefix).await?;
+                        let actual_len = u64::try_from(bytes.len()).map_err(|_| {
+                            VfsError::Backend("fetched sys asset exceeds size limit".into())
+                        })?;
+                        if actual_len != meta.size
+                            || *blake3::hash(&bytes).as_bytes() != meta.blake3
+                        {
+                            return Err(VfsError::Backend(format!(
+                                "sys asset integrity mismatch for '{}'",
+                                path.as_str()
+                            )));
+                        }
+                        Ok(bytes)
                     }
-                    if let Ok(mut guard) = self.cache.lock() {
-                        guard.insert(path.clone(), Arc::<[u8]>::from(bytes.as_slice()));
+                    .await;
+                    match outcome {
+                        Ok(bytes) => {
+                            let arc = Arc::<[u8]>::from(bytes.as_slice());
+                            if let Ok(mut cache_guard) = self.cache.lock() {
+                                cache_guard.insert(path.clone(), Arc::clone(&arc));
+                            }
+                            let _ = guard.tx.send_replace(Some(Ok(arc)));
+                            return Ok(bytes);
+                        }
+                        Err(err) => {
+                            let _ = guard.tx.send_replace(Some(Err(err.to_string())));
+                            return Err(err);
+                        }
                     }
-                    return Ok(bytes);
                 }
             }
         }
@@ -405,13 +436,24 @@ impl SysAssetFetcher for WebFetchSysAssetFetcher {
             use wasm_bindgen::{JsCast, JsValue};
 
             let global = js_sys::global();
-            let loc = js_sys::Reflect::get(&global, &JsValue::from_str("location"))
-                .map_err(|_| VfsError::Backend("globalThis.location unavailable".into()))?;
-            let href = js_sys::Reflect::get(&loc, &JsValue::from_str("href"))
+            let doc_base_uri = js_sys::Reflect::get(&global, &JsValue::from_str("document"))
                 .ok()
+                .filter(|d| d.is_object())
+                .and_then(|d| js_sys::Reflect::get(&d, &JsValue::from_str("baseURI")).ok())
                 .and_then(|v| v.as_string())
-                .ok_or_else(|| VfsError::Backend("location.href unavailable".into()))?;
-            let url = resolve_sys_asset_url(&href, rel_path, blake3_hex_prefix)?;
+                .filter(|s| !s.is_empty());
+            let base_href = match doc_base_uri {
+                Some(uri) => uri,
+                None => {
+                    let loc = js_sys::Reflect::get(&global, &JsValue::from_str("location"))
+                        .map_err(|_| VfsError::Backend("globalThis.location unavailable".into()))?;
+                    js_sys::Reflect::get(&loc, &JsValue::from_str("href"))
+                        .ok()
+                        .and_then(|v| v.as_string())
+                        .ok_or_else(|| VfsError::Backend("location.href unavailable".into()))?
+                }
+            };
+            let url = resolve_sys_asset_url(&base_href, rel_path, blake3_hex_prefix)?;
 
             let fetch_fn = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
                 .map_err(|_| VfsError::Backend("globalThis.fetch unavailable".into()))?
@@ -435,6 +477,20 @@ impl SysAssetFetcher for WebFetchSysAssetFetcher {
                     .and_then(|v| v.as_f64());
                 return Err(VfsError::Backend(format!(
                     "fetch('{url}') returned HTTP status {status:?}"
+                )));
+            }
+            if !rel_path.ends_with(".html")
+                && !rel_path.ends_with(".htm")
+                && let Ok(headers) = js_sys::Reflect::get(&resp, &JsValue::from_str("headers"))
+                && headers.is_object()
+                && let Ok(get_val) = js_sys::Reflect::get(&headers, &JsValue::from_str("get"))
+                && let Ok(get_fn) = get_val.dyn_into::<js_sys::Function>()
+                && let Ok(ct_val) = get_fn.call1(&headers, &JsValue::from_str("content-type"))
+                && let Some(ct) = ct_val.as_string()
+                && ct.to_ascii_lowercase().starts_with("text/html")
+            {
+                return Err(VfsError::Backend(format!(
+                    "fetch('{url}') returned text/html (SPA fallback or missing /sys-apps asset)"
                 )));
             }
             let ab_fn = js_sys::Reflect::get(&resp, &JsValue::from_str("arrayBuffer"))
@@ -487,7 +543,9 @@ pub(crate) fn shared_sys_tree() -> Result<Arc<SysTree>, ClientError> {
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    #[cfg(not(feature = "web-lazy-sys-apps"))]
     use space_apps::compute_app_tree_hash;
+    #[cfg(not(feature = "web-lazy-sys-apps"))]
     use space_vfs::StaticTreeBackend;
     use tokio::sync::Mutex;
 
@@ -507,6 +565,20 @@ mod tests {
         assert_eq!(
             resolve_sys_asset_url(
                 "https://app.example.com/sub/index.html?profile=a#top",
+                "/sdk/noosalt.js",
+                "01234567"
+            )
+            .unwrap(),
+            "https://app.example.com/sub/sys-apps/sdk/noosalt.js?v=01234567"
+        );
+        assert_eq!(
+            resolve_sys_asset_url("https://app.example.com/", "/sdk/noosalt.js", "01234567")
+                .unwrap(),
+            "https://app.example.com/sys-apps/sdk/noosalt.js?v=01234567"
+        );
+        assert_eq!(
+            resolve_sys_asset_url(
+                "https://app.example.com/sub/",
                 "/sdk/noosalt.js",
                 "01234567"
             )
@@ -682,9 +754,21 @@ mod tests {
                 .any(|p| p.contains("other"))
         );
 
-        // Tampered payload fails closed and is never cached.
+        // Concurrent failing/tampered reads share one attempt; a subsequent sequential read retries.
         let bad_path = VfsPath::parse("/apps/com.noosalt.bad/assets/main.js").unwrap();
-        assert!(backend.read(&bad_path).await.is_err());
+        let gate_guard = gate.lock().await;
+        let b1 = Arc::clone(&backend);
+        let b2 = Arc::clone(&backend);
+        let p_bad1 = bad_path.clone();
+        let p_bad2 = bad_path.clone();
+        let f1 = tokio::spawn(async move { b1.read(&p_bad1).await });
+        let f2 = tokio::spawn(async move { b2.read(&p_bad2).await });
+        tokio::task::yield_now().await;
+        drop(gate_guard);
+        assert!(f1.await.unwrap().is_err());
+        assert!(f2.await.unwrap().is_err());
+        assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
+
         assert!(backend.read(&bad_path).await.is_err());
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 3);
     }

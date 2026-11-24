@@ -519,10 +519,12 @@ class _PackageApprovalDialogState extends State<_PackageApprovalDialog> {
                     ),
                     const SizedBox(height: 10),
                   ],
-                  _HashBox(
-                    label: l10n.sourceHashLabel,
-                    hashHex: widget.summary.sourceHashHex,
-                  ),
+                  if (widget.summary.sourceHashHex != null &&
+                      widget.summary.sourceHashHex!.isNotEmpty)
+                    _HashBox(
+                      label: l10n.sourceHashLabel,
+                      hashHex: widget.summary.sourceHashHex!,
+                    ),
                   if (isUpdate && widget.summary.installedHashHex != null) ...[
                     const SizedBox(height: 8),
                     _HashBox(

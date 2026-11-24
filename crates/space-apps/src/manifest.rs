@@ -666,29 +666,58 @@ type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VfsError>> + Sen
 #[cfg(target_arch = "wasm32")]
 type WalkBoxFuture<'a> = Pin<Box<dyn Future<Output = Result<(), VfsError>> + 'a>>;
 
-pub(crate) fn collect_tree_entries<'a>(
-    backend: &'a dyn VfsBackend,
-    rel: &'a VfsPath,
-    out: &'a mut Vec<(String, Vec<u8>)>,
-) -> WalkBoxFuture<'a> {
-    Box::pin(async move {
-        let mut entries = backend.readdir(rel).await?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in entries {
-            let child = if rel.is_root() {
-                VfsPath::parse(&format!("/{}", entry.name))?
-            } else {
-                rel.join_segment(&entry.name)?
-            };
-            if entry.kind == VfsNodeKind::Directory {
-                collect_tree_entries(backend, &child, out).await?;
-            } else {
-                let bytes = backend.read(&child).await?;
-                out.push((child.as_str().trim_start_matches('/').to_owned(), bytes));
+pub(crate) async fn collect_tree_entries(
+    backend: &dyn VfsBackend,
+    rel: &VfsPath,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), VfsError> {
+    const MAX_CONCURRENT_READS: usize = 8;
+
+    let prefix = rel.as_str().trim_start_matches('/').to_owned();
+    let mut files = Vec::new();
+    collect_tree_file_paths(backend, rel, prefix, &mut files).await?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    out.reserve(files.len());
+    for chunk in files.chunks(MAX_CONCURRENT_READS) {
+        let mut futs: Vec<_> = chunk
+            .iter()
+            .map(|(_, path)| Some(backend.read(path)))
+            .collect();
+        let mut results: Vec<Option<Result<Vec<u8>, VfsError>>> =
+            (0..chunk.len()).map(|_| None).collect();
+
+        std::future::poll_fn(|cx| {
+            let mut all_done = true;
+            for (slot, fut_opt) in results.iter_mut().zip(futs.iter_mut()) {
+                if let Some(fut) = fut_opt.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        std::task::Poll::Ready(res) => {
+                            *slot = Some(res);
+                            *fut_opt = None;
+                        }
+                        std::task::Poll::Pending => {
+                            all_done = false;
+                        }
+                    }
+                }
             }
+            if all_done {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+
+        for ((rel_path, _), res_opt) in chunk.iter().zip(results) {
+            let res = res_opt.ok_or_else(|| {
+                VfsError::Backend("concurrent VFS read completed without result".into())
+            })?;
+            out.push((rel_path.clone(), res?));
         }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 fn collect_tree_file_paths<'a>(

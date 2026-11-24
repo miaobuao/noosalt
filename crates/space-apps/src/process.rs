@@ -799,17 +799,21 @@ where
             return Ok(());
         }
 
-        reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
+        let all_settled = reconcile_personal_packages(&self.runtime, &self.local_fs).await?;
 
         let after_gen = self.registry_generation.load(Ordering::Acquire);
         if let Ok(mut guard) = self.personal_reconcile_watermark.lock() {
-            *guard = Some(PersonalReconcileWatermark {
-                personal_space: personal,
-                bookmarks_target: target,
-                bookmarks_tips: tip_hexes,
-                ready_spaces,
-                registry_generation: after_gen,
-            });
+            if all_settled {
+                *guard = Some(PersonalReconcileWatermark {
+                    personal_space: personal,
+                    bookmarks_target: target,
+                    bookmarks_tips: tip_hexes,
+                    ready_spaces,
+                    registry_generation: after_gen,
+                });
+            } else {
+                *guard = None;
+            }
         }
         Ok(())
     }
@@ -4027,6 +4031,22 @@ mod tests {
         assert_eq!(meta1.meta_fingerprint, meta2.meta_fingerprint);
         assert!(spy.reads.lock().unwrap().is_empty());
 
+        // Uninstalled Space packages defer tree hashing in list_catalog until inspected/installed.
+        let cat0 = pm.list_catalog_packages(space).await.unwrap();
+        let item0 = cat0.iter().find(|p| p.app_id == "u.test.lazy").unwrap();
+        assert_eq!(item0.install_status, PackageInstallStatus::NotInstalled);
+        assert_eq!(item0.source_hash_hex, None);
+        let inspected = pm
+            .inspect_catalog_package(space, None, "u.test.lazy")
+            .await
+            .unwrap();
+        assert!(
+            inspected
+                .source_hash_hex
+                .as_ref()
+                .is_some_and(|h| h.len() == 64)
+        );
+
         // Install and verify same-size mutation on nested bundle.js is detected as UpdateAvailable.
         pm.install_or_update_package(
             space,
@@ -4042,10 +4062,7 @@ mod tests {
         let cat1 = pm.list_catalog_packages(space).await.unwrap();
         let item1 = cat1.iter().find(|p| p.app_id == "u.test.lazy").unwrap();
         assert_eq!(item1.install_status, PackageInstallStatus::Installed);
-        assert_eq!(
-            item1.source_hash_hex,
-            item1.installed_hash_hex.clone().unwrap()
-        );
+        assert_eq!(item1.source_hash_hex, item1.installed_hash_hex);
 
         let bundle_v2 = vec![b'b'; 65536];
         files_proc
@@ -4067,6 +4084,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn personal_bookmark_reconcile_is_lazy_and_materializes_on_first_spawn() {
         use crate::manifest::compute_app_tree_hash;
+        use crate::package::verify_and_fingerprint_vfs_package;
         use crate::personal::{PersonalPackageBookmark, upsert_personal_package_bookmark};
 
         let (_dir, rt, space) = spawn_rt("lazy-bookmark").await;
@@ -4131,6 +4149,10 @@ mod tests {
                 .await
                 .unwrap(),
         );
+        let source_meta_fingerprint = verify_and_fingerprint_vfs_package(&space_backend, &app_root)
+            .await
+            .unwrap();
+        assert!(source_meta_fingerprint.is_some());
         let parsed_manifest = crate::manifest::AppManifest::parse_validated(
             manifest_bytes,
             "u.test.bookmarked",
@@ -4155,7 +4177,8 @@ mod tests {
                 approved_mounts: vec![],
                 space_approved_mounts: BTreeMap::new(),
                 approved_capabilities: vec![],
-                manifest: Some(parsed_manifest),
+                manifest: parsed_manifest,
+                source_meta_fingerprint,
             },
         )
         .await
@@ -4216,6 +4239,432 @@ mod tests {
         let launched = pm.spawn_app(desk.pid, "u.test.bookmarked").await.unwrap();
         assert_eq!(launched.entry_html, "<h1>Bookmark V1</h1>");
         assert!(pm.local_fs.stat(&pkg_index_local).await.is_ok());
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn personal_bookmark_version_skew_preserves_materialized_v1_until_source_syncs() {
+        use crate::manifest::compute_app_tree_hash;
+        use crate::personal::{PersonalPackageBookmark, upsert_personal_package_bookmark};
+
+        let (_dir, rt, space) = spawn_rt("bookmark-skew").await;
+        let user = rt.status().unwrap().subject.unwrap().user;
+        let personal = SpaceId::personal(user);
+        let mut entropy = OsEntropy::open().unwrap();
+        rt.create_space(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            personal,
+            EntryName::new("Personal").unwrap(),
+        )
+        .unwrap();
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.skew").unwrap())
+            .await
+            .unwrap();
+        let manifest_bytes = br#"{"schema_version":1,"id":"u.test.skew","name":"Skew App","version":"1","entry":"index.html"}"#;
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.skew/manifest.json").unwrap(),
+                manifest_bytes,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.skew/index.html").unwrap(),
+                b"<h1>Skew V1</h1>",
+            )
+            .await
+            .unwrap();
+
+        // Install and materialize v1 locally.
+        pm.install_or_update_package(
+            space,
+            None,
+            "u.test.skew",
+            vec![],
+            vec![],
+            PackageAvailabilityScope::SpaceScoped,
+            100,
+        )
+        .await
+        .unwrap();
+        let v1_proc = pm.spawn_app(desk.pid, "u.test.skew").await.unwrap();
+        assert_eq!(v1_proc.entry_html, "<h1>Skew V1</h1>");
+
+        // Precompute expected v2 hash without updating src_space yet.
+        let mem = space_vfs::MemoryBackend::new();
+        mem.mkdir(&VfsPath::parse("/u.test.skew").unwrap())
+            .await
+            .unwrap();
+        mem.write(
+            &VfsPath::parse("/u.test.skew/manifest.json").unwrap(),
+            manifest_bytes,
+        )
+        .await
+        .unwrap();
+        mem.write(
+            &VfsPath::parse("/u.test.skew/index.html").unwrap(),
+            b"<h1>Skew V2</h1>",
+        )
+        .await
+        .unwrap();
+        let hash_v2 = hex::encode(
+            compute_app_tree_hash(&mem, &VfsPath::parse("/u.test.skew").unwrap())
+                .await
+                .unwrap(),
+        );
+        let parsed_manifest =
+            crate::manifest::AppManifest::parse_validated(manifest_bytes, "u.test.skew", false)
+                .unwrap();
+        let space_hex = hex::encode(space.as_bytes());
+
+        // Receive v2 bookmark while src_space is still at v1: preserve materialized v1 & keep watermark unsettled.
+        upsert_personal_package_bookmark(
+            &rt,
+            personal,
+            PersonalPackageBookmark {
+                app_id: "u.test.skew".to_owned(),
+                source_space_hex: space_hex.clone(),
+                source_path: "/space/apps/u.test.skew".to_owned(),
+                availability: PackageAvailabilityScope::SpaceScoped,
+                enabled_spaces: vec![],
+                installed_hash_hex: hash_v2,
+                installed_at_ms: 200,
+                updated_at_ms: 200,
+                removed: false,
+                approved_mounts: vec![],
+                space_approved_mounts: BTreeMap::new(),
+                approved_capabilities: vec![],
+                manifest: parsed_manifest,
+                source_meta_fingerprint: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        pm.sync_personal_state().await.unwrap();
+        let still_v1 = pm.spawn_app(desk.pid, "u.test.skew").await.unwrap();
+        assert_eq!(still_v1.entry_html, "<h1>Skew V1</h1>");
+
+        // Once src_space receives v2 (without touching bookmarks.json), watermark must not block reconcile.
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.skew/index.html").unwrap(),
+                b"<h1>Skew V2</h1>",
+            )
+            .await
+            .unwrap();
+        pm.sync_personal_state().await.unwrap();
+        let pkg_index_local =
+            VfsPath::parse(&format!("/apps/pkg/{space_hex}/u.test.skew/index.html")).unwrap();
+        assert_eq!(
+            pm.local_fs.stat(&pkg_index_local).await.err(),
+            Some(VfsError::NotFound),
+            "reconcile must drop old v1 tree and mark v2 unmaterialized until launch"
+        );
+        let v2_proc = pm.spawn_app(desk.pid, "u.test.skew").await.unwrap();
+        assert_eq!(v2_proc.entry_html, "<h1>Skew V2</h1>");
+        assert!(pm.local_fs.stat(&pkg_index_local).await.is_ok());
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn personal_bookmark_stale_source_does_not_register_unlaunchable_open_handler() {
+        use crate::manifest::compute_app_tree_hash;
+        use crate::package::verify_and_fingerprint_vfs_package;
+        use crate::personal::{PersonalPackageBookmark, upsert_personal_package_bookmark};
+
+        let (_dir, rt, space) = spawn_rt("bookmark-stale").await;
+        let user = rt.status().unwrap().subject.unwrap().user;
+        let personal = SpaceId::personal(user);
+        let mut entropy = OsEntropy::open().unwrap();
+        rt.create_space(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            personal,
+            EntryName::new("Personal").unwrap(),
+        )
+        .unwrap();
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.stale").unwrap())
+            .await
+            .unwrap();
+        let manifest_bytes = br#"{"schema_version":1,"id":"u.test.stale","name":"Stale App","version":"1","entry":"index.html","file_handlers":[{"id":"md","actions":["edit"],"extensions":[".md"]}]}"#;
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.stale/manifest.json").unwrap(),
+                manifest_bytes,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.stale/index.html").unwrap(),
+                b"<h1>Stale V1</h1>",
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(&VfsPath::parse("/space/doc.md").unwrap(), b"md content")
+            .await
+            .unwrap();
+
+        let space_backend = SpaceBackend::new(rt.clone(), space);
+        let app_root = VfsPath::parse("/apps/u.test.stale").unwrap();
+        let hash_v1 = hex::encode(
+            compute_app_tree_hash(&space_backend, &app_root)
+                .await
+                .unwrap(),
+        );
+        let fp_v1 = verify_and_fingerprint_vfs_package(&space_backend, &app_root)
+            .await
+            .unwrap();
+        assert!(fp_v1.is_some());
+
+        // Advance src_space to v2 before the device reconciles the old v1 bookmark.
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.stale/index.html").unwrap(),
+                b"<h1>Current V2</h1>",
+            )
+            .await
+            .unwrap();
+
+        let parsed_manifest =
+            crate::manifest::AppManifest::parse_validated(manifest_bytes, "u.test.stale", false)
+                .unwrap();
+        upsert_personal_package_bookmark(
+            &rt,
+            personal,
+            PersonalPackageBookmark {
+                app_id: "u.test.stale".to_owned(),
+                source_space_hex: hex::encode(space.as_bytes()),
+                source_path: "/space/apps/u.test.stale".to_owned(),
+                availability: PackageAvailabilityScope::SpaceScoped,
+                enabled_spaces: vec![],
+                installed_hash_hex: hash_v1,
+                installed_at_ms: 500,
+                updated_at_ms: 500,
+                removed: false,
+                approved_mounts: vec![],
+                space_approved_mounts: BTreeMap::new(),
+                approved_capabilities: vec![],
+                manifest: parsed_manifest,
+                source_meta_fingerprint: fp_v1,
+            },
+        )
+        .await
+        .unwrap();
+
+        pm.sync_personal_state().await.unwrap();
+
+        let installed = pm.list_installed_packages(space).await.unwrap();
+        assert!(!installed.iter().any(|p| p.app_id == "u.test.stale"));
+        let open_res = pm
+            .resolve_open(files.pid, "/space/doc.md", "edit", false)
+            .await
+            .unwrap();
+        assert!(
+            !open_res
+                .candidates
+                .iter()
+                .any(|c| c.app_id == "u.test.stale")
+        );
+
+        rt.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn personal_bookmark_lazy_reconcile_preserves_icon_before_materialization() {
+        use crate::manifest::compute_app_tree_hash;
+        use crate::package::verify_and_fingerprint_vfs_package;
+        use crate::personal::{PersonalPackageBookmark, upsert_personal_package_bookmark};
+
+        let (_dir, rt, space) = spawn_rt("bookmark-icon").await;
+        let user = rt.status().unwrap().subject.unwrap().user;
+        let personal = SpaceId::personal(user);
+        let mut entropy = OsEntropy::open().unwrap();
+        rt.create_space(
+            OperationId::from_bytes(rand_32(&mut entropy)),
+            personal,
+            EntryName::new("Personal").unwrap(),
+        )
+        .unwrap();
+
+        let pm = ProcessManager::new(rt.clone(), mock_sys_tree());
+        let desk = pm
+            .spawn_desktop(space, TargetKind::SpaceGraphical)
+            .await
+            .unwrap();
+        let files = pm.spawn_app(desk.pid, PKG_FILES).await.unwrap();
+        let files_proc = pm.process(files.pid).unwrap();
+
+        files_proc
+            .namespace
+            .mkdir_with_policy(
+                &VfsPath::parse("/space/apps").unwrap(),
+                space_vfs::VfsWritePolicy::ManagersOnly,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.icon").unwrap())
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .mkdir(&VfsPath::parse("/space/apps/u.test.icon/assets").unwrap())
+            .await
+            .unwrap();
+        let manifest_bytes = br#"{"schema_version":1,"id":"u.test.icon","name":"Icon App","version":"1","entry":"index.html","icon":"assets/icon.svg","file_handlers":[{"id":"md","actions":["edit"],"extensions":[".md"]}]}"#;
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.icon/manifest.json").unwrap(),
+                manifest_bytes,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.icon/assets/icon.svg").unwrap(),
+                br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"/>"#,
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(
+                &VfsPath::parse("/space/apps/u.test.icon/index.html").unwrap(),
+                b"<h1>Icon App</h1>",
+            )
+            .await
+            .unwrap();
+        files_proc
+            .namespace
+            .write(&VfsPath::parse("/space/note.md").unwrap(), b"md content")
+            .await
+            .unwrap();
+
+        let space_backend = SpaceBackend::new(rt.clone(), space);
+        let app_root = VfsPath::parse("/apps/u.test.icon").unwrap();
+        let source_hash = hex::encode(
+            compute_app_tree_hash(&space_backend, &app_root)
+                .await
+                .unwrap(),
+        );
+        let fp = verify_and_fingerprint_vfs_package(&space_backend, &app_root)
+            .await
+            .unwrap();
+        let parsed_manifest =
+            crate::manifest::AppManifest::parse_validated(manifest_bytes, "u.test.icon", false)
+                .unwrap();
+        let space_hex = hex::encode(space.as_bytes());
+
+        upsert_personal_package_bookmark(
+            &rt,
+            personal,
+            PersonalPackageBookmark {
+                app_id: "u.test.icon".to_owned(),
+                source_space_hex: space_hex.clone(),
+                source_path: "/space/apps/u.test.icon".to_owned(),
+                availability: PackageAvailabilityScope::SpaceScoped,
+                enabled_spaces: vec![],
+                installed_hash_hex: source_hash,
+                installed_at_ms: 500,
+                updated_at_ms: 500,
+                removed: false,
+                approved_mounts: vec![],
+                space_approved_mounts: BTreeMap::new(),
+                approved_capabilities: vec![],
+                manifest: parsed_manifest,
+                source_meta_fingerprint: fp,
+            },
+        )
+        .await
+        .unwrap();
+
+        pm.sync_personal_state().await.unwrap();
+
+        let pkg_index_local =
+            VfsPath::parse(&format!("/apps/pkg/{space_hex}/u.test.icon/index.html")).unwrap();
+        assert_eq!(
+            pm.local_fs.stat(&pkg_index_local).await.err(),
+            Some(VfsError::NotFound)
+        );
+
+        let installed = pm.list_installed_packages(space).await.unwrap();
+        let pkg = installed
+            .iter()
+            .find(|p| p.app_id == "u.test.icon")
+            .unwrap();
+        assert!(
+            pkg.icon_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
+
+        let open_res = pm
+            .resolve_open(files.pid, "/space/note.md", "edit", false)
+            .await
+            .unwrap();
+        let cand = open_res
+            .candidates
+            .iter()
+            .find(|c| c.app_id == "u.test.icon")
+            .unwrap();
+        assert!(
+            cand.icon_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,"))
+        );
 
         rt.shutdown().await;
     }

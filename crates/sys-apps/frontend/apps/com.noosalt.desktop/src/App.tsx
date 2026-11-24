@@ -84,7 +84,7 @@ export function App() {
   let autoBootDone = false;
   let catalogRefreshInFlight = false;
   let catalogRefreshPending = false;
-  let lastCatalogSpaceHex: string | null = null;
+  let catalogRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
   function syncActivePane(pid: number | null) {
     setActivePid(pid);
@@ -361,6 +361,21 @@ export function App() {
     }
   }
 
+  function clearCatalogRefreshTimer() {
+    if (catalogRefreshTimer !== null) {
+      clearTimeout(catalogRefreshTimer);
+      catalogRefreshTimer = null;
+    }
+  }
+
+  function scheduleCatalogRefresh(delayMs = 250) {
+    clearCatalogRefreshTimer();
+    catalogRefreshTimer = setTimeout(() => {
+      catalogRefreshTimer = null;
+      refreshCatalog().catch(() => {});
+    }, delayMs);
+  }
+
   async function refreshCatalog() {
     if (catalogRefreshInFlight) {
       catalogRefreshPending = true;
@@ -370,12 +385,10 @@ export function App() {
     try {
       do {
         catalogRefreshPending = false;
-        const targetSpace = noosalt.env().spaceHex || "";
         const cat = await noosalt.pkg
           .listCatalog()
           .catch(() => [] as PackageSummary[]);
         setCatalog(cat || []);
-        lastCatalogSpaceHex = targetSpace;
       } while (catalogRefreshPending);
     } finally {
       catalogRefreshInFlight = false;
@@ -383,6 +396,7 @@ export function App() {
   }
 
   async function refreshPackages() {
+    clearCatalogRefreshTimer();
     await refreshInstalled();
     void refreshCatalog();
   }
@@ -460,15 +474,13 @@ export function App() {
     });
     const offSpace = noosalt.onSpaceChange(() => {
       refreshInstalled().catch(() => {});
-      const curSpace = noosalt.env().spaceHex || "";
-      if (curSpace !== lastCatalogSpaceHex) {
-        refreshCatalog().catch(() => {});
-      }
+      scheduleCatalogRefresh();
     });
     const offWm = noosalt.wm.onWindowEvent((ev) => {
       handleWmEvent(ev);
     });
     onCleanup(() => {
+      clearCatalogRefreshTimer();
       mq.removeEventListener("change", onMedia);
       document.removeEventListener("keydown", onGlobalKeyDown);
       offPkg();

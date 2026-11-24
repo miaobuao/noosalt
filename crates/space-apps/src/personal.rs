@@ -41,8 +41,9 @@ pub struct PersonalPackageBookmark {
     pub space_approved_mounts: BTreeMap<String, Vec<ApprovedMount>>,
     #[serde(default)]
     pub approved_capabilities: Vec<String>,
+    pub manifest: AppManifest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub manifest: Option<AppManifest>,
+    pub source_meta_fingerprint: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -217,7 +218,7 @@ fn pkg_bookmark_rank(b: &PersonalPackageBookmark) -> (u64, u64, u8, &str, &str, 
         u8::from(b.removed),
         b.installed_hash_hex.as_str(),
         b.source_path.as_str(),
-        b.manifest.is_some(),
+        b.source_meta_fingerprint.is_some(),
     )
 }
 
