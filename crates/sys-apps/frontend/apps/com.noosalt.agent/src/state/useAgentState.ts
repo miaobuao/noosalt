@@ -64,7 +64,7 @@ export interface SlashCommandItem {
 }
 
 export interface FeedApiHandle {
-  scrollToBottom: (force?: boolean) => void;
+  scrollToBottom: (force?: boolean, opts?: { smooth?: boolean }) => void;
   remeasureVisible: () => void;
   jumpToEventId: (eventId: string, highlightQuery?: string) => void;
   scrollToMainApproval: () => void;

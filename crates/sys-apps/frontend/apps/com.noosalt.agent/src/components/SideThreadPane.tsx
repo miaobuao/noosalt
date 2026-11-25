@@ -1,6 +1,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  ArrowDownIcon,
   ArrowUpIcon,
   CheckCircleIcon,
   Columns2Icon,
@@ -58,6 +59,7 @@ export function SideThreadPane(props: {
   const [replyOpen, setReplyOpen] = createSignal(false);
   const [replyText, setReplyText] = createSignal("");
   const [sending, setSending] = createSignal(false);
+  const [sideAtBottom, setSideAtBottom] = createSignal(true);
   let textareaEl: HTMLTextAreaElement | undefined;
 
   const isReadOnly = () => props.thread.policy.runtimeMode === "read-only";
@@ -185,8 +187,29 @@ export function SideThreadPane(props: {
         showTurnFooter={false}
         showUserActions={false}
         includeCompactions={false}
+        isAtBottom={sideAtBottom}
+        onAtBottomChange={setSideAtBottom}
         onResolveRequest={props.onResolveRequest}
         onOpenThread={props.onOpenThread}
+        renderJumpToLatest={(scrollToBottom) => (
+          <Show
+            when={
+              !sideAtBottom() &&
+              (props.thread.timeline.length > 0 || props.streamingMessage !== null)
+            }
+          >
+            <button
+              type="button"
+              class="ag-fade-up absolute bottom-2.5 left-1/2 z-[20] inline-flex h-8 w-8 -translate-x-1/2 cursor-pointer items-center justify-center rounded-full border border-ag-rim-strong bg-ag-floating/95 text-ns-ink shadow-[var(--ag-shadow-md)] backdrop-blur-md transition hover:border-ns-primary/45 hover:bg-ag-floating hover:text-ns-primary active:scale-94"
+              data-testid="side-jump-to-latest"
+              title={props.t().jumpToLatest}
+              aria-label={props.t().jumpToLatest}
+              onClick={() => scrollToBottom(true, { smooth: true })}
+            >
+              <ArrowDownIcon size={15} strokeWidth={2.2} />
+            </button>
+          </Show>
+        )}
       />
 
       <Show when={props.approvals.length > 0}>
