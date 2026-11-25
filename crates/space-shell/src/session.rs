@@ -7,7 +7,7 @@ use bashkit::{Bash, BashBuilder, ExecutionLimits, PosixFs};
 use serde::{Deserialize, Serialize};
 use space_vfs::{Namespace, VfsPath};
 
-use crate::builtins::{AppCopyBuiltin, CrdtBuiltin};
+use crate::builtins::AppCopyBuiltin;
 use crate::permission_fs::{PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle};
 use crate::vfs_adapter::SpaceNamespaceBackend;
 
@@ -74,7 +74,6 @@ pub fn build_noosalt_bash_with_policy(
         .username("space")
         .hostname("noosalt")
         .limits(limits)
-        .builtin("crdt", Box::new(CrdtBuiltin))
         .builtin(
             "app-copy",
             Box::new(AppCopyBuiltin::with_policy(ns, policy)),

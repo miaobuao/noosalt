@@ -34,6 +34,19 @@ macro_rules! define_id32 {
                 }
                 out
             }
+
+            pub fn from_hex(hex_str: &str) -> Result<Self, DecodeError> {
+                let s = hex_str.trim();
+                if s.len() != 64 {
+                    return Err(DecodeError::InvalidValue);
+                }
+                let mut out = [0u8; 32];
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let pair = s.get(i * 2..i * 2 + 2).ok_or(DecodeError::InvalidValue)?;
+                    *slot = u8::from_str_radix(pair, 16).map_err(|_| DecodeError::InvalidValue)?;
+                }
+                Ok(Self(out))
+            }
         }
 
         impl fmt::Debug for $name {
@@ -59,6 +72,7 @@ macro_rules! define_id32 {
 
 define_id32!(UserId);
 define_id32!(DeviceId);
+define_id32!(SpaceId);
 define_id32!(AccessDomainId);
 define_id32!(DomainControlId);
 define_id32!(ObjectId);
@@ -72,6 +86,41 @@ define_id32!(TopicId);
 define_id32!(BlobChunkId);
 define_id32!(ContentHash);
 define_id32!(ChunkFingerprint);
+define_id32!(OperationId);
+define_id32!(IdentityProfileId);
+define_id32!(ProtocolProfileId);
+define_id32!(RecoveryCardId);
+define_id32!(RecoveryPublicKey);
+define_id32!(PairingCeremonyId);
+define_id32!(InvitationId);
+
+impl SpaceId {
+    /// Deterministic Personal Space identifier derived from the user's root identity.
+    pub fn personal(user: UserId) -> Self {
+        Self(crate::crypto::domain_separated_hash(
+            b"noosalt/personal-space/v1",
+            &[user.as_bytes()],
+        ))
+    }
+
+    /// 1:1 bijection between a root Space and its default `AccessDomain`.
+    pub const fn default_domain(self) -> AccessDomainId {
+        AccessDomainId::from_bytes(self.0)
+    }
+
+    pub const fn from_domain(domain: AccessDomainId) -> Self {
+        Self(*domain.as_bytes())
+    }
+}
+
+impl RecoveryCardId {
+    pub fn for_card(card_bytes: &[u8]) -> Self {
+        Self(crate::crypto::domain_separated_hash(
+            b"noosalt/recovery-card-id/v1",
+            &[card_bytes],
+        ))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct ObjectNonce([u8; 24]);

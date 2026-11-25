@@ -1,0 +1,3641 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
+use std::ffi::OsString;
+#[cfg(not(target_arch = "wasm32"))]
+use std::fs::OpenOptions;
+use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::Write;
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use peer_fabric::{
+    AccessDomainId, ApproverPairingPhase, BaseWritePolicy, CLIENT_IDENTITY_PROFILE, CanonicalSet,
+    DagPolicy, DeviceId, DeviceRef, DomainControlOp, DomainGenesisSpec, DomainSyncPhase,
+    DomainVisibility, EncryptedRecoveryCard, EnrolleePairingPhase, FabricEvent, FabricFacade,
+    GrantAudience, InvitationBundleV1, InvitationClaimPhase, InvitationId, JoinGrantState,
+    MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId, OperationId, PairingBundleV1,
+    PairingCeremonyId, RecordPayloadV1, RecoveryAssistBundleV1, RecoveryCard, Role, SpaceId,
+    TypeId, UserId, WireValue, WritePolicy,
+};
+use space_vfs::{
+    VfsError, VfsLogMutationOp, VfsLogReadDirection, VfsNodeKind as CoreVfsNodeKind, VfsPath,
+    VfsWritePolicy as CoreVfsWritePolicy,
+};
+use zeroize::Zeroizing;
+
+use super::accounts::{
+    AccountBinding, ensure_no_duplicate_user, now_epoch_ms, record_bound_identity,
+};
+use super::bindings::{BindingMatchKind, BindingScope};
+use super::driver::{OpenNodeRequest, ShutdownHook, platform_driver};
+use super::error::{ClientError, ClientErrorCode};
+use super::manifest::{ApprovedMount, CAP_INTENT_SAVE_AS, LaunchMode, UnitActivation, UnitKind};
+use super::model::*;
+use super::open::{MatchTier, OpenDecisionKind as CoreOpenDecision};
+use super::package::{PackageAvailabilityScope, PackageInstallStatus, PackageSummary};
+use super::personal::record_space_bookmark;
+use super::process::{
+    AppProcess, LaunchedProcess, OpenTargetInfo as ProcOpenTargetInfo, ProcessKind, ProcessManager,
+    TargetKind,
+};
+use super::service_bus::ServiceBusState;
+#[cfg(not(target_arch = "wasm32"))]
+use super::shell::ShellRuntimeState;
+use super::space_meta::{
+    SpaceIconCache, clear_space_icon as clear_space_icon_vfs, resolve_space_icon_data_url,
+    set_space_icon as set_space_icon_vfs,
+};
+use super::streaming::{
+    MAX_NON_SPACE_BUFFERED_WRITE_BYTES, STREAMING_CHUNK_BYTES_HINT, STREAMING_MAX_CHUNK_BYTES,
+    STREAMING_SESSION_IDLE_TIMEOUT_MS, SaveAsWriteSession, StreamingSessionRegistry,
+    VfsWriteSession,
+};
+use crate::projectors::{DirOpV1, TYPE_CORE_DIR};
+use crate::vfs::SpaceVfsBackend;
+
+pub use super::service_bus::{srv_call, srv_connect, srv_disconnect};
+pub use super::shell::{
+    shell_exec, shell_pty_close, shell_pty_open, shell_pty_resize, shell_pty_transcript,
+    shell_pty_write, shell_reset,
+};
+
+type BoundFabricPair = (AccountBinding, Arc<dyn FabricFacade>);
+type NodeStreamingTuple = (
+    Arc<dyn FabricFacade>,
+    Arc<ProcessManager>,
+    Arc<StreamingSessionRegistry>,
+);
+
+struct NodeEntry {
+    fabric: Arc<dyn FabricFacade>,
+    shutdown: Mutex<Option<ShutdownHook>>,
+    vfs_apps: Arc<ProcessManager>,
+    service_bus: Arc<ServiceBusState>,
+    streaming: Arc<StreamingSessionRegistry>,
+    #[cfg(not(target_arch = "wasm32"))]
+    shell_state: Arc<ShellRuntimeState>,
+    space_icon_cache: Arc<SpaceIconCache>,
+    account_binding: Option<AccountBinding>,
+    recorded_subject: Mutex<Option<DeviceRef>>,
+    event_cursor: Arc<AtomicU64>,
+}
+
+static NODES: OnceLock<Mutex<BTreeMap<u64, NodeEntry>>> = OnceLock::new();
+static NEXT_NODE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_arch = "wasm32"))]
+static TOKIO_RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
+
+#[cfg(not(target_arch = "wasm32"))]
+fn tokio_rt() -> Result<&'static tokio::runtime::Runtime, ClientError> {
+    match TOKIO_RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| format!("build space-os tokio runtime: {err}"))
+    }) {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(ClientError::internal(msg.clone())),
+    }
+}
+
+fn nodes_map() -> &'static Mutex<BTreeMap<u64, NodeEntry>> {
+    NODES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_on_runtime<T: Send + 'static>(
+    fut: impl Future<Output = Result<T, ClientError>> + Send + 'static,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ClientError>> + Send>> {
+    Box::pin(async move {
+        tokio_rt()?
+            .spawn(fut)
+            .await
+            .map_err(|err| ClientError::internal(format!("runtime task join error: {err}")))?
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn run_on_runtime<'a, T: 'a>(
+    fut: impl Future<Output = Result<T, ClientError>> + 'a,
+) -> std::pin::Pin<Box<dyn Future<Output = Result<T, ClientError>> + 'a>> {
+    Box::pin(fut)
+}
+
+fn get_node(node_id: u64) -> Result<Arc<dyn FabricFacade>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(Arc::clone(&entry.fabric))
+}
+
+fn get_node_with_icon_cache(
+    node_id: u64,
+) -> Result<(Arc<dyn FabricFacade>, Arc<SpaceIconCache>), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        Arc::clone(&entry.fabric),
+        Arc::clone(&entry.space_icon_cache),
+    ))
+}
+
+pub(crate) fn get_node_binding(node_id: u64) -> Result<Option<AccountBinding>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(entry.account_binding.clone())
+}
+
+pub(crate) fn get_node_fabric(node_id: u64) -> Result<Option<Arc<dyn FabricFacade>>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    Ok(guard.get(&node_id).map(|entry| Arc::clone(&entry.fabric)))
+}
+
+pub(crate) fn find_open_node_for_binding(
+    binding: &AccountBinding,
+) -> Result<Option<u64>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    Ok(guard.iter().find_map(|(id, entry)| {
+        entry
+            .account_binding
+            .as_ref()
+            .is_some_and(|b| b.root_key == binding.root_key && b.account_id == binding.account_id)
+            .then_some(*id)
+    }))
+}
+
+pub(crate) fn open_nodes_for_binding(binding: &AccountBinding) -> Result<Vec<u64>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    Ok(guard
+        .iter()
+        .filter_map(|(id, entry)| {
+            entry
+                .account_binding
+                .as_ref()
+                .is_some_and(|b| {
+                    b.root_key == binding.root_key && b.account_id == binding.account_id
+                })
+                .then_some(*id)
+        })
+        .collect())
+}
+
+pub(crate) fn open_nodes_for_root(root_key: &str) -> Result<Vec<u64>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    Ok(guard
+        .iter()
+        .filter_map(|(id, entry)| {
+            entry
+                .account_binding
+                .as_ref()
+                .is_some_and(|b| b.root_key == root_key)
+                .then_some(*id)
+        })
+        .collect())
+}
+
+pub(crate) fn other_bound_fabrics(
+    binding: &AccountBinding,
+) -> Result<Vec<BoundFabricPair>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    Ok(guard
+        .values()
+        .filter_map(|entry| {
+            entry
+                .account_binding
+                .as_ref()
+                .filter(|b| b.root_key == binding.root_key && b.account_id != binding.account_id)
+                .map(|b| (b.clone(), Arc::clone(&entry.fabric)))
+        })
+        .collect())
+}
+
+fn has_recorded_subject(node_id: u64, subject: DeviceRef) -> Result<bool, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let Some(entry) = guard.get(&node_id) else {
+        return Ok(false);
+    };
+    let recorded = entry
+        .recorded_subject
+        .lock()
+        .map_err(|_| ClientError::internal("recorded subject lock poisoned"))?;
+    Ok(*recorded == Some(subject))
+}
+
+pub(crate) fn mark_recorded_subject(node_id: u64, subject: DeviceRef) -> Result<(), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    if let Some(entry) = guard.get(&node_id) {
+        let mut recorded = entry
+            .recorded_subject
+            .lock()
+            .map_err(|_| ClientError::internal("recorded subject lock poisoned"))?;
+        *recorded = Some(subject);
+    }
+    Ok(())
+}
+
+pub(crate) fn get_node_vfs(
+    node_id: u64,
+) -> Result<(Arc<dyn FabricFacade>, Arc<ProcessManager>), ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((Arc::clone(&entry.fabric), Arc::clone(&entry.vfs_apps)))
+}
+
+pub(crate) fn get_node_service_bus(node_id: u64) -> Result<Arc<ServiceBusState>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(Arc::clone(&entry.service_bus))
+}
+
+pub(crate) fn get_node_streaming(node_id: u64) -> Result<NodeStreamingTuple, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        Arc::clone(&entry.fabric),
+        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.streaming),
+    ))
+}
+
+type NodeEventParts = (
+    Arc<dyn FabricFacade>,
+    Arc<ProcessManager>,
+    Arc<ServiceBusState>,
+    Arc<AtomicU64>,
+);
+
+fn get_node_event_parts(node_id: u64) -> Result<NodeEventParts, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok((
+        Arc::clone(&entry.fabric),
+        Arc::clone(&entry.vfs_apps),
+        Arc::clone(&entry.service_bus),
+        Arc::clone(&entry.event_cursor),
+    ))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn get_node_shell_state(node_id: u64) -> Result<Arc<ShellRuntimeState>, ClientError> {
+    let guard = nodes_map()
+        .lock()
+        .map_err(|_| ClientError::internal("node registry poisoned"))?;
+    let entry = guard
+        .get(&node_id)
+        .ok_or_else(|| ClientError::not_found(format!("unknown node_id {node_id}")))?;
+    Ok(Arc::clone(&entry.shell_state))
+}
+
+fn rand_32() -> Result<[u8; 32], ClientError> {
+    let mut out = [0_u8; 32];
+    getrandom::fill(&mut out).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+    Ok(out)
+}
+
+fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
+}
+
+fn map_role(role: Role) -> MemberRole {
+    match role {
+        Role::Owner => MemberRole::Owner,
+        Role::Manager => MemberRole::Manager,
+        Role::Editor => MemberRole::Editor,
+        Role::Viewer => MemberRole::Viewer,
+    }
+}
+
+fn role_into_kernel(role: MemberRole) -> Role {
+    match role {
+        MemberRole::Owner => Role::Owner,
+        MemberRole::Manager => Role::Manager,
+        MemberRole::Editor => Role::Editor,
+        MemberRole::Viewer => Role::Viewer,
+    }
+}
+
+fn map_approver_phase(phase: ApproverPairingPhase) -> ApproverPairingPhaseKind {
+    match phase {
+        ApproverPairingPhase::Offered => ApproverPairingPhaseKind::Offered,
+        ApproverPairingPhase::Challenged => ApproverPairingPhaseKind::Challenged,
+        ApproverPairingPhase::Verified => ApproverPairingPhaseKind::Verified,
+        ApproverPairingPhase::Approved => ApproverPairingPhaseKind::Approved,
+        ApproverPairingPhase::Rejected => ApproverPairingPhaseKind::Rejected,
+    }
+}
+
+fn map_enrollee_phase(phase: EnrolleePairingPhase) -> EnrolleePairingPhaseKind {
+    match phase {
+        EnrolleePairingPhase::Initialized => EnrolleePairingPhaseKind::Initialized,
+        EnrolleePairingPhase::ApproverVerified => EnrolleePairingPhaseKind::ApproverVerified,
+        EnrolleePairingPhase::Enrolled => EnrolleePairingPhaseKind::Enrolled,
+        EnrolleePairingPhase::Rejected => EnrolleePairingPhaseKind::Rejected,
+    }
+}
+
+fn map_claimer_phase(phase: InvitationClaimPhase) -> InvitationPhaseKind {
+    match phase {
+        InvitationClaimPhase::Imported => InvitationPhaseKind::Imported,
+        InvitationClaimPhase::Admitted => InvitationPhaseKind::Admitted,
+        InvitationClaimPhase::PendingHost => InvitationPhaseKind::PendingHost,
+        InvitationClaimPhase::Rejected => InvitationPhaseKind::Rejected,
+    }
+}
+
+fn map_sync_phase(phase: DomainSyncPhase) -> DomainSyncPhaseKind {
+    match phase {
+        DomainSyncPhase::Idle => DomainSyncPhaseKind::Idle,
+        DomainSyncPhase::WaitingPeer => DomainSyncPhaseKind::WaitingPeer,
+        DomainSyncPhase::WaitingHost => DomainSyncPhaseKind::WaitingHost,
+        DomainSyncPhase::Connecting => DomainSyncPhaseKind::Connecting,
+        DomainSyncPhase::SyncingMetadata => DomainSyncPhaseKind::SyncingMetadata,
+        DomainSyncPhase::SyncingBodies => DomainSyncPhaseKind::SyncingBodies,
+    }
+}
+
+fn map_vfs_kind(kind: CoreVfsNodeKind) -> VfsNodeKind {
+    match kind {
+        CoreVfsNodeKind::File => VfsNodeKind::File,
+        CoreVfsNodeKind::Directory => VfsNodeKind::Directory,
+        CoreVfsNodeKind::AppendLog => VfsNodeKind::AppendLog,
+    }
+}
+
+fn map_vfs_write_policy(policy: CoreVfsWritePolicy) -> VfsWritePolicy {
+    match policy {
+        CoreVfsWritePolicy::ManagersOnly => VfsWritePolicy::ManagersOnly,
+        CoreVfsWritePolicy::AuthorOnly => VfsWritePolicy::AuthorOnly,
+        CoreVfsWritePolicy::DomainEditors => VfsWritePolicy::DomainEditors,
+        CoreVfsWritePolicy::Group(g) => VfsWritePolicy::Group(g),
+    }
+}
+
+fn from_model_write_policy(policy: VfsWritePolicy) -> CoreVfsWritePolicy {
+    match policy {
+        VfsWritePolicy::ManagersOnly => CoreVfsWritePolicy::ManagersOnly,
+        VfsWritePolicy::AuthorOnly => CoreVfsWritePolicy::AuthorOnly,
+        VfsWritePolicy::DomainEditors => CoreVfsWritePolicy::DomainEditors,
+        VfsWritePolicy::Group(g) => CoreVfsWritePolicy::Group(g),
+    }
+}
+
+fn map_mounts(mounts: Vec<space_vfs::MountInfo>) -> Vec<VfsMountInfo> {
+    mounts
+        .into_iter()
+        .map(|m| VfsMountInfo {
+            mount_point: m.mount_point.as_str().to_owned(),
+            readonly: !m.writable,
+            source: m.label,
+        })
+        .collect()
+}
+
+fn map_launch_mode(m: LaunchMode) -> LaunchModeKind {
+    match m {
+        LaunchMode::SingleInstance => LaunchModeKind::SingleInstance,
+        LaunchMode::MultiInstance => LaunchModeKind::MultiInstance,
+    }
+}
+
+fn map_process_kind(k: ProcessKind) -> ProcessKindInfo {
+    match k {
+        ProcessKind::Gui => ProcessKindInfo::Gui,
+        ProcessKind::Service => ProcessKindInfo::Service,
+    }
+}
+
+fn map_install_status(s: PackageInstallStatus) -> PackageInstallStatusKind {
+    match s {
+        PackageInstallStatus::BuiltIn => PackageInstallStatusKind::BuiltIn,
+        PackageInstallStatus::NotInstalled => PackageInstallStatusKind::NotInstalled,
+        PackageInstallStatus::Installed => PackageInstallStatusKind::Installed,
+        PackageInstallStatus::UpdateAvailable => PackageInstallStatusKind::UpdateAvailable,
+    }
+}
+
+fn map_target_kind(t: TargetKindInfo) -> TargetKind {
+    match t {
+        TargetKindInfo::SpaceGraphical => TargetKind::SpaceGraphical,
+        TargetKindInfo::SpaceRescue => TargetKind::SpaceRescue,
+    }
+}
+
+fn map_unit_kind(k: UnitKind) -> UnitKindInfo {
+    match k {
+        UnitKind::Surface => UnitKindInfo::Surface,
+        UnitKind::Service => UnitKindInfo::Service,
+        UnitKind::Oneshot => UnitKindInfo::Oneshot,
+    }
+}
+
+fn map_unit_activation(a: UnitActivation) -> UnitActivationInfo {
+    match a {
+        UnitActivation::Manual => UnitActivationInfo::Manual,
+        UnitActivation::OnDemand => UnitActivationInfo::OnDemand,
+        UnitActivation::Eager => UnitActivationInfo::Eager,
+    }
+}
+
+fn map_binding_scope(s: BindingScope) -> BindingScopeKind {
+    match s {
+        BindingScope::Global => BindingScopeKind::Global,
+        BindingScope::Space => BindingScopeKind::Space,
+    }
+}
+
+fn unmap_binding_scope(s: BindingScopeKind) -> BindingScope {
+    match s {
+        BindingScopeKind::Global => BindingScope::Global,
+        BindingScopeKind::Space => BindingScope::Space,
+    }
+}
+
+fn map_binding_match_kind(k: BindingMatchKind) -> BindingMatchKindInfo {
+    match k {
+        BindingMatchKind::Contract => BindingMatchKindInfo::Contract,
+        BindingMatchKind::Extension => BindingMatchKindInfo::Extension,
+        BindingMatchKind::MimeExact => BindingMatchKindInfo::MimeExact,
+        BindingMatchKind::MimeFamily => BindingMatchKindInfo::MimeFamily,
+    }
+}
+
+fn unmap_binding_match_kind(k: BindingMatchKindInfo) -> BindingMatchKind {
+    match k {
+        BindingMatchKindInfo::Contract => BindingMatchKind::Contract,
+        BindingMatchKindInfo::Extension => BindingMatchKind::Extension,
+        BindingMatchKindInfo::MimeExact => BindingMatchKind::MimeExact,
+        BindingMatchKindInfo::MimeFamily => BindingMatchKind::MimeFamily,
+    }
+}
+
+fn map_package_availability(a: PackageAvailabilityScope) -> PackageAvailabilityKind {
+    match a {
+        PackageAvailabilityScope::Global => PackageAvailabilityKind::Global,
+        PackageAvailabilityScope::SpaceScoped => PackageAvailabilityKind::SpaceScoped,
+    }
+}
+
+fn unmap_package_availability(a: PackageAvailabilityKind) -> PackageAvailabilityScope {
+    match a {
+        PackageAvailabilityKind::Global => PackageAvailabilityScope::Global,
+        PackageAvailabilityKind::SpaceScoped => PackageAvailabilityScope::SpaceScoped,
+    }
+}
+
+fn map_package_summary(p: PackageSummary) -> PackageSummaryInfo {
+    PackageSummaryInfo {
+        app_id: p.app_id,
+        source_space_hex: p.source_space_hex,
+        name: p.name,
+        version: p.version,
+        entry: p.entry,
+        icon_data_url: p.icon_data_url,
+        accent: p.accent,
+        description: p.description,
+        ui_kit: p.ui_kit,
+        launch_mode: map_launch_mode(p.launch_mode),
+        built_in: p.built_in,
+        availability: map_package_availability(p.availability),
+        source_path: p.source_path,
+        install_status: map_install_status(p.install_status),
+        installed_hash_hex: p.installed_hash_hex,
+        source_hash_hex: p.source_hash_hex,
+        requested_mounts: p
+            .requested_mounts
+            .into_iter()
+            .map(|m| AppMountSpec {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect(),
+        approved_mounts: p
+            .approved_mounts
+            .into_iter()
+            .map(|m| AppMountSpec {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect(),
+        requested_capabilities: p.requested_capabilities,
+        approved_capabilities: p.approved_capabilities,
+        file_handlers: p
+            .file_handlers
+            .into_iter()
+            .map(|h| FileHandlerInfo {
+                id: h.id,
+                actions: h.actions,
+                mime_types: h.mime_types,
+                extensions: h.extensions,
+            })
+            .collect(),
+        services: p
+            .services
+            .into_iter()
+            .map(|s| ServiceSpecInfo {
+                id: s.id,
+                entry: s.entry,
+                triggers: s.triggers,
+            })
+            .collect(),
+        provides: p.provides,
+        units: p
+            .units
+            .into_iter()
+            .map(|u| UnitSummaryInfo {
+                id: u.id,
+                kind: map_unit_kind(u.kind),
+                activation: map_unit_activation(u.activation),
+                launch_mode: map_launch_mode(u.launch_mode),
+                provides: u.provides,
+            })
+            .collect(),
+    }
+}
+
+fn map_open_target(t: ProcOpenTargetInfo) -> OpenTargetInfo {
+    OpenTargetInfo {
+        handle_id: t.handle_id,
+        path: t.path,
+        display_path: t.display_path,
+        name: t.name,
+        mime: t.mime,
+        action: t.action,
+        writable: t.writable,
+    }
+}
+
+fn map_launched_process(l: LaunchedProcess) -> LaunchedProcessInfo {
+    LaunchedProcessInfo {
+        pid: l.pid,
+        ppid: l.ppid,
+        kind: map_process_kind(l.kind),
+        app_id: l.app_id,
+        source_space_hex: l.source_space_hex,
+        name: l.name,
+        icon_data_url: l.icon_data_url,
+        accent: l.accent,
+        ui_kit: l.ui_kit,
+        launch_mode: map_launch_mode(l.launch_mode),
+        built_in: l.built_in,
+        tree_hash_hex: l.tree_hash_hex,
+        entry_path: l.entry_path,
+        entry_html: l.entry_html,
+        app_files: l
+            .app_files
+            .into_iter()
+            .map(|f| AppBundleFileInfo {
+                path: f.path,
+                mime: f.mime,
+                bytes: f.bytes,
+            })
+            .collect(),
+        mounts: map_mounts(l.mounts),
+        capabilities: l.capabilities,
+    }
+}
+
+// ==================== Node Lifecycle ====================
+
+pub async fn open_node(
+    data_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+) -> Result<u64, ClientError> {
+    open_node_with_binding(data_dir, key_file, bind_addr, no_relay, None).await
+}
+
+pub(crate) async fn open_node_with_binding(
+    data_dir: String,
+    key_file: Option<String>,
+    bind_addr: Option<String>,
+    no_relay: bool,
+    account_binding: Option<AccountBinding>,
+) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let driver = platform_driver()?;
+        let opened = driver
+            .open_node(OpenNodeRequest {
+                data_dir,
+                key_file,
+                bind_addr,
+                no_relay,
+            })
+            .await?;
+        let sys = driver.shared_sys_tree()?;
+        let fabric = opened.fabric;
+        let id = NEXT_NODE_ID.fetch_add(1, Ordering::Relaxed);
+        let mut guard = nodes_map()
+            .lock()
+            .map_err(|_| ClientError::internal("node registry poisoned"))?;
+        guard.insert(
+            id,
+            NodeEntry {
+                vfs_apps: Arc::new(ProcessManager::with_sys_tree(Arc::clone(&fabric), sys)),
+                service_bus: Arc::new(ServiceBusState::new()),
+                streaming: Arc::new(StreamingSessionRegistry::new()),
+                #[cfg(not(target_arch = "wasm32"))]
+                shell_state: Arc::new(ShellRuntimeState::new()),
+                space_icon_cache: Arc::new(SpaceIconCache::default()),
+                account_binding,
+                recorded_subject: Mutex::new(None),
+                event_cursor: Arc::new(AtomicU64::new(0)),
+                fabric,
+                shutdown: Mutex::new(Some(opened.shutdown)),
+            },
+        );
+        Ok(id)
+    })
+    .await
+}
+
+pub async fn close_node(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let entry = {
+            let mut guard = nodes_map()
+                .lock()
+                .map_err(|_| ClientError::internal("node registry poisoned"))?;
+            guard.remove(&node_id)
+        };
+        let Some(entry) = entry else {
+            return Ok(());
+        };
+        entry.vfs_apps.invalidate_all();
+        entry.service_bus.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        entry.shell_state.try_clear();
+        entry.streaming.abort_all(&entry.fabric).await;
+        let shutdown_fn = entry.shutdown.lock().ok().and_then(|mut s| s.take());
+        if let Some(f) = shutdown_fn {
+            f().await;
+        }
+        Ok(())
+    })
+    .await
+}
+
+pub async fn lock_node(node_id: u64) -> Result<LockState, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        streaming.abort_all(&fabric).await;
+        fabric
+            .lock()
+            .await
+            .map_err(|e| ClientError::from_fabric("lock node", &e))?;
+        pm.invalidate_all();
+        if let Ok(service_bus) = get_node_service_bus(node_id) {
+            service_bus.clear();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(shell_state) = get_node_shell_state(node_id) {
+            shell_state.clear().await;
+        }
+        Ok(LockState::Locked)
+    })
+    .await
+}
+
+pub async fn node_status(node_id: u64) -> Result<NodeStatus, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("status", &e))?;
+        if let (Some(user), Some(device)) = (status.user, status.device) {
+            let subj = DeviceRef { user, device };
+            if !has_recorded_subject(node_id, subj)? {
+                record_bound_identity(node_id, subj).await?;
+                mark_recorded_subject(node_id, subj)?;
+            }
+        }
+        Ok(NodeStatus {
+            node_id,
+            store_hex: hex::encode(fabric.store_id()),
+            lock_state: if status.unlocked || status.user.is_none() {
+                LockState::Unlocked
+            } else {
+                LockState::Locked
+            },
+            user_hex: status.user.map(|u| hex::encode(u.as_bytes())),
+            device_hex: status.device.map(|d| hex::encode(d.as_bytes())),
+            endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            addrs: status.addrs,
+        })
+    })
+    .await
+}
+
+pub async fn list_domain_sync_progress(
+    node_id: u64,
+) -> Result<Vec<DomainSyncProgressInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let domains = fabric
+            .list_domains()
+            .await
+            .map_err(|e| ClientError::from_fabric("list domains for progress", &e))?;
+        let mut out = Vec::with_capacity(domains.len());
+        for domain in domains {
+            if let Ok(p) = fabric.sync_progress(domain).await {
+                out.push(DomainSyncProgressInfo {
+                    domain_hex: hex::encode(p.domain.as_bytes()),
+                    phase: map_sync_phase(p.phase),
+                    meta_done: p.meta_done,
+                    meta_total: p.meta_total,
+                    files_done: p.files_done,
+                    files_total: p.files_total,
+                    bytes_done: p.bytes_done,
+                    bytes_total: p.bytes_total,
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+}
+
+pub async fn trigger_sync(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        fabric
+            .trigger_sync()
+            .await
+            .map_err(|e| ClientError::from_fabric("trigger sync", &e))
+    })
+    .await
+}
+
+pub async fn latest_cursor(node_id: u64) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let (_, _, _, cursor) = get_node_event_parts(node_id)?;
+        Ok(cursor.load(Ordering::Relaxed))
+    })
+    .await
+}
+
+fn map_fabric_event_to_watch(cursor: u64, ev: &FabricEvent) -> Option<WatchEvent> {
+    let (kind, domain_hex, space_hex, resource_hex, detail) = match ev {
+        FabricEvent::HostChanged => (WatchEventKind::HostChanged, None, None, None, String::new()),
+        FabricEvent::LocalRetired => (
+            WatchEventKind::LocalRetired,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::PairingUpdated => (
+            WatchEventKind::PairingUpdated,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::InvitationUpdated => (
+            WatchEventKind::InvitationUpdated,
+            None,
+            None,
+            None,
+            String::new(),
+        ),
+        FabricEvent::DomainControlUpdated { domain, head } => {
+            let d_hex = hex::encode(domain.as_bytes());
+            (
+                WatchEventKind::SpaceChanged,
+                Some(d_hex.clone()),
+                Some(d_hex),
+                None,
+                hex::encode(head.as_bytes()),
+            )
+        }
+        FabricEvent::RecordAccepted {
+            domain,
+            object,
+            record_id,
+        } => (
+            WatchEventKind::ResourceUpdated,
+            Some(hex::encode(domain.as_bytes())),
+            None,
+            Some(hex::encode(object.as_bytes())),
+            hex::encode(record_id.as_bytes()),
+        ),
+        FabricEvent::OfflineDeliveryStateChanged {
+            obligation_id,
+            state,
+        } => (
+            WatchEventKind::OutboxUpdated,
+            None,
+            None,
+            None,
+            format!("{} {state:?}", hex::encode(obligation_id.as_bytes())),
+        ),
+        FabricEvent::DropUserPayloadReceived { parent_domain, .. } => {
+            let d_hex = hex::encode(parent_domain.as_bytes());
+            (
+                WatchEventKind::DomainConverged,
+                Some(d_hex.clone()),
+                Some(d_hex),
+                None,
+                "drop".to_owned(),
+            )
+        }
+        FabricEvent::EphemeralReceived(_) | FabricEvent::DropGapDetected { .. } => return None,
+    };
+    Some(WatchEvent {
+        cursor,
+        kind,
+        domain_hex,
+        space_hex,
+        resource_hex,
+        detail,
+    })
+}
+
+pub fn subscribe_events(
+    node_id: u64,
+    _cursor: u64,
+    mut on_batch: impl FnMut(WatchBatch) -> bool + Send + 'static,
+) -> Result<(), ClientError> {
+    let (fabric, pm, service_bus, cursor_counter) = get_node_event_parts(node_id)?;
+    let task_fut = async move {
+        let mut fabric_rx = fabric.watch();
+        let mut local_rx = service_bus.subscribe_local_events();
+        loop {
+            enum NextPoll {
+                Fabric(Result<FabricEvent, tokio::sync::broadcast::error::RecvError>),
+                Local(Result<ServiceEvent, tokio::sync::broadcast::error::RecvError>),
+            }
+
+            let next = tokio::select! {
+                res = fabric_rx.recv() => NextPoll::Fabric(res),
+                res = local_rx.recv() => NextPoll::Local(res),
+            };
+
+            match next {
+                NextPoll::Local(Ok(first)) => {
+                    let mut service_events = vec![first];
+                    while service_events.len() < 128 {
+                        match local_rx.try_recv() {
+                            Ok(ev) => service_events.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    continue;
+                }
+                NextPoll::Local(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                NextPoll::Fabric(Ok(first)) => {
+                    let mut raw_events = vec![first];
+                    while raw_events.len() < 128 {
+                        match fabric_rx.try_recv() {
+                            Ok(ev) => raw_events.push(ev),
+                            Err(_) => break,
+                        }
+                    }
+                    let mut watch_events = Vec::new();
+                    let mut service_events = Vec::new();
+                    let mut vfs_trigger_domains = BTreeSet::new();
+                    for fev in &raw_events {
+                        let cur = cursor_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        if let Some(we) = map_fabric_event_to_watch(cur, fev) {
+                            watch_events.push(we);
+                        }
+                        if let FabricEvent::RecordAccepted { domain, .. }
+                        | FabricEvent::DomainControlUpdated { domain, .. } = fev
+                        {
+                            vfs_trigger_domains.insert(*domain);
+                        }
+                        service_events.extend(service_bus.dispatch_fabric_event(fev, &pm));
+                    }
+                    for domain in vfs_trigger_domains {
+                        if let Ok(Some(info)) = fabric.domain_info(domain).await
+                            && info.parent_domain.is_none()
+                        {
+                            let space = SpaceId::from_domain(domain);
+                            if let Ok(matches) = pm.resolve_matching_vfs_triggers(space, None).await
+                            {
+                                for m in matches {
+                                    if matches!(m.unit_kind, UnitKind::Service | UnitKind::Oneshot)
+                                        && m.activation == UnitActivation::OnDemand
+                                    {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "background VFS trigger activation is best-effort"
+                                        )]
+                                        let _ = pm
+                                            .ensure_service_unit_running(
+                                                space,
+                                                m.source_space_hex.as_deref(),
+                                                &m.app_id,
+                                                &m.unit_id,
+                                            )
+                                            .await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if watch_events.is_empty() && service_events.is_empty() {
+                        continue;
+                    }
+                    let batch = WatchBatch {
+                        events: watch_events,
+                        service_events,
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: false,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    let batch = WatchBatch {
+                        events: Vec::new(),
+                        service_events: Vec::new(),
+                        next_cursor: cursor_counter.load(Ordering::Relaxed),
+                        lagged: true,
+                        fault: None,
+                    };
+                    if !on_batch(batch) {
+                        break;
+                    }
+                }
+                NextPoll::Fabric(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+            }
+        }
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio_rt()?.spawn(task_fut);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        n0_future::task::spawn(task_fut);
+    }
+    Ok(())
+}
+
+// ==================== Recovery & Identity ====================
+
+fn prepared_identities_map() -> &'static Mutex<HashMap<String, Zeroizing<Vec<u8>>>> {
+    static PREPARED_IDENTITIES: OnceLock<Mutex<HashMap<String, Zeroizing<Vec<u8>>>>> =
+        OnceLock::new();
+    PREPARED_IDENTITIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_for_containment(path: &Path) -> Result<PathBuf, ClientError> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| ClientError::new(ClientErrorCode::StorageError, format!("cwd: {e}")))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+    let mut probe = normalized;
+    let mut suffix: Vec<OsString> = Vec::new();
+    let base = loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(canonical) => break canonical,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(meta) = probe.symlink_metadata()
+                    && meta.file_type().is_symlink()
+                {
+                    return Err(ClientError::invalid_input(
+                        "recovery card path cannot traverse a broken symlink",
+                    ));
+                }
+                let Some(name) = probe.file_name().map(|s| s.to_os_string()) else {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageError,
+                        "cannot resolve recovery card path root",
+                    ));
+                };
+                suffix.push(name);
+                if !probe.pop() {
+                    return Err(ClientError::new(
+                        ClientErrorCode::StorageError,
+                        "cannot resolve recovery card path ancestor",
+                    ));
+                }
+            }
+            Err(err) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("inspect path {}: {err}", probe.display()),
+                ));
+            }
+        }
+    };
+    let mut resolved = base;
+    for part in suffix.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn ensure_path_outside_dir(target: &Path, dir: &Path) -> Result<(), ClientError> {
+    if target.as_os_str().is_empty() {
+        return Err(ClientError::invalid_input("recovery card path is empty"));
+    }
+    let resolved_target = resolve_for_containment(target)?;
+    let resolved_dir = resolve_for_containment(dir)?;
+    if resolved_target == resolved_dir || resolved_target.starts_with(&resolved_dir) {
+        return Err(ClientError::invalid_input(
+            "recovery card path must be outside the workspace data directory",
+        ));
+    }
+    Ok(())
+}
+
+fn generate_prepared_encrypted_recovery_card(
+    password: Zeroizing<String>,
+    hint: Option<String>,
+) -> Result<(PreparedEncryptedRecoveryCard, Zeroizing<Vec<u8>>), ClientError> {
+    let operation = OperationId::from_bytes(rand_32()?);
+    let entropy_32 = rand_32()?;
+    let prep_rand = rand_32()?;
+    let mut salt = [0u8; 16];
+    let mut nonce = [0u8; 24];
+    getrandom::fill(&mut salt).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+    getrandom::fill(&mut nonce).map_err(|_| ClientError::internal("OS entropy unavailable"))?;
+    let card = RecoveryCard::generate(operation, CLIENT_IDENTITY_PROFILE, entropy_32)
+        .map_err(|e| ClientError::from_recovery("generate recovery card", &e))?;
+    let encrypted = EncryptedRecoveryCard::seal(&card, &password, hint.as_deref(), salt, nonce)
+        .map_err(|e| ClientError::from_recovery("encrypt recovery card", &e))?;
+    let preparation_id = hex::encode(&prep_rand[..16]);
+    let raw = card.expose_bytes();
+    let raw_bytes = Zeroizing::new(raw.as_bytes().to_vec());
+    drop(raw);
+    let prepared = PreparedEncryptedRecoveryCard {
+        preparation_id,
+        user_hex: hex::encode(card.binding().user.as_bytes()),
+        card_id_hex: hex::encode(card.id().as_bytes()),
+        card_type: encrypted.card_type().to_owned(),
+        hint: encrypted.hint().map(str::to_owned),
+        card_bytes: encrypted.to_bytes(),
+        card_armor: encrypted.to_armor(),
+    };
+    Ok((prepared, raw_bytes))
+}
+
+pub async fn prepare_encrypted_recovery_card(
+    password: String,
+    hint: Option<String>,
+) -> Result<PreparedEncryptedRecoveryCard, ClientError> {
+    let password = Zeroizing::new(password);
+    let hint = hint.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    });
+    let (prepared, raw_bytes) = {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            run_on_runtime(async move {
+                tokio::task::spawn_blocking(move || {
+                    generate_prepared_encrypted_recovery_card(password, hint)
+                })
+                .await
+                .map_err(|e| ClientError::internal(format!("prepare recovery task failed: {e}")))?
+            })
+            .await?
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            generate_prepared_encrypted_recovery_card(password, hint)?
+        }
+    };
+    let mut guard = prepared_identities_map()
+        .lock()
+        .map_err(|_| ClientError::internal("prepared recovery registry poisoned"))?;
+    guard.insert(prepared.preparation_id.clone(), raw_bytes);
+    Ok(prepared)
+}
+
+pub fn discard_prepared_recovery_card(preparation_id: String) {
+    if let Ok(mut guard) = prepared_identities_map().lock() {
+        guard.remove(preparation_id.trim());
+    }
+}
+
+pub fn inspect_recovery_card(card_input: Vec<u8>) -> Result<RecoveryCardPreview, ClientError> {
+    let card_input = Zeroizing::new(card_input);
+    let encrypted = EncryptedRecoveryCard::from_bytes_or_armor(&card_input)
+        .map_err(|e| ClientError::from_recovery("decode encrypted recovery card", &e))?;
+    let preview = encrypted.preview();
+    if preview.profile != CLIENT_IDENTITY_PROFILE {
+        return Err(ClientError::invalid_input(
+            "unexpected recovery card identity profile",
+        ));
+    }
+    Ok(RecoveryCardPreview {
+        card_type: preview.card_type,
+        user_hex: hex::encode(preview.user.as_bytes()),
+        hint: preview.hint,
+    })
+}
+
+pub fn export_recovery_card_file(
+    target_path: String,
+    disallowed_data_dir: String,
+    card_bytes: Vec<u8>,
+) -> Result<(), ClientError> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (target_path, disallowed_data_dir, card_bytes);
+        Err(ClientError::invalid_input(
+            "direct filesystem export is unavailable on Web",
+        ))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let encrypted = EncryptedRecoveryCard::from_bytes(&card_bytes)
+            .map_err(|e| ClientError::from_recovery("invalid encrypted recovery card", &e))?;
+        if encrypted.preview().profile != CLIENT_IDENTITY_PROFILE {
+            return Err(ClientError::invalid_input(
+                "unexpected recovery card identity profile",
+            ));
+        }
+        if target_path.trim().is_empty() {
+            return Err(ClientError::invalid_input("recovery card path is empty"));
+        }
+        let target = Path::new(&target_path);
+        ensure_path_outside_dir(target, Path::new(&disallowed_data_dir))?;
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("create recovery dir: {e}"),
+                )
+            })?;
+        }
+        match target.symlink_metadata() {
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(ClientError::invalid_input(
+                    "recovery card target path must be a regular file",
+                ));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("stat recovery card target: {err}"),
+                ));
+            }
+        }
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+                .open(target)
+                .map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("open recovery card file: {e}"),
+                    )
+                })?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| {
+                    ClientError::new(
+                        ClientErrorCode::StorageError,
+                        format!("set recovery card permissions: {e}"),
+                    )
+                })?;
+            file
+        };
+        #[cfg(not(unix))]
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(target)
+            .map_err(|e| {
+                ClientError::new(
+                    ClientErrorCode::StorageError,
+                    format!("open recovery card file: {e}"),
+                )
+            })?;
+        file.write_all(&card_bytes).map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("write recovery card file: {e}"),
+            )
+        })?;
+        file.sync_all().map_err(|e| {
+            ClientError::new(
+                ClientErrorCode::StorageError,
+                format!("sync recovery card file: {e}"),
+            )
+        })?;
+        #[cfg(unix)]
+        if let Some(parent) = target.parent()
+            && !parent.as_os_str().is_empty()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort parent directory fsync"
+            )]
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    }
+}
+
+async fn ensure_root_space_initialized(
+    fabric: &Arc<dyn FabricFacade>,
+    space: SpaceId,
+    name: &str,
+    owner: UserId,
+) -> Result<ObjectId, ClientError> {
+    let domain = space.default_domain();
+    if let Ok(Some(info)) = fabric.domain_info(domain).await
+        && let Some(root) = info.domain_roots.first().copied()
+    {
+        return Ok(root);
+    }
+    fabric
+        .create_domain(DomainGenesisSpec {
+            domain,
+            visibility: DomainVisibility::PrivateEncrypted,
+            parent_domain: None,
+            initial_members: vec![(owner, Role::Owner)],
+        })
+        .await
+        .map_err(|e| ClientError::from_fabric("create space domain", &e))?;
+    let mut nonce = [0u8; 32];
+    fabric.fill_random(&mut nonce);
+    let dir_type = TypeId::new(TYPE_CORE_DIR)
+        .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
+    let init_op = DirOpV1::InitializeSpace {
+        space_name: name.to_owned(),
+    };
+    let payload = RecordPayloadV1::Inline(init_op.to_canonical_bytes());
+    let spec = ObjectGenesisV1 {
+        type_id: dir_type,
+        write_policy: WritePolicy::SubkeyAuthorOnly {
+            base: BaseWritePolicy::DomainEditors,
+        },
+        dag_policy: DagPolicy::Mergeable {
+            max_parents_per_record: MAX_MERGEABLE_PARENTS,
+        },
+        flags: ObjectFlags::NONE,
+        creator_user: owner,
+        creation_nonce: nonce,
+        initial_content_root: Some(payload.content_root()),
+    };
+    let (root_dir, _) = fabric
+        .create_object(domain, spec, Some(payload), CanonicalSet::default())
+        .await
+        .map_err(|e| ClientError::from_fabric("create space root dir", &e))?;
+    fabric
+        .apply_domain_control(
+            domain,
+            DomainControlOp::SetDomainRoot {
+                root_object: root_dir,
+            },
+        )
+        .await
+        .map_err(|e| ClientError::from_fabric("anchor space root dir", &e))?;
+    Ok(root_dir)
+}
+
+pub async fn initialize_node_identity_from_prepared(
+    node_id: u64,
+    preparation_id: String,
+) -> Result<NodeInit, ClientError> {
+    let trimmed_id = preparation_id.trim().to_owned();
+    let raw_bytes = {
+        let guard = prepared_identities_map()
+            .lock()
+            .map_err(|_| ClientError::internal("prepared recovery registry poisoned"))?;
+        guard
+            .get(&trimmed_id)
+            .cloned()
+            .ok_or_else(|| ClientError::not_found("prepared recovery card not found"))?
+    };
+    let card = RecoveryCard::import(&raw_bytes)
+        .map_err(|e| ClientError::from_recovery("import prepared recovery card", &e))?;
+    if card.binding().profile != CLIENT_IDENTITY_PROFILE {
+        return Err(ClientError::invalid_input(
+            "unexpected recovery card identity profile",
+        ));
+    }
+    let preview_user = card.binding().user;
+    let user_identity = card.user_identity();
+    let device_seed = rand_32()?;
+    let init = run_on_runtime(async move {
+        ensure_no_duplicate_user(node_id, preview_user).await?;
+        let fabric = get_node(node_id)?;
+        let subject = fabric
+            .initialize_identity(user_identity, device_seed)
+            .await
+            .map_err(|e| ClientError::from_fabric("initialize identity", &e))?;
+        let personal = SpaceId::personal(subject.user);
+        let _ = ensure_root_space_initialized(&fabric, personal, "Personal", subject.user).await?;
+        record_bound_identity(node_id, subject).await?;
+        mark_recorded_subject(node_id, subject)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("status after init", &e))?;
+        Ok(NodeInit {
+            store_hex: hex::encode(fabric.store_id()),
+            user_hex: hex::encode(subject.user.as_bytes()),
+            device_hex: hex::encode(subject.device.as_bytes()),
+            endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            recovery_out: None,
+        })
+    })
+    .await?;
+    discard_prepared_recovery_card(trimmed_id);
+    Ok(init)
+}
+
+pub async fn recover_node_identity(
+    node_id: u64,
+    card_input: Vec<u8>,
+    password: String,
+    assist_bundle_hex: String,
+) -> Result<NodeInit, ClientError> {
+    let assist = RecoveryAssistBundleV1::from_hex(&assist_bundle_hex)
+        .map_err(|e| ClientError::invalid_input(format!("decode recovery assist bundle: {e:?}")))?;
+    let card_input = Zeroizing::new(card_input);
+    let password = Zeroizing::new(password);
+    let encrypted = EncryptedRecoveryCard::from_bytes_or_armor(&card_input)
+        .map_err(|e| ClientError::from_recovery("decode encrypted recovery card", &e))?;
+    let preview = encrypted.preview();
+    if preview.profile != CLIENT_IDENTITY_PROFILE {
+        return Err(ClientError::invalid_input(
+            "unexpected recovery card identity profile",
+        ));
+    }
+    let preview_user = preview.user;
+    run_on_runtime(async move {
+        ensure_no_duplicate_user(node_id, preview_user).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let recovery_card = tokio::task::spawn_blocking(move || {
+            encrypted
+                .open(&password)
+                .map_err(|e| ClientError::from_recovery("decrypt recovery card", &e))
+        })
+        .await
+        .map_err(|e| ClientError::internal(format!("decrypt task join error: {e}")))??;
+        #[cfg(target_arch = "wasm32")]
+        let recovery_card = encrypted
+            .open(&password)
+            .map_err(|e| ClientError::from_recovery("decrypt recovery card", &e))?;
+
+        let fabric = get_node(node_id)?;
+        let subject = fabric
+            .recover_identity_from_peer(recovery_card.user_identity(), assist)
+            .await
+            .map_err(|e| ClientError::from_fabric("recover identity", &e))?;
+        record_bound_identity(node_id, subject).await?;
+        mark_recorded_subject(node_id, subject)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("status after recover", &e))?;
+        Ok(NodeInit {
+            store_hex: hex::encode(fabric.store_id()),
+            user_hex: hex::encode(subject.user.as_bytes()),
+            device_hex: hex::encode(subject.device.as_bytes()),
+            endpoint_hex: hex::encode(status.endpoint.as_bytes()),
+            recovery_out: None,
+        })
+    })
+    .await
+}
+
+pub async fn create_recovery_assist_bundle(node_id: u64) -> Result<String, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let bundle = fabric
+            .create_recovery_assist_bundle()
+            .await
+            .map_err(|e| ClientError::from_fabric("create recovery assist bundle", &e))?;
+        Ok(bundle.to_hex())
+    })
+    .await
+}
+
+pub async fn list_devices(node_id: u64) -> Result<Vec<DeviceInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("status", &e))?;
+        let devices = fabric
+            .list_devices()
+            .await
+            .map_err(|e| ClientError::from_fabric("list devices", &e))?;
+        Ok(devices
+            .into_iter()
+            .map(|d| DeviceInfo {
+                device_hex: hex::encode(d.device.as_bytes()),
+                endpoint_hex: d
+                    .endpoint
+                    .map(|ep| hex::encode(ep.as_bytes()))
+                    .unwrap_or_default(),
+                is_local: status.device == Some(d.device),
+                is_management_host: d.is_management_host,
+                is_retired: d.is_retired,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn request_management_handover(
+    node_id: u64,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let rec = fabric
+            .request_management_handover()
+            .await
+            .map_err(|e| ClientError::from_fabric("request management handover", &e))?;
+        Ok(ManagementActionResult {
+            executed: true,
+            control_hex: Some(hex::encode(
+                blake3::hash(&rec.to_canonical_bytes()).as_bytes(),
+            )),
+            operation_hex: None,
+        })
+    })
+    .await
+}
+
+pub async fn retire_device(
+    node_id: u64,
+    device_hex: String,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let device = DeviceId::from_bytes(parse_hex_32(&device_hex, "device")?);
+        let rec = fabric
+            .retire_device(device)
+            .await
+            .map_err(|e| ClientError::from_fabric("retire device", &e))?;
+        Ok(ManagementActionResult {
+            executed: true,
+            control_hex: Some(hex::encode(
+                blake3::hash(&rec.to_canonical_bytes()).as_bytes(),
+            )),
+            operation_hex: None,
+        })
+    })
+    .await
+}
+
+// ==================== Pairing ====================
+
+pub async fn create_pairing_offer(node_id: u64) -> Result<PairingOfferInfo, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let bundle = fabric
+            .create_pairing_offer()
+            .await
+            .map_err(|e| ClientError::from_fabric("create pairing offer", &e))?;
+        Ok(PairingOfferInfo {
+            ceremony_hex: hex::encode(bundle.offer.ceremony.as_bytes()),
+            bundle_hex: bundle.to_hex(),
+        })
+    })
+    .await
+}
+
+pub async fn enrollee_pairing_status(
+    node_id: u64,
+) -> Result<Option<EnrolleePairingInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .enrollee_pairing_status()
+            .await
+            .map_err(|e| ClientError::from_fabric("enrollee pairing status", &e))?;
+        Ok(status.map(|s| EnrolleePairingInfo {
+            ceremony_hex: hex::encode(s.ceremony.as_bytes()),
+            phase: map_enrollee_phase(s.phase),
+            user_hex: hex::encode(s.user.as_bytes()),
+            device_hex: hex::encode(s.device.as_bytes()),
+        }))
+    })
+    .await
+}
+
+pub async fn reset_enrollee_pairing(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        fabric
+            .reset_enrollee_pairing()
+            .await
+            .map_err(|e| ClientError::from_fabric("reset enrollee pairing", &e))
+    })
+    .await
+}
+
+pub async fn join_pairing(
+    node_id: u64,
+    bundle_hex: String,
+) -> Result<EnrolleePairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let bundle = PairingBundleV1::from_hex(&bundle_hex)
+            .map_err(|e| ClientError::invalid_input(format!("decode pairing bundle: {e:?}")))?;
+        ensure_no_duplicate_user(node_id, bundle.offer.user).await?;
+        let fabric = get_node(node_id)?;
+        let status = fabric
+            .join_pairing(bundle)
+            .await
+            .map_err(|e| ClientError::from_fabric("join pairing", &e))?;
+        if status.phase == EnrolleePairingPhase::Enrolled {
+            let subj = DeviceRef {
+                user: status.user,
+                device: status.device,
+            };
+            record_bound_identity(node_id, subj).await?;
+            mark_recorded_subject(node_id, subj)?;
+        }
+        Ok(EnrolleePairingInfo {
+            ceremony_hex: hex::encode(status.ceremony.as_bytes()),
+            phase: map_enrollee_phase(status.phase),
+            user_hex: hex::encode(status.user.as_bytes()),
+            device_hex: hex::encode(status.device.as_bytes()),
+        })
+    })
+    .await
+}
+
+pub async fn list_pairings(node_id: u64) -> Result<Vec<ApproverPairingInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let list = fabric
+            .list_pairings()
+            .await
+            .map_err(|e| ClientError::from_fabric("list pairings", &e))?;
+        Ok(list
+            .into_iter()
+            .map(|p| ApproverPairingInfo {
+                ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+                phase: map_approver_phase(p.phase),
+                verified: p.verified,
+                candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
+                candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn approve_pairing(
+    node_id: u64,
+    ceremony_hex: String,
+) -> Result<ApproverPairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let p = fabric
+            .approve_pairing(ceremony)
+            .await
+            .map_err(|e| ClientError::from_fabric("approve pairing", &e))?;
+        Ok(ApproverPairingInfo {
+            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+            phase: map_approver_phase(p.phase),
+            verified: p.verified,
+            candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
+            candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
+        })
+    })
+    .await
+}
+
+pub async fn reject_pairing(
+    node_id: u64,
+    ceremony_hex: String,
+) -> Result<ApproverPairingInfo, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        let p = fabric
+            .reject_pairing(ceremony)
+            .await
+            .map_err(|e| ClientError::from_fabric("reject pairing", &e))?;
+        Ok(ApproverPairingInfo {
+            ceremony_hex: hex::encode(p.ceremony.as_bytes()),
+            phase: map_approver_phase(p.phase),
+            verified: p.verified,
+            candidate_user_hex: p.candidate_user.map(|u| hex::encode(u.as_bytes())),
+            candidate_device_hex: p.candidate_device.map(|d| hex::encode(d.as_bytes())),
+        })
+    })
+    .await
+}
+
+pub async fn dismiss_pairing(node_id: u64, ceremony_hex: String) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let ceremony = PairingCeremonyId::from_bytes(parse_hex_32(&ceremony_hex, "ceremony")?);
+        fabric
+            .dismiss_pairing(ceremony)
+            .await
+            .map_err(|e| ClientError::from_fabric("dismiss pairing", &e))
+    })
+    .await
+}
+
+// ==================== Spaces & Members ====================
+
+async fn build_space_info(
+    fabric: &Arc<dyn FabricFacade>,
+    icon_cache: &Arc<SpaceIconCache>,
+    local_user: Option<UserId>,
+    info: peer_fabric::DomainInfoSnapshot,
+) -> SpaceInfo {
+    let space = SpaceId::from_domain(info.domain);
+    let is_personal = local_user.is_some_and(|u| SpaceId::personal(u) == space);
+    let backend = SpaceVfsBackend::for_space(Arc::clone(fabric), space);
+    let name = if info.crypto_ready && !info.domain_roots.is_empty() {
+        backend
+            .space_name()
+            .await
+            .ok()
+            .flatten()
+            .or_else(|| info.label.clone())
+            .unwrap_or_else(|| {
+                if is_personal {
+                    "Personal".to_owned()
+                } else {
+                    hex::encode(space.as_bytes())
+                }
+            })
+    } else {
+        info.label
+            .clone()
+            .unwrap_or_else(|| hex::encode(space.as_bytes()))
+    };
+    let icon_data_url = if info.crypto_ready && !info.domain_roots.is_empty() {
+        resolve_space_icon_data_url(space, &backend, icon_cache).await
+    } else {
+        None
+    };
+    let root_resource_hex = info
+        .domain_roots
+        .first()
+        .map(|o| hex::encode(o.as_bytes()))
+        .unwrap_or_default();
+    SpaceInfo {
+        space_hex: hex::encode(space.as_bytes()),
+        domain_hex: hex::encode(info.domain.as_bytes()),
+        root_resource_hex,
+        name,
+        owner_hex: hex::encode(info.owner.as_bytes()),
+        role: map_role(info.local_role.unwrap_or(Role::Viewer)),
+        member_count: info.member_count,
+        crypto_ready: info.crypto_ready,
+        is_personal,
+        icon_data_url,
+    }
+}
+
+pub async fn list_spaces(node_id: u64) -> Result<Vec<SpaceInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let local_user = fabric.local_user().await.ok();
+        let domains = fabric
+            .list_domains()
+            .await
+            .map_err(|e| ClientError::from_fabric("list spaces", &e))?;
+        let mut out = Vec::new();
+        for domain in domains {
+            if let Ok(Some(info)) = fabric.domain_info(domain).await
+                && info.parent_domain.is_none()
+            {
+                out.push(build_space_info(&fabric, &icon_cache, local_user, info).await);
+            }
+        }
+        out.sort_by_key(|a| std::cmp::Reverse(a.is_personal));
+        Ok(out)
+    })
+    .await
+}
+
+pub async fn create_space(node_id: u64, name: String) -> Result<SpaceInfo, ClientError> {
+    run_on_runtime(async move {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.len() > 256 {
+            return Err(ClientError::invalid_input("invalid space name"));
+        }
+        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let owner = fabric
+            .local_user()
+            .await
+            .map_err(|e| ClientError::from_fabric("create space local_user", &e))?;
+        let space = SpaceId::from_bytes(rand_32()?);
+        let _ = ensure_root_space_initialized(&fabric, space, trimmed, owner).await?;
+        let info = fabric
+            .domain_info(space.default_domain())
+            .await
+            .map_err(|e| ClientError::from_fabric("create space info", &e))?
+            .ok_or_else(|| ClientError::internal("created space missing"))?;
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "space is durably created; desktop bookmark metadata is best-effort"
+        )]
+        let _ = record_space_bookmark(&fabric, space, trimmed, now_epoch_ms()).await;
+        Ok(build_space_info(&fabric, &icon_cache, Some(owner), info).await)
+    })
+    .await
+}
+
+async fn require_space_icon_maintainer(
+    fabric: &Arc<dyn FabricFacade>,
+    space_hex: &str,
+) -> Result<(SpaceId, peer_fabric::DomainInfoSnapshot), ClientError> {
+    let space = SpaceId::from_bytes(parse_hex_32(space_hex, "space")?);
+    let info = fabric
+        .domain_info(space.default_domain())
+        .await
+        .map_err(|e| ClientError::from_fabric("space icon info", &e))?
+        .ok_or_else(|| ClientError::not_found(format!("unknown space '{space_hex}'")))?;
+    if !matches!(info.local_role, Some(Role::Owner | Role::Manager)) {
+        return Err(ClientError::new(
+            ClientErrorCode::PermissionDenied,
+            "only space owners and managers can change the space icon",
+        ));
+    }
+    Ok((space, info))
+}
+
+pub async fn set_space_icon(
+    node_id: u64,
+    space_hex: String,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<SpaceInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let local_user = fabric.local_user().await.ok();
+        let (space, info) = require_space_icon_maintainer(&fabric, &space_hex).await?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
+        let _ = set_space_icon_vfs(space, &backend, &icon_cache, &file_name, &bytes)
+            .await
+            .map_err(|e| ClientError::from_vfs("set space icon", &e))?;
+        Ok(build_space_info(&fabric, &icon_cache, local_user, info).await)
+    })
+    .await
+}
+
+pub async fn clear_space_icon(node_id: u64, space_hex: String) -> Result<SpaceInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, icon_cache) = get_node_with_icon_cache(node_id)?;
+        let local_user = fabric.local_user().await.ok();
+        let (space, info) = require_space_icon_maintainer(&fabric, &space_hex).await?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
+        clear_space_icon_vfs(space, &backend, &icon_cache)
+            .await
+            .map_err(|e| ClientError::from_vfs("clear space icon", &e))?;
+        Ok(build_space_info(&fabric, &icon_cache, local_user, info).await)
+    })
+    .await
+}
+
+pub async fn claim_invitation(
+    node_id: u64,
+    bundle_hex: String,
+) -> Result<InvitationClaimed, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let bundle = InvitationBundleV1::from_hex(&bundle_hex)
+            .map_err(|e| ClientError::invalid_input(format!("decode invitation bundle: {e:?}")))?;
+        let status = fabric
+            .claim_invitation(bundle)
+            .await
+            .map_err(|e| ClientError::from_fabric("claim invitation", &e))?;
+        Ok(InvitationClaimed {
+            invitation_hex: hex::encode(status.invitation_id.as_bytes()),
+            domain_hex: hex::encode(status.domain.as_bytes()),
+            phase: map_claimer_phase(status.phase),
+            hint_space_name: status.hint_space_name,
+        })
+    })
+    .await
+}
+
+pub async fn list_pending_invitations(
+    node_id: u64,
+) -> Result<Vec<PendingInvitationInfo>, ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let domains: BTreeSet<AccessDomainId> = fabric
+            .list_domains()
+            .await
+            .map_err(|e| ClientError::from_fabric("list domains", &e))?
+            .into_iter()
+            .collect();
+        let records = fabric
+            .list_pending_invitations()
+            .await
+            .map_err(|e| ClientError::from_fabric("list pending invitations", &e))?;
+        Ok(records
+            .into_iter()
+            .filter(|rec| {
+                rec.phase != InvitationClaimPhase::Rejected && !domains.contains(&rec.domain)
+            })
+            .map(|rec| PendingInvitationInfo {
+                invitation_hex: hex::encode(rec.invitation_id.as_bytes()),
+                domain_hex: hex::encode(rec.domain.as_bytes()),
+                space_hex: rec.space.map(|s| hex::encode(s.as_bytes())),
+                hint_space_name: rec.hint_space_name,
+                role: map_role(rec.role),
+                include_history: rec.include_history,
+                phase: map_claimer_phase(rec.phase),
+                expires_at_unix_secs: rec.expires_at_unix_secs,
+                inviter_hex: hex::encode(rec.inviter.as_bytes()),
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn cancel_pending_invitation(
+    node_id: u64,
+    invitation_hex: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let fabric = get_node(node_id)?;
+        let invitation = InvitationId::from_bytes(parse_hex_32(&invitation_hex, "invitation")?);
+        fabric
+            .cancel_pending_invitation(invitation)
+            .await
+            .map_err(|e| ClientError::from_fabric("cancel pending invitation", &e))
+    })
+    .await
+}
+
+fn map_join_grant_state(
+    domain: AccessDomainId,
+    space: Option<SpaceId>,
+    g: JoinGrantState,
+    now_secs: u64,
+) -> SpaceGrantInfo {
+    let (audience_kind, target_user_hex, max_uses, exhausted) = match g.spec.audience {
+        GrantAudience::Targeted(u) => (
+            GrantAudienceKind::Targeted,
+            Some(hex::encode(u.as_bytes())),
+            Some(1),
+            g.uses >= 1,
+        ),
+        GrantAudience::Open { max_uses } => (
+            GrantAudienceKind::Open,
+            None,
+            max_uses,
+            max_uses.is_some_and(|m| g.uses >= m),
+        ),
+    };
+    let expired = g
+        .spec
+        .expires_at_unix_secs
+        .is_some_and(|exp| now_secs >= exp);
+    SpaceGrantInfo {
+        grant_id_hex: hex::encode(g.spec.grant_id.as_bytes()),
+        domain_hex: hex::encode(domain.as_bytes()),
+        space_hex: space.map(|s| hex::encode(s.as_bytes())),
+        issuer_hex: hex::encode(g.spec.issuer.user.as_bytes()),
+        role: map_role(g.spec.role),
+        include_history: g.spec.include_history,
+        audience_kind,
+        target_user_hex,
+        max_uses,
+        expires_at_unix_secs: g.spec.expires_at_unix_secs,
+        uses: g.uses,
+        revoked: g.revoked,
+        expired,
+        exhausted,
+    }
+}
+
+pub async fn members_list(node_id: u64, pid: u64) -> Result<Vec<MemberInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_read(pid)
+            .map_err(|e| ClientError::from_vfs("members list", &e))?;
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| ClientError::from_vfs("members list", &e))?;
+        let domain = space.default_domain();
+        let info = fabric
+            .domain_info(domain)
+            .await
+            .map_err(|e| ClientError::from_fabric("members list", &e))?
+            .ok_or_else(|| ClientError::not_found("unknown space domain"))?;
+        Ok(info
+            .members
+            .into_iter()
+            .map(|(user, role)| MemberInfo {
+                user_hex: hex::encode(user.as_bytes()),
+                role: map_role(role),
+                is_owner: user == info.owner,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn members_create_invitation(
+    node_id: u64,
+    pid: u64,
+    role: MemberRole,
+    expected_user_hex: Option<String>,
+    max_uses: Option<u32>,
+    expires_at_unix_secs: Option<u64>,
+) -> Result<InvitationCreated, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members invite", &e))?;
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| ClientError::from_vfs("members invite", &e))?;
+        if max_uses == Some(0) {
+            return Err(ClientError::invalid_input("max_uses must be at least 1"));
+        }
+        let expected_user = expected_user_hex
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| parse_hex_32(&s, "expected_user").map(UserId::from_bytes))
+            .transpose()?;
+        let audience = match expected_user {
+            Some(user) => GrantAudience::Targeted(user),
+            None => GrantAudience::Open { max_uses },
+        };
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&fabric), space);
+        let hint_space_name = backend.space_name().await.ok().flatten();
+        let domain = space.default_domain();
+        let (inv_id, bundle) = fabric
+            .create_invitation(
+                domain,
+                Some(space),
+                role_into_kernel(role),
+                audience,
+                expires_at_unix_secs,
+                hint_space_name,
+            )
+            .await
+            .map_err(|e| ClientError::from_fabric("members invite", &e))?;
+        Ok(InvitationCreated {
+            invitation_hex: hex::encode(inv_id.as_bytes()),
+            domain_hex: hex::encode(domain.as_bytes()),
+            bundle_hex: bundle.to_hex(),
+        })
+    })
+    .await
+}
+
+pub async fn members_list_grants(
+    node_id: u64,
+    pid: u64,
+) -> Result<Vec<SpaceGrantInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| ClientError::from_vfs("members list grants", &e))?;
+        let domain = space.default_domain();
+        let grants = fabric
+            .list_domain_grants(domain)
+            .await
+            .map_err(|e| ClientError::from_fabric("members list grants", &e))?;
+        let now_secs = now_epoch_ms() / 1000;
+        Ok(grants
+            .into_iter()
+            .map(|g| map_join_grant_state(domain, Some(space), g, now_secs))
+            .collect())
+    })
+    .await
+}
+
+pub async fn members_revoke_grant(
+    node_id: u64,
+    pid: u64,
+    grant_id_hex: String,
+) -> Result<ManagementActionResult, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .ensure_members_manage(pid)
+            .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?;
+        let domain = proc_ref
+            .require_space()
+            .map_err(|e| ClientError::from_vfs("members revoke grant", &e))?
+            .default_domain();
+        let grant_id = InvitationId::from_bytes(parse_hex_32(&grant_id_hex, "grant_id")?);
+        let cid = fabric
+            .revoke_domain_grant(domain, grant_id)
+            .await
+            .map_err(|e| ClientError::from_fabric("members revoke grant", &e))?;
+        Ok(ManagementActionResult {
+            executed: true,
+            control_hex: Some(hex::encode(cid.as_bytes())),
+            operation_hex: None,
+        })
+    })
+    .await
+}
+
+// ==================== Apps, Packages, Open/SaveAs, Bindings ====================
+
+pub async fn read_sys_asset(path: String) -> Result<Vec<u8>, ClientError> {
+    let vfs_path =
+        VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("sys asset path", &e))?;
+    let rel_path = VfsPath::parse("/sys")
+        .ok()
+        .and_then(|prefix| vfs_path.strip_prefix(&prefix))
+        .unwrap_or(vfs_path);
+    let sys = platform_driver()?.shared_sys_tree()?;
+    sys.backend().read(&rel_path).await.map_err(|e| match e {
+        VfsError::NotFound => ClientError::not_found(format!("missing sys asset '{path}'")),
+        other => ClientError::from_vfs("read sys asset", &other),
+    })
+}
+
+pub async fn proc_spawn_desktop(
+    node_id: u64,
+    space_hex: String,
+    target: TargetKindInfo,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("node status", &e))?;
+        if !status.unlocked {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "node is locked",
+            ));
+        }
+        let space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        if fabric
+            .domain_info(space.default_domain())
+            .await
+            .map_err(|e| ClientError::from_fabric("domain info", &e))?
+            .is_none()
+        {
+            return Err(ClientError::not_found(format!(
+                "unknown space '{space_hex}'"
+            )));
+        }
+        let launched = pm
+            .spawn_desktop(space, map_target_kind(target))
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn desktop", &e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn sync_personal_state(node_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.sync_personal_state()
+            .await
+            .map_err(|e| ClientError::from_vfs("sync personal state", &e))
+    })
+    .await
+}
+
+pub async fn proc_spawn_app(
+    node_id: u64,
+    desktop_pid: u64,
+    app_id: String,
+    source_space_hex: Option<String>,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let launched = pm
+            .spawn_app_from(desktop_pid, source_space_hex.as_deref(), &app_id)
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn app", &e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn proc_spawn_standalone_app(
+    node_id: u64,
+    app_id: String,
+) -> Result<LaunchedProcessInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let status = fabric
+            .status()
+            .await
+            .map_err(|e| ClientError::from_fabric("node status", &e))?;
+        if !status.unlocked {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "node is locked",
+            ));
+        }
+        let launched = pm
+            .spawn_standalone_app(&app_id)
+            .await
+            .map_err(|e| ClientError::from_vfs("spawn standalone app", &e))?;
+        Ok(map_launched_process(launched))
+    })
+    .await
+}
+
+pub async fn proc_list(node_id: u64, pid: u64) -> Result<Vec<ProcessSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let list = pm
+            .list_processes_for_pid(pid)
+            .map_err(|e| ClientError::from_vfs("list processes", &e))?;
+        Ok(list
+            .into_iter()
+            .map(|p| ProcessSummaryInfo {
+                pid: p.pid,
+                ppid: p.ppid,
+                kind: map_process_kind(p.kind),
+                app_id: p.app_id,
+                source_space_hex: p.source_space_hex,
+                name: p.name,
+                space_hex: p.space_hex,
+                built_in: p.built_in,
+                active_target: p.active_target.map(map_open_target),
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn proc_kill(node_id: u64, pid: u64) -> Result<Vec<u64>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let killed = pm
+            .kill_process(pid)
+            .map_err(|e| ClientError::from_vfs("kill process", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !killed.is_empty()
+            && let Ok(shell_state) = get_node_shell_state(node_id)
+        {
+            shell_state.remove_pids(&killed).await;
+        }
+        if !killed.is_empty() {
+            if let Ok(service_bus) = get_node_service_bus(node_id) {
+                service_bus.remove_pids(&killed);
+            }
+            streaming.abort_for_pids(&fabric, &killed).await;
+        }
+        Ok(killed)
+    })
+    .await
+}
+
+pub async fn proc_grant_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let mounts = pm
+            .grant_process_mount(pid, &mount_point, &space_subpath, writable)
+            .await
+            .map_err(|e| ClientError::from_vfs("grant mount", &e))?;
+        if let Ok(service_bus) = get_node_service_bus(node_id) {
+            service_bus.prune_for_pid(pid, &pm);
+        }
+        if let Ok(proc_ref) = pm.process(pid) {
+            streaming
+                .abort_stale_vfs_writes_for_pid(
+                    &fabric,
+                    pid,
+                    proc_ref.namespace.mount_revocation_epoch(),
+                )
+                .await;
+        }
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn proc_revoke_mount(
+    node_id: u64,
+    pid: u64,
+    mount_point: String,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let mounts = pm
+            .revoke_process_mount(pid, &mount_point)
+            .map_err(|e| ClientError::from_vfs("revoke mount", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Ok(shell_state) = get_node_shell_state(node_id) {
+            shell_state.remove_pids(&[pid]).await;
+        }
+        if let Ok(service_bus) = get_node_service_bus(node_id) {
+            service_bus.prune_for_pid(pid, &pm);
+        }
+        if let Ok(proc_ref) = pm.process(pid) {
+            streaming
+                .abort_stale_vfs_writes_for_pid(
+                    &fabric,
+                    pid,
+                    proc_ref.namespace.mount_revocation_epoch(),
+                )
+                .await;
+        }
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn proc_grant_space_mount(
+    node_id: u64,
+    pid: u64,
+    space_hex: String,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let target_space = SpaceId::from_bytes(parse_hex_32(&space_hex, "space")?);
+        let mounts = pm
+            .grant_space_mount(pid, target_space, &mount_point, &space_subpath, writable)
+            .await
+            .map_err(|e| ClientError::from_vfs("grant space mount", &e))?;
+        if let Ok(service_bus) = get_node_service_bus(node_id) {
+            service_bus.prune_for_pid(pid, &pm);
+        }
+        if let Ok(proc_ref) = pm.process(pid) {
+            streaming
+                .abort_stale_vfs_writes_for_pid(
+                    &fabric,
+                    pid,
+                    proc_ref.namespace.mount_revocation_epoch(),
+                )
+                .await;
+        }
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn pkg_list_installed(
+    node_id: u64,
+    pid: u64,
+) -> Result<Vec<PackageSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let list = pm
+            .list_installed_packages_for_pid(pid)
+            .await
+            .map_err(|e| ClientError::from_vfs("list installed packages", &e))?;
+        Ok(list.into_iter().map(map_package_summary).collect())
+    })
+    .await
+}
+
+pub async fn pkg_list_catalog(
+    node_id: u64,
+    pid: u64,
+) -> Result<Vec<PackageSummaryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let list = pm
+            .list_catalog_packages_for_pid(pid)
+            .await
+            .map_err(|e| ClientError::from_vfs("list package catalog", &e))?;
+        Ok(list.into_iter().map(map_package_summary).collect())
+    })
+    .await
+}
+
+pub async fn pkg_inspect_catalog(
+    node_id: u64,
+    pid: u64,
+    source_space_hex: Option<String>,
+    app_id: String,
+) -> Result<PackageSummaryInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let pkg = pm
+            .inspect_catalog_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
+            .await
+            .map_err(|e| ClientError::from_vfs("inspect package", &e))?;
+        Ok(map_package_summary(pkg))
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
+pub async fn pkg_install_or_update(
+    node_id: u64,
+    pid: u64,
+    source_space_hex: Option<String>,
+    app_id: String,
+    approved_mounts: Vec<AppMountSpec>,
+    approved_capabilities: Vec<String>,
+    availability: PackageAvailabilityKind,
+    installed_at_ms: u64,
+) -> Result<PackageInstallOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let mounts = approved_mounts
+            .into_iter()
+            .map(|m| ApprovedMount {
+                mount_point: m.mount_point,
+                space_subpath: m.space_subpath,
+                writable: m.writable,
+            })
+            .collect();
+        let outcome = pm
+            .install_or_update_package_for_pid(
+                pid,
+                source_space_hex.as_deref(),
+                &app_id,
+                mounts,
+                approved_capabilities,
+                unmap_package_availability(availability),
+                installed_at_ms,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("install package", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !outcome.killed_pids.is_empty()
+            && let Ok(shell_state) = get_node_shell_state(node_id)
+        {
+            shell_state.remove_pids(&outcome.killed_pids).await;
+        }
+        if !outcome.killed_pids.is_empty() {
+            if let Ok(service_bus) = get_node_service_bus(node_id) {
+                service_bus.remove_pids(&outcome.killed_pids);
+            }
+            streaming
+                .abort_for_pids(&fabric, &outcome.killed_pids)
+                .await;
+        }
+        Ok(PackageInstallOutcomeInfo {
+            summary: map_package_summary(outcome.summary),
+            killed_pids: outcome.killed_pids,
+        })
+    })
+    .await
+}
+
+pub async fn pkg_uninstall(
+    node_id: u64,
+    pid: u64,
+    source_space_hex: Option<String>,
+    app_id: String,
+) -> Result<PackageUninstallOutcomeInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let outcome = pm
+            .uninstall_package_for_pid(pid, source_space_hex.as_deref(), &app_id)
+            .await
+            .map_err(|e| ClientError::from_vfs("uninstall package", &e))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if !outcome.killed_pids.is_empty()
+            && let Ok(shell_state) = get_node_shell_state(node_id)
+        {
+            shell_state.remove_pids(&outcome.killed_pids).await;
+        }
+        if !outcome.killed_pids.is_empty() {
+            if let Ok(service_bus) = get_node_service_bus(node_id) {
+                service_bus.remove_pids(&outcome.killed_pids);
+            }
+            streaming
+                .abort_for_pids(&fabric, &outcome.killed_pids)
+                .await;
+        }
+        Ok(PackageUninstallOutcomeInfo {
+            removed: outcome.removed,
+            killed_pids: outcome.killed_pids,
+        })
+    })
+    .await
+}
+
+pub async fn sys_resolve_open(
+    node_id: u64,
+    caller_pid: u64,
+    path: String,
+    action: String,
+    force_chooser: bool,
+) -> Result<OpenResolutionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let res = pm
+            .resolve_open(caller_pid, &path, &action, force_chooser)
+            .await
+            .map_err(|e| ClientError::from_vfs("resolve open", &e))?;
+        Ok(OpenResolutionInfo {
+            path: res.path,
+            file_name: res.file_name,
+            mime: res.mime,
+            extension: res.extension,
+            action: res.action,
+            writable: res.writable,
+            decision: match res.decision {
+                CoreOpenDecision::AutoLaunch => OpenDecisionKind::AutoLaunch,
+                CoreOpenDecision::Choose => OpenDecisionKind::Choose,
+                CoreOpenDecision::NoHandler => OpenDecisionKind::NoHandler,
+            },
+            auto_app_id: res.auto_app_id,
+            auto_source_space_hex: res.auto_source_space_hex,
+            active_pref_scope: res.active_pref_scope.map(map_binding_scope),
+            active_pref_app_id: res.active_pref_app_id,
+            active_pref_source_space_hex: res.active_pref_source_space_hex,
+            candidates: res
+                .candidates
+                .into_iter()
+                .map(|c| OpenHandlerCandidateInfo {
+                    app_id: c.app_id,
+                    source_space_hex: c.source_space_hex,
+                    name: c.name,
+                    icon_data_url: c.icon_data_url,
+                    accent: c.accent,
+                    built_in: c.built_in,
+                    handler_id: c.handler_id,
+                    tier: match c.tier {
+                        MatchTier::Exact => OpenHandlerMatchTierKind::Exact,
+                        MatchTier::Family => OpenHandlerMatchTierKind::Family,
+                        MatchTier::Fallback => OpenHandlerMatchTierKind::Fallback,
+                    },
+                    match_reason: c.match_reason,
+                })
+                .collect(),
+        })
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
+pub async fn sys_commit_open(
+    node_id: u64,
+    caller_pid: u64,
+    desktop_pid: u64,
+    path: String,
+    action: String,
+    target_app_id: String,
+    target_source_space_hex: Option<String>,
+    save_binding_scope: Option<BindingScopeKind>,
+    save_binding_match_kind: Option<BindingMatchKindInfo>,
+) -> Result<CommittedOpenInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let save_binding = match (save_binding_scope, save_binding_match_kind) {
+            (Some(s), Some(k)) => Some((unmap_binding_scope(s), unmap_binding_match_kind(k))),
+            (Some(s), None) => Some((unmap_binding_scope(s), BindingMatchKind::Extension)),
+            _ => None,
+        };
+        let committed = pm
+            .commit_open(
+                caller_pid,
+                desktop_pid,
+                &path,
+                &action,
+                &target_app_id,
+                target_source_space_hex.as_deref(),
+                save_binding,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("commit open", &e))?;
+        Ok(CommittedOpenInfo {
+            reused_existing: committed.reused_existing,
+            launched: committed.launched.map(map_launched_process),
+            pid: committed.pid,
+            target: map_open_target(committed.target),
+        })
+    })
+    .await
+}
+
+pub async fn sys_commit_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    dir_subpath: String,
+    file_name: String,
+    data: Vec<u8>,
+) -> Result<OpenTargetInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let target = pm
+            .commit_save_as(caller_pid, &dir_subpath, &file_name, &data)
+            .await
+            .map_err(|e| ClientError::from_vfs("save as", &e))?;
+        Ok(map_open_target(target))
+    })
+    .await
+}
+
+pub async fn sys_begin_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    dir_subpath: String,
+    file_name: String,
+    total_size: Option<u64>,
+) -> Result<SaveAsStreamSessionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        streaming.ensure_pid_quota(caller_pid)?;
+        let target = pm
+            .begin_save_as_stream(caller_pid, &dir_subpath, &file_name)
+            .await
+            .map_err(|e| ClientError::from_vfs("begin save as", &e))?;
+        let session_id = streaming.mint_id(&fabric, "saveas");
+        let rollback_sid = target.stream.session_id;
+        if let Err(err) = streaming.insert_save_as(
+            session_id.clone(),
+            SaveAsWriteSession {
+                node_id,
+                pid: caller_pid,
+                expected_total_size: total_size,
+                received_bytes: 0,
+                last_activity_ms: now_ms,
+                target,
+            },
+        ) {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "rollback save_as streaming blob write on session insert failure"
+            )]
+            let _ = fabric.abort_blob_write(rollback_sid).await;
+            return Err(err);
+        }
+        Ok(SaveAsStreamSessionInfo {
+            session_id,
+            max_chunk_bytes: STREAMING_MAX_CHUNK_BYTES,
+            chunk_bytes_hint: STREAMING_CHUNK_BYTES_HINT,
+        })
+    })
+    .await
+}
+
+pub async fn sys_write_save_as_chunk(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<VfsWriteChunkAckInfo, ClientError> {
+    run_on_runtime(async move {
+        if data.is_empty() || (data.len() as u64) > STREAMING_MAX_CHUNK_BYTES {
+            return Err(ClientError::invalid_input(format!(
+                "chunk length must be between 1 and {STREAMING_MAX_CHUNK_BYTES} bytes"
+            )));
+        }
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let caller = pm
+            .process(caller_pid)
+            .map_err(|e| ClientError::from_vfs("save as chunk pid", &e))?;
+        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "permission denied: com.noosalt.intent@1:save_as required",
+            ));
+        }
+        let entry = streaming
+            .get_save_as(node_id, caller_pid, &session_id)
+            .await?;
+        let mut guard = entry.lock().await;
+        if offset != guard.received_bytes {
+            return Err(ClientError::invalid_input(format!(
+                "offset mismatch: expected {}, got {offset}",
+                guard.received_bytes
+            )));
+        }
+        let Some(next_total) = guard.received_bytes.checked_add(data.len() as u64) else {
+            return Err(ClientError::invalid_input("save_as write offset overflow"));
+        };
+        if guard
+            .expected_total_size
+            .is_some_and(|exp| next_total > exp)
+        {
+            return Err(ClientError::invalid_input(
+                "chunk exceeds declared total_size",
+            ));
+        }
+        guard
+            .target
+            .space_backend
+            .feed_streaming_write_chunk(&guard.target.stream, &data)
+            .await
+            .map_err(|e| ClientError::from_vfs("save as chunk", &e))?;
+        guard.target.capture_header_bytes(&data);
+        guard.received_bytes = next_total;
+        guard.last_activity_ms = now_ms;
+        Ok(VfsWriteChunkAckInfo {
+            session_id,
+            received_bytes: guard.received_bytes,
+        })
+    })
+    .await
+}
+
+pub async fn sys_commit_save_as_stream(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+) -> Result<OpenTargetInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let entry = streaming
+            .get_save_as(node_id, caller_pid, &session_id)
+            .await?;
+        {
+            let guard = entry.lock().await;
+            if let Some(exp) = guard.expected_total_size
+                && guard.received_bytes != exp
+            {
+                return Err(ClientError::invalid_input(format!(
+                    "expected {exp} bytes, received {}",
+                    guard.received_bytes
+                )));
+            }
+        }
+        let taken = streaming
+            .take_save_as(node_id, caller_pid, &session_id)
+            .await?;
+        let guard = taken.lock().await;
+        let target = match pm.commit_save_as_stream(caller_pid, &guard.target).await {
+            Ok(target) => target,
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort save_as streaming write on commit failure"
+                )]
+                let _ = guard
+                    .target
+                    .space_backend
+                    .abort_streaming_write(&guard.target.stream)
+                    .await;
+                return Err(ClientError::from_vfs("commit save as stream", &err));
+            }
+        };
+        Ok(map_open_target(target))
+    })
+    .await
+}
+
+pub async fn sys_abort_save_as(
+    node_id: u64,
+    caller_pid: u64,
+    session_id: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, _, streaming) = get_node_streaming(node_id)?;
+        let taken = streaming
+            .take_save_as(node_id, caller_pid, &session_id)
+            .await?;
+        let guard = taken.lock().await;
+        guard
+            .target
+            .space_backend
+            .abort_streaming_write(&guard.target.stream)
+            .await
+            .map_err(|e| ClientError::from_vfs("abort save as", &e))
+    })
+    .await
+}
+
+pub async fn bindings_list(node_id: u64, pid: u64) -> Result<Vec<BindingEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let list = pm
+            .list_bindings_for_pid(pid)
+            .await
+            .map_err(|e| ClientError::from_vfs("list bindings", &e))?;
+        Ok(list
+            .into_iter()
+            .map(|b| BindingEntryInfo {
+                scope: map_binding_scope(b.scope),
+                match_kind: map_binding_match_kind(b.match_kind),
+                key: b.key,
+                target_package_id: b.target_package_id,
+                target_source_space_hex: b.target_source_space_hex,
+                target_unit_id: b.target_unit_id,
+            })
+            .collect())
+    })
+    .await
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit API/protocol parameters match bridge or workflow call contract"
+)]
+pub async fn bindings_set(
+    node_id: u64,
+    pid: u64,
+    scope: BindingScopeKind,
+    match_kind: BindingMatchKindInfo,
+    key: String,
+    target_package_id: String,
+    target_source_space_hex: Option<String>,
+    target_unit_id: Option<String>,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.set_binding_for_pid(
+            pid,
+            unmap_binding_scope(scope),
+            unmap_binding_match_kind(match_kind),
+            &key,
+            &target_package_id,
+            target_source_space_hex,
+            target_unit_id,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("set binding", &e))
+    })
+    .await
+}
+
+pub async fn bindings_clear(
+    node_id: u64,
+    pid: u64,
+    scope: BindingScopeKind,
+    match_kind: BindingMatchKindInfo,
+    key: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        pm.clear_binding_for_pid(
+            pid,
+            unmap_binding_scope(scope),
+            unmap_binding_match_kind(match_kind),
+            &key,
+        )
+        .await
+        .map_err(|e| ClientError::from_vfs("clear binding", &e))
+    })
+    .await
+}
+
+// ==================== VFS Operations (File, Dir, AppendLog, Streaming) ====================
+
+fn resolve_proc_namespace(
+    proc_ref: &AppProcess,
+    shell_scoped: bool,
+) -> Result<Arc<space_vfs::Namespace>, ClientError> {
+    if shell_scoped {
+        proc_ref
+            .fork_shell_namespace()
+            .map_err(|e| ClientError::from_vfs("shell fork namespace", &e))
+    } else {
+        Ok(Arc::clone(&proc_ref.namespace))
+    }
+}
+
+pub async fn vfs_stat_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: bool,
+) -> Result<VfsStatInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs stat pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs stat path", &e))?;
+        let st = ns
+            .stat(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs stat", &e))?;
+        Ok(VfsStatInfo {
+            path: st.path.as_str().to_owned(),
+            kind: map_vfs_kind(st.kind),
+            size: st.size,
+            readonly: st.readonly,
+            version_hex: st.version_hex,
+            resource_hex: st.resource_hex,
+            entry_hex: st.entry_hex,
+            write_policy: st.write_policy.map(map_vfs_write_policy),
+            creator_user_hex: st.creator_user_hex,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_readdir_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: bool,
+) -> Result<Vec<VfsDirEntryInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs readdir pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs readdir path", &e))?;
+        let items = ns
+            .readdir(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs readdir", &e))?;
+        Ok(items
+            .into_iter()
+            .map(|e| VfsDirEntryInfo {
+                name: e.name,
+                kind: map_vfs_kind(e.kind),
+                size: e.size,
+                readonly: e.readonly,
+                resource_hex: e.resource_hex,
+                entry_hex: e.entry_hex,
+                write_policy: e.write_policy.map(map_vfs_write_policy),
+                creator_user_hex: e.creator_user_hex,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn vfs_read_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: bool,
+) -> Result<Vec<u8>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs read pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs read path", &e))?;
+        ns.read(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs read", &e))
+    })
+    .await
+}
+
+pub async fn vfs_write_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+    shell_scoped: bool,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs write pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs write path", &e))?;
+        ns.write(&vfs_path, &data)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs write", &e))
+    })
+    .await
+}
+
+pub async fn vfs_write_with_policy_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+    write_policy: VfsWritePolicy,
+    shell_scoped: bool,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs write_with_policy pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path = VfsPath::parse(&path)
+            .map_err(|e| ClientError::from_vfs("vfs write_with_policy path", &e))?;
+        let _ = ns
+            .write_with_policy(&vfs_path, &data, from_model_write_policy(write_policy))
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs write_with_policy", &e))?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn vfs_mkdir_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    write_policy: Option<VfsWritePolicy>,
+    shell_scoped: bool,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs mkdir pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs mkdir path", &e))?;
+        match write_policy {
+            Some(policy) => ns
+                .mkdir_with_policy(&vfs_path, from_model_write_policy(policy))
+                .await
+                .map_err(|e| ClientError::from_vfs("vfs mkdir", &e)),
+            None => ns
+                .mkdir(&vfs_path)
+                .await
+                .map_err(|e| ClientError::from_vfs("vfs mkdir", &e)),
+        }
+    })
+    .await
+}
+
+pub async fn vfs_remove_scoped(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    shell_scoped: bool,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs remove pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs remove path", &e))?;
+        ns.remove(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs remove", &e))
+    })
+    .await
+}
+
+pub async fn vfs_rename_scoped(
+    node_id: u64,
+    pid: u64,
+    from: String,
+    to: String,
+    shell_scoped: bool,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs rename pid", &e))?;
+        let ns = resolve_proc_namespace(&proc_ref, shell_scoped)?;
+        let from_path =
+            VfsPath::parse(&from).map_err(|e| ClientError::from_vfs("vfs rename from", &e))?;
+        let to_path =
+            VfsPath::parse(&to).map_err(|e| ClientError::from_vfs("vfs rename to", &e))?;
+        ns.rename(&from_path, &to_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs rename", &e))
+    })
+    .await
+}
+
+pub async fn vfs_open(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    writable: bool,
+) -> Result<u64, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs open pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs open path", &e))?;
+        proc_ref
+            .vfs_open_handle(&vfs_path, writable)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs open", &e))
+    })
+    .await
+}
+
+pub async fn vfs_read_range(
+    node_id: u64,
+    pid: u64,
+    handle_id: u64,
+    offset: u64,
+    len: u64,
+) -> Result<VfsReadChunkInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs read range pid", &e))?;
+        let chunk = proc_ref
+            .vfs_read_handle_range(handle_id, offset, len)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs read range", &e))?;
+        Ok(VfsReadChunkInfo {
+            data: chunk.data,
+            total_size: chunk.total_size,
+            eof: chunk.eof,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_write_cas(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    data: Vec<u8>,
+    expected_version_hex: Option<String>,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs write cas pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs write cas path", &e))?;
+        proc_ref
+            .vfs_write_cas(&vfs_path, &data, expected_version_hex.as_deref())
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs write cas", &e))
+    })
+    .await
+}
+
+pub async fn vfs_begin_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    expected_version_hex: Option<String>,
+    total_size: Option<u64>,
+) -> Result<VfsWriteSessionInfo, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs begin_write pid", &e))?;
+        streaming.ensure_pid_quota(pid)?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs begin_write path", &e))?;
+        let target = proc_ref
+            .begin_streaming_write(&vfs_path, expected_version_hex.as_deref())
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs begin_write", &e))?;
+        let session_id = streaming.mint_id(&fabric, "vfsw");
+        let rollback_sid = target.session_id();
+        if let Err(err) = streaming.insert_vfs_write(
+            session_id.clone(),
+            VfsWriteSession {
+                node_id,
+                pid,
+                expected_total_size: total_size,
+                received_bytes: 0,
+                last_activity_ms: now_ms,
+                target,
+            },
+        ) {
+            if let Some(sid) = rollback_sid {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "rollback streaming blob write on session insert failure"
+                )]
+                let _ = fabric.abort_blob_write(sid).await;
+            }
+            return Err(err);
+        }
+        Ok(VfsWriteSessionInfo {
+            session_id,
+            max_chunk_bytes: STREAMING_MAX_CHUNK_BYTES,
+            chunk_bytes_hint: STREAMING_CHUNK_BYTES_HINT,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_write_chunk(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+    offset: u64,
+    data: Vec<u8>,
+) -> Result<VfsWriteChunkAckInfo, ClientError> {
+    run_on_runtime(async move {
+        if data.is_empty() || (data.len() as u64) > STREAMING_MAX_CHUNK_BYTES {
+            return Err(ClientError::invalid_input(format!(
+                "chunk length must be between 1 and {STREAMING_MAX_CHUNK_BYTES} bytes"
+            )));
+        }
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs write_chunk pid", &e))?;
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
+        let mut guard = entry.lock().await;
+        if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch()) {
+            drop(guard);
+            if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort invalidated streaming write after mount epoch change"
+                )]
+                let _ = taken.lock().await.target.abort().await;
+            }
+            return Err(ClientError::from_vfs("vfs write_chunk epoch", &err));
+        }
+        if offset != guard.received_bytes {
+            return Err(ClientError::invalid_input(format!(
+                "offset mismatch: expected {}, got {offset}",
+                guard.received_bytes
+            )));
+        }
+        let Some(next_total) = guard.received_bytes.checked_add(data.len() as u64) else {
+            return Err(ClientError::invalid_input("write offset overflow"));
+        };
+        if guard
+            .expected_total_size
+            .is_some_and(|exp| next_total > exp)
+        {
+            return Err(ClientError::invalid_input(
+                "chunk exceeds declared total_size",
+            ));
+        }
+        guard
+            .target
+            .write_chunk(offset, &data, MAX_NON_SPACE_BUFFERED_WRITE_BYTES)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs write_chunk", &e))?;
+        guard.received_bytes = next_total;
+        guard.last_activity_ms = now_ms;
+        Ok(VfsWriteChunkAckInfo {
+            session_id,
+            received_bytes: guard.received_bytes,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_commit_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let now_ms = now_epoch_ms();
+        streaming
+            .sweep_expired(&fabric, now_ms, STREAMING_SESSION_IDLE_TIMEOUT_MS)
+            .await;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs commit_write pid", &e))?;
+        let entry = streaming.get_vfs_write(node_id, pid, &session_id).await?;
+        {
+            let guard = entry.lock().await;
+            if let Err(err) = proc_ref.verify_streaming_epoch(guard.target.mount_revocation_epoch())
+            {
+                drop(guard);
+                if let Ok(taken) = streaming.take_vfs_write(node_id, pid, &session_id).await {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "abort invalidated streaming write after mount epoch change"
+                    )]
+                    let _ = taken.lock().await.target.abort().await;
+                }
+                return Err(ClientError::from_vfs("vfs commit_write epoch", &err));
+            }
+            if let Some(exp) = guard.expected_total_size
+                && guard.received_bytes != exp
+            {
+                return Err(ClientError::invalid_input(format!(
+                    "expected {exp} bytes, received {}",
+                    guard.received_bytes
+                )));
+            }
+        }
+        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
+        let guard = taken.lock().await;
+        match guard.target.commit(&proc_ref).await {
+            Ok(v) => Ok(v),
+            Err(err) => {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "abort streaming blob write when commit fails"
+                )]
+                let _ = guard.target.abort().await;
+                Err(ClientError::from_vfs("vfs commit_write", &err))
+            }
+        }
+    })
+    .await
+}
+
+pub async fn vfs_abort_write(
+    node_id: u64,
+    pid: u64,
+    session_id: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, _, streaming) = get_node_streaming(node_id)?;
+        let taken = streaming.take_vfs_write(node_id, pid, &session_id).await?;
+        let guard = taken.lock().await;
+        guard
+            .target
+            .abort()
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs abort_write", &e))
+    })
+    .await
+}
+
+pub async fn vfs_close(node_id: u64, pid: u64, handle_id: u64) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs close pid", &e))?;
+        proc_ref
+            .vfs_close_handle(handle_id)
+            .map_err(|e| ClientError::from_vfs("vfs close", &e))
+    })
+    .await
+}
+
+pub async fn vfs_read_tips(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<VfsFileTipInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs read tips pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs read tips path", &e))?;
+        let tips = proc_ref
+            .read_tips(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs read tips", &e))?;
+        Ok(tips
+            .into_iter()
+            .map(|t| VfsFileTipInfo {
+                version_hex: t.version_hex,
+                size: t.size,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn vfs_read_version(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    version_hex: String,
+) -> Result<Vec<u8>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs read version pid", &e))?;
+        let vfs_path = VfsPath::parse(&path)
+            .map_err(|e| ClientError::from_vfs("vfs read version path", &e))?;
+        proc_ref
+            .read_version(&vfs_path, &version_hex)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs read version", &e))
+    })
+    .await
+}
+
+pub async fn vfs_merge_write(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    parent_version_hexes: Vec<String>,
+    data: Vec<u8>,
+) -> Result<Option<String>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs merge write pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs merge write path", &e))?;
+        proc_ref
+            .merge_write(&vfs_path, &parent_version_hexes, &data)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs merge write", &e))
+    })
+    .await
+}
+
+pub async fn vfs_list_mounts(node_id: u64, pid: u64) -> Result<Vec<VfsMountInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs mounts pid", &e))?;
+        let mounts = proc_ref
+            .namespace
+            .mounts()
+            .map_err(|e| ClientError::from_vfs("vfs mounts", &e))?;
+        Ok(map_mounts(mounts))
+    })
+    .await
+}
+
+pub async fn vfs_file_history(
+    node_id: u64,
+    pid: u64,
+    path: String,
+) -> Result<Vec<FileVersionInfo>, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs history pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs history path", &e))?;
+        let versions = proc_ref
+            .file_history(&vfs_path)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs history", &e))?;
+        Ok(versions
+            .into_iter()
+            .map(|v| FileVersionInfo {
+                version_hex: v.version_hex,
+                author_user_hex: v.author_user_hex,
+                author_device_hex: v.author_device_hex,
+                total_length: v.total_length,
+                parent_count: v.parent_count,
+            })
+            .collect())
+    })
+    .await
+}
+
+pub async fn vfs_create_log(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    flags: u8,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs create_log pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs create_log path", &e))?;
+        proc_ref
+            .vfs_create_log(&vfs_path, flags)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs create_log", &e))
+    })
+    .await
+}
+
+pub async fn vfs_append_log(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    body: Vec<u8>,
+) -> Result<VfsLogEventInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs append_log pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs append_log path", &e))?;
+        let ev = proc_ref
+            .vfs_append_log(&vfs_path, &body)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs append_log", &e))?;
+        Ok(VfsLogEventInfo {
+            subkey_owner_hex: ev.subkey_owner_hex,
+            subkey_nonce_hex: ev.subkey_nonce_hex,
+            subkey_id_hex: ev.subkey_id_hex,
+            author_user_hex: ev.author_user_hex,
+            storage_epoch: ev.storage_epoch,
+            latest_record_hex: ev.latest_record_hex,
+            active_record_hexes: ev.active_record_hexes,
+            body: ev.body,
+            redacted: ev.redacted,
+            has_conflict: ev.has_conflict,
+        })
+    })
+    .await
+}
+
+pub async fn vfs_mutate_log(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    owner_hex: String,
+    nonce_hex: String,
+    parent_record_hexes: Vec<String>,
+    op: VfsLogMutationOpInfo,
+) -> Result<String, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs mutate_log pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs mutate_log path", &e))?;
+        let core_op = match op {
+            VfsLogMutationOpInfo::Edit(bytes) => VfsLogMutationOp::Edit(bytes),
+            VfsLogMutationOpInfo::Redact => VfsLogMutationOp::Redact,
+        };
+        proc_ref
+            .vfs_mutate_log(
+                &vfs_path,
+                &owner_hex,
+                &nonce_hex,
+                &parent_record_hexes,
+                core_op,
+            )
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs mutate_log", &e))
+    })
+    .await
+}
+
+pub async fn vfs_read_log(
+    node_id: u64,
+    pid: u64,
+    path: String,
+    cursor: Option<String>,
+    limit: u32,
+    direction: VfsLogReadDirectionKind,
+) -> Result<VfsLogReadPageInfo, ClientError> {
+    run_on_runtime(async move {
+        let (_, pm) = get_node_vfs(node_id)?;
+        let proc_ref = pm
+            .process(pid)
+            .map_err(|e| ClientError::from_vfs("vfs read_log pid", &e))?;
+        let vfs_path =
+            VfsPath::parse(&path).map_err(|e| ClientError::from_vfs("vfs read_log path", &e))?;
+        let core_dir = match direction {
+            VfsLogReadDirectionKind::Forward => VfsLogReadDirection::Forward,
+            VfsLogReadDirectionKind::Backward => VfsLogReadDirection::Backward,
+        };
+        let page = proc_ref
+            .vfs_read_log(&vfs_path, cursor.as_deref(), limit, core_dir)
+            .await
+            .map_err(|e| ClientError::from_vfs("vfs read_log", &e))?;
+        Ok(VfsLogReadPageInfo {
+            events: page
+                .events
+                .into_iter()
+                .map(|ev| VfsLogEventInfo {
+                    subkey_owner_hex: ev.subkey_owner_hex,
+                    subkey_nonce_hex: ev.subkey_nonce_hex,
+                    subkey_id_hex: ev.subkey_id_hex,
+                    author_user_hex: ev.author_user_hex,
+                    storage_epoch: ev.storage_epoch,
+                    latest_record_hex: ev.latest_record_hex,
+                    active_record_hexes: ev.active_record_hexes,
+                    body: ev.body,
+                    redacted: ev.redacted,
+                    has_conflict: ev.has_conflict,
+                })
+                .collect(),
+            next_cursor: page.next_cursor,
+        })
+    })
+    .await
+}

@@ -16,7 +16,6 @@ type FileCategory =
   | "markdown"
   | "code"
   | "archive"
-  | "crdt"
   | "doc";
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".ico", ".bmp"]);
@@ -42,7 +41,6 @@ function classify(name: string, isDir: boolean, isAppPkg?: boolean): FileCategor
   if (isAppPkg) return "app";
   if (isDir) return "folder";
   const ext = extOf(name);
-  if (ext === ".noocrdt") return "crdt";
   if (IMAGE_EXTS.has(ext)) return "image";
   if (VIDEO_EXTS.has(ext)) return "video";
   if (AUDIO_EXTS.has(ext)) return "audio";
@@ -61,7 +59,6 @@ const GRADIENTS: Record<FileCategory, readonly [string, string]> = {
   markdown: ["#38BDF8", "#0284C7"],
   code: ["#34D399", "#059669"],
   archive: ["#FBBF24", "#D97706"],
-  crdt: ["#818CF8", "#4338CA"],
   doc: ["#94A3B8", "#475569"],
 };
 
@@ -163,14 +160,6 @@ export function FileTypeIcon(props: FileTypeIconProps) {
                 stroke-width="2.1"
                 stroke-linecap="round"
               />
-            )}
-            {cat() === "crdt" && (
-              <g stroke="#ffffff" stroke-width="2" stroke-linecap="round">
-                <circle cx="12.5" cy="13" r="2.1" fill="#ffffff" />
-                <circle cx="23.5" cy="13" r="2.1" fill="#ffffff" />
-                <circle cx="18" cy="23.5" r="2.1" fill="#ffffff" />
-                <path d="M14.3 14.3L16.8 21.6M21.7 14.3L19.2 21.6M14.6 13H21.4" />
-              </g>
             )}
             {(cat() === "markdown" || cat() === "doc") && (
               <path

@@ -15,7 +15,7 @@ pub mod permission_fs;
 pub mod session;
 pub mod vfs_adapter;
 
-pub use builtins::{AppCopyBuiltin, CrdtBuiltin, is_reserved_system_package, is_valid_package_id};
+pub use builtins::{AppCopyBuiltin, is_reserved_system_package, is_valid_package_id};
 pub use permission_fs::{
     FsOperation, FsPermissionHook, PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle,
 };
@@ -28,7 +28,6 @@ pub use session::{
 mod tests {
     use std::sync::Arc;
 
-    use crdt_doc::CrdtDoc;
     use space_vfs::{
         MemoryBackend, Namespace, ReadOnlyBackend, StaticTreeBackend, VfsError, VfsPath,
     };
@@ -64,7 +63,7 @@ mod tests {
 
     #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
     #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
-    async fn bashkit_pipelines_jq_private_tmp_crdt_and_app_copy() {
+    async fn bashkit_pipelines_jq_private_tmp_and_app_copy() {
         let ns = test_namespace();
         let mut sh = ShellSession::new(Arc::clone(&ns));
 
@@ -100,27 +99,6 @@ cat /space/docs/list.txt /space/docs/out.txt
         // Read-only /ro enforcement blocks writes cleanly.
         let ro_err = sh.execute(None, "echo evil > /ro/docs/hack.txt").await;
         assert_ne!(ro_err.exit_code, 0);
-
-        // Crdt clean strips deleted history while shallow keeps causal snapshots.
-        let crdt_res = sh
-            .execute(
-                None,
-                "crdt init /space/doc.noocrdt && crdt insert /space/doc.noocrdt 0 SECRET && crdt insert /space/doc.noocrdt 6 pub && crdt delete /space/doc.noocrdt 0 6 && crdt clean /space/doc.noocrdt /space/clean.noocrdt && crdt shallow /space/doc.noocrdt /space/shallow.noocrdt",
-            )
-            .await;
-        assert_eq!(crdt_res.exit_code, 0, "stderr: {}", crdt_res.stderr);
-        let clean_bytes = ns
-            .read(&VfsPath::parse("/space/clean.noocrdt").unwrap())
-            .await
-            .unwrap();
-        assert!(!clean_bytes.windows(6).any(|w| w == b"SECRET"));
-        let shallow_bytes = ns
-            .read(&VfsPath::parse("/space/shallow.noocrdt").unwrap())
-            .await
-            .unwrap();
-        assert!(!shallow_bytes.windows(6).any(|w| w == b"SECRET"));
-        let shallow_doc = CrdtDoc::from_snapshot(&shallow_bytes).unwrap();
-        assert!(shallow_doc.is_shallow());
 
         // `app-copy` allows reverse-DNS, stamps ManagersOnly on /space/apps, and rejects com.noosalt.* or short IDs.
         let cp_ok = sh
@@ -481,20 +459,20 @@ cat /space/docs/list.txt /space/docs/out.txt
         let ns = test_namespace();
         let mut sh = ShellSession::new(Arc::clone(&ns));
 
-        // Seed files and a CRDT doc under normal read-write mode.
+        // Seed files under normal read-write mode.
         let seed = sh
             .execute(
                 None,
-                "mkdir -p /space/docs && printf 'hello world\nsecond line\n' > /space/docs/note.txt && crdt init /space/docs/doc.noocrdt && crdt insert /space/docs/doc.noocrdt 0 hello",
+                "mkdir -p /space/docs && printf 'hello world\nsecond line\n' > /space/docs/note.txt",
             )
             .await;
         assert_eq!(seed.exit_code, 0, "seed failed: {}", seed.stderr);
 
-        // Read-only policy permits ls, find, grep, cat, wc, and crdt show.
+        // Read-only policy permits ls, find, grep, cat, and wc.
         let ro_read = sh
             .execute_with_policy(
                 Some(&VfsPath::parse("/space").unwrap()),
-                "ls /space/docs && find /space -name '*.txt' && grep -n hello /space/docs/note.txt && cat /space/docs/note.txt | wc -l && crdt show /space/docs/doc.noocrdt",
+                "ls /space/docs && find /space -name '*.txt' && grep -n hello /space/docs/note.txt && cat /space/docs/note.txt | wc -l",
                 ShellFsPolicy::read_only(),
             )
             .await;
@@ -502,7 +480,6 @@ cat /space/docs/list.txt /space/docs/out.txt
         assert!(ro_read.stdout.contains("note.txt"));
         assert!(ro_read.stdout.contains("/space/docs/note.txt"));
         assert!(ro_read.stdout.contains("1:hello world"));
-        assert!(ro_read.stdout.contains("hello"));
 
         // Every mutating operation is denied under strict read-only policy.
         for cmd in [
@@ -515,7 +492,6 @@ cat /space/docs/list.txt /space/docs/out.txt
             "touch /space/docs/note.txt",
             "chmod 777 /space/docs/note.txt",
             "echo blocked > /tmp/scratch.txt",
-            "crdt insert /space/docs/doc.noocrdt 0 hacked",
             "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.blocked",
         ] {
             let res = sh

@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
+    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsStat, VfsWritePolicy,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -130,6 +131,43 @@ impl VfsBackend for ReadOnlyBackend {
         _data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn create_log<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _flags: u8,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn append_log<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _body: &'a [u8],
+    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn mutate_log<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _owner_hex: &'a str,
+        _nonce_hex: &'a str,
+        _parent_record_hexes: &'a [String],
+        _op: VfsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn read_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        cursor: Option<&'a str>,
+        limit: u32,
+        direction: VfsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        self.inner.read_log(path, cursor, limit, direction)
     }
 }
 
@@ -313,6 +351,57 @@ impl VfsBackend for SubtreeBackend {
             self.inner
                 .merge_write(&full, parent_version_hexes, data)
                 .await
+        })
+    }
+
+    fn create_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        flags: u8,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.create_log(&full, flags).await
+        })
+    }
+
+    fn append_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        body: &'a [u8],
+    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.append_log(&full, body).await
+        })
+    }
+
+    fn mutate_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        owner_hex: &'a str,
+        nonce_hex: &'a str,
+        parent_record_hexes: &'a [String],
+        op: VfsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner
+                .mutate_log(&full, owner_hex, nonce_hex, parent_record_hexes, op)
+                .await
+        })
+    }
+
+    fn read_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        cursor: Option<&'a str>,
+        limit: u32,
+        direction: VfsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.read_log(&full, cursor, limit, direction).await
         })
     }
 }
@@ -600,6 +689,75 @@ impl VfsBackend for SingleFileBackend {
             }
             self.inner
                 .merge_write(&self.target_path, parent_version_hexes, data)
+                .await
+        })
+    }
+
+    fn append_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        body: &'a [u8],
+    ) -> ScopedFuture<'a, Result<VfsLogEvent, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner.append_log(&self.target_path, body).await
+        })
+    }
+
+    fn mutate_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        owner_hex: &'a str,
+        nonce_hex: &'a str,
+        parent_record_hexes: &'a [String],
+        op: VfsLogMutationOp,
+    ) -> ScopedFuture<'a, Result<String, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner
+                .mutate_log(
+                    &self.target_path,
+                    owner_hex,
+                    nonce_hex,
+                    parent_record_hexes,
+                    op,
+                )
+                .await
+        })
+    }
+
+    fn read_log<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        cursor: Option<&'a str>,
+        limit: u32,
+        direction: VfsLogReadDirection,
+    ) -> ScopedFuture<'a, Result<VfsLogReadPage, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner
+                .read_log(&self.target_path, cursor, limit, direction)
                 .await
         })
     }

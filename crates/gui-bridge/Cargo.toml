@@ -7,18 +7,18 @@ license.workspace = true
 
 [features]
 default = []
-web-lazy-sys-apps = ["client-core/web-lazy-sys-apps"]
+web-lazy-sys-apps = ["node-bootstrap/web-lazy-sys-apps"]
 
 [lib]
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-client-core.workspace = true
 flutter_rust_bridge.workspace = true
+node-bootstrap.workspace = true
+space-os.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni.workspace = true
-platform-keyhost.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test.workspace = true

@@ -118,13 +118,6 @@ import {
 } from "../src/plugins/features/userExtensionsPlugin.ts";
 import { loadToolsPlugin } from "../src/plugins/tools/loadToolsTool.ts";
 import { readThreadPage, THREAD_READ_RESULT_MAX_BYTES } from "../src/plugins/tools/threadToolsPlugin.ts";
-import {
-  CrdtObservationTracker,
-  createCrdtEditTool,
-  createCrdtReadTool,
-  previewCrdtEditDiff,
-} from "../src/plugins/tools/workspace/crdt/crdtTools.ts";
-import { createCrdtToolsPlugin } from "../src/plugins/tools/workspace/crdt/crdtToolsPlugin.ts";
 import { createFsTools, createFsToolsPlugin } from "../src/plugins/tools/workspace/fs/fsToolsPlugin.ts";
 import { FsObservationTracker } from "../src/plugins/tools/workspace/fs/observationTracker.ts";
 import { createReadTool } from "../src/plugins/tools/workspace/fs/readTool.ts";
@@ -353,14 +346,6 @@ function createMemoryEnv(initialFiles = [], extraDirs = [], extraMocks = {}) {
     shell: extraMocks.shell ?? {
       async exec() {
         return { exitCode: 0, stdout: "ok\n", stderr: "" };
-      },
-    },
-    crdt: {
-      async open() {
-        return { text: "", opCount: 0 };
-      },
-      async edit() {
-        return { text: "", opCount: 1 };
       },
     },
   };
@@ -1193,7 +1178,6 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   await kernel.use(createToolRegistryPlugin(vfs));
   await kernel.use(createFsToolsPlugin(api.vfs));
   await kernel.use(createShellToolsPlugin(api.shell));
-  await kernel.use(createCrdtToolsPlugin(api.crdt));
   await kernel.use(createPlanPlugin(vfs));
   await kernel.use(loadToolsPlugin);
 
@@ -1389,10 +1373,6 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
   assert.equal(catalogByName.get("ls"), undefined);
   assert.equal(catalogByName.get("bash")?.namespace, "shell");
   assert.equal(catalogByName.get("bash")?.pluginId, "tools:shell");
-  assert.equal(catalogByName.get("crdt_read")?.namespace, "crdt");
-  assert.equal(catalogByName.get("crdt_read")?.pluginId, "tools:crdt");
-  assert.equal(catalogByName.get("crdt_edit")?.namespace, "crdt");
-  assert.equal(catalogByName.get("crdt_edit")?.pluginId, "tools:crdt");
 
   const writeDiff = await tools.getToolSpec("write").previewDiff(
     { path: "/ctx/work/a.txt", content: "beta\n" },
@@ -1404,30 +1384,10 @@ test("Suite 5: Tool Three-Way Split — Loadout invariance, PolicyGate blocking,
     { threadId: planThr.id, originKind: "root", policy: planThr.policy },
   );
   assert.ok(editDiff?.diff.includes("+omega"));
-  const crdtDiff = await tools.getToolSpec("crdt_edit").previewDiff(
-    { path: "/ctx/work/doc.crdt", oldText: "", newText: "hello\n" },
-    { threadId: planThr.id, originKind: "root", policy: planThr.policy },
-  );
-  assert.ok(crdtDiff?.diff.includes("+hello"));
-  assert.equal(
-    await tools.getToolSpec("crdt_edit").previewDiff(
-      { path: "/ctx", oldText: "", newText: "bad" },
-      { threadId: planThr.id, originKind: "root", policy: planThr.policy },
-    ),
-    undefined,
-  );
-  assert.equal(
-    await tools.getToolSpec("crdt_edit").previewDiff(
-      { path: "/home/sessions/x", oldText: "", newText: "bad" },
-      { threadId: planThr.id, originKind: "root", policy: planThr.policy },
-    ),
-    undefined,
-  );
 
   await kernel.unregister("tools:shell");
   assert.equal(tools.getToolSpec("bash"), null);
   assert.ok(tools.getToolSpec("read"));
-  assert.ok(tools.getToolSpec("crdt_read"));
 
   await kernel.dispose();
 });
@@ -1454,7 +1414,6 @@ test("Suite 6: Control plane — propose_plan VFS + next-step policy commit, two
   await kernel.use(createDelegationPlugin(2));
   await kernel.use(createFsToolsPlugin(api.vfs));
   await kernel.use(createShellToolsPlugin(api.shell));
-  await kernel.use(createCrdtToolsPlugin(api.crdt));
   await kernel.use(createPlanPlugin(vfs));
 
   await kernel.require(TOKENS.config).upsertProvider({
@@ -2143,7 +2102,6 @@ test("codemodePlugin + codemodeSandbox: pure transform, store, nested approvals 
   await k.use(createToolRegistryPlugin(vfs));
   await k.use(createFsToolsPlugin(api.vfs));
   await k.use(createShellToolsPlugin(api.shell));
-  await k.use(createCrdtToolsPlugin(api.crdt));
   await k.use(createCodemodePlugin("on"));
 
   const tState = await k.require(TOKENS.threads).create({ id: "t_cm" });
@@ -3074,71 +3032,10 @@ test("Root-cause regressions: storage sync, policy ceilings, wake delivery, work
   assert.deepEqual(capturedCallableNames, ["direct_safe_tool"]);
   await cmKernel.dispose();
 
-  // 9) crdt_edit: normalizeCtxFilePath, READ_BEFORE_EDIT, STALE_CRDT_CAS, and descending Unicode codepoint spans
+  // 9) normalizeCtxFilePath validation
   assert.throws(() => normalizeCtxFilePath("/ctx"));
   assert.throws(() => normalizeCtxFilePath("/ctx/work"));
-  assert.equal(normalizeCtxFilePath("/ctx/work/doc.crdt"), "/ctx/work/doc.crdt");
-
-  const crdtDocs = new Map([
-    ["/ctx/work/unicode.crdt", { text: "🚀 alpha\n👋 beta\nKEEP_ME", opCount: 1 }],
-  ]);
-  const crdtApi = {
-    async open(path) {
-      const hit = crdtDocs.get(path);
-      return hit ? { ...hit } : { text: "", opCount: 0 };
-    },
-    async edit(path, op) {
-      const cur = crdtDocs.get(path) ?? { text: "", opCount: 0 };
-      const cps = Array.from(cur.text);
-      if (op.kind === "text_delete") {
-        cps.splice(op.pos, op.len);
-      } else if (op.kind === "text_insert") {
-        cps.splice(op.pos, 0, ...Array.from(op.text));
-      }
-      const next = { text: cps.join(""), opCount: cur.opCount + 1 };
-      crdtDocs.set(path, next);
-      return next;
-    },
-  };
-  const crdtObs = new CrdtObservationTracker();
-  const cRead = createCrdtReadTool(crdtApi, { threadId: "t_crdt", observationTracker: crdtObs });
-  const cEdit = createCrdtEditTool(crdtApi, { threadId: "t_crdt", observationTracker: crdtObs });
-
-  await assert.rejects(
-    () =>
-      cEdit.execute("ce1", {
-        path: "/ctx/work/unicode.crdt",
-        oldText: "alpha",
-        newText: "ALPHA",
-      }),
-    /READ_BEFORE_EDIT/,
-  );
-  await cRead.execute("cr1", { path: "/ctx/work/unicode.crdt" });
-  await crdtApi.edit("/ctx/work/unicode.crdt", { kind: "text_insert", pos: 0, text: "" }); // bumps opCount externally!
-  await assert.rejects(
-    () =>
-      cEdit.execute("ce2", {
-        path: "/ctx/work/unicode.crdt",
-        oldText: "alpha",
-        newText: "ALPHA",
-      }),
-    /STALE_CRDT_CAS/,
-  );
-  await cRead.execute("cr2", { path: "/ctx/work/unicode.crdt" });
-  await cEdit.execute("ce3", {
-    path: "/ctx/work/unicode.crdt",
-    edits: [
-      { oldText: "alpha", newText: "ALPHA_LONGER" },
-      { oldText: "beta", newText: "BETA" },
-    ],
-  });
-  assert.equal(crdtDocs.get("/ctx/work/unicode.crdt").text, "🚀 ALPHA_LONGER\n👋 BETA\nKEEP_ME");
-  const prevDiff = await previewCrdtEditDiff(crdtApi, {
-    path: "/ctx/work/unicode.crdt",
-    oldText: "KEEP_ME",
-    newText: "KEPT",
-  });
-  assert.ok(prevDiff?.diff.includes("+KEPT"));
+  assert.equal(normalizeCtxFilePath("/ctx/work/doc.txt"), "/ctx/work/doc.txt");
 
   // 10) workspaceContext spaceNamesByHex extraction from "space:<hex>:<rel>"
   const mountsSection = formatWorkspaceMountsSection(

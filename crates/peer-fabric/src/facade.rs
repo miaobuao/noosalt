@@ -5,10 +5,12 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 use node_substrate::{
-    AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet,
-    DomainControlId, DomainControlOp, DomainVisibility, ObjectGenesisV1, ObjectId, RecordId,
-    RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RefScope, RetentionRef, Role,
-    SignedRecordV1, SubkeyClaimV1, TipsQuery, UserId,
+    AccessDomainId, BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet, DeviceId,
+    DeviceRef, DomainControlId, DomainControlOp, DomainVisibility, EndpointId, GrantAudience,
+    InvitationBundleV1, InvitationId, JoinGrantState, ObjectGenesisV1, ObjectId, PairingBundleV1,
+    PairingCeremonyId, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
+    RecoveryAssistBundleV1, RefScope, RetentionRef, Role, SignedRecordV1, SpaceId, SubkeyClaimV1,
+    TipsQuery, UserControlRecordV1, UserDeviceSummary, UserId, UserIdentity,
 };
 use tokio::sync::broadcast;
 
@@ -17,6 +19,109 @@ use crate::engine::FabricError;
 use crate::wire::EphemeralClass;
 
 pub type FabricFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FabricNodeStatus {
+    pub unlocked: bool,
+    pub user: Option<UserId>,
+    pub device: Option<DeviceId>,
+    pub endpoint: EndpointId,
+    pub addrs: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApproverPairingPhase {
+    Offered,
+    Challenged,
+    Verified,
+    Approved,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EnrolleePairingPhase {
+    Initialized,
+    ApproverVerified,
+    Enrolled,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum InvitationClaimPhase {
+    Imported,
+    Admitted,
+    PendingHost,
+    Rejected,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApproverPairingSnapshot {
+    pub ceremony: PairingCeremonyId,
+    pub phase: ApproverPairingPhase,
+    pub verified: bool,
+    pub candidate_user: Option<UserId>,
+    pub candidate_device: Option<DeviceId>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EnrolleePairingSnapshot {
+    pub ceremony: PairingCeremonyId,
+    pub phase: EnrolleePairingPhase,
+    pub user: UserId,
+    pub device: DeviceId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingInvitationSnapshot {
+    pub invitation_id: InvitationId,
+    pub domain: AccessDomainId,
+    pub space: Option<SpaceId>,
+    pub hint_space_name: Option<String>,
+    pub role: Role,
+    pub include_history: bool,
+    pub phase: InvitationClaimPhase,
+    pub expires_at_unix_secs: Option<u64>,
+    pub inviter: UserId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainInfoSnapshot {
+    pub domain: AccessDomainId,
+    pub parent_domain: Option<AccessDomainId>,
+    pub owner: UserId,
+    pub local_role: Option<Role>,
+    pub member_count: u64,
+    pub members: Vec<(UserId, Role)>,
+    pub frozen: bool,
+    pub parent_access_blocked: bool,
+    pub removed_members: Vec<UserId>,
+    pub domain_roots: Vec<ObjectId>,
+    pub label: Option<String>,
+    pub app_tag: Option<String>,
+    pub crypto_ready: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DomainSyncPhase {
+    Idle,
+    WaitingPeer,
+    WaitingHost,
+    Connecting,
+    SyncingMetadata,
+    SyncingBodies,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DomainSyncProgressSnapshot {
+    pub domain: AccessDomainId,
+    pub phase: DomainSyncPhase,
+    pub meta_done: u64,
+    pub meta_total: u64,
+    pub files_done: u64,
+    pub files_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct DomainGenesisSpec {
@@ -100,21 +205,80 @@ pub enum FabricEvent {
         obligation_id: RecordId,
         state: OfflineDeliveryState,
     },
+    PairingUpdated,
+    InvitationUpdated,
+    HostChanged,
+    LocalRetired,
 }
 
 /// Sole L3 -> L4 contract (6 orthogonal primitive groups: Identity, Domain, Object, Blob, PubSub, Replica).
 pub trait FabricFacade: Send + Sync {
-    // ── 1. Identity ──
+    // ── 1. Identity & Device Ceremonies ──
     fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>>;
+    fn status(&self) -> FabricFuture<'_, Result<FabricNodeStatus, FabricError>>;
+    fn wall_clock_ms(&self) -> u64;
+    fn fill_random(&self, dst: &mut [u8]);
     fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
     fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn initialize_identity(
+        &self,
+        user: UserIdentity,
+        device_seed: [u8; 32],
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
+    fn list_devices(&self) -> FabricFuture<'_, Result<Vec<UserDeviceSummary>, FabricError>>;
+    fn request_management_handover(
+        &self,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
+    fn retire_device(
+        &self,
+        device: DeviceId,
+    ) -> FabricFuture<'_, Result<UserControlRecordV1, FabricError>>;
+    fn create_pairing_offer(&self) -> FabricFuture<'_, Result<PairingBundleV1, FabricError>>;
+    fn join_pairing(
+        &self,
+        bundle: PairingBundleV1,
+    ) -> FabricFuture<'_, Result<EnrolleePairingSnapshot, FabricError>>;
+    fn enrollee_pairing_status(
+        &self,
+    ) -> FabricFuture<'_, Result<Option<EnrolleePairingSnapshot>, FabricError>>;
+    fn reset_enrollee_pairing(&self) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn list_pairings(&self) -> FabricFuture<'_, Result<Vec<ApproverPairingSnapshot>, FabricError>>;
+    fn approve_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
+    fn reject_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<ApproverPairingSnapshot, FabricError>>;
+    fn dismiss_pairing(
+        &self,
+        ceremony: PairingCeremonyId,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn create_recovery_assist_bundle(
+        &self,
+    ) -> FabricFuture<'_, Result<RecoveryAssistBundleV1, FabricError>>;
+    fn recover_identity_from_peer(
+        &self,
+        user: UserIdentity,
+        assist: RecoveryAssistBundleV1,
+    ) -> FabricFuture<'_, Result<DeviceRef, FabricError>>;
 
-    // ── 2. Domain ──
+    // ── 2. Domain & Join Grants ──
     fn create_domain(
         &self,
         spec: DomainGenesisSpec,
     ) -> FabricFuture<'_, Result<AccessDomainId, FabricError>>;
     fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>>;
+    fn domain_info(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Option<DomainInfoSnapshot>, FabricError>>;
+    fn list_children(
+        &self,
+        parent: AccessDomainId,
+        app_tag: Option<String>,
+    ) -> FabricFuture<'_, Result<Vec<DomainInfoSnapshot>, FabricError>>;
     fn domain_members(
         &self,
         domain: AccessDomainId,
@@ -124,6 +288,41 @@ pub trait FabricFacade: Send + Sync {
         domain: AccessDomainId,
         op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>>;
+    fn create_invitation(
+        &self,
+        domain: AccessDomainId,
+        space: Option<SpaceId>,
+        role: Role,
+        audience: GrantAudience,
+        expires_at_unix_secs: Option<u64>,
+        hint_space_name: Option<String>,
+    ) -> FabricFuture<'_, Result<(InvitationId, InvitationBundleV1), FabricError>>;
+    fn claim_invitation(
+        &self,
+        bundle: InvitationBundleV1,
+    ) -> FabricFuture<'_, Result<PendingInvitationSnapshot, FabricError>>;
+    fn list_pending_invitations(
+        &self,
+    ) -> FabricFuture<'_, Result<Vec<PendingInvitationSnapshot>, FabricError>>;
+    fn cancel_pending_invitation(
+        &self,
+        invitation_id: InvitationId,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn list_domain_grants(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<JoinGrantState>, FabricError>>;
+    fn revoke_domain_grant(
+        &self,
+        domain: AccessDomainId,
+        grant_id: InvitationId,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>>;
+    fn invite_child_members(
+        &self,
+        parent_domain: AccessDomainId,
+        child_domain: AccessDomainId,
+        members: Vec<UserId>,
+    ) -> FabricFuture<'_, Result<(), FabricError>>;
 
     // ── 3. Object ──
     fn create_object(
@@ -186,8 +385,24 @@ pub trait FabricFacade: Send + Sync {
     ) -> FabricFuture<'_, Result<(), FabricError>>;
 
     // ── 6. Replica ──
+    fn store_id(&self) -> [u8; 32];
+    fn local_kv_get<'a>(
+        &'a self,
+        key: &'a [u8],
+    ) -> FabricFuture<'a, Result<Option<Vec<u8>>, FabricError>>;
+    fn local_kv_put<'a>(
+        &'a self,
+        key: &'a [u8],
+        value: &'a [u8],
+    ) -> FabricFuture<'a, Result<(), FabricError>>;
+    fn local_kv_delete<'a>(&'a self, key: &'a [u8]) -> FabricFuture<'a, Result<(), FabricError>>;
     fn set_area_of_interest(
         &self,
         aoi: AreaOfInterest,
     ) -> FabricFuture<'_, Result<(), FabricError>>;
+    fn sync_progress(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<DomainSyncProgressSnapshot, FabricError>>;
+    fn trigger_sync(&self) -> FabricFuture<'_, Result<(), FabricError>>;
 }

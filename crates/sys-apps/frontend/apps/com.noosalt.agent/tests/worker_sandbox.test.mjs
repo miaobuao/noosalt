@@ -204,14 +204,6 @@ function createMinimalPluginEnv(initialFiles = []) {
         return { exitCode: 0, stdout: "", stderr: "" };
       },
     },
-    crdt: {
-      async open() {
-        return { text: "", opCount: 0 };
-      },
-      async edit() {
-        return { text: "", opCount: 0 };
-      },
-    },
   };
 
   return { api, vfs, files };

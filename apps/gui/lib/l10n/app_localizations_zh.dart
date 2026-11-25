@@ -910,9 +910,6 @@ class AppLocalizationsZh extends AppLocalizations {
   String get capBindingsManage => '管理默认契约与文件打开绑定';
 
   @override
-  String get capRealtime => '使用实时协作通道';
-
-  @override
   String get errReadOnly => '该位置为只读，无法写入。';
 
   @override
@@ -1144,8 +1141,14 @@ class AppLocalizationsZh extends AppLocalizations {
   String get standaloneSpaceCurrentBadge => '当前';
 
   @override
-  String get capConversations => '访问空间频道与私密会话';
+  String get capDomainsRead => '读取当前空间下的加密子域';
 
   @override
-  String get capMemberChannel => '收发成员间端到端加密实时信令';
+  String get capDomainsManage => '创建并管理当前空间下的加密子域';
+
+  @override
+  String get capPubsubWatch => '订阅空间与文件的实时变更通知';
+
+  @override
+  String get capPubsubEphemeral => '收发实时端到端加密在线状态与协作信令';
 }

@@ -1,10 +1,47 @@
-import type {
-  ConversationMessage,
-  ConversationReceiptWatermark,
-  ConversationReceiptsResult,
-  ConversationSummary,
-  EffectiveMessageDeliveryStatus,
-} from "@noosalt/sdk";
+export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
+export type ConversationDeliveryStatus = "Pending" | "CustodianStored" | "Delivered";
+export type EffectiveMessageDeliveryStatus = ConversationDeliveryStatus | "Read";
+
+export interface ConversationReceiptWatermark {
+  userHex: string;
+  upToMessageId: string;
+  upToSentAtMs: number;
+}
+
+export interface ConversationReceiptsResult {
+  delivered: ConversationReceiptWatermark[];
+  read: ConversationReceiptWatermark[];
+}
+
+export interface ConversationAttachmentRef {
+  name: string;
+  path: string;
+  size: number;
+}
+
+export interface ConversationSummary {
+  conversationId: string;
+  kind: ConversationKind;
+  domainHex: string;
+  parentSpaceHex: string;
+  rootPath: string;
+  title: string;
+  participantUserHexes: string[];
+  createdAtMs: number;
+  parentAccessBlocked: boolean;
+  removedParticipantHexes: string[];
+  inviteDeliveryStatus?: ConversationDeliveryStatus;
+}
+
+export interface ConversationMessage {
+  messageId: string;
+  recordHex: string;
+  authorUserHex: string;
+  body: string;
+  sentAtMs: number;
+  attachments: ConversationAttachmentRef[];
+  deliveryStatus: ConversationDeliveryStatus;
+}
 
 export const DEFAULT_MESSAGE_PAGE_LIMIT = 50;
 export const MAX_MESSAGE_PAGE_LIMIT = 200;
@@ -36,6 +73,17 @@ export function generateClientMessageId(): string {
       .padStart(8, "0");
   }
   return `m_${Date.now().toString(36)}_${msgSeq.toString(36)}_${randPart}`;
+}
+
+export function slugifyChannelName(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/^#+/, "")
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  return cleaned || `channel-${Date.now().toString(36)}`;
 }
 
 export function groupConversations(items: ConversationSummary[]): ConversationGroups {
@@ -109,22 +157,6 @@ export function resolveConversationDisplayTitle(
   }
   const trimmed = (conv.title || "").trim();
   return trimmed || fallbackGroupLabel;
-}
-
-export function buildMemberChannelRecipients(
-  conv: ConversationSummary,
-  selfUserHex: string,
-): string[] {
-  const self = selfUserHex.trim().toLowerCase();
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of conv.participantUserHexes || []) {
-    const clean = raw.trim().toLowerCase();
-    if (!clean || clean === self || seen.has(clean)) continue;
-    seen.add(clean);
-    out.push(clean);
-  }
-  return out;
 }
 
 export function pruneExpiredTyping(

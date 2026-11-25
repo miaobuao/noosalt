@@ -4,7 +4,7 @@ export type * from "./types.ts";
 export * from "./pathUtil.ts";
 export * from "./transferables.ts";
 export * from "./prefs.ts";
-export * from "./conversations.ts";
+export * from "./crdtBundle.ts";
 
 export const PKG_DESKTOP = "com.noosalt.desktop" as const;
 export const PKG_FILES = "com.noosalt.files" as const;
@@ -31,12 +31,14 @@ export const CAP_SHELL_EXEC = "com.noosalt.shell@1" as const;
 export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as const;
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;
 export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
-export const CAP_REALTIME = "com.noosalt.realtime@1" as const;
 export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
 export const CAP_HOME_AGENT = "com.noosalt.home@1:agent" as const;
-export const CAP_CONVERSATIONS = "com.noosalt.conversations@1" as const;
-export const CAP_MEMBER_CHANNEL = "com.noosalt.member-channel@1" as const;
-export const CAP_EVENT_BUS = "com.noosalt.event-bus@1" as const;
+export const SRV_DOMAINS = "com.noosalt.domains@1" as const;
+export const SRV_PUBSUB = "com.noosalt.pubsub@1" as const;
+export const CAP_DOMAINS_READ = "com.noosalt.domains@1:read" as const;
+export const CAP_DOMAINS_MANAGE = "com.noosalt.domains@1:manage" as const;
+export const CAP_PUBSUB_WATCH = "com.noosalt.pubsub@1:watch" as const;
+export const CAP_PUBSUB_EPHEMERAL = "com.noosalt.pubsub@1:ephemeral" as const;
 
 export class NoosaltError extends Error {
   readonly code: NoosaltErrorCode;

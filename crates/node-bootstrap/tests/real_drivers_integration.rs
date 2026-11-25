@@ -25,11 +25,11 @@ use node_substrate::hal::{AlpnId, EnvPort, KeyPort, RawNetPort, RawStorePort};
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryNetHub};
 use node_substrate::{
     AccessDomainId, BlobCompressionPolicy, DeviceIdentity, EndpointId, GcStepOutcome, Role,
-    StorageClass, UserControlOp, UserControlRecordV1, UserIdentity,
+    UserControlOp, UserControlRecordV1, UserIdentity,
 };
 use peer_fabric::{
     DropEnvelopeV1, DropPutDecision, EphemeralClass, EphemeralPublishRequest, FabricEvent,
-    FabricFacade, PEER_LINK_ALPN, UserDropPayloadV1, derive_domain_drop_bucket,
+    FabricFacade, PEER_LINK_ALPN, StorageClass, UserDropPayloadV1, derive_domain_drop_bucket,
     derive_user_drop_bucket,
 };
 use space_os::NodeFlags;

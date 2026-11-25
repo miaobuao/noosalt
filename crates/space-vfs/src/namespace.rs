@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsNodeKind,
-    VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
+    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsLogEvent,
+    VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath, VfsReadChunk,
+    VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -609,6 +610,81 @@ impl Namespace {
                     .merge_write(&rel_path, parent_version_hexes, data)
                     .await
             }
+        }
+    }
+
+    pub async fn create_log(&self, path: &VfsPath, flags: u8) -> Result<(), VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend.create_log(&rel_path, flags).await
+            }
+        }
+    }
+
+    pub async fn append_log(&self, path: &VfsPath, body: &[u8]) -> Result<VfsLogEvent, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend.append_log(&rel_path, body).await
+            }
+        }
+    }
+
+    pub async fn mutate_log(
+        &self,
+        path: &VfsPath,
+        owner_hex: &str,
+        nonce_hex: &str,
+        parent_record_hexes: &[String],
+        op: VfsLogMutationOp,
+    ) -> Result<String, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend
+                    .mutate_log(&rel_path, owner_hex, nonce_hex, parent_record_hexes, op)
+                    .await
+            }
+        }
+    }
+
+    pub async fn read_log(
+        &self,
+        path: &VfsPath,
+        cursor: Option<&str>,
+        limit: u32,
+        direction: VfsLogReadDirection,
+    ) -> Result<VfsLogReadPage, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => backend.read_log(&rel_path, cursor, limit, direction).await,
         }
     }
 

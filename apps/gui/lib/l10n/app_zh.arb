@@ -403,7 +403,6 @@
   "copyIdentityId": "复制身份 ID",
   "appNameTerminal": "终端",
   "capBindingsManage": "管理默认契约与文件打开绑定",
-  "capRealtime": "使用实时协作通道",
   "errReadOnly": "该位置为只读，无法写入。",
   "errNotADirectory": "目标路径不是目录。",
   "errIsADirectory": "目标路径是目录。",
@@ -536,6 +535,8 @@
   "standaloneContextPopoverSubtitle": "挂载至 /ctx/* · 个人空间始终隔离",
   "standaloneMountCustomFolder": "挂载自定义子目录…",
   "standaloneSpaceCurrentBadge": "当前",
-  "capConversations": "访问空间频道与私密会话",
-  "capMemberChannel": "收发成员间端到端加密实时信令"
+  "capDomainsRead": "读取当前空间下的加密子域",
+  "capDomainsManage": "创建并管理当前空间下的加密子域",
+  "capPubsubWatch": "订阅空间与文件的实时变更通知",
+  "capPubsubEphemeral": "收发实时端到端加密在线状态与协作信令"
 }

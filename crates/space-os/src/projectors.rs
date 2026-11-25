@@ -16,9 +16,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use peer_fabric::{
-    AccessDomainId, BlobRef, CanonicalSet, DecodeError, Decoder, Encoder, ObjectFlags, ObjectId,
-    OpenedRecord, RecordBodyV1, RecordId, RecordPayloadV1, RefScope, SchemaVersion, StorageEpoch,
-    SubkeyClaimV1, SubkeyId, UserId, WireValue,
+    AccessDomainId, BaseWritePolicy, BlobRef, CanonicalSet, DecodeError, Decoder, DeviceId,
+    Encoder, ObjectFlags, ObjectGenesisV1, ObjectId, OpenedRecord, RecordBodyV1, RecordId,
+    RecordPayloadV1, RefScope, SchemaVersion, StorageEpoch, SubkeyClaimV1, SubkeyId, UserId,
+    WireValue, WritePolicy,
 };
 
 pub const TYPE_CORE_FILE: &str = "core.file@1";
@@ -133,6 +134,86 @@ pub struct FileProjection {
     pub tips: Vec<RecordId>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileVersionView {
+    pub record_id: RecordId,
+    pub author_user: UserId,
+    pub author_device: DeviceId,
+    pub total_length: u64,
+    pub parent_count: u64,
+    pub content: FileContentView,
+}
+
+pub fn extract_object_genesis(records: &[OpenedRecord]) -> Option<ObjectGenesisV1> {
+    records.iter().find_map(|rec| match &rec.plaintext.body {
+        RecordBodyV1::Genesis { spec, .. } => Some(spec.clone()),
+        RecordBodyV1::Append { .. } => None,
+    })
+}
+
+pub fn extract_base_write_policy(policy: WritePolicy) -> BaseWritePolicy {
+    match policy {
+        WritePolicy::Direct(base) | WritePolicy::SubkeyAuthorOnly { base } => base,
+    }
+}
+
+pub fn extract_record_file_content(rec: &OpenedRecord) -> FileContentView {
+    match &rec.plaintext.body {
+        RecordBodyV1::Genesis {
+            initial_payload: Some(RecordPayloadV1::Inline(bytes)),
+            ..
+        }
+        | RecordBodyV1::Append {
+            payload: RecordPayloadV1::Inline(bytes),
+        } => FileContentView::Inline(bytes.clone()),
+        RecordBodyV1::Genesis {
+            initial_payload: Some(RecordPayloadV1::External(blob)),
+            ..
+        }
+        | RecordBodyV1::Append {
+            payload: RecordPayloadV1::External(blob),
+        } => FileContentView::External(blob.clone()),
+        RecordBodyV1::Genesis {
+            initial_payload: None,
+            ..
+        } => FileContentView::Empty,
+    }
+}
+
+pub fn file_content_len(content: &FileContentView) -> u64 {
+    match content {
+        FileContentView::Empty => 0,
+        FileContentView::Inline(bytes) => bytes.len() as u64,
+        FileContentView::External(blob) => blob.total_logical_length,
+    }
+}
+
+pub fn project_file_history(records: &[OpenedRecord]) -> Vec<FileVersionView> {
+    let heights = compute_dag_heights(records);
+    let mut items: Vec<(u64, RecordId, FileVersionView)> = records
+        .iter()
+        .map(|rec| {
+            let content = extract_record_file_content(rec);
+            let total_length = file_content_len(&content);
+            let h = heights.get(&rec.record_id).copied().unwrap_or(0);
+            (
+                h,
+                rec.record_id,
+                FileVersionView {
+                    record_id: rec.record_id,
+                    author_user: rec.signed.context.author.user,
+                    author_device: rec.signed.context.author.device,
+                    total_length,
+                    parent_count: rec.signed.context.parents.as_slice().len() as u64,
+                    content,
+                },
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, _, v)| v).collect()
+}
+
 /// Deterministic, order-independent `core.file@1` reducer: picks unique winner among unconsumed
 /// tips by `(causal_height DESC, RecordId bytes DESC)`, while preserving all concurrent tips.
 pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
@@ -166,26 +247,7 @@ pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
         };
     };
 
-    let content = match &winner.plaintext.body {
-        RecordBodyV1::Genesis {
-            initial_payload: Some(RecordPayloadV1::Inline(bytes)),
-            ..
-        }
-        | RecordBodyV1::Append {
-            payload: RecordPayloadV1::Inline(bytes),
-        } => FileContentView::Inline(bytes.clone()),
-        RecordBodyV1::Genesis {
-            initial_payload: Some(RecordPayloadV1::External(blob)),
-            ..
-        }
-        | RecordBodyV1::Append {
-            payload: RecordPayloadV1::External(blob),
-        } => FileContentView::External(blob.clone()),
-        RecordBodyV1::Genesis {
-            initial_payload: None,
-            ..
-        } => FileContentView::Empty,
-    };
+    let content = extract_record_file_content(winner);
 
     FileProjection {
         current_record: Some(winner_id),

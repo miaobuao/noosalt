@@ -17,6 +17,8 @@ pub mod cbor;
 pub mod crypto;
 pub mod error;
 pub mod ids;
+#[cfg(kani)]
+mod kani_proofs;
 
 pub use blob_compression::{
     BLOB_MIN_COMPRESS_BYTES, BLOB_MIN_SAVINGS_BYTES, BLOB_PROBE_MAX_RATIO_PERCENT,
@@ -24,7 +26,7 @@ pub use blob_compression::{
     BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, MAX_CHUNK_BYTES,
     compress_blob_chunk, decompress_blob_chunk_exact,
 };
-pub use cbor::{Decoder, Encoder, SchemaVersion, WireValue};
+pub use cbor::{Decoder, Encoder, MAX_DECODE_PREALLOC_BYTES, SchemaVersion, WireValue};
 pub use crypto::{
     AeadBox, DomainIndexKey, FastCdcSplit, HpkeBox, HpkeKeyPair, PhaseSecret, SigningKeyPair,
     SymmetricKey, aead_decrypt, aead_encrypt, derive_chunk_fingerprint, derive_content_hash,
@@ -35,5 +37,7 @@ pub use error::{CoreError, DecodeError};
 pub use ids::{
     AccessDomainId, BlobChunkId, ByteOrderedId, CanonicalSet, ChunkFingerprint, ContentHash,
     DeviceId, DeviceRef, DomainControlId, Ed25519Signature, EndpointId, GroupId, HpkePublicKey,
-    ObjectId, ObjectNonce, RecordId, StorageEpoch, SubkeyId, TopicId, TypeId, UserId, WriteGrantId,
+    IdentityProfileId, InvitationId, ObjectId, ObjectNonce, OperationId, PairingCeremonyId,
+    ProtocolProfileId, RecordId, RecoveryCardId, RecoveryPublicKey, SpaceId, StorageEpoch,
+    SubkeyId, TopicId, TypeId, UserId, WriteGrantId,
 };

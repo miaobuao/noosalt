@@ -1,6 +1,6 @@
 use std::fmt;
 
-use client_core::{ClientError, ClientErrorCode, model};
+use space_os::runtime_services::{ClientError, ClientErrorCode, model};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClientErrorCodeDto {
@@ -140,9 +140,6 @@ pub enum WatchEventKindDto {
     InvitationUpdated,
     PeerSynced,
     LocalRetired,
-    RealtimeDelta,
-    RealtimePresence,
-    MemberChannelMessage,
 }
 
 impl From<model::WatchEventKind> for WatchEventKindDto {
@@ -159,9 +156,6 @@ impl From<model::WatchEventKind> for WatchEventKindDto {
             model::WatchEventKind::InvitationUpdated => Self::InvitationUpdated,
             model::WatchEventKind::PeerSynced => Self::PeerSynced,
             model::WatchEventKind::LocalRetired => Self::LocalRetired,
-            model::WatchEventKind::RealtimeDelta => Self::RealtimeDelta,
-            model::WatchEventKind::RealtimePresence => Self::RealtimePresence,
-            model::WatchEventKind::MemberChannelMessage => Self::MemberChannelMessage,
         }
     }
 }

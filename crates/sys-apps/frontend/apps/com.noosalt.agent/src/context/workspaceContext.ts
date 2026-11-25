@@ -16,7 +16,6 @@ export const STATIC_SYSTEM_PROMPT = [
   "- edit: Make precise file edits with exact text replacement (requires reading the target file first)",
   "- write: Create or overwrite files (automatically creates parent directories)",
   "- bash: Execute POSIX shell commands in the isolated namespace (use ls, find, grep, etc. to explore /ctx/*, plus commands, builds, and tests; runs read-only in plan/read-only mode; optional timeout in seconds)",
-  "- crdt_read / crdt_edit: Read and apply targeted span replacements (after crdt_read) on collaborative CRDT documents under /ctx/*",
   "- load_tools: Dynamically load deferred tools or cataloged MCP server tools into your active loadout",
   "- codemode: Run sandboxed JavaScript that orchestrates loaded tools in parallel or filters large output",
   "- ask_user: Ask structured clarifying questions when a decision cannot be safely inferred",

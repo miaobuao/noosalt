@@ -7,98 +7,33 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 /**
- * Explicit workspace crate dependency allowlist enforcing the L0-L7 microkernel DAG.
+ * Explicit workspace crate dependency allowlist enforcing the LayeredKernel strict adjacent
+ * 6-layer vertical backbone + peripheral drivers (15 crates total).
  * Every workspace crate must appear here, and normal/build dependencies may only
  * point strictly downward to explicitly approved crates.
  */
 export const WORKSPACE_LAYER_DAG = {
-  // L0: Pure value types, VFS path/trait kernel, embedded web asset container
-  'protocol-types': [],
+  // L0: Pure deterministic CBOR, domain-separated crypto, isolated zstd blob compression,
+  // pure VFS path/trait kernel, and embedded web asset container
+  'protocol-core': [],
   'space-vfs': [],
   'sys-apps': [],
-  // L1: Purpose-separated cryptography & generic transport framing
-  'protocol-crypto': ['protocol-types'],
-  'net-transport': ['protocol-types'],
-  // L2: Identity root, replica kernel, authenticated device sessions, CRDT documents
-  'identity-root': ['protocol-crypto', 'protocol-types'],
-  'replica-kernel': ['protocol-crypto', 'protocol-types'],
-  'device-session': ['net-transport', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
-  'crdt-doc': ['device-session', 'protocol-crypto', 'protocol-types'],
-  // L3: Durable repositories, product workflows, peer transport, platform keystore
-  'local-repository': ['protocol-types', 'replica-kernel'],
-  'peer-workflows': ['identity-root', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
-  'peer-transport': [
-    'device-session',
-    'net-transport',
-    'peer-workflows',
-    'protocol-crypto',
-    'protocol-types',
-    'replica-kernel',
-  ],
-  'platform-keyhost': ['identity-root', 'local-repository', 'protocol-crypto', 'protocol-types'],
-  // L4: Actor runtime, VFS storage adapters, sandboxed POSIX shell
-  'peer-runtime': [
-    'crdt-doc',
-    'device-session',
-    'identity-root',
-    'local-repository',
-    'peer-transport',
-    'peer-workflows',
-    'protocol-crypto',
-    'protocol-types',
-    'replica-kernel',
-  ],
-  'space-vfs-adapters': [
-    'crdt-doc',
-    'peer-runtime',
-    'peer-workflows',
-    'protocol-crypto',
-    'protocol-types',
-    'replica-kernel',
-    'space-vfs',
-  ],
-  'space-shell': ['crdt-doc', 'protocol-types', 'space-vfs'],
-  // L5: App process kernel & WASM shell entry
-  'space-apps': [
-    'crdt-doc',
-    'peer-runtime',
-    'protocol-types',
-    'replica-kernel',
-    'space-vfs',
-    'space-vfs-adapters',
-  ],
-  'space-shell-wasm': ['space-shell', 'space-vfs'],
-  // L6: Client orchestrator
-  'client-core': [
-    'crdt-doc',
-    'identity-root',
-    'local-repository',
-    'peer-runtime',
-    'peer-transport',
-    'peer-workflows',
-    'platform-keyhost',
-    'protocol-crypto',
-    'protocol-types',
-    'replica-kernel',
-    'space-apps',
-    'space-shell',
-    'space-vfs',
-    'space-vfs-adapters',
-    'sys-apps',
-  ],
-  // L7: Thin Flutter Rust Bridge
-  'gui-bridge': ['client-core', 'platform-keyhost'],
-  // Test-only harness (dev-dependencies ONLY; never allowed as a production dep)
-  'test-harness': ['identity-root', 'protocol-crypto', 'protocol-types', 'replica-kernel'],
-  // LayeredKernel Strict Adjacent Six-Layer Vertical Backbone + Peripheral Drivers (Stage 2 -> Stage 4 cutover)
-  'protocol-core': [],
-  'causal-kernel': ['protocol-core'],
-  'node-substrate': ['causal-kernel'],
+  // L1: Pure synchronous replica/causal state-machine kernel
+  'replica-kernel': ['protocol-core'],
+  // L2: Single-node durable substrate & HAL ports
+  'node-substrate': ['replica-kernel'],
+  // Peripheral Drivers (depend strictly on L2 node_substrate::hal::*)
   'driver-iroh': ['node-substrate'],
   'driver-storage': ['node-substrate'],
   'driver-keyhost': ['node-substrate'],
+  // L3: Event-driven fabric (Gossip Pub/Sub + PeerLink Sync/Fetch + Blind Drop)
   'peer-fabric': ['node-substrate'],
-  'space-os': ['peer-fabric', 'space-vfs'],
+  // Sandboxed POSIX Shell (native + standalone wasm32 worker entry)
+  'space-shell': ['space-vfs'],
+  'space-shell-wasm': ['space-shell', 'space-vfs'],
+  // L4: Space OS (projectors -> vfs -> runtime_services; space-shell strictly native-only)
+  'space-os': ['peer-fabric', 'space-shell', 'space-vfs'],
+  // Thin Composition Root (< 300 LoC, zero business logic)
   'node-bootstrap': [
     'driver-iroh',
     'driver-keyhost',
@@ -108,21 +43,19 @@ export const WORKSPACE_LAYER_DAG = {
     'space-os',
     'sys-apps',
   ],
+  // Thin Flutter Rust Bridge
+  'gui-bridge': ['node-bootstrap', 'space-os'],
+  // Test-only harness (dev-dependencies ONLY; never allowed as a production dep)
+  'test-harness': ['node-substrate', 'peer-fabric'],
 };
 
 const PURE_DETERMINISTIC_CRATES = [
-  'protocol-types',
-  'protocol-crypto',
-  'identity-root',
-  'replica-kernel',
-  'device-session',
-  'crdt-doc',
-  'space-vfs',
   'protocol-core',
-  'causal-kernel',
+  'replica-kernel',
+  'space-vfs',
 ];
 
-const MIRRORED_LINTS_ALLOWLIST = new Set(['platform-keyhost', 'driver-keyhost', 'gui-bridge']);
+const MIRRORED_LINTS_ALLOWLIST = new Set(['driver-keyhost', 'gui-bridge']);
 
 function walkFiles(dir, predicate, out = []) {
   if (!existsSync(dir)) return out;
@@ -333,6 +266,12 @@ export function checkWorkspaceDag(packages) {
       if (!allowedSet.has(dep.name)) {
         errors.push(`Disallowed layer dependency: ${pkg.name} -> ${dep.name}`);
       }
+      if (pkg.name === 'space-os' && dep.name === 'space-shell') {
+        const target = String(dep.target ?? '');
+        if (!target.includes('not(target_arch = "wasm32")')) {
+          errors.push(`space-os -> space-shell must be strictly native-only (cfg(not(target_arch = "wasm32"))), got target=${JSON.stringify(dep.target ?? null)}`);
+        }
+      }
     }
   }
   for (const expected of Object.keys(WORKSPACE_LAYER_DAG)) {
@@ -506,17 +445,32 @@ export function checkNoEmptyErrDiscard(rustFiles) {
   return errors;
 }
 
+export const NODE_BOOTSTRAP_MAX_LOC = 300;
+
+export function checkNodeBootstrapThinness(rustFiles) {
+  const errors = [];
+  let totalLines = 0;
+  for (const { crateName, relPath, text } of rustFiles) {
+    if (crateName !== 'node-bootstrap') continue;
+    if (TEST_ONLY_SRC_FILE_RE.test(relPath)) continue;
+    const lines = text.split('\n').length;
+    totalLines += lines;
+  }
+  if (totalLines >= NODE_BOOTSTRAP_MAX_LOC) {
+    errors.push(
+      `crates/node-bootstrap must remain a thin composition root (< ${NODE_BOOTSTRAP_MAX_LOC} LoC), found ${totalLines} lines`,
+    );
+  }
+  return errors;
+}
+
 export function checkRustPurity(rustFiles) {
   const errors = [];
   for (const { crateName, relPath, text } of rustFiles) {
-    const isPure = PURE_DETERMINISTIC_CRATES.includes(crateName);
-    const isWorkflows = crateName === 'peer-workflows';
-    if (!isPure && !isWorkflows) continue;
-
+    if (!PURE_DETERMINISTIC_CRATES.includes(crateName)) continue;
     const clean = stripRustTestsAndComments(text);
-    const allowStdFs = relPath === 'crates/peer-workflows/src/product/domains.rs';
 
-    if (!allowStdFs && /\bstd::fs\b/.test(clean)) {
+    if (/\bstd::fs\b/.test(clean)) {
       errors.push(`${relPath}: non-test std::fs usage is forbidden in ${crateName}`);
     }
     if (/\b(?:std::collections::)?Hash(?:Map|Set)\b/.test(clean)) {
@@ -527,29 +481,18 @@ export function checkRustPurity(rustFiles) {
     }
   }
 
-  // LayeredKernel architectural isolation guards for the new 6-layer vertical backbone & peripheral drivers
-  const formalCrates = new Set([
-    'protocol-core',
-    'causal-kernel',
-    'node-substrate',
-    'driver-iroh',
-    'driver-storage',
-    'driver-keyhost',
-    'peer-fabric',
-    'space-os',
-    'node-bootstrap',
-  ]);
+  // LayeredKernel architectural isolation guards across the entire 15-crate workspace
   const driverCrates = new Set(['driver-iroh', 'driver-storage', 'driver-keyhost']);
   for (const { crateName, relPath, text } of rustFiles) {
-    if (!formalCrates.has(crateName)) continue;
+    if (relPath === 'crates/gui-bridge/src/frb_generated.rs') continue;
     const clean = stripRustTestsAndComments(text);
 
     // 1. zstd / zstd_sys strictly isolated to protocol-core/src/blob_compression.rs
     if (relPath !== 'crates/protocol-core/src/blob_compression.rs' && /\bzstd(?:_sys)?\b/.test(clean)) {
       errors.push(`${relPath}: zstd usage is strictly isolated to crates/protocol-core/src/blob_compression.rs`);
     }
-    // 2. L0/L1 pure synchronous: forbid async/Future in protocol-core and causal-kernel
-    if ((crateName === 'protocol-core' || crateName === 'causal-kernel') && /\basync\s+fn\b/.test(clean)) {
+    // 2. L0/L1 pure synchronous: forbid async/Future in protocol-core and replica-kernel
+    if ((crateName === 'protocol-core' || crateName === 'replica-kernel') && /\basync\s+fn\b/.test(clean)) {
       errors.push(`${relPath}: async fn is forbidden in pure synchronous L0/L1 crate ${crateName}`);
     }
     // 3. L2/L3 zero vendor leakage (iroh / rusqlite / web_sys) & L2 zero L3 distributed protocol concepts
@@ -558,7 +501,7 @@ export function checkRustPurity(rustFiles) {
       errors.push(`${relPath}: vendor driver dependency (iroh/rusqlite/web_sys) is forbidden in ${crateName}`);
     }
     if (crateName === 'node-substrate'
-      && /\b(?:SyncObligation|StateDigest|DropBucket|CustodyManifest)\b/.test(clean)) {
+      && /\b(?:SyncObligation|StateDigest|DropBucket|CustodyManifest|PeerCaps)\b/.test(clean)) {
       errors.push(`${relPath}: L3 distributed protocol concept is forbidden in domain-agnostic L2 node-substrate`);
     }
     // 3b. Peripheral driver purity: driver-* may ONLY import node_substrate::hal::*
@@ -571,15 +514,21 @@ export function checkRustPurity(rustFiles) {
       }
     }
     // 4. L4 space-os strict internal unidirectional isolation: projectors -> vfs -> runtime_services
-    if (relPath === 'crates/space-os/src/projectors.rs' && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)) {
+    if (
+      (relPath === 'crates/space-os/src/projectors.rs' || relPath.startsWith('crates/space-os/src/projectors/'))
+      && /\bcrate::(?:vfs|runtime_services)\b/.test(clean)
+    ) {
       errors.push(`${relPath}: space-os::projectors must not depend on vfs or runtime_services`);
     }
-    if (relPath === 'crates/space-os/src/vfs.rs' && /\bcrate::runtime_services\b/.test(clean)) {
+    if (
+      (relPath === 'crates/space-os/src/vfs.rs' || relPath.startsWith('crates/space-os/src/vfs/'))
+      && /\bcrate::runtime_services\b/.test(clean)
+    ) {
       errors.push(`${relPath}: space-os::vfs must not depend on runtime_services`);
     }
-    // 5. L0-L4 & drivers zero single-app privileged concepts
-    if (/\b(?:CrdtDoc|loro)\b|com\.noosalt\.conversations/.test(clean)) {
-      errors.push(`${relPath}: single-app privileged concept (CrdtDoc/loro/conversations) is forbidden in LayeredKernel L0-L4`);
+    // 5. Entire workspace zero single-app privileged concepts
+    if (/\b(?:CrdtDoc|loro)\b|com\.noosalt\.(?:conversations|member-channel|realtime)/.test(clean)) {
+      errors.push(`${relPath}: single-app privileged concept (CrdtDoc/loro/conversations/member-channel/realtime) is forbidden in Rust workspace`);
     }
   }
   return errors;
@@ -949,6 +898,7 @@ export function runAllStaticLintChecks(repoRoot = root) {
     ...checkBoundedDecoderAllocations(rustFiles),
     ...checkNoEmptyErrDiscard(rustFiles),
     ...checkRustPurity(rustFiles),
+    ...checkNodeBootstrapThinness(rustFiles),
     ...checkSchemaVersion(manifests, rustFiles),
     ...checkI18nAndFlutterText({ enArbText, zhArbText, appLocales, dartFiles }),
     ...checkWebSandbox(dartSurfaceText, childHostText),

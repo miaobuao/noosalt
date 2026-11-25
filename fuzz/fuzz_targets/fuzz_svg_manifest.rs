@@ -1,8 +1,8 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use space_apps::manifest::AppManifest;
-use space_apps::space_meta::{SpaceManifest, validate_safe_svg};
+use space_os::runtime_services::manifest::AppManifest;
+use space_os::runtime_services::space_meta::{SpaceManifest, validate_safe_svg};
 
 fuzz_target!(|data: &[u8]| {
     // Must never panic on arbitrary bytes, invalid UTF-8, or crafted XML/CSS.
@@ -15,7 +15,5 @@ fuzz_target!(|data: &[u8]| {
     }
 
     let _ = SpaceManifest::parse_validated(data);
-    if let Ok(text) = std::str::from_utf8(data) {
-        let _ = AppManifest::parse_json(text);
-    }
+    let _ = AppManifest::parse_validated(data, "org.example.fuzzed", false);
 });

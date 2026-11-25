@@ -7,7 +7,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use bytes::Bytes;
-pub use causal_kernel::{BlobChunkId, EndpointId, TopicId};
+pub use replica_kernel::{BlobChunkId, EndpointId, TopicId};
 use zeroize::Zeroizing;
 
 pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -16,6 +16,7 @@ pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum HalError {
     Net(String),
     Store(String),
+    Busy(String),
     Key(String),
     Closed,
 }
@@ -75,6 +76,14 @@ pub enum MeshEvent {
 pub trait RawNetPort: Send + Sync {
     fn local_endpoint_id(&self) -> EndpointId;
     fn max_mesh_frame_bytes(&self) -> usize;
+
+    /// Returns currently dialable transport addresses (direct socket addrs and/or relay URLs).
+    fn local_addrs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Registers dialable transport address hints for a remote endpoint.
+    fn add_peer_addrs(&self, _peer: EndpointId, _addrs: Vec<String>) {}
 
     fn join_topic(
         &self,

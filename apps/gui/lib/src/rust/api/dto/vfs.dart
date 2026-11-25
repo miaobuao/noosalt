@@ -7,70 +7,7 @@ import '../../frb_generated.dart';
 
 import 'package:flutter_rust_bridge/flutter_rust_bridge_for_generated.dart';
 
-// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`
-
-class CrdtDocStateDto {
-  final String text;
-  final String mapJson;
-  final String listJson;
-  final List<String> frontiers;
-  final List<String> tips;
-  final BigInt opCount;
-
-  const CrdtDocStateDto({
-    required this.text,
-    required this.mapJson,
-    required this.listJson,
-    required this.frontiers,
-    required this.tips,
-    required this.opCount,
-  });
-
-  @override
-  int get hashCode =>
-      text.hashCode ^
-      mapJson.hashCode ^
-      listJson.hashCode ^
-      frontiers.hashCode ^
-      tips.hashCode ^
-      opCount.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is CrdtDocStateDto &&
-          runtimeType == other.runtimeType &&
-          text == other.text &&
-          mapJson == other.mapJson &&
-          listJson == other.listJson &&
-          frontiers == other.frontiers &&
-          tips == other.tips &&
-          opCount == other.opCount;
-}
-
-class CrdtShallowExportDto {
-  final String destPath;
-  final BigInt byteLen;
-  final CrdtDocStateDto state;
-
-  const CrdtShallowExportDto({
-    required this.destPath,
-    required this.byteLen,
-    required this.state,
-  });
-
-  @override
-  int get hashCode => destPath.hashCode ^ byteLen.hashCode ^ state.hashCode;
-
-  @override
-  bool operator ==(Object other) =>
-      identical(this, other) ||
-      other is CrdtShallowExportDto &&
-          runtimeType == other.runtimeType &&
-          destPath == other.destPath &&
-          byteLen == other.byteLen &&
-          state == other.state;
-}
+// These function are ignored because they are on traits that is not defined in current crate (put an empty `#[frb]` on it to unignore): `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `assert_fields_are_eq`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `clone`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `eq`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `fmt`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `from`, `try_from`, `try_from`
 
 class FileVersionDto {
   final String versionHex;
@@ -197,6 +134,101 @@ class VfsFileTipDto {
           size == other.size;
 }
 
+class VfsLogEventDto {
+  final String subkeyOwnerHex;
+  final String subkeyNonceHex;
+  final String subkeyIdHex;
+  final String authorUserHex;
+  final BigInt storageEpoch;
+  final String latestRecordHex;
+  final List<String> activeRecordHexes;
+  final Uint8List? body;
+  final bool redacted;
+  final bool hasConflict;
+
+  const VfsLogEventDto({
+    required this.subkeyOwnerHex,
+    required this.subkeyNonceHex,
+    required this.subkeyIdHex,
+    required this.authorUserHex,
+    required this.storageEpoch,
+    required this.latestRecordHex,
+    required this.activeRecordHexes,
+    this.body,
+    required this.redacted,
+    required this.hasConflict,
+  });
+
+  @override
+  int get hashCode =>
+      subkeyOwnerHex.hashCode ^
+      subkeyNonceHex.hashCode ^
+      subkeyIdHex.hashCode ^
+      authorUserHex.hashCode ^
+      storageEpoch.hashCode ^
+      latestRecordHex.hashCode ^
+      activeRecordHexes.hashCode ^
+      body.hashCode ^
+      redacted.hashCode ^
+      hasConflict.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsLogEventDto &&
+          runtimeType == other.runtimeType &&
+          subkeyOwnerHex == other.subkeyOwnerHex &&
+          subkeyNonceHex == other.subkeyNonceHex &&
+          subkeyIdHex == other.subkeyIdHex &&
+          authorUserHex == other.authorUserHex &&
+          storageEpoch == other.storageEpoch &&
+          latestRecordHex == other.latestRecordHex &&
+          activeRecordHexes == other.activeRecordHexes &&
+          body == other.body &&
+          redacted == other.redacted &&
+          hasConflict == other.hasConflict;
+}
+
+enum VfsLogMutationKindDto { edit, redact }
+
+class VfsLogMutationOpDto {
+  final VfsLogMutationKindDto kind;
+  final Uint8List? body;
+
+  const VfsLogMutationOpDto({required this.kind, this.body});
+
+  @override
+  int get hashCode => kind.hashCode ^ body.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsLogMutationOpDto &&
+          runtimeType == other.runtimeType &&
+          kind == other.kind &&
+          body == other.body;
+}
+
+enum VfsLogReadDirectionDto { forward, backward }
+
+class VfsLogReadPageDto {
+  final List<VfsLogEventDto> events;
+  final String? nextCursor;
+
+  const VfsLogReadPageDto({required this.events, this.nextCursor});
+
+  @override
+  int get hashCode => events.hashCode ^ nextCursor.hashCode;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is VfsLogReadPageDto &&
+          runtimeType == other.runtimeType &&
+          events == other.events &&
+          nextCursor == other.nextCursor;
+}
+
 class VfsMountDto {
   final String mountPoint;
   final bool readonly;
@@ -221,7 +253,7 @@ class VfsMountDto {
           source == other.source;
 }
 
-enum VfsNodeKindDto { file, directory, crdtDoc }
+enum VfsNodeKindDto { file, directory, appendLog }
 
 class VfsReadChunkDto {
   final Uint8List data;

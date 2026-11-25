@@ -25,13 +25,12 @@ import {
 } from "./plugins/features/userExtensionsPlugin.ts";
 import { loadToolsPlugin } from "./plugins/tools/loadToolsTool.ts";
 import { threadToolsPlugin } from "./plugins/tools/threadToolsPlugin.ts";
-import { createCrdtToolsPlugin } from "./plugins/tools/workspace/crdt/crdtToolsPlugin.ts";
 import { createFsToolsPlugin } from "./plugins/tools/workspace/fs/fsToolsPlugin.ts";
 import { createShellToolsPlugin } from "./plugins/tools/workspace/shell/shellToolsPlugin.ts";
 import { createLiveStreamPlugin } from "./runtime/liveStreamHub.ts";
 
 export interface BootstrapAgentOptions {
-  api: Pick<NoosaltApi, "vfs" | "http" | "shell" | "crdt">;
+  api: Pick<NoosaltApi, "vfs" | "http" | "shell">;
   initialStorageMode?: SessionStorageMode;
   initialCodemodeMode?: CodemodeMode;
   maxConcurrentBackground?: number;
@@ -45,7 +44,7 @@ export interface BootstrapAgentOptions {
 /**
  * Pure composition root: wires every layer—EventBus, ContextRegistry, LiveStreamHub,
  * Config, LLM, Workspace, ThreadStore, Permissions/PolicyGate, ToolRegistry,
- * AgentLoop, Delegation, FsTools, ShellTools, CrdtTools, LoadTools, Plan/AskUser,
+ * AgentLoop, Delegation, FsTools, ShellTools, LoadTools, Plan/AskUser,
  * ThreadTools, MCP, TokenSpeed, Skills, Codemode, and UserExtensions—onto one microkernel.
  */
 export async function bootstrapAgentKernel(opts: BootstrapAgentOptions): Promise<Kernel> {
@@ -68,7 +67,6 @@ export async function bootstrapAgentKernel(opts: BootstrapAgentOptions): Promise
   // All toolsets & extensions register declaratively via ToolCatalog + ContextRegistry + EventBus
   await kernel.use(createFsToolsPlugin(opts.api.vfs));
   await kernel.use(createShellToolsPlugin(opts.api.shell));
-  await kernel.use(createCrdtToolsPlugin(opts.api.crdt));
   await kernel.use(loadToolsPlugin);
   await kernel.use(createPlanPlugin(opts.api.vfs));
   await kernel.use(threadToolsPlugin);

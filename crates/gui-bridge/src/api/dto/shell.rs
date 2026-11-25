@@ -1,4 +1,4 @@
-use client_core::model;
+use space_os::runtime_services::model;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ShellExecDto {

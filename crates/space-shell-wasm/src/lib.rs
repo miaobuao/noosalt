@@ -93,7 +93,7 @@ mod wasm {
     fn parse_node_kind(raw: &str) -> Result<VfsNodeKind, VfsError> {
         match raw {
             "Directory" | "directory" | "dir" => Ok(VfsNodeKind::Directory),
-            "CrdtDoc" | "crdt_doc" | "crdtDoc" => Ok(VfsNodeKind::CrdtDoc),
+            "AppendLog" | "append_log" | "appendLog" => Ok(VfsNodeKind::AppendLog),
             "File" | "file" => Ok(VfsNodeKind::File),
             other => Err(VfsError::Backend(format!("unknown vfs kind '{other}'"))),
         }

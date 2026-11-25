@@ -9,7 +9,84 @@ export type PackageInstallStatus =
   | "NotInstalled"
   | "Installed"
   | "UpdateAvailable";
-export type VfsNodeKind = "File" | "Directory" | "CrdtDoc";
+export type VfsNodeKind = "File" | "Directory" | "AppendLog";
+export type VfsLogReadDirection = "Forward" | "Backward";
+
+export interface VfsLogEvent {
+  subkeyOwnerHex: string;
+  subkeyNonceHex: string;
+  subkeyIdHex: string;
+  authorUserHex: string;
+  storageEpoch: number;
+  latestRecordHex: string;
+  activeRecordHexes: string[];
+  body: Uint8Array | null;
+  redacted: boolean;
+  hasConflict: boolean;
+}
+
+export interface VfsLogReadPage {
+  events: VfsLogEvent[];
+  nextCursor: string | null;
+}
+
+export interface VfsCreateLogOptions extends CallOptions {
+  flags?: number;
+}
+
+export interface VfsReadLogOptions extends CallOptions {
+  cursor?: string | null;
+  limit?: number;
+  direction?: VfsLogReadDirection;
+}
+
+export type VfsLogMutationOp =
+  | { kind: "Edit"; body: Uint8Array | string }
+  | { kind: "Redact" };
+
+export interface DomainInfoEntry {
+  domainHex: string;
+  parentDomainHex: string | null;
+  ownerHex?: string;
+  label?: string | null;
+  appTag?: string | null;
+  mountPoint?: string | null;
+  memberCount?: number;
+  members: Array<{ userHex: string; role: string }>;
+  frozen: boolean;
+  parentAccessBlocked: boolean;
+  removedMembers?: string[];
+  cryptoReady?: boolean;
+}
+
+export interface DomainInviteDeliveryResult {
+  deliveredDirect: number;
+  storedCustodians: number;
+  deliveryStatus: "Pending" | "CustodianStored" | "Delivered";
+}
+
+export interface PubsubWatchEvent {
+  kind:
+    | "recordAccepted"
+    | "domainUpdated"
+    | "domainsChanged"
+    | "domainSyncProgress"
+    | "ephemeral"
+    | "topic";
+  domainHex?: string;
+  path?: string;
+  objectHex?: string;
+  recordHex?: string;
+  headHex?: string;
+  phase?: string;
+  pendingObligations?: number;
+  channel?: string;
+  class?: "Presence" | "EditDelta";
+  authorUserHex?: string;
+  authorDeviceHex?: string;
+  topic?: string;
+  publishedAtMs?: number;
+}
 export type BindingScope = "Global" | "Space";
 export type BindingMatchKind = "Contract" | "Extension" | "MimeExact" | "MimeFamily";
 
@@ -313,21 +390,6 @@ export interface SaveAsStreamSession {
   chunkBytesHint: number;
 }
 
-export interface CrdtDocState {
-  text: string;
-  map: unknown;
-  list: unknown;
-  frontiers: string[];
-  tips: string[];
-  opCount: number;
-}
-
-export interface CrdtSnapshotExportResult {
-  destPath: string;
-  byteLen: number;
-  state: CrdtDocState;
-}
-
 export interface ShellExecResult {
   stdout: string;
   stderr: string;
@@ -391,51 +453,6 @@ export interface InviteCreateResult {
   restricted?: boolean;
 }
 
-export type ConversationKind = "SpaceChannel" | "Dm" | "PrivateGroup";
-export type ConversationDeliveryStatus = "Pending" | "CustodianStored" | "Delivered";
-export type EffectiveMessageDeliveryStatus = ConversationDeliveryStatus | "Read";
-
-export interface ConversationReceiptWatermark {
-  userHex: string;
-  upToMessageId: string;
-  upToSentAtMs: number;
-}
-
-export interface ConversationReceiptsResult {
-  delivered: ConversationReceiptWatermark[];
-  read: ConversationReceiptWatermark[];
-}
-
-export interface ConversationMarkReadResult {
-  conversationId: string;
-  upToMessageId: string;
-  upToSentAtMs: number;
-  deliveredDirect: number;
-  storedCustodians: number;
-  broadcast: boolean;
-}
-
-export interface RealtimeEventPayload {
-  kind: "delta" | "presence";
-  path: string;
-  domainHex: string;
-  resourceHex: string;
-  senderUserHex: string;
-  senderDeviceHex: string;
-  cursor?: number;
-  selectionEnd?: number;
-  status?: string;
-}
-
-export interface EventBusEventPayload {
-  topic: string;
-  senderAppId: string;
-  senderPid: number;
-  spaceHex: string;
-  publishedAtMs: number;
-  payload: unknown;
-}
-
 export interface UnitTriggerMatchInfo {
   appId: string;
   sourceSpaceHex?: string | null;
@@ -443,94 +460,6 @@ export interface UnitTriggerMatchInfo {
   unitKind: UnitKind;
   activation: UnitActivation;
   trigger: Record<string, unknown>;
-}
-
-export interface ConversationSummary {
-  conversationId: string;
-  kind: ConversationKind;
-  domainHex: string;
-  parentSpaceHex: string;
-  title: string;
-  participantUserHexes: string[];
-  createdAtMs: number;
-  parentAccessBlocked: boolean;
-  removedParticipantHexes: string[];
-  inviteDeliveryStatus?: ConversationDeliveryStatus;
-}
-
-export interface ConversationAttachmentRef {
-  name: string;
-  resourceHex: string;
-  size: number;
-}
-
-export interface ConversationAttachmentInput {
-  resourceHex: string;
-  name?: string | null;
-}
-
-export interface ConversationAttachmentUploadBeginParams {
-  conversationId: string;
-  name?: string | null;
-  totalSize?: number | null;
-}
-
-export interface ConversationAttachmentUploadSession {
-  uploadId: string;
-  maxChunkBytes: number;
-  chunkBytesHint: number;
-}
-
-export interface ConversationAttachmentUploadChunkParams {
-  uploadId: string;
-  offset: number;
-  bytes: Uint8Array;
-}
-
-export interface ConversationAttachmentUploadChunkAck {
-  uploadId: string;
-  receivedBytes: number;
-}
-
-export interface ConversationAttachmentRangeParams {
-  conversationId: string;
-  resourceHex: string;
-  offset: number;
-  len: number;
-}
-
-export interface ConversationAttachmentRangeChunk {
-  offset: number;
-  totalSize: number;
-  eof: boolean;
-  data: Uint8Array;
-}
-
-export interface ListConversationMessagesParams {
-  conversationId: string;
-  limit?: number;
-}
-
-export interface ConversationMessage {
-  messageId: string;
-  resourceHex: string;
-  authorUserHex: string;
-  authorDeviceHex: string;
-  body: string;
-  sentAtMs: number;
-  attachments: ConversationAttachmentRef[];
-  deliveryStatus: ConversationDeliveryStatus;
-}
-
-export interface CreatePrivateConversationResult {
-  conversation: ConversationSummary;
-  inviteFilePath: string;
-  inviteDeliveryStatus?: ConversationDeliveryStatus;
-}
-
-export interface SendConversationMessageResult {
-  message: ConversationMessage;
-  deduplicated: boolean;
 }
 
 export interface ServiceEvent {
@@ -659,20 +588,21 @@ export interface NoosaltApi {
     rename: (from: string, to: string, opts?: CallOptions) => Promise<void>;
     mounts: (opts?: CallOptions) => Promise<VfsMountInfo[]>;
     history: (path: string, opts?: CallOptions) => Promise<FileVersion[]>;
-  };
-  crdt: {
-    open: (path: string, opts?: CallOptions) => Promise<CrdtDocState>;
-    edit: (path: string, edit: unknown, opts?: CallOptions) => Promise<CrdtDocState>;
-    shallowSnapshot: (
+    createLog: (path: string, opts?: VfsCreateLogOptions) => Promise<void>;
+    appendLog: (
       path: string,
-      destPath: string,
+      content: Uint8Array | string,
       opts?: CallOptions,
-    ) => Promise<CrdtSnapshotExportResult>;
-    cleanSnapshot: (
+    ) => Promise<VfsLogEvent>;
+    mutateLog: (
       path: string,
-      destPath: string,
+      ownerHex: string,
+      nonceHex: string,
+      parentRecordHexes: string[],
+      op: VfsLogMutationOp,
       opts?: CallOptions,
-    ) => Promise<CrdtSnapshotExportResult>;
+    ) => Promise<string>;
+    readLog: (path: string, opts?: VfsReadLogOptions) => Promise<VfsLogReadPage>;
   };
   sys: {
     open: (

@@ -63,6 +63,51 @@ pub struct IrohDriverConfig {
     pub bind_addr: Option<SocketAddr>,
 }
 
+impl IrohDriverConfig {
+    /// Ensures every protocol ALPN in `required` is present in `self.alpns`.
+    pub fn ensure_alpns(&mut self, required: &[&[u8]]) {
+        for alpn in required {
+            if !self.alpns.iter().any(|a| a.0.as_slice() == *alpn) {
+                self.alpns.push(AlpnId::from_bytes(alpn));
+            }
+        }
+    }
+
+    /// Builds a platform-ready config with required ALPNs, optional bind address, and endpoint seed.
+    pub fn for_platform(
+        required_alpns: &[&[u8]],
+        bind_addr: Option<&str>,
+        no_relay: bool,
+        secret_key_bytes: [u8; 32],
+    ) -> Result<Self, HalError> {
+        let mut cfg = Self {
+            secret_key_bytes: Some(secret_key_bytes),
+            ..Self::default()
+        };
+        cfg.ensure_alpns(required_alpns);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            cfg.loopback_only = no_relay;
+            if let Some(raw) = bind_addr {
+                cfg.bind_addr = Some(
+                    raw.parse()
+                        .map_err(|e| HalError::Net(format!("invalid bind_addr: {e}")))?,
+                );
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = bind_addr;
+            if no_relay {
+                return Err(HalError::Net(
+                    "Web runtime requires relay connectivity".into(),
+                ));
+            }
+        }
+        Ok(cfg)
+    }
+}
+
 struct ActiveTopic {
     sender: GossipSender,
     _forwarder: AbortOnDropHandle<()>,
@@ -278,6 +323,34 @@ impl RawNetPort for IrohNetDriver {
 
     fn max_mesh_frame_bytes(&self) -> usize {
         GOSSIP_CONFIG_MAX_MESSAGE_SIZE.saturating_sub(GOSSIP_ENVELOPE_OVERHEAD_BYTES)
+    }
+
+    fn local_addrs(&self) -> Vec<String> {
+        let addr = self.endpoint.addr();
+        let mut out = Vec::new();
+        for ip in addr.ip_addrs() {
+            out.push(ip.to_string());
+        }
+        for relay in addr.relay_urls() {
+            out.push(relay.to_string());
+        }
+        out
+    }
+
+    fn add_peer_addrs(&self, peer: EndpointId, addrs: Vec<String>) {
+        let Ok(pk) = PublicKey::from_bytes(peer.as_bytes()) else {
+            return;
+        };
+        let mut ep_addr = EndpointAddr::new(pk);
+        for raw in addrs {
+            let trimmed = raw.trim();
+            if let Ok(sock) = trimmed.parse::<std::net::SocketAddr>() {
+                ep_addr = ep_addr.with_ip_addr(sock);
+            } else if let Ok(url) = trimmed.parse::<iroh::RelayUrl>() {
+                ep_addr = ep_addr.with_relay_url(url);
+            }
+        }
+        self.memory_lookup.add_endpoint_info(ep_addr);
     }
 
     fn join_topic(

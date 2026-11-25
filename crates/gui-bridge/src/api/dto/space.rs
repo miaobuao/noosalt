@@ -1,4 +1,4 @@
-use client_core::model;
+use space_os::runtime_services::model;
 
 use super::common::MemberRoleDto;
 

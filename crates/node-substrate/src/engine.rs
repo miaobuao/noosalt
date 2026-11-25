@@ -14,12 +14,12 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
-use causal_kernel::{
+use replica_kernel::{
     AcceptOutcome, AccessDomainId, AdmissionOrigin, BlobChunkId, BlobCompressionPolicy, BlobRef,
     CanonicalSet, ChunkDescriptor, ChunkFingerprint, CipherObjectV1, Decoder, DeviceId,
     DeviceIdentity, DomainControlId, DomainControlRecordV1, DomainIndexKey, DomainState, Encoder,
     GcStepOutcome, HandshakeAuth, HandshakeHello, HpkePublicKey, Kernel, KernelError, LeaseId,
-    LocalWorkEntry, ObjectId, ObjectLease, ObjectNonce, PeerCaps, PeerHandshakeInitiator,
+    LocalWorkEntry, ObjectId, ObjectLease, ObjectNonce, PeerHandshakeInitiator,
     PeerHandshakeResponder, PhaseSecret, RecordId, RecordPlaintextV1, RefScope, RetentionPin, Role,
     SchemaVersion, SignedRecordV1, UserControlRecordV1, UserId, VerifiedPeerLink, WireValue,
     derive_content_hash, read_blob_range, seal_chunk,
@@ -37,6 +37,11 @@ const NS_KERNEL_LOG: KvNamespace = KvNamespace::Kernel(1);
 const NS_RETENTION_PIN: KvNamespace = KvNamespace::Kernel(2);
 
 const META_KEY_BOOT_EPOCH: &[u8] = b"boot_epoch";
+const META_KEY_STORE_ID: &[u8] = b"store_id_v1";
+const META_KEY_SEALED_DEVICE: &[u8] = b"sealed_device_v1";
+const AAD_SEALED_DEVICE: &[u8] = b"noosalt/substrate/sealed-device/v1";
+const AAD_SEALED_LOCAL_KV: &[u8] = b"noosalt/substrate/local-kv/v1";
+const FABRIC_BUCKET_LOCAL_KV: u8 = 8;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NodeError {
@@ -184,6 +189,14 @@ pub struct RecordSummaryPage {
     pub snapshot_rev: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UserDeviceSummary {
+    pub device: DeviceId,
+    pub endpoint: Option<replica_kernel::EndpointId>,
+    pub is_management_host: bool,
+    pub is_retired: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AdmittedObjectRecord {
     pub record_id: RecordId,
@@ -201,8 +214,9 @@ struct ActiveBlobSession {
 
 struct NodeKernelState {
     unlocked: bool,
+    store_id: [u8; 32],
     master_key: Option<Zeroizing<[u8; 32]>>,
-    local_device: DeviceIdentity,
+    local_device: Option<DeviceIdentity>,
     boot_epoch: u64,
     next_commit_seq: u64,
     kernel: Kernel,
@@ -315,7 +329,7 @@ impl KernelLogEntryV1 {
                     record,
                 })
             }
-            _ => return Err(KernelError::Decode(causal_kernel::DecodeError::InvalidValue).into()),
+            _ => return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into()),
         };
         dec.finish().map_err(KernelError::from)?;
         Ok(out)
@@ -407,12 +421,54 @@ pub struct LocalNode {
     inner: Mutex<NodeKernelState>,
 }
 
+fn seal_device_identity(
+    master_key: &[u8; 32],
+    nonce: [u8; 24],
+    user_id: UserId,
+    device_seed: &[u8; 32],
+) -> Result<Vec<u8>, NodeError> {
+    let mut pt = Zeroizing::new(Vec::with_capacity(64));
+    pt.extend_from_slice(user_id.as_bytes());
+    pt.extend_from_slice(device_seed);
+    let key = replica_kernel::SymmetricKey::from_bytes(*master_key);
+    let boxed =
+        replica_kernel::aead_encrypt(&key, ObjectNonce::from_bytes(nonce), AAD_SEALED_DEVICE, &pt)
+            .map_err(KernelError::from)?;
+    let mut enc = Encoder::default();
+    enc.array(2);
+    SchemaVersion.encode(&mut enc);
+    boxed.encode(&mut enc);
+    Ok(enc.into_bytes())
+}
+
+fn unseal_device_identity(
+    master_key: &[u8; 32],
+    bytes: &[u8],
+) -> Result<DeviceIdentity, NodeError> {
+    let mut dec = Decoder::new(bytes);
+    dec.array(2).map_err(KernelError::from)?;
+    SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+    let boxed = replica_kernel::AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+    dec.finish().map_err(KernelError::from)?;
+    let key = replica_kernel::SymmetricKey::from_bytes(*master_key);
+    let pt = Zeroizing::new(
+        replica_kernel::aead_decrypt(&key, &boxed, AAD_SEALED_DEVICE).map_err(KernelError::from)?,
+    );
+    if pt.len() != 64 {
+        return Err(KernelError::Decode(replica_kernel::DecodeError::InvalidValue).into());
+    }
+    let mut user_bytes = [0u8; 32];
+    let mut seed_bytes = Zeroizing::new([0u8; 32]);
+    user_bytes.copy_from_slice(&pt[..32]);
+    seed_bytes.copy_from_slice(&pt[32..64]);
+    Ok(DeviceIdentity::from_seed(
+        UserId::from_bytes(user_bytes),
+        *seed_bytes,
+    ))
+}
+
 impl LocalNode {
-    /// Boots a single-node durable engine from `RawStorePort`:
-    /// 1. Increments & persists monotonic `boot_epoch` in `NS_META`;
-    /// 2. Replays `NS_KERNEL_LOG` in exact chronological `commit_seq` order;
-    /// 3. Restores & re-anchors surviving `RetentionPin`s to `(boot_epoch, env.monotonic_ms())`
-    ///    without ever consulting untrusted `wall_clock_ms` (P1-4.2).
+    /// Boots a single-node durable engine with an explicit `DeviceIdentity` (tests & CLI/DST).
     pub async fn boot_from_store(
         local_device: DeviceIdentity,
         net: Arc<dyn RawNetPort>,
@@ -420,15 +476,58 @@ impl LocalNode {
         key_port: Arc<dyn KeyPort>,
         env: Arc<dyn EnvPort>,
     ) -> Result<Arc<Self>, NodeError> {
+        Self::boot_internal(Some(local_device), net, store, key_port, env).await
+    }
+
+    /// Opens a single-node durable engine from `RawStorePort`, automatically unsealing any
+    /// persisted `DeviceIdentity` under `KeyPort` or remaining uninitialized (`Locked`) until
+    /// `initialize_identity` or `adopt_device_identity` is called.
+    pub async fn open_store(
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
+        Self::boot_internal(None, net, store, key_port, env).await
+    }
+
+    async fn boot_internal(
+        explicit_device: Option<DeviceIdentity>,
+        net: Arc<dyn RawNetPort>,
+        store: Arc<dyn RawStorePort>,
+        key_port: Arc<dyn KeyPort>,
+        env: Arc<dyn EnvPort>,
+    ) -> Result<Arc<Self>, NodeError> {
         let master_key = key_port.load_or_create_master_key().await?;
 
-        // 1. Advance monotonic boot_epoch
+        let local_device = match explicit_device {
+            Some(dev) => Some(dev),
+            None => match store.get(NS_META, META_KEY_SEALED_DEVICE).await? {
+                Some(bytes) => Some(unseal_device_identity(&master_key, &bytes)?),
+                None => None,
+            },
+        };
+        let unlocked = local_device.is_some();
+
+        // 1. Advance monotonic boot_epoch & ensure durable store_id
         let prev_boot = match store.get(NS_META, META_KEY_BOOT_EPOCH).await? {
             Some(bytes) => decode_u64_meta(&bytes)?,
             None => 0,
         };
         let boot_epoch = prev_boot.saturating_add(1);
         let boot_mono = env.monotonic_ms();
+        let (store_id, store_id_is_new) = match store.get(NS_META, META_KEY_STORE_ID).await? {
+            Some(bytes) if bytes.len() == 32 => {
+                let mut arr = [0u8; 32];
+                arr.copy_from_slice(&bytes);
+                (arr, false)
+            }
+            _ => {
+                let mut arr = [0u8; 32];
+                env.fill_random(&mut arr);
+                (arr, true)
+            }
+        };
 
         // 2. Replay chronological kernel WAL in exact commit_seq order
         let mut kernel = Kernel::default();
@@ -469,6 +568,13 @@ impl LocalNode {
             key: META_KEY_BOOT_EPOCH.to_vec(),
             value: encode_u64_meta(boot_epoch),
         }];
+        if store_id_is_new {
+            boot_ops.push(KvWriteOp::Put {
+                ns: NS_META,
+                key: META_KEY_STORE_ID.to_vec(),
+                value: Bytes::copy_from_slice(&store_id),
+            });
+        }
         for (key, val) in Self::scan_all_ns(&store, NS_RETENTION_PIN).await? {
             let mut pin = decode_retention_pin(&val)?;
             if pin.remaining_ttl_ms > 0 {
@@ -502,7 +608,8 @@ impl LocalNode {
             env,
             write_sweep_gate: AsyncMutex::new(()),
             inner: Mutex::new(NodeKernelState {
-                unlocked: true,
+                unlocked,
+                store_id,
                 master_key: Some(master_key),
                 local_device,
                 boot_epoch,
@@ -563,6 +670,107 @@ impl LocalNode {
         Ok(guard.boot_epoch)
     }
 
+    pub fn store_id_bytes(&self) -> [u8; 32] {
+        self.inner.lock().map(|g| g.store_id).unwrap_or([0u8; 32])
+    }
+
+    /// Reads an AEAD-sealed local KV entry from `KvNamespace::Fabric(8)` using the node master key.
+    pub async fn get_sealed_local_kv(&self, key: &[u8]) -> Result<Option<Vec<u8>>, NodeError> {
+        let master_key = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            guard.master_key.clone().ok_or(NodeError::Locked)?
+        };
+        let Some(raw) = self
+            .store
+            .get(KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV), key)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let mut dec = Decoder::new(&raw);
+        dec.array(2).map_err(KernelError::from)?;
+        SchemaVersion::decode(&mut dec).map_err(KernelError::from)?;
+        let boxed = replica_kernel::AeadBox::decode(&mut dec).map_err(KernelError::from)?;
+        dec.finish().map_err(KernelError::from)?;
+        let mut aad = Vec::with_capacity(AAD_SEALED_LOCAL_KV.len() + key.len());
+        aad.extend_from_slice(AAD_SEALED_LOCAL_KV);
+        aad.extend_from_slice(key);
+        let sym = replica_kernel::SymmetricKey::from_bytes(*master_key);
+        let pt = replica_kernel::aead_decrypt(&sym, &boxed, &aad).map_err(KernelError::from)?;
+        Ok(Some(pt.to_vec()))
+    }
+
+    /// Seals and durably writes a local KV entry under the node master key in `KvNamespace::Fabric(8)`.
+    pub async fn put_sealed_local_kv(&self, key: &[u8], value: &[u8]) -> Result<(), NodeError> {
+        let master_key = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            guard.master_key.clone().ok_or(NodeError::Locked)?
+        };
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let mut aad = Vec::with_capacity(AAD_SEALED_LOCAL_KV.len() + key.len());
+        aad.extend_from_slice(AAD_SEALED_LOCAL_KV);
+        aad.extend_from_slice(key);
+        let sym = replica_kernel::SymmetricKey::from_bytes(*master_key);
+        let boxed = replica_kernel::aead_encrypt(&sym, ObjectNonce::from_bytes(nonce), &aad, value)
+            .map_err(KernelError::from)?;
+        let mut enc = Encoder::default();
+        enc.array(2);
+        SchemaVersion.encode(&mut enc);
+        boxed.encode(&mut enc);
+        self.store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV),
+                key: key.to_vec(),
+                value: Bytes::from(enc.into_bytes()),
+            }])
+            .await?;
+        self.store.flush_durable().await?;
+        Ok(())
+    }
+
+    /// Deletes a local KV entry from `KvNamespace::Fabric(8)`.
+    pub async fn delete_sealed_local_kv(&self, key: &[u8]) -> Result<(), NodeError> {
+        if !self.is_unlocked() {
+            return Err(NodeError::Locked);
+        }
+        self.store
+            .commit_batch(vec![KvWriteOp::Delete {
+                ns: KvNamespace::Fabric(FABRIC_BUCKET_LOCAL_KV),
+                key: key.to_vec(),
+            }])
+            .await?;
+        self.store.flush_durable().await?;
+        Ok(())
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|g| g.unlocked && g.local_device.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn local_user_opt(&self) -> Option<UserId> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.local_device.as_ref().map(|d| d.user_id))
+    }
+
+    pub fn local_device_opt(&self) -> Option<DeviceId> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.local_device.as_ref().map(|d| d.device_id))
+    }
+
     pub fn local_device(&self) -> Result<DeviceIdentity, NodeError> {
         let guard = self
             .inner
@@ -571,32 +779,346 @@ impl LocalNode {
         if !guard.unlocked {
             return Err(NodeError::Locked);
         }
-        Ok(guard.local_device.clone())
+        guard.local_device.clone().ok_or(NodeError::Locked)
     }
 
-    pub async fn lock(&self) -> Result<(), NodeError> {
+    /// Initializes a brand-new user identity and first device on an uninitialized store,
+    /// sealing the device seed under `KeyPort` and committing genesis `UserControlRecordV1`s.
+    pub async fn initialize_identity(
+        &self,
+        user: &replica_kernel::UserIdentity,
+        device_seed: [u8; 32],
+    ) -> Result<DeviceIdentity, NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
-        {
-            let mut guard = self
+        let master_key = {
+            let guard = self
                 .inner
                 .lock()
                 .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
-            guard.unlocked = false;
-            guard.master_key = None;
-            guard.blob_sessions.clear();
+            if guard.local_device.is_some() {
+                return Err(NodeError::Kernel(KernelError::InvalidControlChain));
+            }
+            guard.master_key.clone()
+        };
+        let master_key = match master_key {
+            Some(k) => k,
+            None => self.key_port.load_or_create_master_key().await?,
+        };
+        let device = DeviceIdentity::from_seed(user.user_id, device_seed);
+        let endpoint = self.net.local_endpoint_id();
+
+        let (mut staged, mut seq) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            (guard.kernel.clone(), guard.next_commit_seq)
+        };
+        let r0 = UserControlRecordV1::sign(
+            user,
+            0,
+            replica_kernel::UserControlOp::AuthorizeDevice {
+                device: device.device_id,
+                hpke_pubkey: device.hpke_public_key(),
+            },
+        );
+        let r1 = UserControlRecordV1::sign(
+            user,
+            1,
+            replica_kernel::UserControlOp::SetDeviceEndpoint {
+                device: device.device_id,
+                endpoint,
+            },
+        );
+        let r2 = UserControlRecordV1::sign(
+            user,
+            2,
+            replica_kernel::UserControlOp::SetManagementHost {
+                device: device.device_id,
+            },
+        );
+        staged.apply_user_control(r0.clone())?;
+        staged.apply_user_control(r1.clone())?;
+        staged.apply_user_control(r2.clone())?;
+
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed = seal_device_identity(&master_key, nonce, user.user_id, &device_seed)?;
+        let mut ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_SEALED_DEVICE.to_vec(),
+            value: Bytes::from(sealed),
+        }];
+        for rec in [r0, r1, r2] {
+            ops.push(KvWriteOp::Put {
+                ns: NS_KERNEL_LOG,
+                key: seq.to_be_bytes().to_vec(),
+                value: Bytes::from(KernelLogEntryV1::UserControl(rec).encode_bytes()),
+            });
+            seq = seq.saturating_add(1);
         }
-        self.key_port.wipe_master_key().await?;
+        self.store.commit_batch(ops).await?;
+        self.store.flush_durable().await?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.master_key = Some(master_key);
+        guard.local_device = Some(device.clone());
+        guard.unlocked = true;
+        guard.kernel = staged;
+        guard.next_commit_seq = seq;
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(device)
+    }
+
+    /// Persists an enrolled/recovered `DeviceIdentity` and commits its user control chain
+    /// (and optional bootstrapped domains/phase secrets) atomically to storage.
+    pub async fn adopt_device_identity(
+        &self,
+        user_id: UserId,
+        device_seed: [u8; 32],
+        user_controls: Vec<UserControlRecordV1>,
+        domains: Vec<replica_kernel::DomainBootstrapBundle>,
+    ) -> Result<DeviceIdentity, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let master_key = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            guard.master_key.clone()
+        };
+        let master_key = match master_key {
+            Some(k) => k,
+            None => self.key_port.load_or_create_master_key().await?,
+        };
+        let device = DeviceIdentity::from_seed(user_id, device_seed);
+
+        let (mut staged, mut seq) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            (guard.kernel.clone(), guard.next_commit_seq)
+        };
+
+        let mut nonce = [0u8; 24];
+        self.env.fill_random(&mut nonce);
+        let sealed = seal_device_identity(&master_key, nonce, user_id, &device_seed)?;
+        let mut ops = vec![KvWriteOp::Put {
+            ns: NS_META,
+            key: META_KEY_SEALED_DEVICE.to_vec(),
+            value: Bytes::from(sealed),
+        }];
+
+        for uc in user_controls {
+            staged.apply_user_control(uc.clone())?;
+            ops.push(KvWriteOp::Put {
+                ns: NS_KERNEL_LOG,
+                key: seq.to_be_bytes().to_vec(),
+                value: Bytes::from(KernelLogEntryV1::UserControl(uc).encode_bytes()),
+            });
+            seq = seq.saturating_add(1);
+        }
+        for (ctrls, secrets) in domains {
+            let mut dom_id = None;
+            for dc in ctrls {
+                dom_id = Some(dc.domain);
+                let _ = staged.apply_domain_control(dc.clone())?;
+                ops.push(KvWriteOp::Put {
+                    ns: NS_KERNEL_LOG,
+                    key: seq.to_be_bytes().to_vec(),
+                    value: Bytes::from(KernelLogEntryV1::DomainControl(dc).encode_bytes()),
+                });
+                seq = seq.saturating_add(1);
+            }
+            if let Some(domain) = dom_id {
+                for (phase, raw) in secrets {
+                    let secret = PhaseSecret::from_bytes(raw);
+                    staged.register_phase_secret(domain, phase, secret.clone())?;
+                    ops.push(KvWriteOp::Put {
+                        ns: NS_KERNEL_LOG,
+                        key: seq.to_be_bytes().to_vec(),
+                        value: Bytes::from(
+                            KernelLogEntryV1::PhaseSecret {
+                                domain,
+                                phase,
+                                secret,
+                            }
+                            .encode_bytes(),
+                        ),
+                    });
+                    seq = seq.saturating_add(1);
+                }
+            }
+        }
+
+        self.store.commit_batch(ops).await?;
+        self.store.flush_durable().await?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.master_key = Some(master_key);
+        guard.local_device = Some(device.clone());
+        guard.unlocked = true;
+        guard.kernel = staged;
+        guard.next_commit_seq = seq;
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(device)
+    }
+
+    /// Signs and commits a `UserControlOp` by the local device (for management handover,
+    /// pairing approval, endpoint update, or device retirement).
+    pub async fn apply_local_user_control(
+        &self,
+        op: replica_kernel::UserControlOp,
+    ) -> Result<UserControlRecordV1, NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let (device, mut staged, commit_seq, next_user_seq) = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+            if !guard.unlocked {
+                return Err(NodeError::Locked);
+            }
+            let dev = guard.local_device.clone().ok_or(NodeError::Locked)?;
+            let next_u_seq = guard
+                .kernel
+                .users
+                .get(&dev.user_id)
+                .map_or(0, |st| st.records.len() as u64);
+            (dev, guard.kernel.clone(), guard.next_commit_seq, next_u_seq)
+        };
+        let record = UserControlRecordV1::sign_by_device(&device, next_user_seq, op);
+        staged.apply_user_control(record.clone())?;
+
+        let value = Bytes::from(KernelLogEntryV1::UserControl(record.clone()).encode_bytes());
+        self.store
+            .commit_batch(vec![KvWriteOp::Put {
+                ns: NS_KERNEL_LOG,
+                key: commit_seq.to_be_bytes().to_vec(),
+                value,
+            }])
+            .await?;
+        self.store.flush_durable().await?;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.kernel = staged;
+        guard.next_commit_seq = commit_seq.saturating_add(1);
+        guard.snapshot_rev = guard.snapshot_rev.saturating_add(1);
+        Ok(record)
+    }
+
+    pub fn user_devices(&self, user: UserId) -> Result<Vec<UserDeviceSummary>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        let Some(st) = guard.kernel.users.get(&user) else {
+            return Ok(Vec::new());
+        };
+        Ok(st
+            .active_devices
+            .iter()
+            .map(|(&device, &active)| UserDeviceSummary {
+                device,
+                endpoint: st.device_endpoints.get(&device).copied(),
+                is_management_host: st.management_host == Some(device),
+                is_retired: !active,
+            })
+            .collect())
+    }
+
+    pub fn user_control_records(
+        &self,
+        user: UserId,
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        Ok(guard
+            .kernel
+            .users
+            .get(&user)
+            .map(|st| st.records.clone())
+            .unwrap_or_default())
+    }
+
+    pub fn domain_all_phase_secrets(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<(DomainControlId, [u8; 32])>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
+        Ok(guard
+            .kernel
+            .phase_secrets
+            .iter()
+            .filter_map(|((d, cid), sec)| (*d == domain).then_some((*cid, *sec.expose_secret())))
+            .collect())
+    }
+
+    /// Locks the node in-memory by zeroizing and dropping the master key, device signing key,
+    /// active blob sessions, and domain phase secrets from RAM while keeping the persisted OS
+    /// Keychain / Keystore entry intact so `unlock()` can restore the session.
+    pub async fn lock(&self) -> Result<(), NodeError> {
+        let _gate = self.write_sweep_gate.lock().await;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        guard.unlocked = false;
+        guard.master_key = None;
+        guard.local_device = None;
+        guard.blob_sessions.clear();
+        guard.kernel.phase_secrets.clear();
         Ok(())
     }
 
     pub async fn unlock(&self) -> Result<(), NodeError> {
         let _gate = self.write_sweep_gate.lock().await;
         let key = self.key_port.load_or_create_master_key().await?;
+        let sealed = self
+            .store
+            .get(NS_META, META_KEY_SEALED_DEVICE)
+            .await?
+            .ok_or(NodeError::Locked)?;
+        let device = unseal_device_identity(&key, &sealed)?;
+        let log_entries = Self::scan_all_ns(&self.store, NS_KERNEL_LOG).await?;
+        let mut restored_secrets = Vec::new();
+        for (_, val) in log_entries {
+            if let KernelLogEntryV1::PhaseSecret {
+                domain,
+                phase,
+                secret,
+            } = KernelLogEntryV1::decode_bytes(&val)?
+            {
+                restored_secrets.push((domain, phase, secret));
+            }
+        }
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        for (domain, phase, secret) in restored_secrets {
+            guard.kernel.register_phase_secret(domain, phase, secret)?;
+        }
         guard.master_key = Some(key);
+        guard.local_device = Some(device);
         guard.unlocked = true;
         Ok(())
     }
@@ -622,17 +1144,17 @@ impl LocalNode {
 
     pub fn start_handshake(
         &self,
-        caps: PeerCaps,
+        peer_meta: Vec<u8>,
     ) -> Result<(PeerHandshakeInitiator, HandshakeHello), NodeError> {
         let dev = self.local_device()?;
         let mut nonce = [0u8; 32];
         self.env.fill_random(&mut nonce);
-        Ok(PeerHandshakeInitiator::start(&dev, nonce, caps))
+        Ok(PeerHandshakeInitiator::start(&dev, nonce, peer_meta))
     }
 
     pub fn respond_handshake(
         &self,
-        caps: PeerCaps,
+        peer_meta: Vec<u8>,
         client_hello: HandshakeHello,
     ) -> Result<(PeerHandshakeResponder, HandshakeAuth), NodeError> {
         let dev = self.local_device()?;
@@ -641,7 +1163,7 @@ impl LocalNode {
         Ok(PeerHandshakeResponder::respond(
             &dev,
             nonce,
-            caps,
+            peer_meta,
             client_hello,
         ))
     }
@@ -650,7 +1172,7 @@ impl LocalNode {
         &self,
         initiator: PeerHandshakeInitiator,
         server_auth: &HandshakeAuth,
-    ) -> Result<(VerifiedPeerLink, causal_kernel::Ed25519Signature), NodeError> {
+    ) -> Result<(VerifiedPeerLink, replica_kernel::Ed25519Signature), NodeError> {
         let guard = self
             .inner
             .lock()
@@ -658,17 +1180,16 @@ impl LocalNode {
         if !guard.unlocked {
             return Err(NodeError::Locked);
         }
-        Ok(initiator.verify_server_and_finish(
-            &guard.local_device,
-            server_auth,
-            &guard.kernel.users,
-        )?)
+        let Some(ref local_device) = guard.local_device else {
+            return Err(NodeError::Locked);
+        };
+        Ok(initiator.verify_server_and_finish(local_device, server_auth, &guard.kernel.users)?)
     }
 
     pub fn finish_responder_handshake(
         &self,
         responder: PeerHandshakeResponder,
-        client_sig: &causal_kernel::Ed25519Signature,
+        client_sig: &replica_kernel::Ed25519Signature,
     ) -> Result<VerifiedPeerLink, NodeError> {
         let guard = self
             .inner
@@ -1264,7 +1785,7 @@ impl LocalNode {
     }
 
     /// Returns whether `device` is currently authorized and active (non-retired) in `UserControl`.
-    pub fn is_device_active(&self, device: causal_kernel::DeviceRef) -> Result<bool, NodeError> {
+    pub fn is_device_active(&self, device: replica_kernel::DeviceRef) -> Result<bool, NodeError> {
         let guard = self
             .inner
             .lock()
@@ -1411,7 +1932,7 @@ impl LocalNode {
                 .ok_or(NodeError::SessionNotFound)?
         };
         let index = self.domain_index_key(active.domain)?;
-        let splits = causal_kernel::split_fastcdc(&active.buffer);
+        let splits = replica_kernel::split_fastcdc(&active.buffer);
 
         let mut chunks = Vec::new();
         let mut new_writes: Vec<(ChunkDescriptor, Bytes)> = Vec::new();
@@ -1518,6 +2039,9 @@ impl LocalNode {
         offset: u64,
         len: u64,
     ) -> Result<Vec<u8>, NodeError> {
+        if !self.is_unlocked() {
+            return Err(NodeError::Locked);
+        }
         let index = self.domain_index_key(blob.domain)?;
         let mut fetched = BTreeMap::new();
         for chunk in &blob.chunks {
@@ -1540,7 +2064,7 @@ impl LocalNode {
         let _gate = self.write_sweep_gate.lock().await;
         let obj = CipherObjectV1::from_canonical_bytes(&bytes).map_err(KernelError::from)?;
         if obj.id() != id {
-            return Err(KernelError::Core(causal_kernel::CoreError::AeadDecryptFailed).into());
+            return Err(KernelError::Core(replica_kernel::CoreError::AeadDecryptFailed).into());
         }
         let added_physical = bytes.len() as u64;
         {
@@ -1609,6 +2133,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         Ok(guard.kernel.phase_secrets.get(&(domain, phase)).cloned())
     }
 
@@ -1684,6 +2211,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         let mut recs = Vec::new();
         for ((d, _), obj) in &guard.kernel.objects {
             if *d == domain {
@@ -1697,6 +2227,64 @@ impl LocalNode {
         Ok(recs.into_iter().map(|(_, _, r)| r).collect())
     }
 
+    /// Returns `true` iff `chunk` is referenced by at least one live admitted record
+    /// scoped to `domain`, preventing cross-domain chunk-existence oracles.
+    pub fn domain_owns_blob_chunk(
+        &self,
+        domain: AccessDomainId,
+        chunk: BlobChunkId,
+    ) -> Result<bool, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
+        for ((d, _), obj) in &guard.kernel.objects {
+            if *d == domain && obj.live_blob_chunks().contains(&chunk) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Returns `UserControlRecordV1` chains strictly scoped to members of `domain` (plus the
+    /// local user) so cross-Space social-graph / endpoint metadata is never leaked in Sync.
+    pub fn domain_member_user_controls(
+        &self,
+        domain: AccessDomainId,
+    ) -> Result<Vec<UserControlRecordV1>, NodeError> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
+        let mut users = BTreeSet::new();
+        if let Some(dev) = &guard.local_device {
+            users.insert(dev.user_id);
+        }
+        if let Some(dom) = guard.kernel.domains.get(&domain) {
+            users.insert(dom.genesis.founder);
+            users.insert(dom.current_owner);
+            for &u in dom.members.keys() {
+                users.insert(u);
+            }
+            for rec in &dom.control_records {
+                users.insert(rec.author.user);
+            }
+        }
+        let mut out = Vec::new();
+        for u in users {
+            if let Some(st) = guard.kernel.users.get(&u) {
+                out.extend(st.records.iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+
     pub fn domain_live_blob_chunks(
         &self,
         domain: AccessDomainId,
@@ -1706,6 +2294,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         let mut out = BTreeSet::new();
         for ((d, obj_id), obj) in &guard.kernel.objects {
             if *d != domain {
@@ -1729,6 +2320,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         let mut ids = BTreeSet::new();
         for ((d, _), obj) in &guard.kernel.objects {
             if *d == domain {
@@ -1749,6 +2343,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         for ((d, _), obj) in &guard.kernel.objects {
             if *d == domain
                 && let Some((signed, pt, scope)) = obj.admitted_records.get(&record_id)
@@ -1769,6 +2366,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         let Some(obj) = guard.kernel.objects.get(&(domain, object)) else {
             return Ok(Vec::new());
         };
@@ -1796,6 +2396,9 @@ impl LocalNode {
             .inner
             .lock()
             .map_err(|_| NodeError::Hal(HalError::Store("node lock poisoned".into())))?;
+        if !guard.unlocked {
+            return Err(NodeError::Locked);
+        }
         let limit = usize::from(query.limit.clamp(1, 256));
         let Some(obj) = guard.kernel.objects.get(&(query.domain, query.object)) else {
             return Ok(RecordSummaryPage {

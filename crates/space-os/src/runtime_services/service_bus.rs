@@ -1,0 +1,1396 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use peer_fabric::{
+    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlOp, DomainGenesisSpec,
+    DomainInfoSnapshot, DomainVisibility, EphemeralClass, EphemeralMessage,
+    EphemeralPublishRequest, FabricEvent, FabricFacade, MAX_MERGEABLE_PARENTS, ObjectFlags,
+    ObjectGenesisV1, RecordPayloadV1, Role, SpaceId, TypeId, UserId, WireValue, WritePolicy,
+};
+use serde_json::{Map, Value};
+use space_vfs::VfsPath;
+use tokio::sync::broadcast;
+
+use super::accounts::now_epoch_ms;
+use super::error::{ClientError, ClientErrorCode};
+use super::host::{get_node_service_bus, get_node_streaming, get_node_vfs, run_on_runtime};
+use super::manifest::{
+    CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, SRV_DOMAINS, SRV_PUBSUB, topic_pattern_matches,
+    validate_event_topic,
+};
+use super::model::{ServiceCallResponse, ServiceConnectionInfo, ServiceEvent};
+use super::process::{AppProcess, EphemeralObjectBinding, ProcessManager};
+use super::streaming::StreamingSessionRegistry;
+use crate::projectors::{DirOpV1, TYPE_CORE_DIR};
+
+const MAX_CONNECTIONS_PER_PID: usize = 64;
+const MAX_SUBS_PER_CONN: usize = 64;
+const LOCAL_EVENT_CHANNEL_CAPACITY: usize = 512;
+
+#[derive(Clone, Debug)]
+pub(crate) struct ServiceConnectionRecord {
+    pub connection_id: String,
+    pub pid: u64,
+    pub space: SpaceId,
+    pub app_id: String,
+    pub service_id: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct WatchSubscription {
+    include_parent: bool,
+    domains: BTreeSet<AccessDomainId>,
+    topics: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug)]
+struct EphemeralSubscription {
+    domain: AccessDomainId,
+    channel: String,
+    path: Option<String>,
+    binding: Option<EphemeralObjectBinding>,
+}
+
+pub(crate) struct ServiceBusState {
+    next_seq: AtomicU64,
+    connections: Mutex<BTreeMap<String, ServiceConnectionRecord>>,
+    watch_subs: Mutex<BTreeMap<String, WatchSubscription>>,
+    ephemeral_subs: Mutex<BTreeMap<String, Vec<EphemeralSubscription>>>,
+    local_events_tx: broadcast::Sender<ServiceEvent>,
+}
+
+impl ServiceBusState {
+    pub(crate) fn new() -> Self {
+        let (local_events_tx, _) = broadcast::channel(LOCAL_EVENT_CHANNEL_CAPACITY);
+        Self {
+            next_seq: AtomicU64::new(1),
+            connections: Mutex::new(BTreeMap::new()),
+            watch_subs: Mutex::new(BTreeMap::new()),
+            ephemeral_subs: Mutex::new(BTreeMap::new()),
+            local_events_tx,
+        }
+    }
+
+    pub(crate) fn subscribe_local_events(&self) -> broadcast::Receiver<ServiceEvent> {
+        self.local_events_tx.subscribe()
+    }
+
+    pub(crate) fn emit_local_event(&self, event: ServiceEvent) {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "local event delivery is best-effort when no subscriber is listening"
+        )]
+        let _ = self.local_events_tx.send(event);
+    }
+
+    pub(crate) fn insert(
+        &self,
+        fabric: &Arc<dyn FabricFacade>,
+        pid: u64,
+        space: SpaceId,
+        app_id: String,
+        service_id: String,
+    ) -> Result<ServiceConnectionRecord, ClientError> {
+        let mut raw = [0u8; 8];
+        fabric.fill_random(&mut raw);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let connection_id = format!("srv-{seq}-{}", hex::encode(raw));
+        let record = ServiceConnectionRecord {
+            connection_id: connection_id.clone(),
+            pid,
+            space,
+            app_id,
+            service_id,
+        };
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+        let active_for_pid = guard.values().filter(|rec| rec.pid == pid).count();
+        if active_for_pid >= MAX_CONNECTIONS_PER_PID {
+            return Err(ClientError::new(
+                ClientErrorCode::Conflict,
+                "too many open service connections for process",
+            ));
+        }
+        guard.insert(connection_id, record.clone());
+        Ok(record)
+    }
+
+    pub(crate) fn get_for_pid(
+        &self,
+        pid: u64,
+        connection_id: &str,
+    ) -> Result<ServiceConnectionRecord, ClientError> {
+        let guard = self
+            .connections
+            .lock()
+            .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+        let rec = guard.get(connection_id).ok_or_else(|| {
+            ClientError::not_found(format!("unknown service connection '{connection_id}'"))
+        })?;
+        if rec.pid != pid {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "service connection belongs to another process",
+            ));
+        }
+        Ok(rec.clone())
+    }
+
+    pub(crate) fn remove_for_pid(
+        &self,
+        pid: u64,
+        connection_id: &str,
+    ) -> Result<bool, ClientError> {
+        let mut guard = self
+            .connections
+            .lock()
+            .map_err(|_| ClientError::internal("service bus lock poisoned"))?;
+        if let Some(rec) = guard.get(connection_id)
+            && rec.pid != pid
+        {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "service connection belongs to another process",
+            ));
+        }
+        let removed = guard.remove(connection_id).is_some();
+        drop(guard);
+        if removed {
+            self.prune_dead_connection_maps(&[connection_id.to_owned()]);
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn remove_pids(&self, pids: &[u64]) {
+        if pids.is_empty() {
+            return;
+        }
+        let mut removed_conns = Vec::new();
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.retain(|conn_id, rec| {
+                let keep = !pids.contains(&rec.pid);
+                if !keep {
+                    removed_conns.push(conn_id.clone());
+                }
+                keep
+            });
+        }
+        self.prune_dead_connection_maps(&removed_conns);
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut guard) = self.connections.lock() {
+            guard.clear();
+        }
+        if let Ok(mut ws) = self.watch_subs.lock() {
+            ws.clear();
+        }
+        if let Ok(mut es) = self.ephemeral_subs.lock() {
+            es.clear();
+        }
+    }
+
+    fn prune_dead_connection_maps(&self, dead_keys: &[String]) {
+        if dead_keys.is_empty() {
+            return;
+        }
+        if let Ok(mut ws) = self.watch_subs.lock() {
+            for key in dead_keys {
+                ws.remove(key);
+            }
+        }
+        if let Ok(mut es) = self.ephemeral_subs.lock() {
+            for key in dead_keys {
+                es.remove(key);
+            }
+        }
+    }
+
+    pub(crate) fn prune_for_pid(&self, pid: u64, pm: &ProcessManager) {
+        let Ok(proc_ref) = pm.process(pid) else {
+            self.remove_pids(&[pid]);
+            return;
+        };
+        let conn_ids: Vec<String> = {
+            let Ok(guard) = self.connections.lock() else {
+                return;
+            };
+            guard
+                .iter()
+                .filter(|(_, rec)| rec.pid == pid && rec.service_id == SRV_PUBSUB)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if conn_ids.is_empty() {
+            return;
+        }
+        let Ok(mut subs) = self.ephemeral_subs.lock() else {
+            return;
+        };
+        for conn_id in conn_ids {
+            if let Some(list) = subs.get_mut(&conn_id) {
+                list.retain(|sub| match (&sub.path, &sub.binding) {
+                    (Some(raw_path), Some(b)) => {
+                        let Ok(vfs_path) = VfsPath::parse(raw_path) else {
+                            return false;
+                        };
+                        proc_ref
+                            .verify_ephemeral_binding_with_epoch(
+                                &vfs_path,
+                                b.expected_space_path.as_ref(),
+                                b.domain,
+                                b.object,
+                            )
+                            .is_some()
+                    }
+                    _ => {
+                        let is_parent = proc_ref
+                            .space
+                            .is_some_and(|s| s.default_domain() == sub.domain);
+                        is_parent || proc_ref.has_domain_mount(sub.domain, false)
+                    }
+                });
+            }
+        }
+    }
+
+    pub(crate) fn prune_unmounted_domain_for_pid(
+        &self,
+        pid: u64,
+        domain: AccessDomainId,
+        pm: &ProcessManager,
+    ) {
+        self.prune_for_pid(pid, pm);
+        let Ok(proc_ref) = pm.process(pid) else {
+            return;
+        };
+        if proc_ref.has_domain_mount(domain, false) {
+            return;
+        }
+        let conn_ids: Vec<String> = {
+            let Ok(guard) = self.connections.lock() else {
+                return;
+            };
+            guard
+                .iter()
+                .filter(|(_, rec)| rec.pid == pid && rec.service_id == SRV_PUBSUB)
+                .map(|(id, _)| id.clone())
+                .collect()
+        };
+        if let Ok(mut ws) = self.watch_subs.lock() {
+            for conn_id in &conn_ids {
+                if let Some(sub) = ws.get_mut(conn_id) {
+                    sub.domains.remove(&domain);
+                }
+            }
+        }
+        if let Ok(mut es) = self.ephemeral_subs.lock() {
+            for conn_id in &conn_ids {
+                if let Some(list) = es.get_mut(conn_id) {
+                    list.retain(|sub| sub.domain != domain);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn dispatch_fabric_event(
+        &self,
+        event: &FabricEvent,
+        pm: &ProcessManager,
+    ) -> Vec<ServiceEvent> {
+        let mut out = Vec::new();
+        let active_conns: Vec<ServiceConnectionRecord> = {
+            let Ok(mut guard) = self.connections.lock() else {
+                return out;
+            };
+            let mut dead = Vec::new();
+            let mut live = Vec::new();
+            for (k, rec) in guard.iter() {
+                if pm.process(rec.pid).is_err() {
+                    dead.push(k.clone());
+                } else if rec.service_id == SRV_PUBSUB {
+                    live.push(rec.clone());
+                }
+            }
+            for k in &dead {
+                guard.remove(k);
+            }
+            drop(guard);
+            self.prune_dead_connection_maps(&dead);
+            live
+        };
+
+        match event {
+            FabricEvent::EphemeralReceived(msg) => {
+                let Ok(es) = self.ephemeral_subs.lock() else {
+                    return out;
+                };
+                for conn in &active_conns {
+                    let Ok(proc_ref) = pm.process(conn.pid) else {
+                        continue;
+                    };
+                    if pm.ensure_pubsub_ephemeral(conn.pid).is_err()
+                        && pm.ensure_pubsub_watch(conn.pid).is_err()
+                    {
+                        continue;
+                    }
+                    let current_epoch = proc_ref.namespace.mount_revocation_epoch();
+                    let Some(list) = es.get(&conn.connection_id) else {
+                        continue;
+                    };
+                    for sub in list {
+                        if sub.domain != msg.domain || sub.channel != msg.channel {
+                            continue;
+                        }
+                        if let Some(ref b) = sub.binding {
+                            if msg.object != Some(b.object)
+                                || b.mount_revocation_epoch != current_epoch
+                            {
+                                continue;
+                            }
+                        } else if sub.domain != conn.space.default_domain()
+                            && !proc_ref.has_domain_mount(sub.domain, false)
+                        {
+                            continue;
+                        }
+                        let event_json = format_ephemeral_event_json(msg, sub.path.as_deref());
+                        out.push(ServiceEvent {
+                            pid: conn.pid,
+                            connection_id: conn.connection_id.clone(),
+                            service_id: SRV_PUBSUB.to_owned(),
+                            event_json,
+                            binary_payload: Some(msg.payload.clone()),
+                        });
+                    }
+                }
+            }
+            FabricEvent::RecordAccepted {
+                domain,
+                object,
+                record_id,
+            } => {
+                let Ok(ws) = self.watch_subs.lock() else {
+                    return out;
+                };
+                let ts = now_epoch_ms();
+                for conn in &active_conns {
+                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                        continue;
+                    }
+                    let Some(sub) = ws.get(&conn.connection_id) else {
+                        continue;
+                    };
+                    let matches_domain = (sub.include_parent
+                        && conn.space.default_domain() == *domain)
+                        || sub.domains.contains(domain);
+                    if !matches_domain {
+                        continue;
+                    }
+                    let event_json = serde_json::json!({
+                        "kind": "recordAccepted",
+                        "domainHex": hex::encode(domain.as_bytes()),
+                        "objectHex": hex::encode(object.as_bytes()),
+                        "recordHex": hex::encode(record_id.as_bytes()),
+                        "publishedAtMs": ts,
+                    })
+                    .to_string();
+                    out.push(ServiceEvent {
+                        pid: conn.pid,
+                        connection_id: conn.connection_id.clone(),
+                        service_id: SRV_PUBSUB.to_owned(),
+                        event_json,
+                        binary_payload: None,
+                    });
+                }
+            }
+            FabricEvent::DomainControlUpdated { domain, head } => {
+                let Ok(ws) = self.watch_subs.lock() else {
+                    return out;
+                };
+                let ts = now_epoch_ms();
+                for conn in &active_conns {
+                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                        continue;
+                    }
+                    let Some(sub) = ws.get(&conn.connection_id) else {
+                        continue;
+                    };
+                    let matches_domain = (sub.include_parent
+                        && conn.space.default_domain() == *domain)
+                        || sub.domains.contains(domain);
+                    if !matches_domain {
+                        continue;
+                    }
+                    let event_json = serde_json::json!({
+                        "kind": "domainUpdated",
+                        "domainHex": hex::encode(domain.as_bytes()),
+                        "controlHex": hex::encode(head.as_bytes()),
+                        "publishedAtMs": ts,
+                    })
+                    .to_string();
+                    out.push(ServiceEvent {
+                        pid: conn.pid,
+                        connection_id: conn.connection_id.clone(),
+                        service_id: SRV_PUBSUB.to_owned(),
+                        event_json,
+                        binary_payload: None,
+                    });
+                }
+            }
+            FabricEvent::DropUserPayloadReceived { parent_domain, .. } => {
+                let Ok(ws) = self.watch_subs.lock() else {
+                    return out;
+                };
+                let ts = now_epoch_ms();
+                for conn in &active_conns {
+                    if pm.ensure_pubsub_watch(conn.pid).is_err() {
+                        continue;
+                    }
+                    let Some(sub) = ws.get(&conn.connection_id) else {
+                        continue;
+                    };
+                    if sub.include_parent && conn.space.default_domain() == *parent_domain {
+                        let event_json = serde_json::json!({
+                            "kind": "domainsChanged",
+                            "parentDomainHex": hex::encode(parent_domain.as_bytes()),
+                            "publishedAtMs": ts,
+                        })
+                        .to_string();
+                        out.push(ServiceEvent {
+                            pid: conn.pid,
+                            connection_id: conn.connection_id.clone(),
+                            service_id: SRV_PUBSUB.to_owned(),
+                            event_json,
+                            binary_payload: None,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn matching_topic_targets(
+        &self,
+        space: SpaceId,
+        topic: &str,
+        exclude_conn_id: Option<&str>,
+        pm: &ProcessManager,
+    ) -> Vec<ServiceConnectionRecord> {
+        let Ok(guard) = self.connections.lock() else {
+            return Vec::new();
+        };
+        let Ok(ws) = self.watch_subs.lock() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (conn_id, rec) in guard.iter() {
+            if exclude_conn_id.is_some_and(|ex| ex == conn_id) {
+                continue;
+            }
+            if rec.service_id != SRV_PUBSUB || rec.space != space {
+                continue;
+            }
+            if pm.ensure_pubsub_watch(rec.pid).is_err() {
+                continue;
+            }
+            if let Some(sub) = ws.get(conn_id)
+                && sub.topics.iter().any(|p| topic_pattern_matches(p, topic))
+            {
+                out.push(rec.clone());
+            }
+        }
+        out
+    }
+}
+
+fn format_ephemeral_event_json(msg: &EphemeralMessage, path: Option<&str>) -> String {
+    let class_str = match msg.class {
+        EphemeralClass::Presence => "Presence",
+        EphemeralClass::EditDelta => "EditDelta",
+    };
+    serde_json::json!({
+        "kind": "ephemeral",
+        "domainHex": hex::encode(msg.domain.as_bytes()),
+        "channel": msg.channel,
+        "class": class_str,
+        "path": path,
+        "objectHex": msg.object.map(|o| hex::encode(o.as_bytes())),
+        "authorUserHex": hex::encode(msg.author.user.as_bytes()),
+        "authorDeviceHex": hex::encode(msg.author.device.as_bytes()),
+        "publishedAtMs": now_epoch_ms(),
+    })
+    .to_string()
+}
+
+fn is_supported_v1_range(raw: Option<&str>) -> bool {
+    let Some(raw) = raw else {
+        return true;
+    };
+    let s = raw.trim();
+    if s.is_empty()
+        || s == "*"
+        || s == "1"
+        || s == "^1"
+        || s == "~1"
+        || s == "@1"
+        || s == "1.x"
+        || s == "1.*"
+        || s.starts_with("1.")
+        || s.starts_with("^1.")
+        || s.starts_with("~1.")
+    {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(">=") {
+        let trimmed = rest.trim();
+        return trimmed == "1"
+            || trimmed.starts_with("1.")
+            || trimmed == "0"
+            || trimmed.starts_with("0.");
+    }
+    false
+}
+
+fn parse_params_object(params_json: &str) -> Result<Map<String, Value>, ClientError> {
+    let trimmed = params_json.trim();
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| ClientError::invalid_input(format!("invalid service params JSON: {e}")))?;
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(ClientError::invalid_input(
+            "service params JSON must be an object",
+        )),
+    }
+}
+
+fn req_str(params: &Map<String, Value>, key: &str) -> Result<String, ClientError> {
+    params
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| ClientError::invalid_input(format!("{key} must be a string")))
+}
+
+fn opt_str(params: &Map<String, Value>, key: &str) -> Result<Option<String>, ClientError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(ClientError::invalid_input(format!(
+            "{key} must be a string"
+        ))),
+    }
+}
+
+fn opt_bool(params: &Map<String, Value>, key: &str) -> Result<Option<bool>, ClientError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| ClientError::invalid_input(format!("{key} must be a boolean"))),
+    }
+}
+
+fn opt_str_vec(params: &Map<String, Value>, key: &str) -> Result<Vec<String>, ClientError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ClientError::invalid_input(format!("{key} entries must be strings"))
+                })?;
+                out.push(s.to_owned());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(ClientError::invalid_input(format!(
+            "{key} must be an array"
+        ))),
+    }
+}
+
+fn parse_hex_32(raw: &str, label: &str) -> Result<[u8; 32], ClientError> {
+    let bytes = hex::decode(raw.trim())
+        .map_err(|_| ClientError::invalid_input(format!("invalid {label} hex")))?;
+    bytes
+        .try_into()
+        .map_err(|_| ClientError::invalid_input(format!("{label} must be 32 bytes (64 hex chars)")))
+}
+
+fn domain_snapshot_to_json(info: &DomainInfoSnapshot, mount_point: Option<&str>) -> Value {
+    let members: Vec<Value> = info
+        .members
+        .iter()
+        .map(|(u, r)| {
+            serde_json::json!({
+                "userHex": hex::encode(u.as_bytes()),
+                "role": match r {
+                    Role::Owner => "owner",
+                    Role::Manager => "manager",
+                    Role::Editor => "editor",
+                    Role::Viewer => "viewer",
+                },
+            })
+        })
+        .collect();
+    let removed_members: Vec<String> = info
+        .removed_members
+        .iter()
+        .map(|u| hex::encode(u.as_bytes()))
+        .collect();
+    serde_json::json!({
+        "domainHex": hex::encode(info.domain.as_bytes()),
+        "parentDomainHex": info.parent_domain.map(|d| hex::encode(d.as_bytes())),
+        "ownerHex": hex::encode(info.owner.as_bytes()),
+        "label": info.label,
+        "appTag": info.app_tag,
+        "mountPoint": mount_point,
+        "memberCount": info.member_count,
+        "members": members,
+        "frozen": info.frozen,
+        "parentAccessBlocked": info.parent_access_blocked,
+        "removedMembers": removed_members,
+        "cryptoReady": info.crypto_ready,
+    })
+}
+
+fn ok_json(val: Value) -> ServiceCallResponse {
+    ServiceCallResponse {
+        result_json: val.to_string(),
+        binary_payload: None,
+        binary_key: None,
+    }
+}
+
+pub async fn srv_connect(
+    node_id: u64,
+    pid: u64,
+    service_id: String,
+    version_range: Option<String>,
+) -> Result<ServiceConnectionInfo, ClientError> {
+    run_on_runtime(async move {
+        if !is_supported_v1_range(version_range.as_deref()) {
+            return Err(ClientError::invalid_input(format!(
+                "unsupported service version range {:?}",
+                version_range
+            )));
+        }
+        let (fabric, pm) = get_node_vfs(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        let proc_ref = match service_id.as_str() {
+            SRV_DOMAINS => pm
+                .ensure_domains_read(pid)
+                .map_err(|e| ClientError::from_vfs("srv.connect domains", &e))?,
+            SRV_PUBSUB => {
+                let p = pm
+                    .process(pid)
+                    .map_err(|e| ClientError::from_vfs("srv.connect pubsub", &e))?;
+                if !(p.has_capability(CAP_PUBSUB_WATCH) || p.has_capability(CAP_PUBSUB_EPHEMERAL)) {
+                    return Err(ClientError::new(
+                        ClientErrorCode::PermissionDenied,
+                        "process lacks com.noosalt.pubsub@1 capability",
+                    ));
+                }
+                p
+            }
+            other => {
+                return Err(ClientError::not_found(format!(
+                    "unknown host service '{other}'"
+                )));
+            }
+        };
+        let space = proc_ref
+            .require_space()
+            .map_err(|e| ClientError::from_vfs("srv.connect space", &e))?;
+        let rec = service_bus.insert(&fabric, pid, space, proc_ref.app_id.clone(), service_id)?;
+        Ok(ServiceConnectionInfo {
+            connection_id: rec.connection_id,
+            service_id: rec.service_id,
+        })
+    })
+    .await
+}
+
+pub async fn srv_disconnect(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+) -> Result<(), ClientError> {
+    run_on_runtime(async move {
+        let service_bus = get_node_service_bus(node_id)?;
+        let _ = service_bus.remove_for_pid(pid, &connection_id)?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn srv_call(
+    node_id: u64,
+    pid: u64,
+    connection_id: String,
+    method: String,
+    params_json: String,
+    binary_payload: Option<Vec<u8>>,
+) -> Result<ServiceCallResponse, ClientError> {
+    run_on_runtime(async move {
+        let (fabric, pm, streaming) = get_node_streaming(node_id)?;
+        let service_bus = get_node_service_bus(node_id)?;
+        let conn = service_bus.get_for_pid(pid, &connection_id)?;
+        let params = parse_params_object(&params_json)?;
+
+        match conn.service_id.as_str() {
+            SRV_DOMAINS => {
+                handle_domains_call(
+                    &fabric,
+                    &pm,
+                    &service_bus,
+                    &streaming,
+                    &conn,
+                    &method,
+                    &params,
+                )
+                .await
+            }
+            SRV_PUBSUB => {
+                handle_pubsub_call(
+                    &fabric,
+                    &pm,
+                    &service_bus,
+                    &conn,
+                    &method,
+                    &params,
+                    binary_payload,
+                )
+                .await
+            }
+            other => Err(ClientError::not_found(format!("unknown service '{other}'"))),
+        }
+    })
+    .await
+}
+
+async fn handle_domains_call(
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &Arc<ProcessManager>,
+    service_bus: &Arc<ServiceBusState>,
+    streaming: &Arc<StreamingSessionRegistry>,
+    conn: &ServiceConnectionRecord,
+    method: &str,
+    params: &Map<String, Value>,
+) -> Result<ServiceCallResponse, ClientError> {
+    let parent_domain = conn.space.default_domain();
+    match method {
+        "listChildren" => {
+            pm.ensure_domains_read(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.listChildren", &e))?;
+            let app_tag = opt_str(params, "appTag")?;
+            let children = fabric
+                .list_children(parent_domain, app_tag)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.listChildren", &e))?;
+            let items: Vec<Value> = children
+                .iter()
+                .map(|c| domain_snapshot_to_json(c, None))
+                .collect();
+            Ok(ok_json(serde_json::json!({ "domains": items })))
+        }
+        "createChild" => {
+            pm.ensure_domains_manage(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.createChild", &e))?;
+            let label = opt_str(params, "label")?;
+            let app_tag = opt_str(params, "appTag")?;
+            let member_hexes = opt_str_vec(params, "memberUserHexes")?;
+            let do_mount = opt_bool(params, "mount")?.unwrap_or(true);
+            let mount_point = opt_str(params, "mountPoint")?;
+
+            let local_user = fabric
+                .local_user()
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild local_user", &e))?;
+            let mut initial_members = vec![(local_user, Role::Owner)];
+            let mut invitees = Vec::new();
+            let mut seen = BTreeSet::new();
+            seen.insert(local_user);
+            for raw_hex in member_hexes {
+                let u = UserId::from_bytes(parse_hex_32(&raw_hex, "memberUserHex")?);
+                if seen.insert(u) {
+                    initial_members.push((u, Role::Editor));
+                    invitees.push(u);
+                }
+            }
+            let mut child_bytes = [0u8; 32];
+            fabric.fill_random(&mut child_bytes);
+            let child_domain = AccessDomainId::from_bytes(child_bytes);
+            fabric
+                .create_domain(DomainGenesisSpec {
+                    domain: child_domain,
+                    visibility: DomainVisibility::PrivateEncrypted,
+                    parent_domain: Some(parent_domain),
+                    initial_members,
+                })
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild create_domain", &e))?;
+
+            let mut nonce = [0u8; 32];
+            fabric.fill_random(&mut nonce);
+            let dir_type = TypeId::new(TYPE_CORE_DIR)
+                .map_err(|e| ClientError::internal(format!("core.dir type: {e}")))?;
+            let init_op = DirOpV1::InitializeSpace {
+                space_name: label.clone().unwrap_or_default(),
+            };
+            let payload = RecordPayloadV1::Inline(init_op.to_canonical_bytes());
+            let spec = ObjectGenesisV1 {
+                type_id: dir_type,
+                write_policy: WritePolicy::SubkeyAuthorOnly {
+                    base: BaseWritePolicy::DomainEditors,
+                },
+                dag_policy: DagPolicy::Mergeable {
+                    max_parents_per_record: MAX_MERGEABLE_PARENTS,
+                },
+                flags: ObjectFlags::NONE,
+                creator_user: local_user,
+                creation_nonce: nonce,
+                initial_content_root: Some(payload.content_root()),
+            };
+            let (root_dir, _) = fabric
+                .create_object(child_domain, spec, Some(payload), CanonicalSet::default())
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild root_dir", &e))?;
+            fabric
+                .apply_domain_control(
+                    child_domain,
+                    DomainControlOp::SetDomainRoot {
+                        root_object: root_dir,
+                    },
+                )
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild set_root", &e))?;
+            if label.is_some() || app_tag.is_some() {
+                fabric
+                    .apply_domain_control(
+                        child_domain,
+                        DomainControlOp::SetDomainMeta { label, app_tag },
+                    )
+                    .await
+                    .map_err(|e| ClientError::from_fabric("domains.createChild set_meta", &e))?;
+            }
+            if !invitees.is_empty() {
+                fabric
+                    .invite_child_members(parent_domain, child_domain, invitees)
+                    .await
+                    .map_err(|e| {
+                        ClientError::from_fabric("domains.createChild invite_child_members", &e)
+                    })?;
+            }
+            let mounted_path = if do_mount {
+                let (mp, _) = pm
+                    .mount_child_domain(conn.pid, child_domain, mount_point.as_deref(), true)
+                    .await
+                    .map_err(|e| ClientError::from_vfs("domains.createChild mount", &e))?;
+                Some(mp)
+            } else {
+                None
+            };
+            let info = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.createChild info", &e))?
+                .ok_or_else(|| ClientError::internal("created child domain missing"))?;
+            Ok(ok_json(domain_snapshot_to_json(
+                &info,
+                mounted_path.as_deref(),
+            )))
+        }
+        "mountChild" => {
+            pm.ensure_domains_read(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
+            let domain_hex = req_str(params, "domainHex")?;
+            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let mount_point = opt_str(params, "mountPoint")?;
+            let writable = opt_bool(params, "writable")?.unwrap_or(true);
+            let (mp, eff_writable) = pm
+                .mount_child_domain(conn.pid, child_domain, mount_point.as_deref(), writable)
+                .await
+                .map_err(|e| ClientError::from_vfs("domains.mountChild", &e))?;
+            Ok(ok_json(serde_json::json!({
+                "domainHex": hex::encode(child_domain.as_bytes()),
+                "mountPoint": mp,
+                "writable": eff_writable,
+            })))
+        }
+        "unmountChild" => {
+            pm.ensure_domains_read(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
+            let mp = match opt_str(params, "mountPoint")? {
+                Some(p) => p,
+                None => {
+                    let domain_hex = req_str(params, "domainHex")?;
+                    let d = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+                    format!("/domains/{}", hex::encode(d.as_bytes()))
+                }
+            };
+            let unmounted_domain = pm
+                .unmount_child_domain(conn.pid, &mp)
+                .map_err(|e| ClientError::from_vfs("domains.unmountChild", &e))?;
+            if let Some(domain) = unmounted_domain {
+                service_bus.prune_unmounted_domain_for_pid(conn.pid, domain, pm);
+                if let Ok(proc_ref) = pm.process(conn.pid) {
+                    let epoch = proc_ref.namespace.mount_revocation_epoch();
+                    streaming
+                        .abort_stale_vfs_writes_for_pid(fabric, conn.pid, epoch)
+                        .await;
+                }
+            }
+            Ok(ok_json(
+                serde_json::json!({ "unmounted": unmounted_domain.is_some() }),
+            ))
+        }
+        "inviteMembers" => {
+            pm.ensure_domains_manage(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.inviteMembers", &e))?;
+            let domain_hex = req_str(params, "domainHex")?;
+            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let info = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.inviteMembers info", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
+            if info.parent_domain != Some(parent_domain) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "domain is not a child of this space",
+                ));
+            }
+            let role = match opt_str(params, "role")?.as_deref() {
+                Some("manager") => Role::Manager,
+                Some("viewer") => Role::Viewer,
+                _ => Role::Editor,
+            };
+            let member_hexes = opt_str_vec(params, "memberUserHexes")?;
+            let mut users = Vec::with_capacity(member_hexes.len());
+            for raw_hex in member_hexes {
+                let u = UserId::from_bytes(parse_hex_32(&raw_hex, "memberUserHex")?);
+                fabric
+                    .apply_domain_control(
+                        child_domain,
+                        DomainControlOp::SetMemberRole { user: u, role },
+                    )
+                    .await
+                    .map_err(|e| ClientError::from_fabric("domains.inviteMembers add", &e))?;
+                users.push(u);
+            }
+            if !users.is_empty() {
+                fabric
+                    .invite_child_members(parent_domain, child_domain, users)
+                    .await
+                    .map_err(|e| ClientError::from_fabric("domains.inviteMembers deliver", &e))?;
+            }
+            let updated = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.inviteMembers reload", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
+            Ok(ok_json(domain_snapshot_to_json(&updated, None)))
+        }
+        "removeMember" => {
+            pm.ensure_domains_manage(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.removeMember", &e))?;
+            let domain_hex = req_str(params, "domainHex")?;
+            let user_hex = req_str(params, "userHex")?;
+            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let user = UserId::from_bytes(parse_hex_32(&user_hex, "userHex")?);
+            let info = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.removeMember info", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
+            if info.parent_domain != Some(parent_domain) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "domain is not a child of this space",
+                ));
+            }
+            fabric
+                .apply_domain_control(
+                    child_domain,
+                    DomainControlOp::RemoveMember {
+                        user,
+                        seal_prev_phase: true,
+                        sealed_records: CanonicalSet::default(),
+                    },
+                )
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.removeMember", &e))?;
+            Ok(ok_json(serde_json::json!({ "removed": true })))
+        }
+        "advanceParentAnchor" => {
+            pm.ensure_domains_manage(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.advanceParentAnchor", &e))?;
+            let domain_hex = req_str(params, "domainHex")?;
+            let child_domain = AccessDomainId::from_bytes(parse_hex_32(&domain_hex, "domainHex")?);
+            let info = fabric
+                .domain_info(child_domain)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.advanceParentAnchor info", &e))?
+                .ok_or_else(|| ClientError::not_found("unknown child domain"))?;
+            if info.parent_domain != Some(parent_domain) {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "domain is not a child of this space",
+                ));
+            }
+            let cid = fabric
+                .apply_domain_control(
+                    child_domain,
+                    DomainControlOp::AdvanceParentAnchor {
+                        seal_prev_phase: true,
+                        sealed_records: CanonicalSet::default(),
+                    },
+                )
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.advanceParentAnchor", &e))?;
+            Ok(ok_json(serde_json::json!({
+                "controlHex": hex::encode(cid.as_bytes()),
+            })))
+        }
+        "syncDomains" => {
+            pm.ensure_domains_read(conn.pid)
+                .map_err(|e| ClientError::from_vfs("domains.syncDomains", &e))?;
+            fabric
+                .trigger_sync()
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.syncDomains", &e))?;
+            let children = fabric
+                .list_children(parent_domain, None)
+                .await
+                .map_err(|e| ClientError::from_fabric("domains.syncDomains list", &e))?;
+            let items: Vec<Value> = children
+                .iter()
+                .map(|c| domain_snapshot_to_json(c, None))
+                .collect();
+            Ok(ok_json(serde_json::json!({ "domains": items })))
+        }
+        other => Err(ClientError::not_found(format!(
+            "unknown com.noosalt.domains@1 method '{other}'"
+        ))),
+    }
+}
+
+async fn validate_authorized_domain(
+    fabric: &Arc<dyn FabricFacade>,
+    proc_ref: &AppProcess,
+    own_space: SpaceId,
+    raw_hex: Option<&str>,
+    require_writable: bool,
+) -> Result<AccessDomainId, ClientError> {
+    let own_domain = own_space.default_domain();
+    let domain = match raw_hex.map(str::trim).filter(|s| !s.is_empty()) {
+        None => own_domain,
+        Some(hex_str) => AccessDomainId::from_bytes(parse_hex_32(hex_str, "domainHex")?),
+    };
+    let info = fabric
+        .domain_info(domain)
+        .await
+        .map_err(|e| ClientError::from_fabric("pubsub domain_info", &e))?
+        .ok_or_else(|| ClientError::not_found("unknown domain"))?;
+    if info.local_role.is_none() {
+        return Err(ClientError::new(
+            ClientErrorCode::PermissionDenied,
+            "local user is not an active member of this domain",
+        ));
+    }
+    if domain != own_domain {
+        if info.parent_domain != Some(own_domain) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "domain is outside process space scope",
+            ));
+        }
+        if !proc_ref.has_domain_mount(domain, require_writable) {
+            return Err(ClientError::new(
+                ClientErrorCode::PermissionDenied,
+                "child domain is not mounted with required access in this process",
+            ));
+        }
+    } else if require_writable && !proc_ref.has_domain_mount(own_domain, true) {
+        return Err(ClientError::new(
+            ClientErrorCode::PermissionDenied,
+            "process lacks a writable mount in this space for EditDelta publish",
+        ));
+    }
+    if require_writable
+        && (info.frozen
+            || info.parent_access_blocked
+            || !info.local_role.is_some_and(|r| r.can_edit()))
+    {
+        return Err(ClientError::new(
+            ClientErrorCode::PermissionDenied,
+            "domain is read-only or frozen",
+        ));
+    }
+    Ok(domain)
+}
+
+async fn handle_pubsub_call(
+    fabric: &Arc<dyn FabricFacade>,
+    pm: &Arc<ProcessManager>,
+    service_bus: &Arc<ServiceBusState>,
+    conn: &ServiceConnectionRecord,
+    method: &str,
+    params: &Map<String, Value>,
+    binary_payload: Option<Vec<u8>>,
+) -> Result<ServiceCallResponse, ClientError> {
+    match method {
+        "watch" => {
+            let proc_ref = pm
+                .ensure_pubsub_watch(conn.pid)
+                .map_err(|e| ClientError::from_vfs("pubsub.watch", &e))?;
+            let include_parent = opt_bool(params, "includeParent")?.unwrap_or(true);
+            let raw_domains = opt_str_vec(params, "domains")?;
+            let mut domains = BTreeSet::new();
+            for dh in raw_domains {
+                domains.insert(
+                    validate_authorized_domain(fabric, &proc_ref, conn.space, Some(&dh), false)
+                        .await?,
+                );
+            }
+            let raw_topics = opt_str_vec(params, "topics")?;
+            let mut topics = BTreeSet::new();
+            for t in raw_topics {
+                validate_event_topic(&t, true)
+                    .map_err(|e| ClientError::from_vfs("pubsub.watch topic", &e))?;
+                topics.insert(t);
+            }
+            let mut guard = service_bus
+                .watch_subs
+                .lock()
+                .map_err(|_| ClientError::internal("pubsub watch lock poisoned"))?;
+            let sub = guard.entry(conn.connection_id.clone()).or_default();
+            sub.include_parent = include_parent;
+            for d in domains {
+                if sub.domains.len() < MAX_SUBS_PER_CONN {
+                    sub.domains.insert(d);
+                }
+            }
+            for t in topics {
+                if sub.topics.len() < MAX_SUBS_PER_CONN {
+                    sub.topics.insert(t);
+                }
+            }
+            let domain_hexes: Vec<String> = sub
+                .domains
+                .iter()
+                .map(|d| hex::encode(d.as_bytes()))
+                .collect();
+            let topic_list: Vec<String> = sub.topics.iter().cloned().collect();
+            Ok(ok_json(serde_json::json!({
+                "includeParent": sub.include_parent,
+                "domains": domain_hexes,
+                "topics": topic_list,
+            })))
+        }
+        "unwatch" => {
+            let mut guard = service_bus
+                .watch_subs
+                .lock()
+                .map_err(|_| ClientError::internal("pubsub watch lock poisoned"))?;
+            guard.remove(&conn.connection_id);
+            Ok(ok_json(serde_json::json!({ "unwatched": true })))
+        }
+        "subscribe" => {
+            let proc_ref = pm
+                .process(conn.pid)
+                .map_err(|e| ClientError::from_vfs("pubsub.subscribe", &e))?;
+            if !(proc_ref.has_capability(CAP_PUBSUB_EPHEMERAL)
+                || proc_ref.has_capability(CAP_PUBSUB_WATCH))
+            {
+                return Err(ClientError::new(
+                    ClientErrorCode::PermissionDenied,
+                    "process lacks com.noosalt.pubsub@1 capability",
+                ));
+            }
+            let channel = req_str(params, "channel")?;
+            if channel.trim().is_empty() || channel.len() > 128 {
+                return Err(ClientError::invalid_input("invalid ephemeral channel name"));
+            }
+            let path = opt_str(params, "path")?;
+            let (domain, binding) = match &path {
+                Some(raw_path) => {
+                    let vfs_path = VfsPath::parse(raw_path)
+                        .map_err(|e| ClientError::from_vfs("pubsub.subscribe path", &e))?;
+                    let b = proc_ref
+                        .resolve_ephemeral_binding(&vfs_path, false)
+                        .await
+                        .map_err(|e| ClientError::from_vfs("pubsub.subscribe bind", &e))?;
+                    (b.domain, Some(b))
+                }
+                None => {
+                    let dh = opt_str(params, "domainHex")?;
+                    let d = validate_authorized_domain(
+                        fabric,
+                        &proc_ref,
+                        conn.space,
+                        dh.as_deref(),
+                        false,
+                    )
+                    .await?;
+                    (d, None)
+                }
+            };
+            let mut guard = service_bus
+                .ephemeral_subs
+                .lock()
+                .map_err(|_| ClientError::internal("pubsub ephemeral lock poisoned"))?;
+            let list = guard.entry(conn.connection_id.clone()).or_default();
+            list.retain(|s| !(s.domain == domain && s.channel == channel && s.path == path));
+            if list.len() >= MAX_SUBS_PER_CONN {
+                return Err(ClientError::new(
+                    ClientErrorCode::Conflict,
+                    "too many ephemeral subscriptions on connection",
+                ));
+            }
+            list.push(EphemeralSubscription {
+                domain,
+                channel: channel.clone(),
+                path: path.clone(),
+                binding,
+            });
+            Ok(ok_json(serde_json::json!({
+                "domainHex": hex::encode(domain.as_bytes()),
+                "channel": channel,
+                "path": path,
+            })))
+        }
+        "unsubscribe" => {
+            let channel = opt_str(params, "channel")?;
+            let domain_hex = opt_str(params, "domainHex")?;
+            let domain = domain_hex
+                .as_deref()
+                .map(|h| parse_hex_32(h, "domainHex").map(AccessDomainId::from_bytes))
+                .transpose()?;
+            let mut guard = service_bus
+                .ephemeral_subs
+                .lock()
+                .map_err(|_| ClientError::internal("pubsub ephemeral lock poisoned"))?;
+            let removed = if let Some(list) = guard.get_mut(&conn.connection_id) {
+                let before = list.len();
+                list.retain(|s| {
+                    let chan_match = channel.as_deref().is_none_or(|c| s.channel == c);
+                    let dom_match = domain.is_none_or(|d| s.domain == d);
+                    !(chan_match && dom_match)
+                });
+                before.saturating_sub(list.len())
+            } else {
+                0
+            };
+            Ok(ok_json(serde_json::json!({ "removed": removed })))
+        }
+        "publish" => {
+            let proc_ref = pm
+                .ensure_pubsub_ephemeral(conn.pid)
+                .map_err(|e| ClientError::from_vfs("pubsub.publish", &e))?;
+            if let Some(topic) = opt_str(params, "topic")? {
+                validate_event_topic(&topic, false)
+                    .map_err(|e| ClientError::from_vfs("pubsub.publish topic", &e))?;
+                let payload_val = params.get("payload").cloned().unwrap_or(Value::Null);
+                let ts = now_epoch_ms();
+                let targets = service_bus.matching_topic_targets(
+                    conn.space,
+                    &topic,
+                    Some(&conn.connection_id),
+                    pm,
+                );
+                let event_json = serde_json::json!({
+                    "kind": "topic",
+                    "topic": topic,
+                    "senderAppId": conn.app_id,
+                    "senderPid": conn.pid,
+                    "spaceHex": hex::encode(conn.space.as_bytes()),
+                    "publishedAtMs": ts,
+                    "payload": payload_val,
+                })
+                .to_string();
+                let delivered = targets.len();
+                for target in targets {
+                    service_bus.emit_local_event(ServiceEvent {
+                        pid: target.pid,
+                        connection_id: target.connection_id,
+                        service_id: SRV_PUBSUB.to_owned(),
+                        event_json: event_json.clone(),
+                        binary_payload: binary_payload.clone(),
+                    });
+                }
+                return Ok(ok_json(serde_json::json!({ "delivered": delivered })));
+            }
+
+            let channel = req_str(params, "channel")?;
+            if channel.trim().is_empty() || channel.len() > 128 {
+                return Err(ClientError::invalid_input("invalid ephemeral channel name"));
+            }
+            let class = match opt_str(params, "class")?.as_deref() {
+                Some("EditDelta") | Some("edit_delta") => EphemeralClass::EditDelta,
+                _ => EphemeralClass::Presence,
+            };
+            let path = opt_str(params, "path")?;
+            let (domain, object) = match &path {
+                Some(raw_path) => {
+                    let vfs_path = VfsPath::parse(raw_path)
+                        .map_err(|e| ClientError::from_vfs("pubsub.publish path", &e))?;
+                    let req_write = matches!(class, EphemeralClass::EditDelta);
+                    let b = proc_ref
+                        .resolve_ephemeral_binding(&vfs_path, req_write)
+                        .await
+                        .map_err(|e| ClientError::from_vfs("pubsub.publish bind", &e))?;
+                    (b.domain, Some(b.object))
+                }
+                None => {
+                    let dh = opt_str(params, "domainHex")?;
+                    let req_write = matches!(class, EphemeralClass::EditDelta);
+                    let d = validate_authorized_domain(
+                        fabric,
+                        &proc_ref,
+                        conn.space,
+                        dh.as_deref(),
+                        req_write,
+                    )
+                    .await?;
+                    (d, None)
+                }
+            };
+            let payload = match binary_payload {
+                Some(bytes) => bytes,
+                None => match opt_str(params, "payloadJson")? {
+                    Some(s) => s.into_bytes(),
+                    None => params
+                        .get("payload")
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                        .into_bytes(),
+                },
+            };
+            fabric
+                .publish_ephemeral(EphemeralPublishRequest {
+                    domain,
+                    channel,
+                    class,
+                    object,
+                    payload,
+                })
+                .await
+                .map_err(|e| ClientError::from_fabric("pubsub.publish", &e))?;
+            Ok(ok_json(serde_json::json!({ "published": true })))
+        }
+        other => Err(ClientError::not_found(format!(
+            "unknown com.noosalt.pubsub@1 method '{other}'"
+        ))),
+    }
+}

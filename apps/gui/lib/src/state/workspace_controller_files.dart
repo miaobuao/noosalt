@@ -272,55 +272,63 @@ mixin _WorkspaceControllerFiles on _WorkspaceControllerBase {
         path: path,
       );
 
-  Future<CrdtDocStateDto> crdtOpen(
+  Future<void> vfsCreateLog(
     BigInt pid,
     String path, {
+    int flags = 0,
     BigInt? nodeId,
-  }) =>
-      gateway.crdtOpen(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-      );
+  }) => gateway.vfsCreateLog(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    flags: flags,
+  );
 
-  Future<CrdtDocStateDto> crdtApplyEdit(
+  Future<VfsLogEventDto> vfsAppendLog(
     BigInt pid,
     String path,
-    String editJson, {
+    List<int> body, {
     BigInt? nodeId,
-  }) =>
-      gateway.crdtApplyEdit(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        editJson: editJson,
-      );
+  }) => gateway.vfsAppendLog(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    body: body,
+  );
 
-  Future<CrdtShallowExportDto> crdtExportShallowSnapshot(
+  Future<String> vfsMutateLog(
     BigInt pid,
     String path,
-    String destPath, {
+    String ownerHex,
+    String nonceHex,
+    List<String> parentRecordHexes,
+    VfsLogMutationOpDto op, {
     BigInt? nodeId,
-  }) =>
-      gateway.crdtExportShallowSnapshot(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        destPath: destPath,
-      );
+  }) => gateway.vfsMutateLog(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    ownerHex: ownerHex,
+    nonceHex: nonceHex,
+    parentRecordHexes: parentRecordHexes,
+    op: op,
+  );
 
-  Future<CrdtShallowExportDto> crdtExportCleanSnapshot(
+  Future<VfsLogReadPageDto> vfsReadLog(
     BigInt pid,
-    String path,
-    String destPath, {
+    String path, {
+    String? cursor,
+    int limit = 50,
+    VfsLogReadDirectionDto direction = VfsLogReadDirectionDto.forward,
     BigInt? nodeId,
-  }) =>
-      gateway.crdtExportCleanSnapshot(
-        nodeId: nodeId ?? _requireActiveNodeId(),
-        pid: pid,
-        path: path,
-        destPath: destPath,
-      );
+  }) => gateway.vfsReadLog(
+    nodeId: nodeId ?? _requireActiveNodeId(),
+    pid: pid,
+    path: path,
+    cursor: cursor,
+    limit: limit,
+    direction: direction,
+  );
 
   Future<ShellExecDto> shellExec(
     BigInt pid,

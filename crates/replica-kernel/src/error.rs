@@ -1,51 +1,63 @@
 use std::fmt;
 
-use protocol_crypto::CryptoError;
-use protocol_types::{FactId, ObjectId, ResourceRef};
+use protocol_core::{CoreError, DecodeError};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum RuleError {
-    Crypto(CryptoError),
-    WrongScope,
-    WrongSubject,
-    WrongTerm,
-    MissingControl(ObjectId),
-    MissingFact(FactId),
-    MissingResource(ResourceRef),
-    ResourceAlreadyExists,
-    DuplicateDevice,
-    InvalidChange,
-    NotAuthorized,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KernelError {
+    Core(CoreError),
+    Decode(DecodeError),
+    UnknownUser,
+    UnknownDevice,
     DeviceRetired,
-    ManagementHostUnavailable,
-    ControlFork,
-    WaitingSeal,
-    StaleRecovery,
-    OwnershipUnproven,
-    InvalidResourceMetadata,
-    InvalidDirectoryMetadata,
-    WrongResourceKind,
-    AmbiguousResource,
-    AmbiguousEntry,
-    NonClosedSeal,
+    UnknownDomain,
+    MissingPhaseSecret,
+    UnknownObject,
+    Unauthorized,
+    DomainFrozen,
+    PreRotationBarrierActive,
     ClosedPhase,
-    StaleGeneration,
-    Locked,
-    CounterExhausted,
-    RecipientsMismatch,
-    WaitingKeys,
+    ParentDomainInvalid,
+    MissingParentControlAnchor,
+    InvalidControlChain,
+    InvalidGenesisBinding,
+    InvalidBodyForParents,
+    InvalidParentCount,
+    SubkeyRequired,
+    SubkeyForbidden,
+    SubkeyGenesisRefsForbidden,
+    SubkeyUnauthorized,
+    MissingPayloadRetentionRef,
+    CompressionForbiddenForObject,
+    PayloadTooLarge,
+    RetainedRefsLimitExceeded,
+    CrossDomainBlobForbidden,
+    ContentRootMismatch,
+    InvalidBlobRange,
+    MissingBlobChunk,
+    InvalidHandshake,
+    QuotaExceeded,
+    TakeoverAlreadyAuthorized,
+    TakeoverUnauthorized,
+    TakeoverOwnerStillActive,
+    InvalidRetentionPin,
 }
 
-impl From<CryptoError> for RuleError {
-    fn from(error: CryptoError) -> Self {
-        Self::Crypto(error)
+impl From<CoreError> for KernelError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
     }
 }
 
-impl fmt::Display for RuleError {
+impl From<DecodeError> for KernelError {
+    fn from(value: DecodeError) -> Self {
+        Self::Decode(value)
+    }
+}
+
+impl fmt::Display for KernelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
-impl std::error::Error for RuleError {}
+impl std::error::Error for KernelError {}

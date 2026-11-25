@@ -6,6 +6,7 @@ import {
   checkCrateLintParity,
   checkGeneratedDrift,
   checkI18nAndFlutterText,
+  checkNodeBootstrapThinness,
   checkNoEmptyErrDiscard,
   checkPanicFreeCrates,
   checkRustPurity,
@@ -16,18 +17,39 @@ import {
   stripRustTestsAndComments,
 } from './check.mjs';
 
-test('checkWorkspaceDag accepts registered acyclic graph and rejects upward dependency', () => {
+test('checkWorkspaceDag accepts registered 15-crate acyclic graph and rejects upward or un-gated wasm shell dependency', () => {
+  assert.equal(Object.keys(WORKSPACE_LAYER_DAG).length, 15);
   const valid = Object.entries(WORKSPACE_LAYER_DAG).map(([name, deps]) => ({
     name,
-    dependencies: deps.map((d) => ({ name: d, kind: null })),
+    dependencies: deps.map((d) => ({
+      name: d,
+      kind: null,
+      target: name === 'space-os' && d === 'space-shell' ? 'cfg(not(target_arch = "wasm32"))' : null,
+    })),
   }));
   assert.deepEqual(checkWorkspaceDag(valid), []);
 
   const invalid = structuredClone(valid);
-  invalid.find((p) => p.name === 'protocol-types').dependencies.push({ name: 'space-apps', kind: null });
+  invalid.find((p) => p.name === 'protocol-core').dependencies.push({ name: 'space-os', kind: null, target: null });
   const errs = checkWorkspaceDag(invalid);
   assert.equal(errs.length, 1);
-  assert.match(errs[0], /Disallowed layer dependency: protocol-types -> space-apps/);
+  assert.match(errs[0], /Disallowed layer dependency: protocol-core -> space-os/);
+
+  const badShell = structuredClone(valid);
+  badShell.find((p) => p.name === 'space-os').dependencies.find((d) => d.name === 'space-shell').target = null;
+  assert.equal(checkWorkspaceDag(badShell).length, 1);
+});
+
+test('checkNodeBootstrapThinness enforces < 300 LoC composition root limit', () => {
+  assert.deepEqual(
+    checkNodeBootstrapThinness([{ crateName: 'node-bootstrap', relPath: 'crates/node-bootstrap/src/lib.rs', text: 'a\n'.repeat(100) }]),
+    [],
+  );
+  const tooLarge = checkNodeBootstrapThinness([
+    { crateName: 'node-bootstrap', relPath: 'crates/node-bootstrap/src/lib.rs', text: 'a\n'.repeat(305) },
+  ]);
+  assert.equal(tooLarge.length, 1);
+  assert.match(tooLarge[0], /thin composition root/);
 });
 
 test('checkCrateLintParity catches missing workspace lint inheritance and wildcard versions', () => {
@@ -50,12 +72,12 @@ undocumented_unsafe_blocks = "deny"
 unimplemented = "deny"
 `;
   assert.deepEqual(
-    checkCrateLintParity(rootToml, [{ name: 'protocol-types', text: '[lints]\nworkspace = true\n' }]),
+    checkCrateLintParity(rootToml, [{ name: 'protocol-core', text: '[lints]\nworkspace = true\n' }]),
     [],
   );
 
   const badErrs = checkCrateLintParity(rootToml, [
-    { name: 'protocol-types', text: '[dependencies]\nevil = "*"\n' },
+    { name: 'protocol-core', text: '[dependencies]\nevil = "*"\n' },
   ]);
   assert.ok(badErrs.some((e) => e.includes('wildcard dependency')));
   assert.ok(badErrs.some((e) => e.includes('[lints] workspace = true')));

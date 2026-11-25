@@ -1,7 +1,7 @@
 //! Stage 2A End-to-End L5 User-Space Vertical Slice Tests.
 //!
 //! Exercises the strict adjacent 6-layer stack (`L5 test apps -> L4 space-os -> L3 peer-fabric
-//! -> L2 node-substrate [InMemory HAL] -> L1 causal-kernel -> L0 protocol-core`) with ZERO
+//! -> L2 node-substrate [InMemory HAL] -> L1 replica-kernel -> L0 protocol-core`) with ZERO
 //! privileged chat/CRDT host services and ZERO legacy crate usage.
 #![cfg(not(target_arch = "wasm32"))]
 
@@ -10,11 +10,11 @@ use std::sync::Arc;
 use node_substrate::mem_hal::{DeterministicEnv, InMemoryKey, InMemoryNetHub, InMemoryRawStore};
 use node_substrate::{
     AcceptOutcome, AdmissionOrigin, DeviceIdentity, EndpointId, EnvPort, GcStepOutcome,
-    KernelError, LocalNode, ObjectLease, PeerCaps, PhaseSecret, RecordBodyV1, RecordContextV1,
-    RecordId, RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, SignedRecordV1,
-    StorageClass, StorageEpoch, UserControlOp, UserControlRecordV1, UserIdentity,
+    KernelError, LocalNode, ObjectLease, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RetentionPinRequest, SignedRecordV1, StorageEpoch,
+    UserControlOp, UserControlRecordV1, UserIdentity,
 };
-use peer_fabric::{AreaOfInterest, FabricFacade, FabricNode};
+use peer_fabric::{AreaOfInterest, FabricFacade, FabricNode, PeerCaps, StorageClass};
 use space_os::{
     AccessDomainId, BaseWritePolicy, BlobCompressionPolicy, BlobCompressionPreset,
     BlobCompressionV1, CanonicalSet, DagPolicy, EphemeralClass, EphemeralPublishRequest,

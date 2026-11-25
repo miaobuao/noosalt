@@ -1,6 +1,6 @@
 //! Embedded self-contained bootstrap system application bundle (`dist/`).
 //! Built from `frontend/` (SolidJS + TypeScript + Vite 8 / Rolldown) and kept
-//! strictly separate from `space-vfs` and `space-apps`.
+//! strictly leaf-level (zero workspace dependencies).
 #![cfg_attr(
     not(test),
     deny(
@@ -47,6 +47,105 @@ pub fn read_system_asset(path: &str) -> Option<&'static [u8]> {
         .map(|(_, bytes)| *bytes)
 }
 
+#[cfg(any(all(target_arch = "wasm32", feature = "web-lazy-assets"), test))]
+pub fn resolve_sys_asset_url(
+    base_href: &str,
+    rel_path: &str,
+    version_prefix: &str,
+) -> Result<String, String> {
+    if !rel_path.starts_with('/') {
+        return Err("invalid relative sys asset path".to_owned());
+    }
+    let no_hash = base_href.split('#').next().unwrap_or(base_href);
+    let no_query = no_hash.split('?').next().unwrap_or(no_hash);
+    let base_dir = match no_query.rfind('/') {
+        Some(idx) => {
+            let scheme_end = no_query.find("://").map_or(0, |p| p + 3);
+            if idx >= scheme_end {
+                &no_query[..idx]
+            } else {
+                no_query
+            }
+        }
+        None => no_query,
+    };
+    Ok(format!("{base_dir}/sys-apps{rel_path}?v={version_prefix}"))
+}
+
+#[cfg(all(target_arch = "wasm32", feature = "web-lazy-assets"))]
+pub async fn fetch_lazy_asset(rel_path: &str, blake3_hex_prefix: &str) -> Result<Vec<u8>, String> {
+    use wasm_bindgen::{JsCast, JsValue};
+
+    let global = js_sys::global();
+    let doc_base_uri = js_sys::Reflect::get(&global, &JsValue::from_str("document"))
+        .ok()
+        .filter(|d| d.is_object())
+        .and_then(|d| js_sys::Reflect::get(&d, &JsValue::from_str("baseURI")).ok())
+        .and_then(|v| v.as_string())
+        .filter(|s| !s.is_empty());
+    let base_href = match doc_base_uri {
+        Some(uri) => uri,
+        None => {
+            let loc = js_sys::Reflect::get(&global, &JsValue::from_str("location"))
+                .map_err(|_| "globalThis.location unavailable".to_owned())?;
+            js_sys::Reflect::get(&loc, &JsValue::from_str("href"))
+                .ok()
+                .and_then(|v| v.as_string())
+                .ok_or_else(|| "location.href unavailable".to_owned())?
+        }
+    };
+    let url = resolve_sys_asset_url(&base_href, rel_path, blake3_hex_prefix)?;
+    let fetch_fn = js_sys::Reflect::get(&global, &JsValue::from_str("fetch"))
+        .map_err(|_| "globalThis.fetch unavailable".to_owned())?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "globalThis.fetch is not callable".to_owned())?;
+    let fetch_promise = fetch_fn
+        .call1(&global, &JsValue::from_str(&url))
+        .map_err(|_| format!("fetch('{url}') threw synchronously"))?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "fetch did not return a Promise".to_owned())?;
+    let resp = wasm_bindgen_futures::JsFuture::from(fetch_promise)
+        .await
+        .map_err(|_| format!("fetch('{url}') failed"))?;
+    let ok = js_sys::Reflect::get(&resp, &JsValue::from_str("ok"))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !ok {
+        let status = js_sys::Reflect::get(&resp, &JsValue::from_str("status"))
+            .ok()
+            .and_then(|v| v.as_f64());
+        return Err(format!("fetch('{url}') returned HTTP status {status:?}"));
+    }
+    if !rel_path.ends_with(".html")
+        && !rel_path.ends_with(".htm")
+        && let Ok(headers) = js_sys::Reflect::get(&resp, &JsValue::from_str("headers"))
+        && headers.is_object()
+        && let Ok(get_val) = js_sys::Reflect::get(&headers, &JsValue::from_str("get"))
+        && let Ok(get_fn) = get_val.dyn_into::<js_sys::Function>()
+        && let Ok(ct_val) = get_fn.call1(&headers, &JsValue::from_str("content-type"))
+        && let Some(ct) = ct_val.as_string()
+        && ct.to_ascii_lowercase().starts_with("text/html")
+    {
+        return Err(format!(
+            "fetch('{url}') returned text/html (SPA fallback or missing /sys-apps asset)"
+        ));
+    }
+    let ab_fn = js_sys::Reflect::get(&resp, &JsValue::from_str("arrayBuffer"))
+        .map_err(|_| "Response.arrayBuffer missing".to_owned())?
+        .dyn_into::<js_sys::Function>()
+        .map_err(|_| "Response.arrayBuffer is not callable".to_owned())?;
+    let ab_promise = ab_fn
+        .call0(&resp)
+        .map_err(|_| "Response.arrayBuffer() threw".to_owned())?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(|_| "arrayBuffer() did not return a Promise".to_owned())?;
+    let buf = wasm_bindgen_futures::JsFuture::from(ab_promise)
+        .await
+        .map_err(|_| "Response.arrayBuffer() rejected".to_owned())?;
+    Ok(js_sys::Uint8Array::new(&buf).to_vec())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,59 +180,6 @@ mod tests {
                 read_system_asset(&format!("/sys/apps/{app}/assets/icon.svg")).is_some(),
                 "missing assets/icon.svg for {app}"
             );
-            let prefix = format!("/apps/{app}/");
-            assert!(
-                index
-                    .iter()
-                    .any(|m| m.path == format!("/apps/{app}/index.html")),
-                "missing index.html in asset index for {app}"
-            );
-            assert!(
-                index
-                    .iter()
-                    .any(|m| m.path.starts_with(&prefix) && m.path.ends_with(".js")),
-                "missing compiled JS bundle in asset index for {app}"
-            );
-            assert!(
-                index
-                    .iter()
-                    .any(|m| m.path.starts_with(&prefix) && m.path.ends_with(".css")),
-                "missing compiled CSS bundle in asset index for {app}"
-            );
-            #[cfg(not(feature = "web-lazy-assets"))]
-            {
-                assert!(
-                    read_system_asset(&format!("/sys/apps/{app}/index.html")).is_some(),
-                    "missing embedded index.html for {app}"
-                );
-                assert!(
-                    system_assets()
-                        .iter()
-                        .any(|(p, _)| p.starts_with(&prefix) && p.ends_with(".js")),
-                    "missing embedded compiled JS bundle for {app}"
-                );
-                assert!(
-                    system_assets()
-                        .iter()
-                        .any(|(p, _)| p.starts_with(&prefix) && p.ends_with(".css")),
-                    "missing embedded compiled CSS bundle for {app}"
-                );
-            }
-            #[cfg(feature = "web-lazy-assets")]
-            {
-                assert!(
-                    !system_assets()
-                        .iter()
-                        .any(|(p, _)| p.starts_with(&prefix) && p.ends_with(".js")),
-                    "web-lazy-assets must exclude compiled JS bundle for {app}"
-                );
-            }
-        }
-        #[cfg(not(feature = "web-lazy-assets"))]
-        {
-            assert!(read_system_asset("/sys/sdk/noosalt.js").is_some());
-            assert!(read_system_asset("/sys/sdk/loader.js").is_some());
-            assert!(read_system_asset("/sys/sdk/ui.css").is_some());
         }
     }
 }

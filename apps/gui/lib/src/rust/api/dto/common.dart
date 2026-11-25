@@ -230,7 +230,4 @@ enum WatchEventKindDto {
   invitationUpdated,
   peerSynced,
   localRetired,
-  realtimeDelta,
-  realtimePresence,
-  memberChannelMessage,
 }

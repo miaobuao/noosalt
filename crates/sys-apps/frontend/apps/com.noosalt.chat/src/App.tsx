@@ -7,18 +7,12 @@ import {
   onMount,
 } from "solid-js";
 import {
-  CAP_CONVERSATIONS,
-  CAP_MEMBER_CHANNEL,
+  SRV_DOMAINS,
+  SRV_PUBSUB,
   noosalt,
-  type ConversationMessage,
-  type ConversationReceiptsResult,
-  type ConversationSummary,
-  type CreatePrivateConversationResult,
-  type EffectiveMessageDeliveryStatus,
   type MemberInfo,
   type NoosaltServiceConnection,
   type PickedFilePayload,
-  type SendConversationMessageResult,
   type ServiceEvent,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
@@ -26,7 +20,6 @@ import { EmptyState, PromptModal } from "@noosalt/ui";
 import {
   DEFAULT_MESSAGE_PAGE_LIMIT,
   MAX_MESSAGE_PAGE_LIMIT,
-  buildMemberChannelRecipients,
   clampMessageLimit,
   findExistingUnblockedDm,
   findLatestPeerMessage,
@@ -40,7 +33,21 @@ import {
   resolveEffectiveDeliveryStatus,
   shortHex,
   sortMessagesChronologically,
+  type ConversationAttachmentRef,
+  type ConversationMessage,
+  type ConversationReceiptsResult,
+  type ConversationSummary,
+  type EffectiveMessageDeliveryStatus,
 } from "./chatModel";
+import {
+  appendConversationMessage,
+  createPrivateConversation,
+  createSpaceChannel,
+  listAllConversations,
+  listConversationMessages,
+  readConversationReceipts,
+  writeConversationReadReceipt,
+} from "./chatStore";
 import { streamSaveAttachment, streamUploadAttachment } from "./chatTransfer";
 import { getChatDict } from "./locales";
 import {
@@ -95,8 +102,10 @@ export function App() {
   const [groupSelectedPeers, setGroupSelectedPeers] = createSignal<string[]>([]);
   const [modalBusy, setModalBusy] = createSignal(false);
 
-  let convConn: NoosaltServiceConnection | null = null;
-  let mcConn: NoosaltServiceConnection | null = null;
+  let domainsConn: NoosaltServiceConnection | null = null;
+  let pubsubConn: NoosaltServiceConnection | null = null;
+  const watchedChildDomains = new Set<string>();
+  let pubsubSyncQueue: Promise<void> = Promise.resolve();
   let refreshTimer: ReturnType<typeof setTimeout> | null = null;
   let typingCleanupTimer: ReturnType<typeof setInterval> | null = null;
   let messagesScrollEl: HTMLDivElement | undefined;
@@ -311,13 +320,13 @@ export function App() {
   }
 
   function maybeMarkConversationRead(
-    conversationId: string,
+    conv: ConversationSummary,
     messages: ConversationMessage[],
   ) {
-    if (!convConn || disposed || conversationId.startsWith("channel:")) return;
+    if (disposed || conv.kind === "SpaceChannel" || conv.parentAccessBlocked) return;
     const latest = findLatestPeerMessage(messages, selfHex());
     if (!latest) return;
-    const prev = lastMarkedReadByConv.get(conversationId);
+    const prev = lastMarkedReadByConv.get(conv.conversationId);
     if (
       prev &&
       (prev.sentAtMs > latest.sentAtMs ||
@@ -326,39 +335,38 @@ export function App() {
     ) {
       return;
     }
-    lastMarkedReadByConv.set(conversationId, {
+    lastMarkedReadByConv.set(conv.conversationId, {
       sentAtMs: latest.sentAtMs,
       messageId: latest.messageId,
     });
-    convConn
-      .call("markRead", {
-        conversationId,
-        upToMessageId: latest.messageId,
-        upToSentAtMs: latest.sentAtMs,
-      })
-      .catch(() => {
-        lastMarkedReadByConv.delete(conversationId);
-      });
+    writeConversationReadReceipt(
+      noosalt.vfs,
+      conv,
+      selfHex(),
+      latest.messageId,
+      latest.sentAtMs,
+    ).catch(() => {
+      lastMarkedReadByConv.delete(conv.conversationId);
+    });
   }
 
   async function refreshMessages(
     conversationId: string,
-    opts?: { scroll?: boolean; limitOverride?: number },
+    opts?: { scroll?: boolean; limitOverride?: number; convOverride?: ConversationSummary },
   ) {
-    if (!convConn || disposed) return;
-    const isPrivate = !conversationId.startsWith("channel:");
+    if (disposed) return;
+    const conv =
+      opts?.convOverride ??
+      conversations().find((c) => c.conversationId === conversationId);
+    if (!conv) return;
+    const isPrivate = conv.kind !== "SpaceChannel";
     const limit = clampMessageLimit(
       opts?.limitOverride ?? limitByConv()[conversationId],
     );
     const [list, receiptRes] = await Promise.all([
-      convConn.call<ConversationMessage[]>("listMessages", {
-        conversationId,
-        limit,
-      }),
+      listConversationMessages(noosalt.vfs, conv, limit, selfHex()),
       isPrivate
-        ? convConn
-            .call<ConversationReceiptsResult>("receipts", { conversationId })
-            .catch(() => null)
+        ? readConversationReceipts(noosalt.vfs, conv).catch(() => null)
         : Promise.resolve(null),
     ]);
     if (disposed) return;
@@ -367,8 +375,6 @@ export function App() {
       ...prev,
       [conversationId]: items,
     }));
-    // Reconcile any persisted send intent whose sendMessage RPC already committed
-    // before an abrupt reload/crash prevented deleteFailedDraft from finishing.
     const self = selfHex();
     const committedOwnIds = new Set(
       items
@@ -404,7 +410,7 @@ export function App() {
       }));
     }
     if (activeId() === conversationId) {
-      maybeMarkConversationRead(conversationId, items);
+      maybeMarkConversationRead(conv, items);
       if (opts?.scroll !== false) {
         scrollToBottom();
       }
@@ -413,7 +419,7 @@ export function App() {
 
   async function loadOlderMessages() {
     const convId = activeId();
-    if (!convId || !convConn) return;
+    if (!convId) return;
     const current = clampMessageLimit(limitByConv()[convId]);
     if (current >= MAX_MESSAGE_PAGE_LIMIT) return;
     const nextLimit = clampMessageLimit(current + DEFAULT_MESSAGE_PAGE_LIMIT);
@@ -427,19 +433,62 @@ export function App() {
     }
   }
 
+  function syncPubsubSubscriptions(items: ConversationSummary[]): Promise<void> {
+    pubsubSyncQueue = pubsubSyncQueue
+      .catch(() => {})
+      .then(async () => {
+        if (!pubsubConn || disposed) return;
+        const childDomains = Array.from(
+          new Set(
+            items
+              .filter((c) => c.kind !== "SpaceChannel" && Boolean(c.domainHex))
+              .map((c) => c.domainHex),
+          ),
+        );
+        const newlyAdded = childDomains.filter((d) => !watchedChildDomains.has(d));
+        if (newlyAdded.length === 0) return;
+        try {
+          await pubsubConn.call("watch", {
+            includeParent: true,
+            domains: childDomains,
+          });
+        } catch {
+          return;
+        }
+        for (const dh of newlyAdded) {
+          if (disposed || !pubsubConn) return;
+          try {
+            await pubsubConn.call("subscribe", {
+              channel: "chat.typing",
+              domainHex: dh,
+            });
+            watchedChildDomains.add(dh);
+          } catch {
+            // Retry on next sync pass instead of marking watched prematurely.
+          }
+        }
+      });
+    return pubsubSyncQueue;
+  }
+
   async function refreshAll(quiet = false) {
-    if (!convConn || disposed) return;
+    if (!domainsConn || disposed) return;
     try {
-      const [convList, memberList] = await Promise.all([
-        convConn.call<ConversationSummary[]>("list", {}),
-        noosalt.members.list().catch(() => [] as MemberInfo[]),
-      ]);
+      const memberList = await noosalt.members.list().catch(() => [] as MemberInfo[]);
       if (disposed) return;
-      const items = Array.isArray(convList) ? convList : [];
+      const safeMembers = Array.isArray(memberList) ? memberList : [];
+      setMembers(safeMembers);
+
+      const items = await listAllConversations({
+        vfs: noosalt.vfs,
+        domainsConn,
+        spaceHex: env().spaceHex || "",
+        canWriteSpace: env().canWriteSpace,
+        members: safeMembers,
+      });
+      if (disposed) return;
       setConversations(items);
-      if (Array.isArray(memberList)) {
-        setMembers(memberList);
-      }
+      syncPubsubSubscriptions(items).catch(() => {});
 
       const current = activeId();
       const validCurrent =
@@ -456,7 +505,8 @@ export function App() {
         setActiveId(nextId);
       }
       if (nextId) {
-        await refreshMessages(nextId);
+        const nextConv = items.find((c) => c.conversationId === nextId);
+        await refreshMessages(nextId, { convOverride: nextConv });
       }
       if (!quiet) setErrorMsg(null);
     } catch (err) {
@@ -477,56 +527,57 @@ export function App() {
     }, 200);
   }
 
-  function handleMemberChannelEvent(ev: ServiceEvent) {
-    if (!ev.channel) return;
-    let parsed: { conversationId?: unknown } = {};
-    if (ev.payload && ev.payload.byteLength > 0) {
-      try {
-        parsed = JSON.parse(textDecoder.decode(ev.payload)) as {
-          conversationId?: unknown;
-        };
-      } catch {
-        // Ignore malformed advisory JSON.
-      }
-    }
-    const convId =
-      typeof parsed.conversationId === "string" ? parsed.conversationId : "";
-
-    if (ev.channel === "chat.typing" && convId && ev.senderUserHex) {
-      const sender = ev.senderUserHex.trim().toLowerCase();
-      if (sender && sender !== selfHex()) {
-        setTypingByConv((prev) => ({
-          ...prev,
-          [convId]: {
-            ...prev[convId],
-            [sender]: Date.now(),
-          },
-        }));
+  function handlePubsubEvent(ev: ServiceEvent) {
+    const kind = typeof ev.raw?.kind === "string" ? ev.raw.kind : "";
+    if (kind === "ephemeral") {
+      const ch = ev.channel ?? (typeof ev.raw?.channel === "string" ? ev.raw.channel : "");
+      if (ch === "chat.typing") {
+        let parsed: { conversationId?: unknown } = {};
+        if (ev.payload && ev.payload.byteLength > 0) {
+          try {
+            parsed = JSON.parse(textDecoder.decode(ev.payload)) as {
+              conversationId?: unknown;
+            };
+          } catch {
+            // Ignore malformed advisory JSON.
+          }
+        }
+        const convId =
+          typeof parsed.conversationId === "string" ? parsed.conversationId : "";
+        const rawAuthor =
+          typeof ev.raw?.authorUserHex === "string"
+            ? ev.raw.authorUserHex
+            : ev.senderUserHex ?? "";
+        const sender = rawAuthor.trim().toLowerCase();
+        if (convId && sender && sender !== selfHex()) {
+          setTypingByConv((prev) => ({
+            ...prev,
+            [convId]: {
+              ...prev[convId],
+              [sender]: Date.now(),
+            },
+          }));
+        }
       }
       return;
     }
-
-    if (ev.channel === "chat.notify") {
-      scheduleRefresh();
-    }
+    scheduleRefresh();
   }
 
-  function sendMemberSignal(
-    conv: ConversationSummary,
-    channel: string,
-    payloadObj: Record<string, unknown>,
-  ) {
-    if (!mcConn || conv.parentAccessBlocked) return;
-    const recipients = buildMemberChannelRecipients(conv, selfHex());
-    if (recipients.length === 0) return;
-    const payload = textEncoder.encode(JSON.stringify(payloadObj));
-    mcConn
-      .call("send", {
-        recipientUserHexes: recipients,
-        channel,
-        payload,
-      })
-      .catch(() => {});
+  function publishTypingSignal(conv: ConversationSummary) {
+    if (!pubsubConn || conv.parentAccessBlocked) return;
+    const payload = textEncoder.encode(
+      JSON.stringify({ conversationId: conv.conversationId }),
+    );
+    const params: Record<string, unknown> = {
+      channel: "chat.typing",
+      class: "Presence",
+      payload,
+    };
+    if (conv.kind !== "SpaceChannel" && conv.domainHex) {
+      params.domainHex = conv.domainHex;
+    }
+    pubsubConn.call("publish", params).catch(() => {});
   }
 
   function handleComposerInput(nextValue: string) {
@@ -547,9 +598,7 @@ export function App() {
     }
     lastTypingConvId = conv.conversationId;
     lastTypingSentAt = now;
-    sendMemberSignal(conv, "chat.typing", {
-      conversationId: conv.conversationId,
-    });
+    publishTypingSignal(conv);
   }
 
   async function selectConversation(convId: string) {
@@ -567,20 +616,19 @@ export function App() {
   }
 
   async function createChannel(rawTitle: string) {
-    if (!convConn || modalBusy()) return;
+    if (modalBusy()) return;
     setModalBusy(true);
     try {
-      const created = await convConn.call<ConversationSummary>(
-        "createChannel",
-        { title: rawTitle },
-      );
+      const created = await createSpaceChannel({
+        vfs: noosalt.vfs,
+        spaceHex: env().spaceHex || "",
+        rawTitle,
+        members: members(),
+      });
       setChannelModalOpen(false);
       await refreshAll(true);
       if (created?.conversationId) {
         await selectConversation(created.conversationId);
-        sendMemberSignal(created, "chat.notify", {
-          conversationId: created.conversationId,
-        });
       }
       setErrorMsg(null);
     } catch (err) {
@@ -591,7 +639,7 @@ export function App() {
   }
 
   async function openOrCreateDm(peerUserHex: string) {
-    if (!convConn || modalBusy()) return;
+    if (!domainsConn || modalBusy()) return;
     const existing = findExistingUnblockedDm(
       conversations(),
       peerUserHex,
@@ -604,20 +652,17 @@ export function App() {
     }
     setModalBusy(true);
     try {
-      const res = await convConn.call<CreatePrivateConversationResult>(
-        "createPrivate",
-        {
-          kind: "Dm",
-          participantUserHexes: [peerUserHex],
-        },
-      );
+      const created = await createPrivateConversation({
+        vfs: noosalt.vfs,
+        domainsConn,
+        spaceHex: env().spaceHex || "",
+        kind: "Dm",
+        participantUserHexes: [peerUserHex],
+      });
       setDmModalOpen(false);
       await refreshAll(true);
-      if (res?.conversation?.conversationId) {
-        await selectConversation(res.conversation.conversationId);
-        sendMemberSignal(res.conversation, "chat.notify", {
-          conversationId: res.conversation.conversationId,
-        });
+      if (created?.conversationId) {
+        await selectConversation(created.conversationId);
       }
       setErrorMsg(null);
     } catch (err) {
@@ -645,27 +690,24 @@ export function App() {
   }
 
   async function createPrivateGroup() {
-    if (!convConn || modalBusy()) return;
+    if (!domainsConn || modalBusy()) return;
     const peers = groupSelectedPeers();
     if (peers.length === 0) return;
     setModalBusy(true);
     try {
       const cleanTitle = groupTitle().trim();
-      const res = await convConn.call<CreatePrivateConversationResult>(
-        "createPrivate",
-        {
-          kind: "PrivateGroup",
-          title: cleanTitle || null,
-          participantUserHexes: peers,
-        },
-      );
+      const created = await createPrivateConversation({
+        vfs: noosalt.vfs,
+        domainsConn,
+        spaceHex: env().spaceHex || "",
+        kind: "PrivateGroup",
+        title: cleanTitle || null,
+        participantUserHexes: peers,
+      });
       setGroupModalOpen(false);
       await refreshAll(true);
-      if (res?.conversation?.conversationId) {
-        await selectConversation(res.conversation.conversationId);
-        sendMemberSignal(res.conversation, "chat.notify", {
-          conversationId: res.conversation.conversationId,
-        });
+      if (created?.conversationId) {
+        await selectConversation(created.conversationId);
       }
       setErrorMsg(null);
     } catch (err) {
@@ -719,38 +761,30 @@ export function App() {
     body: string,
     attachment: PickedFilePayload | null,
   ) {
-    if (!convConn) return;
     setSending(true);
     setInFlightMessageIds((prev) =>
       prev.includes(clientMessageId) ? prev : [...prev, clientMessageId],
     );
     try {
-      let attachmentRefs: Array<{ resourceHex: string; name: string }> | undefined;
+      let attachmentRefs: ConversationAttachmentRef[] | undefined;
       if (attachment) {
         const uploaded = await streamUploadAttachment(
-          convConn,
-          conv.conversationId,
+          noosalt.vfs,
+          conv.rootPath,
+          clientMessageId,
           attachment,
           { signal: lifecycleAbort.signal },
         );
-        attachmentRefs = [
-          {
-            resourceHex: uploaded.resourceHex,
-            name: attachment.name,
-          },
-        ];
+        attachmentRefs = [uploaded];
       }
-      const params: Record<string, unknown> = {
-        conversationId: conv.conversationId,
-        clientMessageId,
-        body,
-      };
-      if (attachmentRefs) {
-        params.attachments = attachmentRefs;
-      }
-      const res = await convConn.call<SendConversationMessageResult>(
-        "sendMessage",
-        params,
+      const message = await appendConversationMessage(
+        noosalt.vfs,
+        conv,
+        {
+          clientMessageId,
+          body,
+          attachments: attachmentRefs,
+        },
         { signal: lifecycleAbort.signal },
       );
       if (disposed) return;
@@ -758,21 +792,14 @@ export function App() {
         prev.filter((d) => d.clientMessageId !== clientMessageId),
       );
       await removePersistedFailedDraftNow(clientMessageId).catch(() => {});
-      if (res?.message) {
-        setMessagesByConv((prev) => ({
-          ...prev,
-          [conv.conversationId]: mergeConversationMessage(
-            prev[conv.conversationId] || [],
-            res.message,
-          ),
-        }));
-        scrollToBottom();
-      } else {
-        await refreshMessages(conv.conversationId);
-      }
-      sendMemberSignal(conv, "chat.notify", {
-        conversationId: conv.conversationId,
-      });
+      setMessagesByConv((prev) => ({
+        ...prev,
+        [conv.conversationId]: mergeConversationMessage(
+          prev[conv.conversationId] || [],
+          message,
+        ),
+      }));
+      scrollToBottom();
       setErrorMsg(null);
     } catch (err) {
       if (disposed) return;
@@ -884,17 +911,20 @@ export function App() {
   }
 
   async function saveAttachment(
-    conversationId: string,
-    resourceHex: string,
+    path: string,
     fileName: string,
     expectedSize?: number,
   ) {
-    if (!convConn) return;
     try {
       await streamSaveAttachment(
-        convConn,
+        noosalt.vfs,
         noosalt.sys,
-        { conversationId, resourceHex, fileName, expectedSize },
+        {
+          path,
+          fileName,
+          expectedSize,
+          conversationRootPath: activeConv()?.rootPath,
+        },
         { signal: lifecycleAbort.signal },
       );
     } catch (err) {
@@ -922,7 +952,7 @@ export function App() {
   }
 
   onMount(() => {
-    let offMcEvent: (() => void) | null = null;
+    let offPubsubEvent: (() => void) | null = null;
     const offSpace = noosalt.onSpaceChange(() => {
       scheduleRefresh();
     });
@@ -955,17 +985,17 @@ export function App() {
       .then(async () => {
         if (disposed) return;
         vfsReady = true;
-        const [cConn, mConn, persisted] = await Promise.all([
-          noosalt.connect(CAP_CONVERSATIONS, "1"),
-          noosalt.connect(CAP_MEMBER_CHANNEL, "1"),
+        const [dConn, pConn, persisted] = await Promise.all([
+          noosalt.connect(SRV_DOMAINS, "1"),
+          noosalt.connect(SRV_PUBSUB, "1"),
           loadAllPersistedDrafts(noosalt.vfs).catch(() => ({
             composerByConv: {},
             failedDrafts: [],
           })),
         ]);
         if (disposed) {
-          cConn.close().catch(() => {});
-          mConn.close().catch(() => {});
+          dConn.close().catch(() => {});
+          pConn.close().catch(() => {});
           return;
         }
         setDraftsByConv((prev) => {
@@ -988,9 +1018,11 @@ export function App() {
             return restored.length > 0 ? [...restored, ...prev] : prev;
           });
         }
-        convConn = cConn;
-        mcConn = mConn;
-        offMcEvent = mConn.onEvent(handleMemberChannelEvent);
+        domainsConn = dConn;
+        pubsubConn = pConn;
+        offPubsubEvent = pConn.onEvent(handlePubsubEvent);
+        await pConn.call("watch", { includeParent: true }).catch(() => {});
+        await pConn.call("subscribe", { channel: "chat.typing" }).catch(() => {});
         await refreshAll(false);
       })
       .catch((err) => {
@@ -1008,11 +1040,11 @@ export function App() {
       if (refreshTimer) clearTimeout(refreshTimer);
       if (typingCleanupTimer) clearInterval(typingCleanupTimer);
       offSpace();
-      offMcEvent?.();
-      convConn?.close().catch(() => {});
-      mcConn?.close().catch(() => {});
-      convConn = null;
-      mcConn = null;
+      offPubsubEvent?.();
+      domainsConn?.close().catch(() => {});
+      pubsubConn?.close().catch(() => {});
+      domainsConn = null;
+      pubsubConn = null;
     });
   });
 
@@ -1341,8 +1373,7 @@ export function App() {
                                       title={dict().downloadAttachment}
                                       onClick={() => {
                                         saveAttachment(
-                                          conv().conversationId,
-                                          att.resourceHex,
+                                          att.path,
                                           att.name,
                                           att.size,
                                         ).catch(() => {});

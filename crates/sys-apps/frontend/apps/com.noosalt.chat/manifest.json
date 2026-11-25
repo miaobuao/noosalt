@@ -14,13 +14,21 @@
       "ui_kit": true,
       "launch_mode": "single_instance",
       "capabilities": [
-        "com.noosalt.conversations@1",
-        "com.noosalt.member-channel@1",
+        "com.noosalt.domains@1:read",
+        "com.noosalt.domains@1:manage",
+        "com.noosalt.pubsub@1:watch",
+        "com.noosalt.pubsub@1:ephemeral",
         "com.noosalt.members@1:read",
         "com.noosalt.intent@1:pick_files",
         "com.noosalt.intent@1:save_as"
       ],
-      "requested_mounts": []
+      "requested_mounts": [
+        {
+          "mount_point": "/space",
+          "space_subpath": "/",
+          "writable": true
+        }
+      ]
     }
   ]
 }

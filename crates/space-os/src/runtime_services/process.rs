@@ -1,0 +1,2976 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
+
+use peer_fabric::{
+    AccessDomainId, BlobCompressionPolicy, BlobWriteSessionId, FabricFacade, ObjectId, SpaceId,
+};
+use serde::{Deserialize, Serialize};
+use space_vfs::{
+    DevBackend, HandleId, MountInfo, Namespace, ReadOnlyBackend, ScopedFuture, SingleFileBackend,
+    StaticTreeBackend, SubtreeBackend, VfsBackend, VfsError, VfsFileTip, VfsFileVersion,
+    VfsLogEvent, VfsLogMutationOp, VfsLogReadDirection, VfsLogReadPage, VfsNodeKind, VfsPath,
+    VfsReadChunk,
+};
+use tokio::sync::Mutex;
+
+use super::bindings::{
+    BindingEntry, BindingMatchKind, BindingScope, clear_binding, list_bindings,
+    normalize_binding_key, purge_all_space_bindings_for_package, purge_global_bindings_for_package,
+    resolve_contract_binding, set_binding,
+};
+use super::content_type::sniff_content_type;
+use super::manifest::{
+    ApprovedMount, CAP_BINDINGS_MANAGE, CAP_DOMAINS_MANAGE, CAP_DOMAINS_READ, CAP_HOME_AGENT,
+    CAP_INTENT_OPEN, CAP_INTENT_SAVE_AS, CAP_MEMBERS_MANAGE, CAP_MEMBERS_READ, CAP_NET_HTTP,
+    CAP_PKG_MANAGE, CAP_PKG_READ, CAP_PUBSUB_EPHEMERAL, CAP_PUBSUB_WATCH, CAP_SERVICE_BACKGROUND,
+    CAP_SHELL_EXEC, CAP_WM, CONTRACT_SURFACE_DESKTOP, LaunchMode, PKG_AGENT, PKG_DESKTOP,
+    RequestedMount, UnitActivation, UnitKind, UnitSpec, UnitTrigger, collect_tree_entries,
+    guess_bundle_mime, is_reserved_system_package, load_safe_icon_data_url, topic_pattern_matches,
+    validate_app_mount_point, validate_event_topic, validate_package_id,
+};
+use super::open::{
+    OpenDecisionKind, OpenHandlerCandidate, OpenResolution, OpenResolveRequest,
+    resolve_open_candidates,
+};
+use super::package::{
+    CatalogSourceCache, PackageAvailabilityScope, PackageSummary, ResolvedRunnablePackage,
+    inspect_catalog_package, install_or_update_package, is_package_installed_in_any_space,
+    list_catalog_packages, list_installed_packages, list_installed_unit_sources,
+    parse_space_id_hex, reconcile_personal_packages, resolve_builtin_package,
+    resolve_runnable_package, uninstall_package,
+};
+use super::personal::{
+    PERSONAL_AGENT_DIR, PERSONAL_PKG_BOOKMARKS_PATH, ensure_personal_dir_all, ready_personal_space,
+};
+use super::sys_tree::SysTree;
+use crate::projectors::NodeKind;
+use crate::vfs::{
+    LocalFsBackend, SpaceResourceBackend, SpaceStreamingWriteTarget, SpaceVfsBackend,
+    map_fabric_err,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TargetKind {
+    SpaceGraphical,
+    SpaceRescue,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProcessKind {
+    Gui,
+    Service,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenTargetInfo {
+    pub handle_id: String,
+    pub path: String,
+    pub display_path: String,
+    pub name: String,
+    pub mime: String,
+    pub action: String,
+    pub writable: bool,
+}
+
+type ResolvedSpaceMountWithEpoch = (Arc<SpaceVfsBackend>, VfsPath, u64);
+
+struct BoundOpenFile {
+    file_vfs_path: VfsPath,
+    source_space_path: Option<VfsPath>,
+    source_space_backend: Option<Arc<SpaceVfsBackend>>,
+    source_resource: Option<Arc<SpaceResourceBackend>>,
+    target_info: OpenTargetInfo,
+}
+
+#[derive(Clone)]
+struct BoundSpaceMount {
+    backend: Arc<SpaceVfsBackend>,
+    mount_point: String,
+    space_subpath: String,
+    writable: bool,
+}
+
+type ExistingOpenHandle = (Arc<AppProcess>, OpenTargetInfo);
+
+pub const SAVE_AS_HEADER_SNIFF_BYTES: usize = 4096;
+
+pub enum ProcessStreamingWriteTarget {
+    Space {
+        space_backend: Arc<SpaceVfsBackend>,
+        stream: Box<SpaceStreamingWriteTarget>,
+        mount_revocation_epoch: u64,
+    },
+    NonSpaceBuffered {
+        vfs_path: VfsPath,
+        mount_revocation_epoch: u64,
+        buffer: Vec<u8>,
+    },
+}
+
+impl ProcessStreamingWriteTarget {
+    pub fn mount_revocation_epoch(&self) -> u64 {
+        match self {
+            Self::Space {
+                mount_revocation_epoch,
+                ..
+            }
+            | Self::NonSpaceBuffered {
+                mount_revocation_epoch,
+                ..
+            } => *mount_revocation_epoch,
+        }
+    }
+
+    pub fn session_id(&self) -> Option<BlobWriteSessionId> {
+        match self {
+            Self::Space { stream, .. } => Some(stream.session_id),
+            Self::NonSpaceBuffered { .. } => None,
+        }
+    }
+
+    pub async fn write_chunk(
+        &mut self,
+        offset: u64,
+        chunk: &[u8],
+        max_non_space_bytes: usize,
+    ) -> Result<(), VfsError> {
+        match self {
+            Self::Space {
+                space_backend,
+                stream,
+                ..
+            } => {
+                space_backend
+                    .feed_streaming_write_chunk(stream, chunk)
+                    .await
+            }
+            Self::NonSpaceBuffered { buffer, .. } => {
+                if offset != buffer.len() as u64 {
+                    return Err(VfsError::Conflict);
+                }
+                let next_len = buffer
+                    .len()
+                    .checked_add(chunk.len())
+                    .ok_or_else(|| VfsError::InvalidInput("write exceeds size limit".into()))?;
+                if next_len > max_non_space_bytes {
+                    return Err(VfsError::InvalidInput(
+                        "non-space write exceeds maximum buffer size".into(),
+                    ));
+                }
+                buffer.extend_from_slice(chunk);
+                Ok(())
+            }
+        }
+    }
+
+    pub async fn commit(&self, proc_ref: &AppProcess) -> Result<Option<String>, VfsError> {
+        proc_ref.verify_streaming_epoch(self.mount_revocation_epoch())?;
+        match self {
+            Self::Space {
+                space_backend,
+                stream,
+                ..
+            } => space_backend.commit_streaming_write(stream).await.map(Some),
+            Self::NonSpaceBuffered {
+                vfs_path, buffer, ..
+            } => {
+                proc_ref.namespace.write(vfs_path, buffer).await?;
+                Ok(None)
+            }
+        }
+    }
+
+    pub async fn abort(&self) -> Result<(), VfsError> {
+        match self {
+            Self::Space {
+                space_backend,
+                stream,
+                ..
+            } => space_backend.abort_streaming_write(stream).await,
+            Self::NonSpaceBuffered { .. } => Ok(()),
+        }
+    }
+}
+
+pub struct SaveAsStreamTarget {
+    pub space_backend: Arc<SpaceVfsBackend>,
+    pub target_space_path: VfsPath,
+    pub file_name: String,
+    pub stream: SpaceStreamingWriteTarget,
+    pub header_preview: Vec<u8>,
+}
+
+impl SaveAsStreamTarget {
+    pub fn capture_header_bytes(&mut self, chunk: &[u8]) {
+        if self.header_preview.len() >= SAVE_AS_HEADER_SNIFF_BYTES {
+            return;
+        }
+        let remaining = SAVE_AS_HEADER_SNIFF_BYTES - self.header_preview.len();
+        let take = remaining.min(chunk.len());
+        self.header_preview.extend_from_slice(&chunk[..take]);
+    }
+}
+
+struct BindSingleFileParams<'a> {
+    backend: Arc<dyn VfsBackend>,
+    backend_path: VfsPath,
+    source_space_path: Option<VfsPath>,
+    source_space_backend: Option<Arc<SpaceVfsBackend>>,
+    source_resource: Option<Arc<SpaceResourceBackend>>,
+    display_path: String,
+    file_name: &'a str,
+    mime: String,
+    action: &'a str,
+    writable: bool,
+}
+
+fn narrow_unit_mounts(
+    approved_mounts: &[ApprovedMount],
+    requested_mounts: &[RequestedMount],
+) -> Result<Vec<ApprovedMount>, VfsError> {
+    let mut narrowed = Vec::new();
+    let mut used_mount_points = BTreeSet::new();
+    for req in requested_mounts {
+        if !used_mount_points.insert(req.mount_point.clone()) {
+            continue;
+        }
+        let req_sub = VfsPath::parse(&req.space_subpath)?;
+        if let Some(granted) = approved_mounts
+            .iter()
+            .find(|g| g.mount_point == req.mount_point)
+        {
+            let granted_sub = VfsPath::parse(&granted.space_subpath)?;
+            let narrowed_subpath = if granted_sub.strip_prefix(&req_sub).is_some() {
+                Some(granted.space_subpath.clone())
+            } else if req_sub.strip_prefix(&granted_sub).is_some() {
+                Some(req.space_subpath.clone())
+            } else {
+                None
+            };
+            if let Some(space_subpath) = narrowed_subpath {
+                narrowed.push(ApprovedMount {
+                    mount_point: req.mount_point.clone(),
+                    space_subpath,
+                    writable: granted.writable && req.writable,
+                });
+            }
+        } else {
+            let mut covering_writable: Option<bool> = None;
+            for granted in approved_mounts {
+                let granted_sub = VfsPath::parse(&granted.space_subpath)?;
+                if req_sub.strip_prefix(&granted_sub).is_some() {
+                    let w = granted.writable && req.writable;
+                    covering_writable = Some(covering_writable.unwrap_or(false) || w);
+                }
+            }
+            if let Some(writable) = covering_writable {
+                narrowed.push(ApprovedMount {
+                    mount_point: req.mount_point.clone(),
+                    space_subpath: req.space_subpath.clone(),
+                    writable,
+                });
+            }
+        }
+    }
+    Ok(narrowed)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcessSummary {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKind,
+    pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
+    pub name: String,
+    pub space_hex: String,
+    pub built_in: bool,
+    pub active_target: Option<OpenTargetInfo>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AppBundleFile {
+    pub path: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LaunchedProcess {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKind,
+    pub app_id: String,
+    #[serde(default)]
+    pub source_space_hex: Option<String>,
+    pub name: String,
+    pub icon_data_url: Option<String>,
+    pub accent: Option<String>,
+    pub ui_kit: bool,
+    pub launch_mode: LaunchMode,
+    pub built_in: bool,
+    pub tree_hash_hex: String,
+    pub entry_path: String,
+    pub entry_html: String,
+    pub app_files: Vec<AppBundleFile>,
+    pub mounts: Vec<MountInfo>,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CommittedOpen {
+    pub reused_existing: bool,
+    pub launched: Option<LaunchedProcess>,
+    pub pid: u64,
+    pub target: OpenTargetInfo,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageInstallOutcome {
+    pub summary: PackageSummary,
+    pub killed_pids: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PackageUninstallOutcome {
+    pub removed: bool,
+    pub killed_pids: Vec<u64>,
+}
+
+enum ResolvedCallerSource {
+    Space {
+        space_path: VfsPath,
+        space_backend: Arc<SpaceVfsBackend>,
+        source_resource: Option<Arc<SpaceResourceBackend>>,
+        display_path: String,
+        writable: bool,
+    },
+    NonSpace {
+        backend: Arc<dyn VfsBackend>,
+        backend_path: VfsPath,
+        display_path: String,
+        writable: bool,
+    },
+}
+
+enum ResolvedOpenHandle {
+    Space {
+        res: Arc<SpaceResourceBackend>,
+        space_backend: Option<Arc<SpaceVfsBackend>>,
+    },
+    NonSpace,
+    NotOpenHandle,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EphemeralObjectBinding {
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub expected_space_path: Option<VfsPath>,
+    pub mount_revocation_epoch: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitTriggerMatch {
+    pub app_id: String,
+    pub source_space_hex: Option<String>,
+    pub unit_id: String,
+    pub unit_kind: UnitKind,
+    pub activation: UnitActivation,
+    pub trigger: UnitTrigger,
+}
+
+pub struct AppProcess {
+    pub pid: u64,
+    pub ppid: Option<u64>,
+    pub kind: ProcessKind,
+    pub unit_id: Option<String>,
+    pub space: Option<SpaceId>,
+    pub source_space: Option<SpaceId>,
+    pub app_id: String,
+    pub name: String,
+    pub built_in: bool,
+    pub safe_mode: bool,
+    pub namespace: Arc<Namespace>,
+    fabric: Arc<dyn FabricFacade>,
+    space_mounts: RwLock<Vec<BoundSpaceMount>>,
+    open_handles: RwLock<Vec<BoundOpenFile>>,
+    capabilities: BTreeSet<String>,
+    next_handle_seq: AtomicU64,
+}
+
+impl AppProcess {
+    pub fn has_capability(&self, capability: &str) -> bool {
+        self.capabilities.contains(capability)
+    }
+
+    pub fn capabilities(&self) -> Vec<String> {
+        self.capabilities.iter().cloned().collect()
+    }
+
+    pub fn require_space(&self) -> Result<SpaceId, VfsError> {
+        self.space.ok_or(VfsError::PermissionDenied)
+    }
+
+    pub fn has_domain_mount(&self, domain: AccessDomainId, require_writable: bool) -> bool {
+        if self.namespace.is_invalidated() {
+            return false;
+        }
+        let Ok(mounts) = self.space_mounts.read() else {
+            return false;
+        };
+        mounts
+            .iter()
+            .any(|m| m.backend.domain() == domain && (!require_writable || m.writable))
+    }
+
+    pub fn fork_shell_namespace(&self) -> Result<Arc<Namespace>, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        if self.has_capability(CAP_NET_HTTP) || self.has_capability(CAP_HOME_AGENT) {
+            return Ok(Arc::new(Namespace::masked_view(
+                Arc::clone(&self.namespace),
+                [VfsPath::parse("/var")?, VfsPath::parse("/home")?],
+            )?));
+        }
+        Ok(Arc::clone(&self.namespace))
+    }
+
+    fn resolve_open_handle(
+        &self,
+        vfs_path: &VfsPath,
+        require_writable: bool,
+    ) -> Result<ResolvedOpenHandle, VfsError> {
+        let handles = self
+            .open_handles
+            .read()
+            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+        for h in handles.iter() {
+            if &h.file_vfs_path == vfs_path {
+                if require_writable && !h.target_info.writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                return Ok(match &h.source_resource {
+                    Some(res) => ResolvedOpenHandle::Space {
+                        res: Arc::clone(res),
+                        space_backend: h.source_space_backend.clone(),
+                    },
+                    None => ResolvedOpenHandle::NonSpace,
+                });
+            }
+        }
+        Ok(ResolvedOpenHandle::NotOpenHandle)
+    }
+
+    fn resolve_space_mount_with_epoch(
+        &self,
+        vfs_path: &VfsPath,
+        require_writable: bool,
+    ) -> Result<ResolvedSpaceMountWithEpoch, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        {
+            let handles = self
+                .open_handles
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            let epoch = self.namespace.mount_revocation_epoch();
+            for h in handles.iter() {
+                if &h.file_vfs_path == vfs_path {
+                    if require_writable && !h.target_info.writable {
+                        return Err(VfsError::ReadOnly);
+                    }
+                    let sp = h.source_space_path.clone().ok_or(VfsError::NotFound)?;
+                    let sb = h.source_space_backend.clone().ok_or(VfsError::NotFound)?;
+                    return Ok((sb, sp, epoch));
+                }
+            }
+        }
+
+        let mounts = self
+            .space_mounts
+            .read()
+            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+        let epoch = self.namespace.mount_revocation_epoch();
+        let mut best: Option<(usize, &BoundSpaceMount, VfsPath)> = None;
+        for m in mounts.iter() {
+            let mp = VfsPath::parse(&m.mount_point)?;
+            if let Some(rel) = vfs_path.strip_prefix(&mp) {
+                let depth = mp.as_str().len();
+                if best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
+                    best = Some((depth, m, rel));
+                }
+            }
+        }
+        let (_, matched, rel) = best.ok_or(VfsError::NotFound)?;
+        if require_writable && !matched.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let sub = VfsPath::parse(&matched.space_subpath)?;
+        let resolved_path = if rel.is_root() {
+            sub
+        } else {
+            sub.join(rel.as_str().trim_start_matches('/'))?
+        };
+        Ok((Arc::clone(&matched.backend), resolved_path, epoch))
+    }
+
+    pub fn resolve_space_mount(
+        &self,
+        vfs_path: &VfsPath,
+        require_writable: bool,
+    ) -> Result<(Arc<SpaceVfsBackend>, VfsPath), VfsError> {
+        self.resolve_space_mount_with_epoch(vfs_path, require_writable)
+            .map(|(backend, path, _)| (backend, path))
+    }
+
+    pub async fn resolve_ephemeral_binding(
+        &self,
+        vfs_path: &VfsPath,
+        require_writable: bool,
+    ) -> Result<EphemeralObjectBinding, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        {
+            let handles = self
+                .open_handles
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            let epoch = self.namespace.mount_revocation_epoch();
+            for h in handles.iter() {
+                if &h.file_vfs_path == vfs_path {
+                    if require_writable && !h.target_info.writable {
+                        return Err(VfsError::ReadOnly);
+                    }
+                    return match &h.source_resource {
+                        Some(res) => Ok(EphemeralObjectBinding {
+                            domain: res.domain(),
+                            object: res.object(),
+                            expected_space_path: None,
+                            mount_revocation_epoch: epoch,
+                        }),
+                        None => Err(VfsError::PermissionDenied),
+                    };
+                }
+            }
+        }
+        let (space_backend, space_path, mount_revocation_epoch) =
+            self.resolve_space_mount_with_epoch(vfs_path, require_writable)?;
+        let resolved = space_backend.resolve_object_ref(&space_path).await?;
+        if resolved.kind == NodeKind::Dir {
+            return Err(VfsError::IsADirectory);
+        }
+        Ok(EphemeralObjectBinding {
+            domain: resolved.domain,
+            object: resolved.object,
+            expected_space_path: Some(space_path),
+            mount_revocation_epoch,
+        })
+    }
+
+    pub fn verify_ephemeral_binding_with_epoch(
+        &self,
+        vfs_path: &VfsPath,
+        expected_space_path: Option<&VfsPath>,
+        expected_domain: AccessDomainId,
+        expected_object: ObjectId,
+    ) -> Option<u64> {
+        if self.namespace.is_invalidated() {
+            return None;
+        }
+        match expected_space_path {
+            None => {
+                let handles = self.open_handles.read().ok()?;
+                let epoch = self.namespace.mount_revocation_epoch();
+                handles
+                    .iter()
+                    .any(|h| {
+                        &h.file_vfs_path == vfs_path
+                            && h.source_resource.as_ref().is_some_and(|res| {
+                                res.domain() == expected_domain && res.object() == expected_object
+                            })
+                    })
+                    .then_some(epoch)
+            }
+            Some(exp_space_path) => self
+                .resolve_space_mount_with_epoch(vfs_path, false)
+                .ok()
+                .and_then(|(sb, cur, epoch)| {
+                    (sb.domain() == expected_domain && &cur == exp_space_path).then_some(epoch)
+                }),
+        }
+    }
+
+    fn resolve_caller_source(&self, vfs_path: &VfsPath) -> Result<ResolvedCallerSource, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        {
+            let handles = self
+                .open_handles
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            for h in handles.iter() {
+                if &h.file_vfs_path == vfs_path
+                    && let Some(ref sb) = h.source_space_backend
+                    && (h.source_space_path.is_some() || h.source_resource.is_some())
+                {
+                    return Ok(ResolvedCallerSource::Space {
+                        space_path: h.source_space_path.clone().unwrap_or_else(VfsPath::root),
+                        space_backend: Arc::clone(sb),
+                        source_resource: h.source_resource.clone(),
+                        display_path: h.target_info.display_path.clone(),
+                        writable: h.target_info.writable,
+                    });
+                }
+            }
+        }
+
+        let mounts = self
+            .space_mounts
+            .read()
+            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+        let mut best: Option<(usize, &BoundSpaceMount, VfsPath)> = None;
+        for m in mounts.iter() {
+            let mp = VfsPath::parse(&m.mount_point)?;
+            if let Some(rel) = vfs_path.strip_prefix(&mp) {
+                let depth = mp.as_str().len();
+                if best.as_ref().is_none_or(|(d, _, _)| depth >= *d) {
+                    best = Some((depth, m, rel));
+                }
+            }
+        }
+        if let Some((_, matched, rel)) = best {
+            let sub = VfsPath::parse(&matched.space_subpath)?;
+            let space_path = if rel.is_root() {
+                sub
+            } else {
+                sub.join(rel.as_str().trim_start_matches('/'))?
+            };
+            let display_path = if space_path.is_root() {
+                matched.mount_point.clone()
+            } else {
+                format!("{}{}", matched.mount_point, space_path.as_str())
+            };
+            return Ok(ResolvedCallerSource::Space {
+                space_path,
+                space_backend: Arc::clone(&matched.backend),
+                source_resource: None,
+                display_path,
+                writable: matched.writable,
+            });
+        }
+
+        Ok(ResolvedCallerSource::NonSpace {
+            backend: Arc::new(NamespaceReadBridge(Arc::clone(&self.namespace))),
+            backend_path: vfs_path.clone(),
+            display_path: vfs_path.as_str().to_owned(),
+            writable: false,
+        })
+    }
+
+    pub async fn vfs_open_handle(&self, path: &VfsPath, writable: bool) -> Result<u64, VfsError> {
+        self.namespace.open(path, writable).await.map(|h| h.0)
+    }
+
+    pub async fn vfs_read_handle_range(
+        &self,
+        handle_id: u64,
+        offset: u64,
+        len: u64,
+    ) -> Result<VfsReadChunk, VfsError> {
+        self.namespace
+            .read_handle_range(HandleId(handle_id), offset, len)
+            .await
+    }
+
+    pub async fn vfs_write_cas(
+        &self,
+        path: &VfsPath,
+        data: &[u8],
+        expected_version_hex: Option<&str>,
+    ) -> Result<Option<String>, VfsError> {
+        self.namespace
+            .write_cas(path, data, expected_version_hex)
+            .await
+    }
+
+    pub fn vfs_close_handle(&self, handle_id: u64) -> Result<(), VfsError> {
+        self.namespace.close_handle(HandleId(handle_id))
+    }
+
+    pub fn verify_streaming_epoch(&self, expected_epoch: u64) -> Result<(), VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        if self.namespace.mount_revocation_epoch() != expected_epoch {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    pub async fn begin_streaming_write(
+        &self,
+        vfs_path: &VfsPath,
+        expected_version_hex: Option<&str>,
+    ) -> Result<ProcessStreamingWriteTarget, VfsError> {
+        if self.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        let epoch = self.namespace.mount_revocation_epoch();
+        match self.resolve_open_handle(vfs_path, true)? {
+            ResolvedOpenHandle::Space { res, space_backend } => {
+                let space_backend = match space_backend {
+                    Some(sb) => sb,
+                    None => Arc::new(SpaceVfsBackend::for_domain(
+                        Arc::clone(&self.fabric),
+                        res.domain(),
+                    )),
+                };
+                let stream = res
+                    .begin_streaming_write(
+                        expected_version_hex.map(str::to_owned),
+                        BlobCompressionPolicy::default(),
+                    )
+                    .await?;
+                return Ok(ProcessStreamingWriteTarget::Space {
+                    space_backend,
+                    stream: Box::new(stream),
+                    mount_revocation_epoch: epoch,
+                });
+            }
+            ResolvedOpenHandle::NonSpace => {
+                if expected_version_hex.is_some() {
+                    return Err(VfsError::Unsupported);
+                }
+                return Ok(ProcessStreamingWriteTarget::NonSpaceBuffered {
+                    vfs_path: vfs_path.clone(),
+                    mount_revocation_epoch: epoch,
+                    buffer: Vec::new(),
+                });
+            }
+            ResolvedOpenHandle::NotOpenHandle => {}
+        }
+
+        match self.resolve_space_mount_with_epoch(vfs_path, true) {
+            Ok((space_backend, space_path, mount_revocation_epoch)) => {
+                let stream = space_backend
+                    .begin_streaming_write(
+                        &space_path,
+                        expected_version_hex.map(str::to_owned),
+                        BlobCompressionPolicy::default(),
+                    )
+                    .await?;
+                Ok(ProcessStreamingWriteTarget::Space {
+                    space_backend,
+                    stream: Box::new(stream),
+                    mount_revocation_epoch,
+                })
+            }
+            Err(VfsError::NotFound) => {
+                let mounts = self.namespace.mounts()?;
+                let mut best: Option<(usize, MountInfo)> = None;
+                for m in mounts {
+                    if vfs_path.strip_prefix(&m.mount_point).is_some() {
+                        let depth = m.mount_point.as_str().len();
+                        if best.as_ref().is_none_or(|(d, _)| depth >= *d) {
+                            best = Some((depth, m));
+                        }
+                    }
+                }
+                let Some((_, matched)) = best else {
+                    return match self.namespace.stat(vfs_path).await {
+                        Ok(_) => Err(VfsError::ReadOnly),
+                        Err(e) => Err(e),
+                    };
+                };
+                if !matched.writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                if expected_version_hex.is_some() {
+                    return Err(VfsError::Unsupported);
+                }
+                match self.namespace.stat(vfs_path).await {
+                    Ok(st) if st.kind == VfsNodeKind::Directory => Err(VfsError::IsADirectory),
+                    Ok(_) | Err(VfsError::NotFound) => {
+                        Ok(ProcessStreamingWriteTarget::NonSpaceBuffered {
+                            vfs_path: vfs_path.clone(),
+                            mount_revocation_epoch: epoch,
+                            buffer: Vec::new(),
+                        })
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn file_history(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileVersion>, VfsError> {
+        self.namespace.file_history(vfs_path).await
+    }
+
+    pub async fn read_tips(&self, vfs_path: &VfsPath) -> Result<Vec<VfsFileTip>, VfsError> {
+        self.namespace.read_tips(vfs_path).await
+    }
+
+    pub async fn read_version(
+        &self,
+        vfs_path: &VfsPath,
+        version_hex: &str,
+    ) -> Result<Vec<u8>, VfsError> {
+        self.namespace.read_version(vfs_path, version_hex).await
+    }
+
+    pub async fn merge_write(
+        &self,
+        vfs_path: &VfsPath,
+        parent_version_hexes: &[String],
+        data: &[u8],
+    ) -> Result<Option<String>, VfsError> {
+        self.namespace
+            .merge_write(vfs_path, parent_version_hexes, data)
+            .await
+    }
+
+    pub async fn vfs_create_log(&self, path: &VfsPath, flags: u8) -> Result<(), VfsError> {
+        self.namespace.create_log(path, flags).await
+    }
+
+    pub async fn vfs_append_log(
+        &self,
+        path: &VfsPath,
+        body: &[u8],
+    ) -> Result<VfsLogEvent, VfsError> {
+        self.namespace.append_log(path, body).await
+    }
+
+    pub async fn vfs_mutate_log(
+        &self,
+        path: &VfsPath,
+        owner_hex: &str,
+        nonce_hex: &str,
+        parent_record_hexes: &[String],
+        op: VfsLogMutationOp,
+    ) -> Result<String, VfsError> {
+        self.namespace
+            .mutate_log(path, owner_hex, nonce_hex, parent_record_hexes, op)
+            .await
+    }
+
+    pub async fn vfs_read_log(
+        &self,
+        path: &VfsPath,
+        cursor: Option<&str>,
+        limit: u32,
+        direction: VfsLogReadDirection,
+    ) -> Result<VfsLogReadPage, VfsError> {
+        self.namespace
+            .read_log(path, cursor, limit, direction)
+            .await
+    }
+
+    fn bind_single_file_handle(
+        &self,
+        params: BindSingleFileParams<'_>,
+    ) -> Result<OpenTargetInfo, VfsError> {
+        let seq = self.next_handle_seq.fetch_add(1, Ordering::Relaxed);
+        let handle_id = format!("h{seq}");
+        let mount_point = VfsPath::parse(&format!("/open/{handle_id}"))?;
+        let file_vfs_path = mount_point.join_segment(params.file_name)?;
+        // `SpaceResourceBackend` already presents a root directory containing `file_name`!
+        let mount_backend: Arc<dyn VfsBackend> = match &params.source_resource {
+            Some(res_backend) => Arc::clone(res_backend) as Arc<dyn VfsBackend>,
+            None => Arc::new(SingleFileBackend::new(
+                params.backend,
+                params.backend_path,
+                params.file_name,
+                params.writable,
+            )),
+        };
+        self.namespace.bind(
+            mount_point,
+            mount_backend,
+            params.writable,
+            format!("open:{}", params.file_name),
+        )?;
+        let target_info = OpenTargetInfo {
+            handle_id,
+            path: file_vfs_path.as_str().to_owned(),
+            display_path: params.display_path,
+            name: params.file_name.to_owned(),
+            mime: params.mime,
+            action: params.action.to_owned(),
+            writable: params.writable,
+        };
+        let mut handles = self
+            .open_handles
+            .write()
+            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+        handles.push(BoundOpenFile {
+            file_vfs_path,
+            source_space_path: params.source_space_path,
+            source_space_backend: params.source_space_backend,
+            source_resource: params.source_resource,
+            target_info: target_info.clone(),
+        });
+        Ok(target_info)
+    }
+}
+
+struct NamespaceReadBridge(Arc<Namespace>);
+
+impl VfsBackend for NamespaceReadBridge {
+    fn stat<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<space_vfs::VfsStat, VfsError>> {
+        Box::pin(async move { self.0.stat(path).await })
+    }
+    fn readdir<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<space_vfs::VfsDirEntry>, VfsError>> {
+        Box::pin(async move { self.0.readdir(path).await })
+    }
+    fn read<'a>(&'a self, path: &'a VfsPath) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move { self.0.read(path).await })
+    }
+    fn write<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn mkdir<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn mkdir_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn write_with_policy<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _data: &'a [u8],
+        _policy: space_vfs::VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn remove<'a>(&'a self, _path: &'a VfsPath) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+    fn rename<'a>(
+        &'a self,
+        _from: &'a VfsPath,
+        _to: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<(), VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct PersonalReconcileWatermark {
+    personal_space: SpaceId,
+    bookmarks_target: (AccessDomainId, ObjectId),
+    bookmarks_tips: Vec<String>,
+    ready_spaces: BTreeSet<SpaceId>,
+    registry_generation: u64,
+}
+
+pub struct ProcessManager {
+    fabric: Arc<dyn FabricFacade>,
+    sys: Arc<SysTree>,
+    local_fs: Arc<LocalFsBackend>,
+    processes: RwLock<BTreeMap<u64, Arc<AppProcess>>>,
+    next_pid: AtomicU64,
+    registry_lock: Mutex<()>,
+    registry_generation: AtomicU64,
+    personal_reconcile_watermark: StdMutex<Option<PersonalReconcileWatermark>>,
+    catalog_cache: CatalogSourceCache,
+}
+
+impl ProcessManager {
+    pub fn with_sys_tree(fabric: Arc<dyn FabricFacade>, sys: Arc<SysTree>) -> Self {
+        let local_fs = Arc::new(LocalFsBackend::for_user_local(Arc::clone(&fabric)));
+        Self {
+            fabric,
+            sys,
+            local_fs,
+            processes: RwLock::new(BTreeMap::new()),
+            next_pid: AtomicU64::new(1),
+            registry_lock: Mutex::new(()),
+            registry_generation: AtomicU64::new(1),
+            personal_reconcile_watermark: StdMutex::new(None),
+            catalog_cache: CatalogSourceCache::default(),
+        }
+    }
+
+    pub fn new(fabric: Arc<dyn FabricFacade>, sys: Arc<StaticTreeBackend>) -> Self {
+        Self::with_sys_tree(fabric, Arc::new(SysTree::from_static(sys)))
+    }
+
+    pub fn sys_tree(&self) -> &Arc<SysTree> {
+        &self.sys
+    }
+
+    pub fn sys_backend(&self) -> &Arc<dyn VfsBackend> {
+        self.sys.backend()
+    }
+
+    async fn list_ready_root_spaces(&self) -> Result<BTreeSet<SpaceId>, VfsError> {
+        let domains = self.fabric.list_domains().await.map_err(map_fabric_err)?;
+        let mut ready = BTreeSet::new();
+        for domain in domains {
+            if let Ok(Some(info)) = self.fabric.domain_info(domain).await
+                && info.parent_domain.is_none()
+                && info.crypto_ready
+                && !info.domain_roots.is_empty()
+            {
+                ready.insert(SpaceId::from_domain(domain));
+            }
+        }
+        Ok(ready)
+    }
+
+    async fn reconcile_personal_cached(&self) -> Result<(), VfsError> {
+        let current_gen = self.registry_generation.load(Ordering::Acquire);
+        let Some(personal) = ready_personal_space(&self.fabric).await? else {
+            return Ok(());
+        };
+        let path = VfsPath::parse(PERSONAL_PKG_BOOKMARKS_PATH)?;
+        let backend = SpaceVfsBackend::for_space(Arc::clone(&self.fabric), personal);
+        let resolved = match backend.resolve_object_ref(&path).await {
+            Ok(obj_ref) => {
+                if obj_ref.kind == NodeKind::Dir {
+                    return Err(VfsError::IsADirectory);
+                }
+                let tips = backend.read_tips(&path).await?;
+                let mut tip_hexes: Vec<String> = tips.into_iter().map(|t| t.version_hex).collect();
+                tip_hexes.sort();
+                Some(((obj_ref.domain, obj_ref.object), tip_hexes))
+            }
+            Err(VfsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+        let Some((target, tip_hexes)) = resolved else {
+            return Ok(());
+        };
+        let ready_spaces = self.list_ready_root_spaces().await?;
+
+        if let Ok(guard) = self.personal_reconcile_watermark.lock()
+            && let Some(ref wm) = *guard
+            && wm.personal_space == personal
+            && wm.bookmarks_target == target
+            && wm.bookmarks_tips == tip_hexes
+            && wm.ready_spaces == ready_spaces
+            && wm.registry_generation == current_gen
+        {
+            return Ok(());
+        }
+
+        let all_settled =
+            Box::pin(reconcile_personal_packages(&self.fabric, &self.local_fs)).await?;
+
+        let after_gen = self.registry_generation.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.personal_reconcile_watermark.lock() {
+            if all_settled {
+                *guard = Some(PersonalReconcileWatermark {
+                    personal_space: personal,
+                    bookmarks_target: target,
+                    bookmarks_tips: tip_hexes,
+                    ready_spaces,
+                    registry_generation: after_gen,
+                });
+            } else {
+                *guard = None;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn invalidate_all(&self) {
+        if let Ok(mut map) = self.processes.write() {
+            for proc_ref in map.values() {
+                proc_ref.namespace.invalidate();
+            }
+            map.clear();
+        }
+    }
+
+    pub fn process(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        let proc_ref = map.get(&pid).ok_or(VfsError::SessionInvalidated)?;
+        if proc_ref.namespace.is_invalidated() {
+            return Err(VfsError::SessionInvalidated);
+        }
+        Ok(Arc::clone(proc_ref))
+    }
+
+    pub fn kill_process(&self, pid: u64) -> Result<Vec<u64>, VfsError> {
+        let mut map = self
+            .processes
+            .write()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        if !map.contains_key(&pid) {
+            return Ok(Vec::new());
+        }
+        let mut to_kill = Vec::new();
+        let mut queue = vec![pid];
+        let mut seen = BTreeSet::new();
+        seen.insert(pid);
+        while let Some(cur) = queue.pop() {
+            to_kill.push(cur);
+            for (child_pid, child_proc) in map.iter() {
+                if child_proc.ppid == Some(cur) && seen.insert(*child_pid) {
+                    queue.push(*child_pid);
+                }
+            }
+        }
+        for target_pid in &to_kill {
+            if let Some(proc_ref) = map.remove(target_pid) {
+                proc_ref.namespace.invalidate();
+            }
+        }
+        Ok(to_kill)
+    }
+
+    pub fn list_processes(&self, space: SpaceId) -> Result<Vec<ProcessSummary>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        let space_hex = hex::encode(space.as_bytes());
+        let mut out = Vec::new();
+        for p in map.values() {
+            if p.space == Some(space) && !p.namespace.is_invalidated() {
+                let active_target = p
+                    .open_handles
+                    .read()
+                    .ok()
+                    .and_then(|hs| hs.last().map(|h| h.target_info.clone()));
+                out.push(ProcessSummary {
+                    pid: p.pid,
+                    ppid: p.ppid,
+                    kind: p.kind,
+                    app_id: p.app_id.clone(),
+                    source_space_hex: p.source_space.map(|s| hex::encode(s.as_bytes())),
+                    name: p.name.clone(),
+                    space_hex: space_hex.clone(),
+                    built_in: p.built_in,
+                    active_target,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn space_is_writable(&self, space: SpaceId) -> Result<bool, VfsError> {
+        let info = self
+            .fabric
+            .domain_info(space.default_domain())
+            .await
+            .map_err(map_fabric_err)?
+            .ok_or(VfsError::NotFound)?;
+        Ok(!info.frozen
+            && !info.parent_access_blocked
+            && matches!(info.local_role, Some(role) if role.can_edit()))
+    }
+}
+
+struct SpawnProcessOptions {
+    ppid: Option<u64>,
+    kind: ProcessKind,
+    unit_id: Option<String>,
+    can_write_space: bool,
+    safe_mode: bool,
+}
+
+impl ProcessManager {
+    async fn build_and_register_process(
+        &self,
+        space: Option<SpaceId>,
+        pkg: ResolvedRunnablePackage,
+        opts: SpawnProcessOptions,
+    ) -> Result<(Arc<AppProcess>, LaunchedProcess), VfsError> {
+        let SpawnProcessOptions {
+            ppid,
+            kind,
+            unit_id,
+            can_write_space,
+            safe_mode,
+        } = opts;
+        let pid = self.next_pid.fetch_add(1, Ordering::Relaxed);
+        let space_hex = space.map_or_else(|| "user".to_owned(), |s| hex::encode(s.as_bytes()));
+        let var_backend = match space {
+            Some(s) => Arc::new(LocalFsBackend::for_app_var_scoped(
+                Arc::clone(&self.fabric),
+                s,
+                pkg.source_space_hex.as_deref(),
+                &pkg.app_id,
+            )),
+            None => Arc::new(LocalFsBackend::for_app_local(
+                Arc::clone(&self.fabric),
+                &pkg.app_id,
+            )),
+        };
+        let dev_backend = Arc::new(DevBackend::new(pid, &space_hex, &pkg.app_id));
+
+        let granted_caps: BTreeSet<String> = pkg.approved_capabilities.iter().cloned().collect();
+        let ns = Arc::new(Namespace::new());
+
+        if granted_caps.contains(CAP_WM) || granted_caps.contains(CAP_SHELL_EXEC) {
+            ns.bind(
+                VfsPath::parse("/sys")?,
+                self.sys.backend().clone(),
+                false,
+                "sys",
+            )?;
+        } else {
+            let sdk_sub = Arc::new(SubtreeBackend::new(
+                self.sys.backend().clone(),
+                VfsPath::parse("/sdk")?,
+            ));
+            ns.bind(VfsPath::parse("/sys/sdk")?, sdk_sub, false, "sys-sdk")?;
+        }
+        ns.bind(
+            VfsPath::parse("/var")?,
+            var_backend,
+            true,
+            format!("var:{}", pkg.app_id),
+        )?;
+        ns.bind(VfsPath::parse("/dev")?, dev_backend, true, "dev")?;
+
+        let mut effective_mounts: Vec<BoundSpaceMount> =
+            Vec::with_capacity(pkg.approved_mounts.len() + 1);
+
+        if pkg.built_in
+            && granted_caps.contains(CAP_HOME_AGENT)
+            && let Some(personal) = ready_personal_space(&self.fabric).await?
+        {
+            let agent_root = VfsPath::parse(PERSONAL_AGENT_DIR)?;
+            let sessions_dir = agent_root.join_segment("sessions")?;
+            ensure_personal_dir_all(&self.fabric, personal, &sessions_dir).await?;
+            let personal_backend = Arc::new(SpaceVfsBackend::for_space(
+                Arc::clone(&self.fabric),
+                personal,
+            ));
+            let sub: Arc<dyn VfsBackend> =
+                Arc::new(SubtreeBackend::new(personal_backend.clone(), agent_root));
+            ns.bind(VfsPath::parse("/home")?, sub, true, "home:agent")?;
+            effective_mounts.push(BoundSpaceMount {
+                backend: personal_backend,
+                mount_point: "/home".to_owned(),
+                space_subpath: PERSONAL_AGENT_DIR.to_owned(),
+                writable: true,
+            });
+        }
+
+        let app_backend = pkg.app_backend;
+        let mut raw_files = Vec::new();
+        collect_tree_entries(&*app_backend, &VfsPath::root(), &mut raw_files).await?;
+        let icon_data_url = load_safe_icon_data_url(
+            &*app_backend,
+            &VfsPath::root(),
+            pkg.manifest.icon.as_deref(),
+        )
+        .await;
+        let app_files: Vec<AppBundleFile> = raw_files
+            .into_iter()
+            .map(|(path, bytes)| {
+                let mime = guess_bundle_mime(&path, &bytes);
+                AppBundleFile { path, mime, bytes }
+            })
+            .collect();
+
+        ns.bind(
+            VfsPath::parse("/app")?,
+            app_backend,
+            false,
+            format!("app:{}", pkg.app_id),
+        )?;
+
+        if let Some(default_space) = space {
+            let space_backend = Arc::new(SpaceVfsBackend::for_space(
+                Arc::clone(&self.fabric),
+                default_space,
+            ));
+            for mut m in pkg.approved_mounts {
+                m.writable = m.writable && can_write_space;
+                let mp = validate_app_mount_point(&m.mount_point)?;
+                let space_sub = VfsPath::parse(&m.space_subpath)?;
+                let sub: Arc<dyn VfsBackend> = if m.writable {
+                    Arc::new(SubtreeBackend::new(space_backend.clone(), space_sub))
+                } else {
+                    Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                        space_backend.clone(),
+                        space_sub,
+                    ))))
+                };
+                ns.bind(mp, sub, m.writable, format!("grant:{}", m.space_subpath))?;
+                effective_mounts.push(BoundSpaceMount {
+                    backend: Arc::clone(&space_backend),
+                    mount_point: m.mount_point,
+                    space_subpath: m.space_subpath,
+                    writable: m.writable,
+                });
+            }
+        }
+
+        let entry_path = VfsPath::parse("/app")?.join(&pkg.manifest.entry)?;
+        let entry_bytes = ns.read(&entry_path).await?;
+        let entry_html = String::from_utf8(entry_bytes)
+            .map_err(|_| VfsError::InvalidInput("app entry HTML must be UTF-8".into()))?;
+        let mounts = ns.mounts()?;
+        let caps_vec: Vec<String> = granted_caps.iter().cloned().collect();
+
+        let proc_arc = Arc::new(AppProcess {
+            pid,
+            ppid,
+            kind,
+            unit_id,
+            space,
+            source_space: pkg.source_space,
+            app_id: pkg.app_id.clone(),
+            name: pkg.manifest.name.clone(),
+            built_in: pkg.built_in,
+            safe_mode,
+            namespace: ns,
+            fabric: Arc::clone(&self.fabric),
+            space_mounts: RwLock::new(effective_mounts),
+            open_handles: RwLock::new(Vec::new()),
+            capabilities: granted_caps,
+            next_handle_seq: AtomicU64::new(1),
+        });
+
+        {
+            let mut map = self
+                .processes
+                .write()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.insert(pid, Arc::clone(&proc_arc));
+        }
+
+        let launched = LaunchedProcess {
+            pid,
+            ppid,
+            kind,
+            app_id: pkg.app_id,
+            source_space_hex: pkg.source_space_hex,
+            name: pkg.manifest.name,
+            icon_data_url,
+            accent: pkg.manifest.accent,
+            ui_kit: pkg.manifest.ui_kit,
+            launch_mode: pkg.manifest.launch_mode,
+            built_in: pkg.built_in,
+            tree_hash_hex: pkg.tree_hash_hex,
+            entry_path: entry_path.as_str().to_owned(),
+            entry_html,
+            app_files,
+            mounts,
+            capabilities: caps_vec,
+        };
+        Ok((proc_arc, launched))
+    }
+
+    pub async fn sync_personal_state(&self) -> Result<(), VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.reconcile_personal_cached().await
+    }
+
+    pub async fn spawn_desktop(
+        &self,
+        space: SpaceId,
+        target: TargetKind,
+    ) -> Result<LaunchedProcess, VfsError> {
+        let can_write = self.space_is_writable(space).await?;
+        let rescue_mode = target == TargetKind::SpaceRescue;
+        let _guard = self.registry_lock.lock().await;
+        if !rescue_mode {
+            self.reconcile_personal_cached().await?;
+        }
+        let resolved = if rescue_mode {
+            resolve_runnable_package(
+                &self.fabric,
+                &self.sys,
+                &self.local_fs,
+                &self.catalog_cache,
+                space,
+                None,
+                PKG_DESKTOP,
+                true,
+            )
+            .await?
+        } else {
+            let bindings = list_bindings(&self.fabric, &self.local_fs, space).await?;
+            if let Some(binding) = resolve_contract_binding(&bindings, CONTRACT_SURFACE_DESKTOP) {
+                match resolve_runnable_package(
+                    &self.fabric,
+                    &self.sys,
+                    &self.local_fs,
+                    &self.catalog_cache,
+                    space,
+                    binding.target_source_space_hex.as_deref(),
+                    &binding.target_package_id,
+                    false,
+                )
+                .await
+                {
+                    Ok(pkg) if pkg.manifest.provides_contract(CONTRACT_SURFACE_DESKTOP) => pkg,
+                    _ => {
+                        resolve_runnable_package(
+                            &self.fabric,
+                            &self.sys,
+                            &self.local_fs,
+                            &self.catalog_cache,
+                            space,
+                            None,
+                            PKG_DESKTOP,
+                            false,
+                        )
+                        .await?
+                    }
+                }
+            } else {
+                resolve_runnable_package(
+                    &self.fabric,
+                    &self.sys,
+                    &self.local_fs,
+                    &self.catalog_cache,
+                    space,
+                    None,
+                    PKG_DESKTOP,
+                    false,
+                )
+                .await?
+            }
+        };
+        drop(_guard);
+        let (_, launched) = self
+            .build_and_register_process(
+                Some(space),
+                resolved,
+                SpawnProcessOptions {
+                    ppid: None,
+                    kind: ProcessKind::Gui,
+                    unit_id: None,
+                    can_write_space: can_write,
+                    safe_mode: rescue_mode,
+                },
+            )
+            .await?;
+        Ok(launched)
+    }
+
+    pub async fn spawn_standalone_app(&self, app_id: &str) -> Result<LaunchedProcess, VfsError> {
+        validate_package_id(app_id)?;
+        if app_id == PKG_DESKTOP || !is_reserved_system_package(app_id) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let resolved = resolve_builtin_package(&self.sys, app_id).await?;
+        if resolved
+            .manifest
+            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (_, launched) = self
+            .build_and_register_process(
+                None,
+                resolved,
+                SpawnProcessOptions {
+                    ppid: None,
+                    kind: ProcessKind::Gui,
+                    unit_id: None,
+                    can_write_space: false,
+                    safe_mode: false,
+                },
+            )
+            .await?;
+        Ok(launched)
+    }
+
+    pub async fn spawn_app_from(
+        &self,
+        desktop_pid: u64,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<LaunchedProcess, VfsError> {
+        validate_package_id(app_id)?;
+        if app_id == PKG_DESKTOP || app_id == PKG_AGENT {
+            return Err(VfsError::PermissionDenied);
+        }
+        let desktop = self.ensure_wm(desktop_pid)?;
+        let desktop_space = desktop.require_space()?;
+        let can_write = self.space_is_writable(desktop_space).await?;
+        let _guard = self.registry_lock.lock().await;
+        if !desktop.safe_mode {
+            self.reconcile_personal_cached().await?;
+        }
+        let resolved = resolve_runnable_package(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            desktop_space,
+            source_space_hex,
+            app_id,
+            desktop.safe_mode,
+        )
+        .await?;
+        drop(_guard);
+        if resolved
+            .manifest
+            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let (_, launched) = self
+            .build_and_register_process(
+                Some(desktop_space),
+                resolved,
+                SpawnProcessOptions {
+                    ppid: Some(desktop_pid),
+                    kind: ProcessKind::Gui,
+                    unit_id: None,
+                    can_write_space: can_write,
+                    safe_mode: desktop.safe_mode,
+                },
+            )
+            .await?;
+        Ok(launched)
+    }
+
+    pub fn list_processes_for_pid(&self, pid: u64) -> Result<Vec<ProcessSummary>, VfsError> {
+        let proc_ref = self.ensure_wm(pid)?;
+        self.list_processes(proc_ref.require_space()?)
+    }
+
+    async fn list_installed_unlocked(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        self.reconcile_personal_cached().await?;
+        list_installed_packages(&self.sys, &self.local_fs, space).await
+    }
+
+    pub async fn list_installed_packages(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.list_installed_unlocked(space).await
+    }
+
+    pub async fn list_installed_packages_for_pid(
+        &self,
+        pid: u64,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        let proc_ref = self.ensure_pkg_read(pid)?;
+        self.list_installed_packages(proc_ref.require_space()?)
+            .await
+    }
+
+    pub async fn list_catalog_packages(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.reconcile_personal_cached().await?;
+        list_catalog_packages(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            space,
+        )
+        .await
+    }
+
+    pub async fn list_catalog_packages_for_pid(
+        &self,
+        pid: u64,
+    ) -> Result<Vec<PackageSummary>, VfsError> {
+        let proc_ref = self.ensure_pkg_read(pid)?;
+        self.list_catalog_packages(proc_ref.require_space()?).await
+    }
+
+    pub async fn inspect_catalog_package(
+        &self,
+        space: SpaceId,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<PackageSummary, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.reconcile_personal_cached().await?;
+        inspect_catalog_package(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            space,
+            source_space_hex,
+            app_id,
+        )
+        .await
+    }
+
+    pub async fn inspect_catalog_package_for_pid(
+        &self,
+        pid: u64,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<PackageSummary, VfsError> {
+        let proc_ref = self.ensure_pkg_read(pid)?;
+        self.inspect_catalog_package(proc_ref.require_space()?, source_space_hex, app_id)
+            .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn install_or_update_package(
+        &self,
+        target_space: SpaceId,
+        source_space: Option<SpaceId>,
+        app_id: &str,
+        approved_mounts: Vec<ApprovedMount>,
+        approved_capabilities: Vec<String>,
+        availability: PackageAvailabilityScope,
+        installed_at_ms: u64,
+    ) -> Result<PackageInstallOutcome, VfsError> {
+        let src_space = source_space.unwrap_or(target_space);
+        let _guard = self.registry_lock.lock().await;
+        self.reconcile_personal_cached().await?;
+        let summary = Box::pin(install_or_update_package(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            target_space,
+            src_space,
+            app_id,
+            approved_mounts,
+            approved_capabilities,
+            availability,
+            installed_at_ms,
+        ))
+        .await?;
+        self.registry_generation.fetch_add(1, Ordering::AcqRel);
+        let killed_pids = self.kill_processes_for_package(Some(src_space), app_id)?;
+        Ok(PackageInstallOutcome {
+            summary,
+            killed_pids,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn install_or_update_package_for_pid(
+        &self,
+        pid: u64,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        approved_mounts: Vec<ApprovedMount>,
+        approved_capabilities: Vec<String>,
+        availability: PackageAvailabilityScope,
+        installed_at_ms: u64,
+    ) -> Result<PackageInstallOutcome, VfsError> {
+        let proc_ref = self.ensure_pkg_manage(pid)?;
+        let target_space = proc_ref.require_space()?;
+        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(parse_space_id_hex(raw)?),
+            None => None,
+        };
+        Box::pin(self.install_or_update_package(
+            target_space,
+            source_space,
+            app_id,
+            approved_mounts,
+            approved_capabilities,
+            availability,
+            installed_at_ms,
+        ))
+        .await
+    }
+
+    pub async fn uninstall_package(
+        &self,
+        source_space: SpaceId,
+        app_id: &str,
+    ) -> Result<PackageUninstallOutcome, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        self.reconcile_personal_cached().await?;
+        let removed =
+            uninstall_package(&self.fabric, &self.local_fs, source_space, app_id, 0).await?;
+        let mut killed_pids = Vec::new();
+        if removed {
+            self.registry_generation.fetch_add(1, Ordering::AcqRel);
+            let source_hex = hex::encode(source_space.as_bytes());
+            purge_all_space_bindings_for_package(
+                &self.fabric,
+                &self.local_fs,
+                app_id,
+                Some(&source_hex),
+            )
+            .await?;
+            if !is_package_installed_in_any_space(&self.local_fs, Some(&source_hex), app_id).await?
+            {
+                purge_global_bindings_for_package(
+                    &self.fabric,
+                    &self.local_fs,
+                    app_id,
+                    Some(&source_hex),
+                )
+                .await?;
+            }
+            killed_pids = self.kill_processes_for_package(Some(source_space), app_id)?;
+        }
+        Ok(PackageUninstallOutcome {
+            removed,
+            killed_pids,
+        })
+    }
+
+    pub async fn uninstall_package_for_pid(
+        &self,
+        pid: u64,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+    ) -> Result<PackageUninstallOutcome, VfsError> {
+        let proc_ref = self.ensure_pkg_manage(pid)?;
+        let source_space = match source_space_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => parse_space_id_hex(raw)?,
+            None => proc_ref.require_space()?,
+        };
+        self.uninstall_package(source_space, app_id).await
+    }
+
+    fn kill_processes_for_package(
+        &self,
+        source_space: Option<SpaceId>,
+        app_id: &str,
+    ) -> Result<Vec<u64>, VfsError> {
+        let matching: Vec<u64> = {
+            let map = self
+                .processes
+                .read()
+                .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+            map.values()
+                .filter(|p| {
+                    p.app_id == app_id
+                        && p.app_id != PKG_DESKTOP
+                        && source_space.is_none_or(|src| p.source_space == Some(src))
+                })
+                .map(|p| p.pid)
+                .collect()
+        };
+        let mut killed = Vec::new();
+        for pid in matching {
+            killed.extend(self.kill_process(pid)?);
+        }
+        Ok(killed)
+    }
+
+    pub async fn list_bindings(&self, space: SpaceId) -> Result<Vec<BindingEntry>, VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        list_bindings(&self.fabric, &self.local_fs, space).await
+    }
+
+    pub async fn list_bindings_for_pid(&self, pid: u64) -> Result<Vec<BindingEntry>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !(proc_ref.has_capability(CAP_BINDINGS_MANAGE) || proc_ref.has_capability(CAP_WM)) {
+            return Err(VfsError::PermissionDenied);
+        }
+        self.list_bindings(proc_ref.require_space()?).await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn set_binding_for_pid(
+        &self,
+        pid: u64,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+        target_package_id: &str,
+        target_source_space_hex: Option<String>,
+        target_unit_id: Option<String>,
+    ) -> Result<(), VfsError> {
+        let proc_ref = self.ensure_bindings_manage(pid)?;
+        let proc_space = proc_ref.require_space()?;
+        validate_package_id(target_package_id)?;
+        let _guard = self.registry_lock.lock().await;
+        let installed = self.list_installed_unlocked(proc_space).await?;
+        let req_src = target_source_space_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches: Vec<&PackageSummary> = installed
+            .iter()
+            .filter(|p| {
+                p.app_id == target_package_id
+                    && req_src.is_none_or(|s| p.source_space_hex.as_deref() == Some(s))
+            })
+            .collect();
+        let pkg = if matches.is_empty() {
+            return Err(VfsError::NotFound);
+        } else if req_src.is_some() || matches.len() == 1 {
+            matches[0]
+        } else {
+            let cur_hex = hex::encode(proc_space.as_bytes());
+            if let Some(pref) = matches
+                .iter()
+                .find(|p| p.built_in || p.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+            {
+                *pref
+            } else {
+                return Err(VfsError::InvalidInput(format!(
+                    "ambiguous package id '{target_package_id}' across multiple source spaces; specify target_source_space_hex"
+                )));
+            }
+        };
+        if match_kind == BindingMatchKind::Contract {
+            let norm_contract = normalize_binding_key(BindingMatchKind::Contract, key);
+            if !pkg.provides.iter().any(|p| p == &norm_contract) {
+                return Err(VfsError::InvalidInput(format!(
+                    "package '{target_package_id}' does not provide contract '{norm_contract}'"
+                )));
+            }
+        }
+        if let Some(ref uid) = target_unit_id {
+            let trimmed = uid.trim();
+            if !trimmed.is_empty() && !pkg.units.iter().any(|u| u.id == trimmed) {
+                return Err(VfsError::InvalidInput(format!(
+                    "package '{target_package_id}' has no unit '{trimmed}'"
+                )));
+            }
+        }
+        let resolved_src_hex = pkg.source_space_hex.clone();
+        set_binding(
+            &self.fabric,
+            &self.local_fs,
+            proc_space,
+            scope,
+            match_kind,
+            key,
+            target_package_id,
+            resolved_src_hex,
+            target_unit_id,
+        )
+        .await
+    }
+
+    pub async fn clear_binding(
+        &self,
+        space: SpaceId,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+    ) -> Result<(), VfsError> {
+        let _guard = self.registry_lock.lock().await;
+        clear_binding(&self.fabric, &self.local_fs, space, scope, match_kind, key).await
+    }
+
+    pub async fn clear_binding_for_pid(
+        &self,
+        pid: u64,
+        scope: BindingScope,
+        match_kind: BindingMatchKind,
+        key: &str,
+    ) -> Result<(), VfsError> {
+        let proc_ref = self.ensure_bindings_manage(pid)?;
+        self.clear_binding(proc_ref.require_space()?, scope, match_kind, key)
+            .await
+    }
+
+    pub async fn grant_space_mount(
+        &self,
+        pid: u64,
+        target_space: SpaceId,
+        mount_point: &str,
+        space_subpath: &str,
+        writable: bool,
+    ) -> Result<Vec<MountInfo>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if let Some(own_space) = proc_ref.space
+            && own_space != target_space
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        if proc_ref.space != Some(target_space)
+            && let Ok(status) = self.fabric.status().await
+            && let Some(user) = status.user
+            && target_space == SpaceId::personal(user)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let can_write = self.space_is_writable(target_space).await?;
+        let effective_writable = writable && can_write;
+        let mp = validate_app_mount_point(mount_point)?;
+        let sub_path = VfsPath::parse(space_subpath)?;
+        let target_backend = Arc::new(SpaceVfsBackend::for_space(
+            Arc::clone(&self.fabric),
+            target_space,
+        ));
+        let backend: Arc<dyn VfsBackend> = if effective_writable {
+            Arc::new(SubtreeBackend::new(
+                target_backend.clone(),
+                sub_path.clone(),
+            ))
+        } else {
+            Arc::new(ReadOnlyBackend::new(Arc::new(SubtreeBackend::new(
+                target_backend.clone(),
+                sub_path.clone(),
+            ))))
+        };
+        let space_hex = hex::encode(target_space.as_bytes());
+        let norm_mp = mp.as_str().to_owned();
+        let norm_sub = sub_path.as_str().to_owned();
+        proc_ref.namespace.bind(
+            mp,
+            backend,
+            effective_writable,
+            format!("space:{space_hex}:{norm_sub}"),
+        )?;
+
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.retain(|m| m.mount_point != norm_mp);
+            sm.push(BoundSpaceMount {
+                backend: target_backend,
+                mount_point: norm_mp,
+                space_subpath: norm_sub,
+                writable: effective_writable,
+            });
+        }
+        proc_ref.namespace.mounts()
+    }
+
+    pub async fn grant_process_mount(
+        &self,
+        pid: u64,
+        mount_point: &str,
+        space_subpath: &str,
+        writable: bool,
+    ) -> Result<Vec<MountInfo>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        let space = proc_ref.require_space()?;
+        self.grant_space_mount(pid, space, mount_point, space_subpath, writable)
+            .await
+    }
+
+    pub fn revoke_process_mount(
+        &self,
+        pid: u64,
+        mount_point: &str,
+    ) -> Result<Vec<MountInfo>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        let mp = validate_app_mount_point(mount_point)?;
+        let norm_mp = mp.as_str().to_owned();
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            let removed = proc_ref.namespace.unbind(&mp)?;
+            if !removed {
+                return Err(VfsError::NotFound);
+            }
+            sm.retain(|m| m.mount_point != norm_mp);
+        }
+        proc_ref.namespace.mounts()
+    }
+
+    /// Mount an authorized managed child `AccessDomain` under `/domains/<name>` inside `pid`'s namespace
+    /// (invoked exclusively by `com.noosalt.domains@1::mountChild` / `createChild`).
+    pub async fn mount_child_domain(
+        &self,
+        pid: u64,
+        child_domain: AccessDomainId,
+        mount_point: Option<&str>,
+        writable: bool,
+    ) -> Result<(String, bool), VfsError> {
+        let proc_ref = self.ensure_domains_read(pid)?;
+        let own_space = proc_ref.require_space()?;
+        let info = self
+            .fabric
+            .domain_info(child_domain)
+            .await
+            .map_err(map_fabric_err)?
+            .ok_or(VfsError::NotFound)?;
+        if info.parent_domain != Some(own_space.default_domain()) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let child_hex = hex::encode(child_domain.as_bytes());
+        let raw_mp = match mount_point.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_owned(),
+            None => format!("/domains/{child_hex}"),
+        };
+        let mp = VfsPath::parse(&raw_mp)?;
+        let domains_root = VfsPath::parse("/domains")?;
+        let Some(rel) = mp.strip_prefix(&domains_root) else {
+            return Err(VfsError::PermissionDenied);
+        };
+        if rel.is_root() {
+            return Err(VfsError::PermissionDenied);
+        }
+        let can_write = !info.frozen
+            && !info.parent_access_blocked
+            && matches!(info.local_role, Some(role) if role.can_edit());
+        let effective_writable = writable && can_write;
+        let norm_mp = mp.as_str().to_owned();
+        {
+            let sm = proc_ref
+                .space_mounts
+                .read()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            if sm.iter().any(|m| {
+                m.mount_point == norm_mp
+                    && m.backend.domain() == child_domain
+                    && m.writable == effective_writable
+            }) {
+                return Ok((norm_mp, effective_writable));
+            }
+        }
+        let child_backend = Arc::new(SpaceVfsBackend::for_domain(
+            Arc::clone(&self.fabric),
+            child_domain,
+        ));
+        let backend: Arc<dyn VfsBackend> = if effective_writable {
+            Arc::clone(&child_backend) as Arc<dyn VfsBackend>
+        } else {
+            Arc::new(ReadOnlyBackend::new(
+                Arc::clone(&child_backend) as Arc<dyn VfsBackend>
+            ))
+        };
+        proc_ref.namespace.bind(
+            mp,
+            backend,
+            effective_writable,
+            format!("domain:{child_hex}"),
+        )?;
+        {
+            let mut sm = proc_ref
+                .space_mounts
+                .write()
+                .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+            sm.retain(|m| m.mount_point != norm_mp);
+            sm.push(BoundSpaceMount {
+                backend: child_backend,
+                mount_point: norm_mp.clone(),
+                space_subpath: "/".to_owned(),
+                writable: effective_writable,
+            });
+        }
+        Ok((norm_mp, effective_writable))
+    }
+
+    pub fn unmount_child_domain(
+        &self,
+        pid: u64,
+        mount_point: &str,
+    ) -> Result<Option<AccessDomainId>, VfsError> {
+        let proc_ref = self.ensure_domains_read(pid)?;
+        let mp = VfsPath::parse(mount_point)?;
+        let domains_root = VfsPath::parse("/domains")?;
+        let Some(rel) = mp.strip_prefix(&domains_root) else {
+            return Err(VfsError::PermissionDenied);
+        };
+        if rel.is_root() {
+            return Err(VfsError::PermissionDenied);
+        }
+        let norm_mp = mp.as_str().to_owned();
+        let mut sm = proc_ref
+            .space_mounts
+            .write()
+            .map_err(|_| VfsError::Backend("process lock poisoned".into()))?;
+        let removed_domain = sm
+            .iter()
+            .find(|m| m.mount_point == norm_mp)
+            .map(|m| m.backend.domain());
+        let removed = proc_ref.namespace.unbind(&mp)?;
+        if removed {
+            sm.retain(|m| m.mount_point != norm_mp);
+            return Ok(removed_domain);
+        }
+        Ok(None)
+    }
+
+    async fn resolve_open_inner(
+        &self,
+        caller: &AppProcess,
+        raw_path: &str,
+        raw_action: &str,
+        force_chooser: bool,
+    ) -> Result<(OpenResolution, VfsPath, ResolvedCallerSource, bool), VfsError> {
+        if !caller.has_capability(CAP_INTENT_OPEN) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let action = match raw_action.trim().to_ascii_lowercase().as_str() {
+            "view" => "view",
+            "edit" | "" => "edit",
+            other => {
+                return Err(VfsError::InvalidInput(format!(
+                    "unsupported sys.open action '{other}'"
+                )));
+            }
+        };
+
+        let vfs_path = VfsPath::parse(raw_path)?;
+        let st = caller.namespace.stat(&vfs_path).await?;
+        if st.kind == VfsNodeKind::Directory {
+            return Err(VfsError::IsADirectory);
+        }
+        let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
+        let source = caller.resolve_caller_source(&vfs_path)?;
+        let caller_space = caller.require_space()?;
+        let space_writable = self.space_is_writable(caller_space).await?;
+        let source_writable = match &source {
+            ResolvedCallerSource::Space { writable, .. } => *writable && space_writable,
+            ResolvedCallerSource::NonSpace { writable, .. } => *writable,
+        };
+        let effective_writable = source_writable && action == "edit";
+
+        let content = if super::content_type::has_known_extension(file_name) {
+            sniff_content_type(file_name, &[])
+        } else {
+            let prefix_bytes = match caller.namespace.read_range(&vfs_path, 0, 4096).await {
+                Ok(chunk) => chunk.data,
+                Err(VfsError::MissingObject) => Vec::new(),
+                Err(e) => return Err(e),
+            };
+            sniff_content_type(file_name, &prefix_bytes)
+        };
+        let installed = self.list_installed_unlocked(caller_space).await?;
+        let bindings = list_bindings(&self.fabric, &self.local_fs, caller_space).await?;
+
+        let resolution = resolve_open_candidates(
+            &installed,
+            &bindings,
+            &OpenResolveRequest {
+                path: raw_path,
+                file_name,
+                content: &content,
+                action,
+                writable: effective_writable,
+                force_chooser,
+            },
+        );
+        Ok((resolution, vfs_path, source, space_writable))
+    }
+
+    pub async fn resolve_open(
+        &self,
+        caller_pid: u64,
+        raw_path: &str,
+        raw_action: &str,
+        force_chooser: bool,
+    ) -> Result<OpenResolution, VfsError> {
+        let caller = self.process(caller_pid)?;
+        let _guard = self.registry_lock.lock().await;
+        let (resolution, _, _, _) = self
+            .resolve_open_inner(&caller, raw_path, raw_action, force_chooser)
+            .await?;
+        Ok(resolution)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "explicit API/protocol parameters match bridge or workflow call contract"
+    )]
+    pub async fn commit_open(
+        &self,
+        caller_pid: u64,
+        desktop_pid: u64,
+        raw_path: &str,
+        raw_action: &str,
+        target_app_id: &str,
+        target_source_space_hex: Option<&str>,
+        save_binding: Option<(BindingScope, BindingMatchKind)>,
+    ) -> Result<CommittedOpen, VfsError> {
+        let caller = self.process(caller_pid)?;
+        let desktop = self.process(desktop_pid)?;
+        if !caller.has_capability(CAP_INTENT_OPEN) || !desktop.has_capability(CAP_WM) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let caller_space = caller.require_space()?;
+        let desktop_space = desktop.require_space()?;
+        if caller_space != desktop_space {
+            return Err(VfsError::PermissionDenied);
+        }
+        if save_binding.is_some()
+            && !(desktop.has_capability(CAP_BINDINGS_MANAGE)
+                || caller.has_capability(CAP_BINDINGS_MANAGE))
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+
+        let _guard = self.registry_lock.lock().await;
+        let (resolution, vfs_path, source, can_write) =
+            Box::pin(self.resolve_open_inner(&caller, raw_path, raw_action, true)).await?;
+        if resolution.decision == OpenDecisionKind::NoHandler {
+            return Err(VfsError::NotFound);
+        }
+        let req_src = target_source_space_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matching_cands: Vec<&OpenHandlerCandidate> = resolution
+            .candidates
+            .iter()
+            .filter(|c| {
+                c.app_id == target_app_id
+                    && req_src.is_none_or(|s| c.source_space_hex.as_deref() == Some(s))
+            })
+            .collect();
+        let chosen_cand = if matching_cands.is_empty() {
+            return Err(VfsError::PermissionDenied);
+        } else if req_src.is_some() || matching_cands.len() == 1 {
+            matching_cands[0].clone()
+        } else {
+            let cur_hex = hex::encode(caller_space.as_bytes());
+            if let Some(pref) = matching_cands
+                .iter()
+                .find(|c| c.built_in || c.source_space_hex.as_deref() == Some(cur_hex.as_str()))
+            {
+                (*pref).clone()
+            } else {
+                return Err(VfsError::InvalidInput(format!(
+                    "ambiguous handler '{target_app_id}' across multiple source spaces; specify target_source_space_hex"
+                )));
+            }
+        };
+
+        if let Some((scope, match_kind)) = save_binding {
+            let (actual_kind, key) = match match_kind {
+                BindingMatchKind::Extension => {
+                    if resolution.extension.is_empty() {
+                        (BindingMatchKind::MimeExact, resolution.mime.clone())
+                    } else {
+                        (BindingMatchKind::Extension, resolution.extension.clone())
+                    }
+                }
+                BindingMatchKind::MimeExact => {
+                    (BindingMatchKind::MimeExact, resolution.mime.clone())
+                }
+                BindingMatchKind::MimeFamily => (
+                    BindingMatchKind::MimeFamily,
+                    resolution
+                        .mime
+                        .split_once('/')
+                        .map(|(f, _)| format!("{f}/*"))
+                        .unwrap_or_else(|| resolution.mime.clone()),
+                ),
+                BindingMatchKind::Contract => {
+                    return Err(VfsError::InvalidInput(
+                        "sys.open cannot save a contract binding".into(),
+                    ));
+                }
+            };
+            Box::pin(set_binding(
+                &self.fabric,
+                &self.local_fs,
+                caller_space,
+                scope,
+                actual_kind,
+                &key,
+                target_app_id,
+                chosen_cand.source_space_hex.clone(),
+                None,
+            ))
+            .await?;
+        }
+
+        let file_name = vfs_path.file_name().ok_or(VfsError::InvalidPath)?;
+
+        let resolved_pkg = Box::pin(resolve_runnable_package(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            desktop_space,
+            chosen_cand.source_space_hex.as_deref(),
+            target_app_id,
+            desktop.safe_mode,
+        ))
+        .await?;
+        drop(_guard);
+        if resolved_pkg
+            .manifest
+            .provides_contract(CONTRACT_SURFACE_DESKTOP)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        let launch_mode = resolved_pkg.manifest.launch_mode;
+        let resolved_source_space = resolved_pkg.source_space;
+
+        if let ResolvedCallerSource::Space {
+            ref space_path,
+            ref space_backend,
+            ref source_resource,
+            ..
+        } = source
+        {
+            let target_ref = match source_resource {
+                Some(res) => Some((res.domain(), res.object())),
+                None => space_backend
+                    .resolve_object_ref(space_path)
+                    .await
+                    .ok()
+                    .map(|r| (r.domain, r.object)),
+            };
+            if let Some((existing_proc, existing_target)) = self.find_existing_open_file(
+                desktop_pid,
+                target_app_id,
+                resolved_source_space,
+                target_ref,
+                space_path,
+                resolution.writable,
+            )? {
+                return Ok(CommittedOpen {
+                    reused_existing: true,
+                    launched: None,
+                    pid: existing_proc.pid,
+                    target: existing_target,
+                });
+            }
+        }
+
+        if launch_mode == LaunchMode::SingleInstance
+            && let Some(existing_proc) =
+                self.find_running_child(desktop_pid, target_app_id, resolved_source_space)?
+        {
+            let target = bind_source_to_process(
+                &existing_proc,
+                source,
+                file_name,
+                resolution.mime,
+                &resolution.action,
+                resolution.writable,
+            )
+            .await?;
+            return Ok(CommittedOpen {
+                reused_existing: true,
+                launched: None,
+                pid: existing_proc.pid,
+                target,
+            });
+        }
+
+        let (target_proc, mut launched) = Box::pin(self.build_and_register_process(
+            Some(desktop_space),
+            resolved_pkg,
+            SpawnProcessOptions {
+                ppid: Some(desktop_pid),
+                kind: ProcessKind::Gui,
+                unit_id: None,
+                can_write_space: can_write,
+                safe_mode: desktop.safe_mode,
+            },
+        ))
+        .await?;
+        let target = bind_source_to_process(
+            &target_proc,
+            source,
+            file_name,
+            resolution.mime,
+            &resolution.action,
+            resolution.writable,
+        )
+        .await?;
+        launched.mounts = target_proc.namespace.mounts()?;
+
+        Ok(CommittedOpen {
+            reused_existing: false,
+            launched: Some(launched),
+            pid: target_proc.pid,
+            target,
+        })
+    }
+
+    pub async fn commit_save_as(
+        &self,
+        caller_pid: u64,
+        dir_subpath: &str,
+        file_name: &str,
+        data: &[u8],
+    ) -> Result<OpenTargetInfo, VfsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let caller_space = caller.require_space()?;
+        if !self.space_is_writable(caller_space).await? {
+            return Err(VfsError::ReadOnly);
+        }
+        let space_backend = Arc::new(SpaceVfsBackend::for_space(
+            Arc::clone(&self.fabric),
+            caller_space,
+        ));
+        let dir_path = VfsPath::parse(dir_subpath)?;
+        let dir_stat = space_backend.stat(&dir_path).await?;
+        if dir_stat.kind != VfsNodeKind::Directory {
+            return Err(VfsError::NotADirectory);
+        }
+        let target_space_path = dir_path.join_segment(file_name)?;
+        space_backend.write(&target_space_path, data).await?;
+        let resolved = space_backend.resolve_object_ref(&target_space_path).await?;
+        let res_backend = Arc::new(SpaceResourceBackend::new(
+            Arc::clone(&self.fabric),
+            resolved.domain,
+            resolved.object,
+            file_name,
+            true,
+        ));
+
+        let content = sniff_content_type(file_name, data);
+        let display_path = format!("/space{}", target_space_path.as_str());
+        caller.bind_single_file_handle(BindSingleFileParams {
+            backend: res_backend.clone(),
+            backend_path: VfsPath::root(),
+            source_space_path: Some(target_space_path),
+            source_space_backend: Some(space_backend),
+            source_resource: Some(res_backend),
+            display_path,
+            file_name,
+            mime: content.mime,
+            action: "edit",
+            writable: true,
+        })
+    }
+
+    pub async fn begin_save_as_stream(
+        &self,
+        caller_pid: u64,
+        dir_subpath: &str,
+        file_name: &str,
+    ) -> Result<SaveAsStreamTarget, VfsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let caller_space = caller.require_space()?;
+        if !self.space_is_writable(caller_space).await? {
+            return Err(VfsError::ReadOnly);
+        }
+        let space_backend = Arc::new(SpaceVfsBackend::for_space(
+            Arc::clone(&self.fabric),
+            caller_space,
+        ));
+        let dir_path = VfsPath::parse(dir_subpath)?;
+        let dir_stat = space_backend.stat(&dir_path).await?;
+        if dir_stat.kind != VfsNodeKind::Directory {
+            return Err(VfsError::NotADirectory);
+        }
+        let target_space_path = dir_path.join_segment(file_name)?;
+        let stream = space_backend
+            .begin_streaming_write(&target_space_path, None, BlobCompressionPolicy::default())
+            .await?;
+        Ok(SaveAsStreamTarget {
+            space_backend,
+            target_space_path,
+            file_name: file_name.to_owned(),
+            stream,
+            header_preview: Vec::new(),
+        })
+    }
+
+    pub async fn commit_save_as_stream(
+        &self,
+        caller_pid: u64,
+        target: &SaveAsStreamTarget,
+    ) -> Result<OpenTargetInfo, VfsError> {
+        let caller = self.process(caller_pid)?;
+        if !caller.has_capability(CAP_INTENT_SAVE_AS) {
+            return Err(VfsError::PermissionDenied);
+        }
+        let caller_space = caller.require_space()?;
+        if !self.space_is_writable(caller_space).await? {
+            return Err(VfsError::ReadOnly);
+        }
+        let _ver = target
+            .space_backend
+            .commit_streaming_write(&target.stream)
+            .await?;
+        let resolved = target
+            .space_backend
+            .resolve_object_ref(&target.target_space_path)
+            .await?;
+        let res_backend = Arc::new(SpaceResourceBackend::new(
+            Arc::clone(target.space_backend.fabric()),
+            resolved.domain,
+            resolved.object,
+            &target.file_name,
+            true,
+        ));
+        let content = sniff_content_type(&target.file_name, &target.header_preview);
+        let display_path = format!("/space{}", target.target_space_path.as_str());
+        caller.bind_single_file_handle(BindSingleFileParams {
+            backend: res_backend.clone(),
+            backend_path: VfsPath::root(),
+            source_space_path: Some(target.target_space_path.clone()),
+            source_space_backend: Some(Arc::clone(&target.space_backend)),
+            source_resource: Some(res_backend),
+            display_path,
+            file_name: &target.file_name,
+            mime: content.mime,
+            action: "edit",
+            writable: true,
+        })
+    }
+
+    pub fn ensure_wm(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_WM) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_bindings_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_BINDINGS_MANAGE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_pkg_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_PKG_MANAGE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_pkg_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !(proc_ref.has_capability(CAP_PKG_READ) || proc_ref.has_capability(CAP_PKG_MANAGE)) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_members_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !(proc_ref.has_capability(CAP_MEMBERS_READ)
+            || proc_ref.has_capability(CAP_MEMBERS_MANAGE))
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_members_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_MEMBERS_MANAGE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_domains_read(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !(proc_ref.has_capability(CAP_DOMAINS_READ)
+            || proc_ref.has_capability(CAP_DOMAINS_MANAGE))
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_domains_manage(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_DOMAINS_MANAGE) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_pubsub_watch(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_PUBSUB_WATCH) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub fn ensure_pubsub_ephemeral(&self, pid: u64) -> Result<Arc<AppProcess>, VfsError> {
+        let proc_ref = self.process(pid)?;
+        if !proc_ref.has_capability(CAP_PUBSUB_EPHEMERAL) {
+            return Err(VfsError::PermissionDenied);
+        }
+        Ok(proc_ref)
+    }
+
+    pub async fn list_space_unit_triggers(
+        &self,
+        space: SpaceId,
+    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+        let sources = {
+            let _guard = self.registry_lock.lock().await;
+            self.reconcile_personal_cached().await?;
+            list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
+        };
+        let mut out = Vec::new();
+        for src in sources {
+            for unit in src.manifest.units {
+                for trigger in unit.triggers {
+                    out.push(UnitTriggerMatch {
+                        app_id: src.app_id.clone(),
+                        source_space_hex: src.source_space_hex.clone(),
+                        unit_id: unit.id.clone(),
+                        unit_kind: unit.kind,
+                        activation: unit.activation,
+                        trigger,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn resolve_matching_topic_triggers(
+        &self,
+        space: SpaceId,
+        topic: &str,
+    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+        validate_event_topic(topic, false)?;
+        let all = self.list_space_unit_triggers(space).await?;
+        Ok(all
+            .into_iter()
+            .filter(|m| matches!(&m.trigger, UnitTrigger::Topic { topic: pat } if topic_pattern_matches(pat, topic)))
+            .collect())
+    }
+
+    pub async fn resolve_matching_vfs_triggers(
+        &self,
+        space: SpaceId,
+        vfs_subpath: Option<&str>,
+    ) -> Result<Vec<UnitTriggerMatch>, VfsError> {
+        let sub_path = match vfs_subpath {
+            Some(raw) => Some(VfsPath::parse(raw)?),
+            None => None,
+        };
+        let sources = {
+            let _guard = self.registry_lock.lock().await;
+            self.reconcile_personal_cached().await?;
+            list_installed_unit_sources(&self.sys, &self.local_fs, space).await?
+        };
+        let mut out = Vec::new();
+        for src in sources {
+            if !src
+                .approved_capabilities
+                .iter()
+                .any(|c| c == CAP_SERVICE_BACKGROUND)
+            {
+                continue;
+            }
+            for unit in &src.manifest.units {
+                if !matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot) {
+                    continue;
+                }
+                let effective_mounts =
+                    narrow_unit_mounts(&src.approved_mounts, &unit.requested_mounts)?;
+                for trig in &unit.triggers {
+                    let UnitTrigger::VfsChange { mount } = trig else {
+                        continue;
+                    };
+                    let Ok(mount_norm) = VfsPath::parse(mount) else {
+                        continue;
+                    };
+                    let approved_match = effective_mounts.iter().any(|m| {
+                        let Ok(mp) = VfsPath::parse(&m.mount_point) else {
+                            return false;
+                        };
+                        if mp != mount_norm
+                            && mount_norm.as_str() != "/space"
+                            && !mount_norm.is_root()
+                        {
+                            return false;
+                        }
+                        match &sub_path {
+                            Some(sp) => {
+                                let Ok(grant_sub) = VfsPath::parse(&m.space_subpath) else {
+                                    return false;
+                                };
+                                sp.strip_prefix(&grant_sub).is_some()
+                            }
+                            None => true,
+                        }
+                    });
+                    if approved_match {
+                        out.push(UnitTriggerMatch {
+                            app_id: src.app_id.clone(),
+                            source_space_hex: src.source_space_hex.clone(),
+                            unit_id: unit.id.clone(),
+                            unit_kind: unit.kind,
+                            activation: unit.activation,
+                            trigger: trig.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn find_running_service_unit(
+        &self,
+        space: SpaceId,
+        source_space: Option<SpaceId>,
+        app_id: &str,
+        unit_id: &str,
+    ) -> Result<Option<u64>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        for p in map.values() {
+            if p.kind == ProcessKind::Service
+                && p.space == Some(space)
+                && p.source_space == source_space
+                && p.app_id == app_id
+                && p.unit_id.as_deref() == Some(unit_id)
+                && !p.namespace.is_invalidated()
+            {
+                return Ok(Some(p.pid));
+            }
+        }
+        Ok(None)
+    }
+
+    async fn prepare_service_unit_unlocked(
+        &self,
+        space: SpaceId,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        unit_id_trimmed: &str,
+    ) -> Result<(ResolvedRunnablePackage, UnitSpec, bool), VfsError> {
+        let can_write = self.space_is_writable(space).await?;
+        self.reconcile_personal_cached().await?;
+        let mut resolved = resolve_runnable_package(
+            &self.fabric,
+            &self.sys,
+            &self.local_fs,
+            &self.catalog_cache,
+            space,
+            source_space_hex,
+            app_id,
+            false,
+        )
+        .await?;
+
+        let unit = resolved
+            .manifest
+            .unit(unit_id_trimmed)
+            .cloned()
+            .ok_or(VfsError::NotFound)?;
+        if !matches!(unit.kind, UnitKind::Service | UnitKind::Oneshot) {
+            return Err(VfsError::InvalidInput(format!(
+                "unit '{unit_id_trimmed}' is not a Service or Oneshot unit"
+            )));
+        }
+        if !resolved
+            .approved_capabilities
+            .iter()
+            .any(|c| c == CAP_SERVICE_BACKGROUND)
+        {
+            return Err(VfsError::PermissionDenied);
+        }
+
+        let allowed_unit_caps: BTreeSet<&str> =
+            unit.capabilities.iter().map(String::as_str).collect();
+        resolved.approved_capabilities.retain(|cap| {
+            cap == CAP_SERVICE_BACKGROUND || allowed_unit_caps.contains(cap.as_str())
+        });
+
+        resolved.approved_mounts =
+            narrow_unit_mounts(&resolved.approved_mounts, &unit.requested_mounts)?;
+        resolved.manifest.entry = unit.entry.clone();
+        resolved.manifest.launch_mode = unit.launch_mode;
+        Ok((resolved, unit, can_write))
+    }
+
+    pub async fn ensure_service_unit_running(
+        &self,
+        space: SpaceId,
+        source_space_hex: Option<&str>,
+        app_id: &str,
+        unit_id: &str,
+    ) -> Result<(u64, bool), VfsError> {
+        validate_package_id(app_id)?;
+        let unit_id_trimmed = unit_id.trim();
+        if unit_id_trimmed.is_empty() {
+            return Err(VfsError::InvalidInput("unit_id must not be empty".into()));
+        }
+        let _guard = self.registry_lock.lock().await;
+        let (resolved, unit, can_write) = self
+            .prepare_service_unit_unlocked(space, source_space_hex, app_id, unit_id_trimmed)
+            .await?;
+        if unit.kind == UnitKind::Service
+            && let Some(pid) =
+                self.find_running_service_unit(space, resolved.source_space, app_id, &unit.id)?
+        {
+            return Ok((pid, false));
+        }
+        let (_, launched) = self
+            .build_and_register_process(
+                Some(space),
+                resolved,
+                SpawnProcessOptions {
+                    ppid: None,
+                    kind: ProcessKind::Service,
+                    unit_id: Some(unit.id),
+                    can_write_space: can_write,
+                    safe_mode: false,
+                },
+            )
+            .await?;
+        Ok((launched.pid, true))
+    }
+
+    fn find_existing_open_file(
+        &self,
+        desktop_pid: u64,
+        app_id: &str,
+        source_space: Option<SpaceId>,
+        target_ref: Option<(AccessDomainId, ObjectId)>,
+        space_path: &VfsPath,
+        writable: bool,
+    ) -> Result<Option<ExistingOpenHandle>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        for proc_ref in map.values() {
+            if proc_ref.ppid == Some(desktop_pid)
+                && proc_ref.app_id == app_id
+                && proc_ref.source_space == source_space
+                && !proc_ref.namespace.is_invalidated()
+                && let Ok(handles) = proc_ref.open_handles.read()
+                && let Some(found) = handles.iter().find(|h| {
+                    let ref_match = match (target_ref, h.source_resource.as_ref()) {
+                        (Some((td, to)), Some(hr)) => hr.domain() == td && hr.object() == to,
+                        _ => h.source_space_path.as_ref() == Some(space_path),
+                    };
+                    ref_match && h.target_info.writable == writable
+                })
+            {
+                return Ok(Some((Arc::clone(proc_ref), found.target_info.clone())));
+            }
+        }
+        Ok(None)
+    }
+
+    fn find_running_child(
+        &self,
+        desktop_pid: u64,
+        app_id: &str,
+        source_space: Option<SpaceId>,
+    ) -> Result<Option<Arc<AppProcess>>, VfsError> {
+        let map = self
+            .processes
+            .read()
+            .map_err(|_| VfsError::Backend("process table lock poisoned".into()))?;
+        for proc_ref in map.values() {
+            if proc_ref.ppid == Some(desktop_pid)
+                && proc_ref.app_id == app_id
+                && proc_ref.source_space == source_space
+                && !proc_ref.namespace.is_invalidated()
+            {
+                return Ok(Some(Arc::clone(proc_ref)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+async fn bind_source_to_process(
+    target: &AppProcess,
+    source: ResolvedCallerSource,
+    file_name: &str,
+    mime: String,
+    action: &str,
+    writable: bool,
+) -> Result<OpenTargetInfo, VfsError> {
+    match source {
+        ResolvedCallerSource::Space {
+            space_path,
+            space_backend,
+            source_resource,
+            display_path,
+            ..
+        } => {
+            let res_backend = match source_resource {
+                Some(existing) => Arc::new(SpaceResourceBackend::new(
+                    Arc::clone(space_backend.fabric()),
+                    existing.domain(),
+                    existing.object(),
+                    file_name,
+                    writable,
+                )),
+                None => {
+                    let resolved = space_backend.resolve_object_ref(&space_path).await?;
+                    Arc::new(SpaceResourceBackend::new(
+                        Arc::clone(space_backend.fabric()),
+                        resolved.domain,
+                        resolved.object,
+                        file_name,
+                        writable,
+                    ))
+                }
+            };
+            target.bind_single_file_handle(BindSingleFileParams {
+                backend: res_backend.clone(),
+                backend_path: VfsPath::root(),
+                source_space_path: Some(space_path),
+                source_space_backend: Some(space_backend),
+                source_resource: Some(res_backend),
+                display_path,
+                file_name,
+                mime,
+                action,
+                writable,
+            })
+        }
+        ResolvedCallerSource::NonSpace {
+            backend,
+            backend_path,
+            display_path,
+            ..
+        } => target.bind_single_file_handle(BindSingleFileParams {
+            backend,
+            backend_path,
+            source_space_path: None,
+            source_space_backend: None,
+            source_resource: None,
+            display_path,
+            file_name,
+            mime,
+            action,
+            writable: false,
+        }),
+    }
+}

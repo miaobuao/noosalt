@@ -1826,12 +1826,6 @@ abstract class AppLocalizations {
   /// **'Manage default contract & file bindings'**
   String get capBindingsManage;
 
-  /// No description provided for @capRealtime.
-  ///
-  /// In en, this message translates to:
-  /// **'Collaborate over realtime channels'**
-  String get capRealtime;
-
   /// No description provided for @errReadOnly.
   ///
   /// In en, this message translates to:
@@ -2246,17 +2240,29 @@ abstract class AppLocalizations {
   /// **'Current'**
   String get standaloneSpaceCurrentBadge;
 
-  /// No description provided for @capConversations.
+  /// No description provided for @capDomainsRead.
   ///
   /// In en, this message translates to:
-  /// **'Access Space channels and private conversations'**
-  String get capConversations;
+  /// **'Read encrypted sub-domains in this Space'**
+  String get capDomainsRead;
 
-  /// No description provided for @capMemberChannel.
+  /// No description provided for @capDomainsManage.
   ///
   /// In en, this message translates to:
-  /// **'Exchange real-time encrypted member signals'**
-  String get capMemberChannel;
+  /// **'Create and manage encrypted sub-domains in this Space'**
+  String get capDomainsManage;
+
+  /// No description provided for @capPubsubWatch.
+  ///
+  /// In en, this message translates to:
+  /// **'Watch live Space and file change notifications'**
+  String get capPubsubWatch;
+
+  /// No description provided for @capPubsubEphemeral.
+  ///
+  /// In en, this message translates to:
+  /// **'Exchange real-time encrypted presence and edit signals'**
+  String get capPubsubEphemeral;
 }
 
 class _AppLocalizationsDelegate

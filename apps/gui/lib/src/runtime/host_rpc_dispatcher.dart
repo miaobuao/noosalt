@@ -486,7 +486,7 @@ class HostRpcDispatcher {
   String _vfsKindWire(VfsNodeKindDto k) => switch (k) {
     VfsNodeKindDto.file => 'File',
     VfsNodeKindDto.directory => 'Directory',
-    VfsNodeKindDto.crdtDoc => 'CrdtDoc',
+    VfsNodeKindDto.appendLog => 'AppendLog',
   };
 
   String _memberRoleWire(MemberRoleDto r) => switch (r) {
@@ -602,13 +602,17 @@ class HostRpcDispatcher {
         p.activeTarget != null ? openTargetToMap(p.activeTarget!) : null,
   };
 
-  Map<String, Object?> _crdtToMap(CrdtDocStateDto s) => {
-    'text': s.text,
-    'map': jsonDecode(s.mapJson),
-    'list': jsonDecode(s.listJson),
-    'frontiers': s.frontiers,
-    'tips': s.tips,
-    'opCount': s.opCount.toInt(),
+  Map<String, Object?> _logEventToMap(VfsLogEventDto ev) => {
+    'subkeyOwnerHex': ev.subkeyOwnerHex,
+    'subkeyNonceHex': ev.subkeyNonceHex,
+    'subkeyIdHex': ev.subkeyIdHex,
+    'authorUserHex': ev.authorUserHex,
+    'storageEpoch': ev.storageEpoch.toInt(),
+    'latestRecordHex': ev.latestRecordHex,
+    'activeRecordHexes': ev.activeRecordHexes,
+    'body': ev.body,
+    'redacted': ev.redacted,
+    'hasConflict': ev.hasConflict,
   };
 
   void _requireCapability(LaunchedProcessDto proc, String capability) {
@@ -816,9 +820,17 @@ class HostRpcDispatcher {
             break;
           }
           if (raw is List) {
-            binaryPayload = Uint8List.fromList(
-              raw.map((e) => (e as num).toInt()).toList(),
-            );
+            final bytes = Uint8List(raw.length);
+            for (var i = 0; i < raw.length; i++) {
+              final e = raw[i];
+              if (e is! int || e < 0 || e > 255) {
+                throw ArgumentError(
+                  'invalid binary byte array element at index $i',
+                );
+              }
+              bytes[i] = e;
+            }
+            binaryPayload = bytes;
             forwardedParams.remove(key);
             break;
           }
@@ -1695,50 +1707,74 @@ class HostRpcDispatcher {
             )
             .toList();
 
-      case 'crdt.open':
-        final doc = await controller.crdtOpen(
+      case 'vfs.createLog':
+        final flags = (params['flags'] as num?)?.toInt() ?? 0;
+        await controller.vfsCreateLog(
           pid,
-          params['path']?.toString() ?? '/',
+          _requirePathParam(params),
+          flags: flags,
           nodeId: nodeId,
         );
-        return _crdtToMap(doc);
+        return null;
 
-      case 'crdt.edit':
-        final editRaw = params['edit'];
-        final editJson =
-            editRaw is String ? editRaw : jsonEncode(editRaw ?? const {});
-        final doc = await controller.crdtApplyEdit(
+      case 'vfs.appendLog':
+        final logBody = _extractBytesParam(params);
+        final appended = await controller.vfsAppendLog(
           pid,
-          params['path']?.toString() ?? '/',
-          editJson,
+          _requirePathParam(params),
+          logBody,
           nodeId: nodeId,
         );
-        return _crdtToMap(doc);
+        return _logEventToMap(appended);
 
-      case 'crdt.shallowSnapshot':
-        final res = await controller.crdtExportShallowSnapshot(
+      case 'vfs.mutateLog':
+        final kindStr = params['kind']?.toString() ?? '';
+        final VfsLogMutationOpDto op;
+        if (kindStr == 'Redact') {
+          op = const VfsLogMutationOpDto(
+            kind: VfsLogMutationKindDto.redact,
+            body: null,
+          );
+        } else if (kindStr == 'Edit') {
+          op = VfsLogMutationOpDto(
+            kind: VfsLogMutationKindDto.edit,
+            body: _extractBytesParam(params),
+          );
+        } else {
+          throw ArgumentError('invalid log mutation kind: $kindStr');
+        }
+        final rawParents = params['parentRecordHexes'];
+        final parents = rawParents is List
+            ? rawParents.map((e) => e.toString()).toList()
+            : <String>[];
+        return controller.vfsMutateLog(
           pid,
-          params['path']?.toString() ?? '/',
-          params['destPath']?.toString() ?? '/',
+          _requirePathParam(params),
+          _requirePathParam(params, 'ownerHex'),
+          _requirePathParam(params, 'nonceHex'),
+          parents,
+          op,
+          nodeId: nodeId,
+        );
+
+      case 'vfs.readLog':
+        final cursor = _optionalTrimmedString(params['cursor']);
+        final limit = (params['limit'] as num?)?.toInt() ?? 50;
+        final dirRaw = params['direction']?.toString() ?? 'Forward';
+        final dir = dirRaw == 'Backward'
+            ? VfsLogReadDirectionDto.backward
+            : VfsLogReadDirectionDto.forward;
+        final page = await controller.vfsReadLog(
+          pid,
+          _requirePathParam(params),
+          cursor: cursor,
+          limit: limit,
+          direction: dir,
           nodeId: nodeId,
         );
         return <String, Object?>{
-          'destPath': res.destPath,
-          'byteLen': res.byteLen.toInt(),
-          'state': _crdtToMap(res.state),
-        };
-
-      case 'crdt.cleanSnapshot':
-        final res = await controller.crdtExportCleanSnapshot(
-          pid,
-          params['path']?.toString() ?? '/',
-          params['destPath']?.toString() ?? '/',
-          nodeId: nodeId,
-        );
-        return <String, Object?>{
-          'destPath': res.destPath,
-          'byteLen': res.byteLen.toInt(),
-          'state': _crdtToMap(res.state),
+          'events': page.events.map(_logEventToMap).toList(),
+          'nextCursor': page.nextCursor,
         };
 
       case 'shell.exec':

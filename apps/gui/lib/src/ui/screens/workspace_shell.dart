@@ -2172,23 +2172,25 @@ class _SpaceBottomProgressBar extends StatelessWidget {
       left: 0,
       right: 0,
       bottom: 0,
-      child: IgnorePointer(
-        child: AnimatedOpacity(
-          opacity: active ? 1.0 : 0.0,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
-          child: active
-              ? LinearProgressIndicator(
-                  key: progressKey,
-                  value: value,
-                  minHeight: 2.5,
-                  color: cs.primary,
-                  backgroundColor: cs.primary.withValues(alpha: 0.14),
-                )
-              : Container(
-                  height: 2.5,
-                  color: cs.primary,
-                ),
+      child: ExcludeSemantics(
+        child: IgnorePointer(
+          child: AnimatedOpacity(
+            opacity: active ? 1.0 : 0.0,
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOut,
+            child: active
+                ? LinearProgressIndicator(
+                    key: progressKey,
+                    value: value,
+                    minHeight: 2.5,
+                    color: cs.primary,
+                    backgroundColor: cs.primary.withValues(alpha: 0.14),
+                  )
+                : Container(
+                    height: 2.5,
+                    color: cs.primary,
+                  ),
+          ),
         ),
       ),
     );

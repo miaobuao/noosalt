@@ -457,8 +457,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
           ev.kind == WatchEventKindDto.domainConverged ||
           ev.kind == WatchEventKindDto.invitationUpdated ||
           ev.kind == WatchEventKindDto.peerSynced ||
-          ev.kind == WatchEventKindDto.operationUpdated ||
-          ev.kind == WatchEventKindDto.realtimeDelta) {
+          ev.kind == WatchEventKindDto.operationUpdated) {
         return true;
       }
     }
@@ -551,9 +550,7 @@ abstract class _WorkspaceControllerBase extends ChangeNotifier {
             }
           }
         }
-        final nonEphemeralEvents = batch.events
-            .where((ev) => ev.kind != WatchEventKindDto.memberChannelMessage)
-            .toList(growable: false);
+        final nonEphemeralEvents = batch.events;
         if (nonEphemeralEvents.isNotEmpty || batch.lagged) {
           final isActive = _isActiveSession(session);
           final progressOnly = !batch.lagged &&
