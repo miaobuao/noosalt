@@ -1,50 +1,53 @@
-body {
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--ns-surface);
-  color: var(--ns-ink);
+@import "@noosalt/ui/tailwind.css";
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./assets/fonts/JetBrainsMono-Regular.woff2") format("woff2");
 }
-#app {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.term-bar-title {
-  flex: 1;
-  font-size: 14px;
+
+@font-face {
+  font-family: "JetBrains Mono";
+  font-style: normal;
   font-weight: 700;
-  color: var(--ns-ink);
+  font-display: swap;
+  src: url("./assets/fonts/JetBrainsMono-Bold.woff2") format("woff2");
 }
-.term-status {
-  font-size: 12px;
-  color: var(--ns-muted);
+
+@layer base {
+  body {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--ns-surface);
+    color: var(--ns-ink);
+  }
+
+  #app {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    min-width: 0;
+  }
 }
-.term-error {
-  padding: 8px 14px;
-  font-size: 12.5px;
-  color: var(--ns-error);
-  background: var(--ns-surface-low);
-  border-bottom: 1px solid var(--ns-border);
-}
-.term-stage {
-  flex: 1;
-  min-height: 0;
-  padding: 8px 10px;
-  background: var(--ns-surface);
-  display: flex;
-  flex-direction: column;
-}
-.term-host {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-  height: 100%;
-}
+
 .term-host .xterm {
   height: 100%;
+  width: 100%;
 }
-.hidden {
-  display: none !important;
+
+.term-host .xterm-viewport {
+  background-color: transparent !important;
+  scrollbar-width: thin;
+}
+
+.term-tablist {
+  scrollbar-width: none;
+}
+
+.term-tablist::-webkit-scrollbar {
+  display: none;
 }

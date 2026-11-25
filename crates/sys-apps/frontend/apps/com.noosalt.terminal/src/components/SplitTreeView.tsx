@@ -1,0 +1,470 @@
+import {
+  Show,
+  createEffect,
+  createMemo,
+  createSignal,
+  onCleanup,
+} from "solid-js";
+import {
+  CompressIcon,
+  Maximize2Icon,
+  RefreshCwIcon,
+  SquareSplitHorizontalIcon,
+  SquareSplitVerticalIcon,
+  XIcon,
+  cn,
+} from "@noosalt/ui";
+import {
+  containsPane,
+  type LayoutNode,
+  type SplitDirection,
+  type SplitNode,
+} from "../layoutTree";
+import type { TerminalDict } from "../locales";
+import type { PaneSession } from "../paneSession";
+
+export interface SplitTreeViewProps {
+  node: LayoutNode;
+  activePaneId: string;
+  zoomedPaneId: string | null;
+  paneCount: number;
+  paneNumbers: Record<string, number>;
+  sessions: Map<string, PaneSession>;
+  dict: TerminalDict;
+  onFocusPane: (paneId: string) => void;
+  onSplitPane: (paneId: string, direction: SplitDirection) => void;
+  onClosePane: (paneId: string) => void;
+  onToggleZoom: (paneId: string) => void;
+  onRestartPane: (paneId: string) => void;
+  onResizeSplit: (splitId: string, ratio: number) => void;
+  onResetSplit: (splitId: string) => void;
+}
+
+const paneMicroBtnClass =
+  "inline-flex h-5 w-5 cursor-pointer items-center justify-center rounded-[5px] border-0 bg-transparent text-ns-muted transition-colors duration-100 hover:bg-ns-surface-high hover:text-ns-ink";
+
+interface PaneLeafViewProps {
+  paneId: string;
+  activePaneId: string;
+  isZoomed: boolean;
+  paneCount: number;
+  paneNumber: number;
+  session: PaneSession | undefined;
+  dict: TerminalDict;
+  onFocusPane: (paneId: string) => void;
+  onSplitPane: (paneId: string, direction: SplitDirection) => void;
+  onClosePane: (paneId: string) => void;
+  onToggleZoom: (paneId: string) => void;
+  onRestartPane: (paneId: string) => void;
+}
+
+function PaneLeafView(props: PaneLeafViewProps) {
+  let slotEl: HTMLDivElement | undefined;
+  const isActive = () => props.activePaneId === props.paneId;
+
+  createEffect(() => {
+    const s = props.session;
+    if (s && slotEl) {
+      s.mount(slotEl);
+    }
+  });
+
+  const showHeader = createMemo(
+    () =>
+      props.paneCount > 1 ||
+      props.isZoomed ||
+      props.session?.state() === "exited" ||
+      props.session?.errorMsg() !== null,
+  );
+
+  const statusDotClass = createMemo(() => {
+    const st = props.session?.state();
+    if (st === "exited") return "bg-ns-error";
+    if (st === "connecting") return "bg-ns-primary animate-pulse";
+    return isActive() ? "bg-ns-success" : "bg-ns-outline";
+  });
+
+  return (
+    <div
+      data-pane-id={props.paneId}
+      data-active={isActive() ? "true" : "false"}
+      onPointerDown={() => props.onFocusPane(props.paneId)}
+      class={cn(
+        "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface transition-opacity duration-120",
+        props.paneCount > 1 &&
+          (isActive() ? "ring-1 ring-inset ring-ns-primary/45" : "opacity-95"),
+      )}
+    >
+      <Show when={showHeader()}>
+        <div
+          class={cn(
+            "flex h-[26px] shrink-0 items-center justify-between gap-2 border-b border-ns-border px-2.5 select-none transition-colors duration-100",
+            isActive()
+              ? "bg-ns-primary-container/25 text-ns-ink"
+              : "bg-ns-surface-low/80 text-ns-muted",
+          )}
+        >
+          <div class="flex min-w-0 items-center gap-1.5">
+            <span
+              class={cn("h-1.5 w-1.5 shrink-0 rounded-full", statusDotClass())}
+            />
+            <span class="ns-truncate text-[11px] font-semibold">
+              {props.session?.title() || props.dict.paneLabel(props.paneNumber)}
+            </span>
+            <Show when={props.isZoomed}>
+              <span class="rounded bg-ns-primary-container px-1.5 py-px text-[10px] font-bold text-ns-on-primary-container">
+                {props.dict.zoomedBadge}
+              </span>
+            </Show>
+            <Show when={props.session?.state() === "exited"}>
+              <span class="ns-truncate text-[11px] text-ns-error">
+                · {props.dict.exited(props.session?.exitCode() ?? null)}
+              </span>
+            </Show>
+          </div>
+
+          <div class="flex shrink-0 items-center gap-0.5">
+            <Show when={props.session?.state() === "exited"}>
+              <button
+                type="button"
+                class={paneMicroBtnClass}
+                title={props.dict.restart}
+                aria-label={props.dict.restart}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onRestartPane(props.paneId);
+                }}
+              >
+                <RefreshCwIcon size={11} strokeWidth={2.1} />
+              </button>
+            </Show>
+            <button
+              type="button"
+              class={paneMicroBtnClass}
+              title={props.dict.splitRight}
+              aria-label={props.dict.splitRight}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onSplitPane(props.paneId, "horizontal");
+              }}
+            >
+              <SquareSplitHorizontalIcon size={12} strokeWidth={2} />
+            </button>
+            <button
+              type="button"
+              class={paneMicroBtnClass}
+              title={props.dict.splitDown}
+              aria-label={props.dict.splitDown}
+              onClick={(e) => {
+                e.stopPropagation();
+                props.onSplitPane(props.paneId, "vertical");
+              }}
+            >
+              <SquareSplitVerticalIcon size={12} strokeWidth={2} />
+            </button>
+            <Show when={props.paneCount > 1 || props.isZoomed}>
+              <button
+                type="button"
+                class={paneMicroBtnClass}
+                title={
+                  props.isZoomed ? props.dict.unzoomPane : props.dict.zoomPane
+                }
+                aria-label={
+                  props.isZoomed ? props.dict.unzoomPane : props.dict.zoomPane
+                }
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onToggleZoom(props.paneId);
+                }}
+              >
+                <Show
+                  when={props.isZoomed}
+                  fallback={<Maximize2Icon size={11} strokeWidth={2} />}
+                >
+                  <CompressIcon size={11} strokeWidth={2} />
+                </Show>
+              </button>
+            </Show>
+            <Show when={props.paneCount > 1 && !props.isZoomed}>
+              <button
+                type="button"
+                class={cn(
+                  paneMicroBtnClass,
+                  "hover:bg-ns-error/12 hover:text-ns-error",
+                )}
+                title={props.dict.closePane}
+                aria-label={props.dict.closePane}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  props.onClosePane(props.paneId);
+                }}
+              >
+                <XIcon size={12} strokeWidth={2.1} />
+              </button>
+            </Show>
+          </div>
+        </div>
+      </Show>
+
+      <Show when={props.session?.errorMsg()}>
+        {(msg) => (
+          <div class="border-b border-ns-border bg-ns-error-container/35 px-3 py-1.5 text-[12px] text-ns-error">
+            {msg()}
+          </div>
+        )}
+      </Show>
+
+      <div
+        ref={slotEl}
+        class={cn(
+          "min-h-0 min-w-0 flex-1 overflow-hidden",
+          props.paneCount > 1 && !props.isZoomed ? "px-2.5 py-2" : "px-3.5 py-2.5",
+        )}
+      />
+    </div>
+  );
+}
+
+interface SubtreeViewProps extends Omit<SplitTreeViewProps, "zoomedPaneId"> {
+  isZoomed: boolean;
+}
+
+interface SplitBranchViewProps extends Omit<SubtreeViewProps, "node" | "isZoomed"> {
+  split: SplitNode;
+}
+
+function SplitBranchView(props: SplitBranchViewProps) {
+  let containerEl: HTMLDivElement | undefined;
+  const [dragging, setDragging] = createSignal(false);
+  let activeCleanup: (() => void) | null = null;
+
+  onCleanup(() => {
+    activeCleanup?.();
+  });
+
+  function startDrag(e: PointerEvent) {
+    if (e.button !== 0 || !containerEl) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const split = props.split;
+    const rect = containerEl.getBoundingClientRect();
+    const isHoriz = split.direction === "horizontal";
+    const span = isHoriz ? rect.width : rect.height;
+    if (span <= 0) return;
+
+    const handle = e.currentTarget as HTMLElement;
+    handle.setPointerCapture?.(e.pointerId);
+    setDragging(true);
+
+    const onMove = (ev: PointerEvent) => {
+      const nextRatio = isHoriz
+        ? (ev.clientX - rect.left) / rect.width
+        : (ev.clientY - rect.top) / rect.height;
+      props.onResizeSplit(split.splitId, nextRatio);
+    };
+
+    const finish = () => {
+      activeCleanup?.();
+      activeCleanup = null;
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+
+    activeCleanup = () => {
+      setDragging(false);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+    };
+  }
+
+  return (
+    <div
+      ref={containerEl}
+      class={cn(
+        "relative flex min-h-0 min-w-0 flex-1 overflow-hidden",
+        props.split.direction === "horizontal" ? "flex-row" : "flex-col",
+      )}
+    >
+      <div
+        class="flex min-h-0 min-w-0 overflow-hidden"
+        style={{ flex: `${props.split.ratio} 1 0%` }}
+      >
+        <SubtreeView
+          node={props.split.first}
+          activePaneId={props.activePaneId}
+          isZoomed={false}
+          paneCount={props.paneCount}
+          paneNumbers={props.paneNumbers}
+          sessions={props.sessions}
+          dict={props.dict}
+          onFocusPane={props.onFocusPane}
+          onSplitPane={props.onSplitPane}
+          onClosePane={props.onClosePane}
+          onToggleZoom={props.onToggleZoom}
+          onRestartPane={props.onRestartPane}
+          onResizeSplit={props.onResizeSplit}
+          onResetSplit={props.onResetSplit}
+        />
+      </div>
+
+      <div
+        role="separator"
+        aria-orientation={
+          props.split.direction === "horizontal" ? "vertical" : "horizontal"
+        }
+        onPointerDown={startDrag}
+        onDblClick={() => props.onResetSplit(props.split.splitId)}
+        class={cn(
+          "group relative z-10 flex shrink-0 items-center justify-center select-none bg-transparent",
+          props.split.direction === "horizontal"
+            ? "w-[5px] cursor-col-resize"
+            : "h-[5px] cursor-row-resize",
+        )}
+      >
+        <span
+          class={cn(
+            "transition-colors duration-100",
+            props.split.direction === "horizontal"
+              ? "h-full w-px"
+              : "h-px w-full",
+            dragging()
+              ? props.split.direction === "horizontal"
+                ? "w-[2px] bg-ns-primary"
+                : "h-[2px] bg-ns-primary"
+              : "bg-ns-border group-hover:bg-ns-primary",
+          )}
+        />
+      </div>
+
+      <div
+        class="flex min-h-0 min-w-0 overflow-hidden"
+        style={{ flex: `${1 - props.split.ratio} 1 0%` }}
+      >
+        <SubtreeView
+          node={props.split.second}
+          activePaneId={props.activePaneId}
+          isZoomed={false}
+          paneCount={props.paneCount}
+          paneNumbers={props.paneNumbers}
+          sessions={props.sessions}
+          dict={props.dict}
+          onFocusPane={props.onFocusPane}
+          onSplitPane={props.onSplitPane}
+          onClosePane={props.onClosePane}
+          onToggleZoom={props.onToggleZoom}
+          onRestartPane={props.onRestartPane}
+          onResizeSplit={props.onResizeSplit}
+          onResetSplit={props.onResetSplit}
+        />
+      </div>
+    </div>
+  );
+}
+
+function SubtreeView(props: SubtreeViewProps) {
+  const leafNode = createMemo(() =>
+    props.node.kind === "leaf" ? props.node : null,
+  );
+  const splitNode = createMemo(() =>
+    props.node.kind === "split" ? props.node : null,
+  );
+
+  return (
+    <Show
+      when={leafNode()}
+      fallback={
+        <Show when={splitNode()}>
+          {(split) => (
+            <SplitBranchView
+              split={split()}
+              activePaneId={props.activePaneId}
+              paneCount={props.paneCount}
+              paneNumbers={props.paneNumbers}
+              sessions={props.sessions}
+              dict={props.dict}
+              onFocusPane={props.onFocusPane}
+              onSplitPane={props.onSplitPane}
+              onClosePane={props.onClosePane}
+              onToggleZoom={props.onToggleZoom}
+              onRestartPane={props.onRestartPane}
+              onResizeSplit={props.onResizeSplit}
+              onResetSplit={props.onResetSplit}
+            />
+          )}
+        </Show>
+      }
+    >
+      {(leaf) => (
+        <PaneLeafView
+          paneId={leaf().paneId}
+          activePaneId={props.activePaneId}
+          isZoomed={props.isZoomed}
+          paneCount={props.paneCount}
+          paneNumber={props.paneNumbers[leaf().paneId] ?? 1}
+          session={props.sessions.get(leaf().paneId)}
+          dict={props.dict}
+          onFocusPane={props.onFocusPane}
+          onSplitPane={props.onSplitPane}
+          onClosePane={props.onClosePane}
+          onToggleZoom={props.onToggleZoom}
+          onRestartPane={props.onRestartPane}
+        />
+      )}
+    </Show>
+  );
+}
+
+export function SplitTreeView(props: SplitTreeViewProps) {
+  const effectiveZoomPaneId = createMemo(() => {
+    const z = props.zoomedPaneId;
+    if (!z) return null;
+    return containsPane(props.node, z) ? z : null;
+  });
+
+  return (
+    <Show
+      when={effectiveZoomPaneId()}
+      fallback={
+        <SubtreeView
+          node={props.node}
+          activePaneId={props.activePaneId}
+          isZoomed={false}
+          paneCount={props.paneCount}
+          paneNumbers={props.paneNumbers}
+          sessions={props.sessions}
+          dict={props.dict}
+          onFocusPane={props.onFocusPane}
+          onSplitPane={props.onSplitPane}
+          onClosePane={props.onClosePane}
+          onToggleZoom={props.onToggleZoom}
+          onRestartPane={props.onRestartPane}
+          onResizeSplit={props.onResizeSplit}
+          onResetSplit={props.onResetSplit}
+        />
+      }
+    >
+      {(zoomedId) => (
+        <SubtreeView
+          node={{ kind: "leaf", paneId: zoomedId() }}
+          activePaneId={props.activePaneId}
+          isZoomed={true}
+          paneCount={props.paneCount}
+          paneNumbers={props.paneNumbers}
+          sessions={props.sessions}
+          dict={props.dict}
+          onFocusPane={props.onFocusPane}
+          onSplitPane={props.onSplitPane}
+          onClosePane={props.onClosePane}
+          onToggleZoom={props.onToggleZoom}
+          onRestartPane={props.onRestartPane}
+          onResizeSplit={props.onResizeSplit}
+          onResetSplit={props.onResetSplit}
+        />
+      )}
+    </Show>
+  );
+}

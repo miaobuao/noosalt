@@ -1,257 +1,758 @@
-import { Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import { Terminal, type ITheme } from "@xterm/xterm";
-import { FitAddon } from "@xterm/addon-fit";
-import { isNoosaltError, noosalt } from "@noosalt/sdk";
+import {
+  For,
+  Show,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from "solid-js";
+import { noosalt } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
+import {
+  CompressIcon,
+  KeyboardIcon,
+  Maximize2Icon,
+  NsButton,
+  NsIconButton,
+  NsPopover,
+  NsPopoverContent,
+  NsPopoverTrigger,
+  PlusIcon,
+  SquareSplitHorizontalIcon,
+  SquareSplitVerticalIcon,
+  TerminalIcon,
+  XIcon,
+  cn,
+} from "@noosalt/ui";
+import { SplitTreeView } from "./components/SplitTreeView";
+import {
+  containsPane,
+  countPanes,
+  createLeaf,
+  equalizeSplits,
+  findNeighborPane,
+  listLeafPaneIds,
+  removePane,
+  splitPane,
+  updateSplitRatio,
+  type FocusDirection,
+  type SplitDirection,
+  type TerminalTab,
+} from "./layoutTree";
 import { getTerminalDict } from "./locales";
+import {
+  DEFAULT_TERMINAL_FONT_SIZE,
+  createPaneSession,
+  type PaneSession,
+} from "./paneSession";
 
-function cssVar(name: string, fallback: string): string {
-  const raw = getComputedStyle(document.documentElement)
-    .getPropertyValue(name)
-    .trim();
-  return raw || fallback;
+interface TabEntry extends TerminalTab {
+  tabNumber: number;
 }
 
-function readTerminalTheme(): ITheme {
-  const isDark = document.documentElement.dataset.nsTheme === "dark";
-  const background = cssVar("--ns-surface", isDark ? "#0f172a" : "#ffffff");
-  const foreground = cssVar("--ns-ink", isDark ? "#e2e8f0" : "#0f172a");
-  const cursor = cssVar("--ns-primary", isDark ? "#60a5fa" : "#2563eb");
-  const selectionBackground = cssVar(
-    "--ns-primary-container",
-    isDark ? "rgba(96, 165, 250, 0.28)" : "rgba(37, 99, 235, 0.2)",
-  );
-  return {
-    background,
-    foreground,
-    cursor,
-    selectionBackground,
-  };
-}
+const kbdClass =
+  "rounded-[5px] border border-ns-border bg-ns-surface-container px-1.5 py-0.5 font-mono text-[10.5px] font-semibold text-ns-ink whitespace-nowrap";
 
 export function App() {
   const locale = useLocale();
   const dict = createMemo(() => getTerminalDict(locale()));
 
-  const [sessionState, setSessionState] = createSignal<"connecting" | "ready" | "exited">("connecting");
-  const [exitCode, setExitCode] = createSignal<number | null>(null);
-  const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const sessions = new Map<string, PaneSession>();
+  let nextPaneSeq = 0;
+  let nextTabSeq = 0;
+  let nextSplitSeq = 0;
 
-  let stageEl: HTMLDivElement | undefined;
-  let terminal: Terminal | null = null;
-  let fitAddon: FitAddon | null = null;
-  let ptyId: number | null = null;
-  let disposed = false;
-  let pendingChunks: Uint8Array[] = [];
-  let flushing = false;
+  const [fontSize, setFontSize] = createSignal(DEFAULT_TERMINAL_FONT_SIZE);
+  const [helpOpen, setHelpOpen] = createSignal(false);
 
-  async function flushInputQueue() {
-    if (flushing || ptyId === null || disposed) return;
-    flushing = true;
-    try {
-      while (pendingChunks.length > 0 && ptyId !== null && !disposed) {
-        const batch = pendingChunks;
-        pendingChunks = [];
-        let total = 0;
-        for (const c of batch) total += c.byteLength;
-        if (total === 0) continue;
-        const merged = new Uint8Array(total);
-        let offset = 0;
-        for (const c of batch) {
-          merged.set(c, offset);
-          offset += c.byteLength;
-        }
-        const activePty: number = ptyId;
-        const res = await noosalt.shell.ptyWrite(activePty, merged);
-        if (disposed || ptyId !== activePty) return;
-        if (res.output.byteLength > 0) {
-          terminal?.write(res.output);
-        }
-        if (res.status === "Exited") {
-          setExitCode(res.exitCode);
-          setSessionState("exited");
-          return;
-        }
-      }
-    } catch (err) {
-      if (!disposed) {
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      flushing = false;
-      if (pendingChunks.length > 0 && ptyId !== null && !disposed) {
-        void flushInputQueue();
+  function allocPaneSession(): string {
+    nextPaneSeq += 1;
+    const paneId = `pane-${nextPaneSeq}`;
+    const session = createPaneSession({
+      paneId,
+      initialFontSize: fontSize(),
+      onFocus: (focusedPaneId) => {
+        setTabs((prev) =>
+          prev.map((t) =>
+            containsPane(t.root, focusedPaneId) &&
+            t.activePaneId !== focusedPaneId
+              ? { ...t, activePaneId: focusedPaneId }
+              : t,
+          ),
+        );
+      },
+      onKeyEvent: (ev, sourcePaneId) => handleShortcut(ev, sourcePaneId),
+      getUnsupportedMessage: () => dict().unsupportedError,
+      getOpenErrorMessage: () => dict().openError,
+    });
+    sessions.set(paneId, session);
+    return paneId;
+  }
+
+  function makeTab(): TabEntry {
+    nextTabSeq += 1;
+    const tabId = `tab-${nextTabSeq}`;
+    const paneId = allocPaneSession();
+    return {
+      id: tabId,
+      tabNumber: nextTabSeq,
+      title: dict().tabLabel(nextTabSeq),
+      root: createLeaf(paneId),
+      activePaneId: paneId,
+      zoomedPaneId: null,
+    };
+  }
+
+  const initialTab = makeTab();
+  const [tabs, setTabs] = createSignal<TabEntry[]>([initialTab]);
+  const [activeTabId, setActiveTabId] = createSignal(initialTab.id);
+
+  const activeTab = createMemo<TabEntry>(
+    () => tabs().find((t) => t.id === activeTabId()) ?? tabs()[0] ?? initialTab,
+  );
+  const activePaneCount = createMemo(() => countPanes(activeTab().root));
+  const activeSession = createMemo(() =>
+    sessions.get(activeTab().activePaneId),
+  );
+  const activePaneNumbers = createMemo<Record<string, number>>(() => {
+    const ids = listLeafPaneIds(activeTab().root);
+    const out: Record<string, number> = {};
+    ids.forEach((id, idx) => {
+      out[id] = idx + 1;
+    });
+    return out;
+  });
+
+  function focusPaneLater(paneId: string) {
+    requestAnimationFrame(() => {
+      sessions.get(paneId)?.focus();
+    });
+  }
+
+  function selectTab(tabId: string) {
+    const target = tabs().find((t) => t.id === tabId);
+    if (!target) return;
+    setActiveTabId(tabId);
+    focusPaneLater(target.activePaneId);
+  }
+
+  function createNewTab() {
+    const tab = makeTab();
+    setTabs((prev) => [...prev, tab]);
+    setActiveTabId(tab.id);
+    focusPaneLater(tab.activePaneId);
+  }
+
+  function closeTabById(tabId: string) {
+    const list = tabs();
+    const idx = list.findIndex((t) => t.id === tabId);
+    if (idx < 0) return;
+    const victim = list[idx];
+    if (!victim) return;
+    for (const pid of listLeafPaneIds(victim.root)) {
+      const s = sessions.get(pid);
+      s?.dispose();
+      sessions.delete(pid);
+    }
+
+    if (list.length === 1) {
+      const replacement = makeTab();
+      setTabs([replacement]);
+      setActiveTabId(replacement.id);
+      focusPaneLater(replacement.activePaneId);
+      return;
+    }
+
+    const nextList = list.filter((t) => t.id !== tabId);
+    setTabs(nextList);
+    if (activeTabId() === tabId) {
+      const nextIdx = Math.min(idx, nextList.length - 1);
+      const nextTab = nextList[nextIdx];
+      if (nextTab) {
+        setActiveTabId(nextTab.id);
+        focusPaneLater(nextTab.activePaneId);
       }
     }
   }
 
-  async function startSession() {
-    if (disposed) return;
-    if (ptyId !== null) {
-      const oldId = ptyId;
-      ptyId = null;
-      await noosalt.shell.ptyClose(oldId).catch(() => {});
-    }
-    pendingChunks = [];
-    setErrorMsg(null);
-    setExitCode(null);
-    setSessionState("connecting");
+  function splitActiveOrTargetPane(
+    direction: SplitDirection,
+    targetPaneId?: string,
+  ) {
+    const tab = activeTab();
+    const paneToSplit =
+      targetPaneId && containsPane(tab.root, targetPaneId)
+        ? targetPaneId
+        : tab.activePaneId;
+    nextSplitSeq += 1;
+    const splitId = `split-${nextSplitSeq}`;
+    const newPaneId = allocPaneSession();
 
-    try {
-      await noosalt.ready();
-      if (disposed) return;
-      try {
-        fitAddon?.fit();
-      } catch {
-        // Ignore fit before layout settles.
-      }
-      const rows = Math.max(4, terminal?.rows || 24);
-      const cols = Math.max(20, terminal?.cols || 80);
-      const opened = await noosalt.shell.ptyOpen({
-        initialCwd: "/space",
-        rows,
-        cols,
-      });
-      if (disposed) {
-        await noosalt.shell.ptyClose(opened.ptyId).catch(() => {});
-        return;
-      }
-      ptyId = opened.ptyId;
-      terminal?.reset();
-      if (opened.output.byteLength > 0) {
-        terminal?.write(opened.output);
-      }
-      if (opened.status === "Exited") {
-        setExitCode(opened.exitCode);
-        setSessionState("exited");
-      } else {
-        setSessionState("ready");
-      }
-      terminal?.focus();
-    } catch (err) {
-      if (disposed) return;
-      if (isNoosaltError(err, "Unsupported")) {
-        setErrorMsg(dict().unsupportedError);
-      } else {
-        setErrorMsg(
-          err instanceof Error && err.message ? err.message : dict().openError,
-        );
-      }
-      setSessionState("exited");
+    setTabs((prev) =>
+      prev.map((t) => {
+        if (t.id !== tab.id) return t;
+        return {
+          ...t,
+          root: splitPane(t.root, paneToSplit, direction, newPaneId, splitId),
+          activePaneId: newPaneId,
+          zoomedPaneId: null,
+        };
+      }),
+    );
+    focusPaneLater(newPaneId);
+  }
+
+  function closePaneById(paneId: string) {
+    const tab = tabs().find((t) => containsPane(t.root, paneId));
+    if (!tab) return;
+    const leavesBefore = listLeafPaneIds(tab.root);
+    if (leavesBefore.length <= 1) {
+      closeTabById(tab.id);
+      return;
     }
+
+    const oldIdx = leavesBefore.indexOf(paneId);
+    const nextRoot = removePane(tab.root, paneId);
+    sessions.get(paneId)?.dispose();
+    sessions.delete(paneId);
+
+    if (!nextRoot) {
+      closeTabById(tab.id);
+      return;
+    }
+
+    const leavesAfter = listLeafPaneIds(nextRoot);
+    const nextActivePane = containsPane(nextRoot, tab.activePaneId)
+      ? tab.activePaneId
+      : (leavesAfter[
+          Math.min(Math.max(0, oldIdx - 1), leavesAfter.length - 1)
+        ] ?? paneId);
+
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tab.id
+          ? {
+              ...t,
+              root: nextRoot,
+              activePaneId: nextActivePane,
+              zoomedPaneId:
+                t.zoomedPaneId === paneId ? null : t.zoomedPaneId,
+            }
+          : t,
+      ),
+    );
+    focusPaneLater(nextActivePane);
+  }
+
+  function focusPaneInActiveTab(paneId: string) {
+    const tab = activeTab();
+    if (!containsPane(tab.root, paneId)) return;
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tab.id ? { ...t, activePaneId: paneId } : t,
+      ),
+    );
+  }
+
+  function moveFocusDirection(dir: FocusDirection) {
+    const tab = activeTab();
+    if (tab.zoomedPaneId) return;
+    const neighbor = findNeighborPane(tab.root, tab.activePaneId, dir);
+    if (!neighbor) return;
+    focusPaneInActiveTab(neighbor);
+    focusPaneLater(neighbor);
+  }
+
+  function toggleZoom(paneId?: string) {
+    const tab = activeTab();
+    if (countPanes(tab.root) <= 1 && !tab.zoomedPaneId) return;
+    const target = paneId ?? tab.activePaneId;
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tab.id
+          ? {
+              ...t,
+              zoomedPaneId: t.zoomedPaneId === target ? null : target,
+            }
+          : t,
+      ),
+    );
+    focusPaneLater(target);
+  }
+
+  function stepTab(delta: number) {
+    const list = tabs();
+    if (list.length <= 1) return;
+    const idx = list.findIndex((t) => t.id === activeTabId());
+    const nextIdx = (idx + delta + list.length) % list.length;
+    const target = list[nextIdx];
+    if (target) selectTab(target.id);
+  }
+
+  function applyFontSize(nextSize: number) {
+    const clamped = Math.min(22, Math.max(10, Math.round(nextSize * 2) / 2));
+    setFontSize(clamped);
+    for (const s of sessions.values()) {
+      s.setFontSize(clamped);
+    }
+  }
+
+  function equalizeActiveTabSplits() {
+    const tab = activeTab();
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.id === tab.id ? { ...t, root: equalizeSplits(t.root) } : t,
+      ),
+    );
+    for (const pid of listLeafPaneIds(tab.root)) {
+      requestAnimationFrame(() => sessions.get(pid)?.fit());
+    }
+  }
+
+  function handleShortcut(ev: KeyboardEvent, sourcePaneId?: string): boolean {
+    if (ev.defaultPrevented || ev.isComposing) return false;
+
+    const code = ev.code;
+    const targetPane = sourcePaneId ?? activeTab().activePaneId;
+
+    // Copy & Paste in terminal
+    if (ev.ctrlKey && ev.shiftKey && !ev.altKey && !ev.metaKey) {
+      if (code === "KeyC") {
+        const s = sessions.get(targetPane);
+        if (s?.copySelection()) return true;
+        return false;
+      }
+      if (code === "KeyV") {
+        const s = sessions.get(targetPane);
+        if (s && navigator.clipboard?.readText) {
+          void navigator.clipboard
+            .readText()
+            .then((text) => s.pasteText(text))
+            .catch(() => {});
+          return true;
+        }
+      }
+    }
+
+    // macOS Cmd+D / Cmd+Shift+D convenience aliases for binary splitting
+    if (ev.metaKey && !ev.ctrlKey && !ev.altKey && code === "KeyD") {
+      splitActiveOrTargetPane(
+        ev.shiftKey ? "vertical" : "horizontal",
+        targetPane,
+      );
+      return true;
+    }
+
+    // Primary cross-platform Alt shortcuts
+    if (!ev.altKey || ev.ctrlKey || ev.metaKey) return false;
+
+    if (code === "KeyT" && !ev.shiftKey) {
+      createNewTab();
+      return true;
+    }
+    if (code === "KeyW" && !ev.shiftKey) {
+      closePaneById(targetPane);
+      return true;
+    }
+    if (code === "KeyD") {
+      splitActiveOrTargetPane(
+        ev.shiftKey ? "vertical" : "horizontal",
+        targetPane,
+      );
+      return true;
+    }
+    if (code === "KeyZ" && !ev.shiftKey) {
+      toggleZoom(targetPane);
+      return true;
+    }
+    if (!ev.shiftKey && code === "ArrowLeft") {
+      moveFocusDirection("left");
+      return true;
+    }
+    if (!ev.shiftKey && code === "ArrowRight") {
+      moveFocusDirection("right");
+      return true;
+    }
+    if (!ev.shiftKey && code === "ArrowUp") {
+      moveFocusDirection("up");
+      return true;
+    }
+    if (!ev.shiftKey && code === "ArrowDown") {
+      moveFocusDirection("down");
+      return true;
+    }
+    if (!ev.shiftKey && code === "BracketLeft") {
+      stepTab(-1);
+      return true;
+    }
+    if (!ev.shiftKey && code === "BracketRight") {
+      stepTab(1);
+      return true;
+    }
+    if (!ev.shiftKey && /^Digit[1-9]$/.test(code)) {
+      const idx = Number(code.slice(5)) - 1;
+      const targetTab = tabs()[idx];
+      if (targetTab) selectTab(targetTab.id);
+      return true;
+    }
+    if (code === "Equal" || ev.key === "+" || ev.key === "=") {
+      applyFontSize(fontSize() + 1);
+      return true;
+    }
+    if (code === "Minus" || ev.key === "-") {
+      applyFontSize(fontSize() - 1);
+      return true;
+    }
+    if (!ev.shiftKey && code === "Digit0") {
+      applyFontSize(DEFAULT_TERMINAL_FONT_SIZE);
+      return true;
+    }
+    if (code === "Slash" || ev.key === "?" || ev.key === "/") {
+      setHelpOpen((v) => !v);
+      return true;
+    }
+
+    return false;
   }
 
   onMount(() => {
-    const encoder = new TextEncoder();
-    const term = new Terminal({
-      cursorBlink: true,
-      fontFamily: "var(--ns-font-mono, monospace)",
-      fontSize: 13,
-      theme: readTerminalTheme(),
-      convertEol: false,
-    });
-    const fit = new FitAddon();
-    term.loadAddon(fit);
-    terminal = term;
-    fitAddon = fit;
-
-    if (stageEl) {
-      term.open(stageEl);
-      try {
-        fit.fit();
-      } catch {
-        // Initial frame might still be measuring.
-      }
-    }
-
-    const dataSub = term.onData((data) => {
-      if (ptyId === null || sessionState() === "exited") return;
-      pendingChunks.push(encoder.encode(data));
-      void flushInputQueue();
-    });
-
-    const resizeSub = term.onResize(({ rows, cols }) => {
-      if (ptyId === null || disposed) return;
-      noosalt.shell.ptyResize(ptyId, rows, cols).catch(() => {});
-    });
-
-    let resizeTimer: ReturnType<typeof setTimeout> | null = null;
-    const ro = new ResizeObserver(() => {
-      if (resizeTimer) clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        resizeTimer = null;
-        if (disposed) return;
-        try {
-          fit.fit();
-        } catch {
-          // Ignore transient zero-size frames.
-        }
-      }, 40);
-    });
-    if (stageEl) {
-      ro.observe(stageEl);
-    }
-
     const offEnv = noosalt.onEnvChange(() => {
-      term.options.theme = readTerminalTheme();
+      for (const s of sessions.values()) {
+        s.applyTheme();
+      }
     });
+
+    const onWindowKeyDown = (ev: KeyboardEvent) => {
+      if (handleShortcut(ev)) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
 
     onCleanup(() => {
-      disposed = true;
-      if (resizeTimer) clearTimeout(resizeTimer);
+      window.removeEventListener("keydown", onWindowKeyDown);
       offEnv();
-      ro.disconnect();
-      dataSub.dispose();
-      resizeSub.dispose();
-      term.dispose();
-      if (ptyId !== null) {
-        const closingId = ptyId;
-        ptyId = null;
-        noosalt.shell.ptyClose(closingId).catch(() => {});
+      for (const s of sessions.values()) {
+        s.dispose();
       }
+      sessions.clear();
     });
-
-    void startSession();
   });
+
+  const shortcutItems = createMemo(() => [
+    { keys: "Alt + T", label: dict().scNewTab },
+    { keys: "Alt + W", label: dict().scClosePane },
+    { keys: "Alt + D", label: dict().scSplitRight },
+    { keys: "Alt + ⇧ + D", label: dict().scSplitDown },
+    { keys: "Alt + ←↑↓→", label: dict().scFocusPane },
+    { keys: "Alt + [ / ]", label: dict().scSwitchTab },
+    { keys: "Alt + Z", label: dict().scZoomPane },
+    { keys: "Alt + = / - / 0", label: dict().scFontSize },
+    { keys: "Ctrl + ⇧ + C/V", label: dict().scCopyPaste },
+  ]);
 
   return (
     <>
-      <div class="ns-bar">
-        <span class="term-bar-title" id="terminalTitle">
-          {dict().title}
+      <div class="ns-bar h-[46px] min-h-[46px] gap-1.5 bg-ns-surface-low/80 px-2.5">
+        <span
+          class="inline-flex shrink-0 items-center gap-1.5 pr-1 pl-0.5 text-[13px] font-bold text-ns-ink"
+          id="terminalTitle"
+        >
+          <TerminalIcon size={15} class="text-ns-primary" strokeWidth={2.1} />
+          <span class="hidden sm:inline">{dict().title}</span>
         </span>
-        <Show when={sessionState() === "connecting"}>
-          <span class="term-status" id="terminalStatus">
-            {dict().connecting}
-          </span>
-        </Show>
-        <Show when={sessionState() === "exited"}>
-          <span class="term-status" id="terminalStatus">
-            {dict().exited(exitCode())}
-          </span>
-          <button
-            type="button"
-            class="ns-btn ns-btn-tonal"
-            id="restartSessionBtn"
-            onClick={() => {
-              void startSession();
+
+        <div
+          role="tablist"
+          aria-label={dict().title}
+          class="term-tablist flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-1"
+        >
+          <For each={tabs()}>
+            {(tab) => {
+              const isSelected = () => tab.id === activeTab().id;
+              const tabPanes = () => countPanes(tab.root);
+              const tabSession = () => sessions.get(tab.activePaneId);
+              const dotClass = () => {
+                const st = tabSession()?.state();
+                if (st === "exited") return "bg-ns-error";
+                if (st === "connecting") return "bg-ns-primary animate-pulse";
+                return isSelected() ? "bg-ns-success" : "bg-ns-outline";
+              };
+              return (
+                <div
+                  role="tab"
+                  tabIndex={isSelected() ? 0 : -1}
+                  aria-selected={isSelected()}
+                  data-tab-id={tab.id}
+                  onClick={() => selectTab(tab.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      selectTab(tab.id);
+                    }
+                  }}
+                  class={cn(
+                    "group inline-flex h-[30px] max-w-[184px] shrink-0 cursor-pointer items-center gap-1.5 rounded-[8px] border px-2.5 text-[12px] transition-colors duration-100 select-none",
+                    isSelected()
+                      ? "border-ns-border bg-ns-surface font-semibold text-ns-ink shadow-2xs"
+                      : "border-transparent bg-transparent font-medium text-ns-muted hover:bg-ns-surface-high/65 hover:text-ns-ink",
+                  )}
+                >
+                  <span
+                    class={cn("h-1.5 w-1.5 shrink-0 rounded-full", dotClass())}
+                  />
+                  <span class="ns-truncate">
+                    {tabSession()?.title() || dict().tabLabel(tab.tabNumber)}
+                  </span>
+                  <Show when={tabPanes() > 1}>
+                    <span class="rounded bg-ns-primary-container px-1 py-px text-[10px] font-bold text-ns-on-primary-container">
+                      {tabPanes()}
+                    </span>
+                  </Show>
+                  <Show when={tabs().length > 1}>
+                    <button
+                      type="button"
+                      class="inline-flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded border-0 bg-transparent text-ns-muted opacity-70 transition-colors hover:bg-ns-surface-high hover:text-ns-ink hover:opacity-100"
+                      title={dict().closeTab}
+                      aria-label={dict().closeTab}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        closeTabById(tab.id);
+                      }}
+                    >
+                      <XIcon size={11} strokeWidth={2.2} />
+                    </button>
+                  </Show>
+                </div>
+              );
             }}
+          </For>
+
+          <NsIconButton
+            size="sm"
+            id="newTabBtn"
+            title={`${dict().newTab} (Alt+T)`}
+            aria-label={dict().newTab}
+            onClick={() => createNewTab()}
           >
-            {dict().restart}
-          </button>
-        </Show>
+            <PlusIcon size={15} strokeWidth={2} />
+          </NsIconButton>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-1">
+          <Show when={activeSession()?.state() === "connecting"}>
+            <span
+              class="hidden px-1 text-[12px] text-ns-muted md:inline"
+              id="terminalStatus"
+            >
+              {dict().connecting}
+            </span>
+          </Show>
+          <Show when={activeSession()?.state() === "exited"}>
+            <span
+              class="hidden px-1 text-[12px] text-ns-muted md:inline"
+              id="terminalStatus"
+            >
+              {dict().exited(activeSession()?.exitCode() ?? null)}
+            </span>
+            <NsButton
+              variant="tonal"
+              size="sm"
+              id="restartSessionBtn"
+              onClick={() => {
+                void activeSession()?.restart();
+              }}
+            >
+              {dict().restart}
+            </NsButton>
+          </Show>
+
+          <Show when={activePaneCount() > 1 || activeTab().zoomedPaneId !== null}>
+            <NsIconButton
+              size="sm"
+              id="zoomPaneBtn"
+              title={`${
+                activeTab().zoomedPaneId
+                  ? dict().unzoomPane
+                  : dict().zoomPane
+              } (Alt+Z)`}
+              aria-label={
+                activeTab().zoomedPaneId
+                  ? dict().unzoomPane
+                  : dict().zoomPane
+              }
+              class={
+                activeTab().zoomedPaneId
+                  ? "bg-ns-primary-container text-ns-on-primary-container"
+                  : undefined
+              }
+              onClick={() => toggleZoom()}
+            >
+              <Show
+                when={activeTab().zoomedPaneId !== null}
+                fallback={<Maximize2Icon size={14} strokeWidth={2} />}
+              >
+                <CompressIcon size={14} strokeWidth={2} />
+              </Show>
+            </NsIconButton>
+          </Show>
+
+          <NsIconButton
+            size="sm"
+            id="splitRightBtn"
+            title={`${dict().splitRight} (Alt+D)`}
+            aria-label={dict().splitRight}
+            onClick={() => splitActiveOrTargetPane("horizontal")}
+          >
+            <SquareSplitHorizontalIcon size={15} strokeWidth={1.9} />
+          </NsIconButton>
+
+          <NsIconButton
+            size="sm"
+            id="splitDownBtn"
+            title={`${dict().splitDown} (Alt+Shift+D)`}
+            aria-label={dict().splitDown}
+            onClick={() => splitActiveOrTargetPane("vertical")}
+          >
+            <SquareSplitVerticalIcon size={15} strokeWidth={1.9} />
+          </NsIconButton>
+
+          <NsPopover
+            open={helpOpen()}
+            onOpenChange={(open) => setHelpOpen(open)}
+            placement="bottom-end"
+            gutter={6}
+          >
+            <NsPopoverTrigger
+              type="button"
+              id="shortcutsBtn"
+              title={`${dict().shortcutsTitle} (Alt+/)`}
+              aria-label={dict().shortcutsTitle}
+              class={cn(
+                "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ns-sm border-0 transition-colors duration-140",
+                helpOpen()
+                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                  : "bg-transparent text-ns-ink hover:bg-ns-surface-high",
+              )}
+            >
+              <KeyboardIcon size={15} strokeWidth={1.9} />
+            </NsPopoverTrigger>
+
+            <NsPopoverContent
+              id="shortcutsPopover"
+              aria-label={dict().shortcutsTitle}
+              class="w-[316px] p-3 text-[12px]"
+            >
+              <div class="mb-2.5 flex items-center justify-between gap-2">
+                <span class="text-[12.5px] font-bold text-ns-ink">
+                  {dict().shortcutsTitle}
+                </span>
+                <Show when={activePaneCount() > 1}>
+                  <button
+                    type="button"
+                    class="cursor-pointer rounded-md border border-ns-border bg-ns-surface-low px-2 py-0.5 font-[inherit] text-[11px] font-semibold text-ns-ink hover:bg-ns-surface-high"
+                    onClick={() => equalizeActiveTabSplits()}
+                  >
+                    {dict().equalizeSplits}
+                  </button>
+                </Show>
+              </div>
+
+              <div class="mb-3 flex items-center justify-between gap-2 rounded-[10px] border border-ns-border bg-ns-surface-low px-2.5 py-2">
+                <span class="text-[12px] font-medium text-ns-ink">
+                  {dict().fontSizeLabel}
+                </span>
+                <div class="flex items-center gap-1">
+                  <button
+                    type="button"
+                    id="fontDecBtn"
+                    aria-label={dict().fontDecrease}
+                    onClick={() => applyFontSize(fontSize() - 1)}
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ns-border bg-ns-surface font-mono text-[13px] font-bold text-ns-ink hover:bg-ns-surface-high"
+                  >
+                    −
+                  </button>
+                  <span class="min-w-[44px] text-center font-mono text-[11.5px] font-semibold text-ns-ink">
+                    {fontSize()}px
+                  </span>
+                  <button
+                    type="button"
+                    id="fontIncBtn"
+                    aria-label={dict().fontIncrease}
+                    onClick={() => applyFontSize(fontSize() + 1)}
+                    class="inline-flex h-6 w-6 cursor-pointer items-center justify-center rounded-md border border-ns-border bg-ns-surface font-mono text-[13px] font-bold text-ns-ink hover:bg-ns-surface-high"
+                  >
+                    +
+                  </button>
+                  <button
+                    type="button"
+                    id="fontResetBtn"
+                    onClick={() => applyFontSize(DEFAULT_TERMINAL_FONT_SIZE)}
+                    class="ml-0.5 cursor-pointer rounded-md border-0 bg-transparent px-1.5 py-1 font-[inherit] text-[11px] font-semibold text-ns-primary hover:bg-ns-primary-container/50"
+                  >
+                    {dict().fontReset}
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-col gap-1.5">
+                <For each={shortcutItems()}>
+                  {(item) => (
+                    <div class="flex items-center justify-between gap-3">
+                      <span class="ns-truncate text-[11.5px] text-ns-muted">
+                        {item.label}
+                      </span>
+                      <kbd class={kbdClass}>{item.keys}</kbd>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </NsPopoverContent>
+          </NsPopover>
+        </div>
       </div>
 
-      <Show when={errorMsg()}>
-        {(msg) => (
-          <div class="term-error" id="terminalError">
-            {msg()}
-          </div>
-        )}
-      </Show>
-
-      <div class="term-stage">
-        <div class="term-host" ref={stageEl} id="terminalStage" />
+      <div
+        class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface"
+        id="terminalStage"
+      >
+        <SplitTreeView
+          node={activeTab().root}
+          activePaneId={activeTab().activePaneId}
+          zoomedPaneId={activeTab().zoomedPaneId}
+          paneCount={activePaneCount()}
+          paneNumbers={activePaneNumbers()}
+          sessions={sessions}
+          dict={dict()}
+          onFocusPane={focusPaneInActiveTab}
+          onSplitPane={(paneId, dir) => splitActiveOrTargetPane(dir, paneId)}
+          onClosePane={closePaneById}
+          onToggleZoom={(paneId) => toggleZoom(paneId)}
+          onRestartPane={(paneId) => {
+            void sessions.get(paneId)?.restart();
+          }}
+          onResizeSplit={(splitId, ratio) => {
+            const tab = activeTab();
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.id === tab.id
+                  ? { ...t, root: updateSplitRatio(t.root, splitId, ratio) }
+                  : t,
+              ),
+            );
+          }}
+          onResetSplit={(splitId) => {
+            const tab = activeTab();
+            setTabs((prev) =>
+              prev.map((t) =>
+                t.id === tab.id
+                  ? { ...t, root: updateSplitRatio(t.root, splitId, 0.5) }
+                  : t,
+              ),
+            );
+          }}
+        />
       </div>
     </>
   );
