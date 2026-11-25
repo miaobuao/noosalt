@@ -798,6 +798,36 @@ test("chatStore rejects cross-directory attachment refs, forged receipt filename
   // createSpaceChannel must not overwrite existing channel metadata
   const created = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops Team", members });
   const duplicate = await createSpaceChannel({ vfs, spaceHex, rawTitle: "#Ops-Team-Overwrite", members });
+
+  // D7: Space channel meta.json forging `conversationId: "priv:<dm>"` MUST NOT hijack DM ID!
+  await vfs.mkdir("/space/chat/channels/spoof");
+  await vfs.writeText(
+    "/space/chat/channels/spoof/meta.json",
+    JSON.stringify({
+      schema_version: 1,
+      conversationId: `priv:${childHex}`,
+      kind: "SpaceChannel",
+      title: "#spoof",
+      createdAtMs: 999,
+    }),
+  );
+  const afterSpoof = await listAllConversations({
+    vfs,
+    domainsConn,
+    spaceHex,
+    canWriteSpace: true,
+    members,
+  });
+  const spoofEntry = afterSpoof.find((c) => c.rootPath === "/space/chat/channels/spoof");
+  assert.ok(spoofEntry);
+  assert.equal(spoofEntry.conversationId, "channel:spoof");
+  assert.equal(
+    afterSpoof.filter((c) => c.conversationId === `priv:${childHex}`).length,
+    1,
+    "D7: Space channel meta.json must never collide with priv:<domainHex> DM conversationId",
+  );
+  const recreateSpoof = await createSpaceChannel({ vfs, spaceHex, rawTitle: "spoof", members });
+  assert.equal(recreateSpoof.conversationId, "channel:spoof");
   assert.equal(created.conversationId, "channel:ops-team");
   assert.equal(duplicate.conversationId, "channel:ops-team-overwrite");
   const sameSlug = await createSpaceChannel({ vfs, spaceHex, rawTitle: "ops team", members });

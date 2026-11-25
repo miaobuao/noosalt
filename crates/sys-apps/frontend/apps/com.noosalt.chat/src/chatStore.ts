@@ -219,18 +219,27 @@ export async function listAllConversations(params: {
     const entries = await vfs.readdir(SPACE_CHANNELS_ROOT);
     for (const entry of entries) {
       if (entry.kind !== "Directory") continue;
+      // D7: Space channel conversationId is strictly derived from the directory slug;
+      // reject invalid/spoofed names and NEVER trust editable meta.json conversationId!
+      if (
+        !entry.name ||
+        entry.name === "." ||
+        entry.name === ".." ||
+        entry.name.includes(":") ||
+        entry.name.includes("/") ||
+        entry.name.includes("\\")
+      ) {
+        continue;
+      }
       const rootPath = `${SPACE_CHANNELS_ROOT}/${entry.name}`;
       let title = `#${entry.name}`;
       let createdAtMs = 0;
-      let conversationId = `channel:${entry.name}`;
+      const conversationId = `channel:${entry.name}`;
       try {
         const raw = await vfs.readText(`${rootPath}/meta.json`);
         const meta = JSON.parse(raw) as Partial<ChannelMetaV1>;
         if (typeof meta.title === "string" && meta.title.trim()) {
           title = meta.title.trim();
-        }
-        if (typeof meta.conversationId === "string" && meta.conversationId.trim()) {
-          conversationId = meta.conversationId.trim();
         }
         if (typeof meta.createdAtMs === "number") {
           createdAtMs = meta.createdAtMs;
@@ -345,7 +354,7 @@ export async function createSpaceChannel(params: {
   const rootPath = `${SPACE_CHANNELS_ROOT}/${slug}`;
   await ensureDir(vfs, rootPath);
   let createdAtMs = Date.now();
-  let conversationId = `channel:${slug}`;
+  const conversationId = `channel:${slug}`;
   let resolvedTitle = title;
   let existingFound = false;
   try {
@@ -353,9 +362,6 @@ export async function createSpaceChannel(params: {
     const existingMeta = JSON.parse(existingRaw) as Partial<ChannelMetaV1>;
     if (existingMeta && existingMeta.schema_version === 1) {
       existingFound = true;
-      if (typeof existingMeta.conversationId === "string" && existingMeta.conversationId.trim()) {
-        conversationId = existingMeta.conversationId.trim();
-      }
       if (typeof existingMeta.title === "string" && existingMeta.title.trim()) {
         resolvedTitle = existingMeta.title.trim();
       }
