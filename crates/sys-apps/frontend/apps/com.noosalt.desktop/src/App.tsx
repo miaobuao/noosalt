@@ -18,8 +18,7 @@ import {
   type WmEvent,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { AppIcon } from "@noosalt/ui";
-import { ChannelGlyph } from "./components/ChannelGlyph";
+import { AppIcon, cn } from "@noosalt/ui";
 import { MobileNavBar } from "./components/MobileNavBar";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SpaceSidebar } from "./components/SpaceSidebar";
@@ -53,9 +52,6 @@ export function App() {
 
   const [installed, setInstalled] = createSignal<PackageSummary[]>([]);
   const [catalog, setCatalog] = createSignal<PackageSummary[]>([]);
-  const [recommendDismissedSpace, setRecommendDismissedSpace] = createSignal<
-    string | null
-  >(null);
   const [panes, setPanes] = createSignal<WorkspacePaneModel[]>([]);
   const [activePid, setActivePid] = createSignal<number | null>(null);
   const [recentOrder, setRecentOrder] = createSignal<number[]>([]);
@@ -533,21 +529,18 @@ export function App() {
   const welcomeShortcuts = createMemo(() => {
     const { workspaceBuiltins, spaceApps } = splitWorkspacePackages(
       visibleInstalled(),
-      env().spaceHex || "",
+      dict(),
     );
     return [...workspaceBuiltins, ...spaceApps];
   });
 
   return (
-    <div class="ws-shell">
-      <div class="ws-body">
+    <div class="flex min-h-0 min-w-0 flex-1 flex-col bg-ns-surface">
+      <div class="relative flex min-h-0 min-w-0 flex-1">
         <SpaceSidebar
           env={env()}
           installed={visibleInstalled()}
           recommendedApps={recommendedApps()}
-          recommendDismissed={
-            recommendDismissedSpace() === (env().spaceHex || "__default")
-          }
           unpinnedSet={unpinnedSet()}
           panes={panes()}
           activePid={activePid()}
@@ -584,12 +577,6 @@ export function App() {
             closeAllOverlays();
             setQuickSwitcherOpen(true);
           }}
-          onOpenAppStore={() => {
-            launchByAppId(PKG_APP_STORE).catch(() => {});
-          }}
-          onDismissRecommend={() => {
-            setRecommendDismissedSpace(env().spaceHex || "__default");
-          }}
           onSetLayout={(next) => {
             setLayoutMode(next);
           }}
@@ -604,43 +591,40 @@ export function App() {
           }}
         />
 
-        <main class="ws-stage" id="stage">
+        <main
+          class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface"
+          id="stage"
+        >
           <Show when={!hasVisiblePanes()}>
-            <div class="ws-empty" id="emptyStage">
-              <div class="ws-welcome-card">
-                <div class="ws-welcome-title">
+            <div class="flex flex-1 items-center justify-center p-6" id="emptyStage">
+              <div class="flex w-full max-w-[440px] flex-col items-center gap-3 text-center">
+                <div class="text-[20px] font-bold tracking-[-0.025em] text-ns-ink">
                   {env().spaceName || dict().defaultSpaceName}
                 </div>
-                <div class="ws-welcome-hint" id="emptyStageLabel">
+                <div
+                  class="max-w-[340px] text-[13.5px] text-ns-muted"
+                  id="emptyStageLabel"
+                >
                   {dict().welcomeHint}
                 </div>
                 <Show when={welcomeShortcuts().length > 0}>
-                  <div class="ws-welcome-grid">
+                  <div class="mt-2 flex flex-wrap justify-center gap-2">
                     <For each={welcomeShortcuts()}>
                       {(app) => (
                         <button
                           type="button"
-                          class="ws-welcome-chip"
+                          class="inline-flex cursor-pointer items-center gap-2 rounded-[14px] border border-ns-border bg-ns-surface-low px-3.5 py-[9px] font-[inherit] text-[13px] font-semibold text-ns-ink transition duration-140 hover:-translate-y-px hover:border-transparent hover:bg-ns-secondary-container hover:text-ns-on-secondary-container"
                           onClick={() => {
                             spawnPane(app, false).catch(() => {});
                           }}
                         >
-                          <Show
-                            when={app.builtIn}
-                            fallback={
-                              <AppIcon
-                                appId={app.appId}
-                                iconDataUrl={app.iconDataUrl}
-                                accent={app.accent}
-                                size={24}
-                                radius={7}
-                              />
-                            }
-                          >
-                            <span class="ws-welcome-glyph">
-                              <ChannelGlyph appId={app.appId} size={18} />
-                            </span>
-                          </Show>
+                          <AppIcon
+                            appId={app.appId}
+                            iconDataUrl={app.iconDataUrl}
+                            accent={app.accent}
+                            size={22}
+                            radius={6}
+                          />
                           <span class="ns-truncate">
                             {displayAppName(app, dict())}
                           </span>
@@ -655,9 +639,12 @@ export function App() {
 
           <div
             ref={panesHostEl}
-            class={`windows-host mode-${effectiveLayout()}${
-              interacting() ? " interacting" : ""
-            }${hasVisiblePanes() ? "" : " hidden"}`}
+            class={cn(
+              "windows-host relative min-h-0 min-w-0 flex-1",
+              effectiveLayout() === "split" ? "flex-row gap-2 p-2" : "flex-col",
+              interacting() && "interacting",
+              hasVisiblePanes() ? "flex" : "hidden",
+            )}
             id="windowsHost"
           >
             <For each={panes()}>
@@ -699,13 +686,19 @@ export function App() {
               }
             >
               <div
-                class="split-divider"
+                class="group absolute inset-y-0 z-15 flex w-2 cursor-col-resize items-center justify-center"
                 style={{
                   left: `calc(${(splitRatio() * 100).toFixed(2)}% - 4px)`,
                 }}
                 onPointerDown={startSplitDrag}
               >
-                <span class="split-grip" aria-hidden="true" />
+                <span
+                  class={cn(
+                    "h-9 w-[3px] rounded-ns-pill bg-ns-outline-variant transition duration-140 group-hover:h-12 group-hover:bg-ns-primary group-hover:opacity-100",
+                    interacting() ? "h-12 bg-ns-primary opacity-100" : "opacity-45",
+                  )}
+                  aria-hidden="true"
+                />
               </div>
             </Show>
           </div>

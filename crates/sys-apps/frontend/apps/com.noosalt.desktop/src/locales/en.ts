@@ -1,4 +1,5 @@
 import {
+  PKG_AGENT,
   PKG_APP_STORE,
   PKG_FILES,
   PKG_MARKDOWN,
@@ -11,12 +12,10 @@ import {
 export const desktopEn = {
   workspaceSection: "Workspace",
   spaceAppsSection: "Space Apps",
-  globalToolsSection: "Tools",
   openSection: "Open",
   availableSection: "Available in Space",
   defaultSpaceName: "Space",
   personalBadge: "Personal",
-  globalBadge: "Global",
   roles: {
     Owner: "Owner",
     Manager: "Manager",
@@ -48,19 +47,15 @@ export const desktopEn = {
   splitPrimary: "Left",
   splitSecondary: "Right",
   openBeside: "Open beside",
-  recommendedTitle: (n: number) =>
-    n === 1 ? "New Space app" : `${n} Space apps`,
-  recommendedUpdateTitle: (n: number) =>
-    n === 1 ? "App update ready" : `${n} updates ready`,
   recommendedAction: "Review",
-  dismiss: "Dismiss",
   appNames: {
     [PKG_FILES]: "Files",
     [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "Text Editor",
     [PKG_TERMINAL]: "Terminal",
     [PKG_MEMBERS]: "Members",
-    [PKG_APP_STORE]: "Apps",
+    [PKG_APP_STORE]: "App Store",
+    [PKG_AGENT]: "Agent",
   } as Record<string, string>,
   permOne: "1 folder",
   permMany: (n: number) => `${n} folders`,

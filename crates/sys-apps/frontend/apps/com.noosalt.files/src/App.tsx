@@ -1,7 +1,21 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { createVirtualizer } from "@tanstack/solid-virtual";
 import { noosalt, type VfsDirEntry, type VfsWritePolicy } from "@noosalt/sdk";
 import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
-import { EmptyState, PromptModal } from "@noosalt/ui";
+import {
+  EmptyState,
+  FilePlusIcon,
+  FolderIcon,
+  FolderPlusIcon,
+  LayoutGridIcon,
+  ListIcon,
+  NsButton,
+  NsIconButton,
+  NsSelect,
+  PromptModal,
+  UploadIcon,
+  cn,
+} from "@noosalt/ui";
 import { Breadcrumbs } from "./components/Breadcrumbs";
 import { ConflictModal } from "./components/ConflictModal";
 import { ContextMenu, type ContextMenuTarget } from "./components/ContextMenu";
@@ -120,6 +134,14 @@ export function App() {
   const [newFolderPolicy, setNewFolderPolicy] =
     createSignal<VfsWritePolicy>("domain_editors");
   const [showFolderPolicy, setShowFolderPolicy] = createSignal(false);
+  const [gridContainerWidth, setGridContainerWidth] = createSignal(640);
+
+  let entriesScrollEl: HTMLDivElement | undefined;
+
+  const gridColumnCount = createMemo(() => {
+    const inner = Math.max(122, gridContainerWidth() - 28);
+    return Math.max(1, Math.floor((inner + 10) / (122 + 10)));
+  });
 
   const isPersonalSpace = createMemo(() => Boolean(meta().env?.isPersonalSpace));
 
@@ -152,6 +174,35 @@ export function App() {
         if (ad !== bd) return ad - bd;
         return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
       });
+  });
+
+  const gridRowCount = createMemo(() => {
+    const cols = gridColumnCount();
+    const len = sortedEntries().length;
+    return len === 0 ? 0 : Math.ceil(len / cols);
+  });
+
+  const entriesVirtualizer = createVirtualizer({
+    get count() {
+      return viewMode() === "grid" ? gridRowCount() : sortedEntries().length;
+    },
+    getScrollElement: () => entriesScrollEl ?? null,
+    estimateSize: () => (viewMode() === "grid" ? 132 : 47),
+    overscan: 6,
+  });
+
+  createEffect(() => {
+    // Re-measure when switching between grid/list or column count changes,
+    // then immediately re-measure connected rows so itemSizeCache stays populated.
+    viewMode();
+    gridColumnCount();
+    entriesVirtualizer.measure();
+    requestAnimationFrame(() => {
+      if (!entriesScrollEl) return;
+      for (const node of entriesScrollEl.querySelectorAll<HTMLElement>("[data-index]")) {
+        entriesVirtualizer.measureElement(node);
+      }
+    });
   });
 
   function showModal(opts: Omit<ModalState, "resolve">): Promise<string | boolean | null> {
@@ -632,6 +683,18 @@ export function App() {
     const mq = window.matchMedia("(max-width: 540px)");
     if (mq.matches) setViewMode("list");
 
+    const syncGridWidth = () => {
+      if (entriesScrollEl && entriesScrollEl.clientWidth > 0) {
+        setGridContainerWidth(entriesScrollEl.clientWidth);
+      }
+    };
+    syncGridWidth();
+    let resizeObs: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && entriesScrollEl) {
+      resizeObs = new ResizeObserver(syncGridWidth);
+      resizeObs.observe(entriesScrollEl);
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== " ") return;
       if (modal() || quickLook() || contextMenu()) return;
@@ -677,6 +740,7 @@ export function App() {
       refreshDir().catch(() => {});
     });
     onCleanup(() => {
+      resizeObs?.disconnect();
       document.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("dragover", onWindowDragOver);
       window.removeEventListener("drop", onWindowDrop);
@@ -713,11 +777,21 @@ export function App() {
 
   const isInAppsDir = () => cwd() === `${spaceRoot()}/apps`;
   const hasRawEntries = () => entries().length > 0;
+  const folderPolicyOptions = createMemo(() => {
+    const opts: Array<{ value: VfsWritePolicy; label: string }> = [
+      { value: "domain_editors", label: dict().policyEditors },
+      { value: "author_only", label: dict().policyAuthor },
+    ];
+    if (canChooseManagersOnly()) {
+      opts.push({ value: "managers_only", label: dict().policyManagers });
+    }
+    return opts;
+  });
 
   return (
     <>
       <section
-        class={`dir-pane${dragOver() && dropTargetFolder() === null ? " drag-over" : ""}`}
+        class="relative flex min-h-0 flex-1 flex-col bg-ns-surface"
         id="dirPane"
         onDragEnter={(e) => {
           if (!canWrite() || !hasFileDrag(e.dataTransfer)) return;
@@ -744,7 +818,7 @@ export function App() {
           handleDropOnTarget(e, cwd(), cwdLabel());
         }}
       >
-        <div class="ns-bar">
+        <div class="ns-bar max-[540px]:h-auto max-[540px]:min-h-[var(--ns-bar-height)] max-[540px]:flex-wrap max-[540px]:gap-y-1.5 max-[540px]:px-2.5 max-[540px]:py-2">
           <Breadcrumbs
             spaceRoot={spaceRoot()}
             cwd={cwd()}
@@ -762,57 +836,62 @@ export function App() {
             onCrumbDrop={handleDropOnTarget}
           />
 
-          <div class="bar-controls">
+          <div class="flex shrink-0 items-center gap-2 max-[540px]:order-2 max-[540px]:flex-[1_1_100%] max-[540px]:justify-between max-[540px]:gap-1.5">
             <input
               type="search"
               id="fileSearchInput"
-              class="files-search"
+              class="h-8 w-[148px] rounded-ns-pill border border-ns-border bg-ns-surface-low px-3 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[192px] focus:border-ns-primary focus:bg-ns-surface max-[540px]:w-auto max-[540px]:min-w-0 max-[540px]:flex-1 max-[540px]:focus:w-auto"
               value={filterText()}
               placeholder={dict().searchPlaceholder}
               onInput={(e) => setFilterText(e.currentTarget.value)}
             />
 
-            <div class="view-switch" role="group" aria-label={dict().viewGrid}>
+            <div
+              class="inline-flex items-center gap-0.5 rounded-ns-pill border border-ns-border bg-ns-surface-container p-0.5"
+              role="group"
+              aria-label={dict().viewGrid}
+            >
               <button
                 type="button"
                 id="viewGridBtn"
-                class={`view-btn${viewMode() === "grid" ? " active" : ""}`}
+                class={cn(
+                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-ns-pill border-0 p-0 transition",
+                  viewMode() === "grid"
+                    ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                    : "bg-transparent text-ns-muted hover:text-ns-ink",
+                )}
                 title={dict().viewGrid}
                 aria-label={dict().viewGrid}
                 aria-pressed={viewMode() === "grid"}
                 onClick={() => selectViewMode("grid")}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
-                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
-                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
-                </svg>
+                <LayoutGridIcon size={15} strokeWidth={2} />
               </button>
               <button
                 type="button"
                 id="viewListBtn"
-                class={`view-btn${viewMode() === "list" ? " active" : ""}`}
+                class={cn(
+                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-ns-pill border-0 p-0 transition",
+                  viewMode() === "list"
+                    ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                    : "bg-transparent text-ns-muted hover:text-ns-ink",
+                )}
                 title={dict().viewList}
                 aria-label={dict().viewList}
                 aria-pressed={viewMode() === "list"}
                 onClick={() => selectViewMode("list")}
               >
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <line x1="8" y1="6" x2="21" y2="6" />
-                  <line x1="8" y1="12" x2="21" y2="12" />
-                  <line x1="8" y1="18" x2="21" y2="18" />
-                  <line x1="3" y1="6" x2="3.01" y2="6" />
-                  <line x1="3" y1="12" x2="3.01" y2="12" />
-                  <line x1="3" y1="18" x2="3.01" y2="18" />
-                </svg>
+                <ListIcon size={15} strokeWidth={2} />
               </button>
             </div>
 
-            <div class={`bar-actions${canWrite() ? "" : " hidden"}`} id="dirActions">
-              <button
-                type="button"
-                class="ns-icon-btn tonal"
+            <div
+              class={canWrite() ? "flex shrink-0 items-center gap-1" : "hidden"}
+              id="dirActions"
+            >
+              <NsIconButton
+                size="sm"
+                variant="tonal"
                 id="newFileBtn"
                 title={dict().newFile}
                 aria-label={dict().newFile}
@@ -820,25 +899,10 @@ export function App() {
                   void promptNewFile();
                 }}
               >
-                <svg
-                  width="17"
-                  height="17"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <polyline points="14 2 14 8 20 8" />
-                  <line x1="12" y1="18" x2="12" y2="12" />
-                  <line x1="9" y1="15" x2="15" y2="15" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                class="ns-icon-btn"
+                <FilePlusIcon size={17} strokeWidth={2} />
+              </NsIconButton>
+              <NsIconButton
+                size="sm"
                 id="newFolderBtn"
                 title={dict().newFolder}
                 aria-label={dict().newFolder}
@@ -846,24 +910,10 @@ export function App() {
                   void promptNewFolder();
                 }}
               >
-                <svg
-                  width="17"
-                  height="17"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                  <line x1="12" y1="11" x2="12" y2="17" />
-                  <line x1="9" y1="14" x2="15" y2="14" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                class="ns-icon-btn"
+                <FolderPlusIcon size={17} strokeWidth={2} />
+              </NsIconButton>
+              <NsIconButton
+                size="sm"
                 id="importBtn"
                 title={dict().importFile}
                 aria-label={dict().importFile}
@@ -871,29 +921,17 @@ export function App() {
                   void importViaHost();
                 }}
               >
-                <svg
-                  width="17"
-                  height="17"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="17 8 12 3 7 8" />
-                  <line x1="12" y1="3" x2="12" y2="15" />
-                </svg>
-              </button>
+                <UploadIcon size={17} strokeWidth={2} />
+              </NsIconButton>
             </div>
           </div>
         </div>
 
-        <div class="entries-stage">
+        <div class="relative flex min-h-0 flex-1 flex-col">
           <div
-            class={`entries-scroll${viewMode() === "grid" ? " view-grid" : " view-list"}`}
+            class="flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 py-3"
             id="entries"
+            ref={entriesScrollEl}
             onClick={(e) => {
               if ((e.target as HTMLElement | null)?.closest(".entry-tile, .entry-row")) {
                 return;
@@ -912,120 +950,172 @@ export function App() {
               when={sortedEntries().length > 0}
               fallback={
                 <EmptyState
-                  icon={
-                    <svg
-                      width="24"
-                      height="24"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.8"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    >
-                      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-                    </svg>
-                  }
+                  icon={<FolderIcon size={24} strokeWidth={1.8} />}
                   title={hasRawEntries() ? dict().noMatches : dict().emptyFolder}
                   actions={
                     <Show when={canWrite() && !hasRawEntries()}>
                       <>
-                        <button
-                          type="button"
-                          class="ns-btn ns-btn-tonal"
+                        <NsButton
+                          variant="tonal"
                           onClick={() => {
                             void promptNewFile();
                           }}
                         >
                           {dict().newFile}
-                        </button>
-                        <button
-                          type="button"
-                          class="ns-btn ns-btn-outlined"
+                        </NsButton>
+                        <NsButton
+                          variant="outlined"
                           onClick={() => {
                             void promptNewFolder();
                           }}
                         >
                           {dict().newFolder}
-                        </button>
+                        </NsButton>
                       </>
                     </Show>
                   }
                 />
               }
             >
-              <div class={viewMode() === "grid" ? "entries-grid" : "entries-list"}>
-                <For each={sortedEntries()}>
-                  {(item) => {
-                    const fullPath = () => joinPath(cwd(), item.name);
-                    const isApp = () => isInAppsDir() && item.kind === "Directory";
-                    return (
-                      <Show
-                        when={viewMode() === "grid"}
-                        fallback={
-                          <FileRow
-                            item={item}
-                            fullPath={fullPath()}
-                            isAppPkg={isApp()}
-                            canWrite={canWrite()}
-                            selected={selectedPath() === fullPath()}
-                            isDropTarget={dropTargetFolder()?.path === fullPath()}
-                            dict={dict()}
-                            onSelect={setSelectedPath}
-                            onHover={setHoveredPath}
-                            onOpenDir={(p) => {
-                              navigateToDir(p).catch((err) => {
-                                void showError(err);
-                              });
+              <div
+                class="w-full shrink-0"
+                style={{
+                  height: `${entriesVirtualizer.getTotalSize()}px`,
+                  position: "relative",
+                }}
+              >
+                <For each={entriesVirtualizer.getVirtualItems()}>
+                  {(virtualRow) => (
+                    <Show
+                      when={viewMode() === "grid"}
+                      fallback={(() => {
+                        const item = () => sortedEntries()[virtualRow.index];
+                        return (
+                          <Show when={item()}>
+                            {(entry) => {
+                              const fullPath = () => joinPath(cwd(), entry().name);
+                              const isApp = () =>
+                                isInAppsDir() && entry().kind === "Directory";
+                              return (
+                                <div
+                                  class="pb-[3px]"
+                                  data-index={virtualRow.index}
+                                  ref={(el) =>
+                                    queueMicrotask(() =>
+                                      entriesVirtualizer.measureElement(el),
+                                    )
+                                  }
+                                  style={{
+                                    position: "absolute",
+                                    top: "0",
+                                    left: "0",
+                                    width: "100%",
+                                    transform: `translateY(${virtualRow.start}px)`,
+                                  }}
+                                >
+                                  <FileRow
+                                    item={entry()}
+                                    fullPath={fullPath()}
+                                    isAppPkg={isApp()}
+                                    canWrite={canWrite()}
+                                    selected={selectedPath() === fullPath()}
+                                    isDropTarget={dropTargetFolder()?.path === fullPath()}
+                                    dict={dict()}
+                                    onSelect={setSelectedPath}
+                                    onHover={setHoveredPath}
+                                    onOpenDir={(p) => {
+                                      navigateToDir(p).catch((err) => {
+                                        void showError(err);
+                                      });
+                                    }}
+                                    onOpenFile={(p, force) => {
+                                      void openWithSystem(p, force);
+                                    }}
+                                    onQuickLook={(it, p) => {
+                                      setQuickLook({ item: it, fullPath: p });
+                                    }}
+                                    onRename={(p, name) => {
+                                      void promptRename(p, name);
+                                    }}
+                                    onDelete={(p, name, isDir) => {
+                                      void confirmDelete(p, name, isDir);
+                                    }}
+                                    onContextMenu={openItemContextMenu}
+                                    onFolderDragOver={handleTargetDragOver}
+                                    onFolderDragLeave={handleTargetDragLeave}
+                                    onFolderDrop={handleDropOnTarget}
+                                  />
+                                </div>
+                              );
                             }}
-                            onOpenFile={(p, force) => {
-                              void openWithSystem(p, force);
+                          </Show>
+                        );
+                      })()}
+                    >
+                      {(() => {
+                        const rowItems = () => {
+                          const cols = gridColumnCount();
+                          const start = virtualRow.index * cols;
+                          return sortedEntries().slice(start, start + cols);
+                        };
+                        return (
+                          <div
+                            class="grid grid-cols-[repeat(auto-fill,minmax(122px,1fr))] content-start gap-2.5 pb-2.5"
+                            data-index={virtualRow.index}
+                            ref={(el) =>
+                              queueMicrotask(() =>
+                                entriesVirtualizer.measureElement(el),
+                              )
+                            }
+                            style={{
+                              position: "absolute",
+                              top: "0",
+                              left: "0",
+                              width: "100%",
+                              "grid-template-columns": `repeat(${gridColumnCount()}, minmax(0, 1fr))`,
+                              transform: `translateY(${virtualRow.start}px)`,
                             }}
-                            onQuickLook={(it, p) => {
-                              setQuickLook({ item: it, fullPath: p });
-                            }}
-                            onRename={(p, name) => {
-                              void promptRename(p, name);
-                            }}
-                            onDelete={(p, name, isDir) => {
-                              void confirmDelete(p, name, isDir);
-                            }}
-                            onContextMenu={openItemContextMenu}
-                            onFolderDragOver={handleTargetDragOver}
-                            onFolderDragLeave={handleTargetDragLeave}
-                            onFolderDrop={handleDropOnTarget}
-                          />
-                        }
-                      >
-                        <FileTile
-                          item={item}
-                          fullPath={fullPath()}
-                          isAppPkg={isApp()}
-                          canWrite={canWrite()}
-                          selected={selectedPath() === fullPath()}
-                          isDropTarget={dropTargetFolder()?.path === fullPath()}
-                          dict={dict()}
-                          onSelect={setSelectedPath}
-                          onHover={setHoveredPath}
-                          onOpenDir={(p) => {
-                            navigateToDir(p).catch((err) => {
-                              void showError(err);
-                            });
-                          }}
-                          onOpenFile={(p, force) => {
-                            void openWithSystem(p, force);
-                          }}
-                          onQuickLook={(it, p) => {
-                            setQuickLook({ item: it, fullPath: p });
-                          }}
-                          onContextMenu={openItemContextMenu}
-                          onFolderDragOver={handleTargetDragOver}
-                          onFolderDragLeave={handleTargetDragLeave}
-                          onFolderDrop={handleDropOnTarget}
-                        />
-                      </Show>
-                    );
-                  }}
+                          >
+                            <For each={rowItems()}>
+                              {(item) => {
+                                const fullPath = () => joinPath(cwd(), item.name);
+                                const isApp = () =>
+                                  isInAppsDir() && item.kind === "Directory";
+                                return (
+                                  <FileTile
+                                    item={item}
+                                    fullPath={fullPath()}
+                                    isAppPkg={isApp()}
+                                    canWrite={canWrite()}
+                                    selected={selectedPath() === fullPath()}
+                                    isDropTarget={dropTargetFolder()?.path === fullPath()}
+                                    dict={dict()}
+                                    onSelect={setSelectedPath}
+                                    onHover={setHoveredPath}
+                                    onOpenDir={(p) => {
+                                      navigateToDir(p).catch((err) => {
+                                        void showError(err);
+                                      });
+                                    }}
+                                    onOpenFile={(p, force) => {
+                                      void openWithSystem(p, force);
+                                    }}
+                                    onQuickLook={(it, p) => {
+                                      setQuickLook({ item: it, fullPath: p });
+                                    }}
+                                    onContextMenu={openItemContextMenu}
+                                    onFolderDragOver={handleTargetDragOver}
+                                    onFolderDragLeave={handleTargetDragLeave}
+                                    onFolderDrop={handleDropOnTarget}
+                                  />
+                                );
+                              }}
+                            </For>
+                          </div>
+                        );
+                      })()}
+                    </Show>
+                  )}
                 </For>
               </div>
             </Show>
@@ -1054,7 +1144,7 @@ export function App() {
           }}
         />
 
-        <footer class="files-status-bar">
+        <footer class="flex h-7 shrink-0 items-center justify-between bg-transparent px-3.5 text-[11.5px] text-ns-muted">
           <span>{dict().itemsCount(sortedEntries().length)}</span>
         </footer>
       </section>
@@ -1123,27 +1213,21 @@ export function App() {
           onResult={(v) => modal()?.resolve(v)}
         >
           <Show when={showFolderPolicy()}>
-            <div class="folder-policy-field">
+            <div class="mt-2.5 flex flex-col gap-1.5">
               <label
-                class="folder-policy-label"
+                class="text-[12px] font-medium text-ns-muted"
                 for="folderWritePolicySelect"
               >
                 {dict().folderAccessLabel}
               </label>
-              <select
+              <NsSelect<VfsWritePolicy>
                 id="folderWritePolicySelect"
-                class="ns-input folder-policy-select"
                 value={newFolderPolicy()}
-                onChange={(e) =>
-                  setNewFolderPolicy(e.currentTarget.value as VfsWritePolicy)
-                }
-              >
-                <option value="domain_editors">{dict().policyEditors}</option>
-                <option value="author_only">{dict().policyAuthor}</option>
-                <Show when={canChooseManagersOnly()}>
-                  <option value="managers_only">{dict().policyManagers}</option>
-                </Show>
-              </select>
+                onChange={setNewFolderPolicy}
+                options={folderPolicyOptions()}
+                class="w-full"
+                triggerClass="bg-ns-surface-low px-3.5 py-2 text-[13.5px]"
+              />
             </div>
           </Show>
         </PromptModal>

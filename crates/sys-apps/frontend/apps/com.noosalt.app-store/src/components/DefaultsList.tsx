@@ -1,12 +1,18 @@
-import { For, Show } from "solid-js";
-import type { BindingEntry, BindingMatchKind, BindingScope } from "@noosalt/sdk";
+import { For, Show, createMemo } from "solid-js";
+import type {
+  BindingEntry,
+  BindingMatchKind,
+  BindingScope,
+  PackageSummary,
+} from "@noosalt/sdk";
+import { AppIcon, EmptyState, NsButton } from "@noosalt/ui";
 import type { StoreDict } from "../locales";
 
 export interface DefaultsListProps {
   bindings: BindingEntry[];
+  catalog?: PackageSummary[];
   busy: boolean;
   dict: StoreDict;
-  visible: boolean;
   onClear: (
     scope: BindingScope,
     matchKind: BindingMatchKind,
@@ -22,69 +28,92 @@ function matchKindLabel(dict: StoreDict, kind: BindingMatchKind): string {
 }
 
 export function DefaultsList(props: DefaultsListProps) {
+  const pkgMap = createMemo(() => {
+    const map = new Map<string, PackageSummary>();
+    for (const p of props.catalog || []) {
+      map.set(p.appId, p);
+    }
+    return map;
+  });
+
   const spaceBindings = () => props.bindings.filter((b) => b.scope === "Space");
   const globalBindings = () => props.bindings.filter((b) => b.scope === "Global");
 
   const renderGroup = (title: string, items: BindingEntry[]) => (
     <Show when={items.length > 0}>
-      <section class="section-group">
-        <div class="group-label">{title}</div>
-        <For each={items}>
-          {(b) => (
-            <div class="pref-row">
-              <div class="pref-main">
-                <div
-                  style={{
-                    display: "flex",
-                    "align-items": "center",
-                    gap: "8px",
-                  }}
-                >
-                  <strong class="ns-mono">{b.key}</strong>
-                  <span class="ns-pill">{matchKindLabel(props.dict, b.matchKind)}</span>
+      <section class="flex flex-col gap-2.5">
+        <div class="px-1 text-[12px] font-bold tracking-[0.04em] text-ns-muted uppercase">
+          {title}
+        </div>
+        <div class="divide-y divide-ns-border overflow-hidden rounded-[16px] border border-ns-border bg-ns-surface-low">
+          <For each={items}>
+            {(b) => {
+              const targetPkg = () => pkgMap().get(b.targetPackageId);
+              const appDisplay = () =>
+                targetPkg()?.name || b.targetPackageId;
+              return (
+                <div class="flex items-center justify-between gap-3 px-4 py-3">
+                  <div class="flex min-w-0 items-center gap-3">
+                    <AppIcon
+                      appId={b.targetPackageId}
+                      iconDataUrl={targetPkg()?.iconDataUrl}
+                      accent={targetPkg()?.accent}
+                      size={36}
+                      radius={10}
+                      class="shrink-0"
+                    />
+                    <div class="flex min-w-0 flex-col gap-0.5">
+                      <div class="flex items-center gap-2">
+                        <strong class="ns-mono text-[13.5px] text-ns-ink">
+                          {b.key}
+                        </strong>
+                        <span class="rounded-full bg-ns-surface-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-muted">
+                          {matchKindLabel(props.dict, b.matchKind)}
+                        </span>
+                      </div>
+                      <div class="ns-truncate text-[12px] text-ns-muted">
+                        {[
+                          b.targetUnitId
+                            ? `${appDisplay()} · ${b.targetUnitId}`
+                            : appDisplay(),
+                          b.targetSourceSpaceHex
+                            ? props.dict.crossSpaceOrigin(b.targetSourceSpaceHex)
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </div>
+                    </div>
+                  </div>
+                  <NsButton
+                    variant="outlined"
+                    size="sm"
+                    class="rounded-full px-3.5 text-[12px]"
+                    data-clear-pref={`${b.scope}:${b.key}`}
+                    data-clear-binding={`${b.scope}:${b.matchKind}:${b.key}`}
+                    disabled={props.busy}
+                    onClick={() => props.onClear(b.scope, b.matchKind, b.key)}
+                  >
+                    {props.dict.reset}
+                  </NsButton>
                 </div>
-                <div class="ns-muted" style={{ "font-size": "12.5px" }}>
-                  {[
-                    b.targetUnitId
-                      ? `${b.targetPackageId} · ${b.targetUnitId}`
-                      : b.targetPackageId,
-                    b.targetSourceSpaceHex
-                      ? props.dict.crossSpaceOrigin(b.targetSourceSpaceHex)
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                </div>
-              </div>
-              <button
-                type="button"
-                class="ns-btn ns-btn-outlined"
-                data-clear-pref={`${b.scope}:${b.key}`}
-                data-clear-binding={`${b.scope}:${b.matchKind}:${b.key}`}
-                disabled={props.busy}
-                onClick={() => props.onClear(b.scope, b.matchKind, b.key)}
-              >
-                {props.dict.reset}
-              </button>
-            </div>
-          )}
-        </For>
+              );
+            }}
+          </For>
+        </div>
       </section>
     </Show>
   );
 
   return (
-    <div
-      class={`scroll-body${props.visible ? "" : " hidden"}`}
-      id="defaultsView"
+    <Show
+      when={props.bindings.length > 0}
+      fallback={<EmptyState title={props.dict.noDefaults} />}
     >
-      <Show
-        when={props.bindings.length > 0}
-        fallback={<div class="ns-empty">{props.dict.noDefaults}</div>}
-      >
+      <div class="mx-auto flex w-full max-w-[840px] flex-col gap-6">
         {renderGroup(props.dict.spaceScope, spaceBindings())}
         {renderGroup(props.dict.globalScope, globalBindings())}
-      </Show>
-    </div>
+      </div>
+    </Show>
   );
 }

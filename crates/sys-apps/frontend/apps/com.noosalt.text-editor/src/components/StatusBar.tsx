@@ -1,10 +1,11 @@
-import { For, Show } from "solid-js";
+import { Show, createMemo } from "solid-js";
 import {
   LANGUAGE_OPTIONS,
   formatByteSize,
   type EolStyle,
   type LanguageId,
 } from "@noosalt/editor-core";
+import { NsSelect, cn } from "@noosalt/ui";
 import type { TextEditorDict } from "../locales";
 import type { TabSizeOption } from "../storage/localPrefs";
 
@@ -35,43 +36,56 @@ export interface StatusBarProps {
   onToggleWrap: () => void;
 }
 
+const STATUS_BTN_BASE =
+  "inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-medium whitespace-nowrap transition duration-140 hover:not-disabled:bg-ns-surface-high hover:not-disabled:text-ns-ink disabled:cursor-default disabled:opacity-65";
+
 export function StatusBar(props: StatusBarProps) {
   const indentText = () =>
     props.indentWithTabs
       ? props.dict.tabsIndent(props.tabSize)
       : props.dict.spacesIndent(props.tabSize);
 
+  const langOptions = createMemo(() =>
+    LANGUAGE_OPTIONS.map((opt) => ({
+      value: opt.id,
+      label: opt.label,
+    })),
+  );
+
   return (
-    <footer class="status-bar" aria-label="Editor status">
-      <div class="status-group status-left">
+    <footer
+      class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ns-border bg-ns-surface-low px-2.5 text-[11.5px] text-ns-muted select-none"
+      aria-label="Editor status"
+    >
+      <div class="flex min-w-0 items-center gap-1">
         <button
           type="button"
-          class="status-btn status-mono"
+          class={cn(STATUS_BTN_BASE, "font-mono text-ns-muted tabular-nums")}
           title={props.dict.gotoTitle}
           onClick={() => props.onOpenGoto()}
         >
           {props.dict.cursorPos(props.cursor.line, props.cursor.col)}
           <Show when={props.cursor.selectionChars > 0}>
-            <span class="status-sep">·</span>
+            <span class="mx-1 opacity-55">·</span>
             <span>{props.dict.selectionChars(props.cursor.selectionChars)}</span>
           </Show>
           <Show when={props.cursor.selectionCount > 1}>
-            <span class="status-sep">·</span>
+            <span class="mx-1 opacity-55">·</span>
             <span>{props.dict.selectionCursors(props.cursor.selectionCount)}</span>
           </Show>
         </button>
 
-        <span class="status-item status-hide-xs">
+        <span class="px-1.5 whitespace-nowrap max-[480px]:hidden">
           {props.dict.lineCount(props.lineCount)}
         </span>
 
-        <span class="status-item status-mono status-hide-sm">
+        <span class="px-1.5 font-mono whitespace-nowrap tabular-nums max-[680px]:hidden">
           {formatByteSize(props.byteLength)}
         </span>
 
         <Show when={props.largeFileMode}>
           <span
-            class="status-badge warn"
+            class="rounded-ns-pill bg-ns-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ns-on-error-container"
             title={props.dict.largeFileTooltip}
           >
             {props.dict.largeFileMode}
@@ -79,25 +93,21 @@ export function StatusBar(props: StatusBarProps) {
         </Show>
       </div>
 
-      <div class="status-group status-right">
-        <label class="status-select-wrap" title={props.dict.languageLabel}>
-          <select
-            class="status-select"
+      <div class="flex min-w-0 items-center gap-1">
+        <div class="inline-flex items-center" title={props.dict.languageLabel}>
+          <NsSelect<LanguageId>
             aria-label={props.dict.languageLabel}
             value={props.languageId}
-            onChange={(e) =>
-              props.onLanguageChange(e.currentTarget.value as LanguageId)
-            }
-          >
-            <For each={LANGUAGE_OPTIONS}>
-              {(opt) => <option value={opt.id}>{opt.label}</option>}
-            </For>
-          </select>
-        </label>
+            onChange={(lang) => props.onLanguageChange(lang)}
+            options={langOptions()}
+            triggerClass="h-[22px] min-h-0 gap-1 rounded-[6px] border-0 bg-transparent px-1.5 py-0 text-[11.5px] font-semibold text-ns-muted hover:border-transparent hover:bg-ns-surface-high hover:text-ns-ink"
+            contentClass="min-w-[140px]"
+          />
+        </div>
 
         <button
           type="button"
-          class="status-btn status-hide-sm"
+          class={cn(STATUS_BTN_BASE, "text-ns-muted max-[680px]:hidden")}
           title={props.dict.indentLabel}
           onClick={() => props.onCycleIndent()}
         >
@@ -106,7 +116,10 @@ export function StatusBar(props: StatusBarProps) {
 
         <button
           type="button"
-          class="status-btn status-mono status-hide-xs"
+          class={cn(
+            STATUS_BTN_BASE,
+            "font-mono text-ns-muted tabular-nums max-[480px]:hidden",
+          )}
           title={props.dict.eolLabel}
           disabled={props.readOnly}
           onClick={() => props.onToggleEol()}
@@ -114,13 +127,17 @@ export function StatusBar(props: StatusBarProps) {
           {props.eol}
         </button>
 
-        <span class="status-item status-mono status-hide-sm">
+        <span class="px-1.5 font-mono whitespace-nowrap tabular-nums max-[680px]:hidden">
           {props.hasBom ? props.dict.utf8Bom : props.dict.utf8}
         </span>
 
         <button
           type="button"
-          class={`status-btn status-hide-xs${props.wordWrap ? " active" : ""}`}
+          class={cn(
+            STATUS_BTN_BASE,
+            "max-[480px]:hidden",
+            props.wordWrap ? "font-semibold text-ns-primary" : "text-ns-muted",
+          )}
           title={
             props.wordWrap ? props.dict.wrapOnTitle : props.dict.wrapOffTitle
           }

@@ -1,4 +1,5 @@
 import {
+  PKG_AGENT,
   PKG_APP_STORE,
   PKG_DESKTOP,
   PKG_FILES,
@@ -12,6 +13,9 @@ import {
 } from "@noosalt/sdk";
 import type { DesktopDict } from "../locales";
 import type { WorkspacePaneModel } from "../workspaceModel";
+import { compareDisplayNames } from "./appSorting";
+
+export { compareDisplayNames };
 
 /** Primary Space-First channel order inside the Workspace sidebar. */
 const WORKSPACE_CHANNEL_ORDER: Record<string, number> = {
@@ -29,6 +33,7 @@ const BUILTIN_DEFAULT_NAMES = new Set([
   "Members",
   "App Store",
   "Desktop",
+  "Agent",
 ]);
 
 export function packageIdentityKey(app: {
@@ -66,16 +71,20 @@ export function filterSpaceInstalledPackages(
 
 export function splitWorkspacePackages(
   installed: PackageSummary[],
-  currentSpaceHex: string,
+  dict?: DesktopDict,
 ): {
   workspaceBuiltins: PackageSummary[];
   spaceApps: PackageSummary[];
-  globalTools: PackageSummary[];
 } {
-  const visible = installed.filter((a) => a.appId !== PKG_DESKTOP);
+  const visible = installed.filter(
+    (a) => a.appId !== PKG_DESKTOP && a.appId !== PKG_AGENT,
+  );
+
+  const isWorkspaceChannel = (app: PackageSummary) =>
+    app.builtIn && app.appId in WORKSPACE_CHANNEL_ORDER;
 
   const workspaceBuiltins = visible
-    .filter((a) => a.builtIn && a.appId in WORKSPACE_CHANNEL_ORDER)
+    .filter(isWorkspaceChannel)
     .slice()
     .sort((a, b) => {
       const oa = WORKSPACE_CHANNEL_ORDER[a.appId] ?? 99;
@@ -83,29 +92,19 @@ export function splitWorkspacePackages(
       return oa - ob;
     });
 
+  const labelFor = (app: PackageSummary) =>
+    dict ? displayAppName(app, dict) : app.name || app.appId;
+
   const spaceApps = visible
-    .filter(
-      (a) =>
-        !a.builtIn &&
-        Boolean(a.sourceSpaceHex) &&
-        a.sourceSpaceHex === currentSpaceHex,
-    )
+    .filter((a) => !isWorkspaceChannel(a))
     .slice()
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .sort(
+      (a, b) =>
+        compareDisplayNames(labelFor(a), labelFor(b)) ||
+        a.appId.localeCompare(b.appId, "en"),
+    );
 
-  const globalTools = visible
-    .filter(
-      (a) =>
-        (a.builtIn && !(a.appId in WORKSPACE_CHANNEL_ORDER)) ||
-        (!a.builtIn && (!a.sourceSpaceHex || a.sourceSpaceHex !== currentSpaceHex)),
-    )
-    .slice()
-    .sort((a, b) => {
-      if (a.builtIn !== b.builtIn) return a.builtIn ? 1 : -1;
-      return a.name.localeCompare(b.name);
-    });
-
-  return { workspaceBuiltins, spaceApps, globalTools };
+  return { workspaceBuiltins, spaceApps };
 }
 
 export function isDocumentOrExtraPane(

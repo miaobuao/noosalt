@@ -1,4 +1,12 @@
-import { Show, createEffect, onCleanup } from "solid-js";
+import { Show } from "solid-js";
+import {
+  NsPopover,
+  NsPopoverContent,
+  NsPopoverTrigger,
+  NsSwitch,
+  SlidersIcon,
+  cn,
+} from "@noosalt/ui";
 import type { MarkdownDict } from "../locales";
 import {
   MAX_MD_FONT_SIZE,
@@ -14,47 +22,45 @@ export interface MarkdownPrefsPopoverProps {
   dict: MarkdownDict;
   onUpdate: (patch: Partial<MarkdownPrefs>) => void;
   onSaveAs: () => void;
-  onClose: () => void;
+  onOpenChange: (open: boolean) => void;
 }
 
+const STEP_BTN_CLASS =
+  "h-6 min-w-[26px] cursor-pointer rounded-[6px] border-0 bg-transparent px-1.5 text-[13px] font-semibold text-ns-muted transition hover:not-disabled:bg-ns-surface-low hover:not-disabled:text-ns-ink disabled:cursor-not-allowed disabled:opacity-40";
+
 export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
-  let panelEl: HTMLDivElement | undefined;
-
-  createEffect(() => {
-    if (!props.open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (panelEl && !panelEl.contains(e.target as Node)) {
-        props.onClose();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-    });
-  });
-
   return (
-    <Show when={props.open}>
-      <div
-        ref={panelEl}
-        class="prefs-popover"
-        role="dialog"
+    <NsPopover
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      placement="bottom-end"
+      gutter={6}
+    >
+      <NsPopoverTrigger
+        type="button"
+        class={cn(
+          "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ns-pill transition duration-140 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ns-primary",
+          props.open
+            ? "bg-ns-secondary-container text-ns-on-secondary-container"
+            : "bg-transparent text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink",
+        )}
+        title={props.dict.prefsTitle}
         aria-label={props.dict.prefsTitle}
       >
-        <div class="prefs-row">
-          <span class="prefs-label">{props.dict.prefsFontSize}</span>
-          <div class="prefs-stepper">
+        <SlidersIcon size={15} strokeWidth={2} />
+      </NsPopoverTrigger>
+      <NsPopoverContent
+        aria-label={props.dict.prefsTitle}
+        class="z-40 flex w-[248px] flex-col gap-2 rounded-ns-md border border-ns-border bg-ns-surface-high p-2.5 text-ns-ink shadow-[0_10px_28px_rgba(0,0,0,0.2)]"
+      >
+        <div class="flex min-h-7 items-center justify-between gap-2 px-1">
+          <span class="text-[12.5px] font-medium text-ns-ink">
+            {props.dict.prefsFontSize}
+          </span>
+          <div class="inline-flex items-center gap-0.5 rounded-ns-xs border border-ns-border bg-ns-surface-container p-0.5">
             <button
               type="button"
-              class="prefs-step-btn"
+              class={STEP_BTN_CLASS}
               title={props.dict.prefsDecreaseFont}
               aria-label={props.dict.prefsDecreaseFont}
               disabled={props.prefs.fontSize <= MIN_MD_FONT_SIZE}
@@ -64,10 +70,12 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
             >
               −
             </button>
-            <span class="prefs-step-val ns-mono">{props.prefs.fontSize}px</span>
+            <span class="ns-mono min-w-[38px] text-center text-[11.5px] text-ns-ink">
+              {props.prefs.fontSize}px
+            </span>
             <button
               type="button"
-              class="prefs-step-btn"
+              class={STEP_BTN_CLASS}
               title={props.dict.prefsIncreaseFont}
               aria-label={props.dict.prefsIncreaseFont}
               disabled={props.prefs.fontSize >= MAX_MD_FONT_SIZE}
@@ -80,66 +88,52 @@ export function MarkdownPrefsPopover(props: MarkdownPrefsPopoverProps) {
           </div>
         </div>
 
-        <div class="prefs-divider" />
+        <div class="my-0.5 h-px bg-ns-border" />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsReadableWidth}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.readableWidth}
-            onChange={(e) =>
-              props.onUpdate({ readableWidth: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.readableWidth}
+          onChange={(checked) => props.onUpdate({ readableWidth: checked })}
+          label={props.dict.prefsReadableWidth}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsShowOutline}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.showOutline}
-            onChange={(e) =>
-              props.onUpdate({ showOutline: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.showOutline}
+          onChange={(checked) => props.onUpdate({ showOutline: checked })}
+          label={props.dict.prefsShowOutline}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsShowFormatBar}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.showFormatBar}
-            onChange={(e) =>
-              props.onUpdate({ showFormatBar: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.showFormatBar}
+          onChange={(checked) => props.onUpdate({ showFormatBar: checked })}
+          label={props.dict.prefsShowFormatBar}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsSourceLineNumbers}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.showSourceLineNumbers}
-            onChange={(e) =>
-              props.onUpdate({ showSourceLineNumbers: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.showSourceLineNumbers}
+          onChange={(checked) =>
+            props.onUpdate({ showSourceLineNumbers: checked })
+          }
+          label={props.dict.prefsSourceLineNumbers}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
         <Show when={props.canWrite && props.hasTarget}>
-          <div class="prefs-divider" />
+          <div class="my-0.5 h-px bg-ns-border" />
           <button
             type="button"
-            class="prefs-menu-action"
+            class="h-8 w-full cursor-pointer rounded-ns-xs border-0 bg-transparent px-2 text-left text-[12.5px] font-semibold text-ns-ink transition hover:bg-ns-surface-container"
             onClick={() => {
-              props.onClose();
+              props.onOpenChange(false);
               props.onSaveAs();
             }}
           >
             {props.dict.saveAs}
           </button>
         </Show>
-      </div>
-    </Show>
+      </NsPopoverContent>
+    </NsPopover>
   );
 }

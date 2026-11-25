@@ -1,5 +1,6 @@
 import { For, Show } from "solid-js";
 import type { GrantAudienceKind, MemberRole } from "@noosalt/sdk";
+import { NsButton, NsSelect, cn } from "@noosalt/ui";
 import type { MembersDict } from "../locales";
 
 export type MaxUsesPreset = "single" | "unlimited" | "custom";
@@ -31,16 +32,23 @@ export interface InviteCardProps {
   onCreateInvite: () => void;
 }
 
+const CHIP_BASE =
+  "inline-flex cursor-pointer items-center rounded-full border px-[11px] py-[5px] text-[12.5px] transition disabled:cursor-not-allowed disabled:opacity-50";
+const CHIP_ACTIVE =
+  "border-ns-primary bg-ns-primary-container font-semibold text-ns-primary";
+const CHIP_IDLE =
+  "border-ns-border bg-ns-surface-low font-medium text-ns-ink hover:bg-ns-surface-container";
+
 export function InviteCard(props: InviteCardProps) {
   return (
     <section
-      class={`ns-card invite-card${props.visible ? "" : " hidden"}`}
+      class={props.visible ? "ns-card flex flex-col gap-3" : "hidden"}
       id="inviteCard"
     >
-      <div class="card-title" id="inviteTitle">
+      <div class="text-[14px] font-bold text-ns-ink" id="inviteTitle">
         {props.dict.inviteTitle}
       </div>
-      <div class="invite-controls">
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div class="ns-segmented" id="roleSegmented" role="radiogroup">
           <For each={props.roles}>
             {(r) => (
@@ -60,13 +68,15 @@ export function InviteCard(props: InviteCardProps) {
         </div>
       </div>
 
-      <div class="restrict-row">
-        <span class="invite-field-label">{props.dict.audienceLabel}</span>
-        <div class="chip-row" role="radiogroup">
+      <div class="flex flex-col gap-2">
+        <span class="text-[11.5px] font-semibold text-ns-muted">
+          {props.dict.audienceLabel}
+        </span>
+        <div class="flex flex-wrap items-center gap-1.5" role="radiogroup">
           <button
             type="button"
             id="audienceOpenBtn"
-            class={`ns-chip${props.audience === "open" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.audience === "open" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectAudience("open")}
           >
@@ -75,7 +85,7 @@ export function InviteCard(props: InviteCardProps) {
           <button
             type="button"
             id="audienceTargetedBtn"
-            class={`ns-chip${props.audience === "targeted" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.audience === "targeted" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectAudience("targeted")}
           >
@@ -86,12 +96,17 @@ export function InviteCard(props: InviteCardProps) {
           when={props.audience === "targeted"}
           fallback={
             <>
-              <span class="invite-field-label">{props.dict.maxUsesLabel}</span>
-              <div class="chip-row">
+              <span class="text-[11.5px] font-semibold text-ns-muted">
+                {props.dict.maxUsesLabel}
+              </span>
+              <div class="flex flex-wrap items-center gap-1.5">
                 <button
                   type="button"
                   id="maxUsesSingleBtn"
-                  class={`ns-chip${props.maxUsesPreset === "single" ? " active" : ""}`}
+                  class={cn(
+                    CHIP_BASE,
+                    props.maxUsesPreset === "single" ? CHIP_ACTIVE : CHIP_IDLE,
+                  )}
                   disabled={props.busy}
                   onClick={() => props.onSelectMaxUsesPreset("single")}
                 >
@@ -100,7 +115,10 @@ export function InviteCard(props: InviteCardProps) {
                 <button
                   type="button"
                   id="maxUsesUnlimitedBtn"
-                  class={`ns-chip${props.maxUsesPreset === "unlimited" ? " active" : ""}`}
+                  class={cn(
+                    CHIP_BASE,
+                    props.maxUsesPreset === "unlimited" ? CHIP_ACTIVE : CHIP_IDLE,
+                  )}
                   disabled={props.busy}
                   onClick={() => props.onSelectMaxUsesPreset("unlimited")}
                 >
@@ -109,7 +127,10 @@ export function InviteCard(props: InviteCardProps) {
                 <button
                   type="button"
                   id="maxUsesCustomBtn"
-                  class={`ns-chip${props.maxUsesPreset === "custom" ? " active" : ""}`}
+                  class={cn(
+                    CHIP_BASE,
+                    props.maxUsesPreset === "custom" ? CHIP_ACTIVE : CHIP_IDLE,
+                  )}
                   disabled={props.busy}
                   onClick={() => props.onSelectMaxUsesPreset("custom")}
                 >
@@ -119,7 +140,7 @@ export function InviteCard(props: InviteCardProps) {
                   <input
                     type="number"
                     min="1"
-                    class="ns-input inline-number-input"
+                    class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
                     id="customMaxUsesInput"
                     placeholder={props.dict.maxUsesPlaceholder}
                     value={props.customMaxUses}
@@ -143,12 +164,14 @@ export function InviteCard(props: InviteCardProps) {
         </Show>
       </div>
 
-      <div class="restrict-row">
-        <span class="invite-field-label">{props.dict.expiryLabel}</span>
-        <div class="chip-row">
+      <div class="flex flex-col gap-2">
+        <span class="text-[11.5px] font-semibold text-ns-muted">
+          {props.dict.expiryLabel}
+        </span>
+        <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            class={`ns-chip${props.expiryPreset === "never" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.expiryPreset === "never" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectExpiryPreset("never")}
           >
@@ -156,7 +179,7 @@ export function InviteCard(props: InviteCardProps) {
           </button>
           <button
             type="button"
-            class={`ns-chip${props.expiryPreset === "1h" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.expiryPreset === "1h" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectExpiryPreset("1h")}
           >
@@ -164,7 +187,7 @@ export function InviteCard(props: InviteCardProps) {
           </button>
           <button
             type="button"
-            class={`ns-chip${props.expiryPreset === "24h" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.expiryPreset === "24h" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectExpiryPreset("24h")}
           >
@@ -172,7 +195,7 @@ export function InviteCard(props: InviteCardProps) {
           </button>
           <button
             type="button"
-            class={`ns-chip${props.expiryPreset === "7d" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.expiryPreset === "7d" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectExpiryPreset("7d")}
           >
@@ -180,7 +203,7 @@ export function InviteCard(props: InviteCardProps) {
           </button>
           <button
             type="button"
-            class={`ns-chip${props.expiryPreset === "custom" ? " active" : ""}`}
+            class={cn(CHIP_BASE, props.expiryPreset === "custom" ? CHIP_ACTIVE : CHIP_IDLE)}
             disabled={props.busy}
             onClick={() => props.onSelectExpiryPreset("custom")}
           >
@@ -190,47 +213,49 @@ export function InviteCard(props: InviteCardProps) {
             <input
               type="number"
               min="1"
-              class="ns-input inline-number-input"
+              class="ns-input min-h-[30px] w-[84px] px-2.5 py-1 text-[12.5px]"
               id="customExpiryInput"
               placeholder={props.dict.expiryPlaceholder}
               value={props.customExpiry}
               onInput={(e) => props.onCustomExpiryInput(e.currentTarget.value)}
             />
-            <select
-              class="unit-select"
+            <NsSelect<ExpiryUnit>
               id="expiryUnitSelect"
               value={props.expiryUnit}
-              onChange={(e) =>
-                props.onSelectExpiryUnit(e.currentTarget.value as ExpiryUnit)
-              }
-            >
-              <option value="minutes">{props.dict.unitMinutes}</option>
-              <option value="hours">{props.dict.unitHours}</option>
-              <option value="days">{props.dict.unitDays}</option>
-            </select>
+              onChange={(unit) => props.onSelectExpiryUnit(unit)}
+              options={[
+                { value: "minutes", label: props.dict.unitMinutes },
+                { value: "hours", label: props.dict.unitHours },
+                { value: "days", label: props.dict.unitDays },
+              ]}
+              triggerClass="min-h-[30px] py-1 px-2.5 text-[12.5px]"
+            />
           </Show>
         </div>
       </div>
 
-      <div class="invite-controls">
+      <div class="flex flex-wrap items-center justify-between gap-2.5">
         <div
-          class={`ns-banner status-box${props.lastInviteShortId ? "" : " hidden"}`}
+          class={
+            props.lastInviteShortId
+              ? "ns-banner rounded-ns-md border border-ns-border"
+              : "hidden"
+          }
           id="inviteStatus"
         >
           <Show when={props.lastInviteShortId}>
             {(shortId) => props.dict.inviteCreated(shortId())}
           </Show>
         </div>
-        <span style={{ flex: "1" }} />
-        <button
-          type="button"
-          class="ns-btn ns-btn-primary"
+        <span class="flex-1" />
+        <NsButton
+          variant="primary"
           id="createInviteBtn"
           disabled={props.busy}
           onClick={() => props.onCreateInvite()}
         >
           {props.dict.createInvite}
-        </button>
+        </NsButton>
       </div>
     </section>
   );

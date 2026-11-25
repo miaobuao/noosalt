@@ -1,4 +1,5 @@
 import { Show } from "solid-js";
+import { cn } from "@noosalt/ui";
 import type { MarkdownFormatAction } from "../editor/formatting";
 import type { MarkdownDict } from "../locales";
 
@@ -8,13 +9,22 @@ export interface FormatToolbarProps {
   onAction: (action: MarkdownFormatAction) => void;
 }
 
+const FMT_BTN_CLASS =
+  "inline-flex h-[26px] min-w-[28px] shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent px-[7px] font-sans text-[12px] font-semibold text-ns-muted transition duration-140 hover:bg-ns-surface-high hover:text-ns-ink";
+const FMT_MONO_CLASS = cn(FMT_BTN_CLASS, "font-mono text-[11.5px]");
+const FMT_SEP_CLASS = "mx-[5px] h-4 w-px shrink-0 bg-ns-border";
+
 export function FormatToolbar(props: FormatToolbarProps) {
   return (
     <Show when={props.visible}>
-      <div class="fmt-bar" role="toolbar" aria-label="Markdown formatting">
+      <div
+        class="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        role="toolbar"
+        aria-label="Markdown formatting"
+      >
         <button
           type="button"
-          class="fmt-btn fmt-mono"
+          class={FMT_MONO_CLASS}
           title={props.dict.fmtHeading1}
           onClick={() => props.onAction("h1")}
         >
@@ -22,7 +32,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn fmt-mono"
+          class={FMT_MONO_CLASS}
           title={props.dict.fmtHeading2}
           onClick={() => props.onAction("h2")}
         >
@@ -30,19 +40,18 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn fmt-mono"
+          class={FMT_MONO_CLASS}
           title={props.dict.fmtHeading3}
           onClick={() => props.onAction("h3")}
         >
           H3
         </button>
 
-        <span class="fmt-sep" aria-hidden="true" />
+        <span class={FMT_SEP_CLASS} aria-hidden="true" />
 
         <button
           type="button"
-          class="fmt-btn"
-          style={{ "font-weight": "800" }}
+          class={cn(FMT_BTN_CLASS, "font-extrabold")}
           title={props.dict.fmtBold}
           onClick={() => props.onAction("bold")}
         >
@@ -50,8 +59,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
-          style={{ "font-style": "italic", "font-family": "Georgia, serif" }}
+          class={cn(FMT_BTN_CLASS, "font-[Georgia,serif] italic")}
           title={props.dict.fmtItalic}
           onClick={() => props.onAction("italic")}
         >
@@ -59,8 +67,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
-          style={{ "text-decoration": "line-through" }}
+          class={cn(FMT_BTN_CLASS, "line-through")}
           title={props.dict.fmtStrike}
           onClick={() => props.onAction("strike")}
         >
@@ -68,18 +75,18 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn fmt-mono"
+          class={FMT_MONO_CLASS}
           title={props.dict.fmtInlineCode}
           onClick={() => props.onAction("code")}
         >
           {"</>"}
         </button>
 
-        <span class="fmt-sep" aria-hidden="true" />
+        <span class={FMT_SEP_CLASS} aria-hidden="true" />
 
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtQuote}
           aria-label={props.dict.fmtQuote}
           onClick={() => props.onAction("quote")}
@@ -100,7 +107,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtBullet}
           aria-label={props.dict.fmtBullet}
           onClick={() => props.onAction("bullet")}
@@ -125,7 +132,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtTask}
           aria-label={props.dict.fmtTask}
           onClick={() => props.onAction("task")}
@@ -148,11 +155,11 @@ export function FormatToolbar(props: FormatToolbarProps) {
           </svg>
         </button>
 
-        <span class="fmt-sep" aria-hidden="true" />
+        <span class={FMT_SEP_CLASS} aria-hidden="true" />
 
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtCodeBlock}
           aria-label={props.dict.fmtCodeBlock}
           onClick={() => props.onAction("codeblock")}
@@ -174,7 +181,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtTable}
           aria-label={props.dict.fmtTable}
           onClick={() => props.onAction("table")}
@@ -197,7 +204,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtLink}
           aria-label={props.dict.fmtLink}
           onClick={() => props.onAction("link")}
@@ -218,7 +225,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
         </button>
         <button
           type="button"
-          class="fmt-btn"
+          class={FMT_BTN_CLASS}
           title={props.dict.fmtHr}
           aria-label={props.dict.fmtHr}
           onClick={() => props.onAction("hr")}

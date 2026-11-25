@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import type { MemberInfo } from "@noosalt/sdk";
+import { CheckIcon, CopyIcon, NsIconButton } from "@noosalt/ui";
 import type { MembersDict } from "../locales";
 
 function formatHexGroups(hex: string): string {
@@ -24,11 +25,17 @@ export function MemberRow(props: MemberRowProps) {
   const isOwner = () => !!props.member.isOwner || props.member.role === "Owner";
 
   return (
-    <div class="member-row member-row-virtual" data-member-id={props.member.userHex}>
-      <div class="member-id ns-mono ns-truncate" title={props.member.userHex}>
+    <div
+      class="box-border flex h-16 flex-nowrap items-center justify-between gap-3 rounded-ns-md border border-ns-border bg-ns-surface-low px-3.5 py-3"
+      data-member-id={props.member.userHex}
+    >
+      <div
+        class="ns-mono ns-truncate min-w-0 flex-1 text-[12.5px] font-semibold break-all text-ns-ink"
+        title={props.member.userHex}
+      >
         {formatHexGroups(props.member.userHex)}
       </div>
-      <div class="member-badges">
+      <div class="inline-flex shrink-0 flex-wrap items-center justify-end gap-1.5">
         <Show when={props.isSelf}>
           <span class="ns-pill">{props.dict.you}</span>
         </Show>
@@ -37,45 +44,19 @@ export function MemberRow(props: MemberRowProps) {
         >
           {props.dict.roles[props.member.role] || props.member.role}
         </span>
-        <button
-          type="button"
-          class="ns-icon-btn"
+        <NsIconButton
+          size="sm"
           title={props.copied ? props.dict.copied : props.dict.copyId}
           aria-label={props.copied ? props.dict.copied : props.dict.copyId}
           onClick={() => props.onCopy(props.member.userHex)}
         >
           <Show
             when={props.copied}
-            fallback={
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <rect x="9" y="9" width="13" height="13" rx="2" />
-                <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-              </svg>
-            }
+            fallback={<CopyIcon size={15} strokeWidth={2} />}
           >
-            <svg
-              width="15"
-              height="15"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="20 6 9 17 4 12" />
-            </svg>
+            <CheckIcon size={15} strokeWidth={2.2} />
           </Show>
-        </button>
+        </NsIconButton>
       </div>
     </div>
   );

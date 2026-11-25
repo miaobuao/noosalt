@@ -4,6 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { buildWebAttachBootstrapHtml } from "../src/rpc/childHost.ts";
+import { compareDisplayNames } from "../src/components/appSorting.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const childHostSource = fs.readFileSync(
@@ -49,4 +50,38 @@ test("desktop shell hides Members in Personal Space across sidebar, mobile bar, 
     true,
   );
   assert.equal(desktopAppSource.includes("installed={visibleInstalled()}"), true);
+});
+
+test("desktop shell uses a single AppIcon system and merges editor/space apps sorted by CJK Pinyin + Latin", () => {
+  assert.equal(
+    fs.existsSync(path.resolve(__dirname, "../src/components/ChannelGlyph.tsx")),
+    false,
+  );
+  assert.equal(appHelpersSource.includes("globalTools"), false);
+  assert.equal(appHelpersSource.includes("compareDisplayNames"), true);
+
+  const sidebarSource = fs.readFileSync(
+    path.resolve(__dirname, "../src/components/SpaceSidebar.tsx"),
+    "utf8",
+  );
+  assert.equal(sidebarSource.includes("ChannelGlyph"), false);
+  assert.equal(sidebarSource.includes("globalToolsSection"), false);
+
+  const cjkSamples = ["终端", "白板", "啊", "文本编辑器", "笔记", "测试"];
+  assert.deepEqual(cjkSamples.slice().sort(compareDisplayNames), [
+    "啊",
+    "白板",
+    "笔记",
+    "测试",
+    "文本编辑器",
+    "终端",
+  ]);
+
+  const mixedSamples = ["Whiteboard", "Text Editor", "Markdown", "Metrics"];
+  assert.deepEqual(mixedSamples.slice().sort(compareDisplayNames), [
+    "Markdown",
+    "Metrics",
+    "Text Editor",
+    "Whiteboard",
+  ]);
 });

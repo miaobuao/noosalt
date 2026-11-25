@@ -20,7 +20,15 @@ import {
   type OpenTarget,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { FileTypeIcon, SegmentedControl } from "@noosalt/ui";
+import {
+  FileTypeIcon,
+  HistoryIcon,
+  NsButton,
+  NsIconButton,
+  SearchIcon,
+  SegmentedControl,
+  cn,
+} from "@noosalt/ui";
 import { FormatToolbar } from "./components/FormatToolbar";
 import {
   MarkdownEditor,
@@ -589,12 +597,16 @@ export function App() {
   };
 
   return (
-    <div class="md-app-wrap">
-      <header class="ns-bar md-top-bar">
-        <div class="file-title-group">
-          <button
-            type="button"
-            class={`ns-icon-btn${prefs().showOutline && isEditorVisible() ? " active" : ""}`}
+    <div class="relative flex min-h-0 flex-1 flex-col">
+      <header class="ns-bar relative justify-between gap-2.5">
+        <div class="flex min-w-0 flex-1 items-center gap-2">
+          <NsIconButton
+            size="sm"
+            class={cn(
+              prefs().showOutline &&
+                isEditorVisible() &&
+                "bg-ns-secondary-container text-ns-on-secondary-container",
+            )}
             title={dict().outlineTitle}
             aria-label={dict().outlineTitle}
             onClick={() => updatePrefs({ showOutline: !prefs().showOutline })}
@@ -613,18 +625,21 @@ export function App() {
               <line x1="4" y1="12" x2="15" y2="12" />
               <line x1="4" y1="18" x2="18" y2="18" />
             </svg>
-          </button>
+          </NsIconButton>
 
           <FileTypeIcon
             name={target()?.name || "untitled.md"}
             isDir={false}
             size={24}
           />
-          <span class="file-title ns-truncate" id="activeFileTitle">
+          <span
+            class="ns-truncate text-[14.5px] font-bold text-ns-ink"
+            id="activeFileTitle"
+          >
             {target() ? target()!.name : dict().untitled}
           </span>
           <span
-            class={`ns-dot-unsaved${isDirty() ? "" : " hidden"}`}
+            class={isDirty() ? "ns-dot-unsaved" : "hidden"}
             id="unsavedDot"
             title={dict().unsaved}
           />
@@ -633,7 +648,7 @@ export function App() {
           </Show>
         </div>
 
-        <div class="bar-right">
+        <div class="flex shrink-0 items-center gap-1.5">
           <SegmentedControl
             id="modeSwitch"
             value={activeTab() === "history" ? "reading" : viewMode()}
@@ -657,10 +672,14 @@ export function App() {
             ]}
           />
 
-          <div class="bar-tool-group">
-            <button
-              type="button"
-              class={`ns-icon-btn${findOpen() && isEditorVisible() ? " active" : ""}`}
+          <div class="inline-flex items-center gap-0.5">
+            <NsIconButton
+              size="sm"
+              class={cn(
+                findOpen() &&
+                  isEditorVisible() &&
+                  "bg-ns-secondary-container text-ns-on-secondary-container",
+              )}
               title={dict().findTitle}
               aria-label={dict().findTitle}
               disabled={!isEditorVisible()}
@@ -672,25 +691,16 @@ export function App() {
                 }
               }}
             >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <circle cx="11" cy="11" r="7" />
-                <line x1="21" y1="21" x2="16.65" y2="16.65" />
-              </svg>
-            </button>
+              <SearchIcon size={15} strokeWidth={2} />
+            </NsIconButton>
 
-            <button
-              type="button"
+            <NsIconButton
+              size="sm"
               id="tabHistoryBtn"
-              class={`ns-icon-btn${activeTab() === "history" ? " active" : ""}`}
+              class={cn(
+                activeTab() === "history" &&
+                  "bg-ns-secondary-container text-ns-on-secondary-container",
+              )}
               title={dict().historyTitle}
               aria-label={dict().historyTitle}
               disabled={!target()}
@@ -703,52 +713,10 @@ export function App() {
                 }
               }}
             >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polyline points="1 4 1 10 7 10" />
-                <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10" />
-                <polyline points="12 7 12 12 15 14" />
-              </svg>
-            </button>
+              <HistoryIcon size={15} strokeWidth={2} />
+            </NsIconButton>
 
-            <div class="prefs-anchor">
-              <button
-                type="button"
-                class={`ns-icon-btn${prefsOpen() ? " active" : ""}`}
-                title={dict().prefsTitle}
-                aria-label={dict().prefsTitle}
-                aria-expanded={prefsOpen()}
-                onClick={() => setPrefsOpen((v) => !v)}
-              >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <line x1="4" y1="21" x2="4" y2="14" />
-                  <line x1="4" y1="10" x2="4" y2="3" />
-                  <line x1="12" y1="21" x2="12" y2="12" />
-                  <line x1="12" y1="8" x2="12" y2="3" />
-                  <line x1="20" y1="21" x2="20" y2="16" />
-                  <line x1="20" y1="12" x2="20" y2="3" />
-                  <line x1="1" y1="14" x2="7" y2="14" />
-                  <line x1="9" y1="8" x2="15" y2="8" />
-                  <line x1="17" y1="16" x2="23" y2="16" />
-                </svg>
-              </button>
+            <div class="relative inline-flex">
               <MarkdownPrefsPopover
                 open={prefsOpen()}
                 prefs={prefs()}
@@ -759,19 +727,18 @@ export function App() {
                 onSaveAs={() => {
                   void saveAsNewFile();
                 }}
-                onClose={() => setPrefsOpen(false)}
+                onOpenChange={setPrefsOpen}
               />
             </div>
           </div>
 
-          <button
-            type="button"
+          <NsButton
             id="saveBtn"
-            class={`${
-              isDirty() || (!target() && canWrite())
-                ? "ns-btn ns-btn-primary"
-                : "ns-btn ns-btn-tonal"
-            }${canWrite() ? "" : " hidden"}`}
+            size="sm"
+            variant={
+              isDirty() || (!target() && canWrite()) ? "primary" : "tonal"
+            }
+            class={canWrite() ? undefined : "!hidden"}
             disabled={!canSave()}
             onClick={() => {
               void saveCurrentFile();
@@ -782,23 +749,25 @@ export function App() {
               : target()
                 ? dict().save
                 : dict().saveAs}
-          </button>
+          </NsButton>
         </div>
       </header>
 
       <div
-        class={`ns-banner${
-          remoteBannerKind() === "removed" ||
-          remoteBannerKind() === "conflict" ||
-          !!saveError()
-            ? " warn"
-            : remoteBannerKind() === "updated"
-              ? ""
-              : " hidden"
-        }`}
+        class={
+          remoteBannerKind() === null && !saveError()
+            ? "hidden"
+            : `ns-banner${
+                remoteBannerKind() === "removed" ||
+                remoteBannerKind() === "conflict" ||
+                !!saveError()
+                  ? " warn"
+                  : ""
+              }`
+        }
         id="remoteBanner"
       >
-        <span style={{ flex: "1" }} id="remoteBannerText">
+        <span class="flex-1" id="remoteBannerText">
           {saveError()
             ? saveError()!
             : remoteBannerKind() === "conflict"
@@ -809,7 +778,7 @@ export function App() {
                   ? dict().remoteRemoved
                   : ""}
         </span>
-        <div class="banner-actions">
+        <div class="inline-flex shrink-0 items-center gap-1">
           <Show
             when={
               canWrite() &&
@@ -817,34 +786,34 @@ export function App() {
                 remoteBannerKind() === "removed")
             }
           >
-            <button
-              type="button"
-              class="ns-btn ns-btn-text"
-              style={{ "min-height": "28px" }}
+            <NsButton
+              variant="text"
+              size="sm"
+              class="min-h-7"
               onClick={() => {
                 void saveAsNewFile();
               }}
             >
               {dict().saveCopy}
-            </button>
+            </NsButton>
           </Show>
-          <button
-            type="button"
-            class={`ns-btn ns-btn-text${
+          <NsButton
+            variant="text"
+            size="sm"
+            id="reloadFileBtn"
+            class={
               remoteBannerKind() === "updated" ||
               remoteBannerKind() === "conflict"
-                ? ""
-                : " hidden"
-            }`}
-            id="reloadFileBtn"
-            style={{ "min-height": "28px" }}
+                ? "min-h-7"
+                : "!hidden"
+            }
             onClick={() => {
               const cur = target();
               if (cur) void loadTargetFile(cur, { preserveScroll: true });
             }}
           >
             {dict().reload}
-          </button>
+          </NsButton>
         </div>
       </div>
 
@@ -904,7 +873,7 @@ export function App() {
         }}
       />
 
-      <div class="md-workspace">
+      <div class="flex min-h-0 flex-1 overflow-hidden">
         <OutlinePanel
           open={isEditorVisible() && prefs().showOutline}
           items={outline()}
@@ -913,7 +882,7 @@ export function App() {
           onSelectLine={(line) => controller?.gotoLine(line, 1)}
         />
 
-        <div class="md-main-col">
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <MarkdownEditor
             mode={viewMode()}
             isDark={env().isDark}
@@ -951,31 +920,29 @@ export function App() {
           />
 
           <div
-            class={`ns-empty${
+            class={
               activeTab() === "editor" && fileState() === "binary"
-                ? ""
-                : " hidden"
-            }`}
+                ? "ns-empty"
+                : "hidden"
+            }
             id="binaryView"
           >
-            <div class="status-card ns-card">
-              <div class="file-title ns-truncate">
+            <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
+              <div class="ns-truncate text-[14.5px] font-bold text-ns-ink">
                 {target()?.name || ""}
               </div>
               <div class="ns-muted">
                 {dict().binaryLabel(formatByteSize(byteLength()))}
               </div>
-              <div class="ns-muted" style={{ "font-size": "12px" }}>
-                {dict().binaryHint}
-              </div>
+              <div class="text-[12px] text-ns-muted">{dict().binaryHint}</div>
             </div>
           </div>
 
           <div
-            class={`ns-empty${showStatusCard() ? "" : " hidden"}`}
+            class={showStatusCard() ? "ns-empty" : "hidden"}
             id="fileStatusView"
           >
-            <div class="status-card ns-card">
+            <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
               <div class="ns-empty-title" id="fileStatusText">
                 {fileState() === "loading"
                   ? dict().loadingFile
@@ -986,7 +953,7 @@ export function App() {
                       : loadError() || ""}
               </div>
               <Show when={fileState() === "too-large"}>
-                <div class="ns-muted" style={{ "font-size": "12.5px" }}>
+                <div class="text-[12.5px] text-ns-muted">
                   {dict().tooLargeHint(
                     formatByteSize(byteLength()),
                     formatByteSize(MAX_EDITABLE_BYTES),
@@ -994,9 +961,8 @@ export function App() {
                 </div>
               </Show>
               <Show when={fileState() === "error" && !!loadError()}>
-                <button
-                  type="button"
-                  class="ns-btn ns-btn-tonal"
+                <NsButton
+                  variant="tonal"
                   id="retryFileBtn"
                   onClick={() => {
                     const cur = target();
@@ -1004,7 +970,7 @@ export function App() {
                   }}
                 >
                   {dict().retry}
-                </button>
+                </NsButton>
               </Show>
             </div>
           </div>
@@ -1019,17 +985,20 @@ export function App() {
       </div>
 
       <Show when={isEditorVisible()}>
-        <footer class="status-bar" aria-label="Markdown status">
-          <div class="status-group status-left">
-            <span class="status-item status-mono">
+        <footer
+          class="flex h-7 shrink-0 items-center justify-between gap-2 border-t border-ns-border bg-ns-surface-low px-2.5 text-[11.5px] text-ns-muted select-none"
+          aria-label="Markdown status"
+        >
+          <div class="flex min-w-0 items-center gap-1">
+            <span class="px-1.5 font-mono whitespace-nowrap tabular-nums">
               {dict().wordsCount(docStats().words)}
             </span>
-            <span class="status-item status-hide-xs">
+            <span class="px-1.5 whitespace-nowrap max-[560px]:hidden">
               {dict().readingTime(docStats().readingMinutes)}
             </span>
             <button
               type="button"
-              class="status-btn status-mono status-hide-sm"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[11.5px] font-medium whitespace-nowrap text-ns-muted tabular-nums transition duration-140 hover:bg-ns-surface-high hover:text-ns-ink max-[760px]:hidden"
               title={dict().gotoTitle}
               onClick={() => openGotoBar()}
             >
@@ -1037,7 +1006,7 @@ export function App() {
             </button>
             <Show when={isLargeFile()}>
               <span
-                class="status-badge warn"
+                class="rounded-ns-pill bg-ns-error-container px-[7px] py-px text-[10.5px] font-semibold whitespace-nowrap text-ns-on-error-container"
                 title={dict().largeFileTooltip}
               >
                 {dict().largeFileMode}
@@ -1045,10 +1014,10 @@ export function App() {
             </Show>
           </div>
 
-          <div class="status-group status-right">
+          <div class="flex min-w-0 items-center gap-1">
             <button
               type="button"
-              class="status-btn active"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] text-[11.5px] font-semibold whitespace-nowrap text-ns-primary transition duration-140 hover:bg-ns-surface-high"
               title={dict().toggleModeHint}
               onClick={() => toggleLiveAndSource()}
             >
@@ -1056,14 +1025,14 @@ export function App() {
             </button>
             <button
               type="button"
-              class="status-btn status-mono status-hide-xs"
+              class="inline-flex h-[22px] cursor-pointer items-center rounded-[6px] border-0 bg-transparent px-[7px] font-mono text-[11.5px] font-medium whitespace-nowrap text-ns-muted tabular-nums transition duration-140 hover:not-disabled:bg-ns-surface-high hover:not-disabled:text-ns-ink disabled:cursor-default disabled:opacity-65 max-[560px]:hidden"
               title={dict().eolLabel}
               disabled={!canWrite()}
               onClick={() => toggleEol()}
             >
               {currentEol()}
             </button>
-            <span class="status-item status-mono status-hide-sm">
+            <span class="px-1.5 font-mono whitespace-nowrap tabular-nums max-[760px]:hidden">
               {hasBom() ? dict().utf8Bom : dict().utf8}
             </span>
           </div>

@@ -1,33 +1,28 @@
-import { Show } from "solid-js";
+import { For, Show, createMemo } from "solid-js";
 import {
   CONTRACT_SURFACE_DESKTOP,
-  type PackageInstallStatus,
   type PackageSummary,
 } from "@noosalt/sdk";
-import { AppIcon } from "@noosalt/ui";
+import {
+  AppIcon,
+  NsButton,
+  NsIconButton,
+  TrashIcon,
+  buildHighlightSegments,
+} from "@noosalt/ui";
 import type { StoreDict } from "../locales";
-
-function statusPill(dict: StoreDict, status: PackageInstallStatus) {
-  if (status === "UpdateAvailable") {
-    return { text: dict.statusUpdate, cls: "ns-pill ns-pill-warn" };
-  }
-  if (status === "Installed") {
-    return { text: dict.statusInstalled, cls: "ns-pill ns-pill-success" };
-  }
-  if (status === "NotInstalled") {
-    return { text: dict.statusNotInstalled, cls: "ns-pill ns-pill-primary" };
-  }
-  return { text: dict.statusBuiltIn, cls: "ns-pill" };
-}
 
 export interface PackageCardProps {
   pkg: PackageSummary;
   busy: boolean;
   dict: StoreDict;
+  variant?: "hero" | "row";
+  highlightIndices?: number[];
   currentSpaceHex?: string | null;
   activeDesktopPackageId?: string | null;
   activeDesktopSourceSpaceHex?: string | null;
   hasExplicitDesktopBinding?: boolean;
+  onSelect?: (pkg: PackageSummary) => void;
   onInstall: (appId: string, sourceSpaceHex: string | null) => void;
   onUpdate: (appId: string, sourceSpaceHex: string | null) => void;
   onUninstall: (appId: string, sourceSpaceHex: string | null) => void;
@@ -39,13 +34,30 @@ export interface PackageCardProps {
   onResetDesktop?: () => void;
 }
 
+function HighlightedTitle(props: { text: string; indices?: number[] }) {
+  const segments = createMemo(() =>
+    buildHighlightSegments(props.text, props.indices ?? []),
+  );
+  return (
+    <For each={segments()}>
+      {(seg) =>
+        seg.matched ? (
+          <mark class="bg-transparent font-extrabold text-ns-primary underline decoration-ns-primary/40 underline-offset-2">
+            {seg.text}
+          </mark>
+        ) : (
+          seg.text
+        )
+      }
+    </For>
+  );
+}
+
 export function PackageCard(props: PackageCardProps) {
-  const pillInfo = () => statusPill(props.dict, props.pkg.installStatus);
+  const isHero = () => props.variant === "hero";
+  const displayName = () => props.pkg.name || props.pkg.appId;
   const srcSpaceHex = () => props.pkg.sourceSpaceHex ?? null;
-  const isCrossSpace = () =>
-    !!props.pkg.sourceSpaceHex &&
-    !!props.currentSpaceHex &&
-    props.pkg.sourceSpaceHex !== props.currentSpaceHex;
+
   const desktopUnit = () =>
     (props.pkg.units || []).find((u) =>
       (u.provides || []).includes(CONTRACT_SURFACE_DESKTOP),
@@ -65,155 +77,213 @@ export function PackageCard(props: PackageCardProps) {
       !props.activeDesktopSourceSpaceHex ||
       props.activeDesktopSourceSpaceHex === srcSpaceHex());
 
-  return (
+  const renderActions = () => (
     <div
-      class="pkg-card"
-      data-pkg-id={props.pkg.appId}
-      data-source-space={props.pkg.sourceSpaceHex || undefined}
+      class="flex shrink-0 items-center gap-1.5"
+      onClick={(e) => e.stopPropagation()}
     >
-      <div class="pkg-head">
-        <div class="pkg-identity">
+      <Show when={isReadyDesktop() && !isActiveDesktop() && props.onSetDesktop}>
+        <NsButton
+          variant="tonal"
+          size="sm"
+          class="min-h-[30px] rounded-full px-3 text-[12px] font-semibold"
+          data-pkg-set-desktop={props.pkg.appId}
+          disabled={props.busy}
+          onClick={() =>
+            props.onSetDesktop?.(
+              props.pkg.appId,
+              srcSpaceHex(),
+              desktopUnit()?.id ?? null,
+            )
+          }
+        >
+          {props.dict.useAsDesktop}
+        </NsButton>
+      </Show>
+      <Show
+        when={
+          isReadyDesktop() &&
+          isActiveDesktop() &&
+          props.hasExplicitDesktopBinding &&
+          props.onResetDesktop
+        }
+      >
+        <NsButton
+          variant="outlined"
+          size="sm"
+          class="min-h-[30px] rounded-full px-3 text-[12px] font-semibold"
+          data-pkg-reset-desktop={props.pkg.appId}
+          disabled={props.busy}
+          onClick={() => props.onResetDesktop?.()}
+        >
+          {props.dict.resetDesktop}
+        </NsButton>
+      </Show>
+
+      <Show when={props.pkg.installStatus === "NotInstalled"}>
+        <NsButton
+          variant="primary"
+          size="sm"
+          class="min-h-[30px] rounded-full px-4 text-[12.5px] font-semibold shadow-2xs"
+          data-pkg-install={props.pkg.appId}
+          disabled={props.busy}
+          onClick={() => props.onInstall(props.pkg.appId, srcSpaceHex())}
+        >
+          {props.dict.install}
+        </NsButton>
+      </Show>
+
+      <Show when={props.pkg.installStatus === "UpdateAvailable"}>
+        <NsButton
+          variant="primary"
+          size="sm"
+          class="min-h-[30px] rounded-full px-4 text-[12.5px] font-semibold shadow-2xs"
+          data-pkg-update={props.pkg.appId}
+          disabled={props.busy}
+          onClick={() => props.onUpdate(props.pkg.appId, srcSpaceHex())}
+        >
+          {props.dict.update}
+        </NsButton>
+        <NsIconButton
+          size="sm"
+          class="h-[30px] w-[30px] border border-ns-border bg-ns-surface hover:bg-ns-error-container/50 hover:text-ns-error"
+          data-pkg-uninstall={props.pkg.appId}
+          title={props.dict.uninstall}
+          aria-label={props.dict.uninstall}
+          disabled={props.busy}
+          onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
+        >
+          <TrashIcon size={13} />
+        </NsIconButton>
+      </Show>
+
+      <Show when={props.pkg.installStatus === "Installed"}>
+        <NsButton
+          variant="outlined"
+          size="sm"
+          class="min-h-[30px] rounded-full px-3.5 text-[12px] font-semibold"
+          data-pkg-uninstall={props.pkg.appId}
+          disabled={props.busy}
+          onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
+        >
+          {props.dict.uninstall}
+        </NsButton>
+      </Show>
+
+      <Show when={props.pkg.installStatus === "BuiltIn" && isActiveDesktop()}>
+        <span class="inline-flex h-[28px] items-center rounded-full bg-ns-primary-container px-3 text-[11.5px] font-semibold text-ns-on-primary-container">
+          {props.dict.activeDesktop}
+        </span>
+      </Show>
+    </div>
+  );
+
+  const heroBgStyle = () => {
+    const accent =
+      props.pkg.accent && /^#[0-9a-fA-F]{6}$/.test(props.pkg.accent)
+        ? props.pkg.accent
+        : "#6366f1";
+    return {
+      background: `linear-gradient(140deg, color-mix(in srgb, ${accent} 13%, var(--ns-surface-low)) 0%, var(--ns-surface-low) 64%, color-mix(in srgb, var(--ns-primary) 5%, var(--ns-surface-low)) 100%)`,
+    };
+  };
+
+  return (
+    <Show
+      when={isHero()}
+      fallback={
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => props.onSelect?.(props.pkg)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              props.onSelect?.(props.pkg);
+            }
+          }}
+          class="group flex cursor-pointer items-center gap-3.5 rounded-[16px] border border-transparent px-3 py-2.5 transition-colors duration-140 hover:border-ns-border/70 hover:bg-ns-surface-low outline-none focus-visible:border-ns-primary"
+          data-pkg-id={props.pkg.appId}
+          data-source-space={props.pkg.sourceSpaceHex || undefined}
+        >
           <AppIcon
             appId={props.pkg.appId}
             iconDataUrl={props.pkg.iconDataUrl}
             accent={props.pkg.accent}
-            size={44}
-            radius={13}
+            size={56}
+            radius={15}
+            class="shrink-0"
           />
-          <div class="pkg-title-col">
-            <div class="pkg-title ns-truncate">
-              {props.pkg.name || props.pkg.appId}
+
+          <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+            <div class="flex min-w-0 items-center gap-2">
+              <span class="ns-truncate text-[14.5px] leading-snug font-semibold tracking-[-0.01em] text-ns-ink">
+                <HighlightedTitle
+                  text={displayName()}
+                  indices={props.highlightIndices}
+                />
+              </span>
+              <Show when={props.pkg.installStatus === "UpdateAvailable"}>
+                <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+              </Show>
             </div>
-            <div class="pkg-id ns-mono ns-truncate">
-              {`${props.pkg.appId} · v${props.pkg.version}`}
-            </div>
+
+            <Show when={props.pkg.description}>
+              {(desc) => (
+                <div class="ns-truncate text-[12.5px] leading-[1.4] text-ns-muted">
+                  {desc()}
+                </div>
+              )}
+            </Show>
           </div>
+
+          {renderActions()}
         </div>
-        <span class={pillInfo().cls}>{pillInfo().text}</span>
+      }
+    >
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => props.onSelect?.(props.pkg)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            props.onSelect?.(props.pkg);
+          }
+        }}
+        style={heroBgStyle()}
+        class="group flex cursor-pointer flex-col gap-4 overflow-hidden rounded-[20px] border border-ns-border p-5 transition duration-150 hover:-translate-y-0.5 hover:border-ns-outline-variant hover:shadow-[0_12px_30px_rgba(15,23,42,0.08)] dark:hover:shadow-[0_12px_30px_rgba(0,0,0,0.36)] outline-none focus-visible:border-ns-primary"
+        data-pkg-id={props.pkg.appId}
+        data-source-space={props.pkg.sourceSpaceHex || undefined}
+      >
+        <div class="flex items-start justify-between gap-3">
+          <AppIcon
+            appId={props.pkg.appId}
+            iconDataUrl={props.pkg.iconDataUrl}
+            accent={props.pkg.accent}
+            size={56}
+            radius={15}
+            class="shrink-0"
+          />
+          {renderActions()}
+        </div>
+
+        <div class="flex min-w-0 flex-col gap-1">
+          <div
+            class="ns-truncate text-[18px] leading-tight font-bold tracking-[-0.02em] text-ns-ink"
+            data-pkg-title=""
+          >
+            {displayName()}
+          </div>
+          <Show when={props.pkg.description}>
+            {(desc) => (
+              <div class="line-clamp-2 text-[13px] leading-[1.48] text-ns-muted">
+                {desc()}
+              </div>
+            )}
+          </Show>
+        </div>
       </div>
-
-      <Show when={props.pkg.description}>
-        {(desc) => <div class="pkg-desc">{desc()}</div>}
-      </Show>
-
-      <Show
-        when={
-          isActiveDesktop() ||
-          props.pkg.availability === "Global" ||
-          isCrossSpace() ||
-          (props.pkg.fileHandlers && props.pkg.fileHandlers.length > 0) ||
-          (props.pkg.services && props.pkg.services.length > 0)
-        }
-      >
-        <div class="pkg-tags">
-          <Show when={isActiveDesktop()}>
-            <span class="ns-pill ns-pill-primary">{props.dict.activeDesktop}</span>
-          </Show>
-          <Show when={!props.pkg.builtIn && props.pkg.availability === "Global"}>
-            <span class="ns-pill ns-pill-primary">{props.dict.availabilityGlobal}</span>
-          </Show>
-          <Show when={isCrossSpace()}>
-            <span class="ns-pill">{props.dict.crossSpaceOrigin(props.pkg.sourceSpaceHex!)}</span>
-          </Show>
-          <Show when={props.pkg.fileHandlers && props.pkg.fileHandlers.length > 0}>
-            <span class="ns-pill">
-              {props.dict.handlersTag(props.pkg.fileHandlers.length)}
-            </span>
-          </Show>
-          <Show when={props.pkg.services && props.pkg.services.length > 0}>
-            <span class="ns-pill">
-              {props.dict.servicesTag(props.pkg.services.length)}
-            </span>
-          </Show>
-        </div>
-      </Show>
-
-      <Show
-        when={
-          props.pkg.installStatus !== "BuiltIn" ||
-          (isReadyDesktop() &&
-            ((!isActiveDesktop() && !!props.onSetDesktop) ||
-              (isActiveDesktop() &&
-                !!props.hasExplicitDesktopBinding &&
-                !!props.onResetDesktop)))
-        }
-      >
-        <div class="pkg-actions">
-          <Show when={isReadyDesktop() && !isActiveDesktop() && props.onSetDesktop}>
-            <button
-              type="button"
-              class="ns-btn ns-btn-tonal"
-              data-pkg-set-desktop={props.pkg.appId}
-              disabled={props.busy}
-              onClick={() =>
-                props.onSetDesktop?.(
-                  props.pkg.appId,
-                  srcSpaceHex(),
-                  desktopUnit()?.id ?? null,
-                )
-              }
-            >
-              {props.dict.useAsDesktop}
-            </button>
-          </Show>
-          <Show
-            when={
-              isReadyDesktop() &&
-              isActiveDesktop() &&
-              props.hasExplicitDesktopBinding &&
-              props.onResetDesktop
-            }
-          >
-            <button
-              type="button"
-              class="ns-btn ns-btn-outlined"
-              data-pkg-reset-desktop={props.pkg.appId}
-              disabled={props.busy}
-              onClick={() => props.onResetDesktop?.()}
-            >
-              {props.dict.resetDesktop}
-            </button>
-          </Show>
-          <Show when={props.pkg.installStatus === "NotInstalled"}>
-            <button
-              type="button"
-              class="ns-btn ns-btn-primary"
-              data-pkg-install={props.pkg.appId}
-              disabled={props.busy}
-              onClick={() => props.onInstall(props.pkg.appId, srcSpaceHex())}
-            >
-              {props.dict.install}
-            </button>
-          </Show>
-          <Show
-            when={
-              props.pkg.installStatus === "Installed" ||
-              props.pkg.installStatus === "UpdateAvailable"
-            }
-          >
-            <button
-              type="button"
-              class="ns-btn ns-btn-outlined"
-              data-pkg-uninstall={props.pkg.appId}
-              disabled={props.busy}
-              onClick={() => props.onUninstall(props.pkg.appId, srcSpaceHex())}
-            >
-              {props.dict.uninstall}
-            </button>
-          </Show>
-          <Show when={props.pkg.installStatus === "UpdateAvailable"}>
-            <button
-              type="button"
-              class="ns-btn ns-btn-primary"
-              data-pkg-update={props.pkg.appId}
-              disabled={props.busy}
-              onClick={() => props.onUpdate(props.pkg.appId, srcSpaceHex())}
-            >
-              {props.dict.update}
-            </button>
-          </Show>
-        </div>
-      </Show>
-    </div>
+    </Show>
   );
 }

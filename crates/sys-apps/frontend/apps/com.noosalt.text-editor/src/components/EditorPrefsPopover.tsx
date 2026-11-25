@@ -1,4 +1,12 @@
-import { Show, createEffect, onCleanup } from "solid-js";
+import { Show } from "solid-js";
+import {
+  NsPopover,
+  NsPopoverContent,
+  NsPopoverTrigger,
+  NsSwitch,
+  SlidersIcon,
+  cn,
+} from "@noosalt/ui";
 import type { TextEditorDict } from "../locales";
 import {
   MAX_FONT_SIZE,
@@ -14,47 +22,47 @@ export interface EditorPrefsPopoverProps {
   dict: TextEditorDict;
   onUpdate: (patch: Partial<TextEditorPrefs>) => void;
   onSaveAs: () => void;
-  onClose: () => void;
+  onOpenChange: (open: boolean) => void;
 }
 
+const STEP_BTN_CLASS =
+  "h-6 min-w-[26px] cursor-pointer rounded-[6px] border-0 bg-transparent px-2 text-[12px] font-semibold text-ns-muted transition hover:not-disabled:bg-ns-surface-low hover:not-disabled:text-ns-ink disabled:cursor-not-allowed disabled:opacity-40";
+const SEG_BTN_CLASS =
+  "h-6 min-w-[26px] cursor-pointer rounded-[6px] border-0 px-2 text-[12px] font-semibold transition";
+
 export function EditorPrefsPopover(props: EditorPrefsPopoverProps) {
-  let panelEl: HTMLDivElement | undefined;
-
-  createEffect(() => {
-    if (!props.open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (panelEl && !panelEl.contains(e.target as Node)) {
-        props.onClose();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKeyDown, true);
-    onCleanup(() => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKeyDown, true);
-    });
-  });
-
   return (
-    <Show when={props.open}>
-      <div
-        ref={panelEl}
-        class="prefs-popover"
-        role="dialog"
+    <NsPopover
+      open={props.open}
+      onOpenChange={props.onOpenChange}
+      placement="bottom-end"
+      gutter={6}
+    >
+      <NsPopoverTrigger
+        type="button"
+        class={cn(
+          "inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-ns-pill transition duration-140 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ns-primary",
+          props.open
+            ? "bg-ns-secondary-container text-ns-on-secondary-container"
+            : "bg-transparent text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink",
+        )}
+        title={props.dict.prefsTitle}
         aria-label={props.dict.prefsTitle}
       >
-        <div class="prefs-row">
-          <span class="prefs-label">{props.dict.prefsFontSize}</span>
-          <div class="prefs-stepper">
+        <SlidersIcon size={15} strokeWidth={2} />
+      </NsPopoverTrigger>
+      <NsPopoverContent
+        aria-label={props.dict.prefsTitle}
+        class="z-40 flex w-[248px] flex-col gap-2 rounded-ns-md border border-ns-border bg-ns-surface-high p-2.5 text-ns-ink shadow-[0_10px_28px_rgba(0,0,0,0.2)]"
+      >
+        <div class="flex min-h-7 items-center justify-between gap-2 px-1">
+          <span class="text-[12.5px] font-medium text-ns-ink">
+            {props.dict.prefsFontSize}
+          </span>
+          <div class="inline-flex items-center gap-0.5 rounded-ns-xs border border-ns-border bg-ns-surface-container p-0.5">
             <button
               type="button"
-              class="prefs-step-btn"
+              class={STEP_BTN_CLASS}
               title={props.dict.prefsDecreaseFont}
               aria-label={props.dict.prefsDecreaseFont}
               disabled={props.prefs.fontSize <= MIN_FONT_SIZE}
@@ -64,10 +72,12 @@ export function EditorPrefsPopover(props: EditorPrefsPopoverProps) {
             >
               −
             </button>
-            <span class="prefs-step-val ns-mono">{props.prefs.fontSize}px</span>
+            <span class="ns-mono min-w-[38px] text-center text-[11.5px] text-ns-ink">
+              {props.prefs.fontSize}px
+            </span>
             <button
               type="button"
-              class="prefs-step-btn"
+              class={STEP_BTN_CLASS}
               title={props.dict.prefsIncreaseFont}
               aria-label={props.dict.prefsIncreaseFont}
               disabled={props.prefs.fontSize >= MAX_FONT_SIZE}
@@ -80,19 +90,31 @@ export function EditorPrefsPopover(props: EditorPrefsPopoverProps) {
           </div>
         </div>
 
-        <div class="prefs-row">
-          <span class="prefs-label">{props.dict.prefsIndentStyle}</span>
-          <div class="prefs-seg">
+        <div class="flex min-h-7 items-center justify-between gap-2 px-1">
+          <span class="text-[12.5px] font-medium text-ns-ink">
+            {props.dict.prefsIndentStyle}
+          </span>
+          <div class="inline-flex items-center gap-0.5 rounded-ns-xs border border-ns-border bg-ns-surface-container p-0.5">
             <button
               type="button"
-              class={`prefs-seg-btn${!props.prefs.indentWithTabs ? " active" : ""}`}
+              class={cn(
+                SEG_BTN_CLASS,
+                !props.prefs.indentWithTabs
+                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                  : "bg-transparent text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+              )}
               onClick={() => props.onUpdate({ indentWithTabs: false })}
             >
               {props.dict.prefsSpaces}
             </button>
             <button
               type="button"
-              class={`prefs-seg-btn${props.prefs.indentWithTabs ? " active" : ""}`}
+              class={cn(
+                SEG_BTN_CLASS,
+                props.prefs.indentWithTabs
+                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                  : "bg-transparent text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+              )}
               onClick={() => props.onUpdate({ indentWithTabs: true })}
             >
               {props.dict.prefsTabs}
@@ -100,19 +122,31 @@ export function EditorPrefsPopover(props: EditorPrefsPopoverProps) {
           </div>
         </div>
 
-        <div class="prefs-row">
-          <span class="prefs-label">{props.dict.prefsTabWidth}</span>
-          <div class="prefs-seg">
+        <div class="flex min-h-7 items-center justify-between gap-2 px-1">
+          <span class="text-[12.5px] font-medium text-ns-ink">
+            {props.dict.prefsTabWidth}
+          </span>
+          <div class="inline-flex items-center gap-0.5 rounded-ns-xs border border-ns-border bg-ns-surface-container p-0.5">
             <button
               type="button"
-              class={`prefs-seg-btn${props.prefs.tabSize === 2 ? " active" : ""}`}
+              class={cn(
+                SEG_BTN_CLASS,
+                props.prefs.tabSize === 2
+                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                  : "bg-transparent text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+              )}
               onClick={() => props.onUpdate({ tabSize: 2 })}
             >
               2
             </button>
             <button
               type="button"
-              class={`prefs-seg-btn${props.prefs.tabSize === 4 ? " active" : ""}`}
+              class={cn(
+                SEG_BTN_CLASS,
+                props.prefs.tabSize === 4
+                  ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                  : "bg-transparent text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+              )}
               onClick={() => props.onUpdate({ tabSize: 4 })}
             >
               4
@@ -120,55 +154,45 @@ export function EditorPrefsPopover(props: EditorPrefsPopoverProps) {
           </div>
         </div>
 
-        <div class="prefs-divider" />
+        <div class="my-0.5 h-px bg-ns-border" />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsWordWrap}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.wordWrap}
-            onChange={(e) =>
-              props.onUpdate({ wordWrap: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.wordWrap}
+          onChange={(checked) => props.onUpdate({ wordWrap: checked })}
+          label={props.dict.prefsWordWrap}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsLineNumbers}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.showLineNumbers}
-            onChange={(e) =>
-              props.onUpdate({ showLineNumbers: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.showLineNumbers}
+          onChange={(checked) => props.onUpdate({ showLineNumbers: checked })}
+          label={props.dict.prefsLineNumbers}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
-        <label class="prefs-toggle-row">
-          <span class="prefs-label">{props.dict.prefsActiveLine}</span>
-          <input
-            type="checkbox"
-            checked={props.prefs.highlightActiveLine}
-            onChange={(e) =>
-              props.onUpdate({ highlightActiveLine: e.currentTarget.checked })
-            }
-          />
-        </label>
+        <NsSwitch
+          checked={props.prefs.highlightActiveLine}
+          onChange={(checked) =>
+            props.onUpdate({ highlightActiveLine: checked })
+          }
+          label={props.dict.prefsActiveLine}
+          class="min-h-7 w-full justify-between rounded-ns-xs px-1 py-0.5 hover:bg-ns-surface-container"
+        />
 
         <Show when={props.canWrite && props.hasTarget}>
-          <div class="prefs-divider" />
+          <div class="my-0.5 h-px bg-ns-border" />
           <button
             type="button"
-            class="prefs-menu-action"
+            class="h-8 w-full cursor-pointer rounded-ns-xs border-0 bg-transparent px-2 text-left text-[12.5px] font-semibold text-ns-ink transition hover:bg-ns-surface-container"
             onClick={() => {
-              props.onClose();
+              props.onOpenChange(false);
               props.onSaveAs();
             }}
           >
             {props.dict.saveAs}
           </button>
         </Show>
-      </div>
-    </Show>
+      </NsPopoverContent>
+    </NsPopover>
   );
 }

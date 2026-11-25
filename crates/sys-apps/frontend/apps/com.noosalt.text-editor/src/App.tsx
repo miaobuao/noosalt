@@ -22,7 +22,17 @@ import {
   type OpenTarget,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { FileTypeIcon, SegmentedControl } from "@noosalt/ui";
+import {
+  CodeIcon,
+  FileTypeIcon,
+  NsButton,
+  NsIconButton,
+  RefreshCwIcon,
+  SearchIcon,
+  SegmentedControl,
+  UndoIcon,
+  cn,
+} from "@noosalt/ui";
 import {
   CodeEditor,
   type EditorController,
@@ -554,19 +564,22 @@ export function App() {
       fileState() === "too-large");
 
   return (
-    <div class="editor-wrap">
-      <header class="ns-bar editor-bar">
-        <div class="file-title-group">
+    <div class="relative flex min-h-0 flex-1 flex-col">
+      <header class="ns-bar relative justify-between gap-2.5 max-[480px]:gap-1.5 max-[480px]:px-2.5">
+        <div class="flex min-w-0 flex-1 items-center gap-2">
           <FileTypeIcon
             name={target()?.name || "untitled.txt"}
             isDir={false}
             size={24}
           />
-          <span class="file-title ns-truncate" id="activeFileTitle">
+          <span
+            class="ns-truncate text-[14.5px] font-bold text-ns-ink"
+            id="activeFileTitle"
+          >
             {target() ? target()!.name : dict().untitled}
           </span>
           <span
-            class={`ns-dot-unsaved${isDirty() ? "" : " hidden"}`}
+            class={isDirty() ? "ns-dot-unsaved" : "hidden"}
             id="unsavedDot"
             title={dict().unsaved}
           />
@@ -574,45 +587,32 @@ export function App() {
             <span class="ns-pill">{dict().readOnly}</span>
           </Show>
           <span
-            class={`ns-pill ns-truncate hide-narrow${
-              target()?.displayPath ? "" : " hidden"
-            }`}
+            class={
+              target()?.displayPath
+                ? "ns-pill ns-truncate max-w-[180px] max-[680px]:hidden"
+                : "hidden"
+            }
             id="pathHintPill"
-            style={{ "max-width": "180px" }}
             title={target()?.displayPath || ""}
           >
             {target()?.displayPath || ""}
           </span>
         </div>
 
-        <div class="bar-right">
+        <div class="flex shrink-0 items-center gap-1.5">
           <Show when={isEditorVisible()}>
-            <div class="bar-tool-group hide-narrow">
-              <button
-                type="button"
-                class="ns-icon-btn"
+            <div class="inline-flex items-center gap-0.5 max-[680px]:hidden">
+              <NsIconButton
+                size="sm"
                 title={dict().undoTitle}
                 aria-label={dict().undoTitle}
                 disabled={!canWrite() || !canUndo()}
                 onClick={() => controller?.undo()}
               >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M3 7v6h6" />
-                  <path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                class="ns-icon-btn"
+                <UndoIcon size={15} strokeWidth={2} />
+              </NsIconButton>
+              <NsIconButton
+                size="sm"
                 title={dict().redoTitle}
                 aria-label={dict().redoTitle}
                 disabled={!canWrite() || !canRedo()}
@@ -631,13 +631,16 @@ export function App() {
                   <path d="M21 7v6h-6" />
                   <path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13" />
                 </svg>
-              </button>
+              </NsIconButton>
             </div>
 
-            <div class="bar-tool-group">
-              <button
-                type="button"
-                class={`ns-icon-btn${findOpen() ? " active" : ""}`}
+            <div class="inline-flex items-center gap-0.5">
+              <NsIconButton
+                size="sm"
+                class={cn(
+                  findOpen() &&
+                    "bg-ns-secondary-container text-ns-on-secondary-container",
+                )}
                 title={dict().findTitle}
                 aria-label={dict().findTitle}
                 onClick={() => {
@@ -648,51 +651,10 @@ export function App() {
                   }
                 }}
               >
-                <svg
-                  width="15"
-                  height="15"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <circle cx="11" cy="11" r="7" />
-                  <line x1="21" y1="21" x2="16.65" y2="16.65" />
-                </svg>
-              </button>
+                <SearchIcon size={15} strokeWidth={2} />
+              </NsIconButton>
 
-              <div class="prefs-anchor">
-                <button
-                  type="button"
-                  class={`ns-icon-btn${prefsOpen() ? " active" : ""}`}
-                  title={dict().prefsTitle}
-                  aria-label={dict().prefsTitle}
-                  aria-expanded={prefsOpen()}
-                  onClick={() => setPrefsOpen((v) => !v)}
-                >
-                  <svg
-                    width="15"
-                    height="15"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <line x1="4" y1="21" x2="4" y2="14" />
-                    <line x1="4" y1="10" x2="4" y2="3" />
-                    <line x1="12" y1="21" x2="12" y2="12" />
-                    <line x1="12" y1="8" x2="12" y2="3" />
-                    <line x1="20" y1="21" x2="20" y2="16" />
-                    <line x1="20" y1="12" x2="20" y2="3" />
-                    <line x1="1" y1="14" x2="7" y2="14" />
-                    <line x1="9" y1="8" x2="15" y2="8" />
-                    <line x1="17" y1="16" x2="23" y2="16" />
-                  </svg>
-                </button>
+              <div class="relative inline-flex">
                 <EditorPrefsPopover
                   open={prefsOpen()}
                   prefs={prefs()}
@@ -703,11 +665,14 @@ export function App() {
                   onSaveAs={() => {
                     void saveAsNewFile();
                   }}
-                  onClose={() => setPrefsOpen(false)}
+                  onOpenChange={setPrefsOpen}
                 />
               </div>
             </div>
-            <span class="bar-divider hide-narrow" aria-hidden="true" />
+            <span
+              class="mx-0.5 h-[18px] w-px shrink-0 bg-ns-border max-[680px]:hidden"
+              aria-hidden="true"
+            />
           </Show>
 
           <SegmentedControl
@@ -732,14 +697,13 @@ export function App() {
             ]}
           />
 
-          <button
-            type="button"
+          <NsButton
             id="saveBtn"
-            class={`${
-              isDirty() || (!target() && canWrite())
-                ? "ns-btn ns-btn-primary"
-                : "ns-btn ns-btn-tonal"
-            }${canWrite() ? "" : " hidden"}`}
+            size="sm"
+            variant={
+              isDirty() || (!target() && canWrite()) ? "primary" : "tonal"
+            }
+            class={canWrite() ? undefined : "!hidden"}
             disabled={!canSave()}
             onClick={() => {
               void saveCurrentFile();
@@ -750,23 +714,25 @@ export function App() {
               : target()
                 ? dict().save
                 : dict().saveAs}
-          </button>
+          </NsButton>
         </div>
       </header>
 
       <div
-        class={`ns-banner${
-          remoteBannerKind() === "removed" ||
-          remoteBannerKind() === "conflict" ||
-          !!saveError()
-            ? " warn"
-            : remoteBannerKind() === "updated"
-              ? ""
-              : " hidden"
-        }`}
+        class={
+          remoteBannerKind() === null && !saveError()
+            ? "hidden"
+            : `ns-banner${
+                remoteBannerKind() === "removed" ||
+                remoteBannerKind() === "conflict" ||
+                !!saveError()
+                  ? " warn"
+                  : ""
+              }`
+        }
         id="remoteBanner"
       >
-        <span style={{ flex: "1" }} id="remoteBannerText">
+        <span class="flex-1" id="remoteBannerText">
           {saveError()
             ? saveError()!
             : remoteBannerKind() === "conflict"
@@ -777,7 +743,7 @@ export function App() {
                   ? dict().remoteRemoved
                   : ""}
         </span>
-        <div class="banner-actions">
+        <div class="inline-flex shrink-0 items-center gap-1">
           <Show
             when={
               canWrite() &&
@@ -785,27 +751,27 @@ export function App() {
                 remoteBannerKind() === "removed")
             }
           >
-            <button
-              type="button"
-              class="ns-btn ns-btn-text"
-              style={{ "min-height": "28px" }}
+            <NsButton
+              variant="text"
+              size="sm"
+              class="min-h-7"
               onClick={() => {
                 void saveAsNewFile();
               }}
             >
               {dict().saveCopy}
-            </button>
+            </NsButton>
           </Show>
-          <button
-            type="button"
-            class={`ns-btn ns-btn-text${
+          <NsButton
+            variant="text"
+            size="sm"
+            id="reloadFileBtn"
+            class={
               remoteBannerKind() === "updated" ||
               remoteBannerKind() === "conflict"
-                ? ""
-                : " hidden"
-            }`}
-            id="reloadFileBtn"
-            style={{ "min-height": "28px" }}
+                ? "min-h-7"
+                : "!hidden"
+            }
             onClick={() => {
               const cur = target();
               if (cur) {
@@ -817,7 +783,7 @@ export function App() {
             }}
           >
             {dict().reload}
-          </button>
+          </NsButton>
         </div>
       </div>
 
@@ -903,30 +869,19 @@ export function App() {
       />
 
       <div
-        class={`ns-empty${
-          activeTab() === "content" && fileState() === "binary" ? "" : " hidden"
-        }`}
+        class={
+          activeTab() === "content" && fileState() === "binary"
+            ? "ns-empty"
+            : "hidden"
+        }
         id="binaryView"
       >
-        <div class="status-card ns-card">
+        <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
           <div class="ns-empty-icon">
-            <svg
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.9"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="16 18 22 12 16 6" />
-              <polyline points="8 6 2 12 8 18" />
-            </svg>
+            <CodeIcon size={24} strokeWidth={1.9} />
           </div>
           <div
-            class="file-title ns-truncate"
-            style={{ "max-width": "100%" }}
+            class="ns-truncate max-w-full text-[14.5px] font-bold text-ns-ink"
             id="binaryTitle"
           >
             {target()?.name || ""}
@@ -934,32 +889,19 @@ export function App() {
           <div class="ns-muted" id="binaryMeta">
             {dict().binaryLabel(formatByteSize(byteLength()))}
           </div>
-          <div class="ns-muted" style={{ "font-size": "12px" }}>
+          <div class="text-[12px] text-ns-muted">
             {dict().binaryHint}
           </div>
         </div>
       </div>
 
       <div
-        class={`ns-empty${showStatusCard() ? "" : " hidden"}`}
+        class={showStatusCard() ? "ns-empty" : "hidden"}
         id="fileStatusView"
       >
-        <div class="status-card ns-card">
+        <div class="ns-card flex max-w-[360px] flex-col items-center gap-2.5 text-center">
           <div class="ns-empty-icon">
-            <svg
-              width="24"
-              height="24"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.9"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="23 4 23 10 17 10" />
-              <polyline points="1 20 1 14 7 14" />
-              <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-            </svg>
+            <RefreshCwIcon size={24} strokeWidth={1.9} />
           </div>
           <div class="ns-empty-title" id="fileStatusText">
             {fileState() === "loading"
@@ -971,7 +913,7 @@ export function App() {
                   : loadError() || ""}
           </div>
           <Show when={fileState() === "too-large"}>
-            <div class="ns-muted" style={{ "font-size": "12.5px" }}>
+            <div class="text-[12.5px] text-ns-muted">
               {dict().tooLargeHint(
                 formatByteSize(byteLength()),
                 formatByteSize(MAX_EDITABLE_BYTES),
@@ -979,9 +921,8 @@ export function App() {
             </div>
           </Show>
           <Show when={fileState() === "error" && !!loadError()}>
-            <button
-              type="button"
-              class="ns-btn ns-btn-tonal"
+            <NsButton
+              variant="tonal"
               id="retryFileBtn"
               onClick={() => {
                 const cur = target();
@@ -989,7 +930,7 @@ export function App() {
               }}
             >
               {dict().retry}
-            </button>
+            </NsButton>
           </Show>
         </div>
       </div>

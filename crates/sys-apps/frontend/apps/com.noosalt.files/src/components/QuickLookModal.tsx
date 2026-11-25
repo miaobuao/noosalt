@@ -1,6 +1,12 @@
 import { Show, createEffect, createSignal, onCleanup } from "solid-js";
 import { noosalt, type VfsDirEntry } from "@noosalt/sdk";
-import { FileTypeIcon } from "@noosalt/ui";
+import {
+  Dialog,
+  FileTypeIcon,
+  NsButton,
+  NsIconButton,
+  XIcon,
+} from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 
 export interface QuickLookTarget {
@@ -75,14 +81,6 @@ export function QuickLookModal(props: QuickLookModalProps) {
     const controller = new AbortController();
     setContent({ kind: "loading" });
 
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-
     onCleanup(() => {
       cancelled = true;
       controller.abort();
@@ -91,7 +89,6 @@ export function QuickLookModal(props: QuickLookModalProps) {
         handleId = null;
         noosalt.vfs.close(closingId).catch(() => {});
       }
-      document.removeEventListener("keydown", onKey, true);
       if (createdUrl) {
         URL.revokeObjectURL(createdUrl);
         createdUrl = null;
@@ -209,100 +206,130 @@ export function QuickLookModal(props: QuickLookModalProps) {
   });
 
   return (
-    <Show when={props.target}>
-      {(t) => (
-        <div
-          class="ns-modal-backdrop ql-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) props.onClose();
-          }}
-        >
-          <div class="ql-modal" role="dialog" aria-modal="true" aria-label={t().item.name}>
-            <header class="ql-header">
-              <div class="ql-title-wrap">
-                <FileTypeIcon name={t().item.name} isDir={false} size={24} />
-                <div class="ql-title-meta">
-                  <div class="ql-filename ns-truncate">{t().item.name}</div>
-                  <Show when={typeof t().item.size === "number"}>
-                    <div class="ql-size">
-                      {props.dict.formatSize(t().item.size!)}
+    <Dialog.Root
+      open={props.target !== null}
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
+      }}
+    >
+      <Show when={props.target}>
+        {(t) => (
+          <Dialog.Portal>
+            <Dialog.Overlay class="fixed inset-0 z-999 bg-ns-scrim" />
+            <div
+              class="fixed inset-0 z-1000 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) props.onClose();
+              }}
+            >
+              <Dialog.Content
+                class="flex max-h-[min(560px,90vh)] w-[min(680px,100%)] flex-col overflow-hidden rounded-ns-xl border border-ns-border bg-ns-surface text-ns-ink shadow-[0_20px_56px_rgba(15,23,42,0.28)] outline-none"
+                aria-label={t().item.name}
+              >
+                <header class="flex shrink-0 items-center justify-between gap-2.5 border-b border-ns-border bg-ns-surface-low px-3.5 py-3">
+                  <div class="flex min-w-0 flex-1 items-center gap-2.5">
+                    <FileTypeIcon name={t().item.name} isDir={false} size={24} />
+                    <div class="flex min-w-0 flex-col">
+                      <Dialog.Title class="ns-truncate m-0 text-[14px] font-semibold text-ns-ink">
+                        {t().item.name}
+                      </Dialog.Title>
+                      <Show when={typeof t().item.size === "number"}>
+                        <div class="text-[11.5px] text-ns-muted">
+                          {props.dict.formatSize(t().item.size!)}
+                        </div>
+                      </Show>
                     </div>
-                  </Show>
-                </div>
-              </div>
-              <div class="ql-actions">
-                <button
-                  type="button"
-                  class="ns-btn ns-btn-tonal ql-btn"
-                  onClick={() => {
-                    const p = t().fullPath;
-                    props.onClose();
-                    props.onOpenFile(p, false);
-                  }}
-                >
-                  {props.dict.open}
-                </button>
-                <button
-                  type="button"
-                  class="ns-btn ns-btn-outlined ql-btn"
-                  onClick={() => {
-                    const p = t().fullPath;
-                    props.onClose();
-                    props.onOpenFile(p, true);
-                  }}
-                >
-                  {props.dict.openWith}
-                </button>
-                <button
-                  type="button"
-                  class="ns-icon-btn"
-                  title={props.dict.close}
-                  aria-label={props.dict.close}
-                  onClick={() => props.onClose()}
-                >
-                  ×
-                </button>
-              </div>
-            </header>
-
-            <div class="ql-body">
-              {(() => {
-                const c = content();
-                if (c.kind === "loading") {
-                  return <div class="ql-placeholder">{props.dict.loadingPreview}</div>;
-                }
-                if (c.kind === "image") {
-                  return <img class="ql-image" src={c.url} alt={t().item.name} />;
-                }
-                if (c.kind === "text") {
-                  return (
-                    <pre class="ql-text">
-                      <code>{c.text}</code>
-                    </pre>
-                  );
-                }
-                if (c.kind === "too-large") {
-                  return (
-                    <div class="ql-placeholder">
-                      <FileTypeIcon name={t().item.name} isDir={false} size={56} />
-                      <div>{props.dict.previewTooLarge}</div>
-                    </div>
-                  );
-                }
-                if (c.kind === "error") {
-                  return <div class="ql-placeholder">{c.message}</div>;
-                }
-                return (
-                  <div class="ql-placeholder">
-                    <FileTypeIcon name={t().item.name} isDir={false} size={56} />
-                    <div>{props.dict.previewUnavailable}</div>
                   </div>
-                );
-              })()}
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <NsButton
+                      variant="tonal"
+                      size="sm"
+                      class="min-h-[30px] px-3 text-[12px]"
+                      onClick={() => {
+                        const p = t().fullPath;
+                        props.onClose();
+                        props.onOpenFile(p, false);
+                      }}
+                    >
+                      {props.dict.open}
+                    </NsButton>
+                    <NsButton
+                      variant="outlined"
+                      size="sm"
+                      class="min-h-[30px] px-3 text-[12px]"
+                      onClick={() => {
+                        const p = t().fullPath;
+                        props.onClose();
+                        props.onOpenFile(p, true);
+                      }}
+                    >
+                      {props.dict.openWith}
+                    </NsButton>
+                    <NsIconButton
+                      size="sm"
+                      title={props.dict.close}
+                      aria-label={props.dict.close}
+                      onClick={() => props.onClose()}
+                    >
+                      <XIcon size={15} strokeWidth={2} />
+                    </NsIconButton>
+                  </div>
+                </header>
+
+                <div class="flex min-h-[180px] flex-1 items-center justify-center overflow-auto p-4">
+                  {(() => {
+                    const c = content();
+                    if (c.kind === "loading") {
+                      return (
+                        <div class="flex flex-col items-center gap-3 text-center text-[13.5px] text-ns-muted">
+                          {props.dict.loadingPreview}
+                        </div>
+                      );
+                    }
+                    if (c.kind === "image") {
+                      return (
+                        <img
+                          class="max-h-[420px] max-w-full rounded-ns-sm object-contain"
+                          src={c.url}
+                          alt={t().item.name}
+                        />
+                      );
+                    }
+                    if (c.kind === "text") {
+                      return (
+                        <pre class="m-0 w-full self-start font-mono text-[12.5px] leading-[1.55] break-words whitespace-pre-wrap text-ns-ink">
+                          <code>{c.text}</code>
+                        </pre>
+                      );
+                    }
+                    if (c.kind === "too-large") {
+                      return (
+                        <div class="flex flex-col items-center gap-3 text-center text-[13.5px] text-ns-muted">
+                          <FileTypeIcon name={t().item.name} isDir={false} size={56} />
+                          <div>{props.dict.previewTooLarge}</div>
+                        </div>
+                      );
+                    }
+                    if (c.kind === "error") {
+                      return (
+                        <div class="flex flex-col items-center gap-3 text-center text-[13.5px] text-ns-muted">
+                          {c.message}
+                        </div>
+                      );
+                    }
+                    return (
+                      <div class="flex flex-col items-center gap-3 text-center text-[13.5px] text-ns-muted">
+                        <FileTypeIcon name={t().item.name} isDir={false} size={56} />
+                        <div>{props.dict.previewUnavailable}</div>
+                      </div>
+                    );
+                  })()}
+                </div>
+              </Dialog.Content>
             </div>
-          </div>
-        </div>
-      )}
-    </Show>
+          </Dialog.Portal>
+        )}
+      </Show>
+    </Dialog.Root>
   );
 }

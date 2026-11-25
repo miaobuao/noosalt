@@ -1,27 +1,90 @@
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import {
+  For,
+  Show,
+  createMemo,
+  createSignal,
+  onCleanup,
+  onMount,
+} from "solid-js";
 import {
   CONTRACT_SURFACE_DESKTOP,
+  PKG_APP_STORE,
   PKG_DESKTOP,
   noosalt,
   type BindingEntry,
   type PackageSummary,
 } from "@noosalt/sdk";
 import { useLocale } from "@noosalt/sdk-solid";
-import { SegmentedControl } from "@noosalt/ui";
+import {
+  AppIcon,
+  DownloadIcon,
+  EmptyState,
+  NsButton,
+  NsIconButton,
+  NsTabs,
+  NsTabsContent,
+  NsTabsList,
+  NsTabsTrigger,
+  PackageIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  XIcon,
+  cn,
+  matchFuzzyFields,
+} from "@noosalt/ui";
+import { AppDetailModal } from "./components/AppDetailModal";
 import { DefaultsList } from "./components/DefaultsList";
 import { PackageCard } from "./components/PackageCard";
 import { getStoreDict } from "./locales";
+
+type StoreFilter = "all" | "updates" | "space" | "installed" | "builtin";
+
+interface RankedPackage {
+  pkg: PackageSummary;
+  score: number;
+  indices: number[];
+}
+
+function appIdLeaf(appId: string): string {
+  const dot = appId.lastIndexOf(".");
+  return dot >= 0 ? appId.slice(dot + 1) : appId;
+}
+
+function packageKey(pkg: PackageSummary): string {
+  return `${pkg.sourceSpaceHex ?? ""}::${pkg.appId}`;
+}
+
+function rankPackage(pkg: PackageSummary, query: string): RankedPackage | null {
+  const name = pkg.name || pkg.appId;
+  const exts = (pkg.fileHandlers || [])
+    .flatMap((h) => [...(h.extensions || []), ...(h.mimeTypes || [])])
+    .join(" ");
+  const res = matchFuzzyFields(query, [
+    { text: name, weight: 25 },
+    { text: appIdLeaf(pkg.appId), weight: 6 },
+    { text: pkg.description || "", weight: 4 },
+    { text: pkg.appId, weight: 2 },
+    { text: exts, weight: 1 },
+  ]);
+  if (!res) return null;
+  return { pkg, score: res.score, indices: res.primaryIndices };
+}
 
 export function App() {
   const locale = useLocale();
   const dict = createMemo(() => getStoreDict(locale()));
 
   const [activeTab, setActiveTab] = createSignal<"packages" | "defaults">("packages");
+  const [filter, setFilter] = createSignal<StoreFilter>("all");
+  const [query, setQuery] = createSignal("");
   const [catalog, setCatalog] = createSignal<PackageSummary[]>([]);
   const [bindings, setBindings] = createSignal<BindingEntry[]>([]);
   const [currentSpaceHex, setCurrentSpaceHex] = createSignal<string>("");
   const [busy, setBusy] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
+  const [selectedPkgKey, setSelectedPkgKey] = createSignal<string | null>(null);
+
+  let searchInputEl: HTMLInputElement | undefined;
 
   function reportError(err: unknown) {
     const detail = err instanceof Error ? err.message : String(err);
@@ -34,6 +97,71 @@ export function App() {
   const sysPkgs = createMemo(() =>
     catalog().filter((p) => !String(p.sourcePath || "").startsWith("/space")),
   );
+  const updatePkgs = createMemo(() =>
+    catalog().filter((p) => p.installStatus === "UpdateAvailable"),
+  );
+  const featuredSpacePkgs = createMemo(() => {
+    const priority: Record<string, number> = {
+      UpdateAvailable: 0,
+      NotInstalled: 1,
+      Installed: 2,
+      BuiltIn: 3,
+    };
+    return [...spacePkgs()]
+      .sort(
+        (a, b) =>
+          (priority[a.installStatus] ?? 9) - (priority[b.installStatus] ?? 9),
+      )
+      .slice(0, 2);
+  });
+  const moreSpacePkgs = createMemo(() => {
+    const featuredIds = new Set(featuredSpacePkgs().map((p) => packageKey(p)));
+    return spacePkgs().filter((p) => !featuredIds.has(packageKey(p)));
+  });
+
+  const trimmedQuery = createMemo(() => query().trim());
+  const isSearching = createMemo(() => trimmedQuery().length > 0);
+
+  const searchResults = createMemo<RankedPackage[]>(() => {
+    const q = trimmedQuery();
+    if (!q) return [];
+    const out: RankedPackage[] = [];
+    for (const pkg of catalog()) {
+      const m = rankPackage(pkg, q);
+      if (m) out.push(m);
+    }
+    out.sort((a, b) => b.score - a.score);
+    return out;
+  });
+
+  const filteredPkgs = createMemo(() => {
+    const f = filter();
+    const list = catalog();
+    if (f === "updates") {
+      return list.filter((p) => p.installStatus === "UpdateAvailable");
+    }
+    if (f === "space") return spacePkgs();
+    if (f === "installed") {
+      return list.filter(
+        (p) =>
+          p.installStatus === "Installed" ||
+          p.installStatus === "UpdateAvailable",
+      );
+    }
+    if (f === "builtin") return sysPkgs();
+    return list;
+  });
+
+  const selectedPkg = createMemo(() => {
+    const key = selectedPkgKey();
+    if (!key) return null;
+    return catalog().find((p) => packageKey(p) === key) ?? null;
+  });
+
+  const storePkg = createMemo(
+    () => catalog().find((p) => p.appId === PKG_APP_STORE) ?? null,
+  );
+
   const desktopBinding = createMemo(() => {
     const all = bindings().filter(
       (b) => b.matchKind === "Contract" && b.key === CONTRACT_SURFACE_DESKTOP,
@@ -86,6 +214,19 @@ export function App() {
     }
   }
 
+  async function handleUpdateAll() {
+    const pending = updatePkgs();
+    if (pending.length === 0 || busy()) return;
+    await runAction(async () => {
+      for (const pkg of pending) {
+        await noosalt.pkg.update(
+          pkg.appId,
+          pkg.sourceSpaceHex ? { sourceSpaceHex: pkg.sourceSpaceHex } : undefined,
+        );
+      }
+    });
+  }
+
   onMount(() => {
     const offSpace = noosalt.onSpaceChange(() => {
       setCurrentSpaceHex(noosalt.env().spaceHex || "");
@@ -94,43 +235,227 @@ export function App() {
     const offPkg = noosalt.onPackagesChange(() => {
       refreshAll().catch(() => {});
     });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || selectedPkgKey()) return;
+      const target = e.target as HTMLElement | null;
+      const isInput =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable);
+      if (e.key === "/" && !isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        e.preventDefault();
+        setActiveTab("packages");
+        searchInputEl?.focus();
+      } else if (e.key === "Escape" && query()) {
+        setQuery("");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+
     onCleanup(() => {
+      window.removeEventListener("keydown", onKeyDown);
       offSpace();
       offPkg();
     });
+
     noosalt.ready().then(() => {
       setCurrentSpaceHex(noosalt.env().spaceHex || "");
       refreshAll().catch(() => {});
     });
   });
 
+  const makeCardActions = () => ({
+    busy: busy(),
+    dict: dict(),
+    currentSpaceHex: currentSpaceHex(),
+    activeDesktopPackageId: activeDesktopPackageId(),
+    activeDesktopSourceSpaceHex: activeDesktopSourceSpaceHex(),
+    hasExplicitDesktopBinding: hasExplicitSpaceDesktopBinding(),
+    onSelect: (pkg: PackageSummary) => setSelectedPkgKey(packageKey(pkg)),
+    onInstall: (id: string, sourceSpaceHex: string | null) => {
+      void runAction(() =>
+        noosalt.pkg.install(
+          id,
+          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+        ),
+      );
+    },
+    onUpdate: (id: string, sourceSpaceHex: string | null) => {
+      void runAction(() =>
+        noosalt.pkg.update(
+          id,
+          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+        ),
+      );
+    },
+    onUninstall: (id: string, sourceSpaceHex: string | null) => {
+      void runAction(() =>
+        noosalt.pkg.uninstall(
+          id,
+          sourceSpaceHex ? { sourceSpaceHex } : undefined,
+        ),
+      );
+    },
+    onSetDesktop: (
+      targetPackageId: string,
+      targetSourceSpaceHex: string | null,
+      targetUnitId: string | null,
+    ) => {
+      void runAction(() =>
+        noosalt.bindings.set({
+          scope: "Space",
+          matchKind: "Contract",
+          key: CONTRACT_SURFACE_DESKTOP,
+          targetPackageId,
+          targetSourceSpaceHex,
+          targetUnitId,
+        }),
+      );
+    },
+    onResetDesktop: () => {
+      void runAction(() =>
+        noosalt.bindings.clear(
+          "Space",
+          "Contract",
+          CONTRACT_SURFACE_DESKTOP,
+        ),
+      );
+    },
+  });
+
+  const renderShelfGrid = (items: RankedPackage[] | PackageSummary[], isRanked: boolean) => (
+    <div class="grid grid-cols-1 gap-x-5 gap-y-1 md:grid-cols-2">
+      <For each={items}>
+        {(entry) => {
+          const pkg = () =>
+            isRanked ? (entry as RankedPackage).pkg : (entry as PackageSummary);
+          const indices = () =>
+            isRanked ? (entry as RankedPackage).indices : undefined;
+          return (
+            <PackageCard
+              variant="row"
+              pkg={pkg()}
+              highlightIndices={indices()}
+              {...makeCardActions()}
+            />
+          );
+        }}
+      </For>
+    </div>
+  );
+
+  const filterChips = createMemo<Array<{ id: StoreFilter; label: string; count?: number }>>(
+    () => [
+      { id: "all", label: dict().filterAll },
+      {
+        id: "updates",
+        label: dict().filterUpdates,
+        count: updatePkgs().length,
+      },
+      { id: "space", label: dict().filterSpace },
+      { id: "installed", label: dict().filterInstalled },
+      { id: "builtin", label: dict().filterBuiltIn },
+    ],
+  );
+
   return (
-    <>
-      <div class="ns-bar">
-        <span class="bar-title" id="storeTitle">
-          {dict().title}
-        </span>
-        <SegmentedControl
-          value={activeTab()}
-          onChange={(next) => {
-            setActiveTab(next);
-            if (next === "defaults") {
-              void refreshAll();
-            }
-          }}
-          options={[
-            {
-              id: "tabPackagesBtn",
-              value: "packages",
-              label: dict().packagesTab,
-            },
-            {
-              id: "tabDefaultsBtn",
-              value: "defaults",
-              label: dict().defaultsTab,
-            },
-          ]}
-        />
+    <NsTabs
+      class="min-h-0 flex-1"
+      value={activeTab()}
+      onChange={(next) => {
+        const tab = next as "packages" | "defaults";
+        setActiveTab(tab);
+        if (tab === "defaults") {
+          void refreshAll();
+        }
+      }}
+    >
+      {/* Sticky Apple App Store / Google Play Header */}
+      <div class="ns-bar h-[56px] min-h-[56px] gap-3 bg-ns-surface/92 px-4 backdrop-blur-md sm:px-5">
+        <div class="flex shrink-0 items-center gap-2.5">
+          <AppIcon
+            appId={PKG_APP_STORE}
+            iconDataUrl={storePkg()?.iconDataUrl}
+            accent={storePkg()?.accent ?? "#7C3AED"}
+            size={28}
+            radius={8}
+            class="shrink-0"
+          />
+          <span
+            class="text-[15px] font-bold tracking-[-0.015em] text-ns-ink"
+            id="storeTitle"
+          >
+            {dict().title}
+          </span>
+        </div>
+
+        {/* Center Fuzzy Search Bar */}
+        <div class="flex min-w-0 flex-1 justify-center">
+          <div class="relative flex h-[34px] w-full max-w-[380px] items-center gap-2 rounded-full border border-ns-border bg-ns-surface-low px-3 transition duration-140 focus-within:border-ns-primary focus-within:bg-ns-surface focus-within:ring-2 focus-within:ring-ns-primary/15">
+            <SearchIcon size={14} class="shrink-0 text-ns-muted" />
+            <input
+              ref={searchInputEl}
+              id="storeSearchInput"
+              type="text"
+              value={query()}
+              placeholder={dict().searchPlaceholder}
+              aria-label={dict().searchPlaceholder}
+              autocomplete="off"
+              spellcheck={false}
+              onInput={(e) => {
+                setQuery(e.currentTarget.value);
+                if (activeTab() !== "packages") setActiveTab("packages");
+              }}
+              class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[13px] text-ns-ink outline-none placeholder:text-ns-muted"
+            />
+            <Show when={query().length > 0}>
+              <button
+                type="button"
+                id="storeSearchClearBtn"
+                title={dict().clearSearch}
+                aria-label={dict().clearSearch}
+                onClick={() => {
+                  setQuery("");
+                  searchInputEl?.focus();
+                }}
+                class="inline-flex h-5 w-5 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-ns-surface-container text-ns-muted transition-colors hover:bg-ns-surface-highest hover:text-ns-ink"
+              >
+                <XIcon size={12} strokeWidth={2.2} />
+              </button>
+            </Show>
+          </div>
+        </div>
+
+        <div class="flex shrink-0 items-center gap-1.5">
+          <NsTabsList class="gap-0.5 p-[3px]">
+            <NsTabsTrigger
+              id="tabPackagesBtn"
+              value="packages"
+              class="px-[11px] py-[3px] text-[12.5px]"
+            >
+              {dict().packagesTab}
+            </NsTabsTrigger>
+            <NsTabsTrigger
+              id="tabDefaultsBtn"
+              value="defaults"
+              class="px-[11px] py-[3px] text-[12.5px]"
+            >
+              {dict().defaultsTab}
+            </NsTabsTrigger>
+          </NsTabsList>
+
+          <NsIconButton
+            size="sm"
+            id="storeRefreshBtn"
+            title={dict().refresh}
+            aria-label={dict().refresh}
+            onClick={() => void refreshAll()}
+          >
+            <RefreshCwIcon size={14} strokeWidth={2} />
+          </NsIconButton>
+        </div>
       </div>
 
       <Show when={errorMsg()}>
@@ -141,165 +466,223 @@ export function App() {
         )}
       </Show>
 
-      <div
-        class={`scroll-body${activeTab() === "packages" ? "" : " hidden"}`}
+      <NsTabsContent
+        value="packages"
         id="packagesView"
+        class="min-h-0 flex-1 flex-col overflow-y-auto px-5 py-5 sm:px-7 [&:not([hidden])]:flex"
       >
-        <section class="section-group">
-          <div class="group-label">{dict().spacePackages}</div>
+        <div class="mx-auto flex w-full max-w-[1060px] flex-col gap-6">
           <Show
-            when={spacePkgs().length > 0}
+            when={!isSearching()}
             fallback={
-              <div class="ns-muted">{dict().noSpacePackages}</div>
+              <section class="flex flex-col gap-3">
+                <div class="flex items-center justify-between gap-3">
+                  <div class="text-[13px] font-semibold text-ns-muted">
+                    {dict().searchResults(searchResults().length, trimmedQuery())}
+                  </div>
+                  <NsButton
+                    variant="text"
+                    size="sm"
+                    onClick={() => setQuery("")}
+                  >
+                    {dict().clearSearch}
+                  </NsButton>
+                </div>
+                  <Show
+                  when={searchResults().length > 0}
+                  fallback={
+                    <EmptyState
+                      icon={<SearchIcon size={24} />}
+                      title={dict().noSearchResults}
+                      actions={
+                        <NsButton
+                          variant="tonal"
+                          size="sm"
+                          class="rounded-full px-4"
+                          onClick={() => {
+                            setQuery("");
+                            searchInputEl?.focus();
+                          }}
+                        >
+                          {dict().clearSearch}
+                        </NsButton>
+                      }
+                    />
+                  }
+                >
+                  {renderShelfGrid(searchResults(), true)}
+                </Show>
+              </section>
             }
           >
-            <div class="card-grid">
-              <For each={spacePkgs()}>
-                {(pkg) => (
-                  <PackageCard
-                    pkg={pkg}
-                    busy={busy()}
-                    dict={dict()}
-                    currentSpaceHex={currentSpaceHex()}
-                    activeDesktopPackageId={activeDesktopPackageId()}
-                    activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
-                    hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
-                    onInstall={(id, sourceSpaceHex) => {
-                      void runAction(() =>
-                        noosalt.pkg.install(
-                          id,
-                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                        ),
-                      );
-                    }}
-                    onUpdate={(id, sourceSpaceHex) => {
-                      void runAction(() =>
-                        noosalt.pkg.update(
-                          id,
-                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                        ),
-                      );
-                    }}
-                    onUninstall={(id, sourceSpaceHex) => {
-                      void runAction(() =>
-                        noosalt.pkg.uninstall(
-                          id,
-                          sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                        ),
-                      );
-                    }}
-                    onSetDesktop={(
-                      targetPackageId,
-                      targetSourceSpaceHex,
-                      targetUnitId,
-                    ) => {
-                      void runAction(() =>
-                        noosalt.bindings.set({
-                          scope: "Space",
-                          matchKind: "Contract",
-                          key: CONTRACT_SURFACE_DESKTOP,
-                          targetPackageId,
-                          targetSourceSpaceHex,
-                          targetUnitId,
-                        }),
-                      );
-                    }}
-                    onResetDesktop={() => {
-                      void runAction(() =>
-                        noosalt.bindings.clear(
-                          "Space",
-                          "Contract",
-                          CONTRACT_SURFACE_DESKTOP,
-                        ),
-                      );
-                    }}
-                  />
-                )}
-              </For>
+            {/* Google Play Filter Chips & Update All Bar */}
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <div class="flex flex-wrap items-center gap-1.5" role="group">
+                <For each={filterChips()}>
+                  {(chip) => {
+                    const active = () => filter() === chip.id;
+                    return (
+                      <button
+                        type="button"
+                        data-store-filter={chip.id}
+                        onClick={() => setFilter(chip.id)}
+                        class={cn(
+                          "inline-flex h-[30px] cursor-pointer items-center gap-1.5 rounded-full border px-3.5 font-[inherit] text-[12.5px] font-semibold transition-colors duration-120",
+                          active()
+                            ? "border-transparent bg-ns-secondary-container text-ns-on-secondary-container"
+                            : "border-ns-border bg-ns-surface text-ns-muted hover:bg-ns-surface-low hover:text-ns-ink",
+                        )}
+                      >
+                        <span>{chip.label}</span>
+                        <Show when={chip.count !== undefined && chip.count > 0}>
+                          <span class="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-ns-primary px-1 text-[10px] font-bold text-ns-on-primary">
+                            {chip.count}
+                          </span>
+                        </Show>
+                      </button>
+                    );
+                  }}
+                </For>
+              </div>
+
+              <Show when={updatePkgs().length > 0}>
+                <NsButton
+                  variant="tonal"
+                  size="sm"
+                  id="updateAllBtn"
+                  disabled={busy()}
+                  class="min-h-[30px] rounded-full px-3.5 text-[12px] font-semibold"
+                  onClick={() => void handleUpdateAll()}
+                >
+                  <DownloadIcon size={13} strokeWidth={2.2} />
+                  <span>
+                    {dict().updateAll} ({updatePkgs().length})
+                  </span>
+                </NsButton>
+              </Show>
             </div>
+
+            <Show
+              when={filter() === "all"}
+              fallback={
+                <section class="flex flex-col gap-3">
+                  <Show
+                    when={filteredPkgs().length > 0}
+                    fallback={
+                      <EmptyState
+                        icon={<PackageIcon size={24} />}
+                        title={dict().filterEmptyTitle}
+                        actions={
+                          <NsButton
+                            variant="tonal"
+                            size="sm"
+                            class="rounded-full px-4"
+                            onClick={() => setFilter("all")}
+                          >
+                            {dict().filterAll}
+                          </NsButton>
+                        }
+                      />
+                    }
+                  >
+                    {renderShelfGrid(filteredPkgs(), false)}
+                  </Show>
+                </section>
+              }
+            >
+              {/* Space Spotlight */}
+              <section class="flex flex-col gap-3">
+                <h2 class="m-0 text-[18px] font-bold tracking-[-0.02em] text-ns-ink">
+                  {dict().featuredTitle}
+                </h2>
+
+                <Show
+                  when={featuredSpacePkgs().length > 0}
+                  fallback={
+                    <div class="flex items-center gap-3 rounded-[16px] border border-dashed border-ns-outline-variant bg-ns-surface-low/60 px-4 py-4">
+                      <span class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] bg-ns-primary-container text-ns-primary">
+                        <PackageIcon size={18} />
+                      </span>
+                      <div class="flex min-w-0 flex-wrap items-center gap-1.5 text-[13px] font-medium text-ns-ink">
+                        <span>{dict().emptySpaceCtaTitle}</span>
+                        <code class="ns-mono rounded bg-ns-surface-container px-2 py-0.5 text-[12px] text-ns-muted">
+                          /space/apps
+                        </code>
+                      </div>
+                    </div>
+                  }
+                >
+                  <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+                    <For each={featuredSpacePkgs()}>
+                      {(pkg) => (
+                        <PackageCard
+                          variant="hero"
+                          pkg={pkg}
+                          {...makeCardActions()}
+                        />
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </section>
+
+              {/* More Space Apps when > 2 */}
+              <Show when={moreSpacePkgs().length > 0}>
+                <section class="flex flex-col gap-2.5">
+                  <h2 class="m-0 text-[16px] font-bold tracking-[-0.015em] text-ns-ink">
+                    {dict().moreSpaceApps}
+                  </h2>
+                  {renderShelfGrid(moreSpacePkgs(), false)}
+                </section>
+              </Show>
+
+              {/* System Apps Shelf */}
+              <section class="flex flex-col gap-2.5 border-t border-ns-border/80 pt-5">
+                <h2 class="m-0 text-[17px] font-bold tracking-[-0.015em] text-ns-ink">
+                  {dict().systemPackages}
+                </h2>
+                {renderShelfGrid(sysPkgs(), false)}
+              </section>
+            </Show>
           </Show>
-        </section>
+        </div>
+      </NsTabsContent>
 
-        <section class="section-group">
-          <div class="group-label">{dict().systemPackages}</div>
-          <div class="card-grid">
-            <For each={sysPkgs()}>
-              {(pkg) => (
-                <PackageCard
-                  pkg={pkg}
-                  busy={busy()}
-                  dict={dict()}
-                  currentSpaceHex={currentSpaceHex()}
-                  activeDesktopPackageId={activeDesktopPackageId()}
-                  activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
-                  hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
-                  onInstall={(id, sourceSpaceHex) => {
-                    void runAction(() =>
-                      noosalt.pkg.install(
-                        id,
-                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                      ),
-                    );
-                  }}
-                  onUpdate={(id, sourceSpaceHex) => {
-                    void runAction(() =>
-                      noosalt.pkg.update(
-                        id,
-                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                      ),
-                    );
-                  }}
-                  onUninstall={(id, sourceSpaceHex) => {
-                    void runAction(() =>
-                      noosalt.pkg.uninstall(
-                        id,
-                        sourceSpaceHex ? { sourceSpaceHex } : undefined,
-                      ),
-                    );
-                  }}
-                  onSetDesktop={(
-                    targetPackageId,
-                    targetSourceSpaceHex,
-                    targetUnitId,
-                  ) => {
-                    void runAction(() =>
-                      noosalt.bindings.set({
-                        scope: "Space",
-                        matchKind: "Contract",
-                        key: CONTRACT_SURFACE_DESKTOP,
-                        targetPackageId,
-                        targetSourceSpaceHex,
-                        targetUnitId,
-                      }),
-                    );
-                  }}
-                  onResetDesktop={() => {
-                    void runAction(() =>
-                      noosalt.bindings.clear(
-                        "Space",
-                        "Contract",
-                        CONTRACT_SURFACE_DESKTOP,
-                      ),
-                    );
-                  }}
-                />
-              )}
-            </For>
-          </div>
-        </section>
-      </div>
+      <NsTabsContent
+        value="defaults"
+        id="defaultsView"
+        class="min-h-0 flex-1 flex-col overflow-y-auto px-5 py-5 sm:px-7 [&:not([hidden])]:flex"
+      >
+        <DefaultsList
+          bindings={bindings()}
+          catalog={catalog()}
+          busy={busy()}
+          dict={dict()}
+          onClear={(scope, matchKind, key) => {
+            void runAction(() =>
+              noosalt.bindings.clear(scope, matchKind, key),
+            );
+          }}
+        />
+      </NsTabsContent>
 
-      <DefaultsList
-        bindings={bindings()}
+      <AppDetailModal
+        pkg={selectedPkg()}
         busy={busy()}
         dict={dict()}
-        visible={activeTab() === "defaults"}
-        onClear={(scope, matchKind, key) => {
-          void runAction(() =>
-            noosalt.bindings.clear(scope, matchKind, key),
-          );
-        }}
+        currentSpaceHex={currentSpaceHex()}
+        activeDesktopPackageId={activeDesktopPackageId()}
+        activeDesktopSourceSpaceHex={activeDesktopSourceSpaceHex()}
+        hasExplicitDesktopBinding={hasExplicitSpaceDesktopBinding()}
+        onClose={() => setSelectedPkgKey(null)}
+        onInstall={(id, src) => makeCardActions().onInstall(id, src)}
+        onUpdate={(id, src) => makeCardActions().onUpdate(id, src)}
+        onUninstall={(id, src) => makeCardActions().onUninstall(id, src)}
+        onSetDesktop={(id, src, unitId) =>
+          makeCardActions().onSetDesktop(id, src, unitId)
+        }
+        onResetDesktop={() => makeCardActions().onResetDesktop()}
       />
-    </>
+    </NsTabs>
   );
 }

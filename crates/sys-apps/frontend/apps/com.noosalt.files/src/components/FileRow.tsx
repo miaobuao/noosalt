@@ -1,6 +1,16 @@
 import { Show } from "solid-js";
 import type { VfsDirEntry } from "@noosalt/sdk";
-import { FileTypeIcon } from "@noosalt/ui";
+import {
+  EditIcon,
+  ExternalLinkIcon,
+  EyeIcon,
+  FileTypeIcon,
+  LockIcon,
+  NsIconButton,
+  TrashIcon,
+  UserIcon,
+  cn,
+} from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 
 export interface FileRowProps {
@@ -42,7 +52,14 @@ export function FileRow(props: FileRowProps) {
 
   return (
     <div
-      class={`entry-row${props.selected ? " selected" : ""}${props.isDropTarget ? " drop-target" : ""}`}
+      class={cn(
+        "entry-row group flex min-h-[44px] cursor-pointer items-center gap-2 rounded-ns-sm px-2.5 py-1.5 transition-colors duration-140",
+        props.isDropTarget
+          ? "bg-ns-primary-container/62 shadow-[inset_0_0_0_1.5px_var(--ns-primary)]"
+          : props.selected
+            ? "bg-ns-secondary-container/56"
+            : "hover:bg-ns-surface-low",
+      )}
       onContextMenu={(e) => props.onContextMenu(e, props.item, props.fullPath)}
       onMouseEnter={() => props.onHover(props.fullPath)}
       onMouseLeave={() => props.onHover(null)}
@@ -63,7 +80,7 @@ export function FileRow(props: FileRowProps) {
     >
       <button
         type="button"
-        class="entry-main"
+        class="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent p-0 text-left font-[inherit] text-[14px] font-medium text-inherit"
         onFocus={() => props.onSelect(props.fullPath)}
         onClick={() => {
           props.onSelect(props.fullPath);
@@ -83,41 +100,20 @@ export function FileRow(props: FileRowProps) {
       <Show when={policyLabel()}>
         {(label) => (
           <span
-            class={`policy-badge policy-${props.item.writePolicy}`}
+            class={cn(
+              "inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded-full border border-ns-border bg-ns-surface-low",
+              props.item.writePolicy === "managers_only"
+                ? "text-ns-primary"
+                : "text-ns-muted",
+            )}
             title={label()}
             aria-label={label()}
           >
             <Show
               when={props.item.writePolicy === "managers_only"}
-              fallback={
-                <svg
-                  width="12"
-                  height="12"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2" />
-                  <circle cx="12" cy="7" r="4" />
-                </svg>
-              }
+              fallback={<UserIcon size={12} strokeWidth={2} />}
             >
-              <svg
-                width="12"
-                height="12"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <rect x="3" y="11" width="18" height="11" rx="2" ry="2" />
-                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
-              </svg>
+              <LockIcon size={12} strokeWidth={2} />
             </Show>
           </span>
         )}
@@ -125,24 +121,24 @@ export function FileRow(props: FileRowProps) {
 
       <Show when={!isDir() && typeof props.item.size === "number"}>
         <span
-          class="entry-meta"
+          class="shrink-0 text-[12px] whitespace-nowrap text-ns-muted"
           title={props.dict.bytesExact(props.item.size)}
         >
           {props.dict.formatSize(props.item.size)}
         </span>
       </Show>
       <Show when={isDir()}>
-        <span class="entry-meta">
+        <span class="shrink-0 text-[12px] whitespace-nowrap text-ns-muted">
           {props.isAppPkg ? props.dict.appPackageLabel : props.dict.folderLabel}
         </span>
       </Show>
 
       <Show when={!isDir() || props.canWrite}>
-        <div class="entry-actions">
+        <div class="entry-actions pointer-events-none flex max-w-0 shrink-0 items-center gap-0.5 overflow-hidden opacity-0 transition-all duration-140 group-focus-within:pointer-events-auto group-focus-within:max-w-[140px] group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:max-w-[140px] group-hover:opacity-100">
           <Show when={!isDir()}>
-            <button
-              type="button"
-              class="ns-icon-btn"
+            <NsIconButton
+              size="sm"
+              class="!h-[30px] !w-[30px]"
               title={props.dict.quickLook}
               aria-label={props.dict.quickLook}
               onClick={(e) => {
@@ -150,23 +146,11 @@ export function FileRow(props: FileRowProps) {
                 props.onQuickLook(props.item, props.fullPath);
               }}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="ns-icon-btn"
+              <EyeIcon size={14} strokeWidth={2} />
+            </NsIconButton>
+            <NsIconButton
+              size="sm"
+              class="!h-[30px] !w-[30px]"
               data-open-with={props.item.name}
               title={props.dict.openWith}
               aria-label={props.dict.openWith}
@@ -175,26 +159,13 @@ export function FileRow(props: FileRowProps) {
                 props.onOpenFile(props.fullPath, true);
               }}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                <polyline points="15 3 21 3 21 9" />
-                <line x1="10" y1="14" x2="21" y2="3" />
-              </svg>
-            </button>
+              <ExternalLinkIcon size={14} strokeWidth={2} />
+            </NsIconButton>
           </Show>
           <Show when={props.canWrite}>
-            <button
-              type="button"
-              class="ns-icon-btn"
+            <NsIconButton
+              size="sm"
+              class="!h-[30px] !w-[30px]"
               title={props.dict.rename}
               aria-label={props.dict.rename}
               onClick={(e) => {
@@ -202,23 +173,12 @@ export function FileRow(props: FileRowProps) {
                 props.onRename(props.fullPath, props.item.name);
               }}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <path d="M12 20h9" />
-                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="ns-icon-btn danger"
+              <EditIcon size={14} strokeWidth={2} />
+            </NsIconButton>
+            <NsIconButton
+              size="sm"
+              variant="danger"
+              class="!h-[30px] !w-[30px]"
               title={props.dict.delete}
               aria-label={props.dict.delete}
               onClick={(e) => {
@@ -226,20 +186,8 @@ export function FileRow(props: FileRowProps) {
                 props.onDelete(props.fullPath, props.item.name, isDir());
               }}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polyline points="3 6 5 6 21 6" />
-                <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2" />
-              </svg>
-            </button>
+              <TrashIcon size={14} strokeWidth={2} />
+            </NsIconButton>
           </Show>
         </div>
       </Show>

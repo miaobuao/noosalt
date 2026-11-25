@@ -1,4 +1,5 @@
 import {
+  PKG_AGENT,
   PKG_APP_STORE,
   PKG_FILES,
   PKG_MARKDOWN,
@@ -12,12 +13,10 @@ import type { DesktopDict } from "./en";
 export const desktopZh: DesktopDict = {
   workspaceSection: "工作区",
   spaceAppsSection: "空间应用",
-  globalToolsSection: "通用工具",
   openSection: "打开中",
   availableSection: "空间可安装应用",
   defaultSpaceName: "空间",
   personalBadge: "个人",
-  globalBadge: "全局",
   roles: {
     Owner: "所有者",
     Manager: "管理员",
@@ -49,19 +48,15 @@ export const desktopZh: DesktopDict = {
   splitPrimary: "左栏",
   splitSecondary: "右栏",
   openBeside: "分屏并排",
-  recommendedTitle: (n: number) =>
-    n === 1 ? "空间推荐应用" : `${n} 个推荐应用`,
-  recommendedUpdateTitle: (n: number) =>
-    n === 1 ? "应用有新版本" : `${n} 个应用可更新`,
   recommendedAction: "查看",
-  dismiss: "忽略",
   appNames: {
     [PKG_FILES]: "文件",
     [PKG_MARKDOWN]: "Markdown",
     [PKG_TEXT_EDITOR]: "文本编辑器",
     [PKG_TERMINAL]: "终端",
     [PKG_MEMBERS]: "成员",
-    [PKG_APP_STORE]: "应用",
+    [PKG_APP_STORE]: "应用商店",
+    [PKG_AGENT]: "智能体",
   } as Record<string, string>,
   permOne: "1 个目录",
   permMany: (n: number) => `${n} 个目录`,

@@ -571,9 +571,13 @@ export function CodeEditor(props: CodeEditorProps) {
   return (
     <div
       id="editor"
-      class={`editor-stage${props.visible ? "" : " hidden"}`}
+      class={
+        props.visible
+          ? "relative flex min-h-0 flex-1 flex-col overflow-hidden bg-ns-surface"
+          : "hidden"
+      }
     >
-      <div ref={hostEl} class="cm-host" />
+      <div ref={hostEl} class="min-h-0 h-full w-full flex-1 overflow-hidden" />
     </div>
   );
 }

@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { createVirtualizer } from "@tanstack/solid-virtual";
 import {
   CAP_MEMBERS_MANAGE,
   noosalt,
@@ -8,6 +9,12 @@ import {
   type SpaceGrantInfo,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltMeta } from "@noosalt/sdk-solid";
+import {
+  EmptyState,
+  NsButton,
+  NsIconButton,
+  RefreshCwIcon,
+} from "@noosalt/ui";
 import {
   InviteCard,
   type ExpiryPreset,
@@ -65,8 +72,6 @@ export function App() {
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
   const [lastInviteShortId, setLastInviteShortId] = createSignal<string | null>(null);
   const [copiedUserHex, setCopiedUserHex] = createSignal<string | null>(null);
-  const [scrollTop, setScrollTop] = createSignal(0);
-  const [viewportHeight, setViewportHeight] = createSignal(600);
   const [listOffsetTop, setListOffsetTop] = createSignal(0);
 
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -115,41 +120,28 @@ export function App() {
     });
   });
 
-  const virtualWindow = createMemo(() => {
-    const items = filteredMembers();
-    const total = items.length;
-    if (total === 0) {
-      return {
-        topHeight: 0,
-        bottomHeight: 0,
-        slice: [] as MemberInfo[],
-      };
-    }
-    const relScrollTop = Math.max(0, scrollTop() - listOffsetTop());
-    const vpHeight = Math.max(MEMBER_ROW_STRIDE, viewportHeight());
-    const visibleCount = Math.ceil(vpHeight / MEMBER_ROW_STRIDE);
-    const rawStart = Math.floor(relScrollTop / MEMBER_ROW_STRIDE);
-    const startIdx = Math.max(0, Math.min(total, rawStart - VIRTUAL_OVERSCAN));
-    const endIdx = Math.min(total, rawStart + visibleCount + VIRTUAL_OVERSCAN);
-    return {
-      topHeight: startIdx * MEMBER_ROW_STRIDE,
-      bottomHeight: Math.max(0, (total - endIdx) * MEMBER_ROW_STRIDE),
-      slice: items.slice(startIdx, endIdx),
-    };
+  const memberVirtualizer = createVirtualizer({
+    get count() {
+      return filteredMembers().length;
+    },
+    getScrollElement: () => scrollBodyEl ?? null,
+    estimateSize: () => MEMBER_ROW_STRIDE,
+    overscan: VIRTUAL_OVERSCAN,
+    get scrollMargin() {
+      return listOffsetTop();
+    },
   });
 
-  function syncViewportMetrics() {
-    if (!scrollBodyEl) return;
-    setScrollTop(scrollBodyEl.scrollTop);
-    if (scrollBodyEl.clientHeight > 0) {
-      setViewportHeight(scrollBodyEl.clientHeight);
-    }
-    if (membersListEl) {
-      const bodyRect = scrollBodyEl.getBoundingClientRect();
-      const listRect = membersListEl.getBoundingClientRect();
-      setListOffsetTop(
-        Math.max(0, listRect.top - bodyRect.top + scrollBodyEl.scrollTop),
-      );
+  function syncListOffset() {
+    if (!scrollBodyEl || !membersListEl) return;
+    const bodyRect = scrollBodyEl.getBoundingClientRect();
+    const listRect = membersListEl.getBoundingClientRect();
+    const nextOffset = Math.max(
+      0,
+      Math.round(listRect.top - bodyRect.top + scrollBodyEl.scrollTop),
+    );
+    if (nextOffset !== listOffsetTop()) {
+      setListOffsetTop(nextOffset);
     }
   }
 
@@ -282,18 +274,18 @@ export function App() {
     grants().length;
     errorMsg();
     filteredMembers().length;
-    requestAnimationFrame(() => syncViewportMetrics());
+    requestAnimationFrame(() => syncListOffset());
   });
 
   onMount(() => {
-    syncViewportMetrics();
+    syncListOffset();
     let resizeObs: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined" && scrollBodyEl) {
-      resizeObs = new ResizeObserver(() => syncViewportMetrics());
+      resizeObs = new ResizeObserver(() => syncListOffset());
       resizeObs.observe(scrollBodyEl);
       if (membersListEl) resizeObs.observe(membersListEl);
     }
-    const onResize = () => syncViewportMetrics();
+    const onResize = () => syncListOffset();
     window.addEventListener("resize", onResize);
 
     const offSpace = noosalt.onSpaceChange(() => {
@@ -313,54 +305,47 @@ export function App() {
   return (
     <>
       <div class="ns-bar">
-        <span class="bar-title" id="membersTitle">
+        <span
+          class="text-[15px] font-bold whitespace-nowrap text-ns-ink"
+          id="membersTitle"
+        >
           {dict().title}
         </span>
         <span class="ns-pill" id="memberCountPill">
           {String(members().length)}
         </span>
-        <span class="bar-spacer" />
+        <span class="min-w-2 flex-1" />
         <input
           type="search"
-          class="ns-input search-input"
+          class="ns-input min-h-8 w-[190px] max-w-[44vw] px-3 py-1 text-[12.5px] max-[600px]:w-[140px]"
           id="searchInput"
           placeholder={dict().searchPlaceholder}
           value={searchQuery()}
           onInput={(e) => setSearchQuery(e.currentTarget.value)}
         />
-        <button
-          type="button"
-          class="ns-icon-btn"
+        <NsIconButton
           id="refreshBtn"
+          size="sm"
           title={dict().refresh}
           aria-label={dict().refresh}
           onClick={() => {
             refreshMembers().catch(() => {});
           }}
         >
-          <svg
-            width="16"
-            height="16"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <polyline points="23 4 23 10 17 10" />
-            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-          </svg>
-        </button>
+          <RefreshCwIcon size={16} strokeWidth={2} />
+        </NsIconButton>
       </div>
 
       <div
-        class="scroll-body"
+        class="flex min-h-0 flex-1 flex-col gap-[18px] overflow-y-auto px-5 py-[18px] max-[600px]:p-3.5"
         ref={scrollBodyEl}
-        onScroll={() => syncViewportMetrics()}
       >
         <div
-          class={`ns-banner warn status-box${errorMsg() ? "" : " hidden"}`}
+          class={
+            errorMsg()
+              ? "ns-banner warn rounded-ns-md border border-ns-border"
+              : "hidden"
+          }
           id="errorBanner"
         >
           {errorMsg() || ""}
@@ -397,21 +382,27 @@ export function App() {
         />
 
         <Show when={canManage()}>
-          <section class="section-group">
-            <div class="group-label" id="grantsTitle">
+          <section class="flex flex-col gap-2.5">
+            <div
+              class="text-[12px] font-bold tracking-[0.03em] text-ns-muted uppercase"
+              id="grantsTitle"
+            >
               {dict().grantsTitle}
             </div>
-            <div class="member-list" id="grantsList">
+            <div class="flex flex-col gap-2" id="grantsList">
               <Show
                 when={grants().length > 0}
-                fallback={<div class="ns-empty">{dict().noGrants}</div>}
+                fallback={<EmptyState title={dict().noGrants} />}
               >
                 <For each={grants()}>
                   {(g) => (
-                    <div class="member-row" data-grant-id={g.grantIdHex}>
-                      <div class="grant-meta">
-                        <div class="member-badges" style={{ "justify-content": "flex-start" }}>
-                          <span class="ns-mono" style={{ "font-size": "12.5px", "font-weight": "700" }}>
+                    <div
+                      class="flex items-center justify-between gap-3 rounded-ns-md border border-ns-border bg-ns-surface-low px-3.5 py-3 max-[600px]:flex-wrap"
+                      data-grant-id={g.grantIdHex}
+                    >
+                      <div class="flex min-w-0 flex-1 flex-col gap-1">
+                        <div class="inline-flex flex-wrap items-center justify-start gap-1.5">
+                          <span class="ns-mono text-[12.5px] font-bold">
                             #{String(g.grantIdHex).slice(0, 8)}
                           </span>
                           <span class="ns-pill">
@@ -421,7 +412,7 @@ export function App() {
                             {grantStatusLabel(g)}
                           </span>
                         </div>
-                        <div class="grant-subline">
+                        <div class="flex flex-wrap gap-2.5 text-[12px] text-ns-muted">
                           <span>
                             {g.audienceKind === "open"
                               ? dict().audienceOpen
@@ -444,16 +435,15 @@ export function App() {
                         </div>
                       </div>
                       <Show when={!g.revoked}>
-                        <button
-                          type="button"
-                          class="ns-btn ns-btn-text"
+                        <NsButton
+                          variant="text"
                           disabled={revokingId() === g.grantIdHex}
                           onClick={() => {
                             revokeGrant(g.grantIdHex).catch(() => {});
                           }}
                         >
                           {dict().revoke}
-                        </button>
+                        </NsButton>
                       </Show>
                     </div>
                   )}
@@ -463,49 +453,59 @@ export function App() {
           </section>
         </Show>
 
-        <section class="section-group">
-          <div class="group-label" id="listTitle">
+        <section class="flex flex-col gap-2.5">
+          <div
+            class="text-[12px] font-bold tracking-[0.03em] text-ns-muted uppercase"
+            id="listTitle"
+          >
             {dict().listTitle}
           </div>
-          <div
-            class="member-list member-list-virtual"
-            id="membersList"
-            ref={membersListEl}
-          >
+          <div class="flex flex-col gap-0" id="membersList" ref={membersListEl}>
             <Show
               when={filteredMembers().length > 0}
-              fallback={<div class="ns-empty">{dict().noMembers}</div>}
+              fallback={<EmptyState title={dict().noMembers} />}
             >
-              <Show when={virtualWindow().topHeight > 0}>
-                <div
-                  style={{ height: `${virtualWindow().topHeight}px` }}
-                  aria-hidden="true"
-                />
-              </Show>
-              <For each={virtualWindow().slice}>
-                {(m) => (
-                  <div class="member-row-slot">
-                    <MemberRow
-                      member={m}
-                      isSelf={
-                        !!selfHex() &&
-                        String(m.userHex || "").toLowerCase() === selfHex()
-                      }
-                      copied={copiedUserHex() === m.userHex}
-                      dict={dict()}
-                      onCopy={(id) => {
-                        copyPublicId(id).catch(() => {});
-                      }}
-                    />
-                  </div>
-                )}
-              </For>
-              <Show when={virtualWindow().bottomHeight > 0}>
-                <div
-                  style={{ height: `${virtualWindow().bottomHeight}px` }}
-                  aria-hidden="true"
-                />
-              </Show>
+              <div
+                class="relative w-full"
+                style={{ height: `${memberVirtualizer.getTotalSize()}px` }}
+              >
+                <For each={memberVirtualizer.getVirtualItems()}>
+                  {(virtualRow) => {
+                    const m = () => filteredMembers()[virtualRow.index];
+                    return (
+                      <Show when={m()}>
+                        {(member) => (
+                          <div
+                            class="box-border h-[72px] pb-2"
+                            data-index={virtualRow.index}
+                            style={{
+                              position: "absolute",
+                              top: "0",
+                              left: "0",
+                              width: "100%",
+                              height: `${virtualRow.size}px`,
+                              transform: `translateY(${virtualRow.start - memberVirtualizer.options.scrollMargin}px)`,
+                            }}
+                          >
+                            <MemberRow
+                              member={member()}
+                              isSelf={
+                                !!selfHex() &&
+                                String(member().userHex || "").toLowerCase() === selfHex()
+                              }
+                              copied={copiedUserHex() === member().userHex}
+                              dict={dict()}
+                              onCopy={(id) => {
+                                copyPublicId(id).catch(() => {});
+                              }}
+                            />
+                          </div>
+                        )}
+                      </Show>
+                    );
+                  }}
+                </For>
+              </div>
             </Show>
           </div>
         </section>

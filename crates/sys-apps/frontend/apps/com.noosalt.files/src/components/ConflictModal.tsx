@@ -1,4 +1,5 @@
-import { Show, createEffect, createSignal, onCleanup } from "solid-js";
+import { Show, createEffect, createSignal } from "solid-js";
+import { Dialog, NsButton, NsSwitch } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 import type {
   ConflictResolution,
@@ -16,106 +17,108 @@ export function ConflictModal(props: ConflictModalProps) {
   let replaceBtnRef: HTMLButtonElement | undefined;
 
   createEffect(() => {
-    if (!props.conflict) return;
-    setApplyAll(false);
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onResolve("cancel");
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    onCleanup(() => document.removeEventListener("keydown", onKey, true));
-    requestAnimationFrame(() => {
-      replaceBtnRef?.focus();
-    });
+    if (props.conflict) {
+      setApplyAll(false);
+    }
   });
 
   return (
-    <Show when={props.conflict}>
-      {(c) => (
-        <div
-          class="ns-modal-backdrop"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) props.onResolve("cancel");
-          }}
-        >
-          <div class="ns-modal" role="dialog" aria-modal="true">
-            <h3 class="ns-modal-title">
-              {props.dict.overwriteTitle(c().fileName)}
-            </h3>
-            <div class="ns-modal-body">
-              <div>{props.dict.overwriteBody}</div>
-              <Show when={c().relativePath !== c().fileName}>
-                <div class="conflict-path ns-mono">{c().relativePath}</div>
-              </Show>
-              <Show when={c().remainingCount > 1}>
-                <label class="conflict-apply-all">
-                  <input
-                    type="checkbox"
-                    checked={applyAll()}
-                    onChange={(e) => setApplyAll(e.currentTarget.checked)}
-                  />
-                  <span>{props.dict.applyToAllConflicts}</span>
-                </label>
-              </Show>
-            </div>
-            <Show
-              when={c().remainingCount > 1}
-              fallback={
-                <div class="ns-modal-actions">
-                  <button
-                    type="button"
-                    class="ns-btn ns-btn-text"
-                    onClick={() => props.onResolve("cancel")}
-                  >
-                    {props.dict.cancel}
-                  </button>
-                  <button
-                    ref={replaceBtnRef}
-                    type="button"
-                    class="ns-btn ns-btn-danger"
-                    onClick={() => props.onResolve("replace")}
-                  >
-                    {props.dict.replace}
-                  </button>
-                </div>
-              }
+    <Dialog.Root
+      open={props.conflict !== null}
+      onOpenChange={(open) => {
+        if (!open) props.onResolve("cancel");
+      }}
+    >
+      <Show when={props.conflict}>
+        {(c) => (
+          <Dialog.Portal>
+            <Dialog.Overlay class="fixed inset-0 z-999 bg-ns-scrim" />
+            <div
+              class="fixed inset-0 z-1000 flex items-center justify-center p-4"
+              onClick={(e) => {
+                if (e.target === e.currentTarget) props.onResolve("cancel");
+              }}
             >
-              <div class="conflict-footer">
-                <button
-                  type="button"
-                  class="ns-btn ns-btn-text"
-                  onClick={() => props.onResolve("cancel")}
+              <Dialog.Content
+                class="flex w-full max-w-[400px] flex-col gap-4 rounded-ns-xl bg-ns-surface-high p-6 text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
+                onOpenAutoFocus={(e) => {
+                  e.preventDefault();
+                  requestAnimationFrame(() => replaceBtnRef?.focus());
+                }}
+              >
+                <Dialog.Title class="m-0 text-[18px] font-semibold text-ns-ink">
+                  {props.dict.overwriteTitle(c().fileName)}
+                </Dialog.Title>
+                <Dialog.Description class="text-[12.5px] leading-normal text-ns-muted">
+                  <div>{props.dict.overwriteBody}</div>
+                  <Show when={c().relativePath !== c().fileName}>
+                    <div class="ns-mono mt-2 rounded-ns-xs bg-ns-surface-container px-2.5 py-1.5 text-[12px] break-all text-ns-ink">
+                      {c().relativePath}
+                    </div>
+                  </Show>
+                  <Show when={c().remainingCount > 1}>
+                    <div class="mt-3.5">
+                      <NsSwitch
+                        checked={applyAll()}
+                        onChange={setApplyAll}
+                        label={props.dict.applyToAllConflicts}
+                      />
+                    </div>
+                  </Show>
+                </Dialog.Description>
+                <Show
+                  when={c().remainingCount > 1}
+                  fallback={
+                    <div class="mt-1 flex justify-end gap-2">
+                      <NsButton
+                        variant="text"
+                        onClick={() => props.onResolve("cancel")}
+                      >
+                        {props.dict.cancel}
+                      </NsButton>
+                      <NsButton
+                        ref={replaceBtnRef}
+                        variant="danger"
+                        onClick={() => props.onResolve("replace")}
+                      >
+                        {props.dict.replace}
+                      </NsButton>
+                    </div>
+                  }
                 >
-                  {props.dict.cancelUpload}
-                </button>
-                <div class="conflict-footer-right">
-                  <button
-                    type="button"
-                    class="ns-btn ns-btn-outlined"
-                    onClick={() =>
-                      props.onResolve(applyAll() ? "skip_all" : "skip")
-                    }
-                  >
-                    {props.dict.skip}
-                  </button>
-                  <button
-                    ref={replaceBtnRef}
-                    type="button"
-                    class="ns-btn ns-btn-danger"
-                    onClick={() =>
-                      props.onResolve(applyAll() ? "replace_all" : "replace")
-                    }
-                  >
-                    {props.dict.replace}
-                  </button>
-                </div>
-              </div>
-            </Show>
-          </div>
-        </div>
-      )}
-    </Show>
+                  <div class="mt-1 flex items-center justify-between gap-2">
+                    <NsButton
+                      variant="text"
+                      onClick={() => props.onResolve("cancel")}
+                    >
+                      {props.dict.cancelUpload}
+                    </NsButton>
+                    <div class="flex items-center gap-2">
+                      <NsButton
+                        variant="outlined"
+                        onClick={() =>
+                          props.onResolve(applyAll() ? "skip_all" : "skip")
+                        }
+                      >
+                        {props.dict.skip}
+                      </NsButton>
+                      <NsButton
+                        ref={replaceBtnRef}
+                        variant="danger"
+                        onClick={() =>
+                          props.onResolve(applyAll() ? "replace_all" : "replace")
+                        }
+                      >
+                        {props.dict.replace}
+                      </NsButton>
+                    </div>
+                  </div>
+                </Show>
+              </Dialog.Content>
+            </div>
+          </Dialog.Portal>
+        )}
+      </Show>
+    </Dialog.Root>
   );
 }

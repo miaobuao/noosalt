@@ -1,5 +1,13 @@
-import { For, Show, createEffect, createMemo, onCleanup } from "solid-js";
+import { For, createMemo } from "solid-js";
 import type { VfsDirEntry } from "@noosalt/sdk";
+import {
+  NsDropdownMenu,
+  NsDropdownMenuContent,
+  NsDropdownMenuItem,
+  NsDropdownMenuSeparator,
+  NsDropdownMenuTrigger,
+  cn,
+} from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 
 export interface ContextMenuTarget {
@@ -33,32 +41,6 @@ interface MenuEntry {
 }
 
 export function ContextMenu(props: ContextMenuProps) {
-  let menuEl: HTMLDivElement | undefined;
-
-  createEffect(() => {
-    if (!props.target) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuEl && !menuEl.contains(e.target as Node)) {
-        props.onDismiss();
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onDismiss();
-      }
-    };
-    const onBlur = () => props.onDismiss();
-    document.addEventListener("pointerdown", onPointerDown, true);
-    document.addEventListener("keydown", onKey, true);
-    window.addEventListener("blur", onBlur);
-    onCleanup(() => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("blur", onBlur);
-    });
-  });
-
   const actions = createMemo<MenuEntry[]>(() => {
     const t = props.target;
     if (!t) return [];
@@ -122,46 +104,57 @@ export function ContextMenu(props: ContextMenuProps) {
     return list;
   });
 
-  const position = createMemo(() => {
-    const t = props.target;
-    if (!t) return { left: "0px", top: "0px" };
-    const estW = 186;
-    const estH = Math.max(48, actions().length * 34);
-    const maxW = typeof window !== "undefined" ? window.innerWidth : 800;
-    const maxH = typeof window !== "undefined" ? window.innerHeight : 600;
-    const left = Math.max(8, Math.min(t.x, maxW - estW - 8));
-    const top = Math.max(8, Math.min(t.y, maxH - estH - 8));
-    return { left: `${left}px`, top: `${top}px` };
-  });
+  const isOpen = () => props.target !== null && actions().length > 0;
 
   return (
-    <Show when={props.target && actions().length > 0}>
-      <div
-        ref={menuEl}
-        class="ctx-menu"
-        role="menu"
-        style={position()}
+    <NsDropdownMenu
+      open={isOpen()}
+      onOpenChange={(open) => {
+        if (!open) props.onDismiss();
+      }}
+      placement="bottom-start"
+      getAnchorRect={() => {
+        const t = props.target;
+        return t ? { x: t.x, y: t.y, width: 0, height: 0 } : undefined;
+      }}
+    >
+      <NsDropdownMenuTrigger
+        as="span"
+        aria-hidden="true"
+        tabIndex={-1}
+        class="pointer-events-none fixed h-0 w-0 opacity-0"
+        style={{
+          left: `${props.target?.x ?? 0}px`,
+          top: `${props.target?.y ?? 0}px`,
+        }}
+      />
+      <NsDropdownMenuContent
+        class="flex min-w-[176px] flex-col gap-0.5 rounded-ns-md border border-ns-border bg-ns-surface-high/94 p-1.5 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px]"
+        onCloseAutoFocus={(e) => e.preventDefault()}
       >
         <For each={actions()}>
           {(entry) =>
             entry.kind === "divider" ? (
-              <div class="ctx-divider" />
+              <NsDropdownMenuSeparator class="mx-1.5 my-1" />
             ) : (
-              <button
-                type="button"
-                role="menuitem"
-                class={`ctx-item${entry.danger ? " danger" : ""}`}
-                onClick={() => {
+              <NsDropdownMenuItem
+                class={cn(
+                  "rounded-ns-xs px-2.5 py-[7px] text-[13px] font-medium",
+                  entry.danger
+                    ? "text-ns-error data-[highlighted]:bg-ns-error-container data-[highlighted]:text-ns-on-error-container"
+                    : "text-ns-ink data-[highlighted]:bg-ns-secondary-container data-[highlighted]:text-ns-on-secondary-container",
+                )}
+                onSelect={() => {
                   props.onDismiss();
                   entry.onSelect?.();
                 }}
               >
                 {entry.label}
-              </button>
+              </NsDropdownMenuItem>
             )
           }
         </For>
-      </div>
-    </Show>
+      </NsDropdownMenuContent>
+    </NsDropdownMenu>
   );
 }

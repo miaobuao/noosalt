@@ -10,10 +10,27 @@ import {
   type AppEnv,
   type PackageSummary,
 } from "@noosalt/sdk";
-import { AppIcon } from "@noosalt/ui";
+import {
+  AppIcon,
+  Columns2Icon,
+  FileIcon,
+  NsButton,
+  NsIconButton,
+  NsPopover,
+  NsPopoverContent,
+  NsPopoverTrigger,
+  PanelLeftCloseIcon,
+  PanelLeftOpenIcon,
+  PlusIcon,
+  SearchIcon,
+  ShieldIcon,
+  ShieldPlusIcon,
+  SquareIcon,
+  XIcon,
+  cn,
+} from "@noosalt/ui";
 import type { DesktopDict } from "../locales";
 import type { LayoutMode, WorkspacePaneModel } from "../workspaceModel";
-import { ChannelGlyph, DocumentGlyph } from "./ChannelGlyph";
 import {
   countMountedDirs,
   displayAppName,
@@ -29,7 +46,6 @@ export interface SpaceSidebarProps {
   env: AppEnv;
   installed: PackageSummary[];
   recommendedApps: PackageSummary[];
-  recommendDismissed: boolean;
   unpinnedSet: Set<string>;
   panes: WorkspacePaneModel[];
   activePid: number | null;
@@ -49,55 +65,57 @@ export interface SpaceSidebarProps {
   onOpenBeside: (pid: number) => void;
   onClosePane: (pid: number) => void;
   onOpenQuickSwitcher: () => void;
-  onOpenAppStore: () => void;
-  onDismissRecommend: () => void;
   onSetLayout: (mode: LayoutMode) => void;
   onTogglePerm: () => void;
   onClosePerm: () => void;
   onGrantDir: () => void;
 }
 
+const sidebarSectionHeadClass =
+  "flex items-center justify-between gap-2 px-2 pb-1 text-[10.5px] font-bold tracking-[0.06em] text-ns-muted uppercase";
+const sidebarRowActionClass =
+  "inline-flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border-0 bg-transparent text-ns-muted opacity-0 transition duration-120 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-ns-surface-high hover:text-ns-ink";
+
+function navRowClass(active: boolean, splitVisible: boolean): string {
+  return cn(
+    "ws-nav-row group relative flex items-center gap-0.5 rounded-[10px] px-1 transition-colors duration-120",
+    active
+      ? "active bg-ns-secondary-container text-ns-on-secondary-container"
+      : splitVisible
+        ? "split-visible bg-ns-primary-container/35 text-ns-ink"
+        : "text-ns-ink hover:bg-ns-surface-high/70",
+  );
+}
+
+function miniItemClass(active: boolean): string {
+  return cn(
+    "relative inline-flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-[11px] border-0 transition-colors duration-120",
+    active
+      ? "active bg-ns-secondary-container text-ns-on-secondary-container"
+      : "bg-transparent text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink",
+  );
+}
+
 export function SpaceSidebar(props: SpaceSidebarProps) {
-  let permAnchorEl: HTMLDivElement | undefined;
-
   createEffect(() => {
-    if (!props.permOpen && !props.mobileOpen) return;
-
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (
-        props.permOpen &&
-        permAnchorEl &&
-        (!target || !permAnchorEl.contains(target))
-      ) {
-        props.onClosePerm();
-      }
-    };
+    if (!props.mobileOpen) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return;
-      if (props.permOpen) {
-        props.onClosePerm();
-        return;
-      }
-      if (props.mobileOpen) {
+      if (e.key === "Escape") {
         props.onCloseMobile();
       }
     };
 
-    document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
     onCleanup(() => {
-      document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     });
   });
 
   const groups = createMemo(() => {
-    const currentSpaceHex = props.env.spaceHex || "";
-    const { workspaceBuiltins, spaceApps, globalTools } = splitWorkspacePackages(
+    const { workspaceBuiltins, spaceApps } = splitWorkspacePackages(
       props.installed,
-      currentSpaceHex,
+      props.dict,
     );
     const runningAppIds = new Set(props.panes.map((p) => p.appId));
 
@@ -107,14 +125,10 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
     const visibleSpaceApps = spaceApps.filter(
       (a) => !props.unpinnedSet.has(a.appId) || runningAppIds.has(a.appId),
     );
-    const visibleGlobalTools = globalTools.filter(
-      (a) => !props.unpinnedSet.has(a.appId) || runningAppIds.has(a.appId),
-    );
 
     return {
       workspaceBuiltins: visibleBuiltins,
       spaceApps: visibleSpaceApps,
-      globalTools: visibleGlobalTools,
     };
   });
 
@@ -144,19 +158,6 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
 
   const isMiniRail = () => !props.isNarrow && props.collapsed;
 
-  const updateOnlyRecommend = createMemo(
-    () =>
-      props.recommendedApps.length > 0 &&
-      props.recommendedApps.every((a) => a.installStatus === "UpdateAvailable"),
-  );
-
-  const recommendedPreviewNames = createMemo(() =>
-    props.recommendedApps
-      .slice(0, 2)
-      .map((a) => a.name || a.appId)
-      .join(" · "),
-  );
-
   function isAppActive(app: PackageSummary): boolean {
     const active = props.activePane;
     if (!active) return false;
@@ -181,10 +182,7 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
     return null;
   }
 
-  function renderChannelRow(
-    app: PackageSummary,
-    opts: { isCore: boolean; showGlobalBadge?: boolean },
-  ) {
+  function renderChannelRow(app: PackageSummary) {
     const label = () => displayAppName(app, props.dict);
     const active = () => isAppActive(app);
     const splitTag = () => splitTagForApp(app);
@@ -193,45 +191,45 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
       isStore ? props.recommendedApps.length : 0;
 
     return (
-      <div
-        class={`ws-nav-row${active() ? " active" : ""}${
-          splitTag() && !active() ? " split-visible" : ""
-        }`}
-      >
+      <div class={navRowClass(active(), Boolean(splitTag() && !active()))}>
         <button
           type="button"
-          class="ws-nav-main"
+          class="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent px-1.5 py-1.5 text-left font-[inherit] text-[13px] text-inherit outline-none"
           data-app-launch={app.appId}
           data-app-source-space={app.sourceSpaceHex || undefined}
           title={label()}
           aria-current={active() ? "page" : undefined}
           onClick={() => props.onLaunchApp(app)}
         >
-          <span class="ws-nav-icon">
-            <Show
-              when={opts.isCore}
-              fallback={
-                <AppIcon
-                  appId={app.appId}
-                  iconDataUrl={app.iconDataUrl}
-                  accent={app.accent}
-                  size={20}
-                  radius={6}
-                />
-              }
-            >
-              <ChannelGlyph appId={app.appId} size={17} />
-            </Show>
+          <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center">
+            <AppIcon
+              appId={app.appId}
+              iconDataUrl={app.iconDataUrl}
+              accent={app.accent}
+              size={20}
+              radius={6}
+            />
           </span>
-          <span class="ws-nav-label ns-truncate">{label()}</span>
-          <Show when={opts.showGlobalBadge}>
-            <span class="ws-nav-micro-tag">{props.dict.globalBadge}</span>
-          </Show>
+          <span
+            class={cn(
+              "ns-truncate min-w-0 flex-1",
+              active() ? "font-semibold" : "font-medium",
+            )}
+          >
+            {label()}
+          </span>
           <Show when={splitTag()}>
-            {(tag) => <span class="ws-split-tag">{tag()}</span>}
+            {(tag) => (
+              <span class="shrink-0 rounded bg-ns-primary-container px-1.5 py-0.5 text-[10px] font-bold text-ns-on-primary-container">
+                {tag()}
+              </span>
+            )}
           </Show>
           <Show when={storeBadgeCount() > 0 && !splitTag()}>
-            <span class="ws-nav-badge" aria-label={String(storeBadgeCount())}>
+            <span
+              class="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-ns-pill bg-ns-primary px-1.5 text-[10.5px] font-bold text-ns-on-primary"
+              aria-label={String(storeBadgeCount())}
+            >
               {storeBadgeCount()}
             </span>
           </Show>
@@ -240,7 +238,7 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
         <Show when={app.launchMode === "multi_instance"}>
           <button
             type="button"
-            class="ws-nav-row-action"
+            class={sidebarRowActionClass}
             data-app-new-window={app.appId}
             title={props.dict.newSession}
             aria-label={`${props.dict.newSession}: ${label()}`}
@@ -249,90 +247,137 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
               props.onSpawnNew(app);
             }}
           >
-            <svg
-              width="13"
-              height="13"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2.2"
-              stroke-linecap="round"
-            >
-              <line x1="12" y1="5" x2="12" y2="19" />
-              <line x1="5" y1="12" x2="19" y2="12" />
-            </svg>
+            <PlusIcon size={13} strokeWidth={2.2} />
           </button>
         </Show>
       </div>
     );
   }
 
-  function renderPermPopover() {
+  function renderPermControl(isMini: boolean) {
     return (
-      <Show when={props.permOpen && props.activePane}>
+      <Show when={props.activePane}>
         {(pane) => (
-          <div
-            class="ws-popover"
-            id="permPopover"
-            role="dialog"
-            aria-label={props.dict.folderAccess}
-          >
-            <div class="ws-pop-header">
-              <span class="ws-pop-title">
-                {props.dict.folderAccess} ·{" "}
-                {displayAppName(pane().launch(), props.dict)}
-              </span>
-              <span class="ws-pop-count">{activeMountCount()}</span>
-            </div>
-            <Show
-              when={activeMounts().length > 0}
-              fallback={
-                <div class="ws-pop-empty">{props.dict.noMounts}</div>
+          <NsPopover
+            open={props.permOpen}
+            onOpenChange={(open) => {
+              if (open !== props.permOpen) {
+                if (open) props.onTogglePerm();
+                else props.onClosePerm();
               }
+            }}
+            placement={isMini ? "right-end" : "top-start"}
+            gutter={8}
+          >
+            <NsPopoverTrigger
+              type="button"
+              id="activePermPill"
+              class={
+                isMini
+                  ? cn(
+                      "relative inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-[9px] border-0 transition-colors duration-140",
+                      props.permOpen
+                        ? "active bg-ns-secondary-container text-ns-on-secondary-container"
+                        : "bg-transparent text-ns-muted hover:bg-ns-surface-high hover:text-ns-ink",
+                    )
+                  : cn(
+                      "inline-flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-ns-pill border px-2.5 py-1.5 font-[inherit] text-[12px] font-semibold transition-colors duration-140",
+                      props.permOpen
+                        ? "active border-ns-primary/35 bg-ns-primary-container text-ns-on-primary-container"
+                        : "border-ns-border bg-ns-surface text-ns-ink hover:bg-ns-surface-high",
+                    )
+              }
+              title={
+                formatMountsTooltip(activeMounts()) || props.dict.folderAccess
+              }
+              aria-label={props.dict.folderAccess}
+              aria-expanded={props.permOpen}
             >
-              <div class="ws-pop-list">
-                <For each={activeMounts()}>
-                  {(m) => (
-                    <div class="ws-pop-mount">
-                      <span class="ns-mono ns-truncate">{m.mountPoint}</span>
-                      <span
-                        class={`ws-pop-mode${m.writable ? " rw" : ""}`}
-                      >
-                        {m.writable ? "RW" : "RO"}
-                      </span>
-                    </div>
-                  )}
-                </For>
-              </div>
-            </Show>
-            <div class="ws-pop-footer">
-              <button
-                type="button"
-                class="ns-btn ns-btn-tonal ws-pop-grant-btn"
-                id="grantDirBtn"
-                onClick={() => {
-                  props.onClosePerm();
-                  props.onGrantDir();
-                }}
+              <Show
+                when={isMini}
+                fallback={
+                  <>
+                    <ShieldIcon size={14} strokeWidth={2} class="shrink-0" />
+                    <span class="ns-truncate">
+                      {activeMountCount() > 0
+                        ? activeMountCount() === 1
+                          ? props.dict.permOne
+                          : props.dict.permMany(activeMountCount())
+                        : props.dict.folderAccess}
+                    </span>
+                  </>
+                }
               >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
+                <ShieldIcon size={16} strokeWidth={1.9} />
+                <Show when={activeMountCount() > 0}>
+                  <span
+                    class="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-ns-primary"
+                    aria-hidden="true"
+                  />
+                </Show>
+              </Show>
+            </NsPopoverTrigger>
+
+            <NsPopoverContent
+              id="permPopover"
+              aria-label={props.dict.folderAccess}
+              class="ws-pop-in z-100 w-[264px] overflow-hidden p-0"
+            >
+              <div class="flex items-center justify-between gap-2 border-b border-ns-border px-3.5 py-2.5">
+                <span class="ns-truncate text-[12.5px] font-bold text-ns-ink">
+                  {props.dict.folderAccess} ·{" "}
+                  {displayAppName(pane().launch(), props.dict)}
+                </span>
+                <span class="inline-flex h-5 min-w-5 items-center justify-center rounded-ns-pill bg-ns-surface-container px-1.5 text-[11px] font-bold text-ns-muted">
+                  {activeMountCount()}
+                </span>
+              </div>
+              <Show
+                when={activeMounts().length > 0}
+                fallback={
+                  <div class="px-3.5 py-3 text-[12.5px] text-ns-muted">
+                    {props.dict.noMounts}
+                  </div>
+                }
+              >
+                <div class="flex max-h-[180px] flex-col gap-1 overflow-y-auto px-2.5 py-2">
+                  <For each={activeMounts()}>
+                    {(m) => (
+                      <div class="flex items-center justify-between gap-2 rounded-lg bg-ns-surface-low px-2.5 py-1.5 text-[12px]">
+                        <span class="ns-mono ns-truncate text-ns-ink">
+                          {m.mountPoint}
+                        </span>
+                        <span
+                          class={cn(
+                            "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-bold",
+                            m.writable
+                              ? "rw bg-ns-primary-container text-ns-on-primary-container"
+                              : "bg-ns-surface-container text-ns-muted",
+                          )}
+                        >
+                          {m.writable ? "RW" : "RO"}
+                        </span>
+                      </div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <div class="border-t border-ns-border p-2.5">
+                <NsButton
+                  variant="tonal"
+                  id="grantDirBtn"
+                  class="min-h-[34px] w-full text-[12.5px]"
+                  onClick={() => {
+                    props.onClosePerm();
+                    props.onGrantDir();
+                  }}
                 >
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                  <line x1="12" y1="9" x2="12" y2="15" />
-                  <line x1="9" y1="12" x2="15" y2="12" />
-                </svg>
-                <span>{props.dict.grantDir}</span>
-              </button>
-            </div>
-          </div>
+                  <ShieldPlusIcon size={14} strokeWidth={2} />
+                  <span>{props.dict.grantDir}</span>
+                </NsButton>
+              </div>
+            </NsPopoverContent>
+          </NsPopover>
         )}
       </Show>
     );
@@ -342,79 +387,86 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
     <>
       <Show when={props.isNarrow && props.mobileOpen}>
         <div
-          class="ws-drawer-scrim"
+          class="fixed inset-0 z-40 bg-ns-scrim backdrop-blur-[1px]"
           onClick={() => props.onCloseMobile()}
         />
       </Show>
 
       <aside
-        class={`ws-sidebar${isMiniRail() ? " mini" : ""}${
-          props.isNarrow ? " mobile-drawer" : ""
-        }${props.isNarrow && props.mobileOpen ? " open" : ""}`}
+        class={cn(
+          "ws-sidebar relative z-20 flex min-h-0 flex-col border-r border-ns-border bg-ns-surface-low shadow-[inset_-1px_0_0_color-mix(in_srgb,var(--ns-border)_40%,transparent)]",
+          props.isNarrow
+            ? cn(
+                "mobile-drawer fixed inset-y-0 left-0 z-50 w-[min(296px,84vw)] overflow-hidden rounded-r-[20px] shadow-[0_18px_48px_rgba(0,0,0,0.3)] transition-transform duration-220 ease-[var(--ns-ease-emphasized)]",
+                props.mobileOpen ? "open translate-x-0" : "-translate-x-[104%]",
+              )
+            : cn(
+                "shrink-0 transition-[width] duration-240 ease-[var(--ns-ease-emphasized)]",
+                isMiniRail() ? "mini w-[52px]" : "w-[248px]",
+              ),
+        )}
         id="spaceSidebar"
         aria-label={props.env.spaceName || props.dict.defaultSpaceName}
       >
         <Show
           when={!isMiniRail()}
           fallback={
-            <div class="ws-mini-shell">
-              <div class="ws-mini-header">
-                <button
-                  type="button"
-                  class="ws-icon-btn"
+            <div class="flex min-h-0 flex-1 flex-col items-center justify-between py-2.5">
+              <div class="flex h-[32px] w-full items-center justify-center px-1.5">
+                <NsIconButton
+                  size="sm"
                   id="sidebarToggleBtn"
                   title={props.dict.expandSidebar}
                   aria-label={props.dict.expandSidebar}
                   onClick={() => props.onToggleCollapse()}
                 >
-                  <svg
-                    width="17"
-                    height="17"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.9"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <rect x="3" y="4" width="18" height="16" rx="3" />
-                    <line x1="9" y1="4" x2="9" y2="20" />
-                    <polyline points="13 9.5 15.5 12 13 14.5" />
-                  </svg>
-                </button>
+                  <PanelLeftOpenIcon size={17} strokeWidth={1.9} />
+                </NsIconButton>
               </div>
 
-              <div class="ws-mini-list">
+              <div class="flex min-h-0 flex-1 flex-col items-center gap-1.5 overflow-y-auto px-1.5 py-2 [scrollbar-width:none]">
                 <For each={groups().workspaceBuiltins}>
                   {(app) => (
                     <button
                       type="button"
-                      class={`ws-mini-item${isAppActive(app) ? " active" : ""}`}
+                      class={miniItemClass(isAppActive(app))}
                       data-app-launch={app.appId}
                       title={displayAppName(app, props.dict)}
                       aria-label={displayAppName(app, props.dict)}
                       onClick={() => props.onLaunchApp(app)}
                     >
-                      <ChannelGlyph appId={app.appId} size={18} />
+                      <AppIcon
+                        appId={app.appId}
+                        iconDataUrl={app.iconDataUrl}
+                        accent={app.accent}
+                        size={22}
+                        radius={6}
+                      />
                       <Show
                         when={
                           app.appId === PKG_APP_STORE &&
                           props.recommendedApps.length > 0
                         }
                       >
-                        <span class="ws-mini-dot" aria-hidden="true" />
+                        <span
+                          class="absolute top-1.5 right-1.5 h-1.5 w-1.5 rounded-full bg-ns-primary"
+                          aria-hidden="true"
+                        />
                       </Show>
                     </button>
                   )}
                 </For>
 
                 <Show when={groups().spaceApps.length > 0}>
-                  <span class="ws-mini-sep" aria-hidden="true" />
+                  <span
+                    class="my-1 h-px w-5 shrink-0 bg-ns-border"
+                    aria-hidden="true"
+                  />
                   <For each={groups().spaceApps}>
                     {(app) => (
                       <button
                         type="button"
-                        class={`ws-mini-item${isAppActive(app) ? " active" : ""}`}
+                        class={miniItemClass(isAppActive(app))}
                         data-app-launch={app.appId}
                         title={displayAppName(app, props.dict)}
                         aria-label={displayAppName(app, props.dict)}
@@ -433,54 +485,58 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                 </Show>
 
                 <Show when={openDocumentPanes().length > 0}>
-                  <span class="ws-mini-sep" aria-hidden="true" />
+                  <span
+                    class="my-1 h-px w-5 shrink-0 bg-ns-border"
+                    aria-hidden="true"
+                  />
                   <For each={openDocumentPanes()}>
                     {(pane) => (
                       <button
                         type="button"
-                        class={`ws-mini-item${
-                          props.activePid === pane.pid ? " active" : ""
-                        }`}
+                        class={miniItemClass(props.activePid === pane.pid)}
                         data-pane-focus={pane.pid}
                         title={formatShortPaneLabel(pane, props.dict)}
                         aria-label={formatShortPaneLabel(pane, props.dict)}
                         onClick={() => props.onFocusPane(pane.pid)}
                       >
-                        <DocumentGlyph size={17} />
+                        <Show
+                          when={pane.target() !== null}
+                          fallback={
+                            <AppIcon
+                              appId={pane.appId}
+                              iconDataUrl={pane.launch().iconDataUrl}
+                              accent={pane.launch().accent}
+                              size={20}
+                              radius={6}
+                            />
+                          }
+                        >
+                          <FileIcon size={17} strokeWidth={1.9} aria-hidden="true" />
+                        </Show>
                       </button>
                     )}
                   </For>
                 </Show>
               </div>
 
-              <div class="ws-mini-footer" ref={permAnchorEl}>
-                <button
-                  type="button"
-                  class="ws-icon-btn"
+              <div class="flex flex-col items-center gap-1.5 border-t border-ns-border px-1.5 pt-2">
+                <NsIconButton
+                  size="sm"
                   id="appDrawerBtn"
                   title={`${props.dict.quickSwitchTitle} (⌘K)`}
                   aria-label={props.dict.quickSwitchTitle}
                   onClick={() => props.onOpenQuickSwitcher()}
                 >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <line x1="20" y1="20" x2="16.2" y2="16.2" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  class={`ws-icon-btn${
-                    props.layoutMode === "split" ? " active" : ""
-                  }`}
+                  <SearchIcon size={16} strokeWidth={2} />
+                </NsIconButton>
+                <NsIconButton
+                  size="sm"
                   id="layoutSplitBtn"
+                  class={
+                    props.layoutMode === "split"
+                      ? "active bg-ns-secondary-container text-ns-on-secondary-container"
+                      : undefined
+                  }
                   disabled={!canSplit() && props.layoutMode !== "split"}
                   title={
                     canSplit()
@@ -496,82 +552,42 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                     )
                   }
                 >
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="1.9"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-                    <line x1="12" y1="4.5" x2="12" y2="19.5" />
-                  </svg>
-                </button>
-                <Show when={props.activePane}>
-                  <button
-                    type="button"
-                    class={`ws-icon-btn${props.permOpen ? " active" : ""}`}
-                    id="activePermPill"
-                    title={
-                      formatMountsTooltip(activeMounts()) ||
-                      props.dict.folderAccess
-                    }
-                    aria-label={props.dict.folderAccess}
-                    aria-expanded={props.permOpen}
-                    onClick={() => props.onTogglePerm()}
-                  >
-                    <svg
-                      width="16"
-                      height="16"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="1.9"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    >
-                      <path d="M12 21.5s7.5-3.8 7.5-9.5V5.5L12 2.8 4.5 5.5V12c0 5.7 7.5 9.5 7.5 9.5z" />
-                    </svg>
-                    <Show when={activeMountCount() > 0}>
-                      <span class="ws-mini-dot" aria-hidden="true" />
-                    </Show>
-                  </button>
-                </Show>
-                {renderPermPopover()}
+                  <Columns2Icon size={16} strokeWidth={1.9} />
+                </NsIconButton>
+                {renderPermControl(true)}
               </div>
             </div>
           }
         >
           {/* Full Discord / Slack Space Channel Sidebar */}
-          <div class="ws-sidebar-header">
-            <div class="ws-space-identity">
-              <div class="ws-space-title-row">
-                <span class="ws-space-name ns-truncate" id="spaceHeaderTitle">
+          <div class="flex h-[52px] shrink-0 items-center justify-between gap-2 px-3">
+            <div class="flex min-w-0 flex-1 flex-col">
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span
+                  class="ns-truncate text-[14.5px] font-bold tracking-[-0.015em] text-ns-ink"
+                  id="spaceHeaderTitle"
+                >
                   {props.env.spaceName || props.dict.defaultSpaceName}
                 </span>
                 <Show
                   when={props.env.isPersonalSpace}
                   fallback={
                     <Show when={props.env.spaceRole}>
-                      <span class="ws-role-chip">
+                      <span class="shrink-0 rounded-ns-pill bg-ns-surface-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-muted">
                         {formatRoleLabel(props.env.spaceRole, props.dict)}
                       </span>
                     </Show>
                   }
                 >
-                  <span class="ws-role-chip personal">
+                  <span class="shrink-0 rounded-ns-pill bg-ns-primary-container px-2 py-0.5 text-[10.5px] font-semibold text-ns-on-primary-container">
                     {props.dict.personalBadge}
                   </span>
                 </Show>
               </div>
             </div>
 
-            <button
-              type="button"
-              class="ws-icon-btn"
+            <NsIconButton
+              size="sm"
               id="sidebarToggleBtn"
               title={
                 props.isNarrow
@@ -591,179 +607,73 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
             >
               <Show
                 when={!props.isNarrow}
-                fallback={
-                  <svg
-                    width="16"
-                    height="16"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                  >
-                    <line x1="18" y1="6" x2="6" y2="18" />
-                    <line x1="6" y1="6" x2="18" y2="18" />
-                  </svg>
-                }
+                fallback={<XIcon size={16} strokeWidth={2} />}
               >
-                <svg
-                  width="17"
-                  height="17"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.9"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <rect x="3" y="4" width="18" height="16" rx="3" />
-                  <line x1="9" y1="4" x2="9" y2="20" />
-                  <polyline points="15 9.5 12.5 12 15 14.5" />
-                </svg>
+                <PanelLeftCloseIcon size={17} strokeWidth={1.9} />
               </Show>
-            </button>
+            </NsIconButton>
           </div>
 
-          <div class="ws-quick-jump-wrap">
+          <div class="px-2.5 pb-2">
             <button
               type="button"
-              class="ws-jump-btn"
+              class="flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-[10px] border border-ns-border bg-ns-surface px-2.5 font-[inherit] text-[12.5px] font-medium text-ns-muted transition-colors duration-140 hover:border-ns-outline-variant hover:text-ns-ink"
               id="appDrawerBtn"
               title={`${props.dict.quickSwitchTitle} (⌘K)`}
               onClick={() => props.onOpenQuickSwitcher()}
             >
-              <svg
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.1"
-                stroke-linecap="round"
-              >
-                <circle cx="11" cy="11" r="7" />
-                <line x1="20" y1="20" x2="16.2" y2="16.2" />
-              </svg>
-              <span class="ws-jump-text ns-truncate">
+              <SearchIcon size={14} strokeWidth={2.1} class="shrink-0" />
+              <span class="ns-truncate flex-1 text-left">
                 {props.dict.quickSwitch}
               </span>
               <Show when={!props.isNarrow}>
-                <kbd class="ws-kbd">⌘K</kbd>
+                <kbd class="rounded-[5px] border border-ns-border bg-ns-surface-container px-1.5 py-px font-[inherit] text-[10.5px] font-semibold text-ns-muted">
+                  ⌘K
+                </kbd>
               </Show>
             </button>
           </div>
 
-          <Show
-            when={
-              props.recommendedApps.length > 0 && !props.recommendDismissed
-            }
+          <nav
+            class="flex min-h-0 flex-1 flex-col gap-3.5 overflow-y-auto px-2 py-1 [scrollbar-width:thin]"
+            aria-label={props.dict.workspaceSection}
           >
-            <div class="ws-recommend-card" id="spaceRecommendBanner">
-              <div class="ws-recommend-top">
-                <span class="ws-recommend-icon" aria-hidden="true">
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2.1"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  >
-                    <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />
-                  </svg>
-                </span>
-                <span class="ws-recommend-title ns-truncate">
-                  {updateOnlyRecommend()
-                    ? props.dict.recommendedUpdateTitle(
-                        props.recommendedApps.length,
-                      )
-                    : props.dict.recommendedTitle(
-                        props.recommendedApps.length,
-                      )}
-                </span>
-                <button
-                  type="button"
-                  class="ws-recommend-dismiss"
-                  title={props.dict.dismiss}
-                  aria-label={props.dict.dismiss}
-                  onClick={() => props.onDismissRecommend()}
-                >
-                  ×
-                </button>
-              </div>
-              <div class="ws-recommend-bottom">
-                <span class="ws-recommend-names ns-truncate">
-                  {recommendedPreviewNames()}
-                </span>
-                <button
-                  type="button"
-                  class="ws-recommend-cta"
-                  onClick={() => props.onOpenAppStore()}
-                >
-                  {props.dict.recommendedAction}
-                </button>
-              </div>
-            </div>
-          </Show>
-
-          <nav class="ws-nav-scroll" aria-label={props.dict.workspaceSection}>
             {/* 1. Core Workspace Channels */}
-            <div class="ws-nav-section">
-              <div class="ws-nav-section-head">
+            <div class="flex flex-col gap-0.5">
+              <div class={sidebarSectionHeadClass}>
                 <span>{props.dict.workspaceSection}</span>
               </div>
-              <div class="ws-nav-items">
+              <div class="flex flex-col gap-0.5">
                 <For each={groups().workspaceBuiltins}>
-                  {(app) => renderChannelRow(app, { isCore: true })}
+                  {(app) => renderChannelRow(app)}
                 </For>
               </div>
             </div>
 
-            {/* 2. Current Space Custom Apps */}
+            {/* 2. Space & Utility Apps (Lexicographic / CJK Pinyin) */}
             <Show when={groups().spaceApps.length > 0}>
-              <div class="ws-nav-section">
-                <div class="ws-nav-section-head">
+              <div class="flex flex-col gap-0.5" id="spaceAppsSection">
+                <div class={sidebarSectionHeadClass}>
                   <span>{props.dict.spaceAppsSection}</span>
                 </div>
-                <div class="ws-nav-items">
+                <div class="flex flex-col gap-0.5">
                   <For each={groups().spaceApps}>
-                    {(app) => renderChannelRow(app, { isCore: false })}
+                    {(app) => renderChannelRow(app)}
                   </For>
                 </div>
               </div>
             </Show>
 
-            {/* 3. Global Cross-Space Tools & Editor */}
-            <Show when={groups().globalTools.length > 0}>
-              <div class="ws-nav-section">
-                <div class="ws-nav-section-head">
-                  <span>{props.dict.globalToolsSection}</span>
-                </div>
-                <div class="ws-nav-items">
-                  <For each={groups().globalTools}>
-                    {(app) =>
-                      renderChannelRow(app, {
-                        isCore: app.builtIn,
-                        showGlobalBadge: !app.builtIn,
-                      })
-                    }
-                  </For>
-                </div>
-              </div>
-            </Show>
-
-            {/* 4. Open Documents & Extra Sessions */}
+            {/* 3. Open Documents & Extra Sessions */}
             <Show when={openDocumentPanes().length > 0}>
-              <div class="ws-nav-section" id="openPanesSection">
-                <div class="ws-nav-section-head">
+              <div class="flex flex-col gap-0.5" id="openPanesSection">
+                <div class={sidebarSectionHeadClass}>
                   <span>{props.dict.openSection}</span>
-                  <span class="ws-nav-section-count">
+                  <span class="rounded-ns-pill bg-ns-surface-container px-1.5 py-px text-[10px] font-bold text-ns-muted">
                     {openDocumentPanes().length}
                   </span>
                 </div>
-                <div class="ws-nav-items">
+                <div class="flex flex-col gap-0.5">
                   <For each={openDocumentPanes()}>
                     {(pane) => {
                       const active = () => props.activePid === pane.pid;
@@ -779,48 +689,56 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                       };
                       return (
                         <div
-                          class={`ws-nav-row ws-open-row${
-                            active() ? " active" : ""
-                          }${splitTag() && !active() ? " split-visible" : ""}`}
+                          class={cn(
+                            "ws-open-row",
+                            navRowClass(active(), Boolean(splitTag() && !active())),
+                          )}
                           data-open-pane-pid={pane.pid}
                           data-open-pane-app={pane.appId}
                         >
                           <button
                             type="button"
-                            class="ws-nav-main"
+                            class="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 border-0 bg-transparent px-1.5 py-1.5 text-left font-[inherit] text-[13px] text-inherit outline-none"
                             data-pane-focus={pane.pid}
                             title={formatShortPaneLabel(pane, props.dict)}
                             onClick={() => props.onFocusPane(pane.pid)}
                           >
-                            <span class="ws-nav-icon">
+                            <span
+                              class={cn(
+                                "inline-flex h-5 w-5 shrink-0 items-center justify-center",
+                                active()
+                                  ? "text-ns-primary"
+                                  : "text-ns-muted group-hover:text-ns-ink",
+                              )}
+                            >
                               <Show
                                 when={pane.target() !== null}
                                 fallback={
-                                  <Show
-                                    when={pane.builtIn}
-                                    fallback={
-                                      <AppIcon
-                                        appId={pane.appId}
-                                        iconDataUrl={pane.launch().iconDataUrl}
-                                        accent={pane.launch().accent}
-                                        size={18}
-                                        radius={5}
-                                      />
-                                    }
-                                  >
-                                    <ChannelGlyph appId={pane.appId} size={16} />
-                                  </Show>
+                                  <AppIcon
+                                    appId={pane.appId}
+                                    iconDataUrl={pane.launch().iconDataUrl}
+                                    accent={pane.launch().accent}
+                                    size={18}
+                                    radius={5}
+                                  />
                                 }
                               >
-                                <DocumentGlyph size={15} />
+                                <FileIcon size={15} strokeWidth={1.9} aria-hidden="true" />
                               </Show>
                             </span>
-                            <span class="ws-nav-label ns-truncate">
+                            <span
+                              class={cn(
+                                "ns-truncate min-w-0 flex-1",
+                                active() ? "font-semibold" : "font-medium",
+                              )}
+                            >
                               {formatShortPaneLabel(pane, props.dict)}
                             </span>
                             <Show when={splitTag()}>
                               {(tag) => (
-                                <span class="ws-split-tag">{tag()}</span>
+                                <span class="shrink-0 rounded bg-ns-primary-container px-1.5 py-0.5 text-[10px] font-bold text-ns-on-primary-container">
+                                  {tag()}
+                                </span>
                               )}
                             </Show>
                           </button>
@@ -828,7 +746,7 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                           <Show when={!props.isNarrow && props.panes.length >= 2 && !active()}>
                             <button
                               type="button"
-                              class="ws-nav-row-action"
+                              class={sidebarRowActionClass}
                               title={props.dict.openBeside}
                               aria-label={props.dict.openBeside}
                               onClick={(e) => {
@@ -836,24 +754,16 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                                 props.onOpenBeside(pane.pid);
                               }}
                             >
-                              <svg
-                                width="13"
-                                height="13"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="2"
-                                stroke-linecap="round"
-                              >
-                                <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-                                <line x1="12" y1="4.5" x2="12" y2="19.5" />
-                              </svg>
+                              <Columns2Icon size={13} strokeWidth={2} />
                             </button>
                           </Show>
 
                           <button
                             type="button"
-                            class="ws-nav-row-action close"
+                            class={cn(
+                              sidebarRowActionClass,
+                              "hover:bg-ns-error/12 hover:text-ns-error",
+                            )}
                             data-pane-close={pane.pid}
                             title={props.dict.closePane}
                             aria-label={`${props.dict.closePane}: ${formatShortPaneLabel(
@@ -865,7 +775,7 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
                               props.onClosePane(pane.pid);
                             }}
                           >
-                            ×
+                            <XIcon size={13} strokeWidth={2.1} />
                           </button>
                         </div>
                       );
@@ -877,100 +787,55 @@ export function SpaceSidebar(props: SpaceSidebarProps) {
           </nav>
 
           {/* Compact Utility Footer */}
-          <div class="ws-sidebar-footer" ref={permAnchorEl}>
+          <div class="flex shrink-0 items-center justify-between gap-2 border-t border-ns-border px-2.5 py-2">
             <Show when={!props.isNarrow}>
-              <div class="ws-layout-seg" role="group">
+              <div
+                class="inline-flex shrink-0 items-center rounded-[9px] bg-ns-surface-container p-0.5"
+                role="group"
+              >
                 <button
                   type="button"
-                  class={`ws-seg-icon${
-                    props.layoutMode === "single" ? " active" : ""
-                  }`}
+                  class={cn(
+                    "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 transition-colors duration-120",
+                    props.layoutMode === "single"
+                      ? "active bg-ns-surface text-ns-ink shadow-xs"
+                      : "bg-transparent text-ns-muted hover:text-ns-ink",
+                  )}
                   id="layoutSingleBtn"
                   title={props.dict.layoutSingle}
                   aria-label={props.dict.layoutSingle}
                   aria-pressed={props.layoutMode === "single"}
                   onClick={() => props.onSetLayout("single")}
                 >
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                  >
-                    <rect x="4" y="4.5" width="16" height="15" rx="2.5" />
-                  </svg>
+                  <SquareIcon size={14} strokeWidth={2} />
                 </button>
                 <button
                   type="button"
-                  class={`ws-seg-icon${
-                    props.layoutMode === "split" ? " active" : ""
-                  }`}
+                  class={cn(
+                    "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 transition-colors duration-120 disabled:cursor-not-allowed disabled:opacity-40",
+                    props.layoutMode === "split"
+                      ? "active bg-ns-surface text-ns-ink shadow-xs"
+                      : "bg-transparent text-ns-muted hover:text-ns-ink",
+                  )}
                   id="layoutSplitBtn"
                   disabled={!canSplit() && props.layoutMode !== "split"}
                   title={
                     canSplit()
-                      ? props.dict.layoutSplit
+                      ? props.layoutMode === "split"
+                        ? props.dict.layoutSingle
+                        : props.dict.layoutSplit
                       : props.dict.splitNeedTwo
                   }
                   aria-label={props.dict.layoutSplit}
                   aria-pressed={props.layoutMode === "split"}
                   onClick={() => props.onSetLayout("split")}
                 >
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    stroke-width="2"
-                    stroke-linecap="round"
-                  >
-                    <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
-                    <line x1="12" y1="4.5" x2="12" y2="19.5" />
-                  </svg>
+                  <Columns2Icon size={14} strokeWidth={2} />
                 </button>
               </div>
             </Show>
 
-            <Show when={props.activePane}>
-              <button
-                type="button"
-                class={`ws-perm-pill${props.permOpen ? " active" : ""}`}
-                id="activePermPill"
-                title={
-                  formatMountsTooltip(activeMounts()) ||
-                  props.dict.folderAccess
-                }
-                aria-label={props.dict.folderAccess}
-                aria-expanded={props.permOpen}
-                onClick={() => props.onTogglePerm()}
-              >
-                <svg
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <path d="M12 21.5s7.5-3.8 7.5-9.5V5.5L12 2.8 4.5 5.5V12c0 5.7 7.5 9.5 7.5 9.5z" />
-                </svg>
-                <span class="ns-truncate">
-                  {activeMountCount() > 0
-                    ? activeMountCount() === 1
-                      ? props.dict.permOne
-                      : props.dict.permMany(activeMountCount())
-                    : props.dict.folderAccess}
-                </span>
-              </button>
-            </Show>
-
-            {renderPermPopover()}
+            {renderPermControl(false)}
           </div>
         </Show>
       </aside>

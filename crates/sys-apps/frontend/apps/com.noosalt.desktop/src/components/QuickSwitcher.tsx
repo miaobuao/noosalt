@@ -4,14 +4,22 @@ import {
   createEffect,
   createMemo,
   createSignal,
-  onCleanup,
 } from "solid-js";
 import type { PackageSummary } from "@noosalt/sdk";
-import { AppIcon } from "@noosalt/ui";
+import {
+  AppIcon,
+  Dialog,
+  FileIcon,
+  NsIconButton,
+  PinIcon,
+  RefreshCwIcon,
+  SearchIcon,
+  XIcon,
+  cn,
+} from "@noosalt/ui";
 import type { DesktopDict } from "../locales";
 import { matchFuzzyFields } from "../search/fuzzy";
 import type { WorkspacePaneModel } from "../workspaceModel";
-import { ChannelGlyph, DocumentGlyph } from "./ChannelGlyph";
 import {
   displayAppName,
   formatShortPaneLabel,
@@ -91,7 +99,13 @@ function renderHighlightedText(text: string, indices: number[]) {
   return (
     <For each={buildHighlightSegments(text, indices)}>
       {(seg) =>
-        seg.matched ? <mark class="qs-match">{seg.text}</mark> : seg.text
+        seg.matched ? (
+          <mark class="bg-transparent font-extrabold text-ns-primary underline underline-offset-2">
+            {seg.text}
+          </mark>
+        ) : (
+          seg.text
+        )
       }
     </For>
   );
@@ -101,6 +115,29 @@ function appIdSearchField(appId: string, query: string): string {
   if (query.includes(".")) return appId;
   const lastDot = appId.lastIndexOf(".");
   return lastDot >= 0 ? appId.slice(lastDot + 1) : appId;
+}
+
+const rowMainClass =
+  "flex min-w-0 flex-1 cursor-pointer items-center gap-2.5 rounded-[8px] border-0 bg-transparent px-1.5 py-1 text-left font-[inherit] text-inherit outline-none";
+const rowIconClass =
+  "inline-flex h-8 w-8 shrink-0 items-center justify-center text-ns-ink";
+const rowDocIconClass =
+  "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-[9px] bg-ns-surface-container text-ns-ink";
+const rowCopyClass = "flex min-w-0 flex-1 flex-col gap-0.5";
+const rowTitleClass = "ns-truncate text-[13.5px] font-semibold leading-[1.25] text-ns-ink";
+const rowSubClass = "ns-truncate text-[11.5px] leading-[1.2] text-ns-muted";
+const sectionLabelClass =
+  "px-2.5 pt-2 pb-1 text-[10.5px] font-bold tracking-[0.06em] text-ns-muted uppercase";
+
+function rowClass(selected: boolean, activePane = false): string {
+  return cn(
+    "group flex items-center gap-1 rounded-[11px] px-1.5 py-1 transition-colors duration-100",
+    selected
+      ? "selected bg-ns-secondary-container/75 text-ns-ink"
+      : activePane
+        ? "bg-ns-primary-container/35 text-ns-ink"
+        : "text-ns-ink hover:bg-ns-surface-high/60",
+  );
 }
 
 export function QuickSwitcher(props: QuickSwitcherProps) {
@@ -118,24 +155,12 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
     }
   });
 
-  createEffect(() => {
-    if (!props.open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onClose();
-      }
-    };
-    document.addEventListener("keydown", onKeyDown);
-    onCleanup(() => document.removeEventListener("keydown", onKeyDown));
-  });
-
   const trimmedQuery = createMemo(() => query().trim());
 
   const grouped = createMemo(() => {
-    const { workspaceBuiltins, spaceApps, globalTools } = splitWorkspacePackages(
+    const { workspaceBuiltins, spaceApps } = splitWorkspacePackages(
       props.installed,
-      props.currentSpaceHex,
+      props.dict,
     );
     const q = trimmedQuery();
 
@@ -201,7 +226,7 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
     return {
       panes: rankedPanes,
       spaceApps: rankApps(spaceApps),
-      workspace: rankApps([...workspaceBuiltins, ...globalTools]),
+      workspace: rankApps(workspaceBuiltins),
       available,
     };
   });
@@ -266,47 +291,43 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
 
     return (
       <div
-        class={`qs-row${isSelected() ? " selected" : ""}`}
+        class={rowClass(isSelected())}
         data-drawer-app={entry.app.appId}
         data-app-key={packageIdentityKey(entry.app)}
         onMouseEnter={() => setSelectedIdx(flatIndex)}
       >
         <button
           type="button"
-          class="qs-row-main"
+          class={rowMainClass}
           onClick={() => props.onLaunch(entry.app)}
         >
-          <span class="qs-row-icon">
-            <Show
-              when={entry.app.builtIn}
-              fallback={
-                <AppIcon
-                  appId={entry.app.appId}
-                  iconDataUrl={entry.app.iconDataUrl}
-                  accent={entry.app.accent}
-                  size={24}
-                  radius={7}
-                />
-              }
-            >
-              <ChannelGlyph appId={entry.app.appId} size={17} />
-            </Show>
+          <span class={rowIconClass}>
+            <AppIcon
+              appId={entry.app.appId}
+              iconDataUrl={entry.app.iconDataUrl}
+              accent={entry.app.accent}
+              size={26}
+              radius={7}
+            />
           </span>
-          <span class="qs-row-copy">
-            <span class="qs-row-title ns-truncate">
+          <span class={rowCopyClass}>
+            <span class={rowTitleClass}>
               {renderHighlightedText(entry.label, entry.indices)}
             </span>
             <Show when={!entry.app.builtIn && entry.app.description}>
-              <span class="qs-row-sub ns-truncate">
-                {entry.app.description}
-              </span>
+              <span class={rowSubClass}>{entry.app.description}</span>
             </Show>
           </span>
         </button>
 
         <button
           type="button"
-          class={`qs-row-action${isPinned() ? " pinned" : ""}`}
+          class={cn(
+            "inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent transition duration-120",
+            isPinned()
+              ? "pinned text-ns-primary opacity-100 hover:bg-ns-primary-container/45"
+              : "text-ns-muted opacity-0 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-ns-surface-high hover:text-ns-ink",
+          )}
           data-pin-toggle={entry.app.appId}
           title={
             isPinned() ? props.dict.unpinFromSidebar : props.dict.pinToSidebar
@@ -320,298 +341,267 @@ export function QuickSwitcher(props: QuickSwitcherProps) {
             props.onTogglePin(entry.app.appId);
           }}
         >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
+          <PinIcon
+            size={13}
             fill={isPinned() ? "currentColor" : "none"}
-            stroke="currentColor"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <path d="M12 17v5" />
-            <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z" />
-          </svg>
+            strokeWidth={2}
+          />
         </button>
       </div>
     );
   }
 
   return (
-    <Show when={props.open}>
-      <div
-        class="qs-backdrop"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onClose();
-        }}
-      >
-        <div
-          class="qs-dialog"
-          id="appDrawer"
-          role="dialog"
-          aria-modal="true"
-          aria-label={props.dict.quickSwitchTitle}
-        >
-          <div class="qs-search-bar">
-            <svg
-              class="qs-search-icon"
-              width="17"
-              height="17"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-            >
-              <circle cx="11" cy="11" r="7" />
-              <line x1="20" y1="20" x2="16.2" y2="16.2" />
-            </svg>
-            <input
-              ref={searchEl}
-              id="appDrawerSearch"
-              class="qs-search-input"
-              type="text"
-              autocomplete="off"
-              spellcheck={false}
-              placeholder={props.dict.searchPlaceholder}
-              value={query()}
-              onInput={(e) => {
-                setQuery(e.currentTarget.value);
-                setSelectedIdx(0);
-              }}
-              onKeyDown={handleSearchKeyDown}
-            />
-            <button
-              type="button"
-              class="ws-icon-btn"
-              id="refreshBtn"
-              title={props.dict.refresh}
-              aria-label={props.dict.refresh}
-              onClick={() => props.onRefresh()}
-            >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
+    <Dialog.Root
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!open) props.onClose();
+      }}
+    >
+      <Show when={props.open}>
+        <Dialog.Portal>
+        <Dialog.Overlay class="qs-fade-in fixed inset-0 z-100 bg-ns-scrim backdrop-blur-[2px]" />
+        <div class="pointer-events-none fixed inset-0 z-101 flex items-start justify-center px-4 pt-[min(12vh,88px)] pb-6">
+          <Dialog.Content
+            id="appDrawer"
+            aria-label={props.dict.quickSwitchTitle}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              requestAnimationFrame(() => searchEl?.focus());
+            }}
+            class="qs-pop-in pointer-events-auto flex max-h-[min(560px,76vh)] w-full max-w-[540px] flex-col overflow-hidden rounded-[18px] border border-ns-border bg-ns-surface shadow-[0_24px_64px_rgba(0,0,0,0.28)] outline-none"
+          >
+            <Dialog.Title class="sr-only">
+              {props.dict.quickSwitchTitle}
+            </Dialog.Title>
+            <div class="flex items-center gap-2 border-b border-ns-border px-3.5 py-2.5">
+              <SearchIcon
+                class="shrink-0 text-ns-muted"
+                size={17}
+                strokeWidth={2}
+              />
+              <input
+                ref={searchEl}
+                id="appDrawerSearch"
+                class="min-w-0 flex-1 border-0 bg-transparent font-[inherit] text-[14px] text-ns-ink outline-none placeholder:text-ns-muted"
+                type="text"
+                autocomplete="off"
+                spellcheck={false}
+                placeholder={props.dict.searchPlaceholder}
+                value={query()}
+                onInput={(e) => {
+                  setQuery(e.currentTarget.value);
+                  setSelectedIdx(0);
+                }}
+                onKeyDown={handleSearchKeyDown}
+              />
+              <NsIconButton
+                size="sm"
+                id="refreshBtn"
+                title={props.dict.refresh}
+                aria-label={props.dict.refresh}
+                onClick={() => props.onRefresh()}
               >
-                <polyline points="23 4 23 10 17 10" />
-                <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="ws-icon-btn"
-              id="appDrawerCloseBtn"
-              title={props.dict.closePane}
-              aria-label={props.dict.closePane}
-              onClick={() => props.onClose()}
-            >
-              <svg
-                width="15"
-                height="15"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.1"
-                stroke-linecap="round"
+                <RefreshCwIcon size={15} strokeWidth={2} />
+              </NsIconButton>
+              <NsIconButton
+                size="sm"
+                id="appDrawerCloseBtn"
+                title={props.dict.closePane}
+                aria-label={props.dict.closePane}
+                onClick={() => props.onClose()}
               >
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
-          </div>
+                <XIcon size={15} strokeWidth={2.1} />
+              </NsIconButton>
+            </div>
 
-          <div class="qs-body">
-            <Show
-              when={hasAnyResults()}
-              fallback={
-                <div class="qs-empty">{props.dict.noMatchingItems}</div>
-              }
-            >
-              {/* Open views & documents */}
-              <Show when={grouped().panes.length > 0}>
-                <div class="qs-section">
-                  <div class="qs-section-label">{props.dict.openSection}</div>
-                  <For each={grouped().panes}>
-                    {(entry, idx) => {
-                      const flatIndex = () => idx();
-                      const isActive = () => props.activePid === entry.pane.pid;
-                      return (
-                        <div
-                          class={`qs-row${
-                            selectedIdx() === flatIndex() ? " selected" : ""
-                          }${isActive() ? " active-pane" : ""}`}
-                          data-drawer-win-pid={entry.pane.pid}
-                          data-window-app={entry.pane.appId}
-                          onMouseEnter={() => setSelectedIdx(flatIndex())}
-                        >
-                          <button
-                            type="button"
-                            class="qs-row-main"
-                            onClick={() => props.onFocusPane(entry.pane.pid)}
+            <div class="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-2.5 py-2">
+              <Show
+                when={hasAnyResults()}
+                fallback={
+                  <div class="px-4 py-10 text-center text-[13px] text-ns-muted">
+                    {props.dict.noMatchingItems}
+                  </div>
+                }
+              >
+                {/* Open views & documents */}
+                <Show when={grouped().panes.length > 0}>
+                  <div class="flex flex-col gap-0.5">
+                    <div class={sectionLabelClass}>
+                      {props.dict.openSection}
+                    </div>
+                    <For each={grouped().panes}>
+                      {(entry, idx) => {
+                        const flatIndex = () => idx();
+                        const isActive = () =>
+                          props.activePid === entry.pane.pid;
+                        return (
+                          <div
+                            class={rowClass(
+                              selectedIdx() === flatIndex(),
+                              isActive(),
+                            )}
+                            data-drawer-win-pid={entry.pane.pid}
+                            data-window-app={entry.pane.appId}
+                            onMouseEnter={() => setSelectedIdx(flatIndex())}
                           >
-                            <span class="qs-row-icon">
-                              <Show
-                                when={entry.pane.target() !== null}
-                                fallback={
-                                  <Show
-                                    when={entry.pane.builtIn}
-                                    fallback={
-                                      <AppIcon
-                                        appId={entry.pane.appId}
-                                        iconDataUrl={
-                                          entry.pane.launch().iconDataUrl
-                                        }
-                                        accent={entry.pane.launch().accent}
-                                        size={22}
-                                        radius={6}
-                                      />
-                                    }
-                                  >
-                                    <ChannelGlyph
-                                      appId={entry.pane.appId}
-                                      size={16}
-                                    />
-                                  </Show>
+                            <button
+                              type="button"
+                              class={rowMainClass}
+                              onClick={() => props.onFocusPane(entry.pane.pid)}
+                            >
+                              <span
+                                class={
+                                  entry.pane.target() !== null
+                                    ? rowDocIconClass
+                                    : rowIconClass
                                 }
                               >
-                                <DocumentGlyph size={16} />
-                              </Show>
-                            </span>
-                            <span class="qs-row-copy">
-                              <span class="qs-row-title ns-truncate">
-                                {renderHighlightedText(
-                                  entry.label,
-                                  entry.indices,
-                                )}
+                                <Show
+                                  when={entry.pane.target() !== null}
+                                  fallback={
+                                    <AppIcon
+                                      appId={entry.pane.appId}
+                                      iconDataUrl={
+                                        entry.pane.launch().iconDataUrl
+                                      }
+                                      accent={entry.pane.launch().accent}
+                                      size={24}
+                                      radius={7}
+                                    />
+                                  }
+                                >
+                                  <FileIcon size={16} strokeWidth={1.9} aria-hidden="true" />
+                                </Show>
                               </span>
-                              <span class="qs-row-sub ns-truncate">
-                                {entry.label !== entry.appName
-                                  ? entry.appName
-                                  : props.dict.runningStatus}
-                              </span>
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            class="qs-row-action close"
-                            data-window-close={entry.pane.pid}
-                            title={props.dict.closePane}
-                            aria-label={`${props.dict.closePane}: ${entry.label}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              props.onClosePane(entry.pane.pid);
-                            }}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      );
-                    }}
-                  </For>
-                </div>
-              </Show>
-
-              {/* Space Apps */}
-              <Show when={grouped().spaceApps.length > 0}>
-                <div class="qs-section">
-                  <div class="qs-section-label">
-                    {props.dict.spaceAppsSection}
-                  </div>
-                  <For each={grouped().spaceApps}>
-                    {(entry, idx) =>
-                      renderAppRow(entry, grouped().panes.length + idx())
-                    }
-                  </For>
-                </div>
-              </Show>
-
-              {/* Workspace & Tools */}
-              <Show when={grouped().workspace.length > 0}>
-                <div class="qs-section">
-                  <div class="qs-section-label">
-                    {props.dict.workspaceSection}
-                  </div>
-                  <For each={grouped().workspace}>
-                    {(entry, idx) =>
-                      renderAppRow(
-                        entry,
-                        grouped().panes.length +
-                          grouped().spaceApps.length +
-                          idx(),
-                      )
-                    }
-                  </For>
-                </div>
-              </Show>
-
-              {/* Uninstalled Recommended Space Apps */}
-              <Show when={grouped().available.length > 0}>
-                <div class="qs-section">
-                  <div class="qs-section-label">
-                    {props.dict.availableSection}
-                  </div>
-                  <For each={grouped().available}>
-                    {(entry, idx) => {
-                      const flatIndex = () =>
-                        grouped().panes.length +
-                        grouped().spaceApps.length +
-                        grouped().workspace.length +
-                        idx();
-                      return (
-                        <div
-                          class={`qs-row${
-                            selectedIdx() === flatIndex() ? " selected" : ""
-                          }`}
-                          onMouseEnter={() => setSelectedIdx(flatIndex())}
-                        >
-                          <button
-                            type="button"
-                            class="qs-row-main"
-                            onClick={() => props.onOpenAppStore()}
-                          >
-                            <span class="qs-row-icon">
-                              <AppIcon
-                                appId={entry.app.appId}
-                                iconDataUrl={entry.app.iconDataUrl}
-                                accent={entry.app.accent}
-                                size={24}
-                                radius={7}
-                              />
-                            </span>
-                            <span class="qs-row-copy">
-                              <span class="qs-row-title ns-truncate">
-                                {renderHighlightedText(
-                                  entry.label,
-                                  entry.indices,
-                                )}
-                              </span>
-                              <Show when={entry.app.description}>
-                                <span class="qs-row-sub ns-truncate">
-                                  {entry.app.description}
+                              <span class={rowCopyClass}>
+                                <span class={rowTitleClass}>
+                                  {renderHighlightedText(
+                                    entry.label,
+                                    entry.indices,
+                                  )}
                                 </span>
-                              </Show>
-                            </span>
-                            <span class="qs-install-pill">
-                              {props.dict.recommendedAction}
-                            </span>
-                          </button>
-                        </div>
-                      );
-                    }}
-                  </For>
-                </div>
+                                <span class={rowSubClass}>
+                                  {entry.label !== entry.appName
+                                    ? entry.appName
+                                    : props.dict.runningStatus}
+                                </span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              class="inline-flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-[8px] border-0 bg-transparent text-ns-muted opacity-0 transition duration-120 group-hover:opacity-100 focus-visible:opacity-100 [@media(hover:none)]:opacity-100 hover:bg-ns-error/12 hover:text-ns-error"
+                              data-window-close={entry.pane.pid}
+                              title={props.dict.closePane}
+                              aria-label={`${props.dict.closePane}: ${entry.label}`}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                props.onClosePane(entry.pane.pid);
+                              }}
+                            >
+                              <XIcon size={14} strokeWidth={2.1} />
+                            </button>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Space Apps */}
+                <Show when={grouped().spaceApps.length > 0}>
+                  <div class="flex flex-col gap-0.5">
+                    <div class={sectionLabelClass}>
+                      {props.dict.spaceAppsSection}
+                    </div>
+                    <For each={grouped().spaceApps}>
+                      {(entry, idx) =>
+                        renderAppRow(entry, grouped().panes.length + idx())
+                      }
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Workspace & Tools */}
+                <Show when={grouped().workspace.length > 0}>
+                  <div class="flex flex-col gap-0.5">
+                    <div class={sectionLabelClass}>
+                      {props.dict.workspaceSection}
+                    </div>
+                    <For each={grouped().workspace}>
+                      {(entry, idx) =>
+                        renderAppRow(
+                          entry,
+                          grouped().panes.length +
+                            grouped().spaceApps.length +
+                            idx(),
+                        )
+                      }
+                    </For>
+                  </div>
+                </Show>
+
+                {/* Uninstalled Recommended Space Apps */}
+                <Show when={grouped().available.length > 0}>
+                  <div class="flex flex-col gap-0.5">
+                    <div class={sectionLabelClass}>
+                      {props.dict.availableSection}
+                    </div>
+                    <For each={grouped().available}>
+                      {(entry, idx) => {
+                        const flatIndex = () =>
+                          grouped().panes.length +
+                          grouped().spaceApps.length +
+                          grouped().workspace.length +
+                          idx();
+                        return (
+                          <div
+                            class={rowClass(selectedIdx() === flatIndex())}
+                            onMouseEnter={() => setSelectedIdx(flatIndex())}
+                          >
+                            <button
+                              type="button"
+                              class={rowMainClass}
+                              onClick={() => props.onOpenAppStore()}
+                            >
+                              <span class={rowIconClass}>
+                                <AppIcon
+                                  appId={entry.app.appId}
+                                  iconDataUrl={entry.app.iconDataUrl}
+                                  accent={entry.app.accent}
+                                  size={24}
+                                  radius={7}
+                                />
+                              </span>
+                              <span class={rowCopyClass}>
+                                <span class={rowTitleClass}>
+                                  {renderHighlightedText(
+                                    entry.label,
+                                    entry.indices,
+                                  )}
+                                </span>
+                                <Show when={entry.app.description}>
+                                  <span class={rowSubClass}>
+                                    {entry.app.description}
+                                  </span>
+                                </Show>
+                              </span>
+                              <span class="shrink-0 rounded-ns-pill bg-ns-primary-container px-2.5 py-0.5 text-[11.5px] font-semibold text-ns-on-primary-container">
+                                {props.dict.recommendedAction}
+                              </span>
+                            </button>
+                          </div>
+                        );
+                      }}
+                    </For>
+                  </div>
+                </Show>
               </Show>
-            </Show>
-          </div>
+            </div>
+          </Dialog.Content>
         </div>
-      </div>
-    </Show>
+        </Dialog.Portal>
+      </Show>
+    </Dialog.Root>
   );
 }

@@ -1,4 +1,5 @@
 import { For, Show, createMemo } from "solid-js";
+import { NsButton, NsIconButton, XIcon, cn } from "@noosalt/ui";
 import type { FilesDict } from "../locales";
 import type {
   UploadProgress,
@@ -22,6 +23,15 @@ const FINISHED_STATUS_PRIORITY: Record<UploadTaskStatus, number> = {
   queued: 3,
   uploading: 4,
   done: 5,
+};
+
+const TASK_BAR_CLASS: Record<UploadTaskStatus, string> = {
+  uploading: "bg-ns-primary",
+  queued: "bg-ns-primary",
+  done: "bg-ns-success",
+  failed: "bg-ns-error",
+  skipped: "bg-ns-muted",
+  cancelled: "bg-ns-muted",
 };
 
 export function UploadProgressCard(props: UploadProgressCardProps) {
@@ -178,18 +188,25 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
     <Show when={props.progress}>
       {(pr) => (
         <aside
-          class={`upload-card${props.expanded ? " expanded" : ""}${hasIssues() && !isActive() ? " has-issues" : ""}`}
+          class={cn(
+            "files-fade-in absolute right-4 bottom-9 z-40 flex flex-col gap-2 rounded-ns-lg border bg-ns-surface-high/96 px-3.5 py-3 shadow-[0_12px_32px_rgba(15,23,42,0.22)] backdrop-blur-[16px] transition-[width] duration-240 max-[540px]:right-2.5 max-[540px]:bottom-8 max-[540px]:left-2.5 max-[540px]:w-auto",
+            props.expanded ? "w-[min(410px,calc(100%-32px))]" : "w-[min(340px,calc(100%-32px))]",
+            hasIssues() && !isActive() ? "border-ns-error/46" : "border-ns-border",
+          )}
           role="status"
           aria-live="polite"
         >
-          <div class="upload-card-head">
-            <div class="upload-status-icon" aria-hidden="true">
+          <div class="flex min-w-0 items-center gap-2">
+            <div
+              class="inline-flex h-5 w-5 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
               <Show when={isActive()}>
-                <span class="upload-spinner" />
+                <span class="h-[15px] w-[15px] animate-spin rounded-full border-2 border-ns-primary/24 border-t-ns-primary" />
               </Show>
               <Show when={!isActive() && pr().phase === "done" && !hasIssues()}>
                 <svg
-                  class="upload-icon-ok"
+                  class="text-ns-success"
                   width="16"
                   height="16"
                   viewBox="0 0 24 24"
@@ -204,7 +221,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
               </Show>
               <Show when={!isActive() && hasIssues()}>
                 <svg
-                  class="upload-icon-warn"
+                  class="text-ns-error"
                   width="16"
                   height="16"
                   viewBox="0 0 24 24"
@@ -221,7 +238,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
               </Show>
               <Show when={pr().phase === "cancelled" && !hasIssues()}>
                 <svg
-                  class="upload-icon-muted"
+                  class="text-ns-muted"
                   width="16"
                   height="16"
                   viewBox="0 0 24 24"
@@ -238,15 +255,18 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
               </Show>
             </div>
 
-            <div class="upload-title ns-truncate" title={titleText()}>
+            <div
+              class="ns-truncate flex-1 text-[13px] font-semibold text-ns-ink"
+              title={titleText()}
+            >
               {titleText()}
             </div>
 
-            <div class="upload-head-controls">
+            <div class="inline-flex shrink-0 items-center gap-0.5">
               <Show when={pr().tasks.length > 0}>
-                <button
-                  type="button"
-                  class={`ns-icon-btn upload-head-btn upload-expand-btn${props.expanded ? " expanded" : ""}`}
+                <NsIconButton
+                  size="sm"
+                  class="!h-7 !w-7"
                   title={
                     props.expanded
                       ? props.dict.uploadCollapse
@@ -269,77 +289,73 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                     stroke-width="2.2"
                     stroke-linecap="round"
                     stroke-linejoin="round"
+                    class={cn(
+                      "transition-transform duration-140",
+                      props.expanded && "rotate-180",
+                    )}
                   >
                     <polyline points="18 15 12 9 6 15" />
                   </svg>
-                </button>
+                </NsIconButton>
               </Show>
               <Show
                 when={isActive()}
                 fallback={
-                  <button
-                    type="button"
-                    class="ns-icon-btn upload-head-btn"
+                  <NsIconButton
+                    size="sm"
+                    class="!h-7 !w-7"
                     title={props.dict.close}
                     aria-label={props.dict.close}
                     onClick={() => props.onDismiss()}
                   >
-                    <svg
-                      width="14"
-                      height="14"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      stroke-width="2.2"
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                    >
-                      <line x1="18" y1="6" x2="6" y2="18" />
-                      <line x1="6" y1="6" x2="18" y2="18" />
-                    </svg>
-                  </button>
+                    <XIcon size={14} strokeWidth={2.2} />
+                  </NsIconButton>
                 }
               >
-                <button
-                  type="button"
-                  class="ns-btn ns-btn-text upload-cancel-btn"
+                <NsButton
+                  variant="text"
+                  size="sm"
+                  class="!min-h-7 !px-2.5 text-[12px]"
                   onClick={() => props.onCancel()}
                 >
                   {props.dict.cancelUpload}
-                </button>
+                </NsButton>
               </Show>
             </div>
           </div>
 
-          <div class="upload-bar">
+          <div class="relative flex h-[5px] gap-0.5 overflow-hidden rounded-ns-pill bg-ns-surface-container">
             <Show
               when={pr().phase !== "scanning"}
-              fallback={<div class="upload-bar-fill indeterminate" />}
+              fallback={
+                <div class="files-indeterminate absolute top-0 left-0 h-full w-[42%] rounded-ns-pill bg-ns-primary" />
+              }
             >
               <Show
                 when={!isActive() && hasIssues()}
                 fallback={
                   <div
-                    class={`upload-bar-fill${
+                    class={cn(
+                      "h-full shrink-0 rounded-ns-pill transition-[width] duration-160",
                       pr().phase === "done"
-                        ? " ok"
+                        ? "bg-ns-success"
                         : pr().phase === "cancelled"
-                          ? " muted"
-                          : ""
-                    }`}
+                          ? "bg-ns-muted"
+                          : "bg-ns-primary",
+                    )}
                     style={{ width: `${overallPct()}%` }}
                   />
                 }
               >
                 <Show when={overallSegments().okPct > 0}>
                   <div
-                    class="upload-bar-fill ok"
+                    class="h-full shrink-0 rounded-ns-pill bg-ns-success transition-[width] duration-160"
                     style={{ width: `${overallSegments().okPct}%` }}
                   />
                 </Show>
                 <Show when={overallSegments().errPct > 0}>
                   <div
-                    class="upload-bar-fill error"
+                    class="h-full shrink-0 rounded-ns-pill bg-ns-error transition-[width] duration-160"
                     style={{ width: `${overallSegments().errPct}%` }}
                   />
                 </Show>
@@ -348,19 +364,19 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
           </div>
 
           <Show when={!props.expanded}>
-            <div class="upload-meta">
+            <div class="flex min-w-0 items-center justify-between gap-2.5 text-[11.5px] text-ns-muted">
               <Show
                 when={pr().phase === "scanning"}
                 fallback={
                   <>
                     <span
-                      class="upload-current ns-truncate"
+                      class="ns-truncate min-w-0 flex-1"
                       title={pr().currentName || pr().targetLabel}
                     >
                       {pr().currentName || pr().targetLabel}
                     </span>
                     <Show when={pr().totalBytes > 0}>
-                      <span class="upload-bytes">
+                      <span class="shrink-0 whitespace-nowrap">
                         {props.dict.formatSize(pr().uploadedBytes)} /{" "}
                         {props.dict.formatSize(pr().totalBytes)}
                       </span>
@@ -368,7 +384,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                   </>
                 }
               >
-                <span class="upload-current ns-truncate">
+                <span class="ns-truncate min-w-0 flex-1">
                   {props.dict.uploadScanningCount(
                     pr().totalFiles,
                     pr().totalDirs,
@@ -386,7 +402,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                     fallback={
                       <Show when={pr().errors[0]}>
                         {(err) => (
-                          <div class="upload-collapse-failure">
+                          <div class="rounded-ns-sm bg-ns-error-container/56 px-2.5 py-[7px] text-left text-[11.5px] leading-[1.4] break-words text-ns-on-error-container">
                             {err().message}
                           </div>
                         )}
@@ -395,21 +411,21 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                   >
                     <button
                       type="button"
-                      class="upload-collapse-failure clickable"
+                      class="flex w-full cursor-pointer items-center justify-between gap-2 rounded-ns-sm border-0 bg-ns-error-container/56 px-2.5 py-[7px] text-left font-[inherit] text-[11.5px] leading-[1.4] break-words text-ns-on-error-container transition hover:brightness-96"
                       onClick={() => props.onToggleExpand()}
                     >
-                      <span class="upload-failure-reasons">
+                      <span class="min-w-0 flex-1">
                         {uniqueFailureReasons().join(" · ")}
                       </span>
-                      <span class="upload-failure-hint">
+                      <span class="shrink-0 font-semibold whitespace-nowrap opacity-85">
                         {props.dict.uploadExpandForFiles}
                       </span>
                     </button>
                   </Show>
                 }
               >
-                <div class="upload-collapse-failure">
-                  <span class="upload-failure-name ns-mono">
+                <div class="rounded-ns-sm bg-ns-error-container/56 px-2.5 py-[7px] text-left text-[11.5px] leading-[1.4] break-words text-ns-on-error-container">
+                  <span class="ns-mono font-semibold">
                     {failedTasks()[0]?.relativePath}
                   </span>
                   <Show when={failedTasks()[0]?.error}>
@@ -421,24 +437,33 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
           </Show>
 
           <Show when={props.expanded && pr().tasks.length > 0}>
-            <div class="upload-task-list">
+            <div class="mt-0.5 flex max-h-[260px] flex-col gap-1.5 overflow-y-auto pr-0.5">
               <For each={orderedTasks()}>
                 {(t) => (
-                  <div class={`upload-task-row status-${t.status}`}>
-                    <div class="upload-task-head">
+                  <div
+                    class={cn(
+                      "flex flex-col gap-1 rounded-ns-sm border px-2 py-1.5",
+                      t.status === "failed"
+                        ? "border-ns-error/30 bg-ns-error-container/34"
+                        : "border-transparent bg-ns-surface-low",
+                      (t.status === "skipped" || t.status === "cancelled") &&
+                        "opacity-72",
+                    )}
+                  >
+                    <div class="flex min-w-0 items-center gap-1.5 text-[12px]">
                       <span
-                        class="upload-task-icon"
+                        class="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center"
                         aria-hidden="true"
                       >
                         <Show when={t.status === "uploading"}>
-                          <span class="upload-mini-spinner" />
+                          <span class="h-[11px] w-[11px] animate-spin rounded-full border-[1.8px] border-ns-primary/24 border-t-ns-primary" />
                         </Show>
                         <Show when={t.status === "queued"}>
-                          <span class="upload-task-dot" />
+                          <span class="h-1.5 w-1.5 rounded-full bg-ns-outline-variant" />
                         </Show>
                         <Show when={t.status === "done"}>
                           <svg
-                            class="upload-icon-ok"
+                            class="text-ns-success"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -453,7 +478,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         </Show>
                         <Show when={t.status === "failed"}>
                           <svg
-                            class="upload-icon-warn"
+                            class="text-ns-error"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -470,7 +495,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         </Show>
                         <Show when={t.status === "skipped"}>
                           <svg
-                            class="upload-icon-muted"
+                            class="text-ns-muted"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -485,7 +510,7 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         </Show>
                         <Show when={t.status === "cancelled"}>
                           <svg
-                            class="upload-icon-muted"
+                            class="text-ns-muted"
                             width="12"
                             height="12"
                             viewBox="0 0 24 24"
@@ -501,24 +526,36 @@ export function UploadProgressCard(props: UploadProgressCardProps) {
                         </Show>
                       </span>
                       <span
-                        class="upload-task-name ns-truncate"
+                        class="ns-truncate min-w-0 flex-1 font-medium text-ns-ink"
                         title={t.relativePath}
                       >
                         {t.relativePath}
                       </span>
-                      <span class="upload-task-status">
+                      <span
+                        class={cn(
+                          "shrink-0 text-[11px] whitespace-nowrap",
+                          t.status === "failed"
+                            ? "font-semibold text-ns-error"
+                            : "text-ns-muted",
+                        )}
+                      >
                         {taskStatusLabel(t)}
                       </span>
                     </div>
-                    <div class="upload-task-bar">
+                    <div class="h-[3px] overflow-hidden rounded-ns-pill bg-ns-surface-container">
                       <div
-                        class={`upload-task-bar-fill ${t.status}`}
+                        class={cn(
+                          "h-full rounded-ns-pill transition-[width] duration-120",
+                          TASK_BAR_CLASS[t.status],
+                        )}
                         style={{ width: `${t.percent}%` }}
                       />
                     </div>
                     <Show when={t.status === "failed" && t.error}>
                       {(msg) => (
-                        <div class="upload-task-error">{msg()}</div>
+                        <div class="pl-5 text-[11px] leading-[1.35] break-words text-ns-error">
+                          {msg()}
+                        </div>
                       )}
                     </Show>
                   </div>
