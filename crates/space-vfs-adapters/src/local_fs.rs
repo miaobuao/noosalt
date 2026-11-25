@@ -62,6 +62,17 @@ where
         )
     }
 
+    /// Space-independent, per-app device-local encrypted storage (`/var` for
+    /// standalone user-session processes). Isolated from the system package
+    /// registry (`noosalt-localfs-v1`) and from per-Space `/var` partitions.
+    pub fn for_app_local(runtime: RuntimeHandle<R, O>, app_id: impl AsRef<str>) -> Self {
+        Self::new(
+            runtime,
+            LocalRecordPurpose::AppVarEntry,
+            format!("noosalt-app-local-v1:{}", app_id.as_ref()),
+        )
+    }
+
     pub fn for_app_var(
         runtime: RuntimeHandle<R, O>,
         space: SpaceId,

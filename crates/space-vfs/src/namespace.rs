@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+    ReadOnlyBackend, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsNodeKind,
+    VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
@@ -43,12 +43,23 @@ enum ResolvedTarget {
     SynthesizedAncestor,
 }
 
+enum NamespaceBacking {
+    Owned {
+        invalidated: AtomicBool,
+        mounts: RwLock<BTreeMap<VfsPath, MountEntry>>,
+    },
+    MaskedView {
+        parent: Arc<Namespace>,
+        hidden_roots: BTreeSet<VfsPath>,
+        invalidated: AtomicBool,
+    },
+}
+
 /// Per-session Plan 9 capability namespace. Unmounted directories remain
 /// invisible (`NotFound`), mounted subtrees synthesize read-only ancestors on
 /// demand, and calling `invalidate()` terminates every further operation.
 pub struct Namespace {
-    invalidated: AtomicBool,
-    mounts: RwLock<BTreeMap<VfsPath, MountEntry>>,
+    backing: NamespaceBacking,
     handles: Mutex<BTreeMap<HandleId, OpenHandle>>,
     next_handle: AtomicU64,
 }
@@ -62,17 +73,73 @@ impl Default for Namespace {
 impl Namespace {
     pub fn new() -> Self {
         Self {
-            invalidated: AtomicBool::new(false),
-            mounts: RwLock::new(BTreeMap::new()),
+            backing: NamespaceBacking::Owned {
+                invalidated: AtomicBool::new(false),
+                mounts: RwLock::new(BTreeMap::new()),
+            },
             handles: Mutex::new(BTreeMap::new()),
             next_handle: AtomicU64::new(1),
         }
     }
 
+    /// Create a live, read-through filtered view over `parent` that hides any
+    /// paths under `hidden_roots` (`NotFound`), while dynamically reflecting
+    /// parent `bind`/`unbind`/`invalidate` mutations in real time.
+    pub fn masked_view(
+        parent: Arc<Namespace>,
+        hidden_roots: impl IntoIterator<Item = VfsPath>,
+    ) -> Result<Self, VfsError> {
+        parent.ensure_valid()?;
+        let hidden_roots: BTreeSet<VfsPath> = hidden_roots.into_iter().collect();
+        Ok(Self {
+            backing: NamespaceBacking::MaskedView {
+                parent,
+                hidden_roots,
+                invalidated: AtomicBool::new(false),
+            },
+            handles: Mutex::new(BTreeMap::new()),
+            next_handle: AtomicU64::new(1),
+        })
+    }
+
+    fn is_hidden(&self, path: &VfsPath) -> bool {
+        match &self.backing {
+            NamespaceBacking::Owned { .. } => false,
+            NamespaceBacking::MaskedView {
+                parent,
+                hidden_roots,
+                ..
+            } => {
+                hidden_roots.iter().any(|h| path.strip_prefix(h).is_some())
+                    || parent.is_hidden(path)
+            }
+        }
+    }
+
+    fn root_mounts(&self) -> &RwLock<BTreeMap<VfsPath, MountEntry>> {
+        let mut cur = self;
+        loop {
+            match &cur.backing {
+                NamespaceBacking::Owned { mounts, .. } => return mounts,
+                NamespaceBacking::MaskedView { parent, .. } => cur = parent,
+            }
+        }
+    }
+
     pub fn invalidate(&self) {
-        self.invalidated.store(true, Ordering::SeqCst);
-        if let Ok(mut mounts) = self.mounts.write() {
-            mounts.clear();
+        match &self.backing {
+            NamespaceBacking::Owned {
+                invalidated,
+                mounts,
+            } => {
+                invalidated.store(true, Ordering::SeqCst);
+                if let Ok(mut guard) = mounts.write() {
+                    guard.clear();
+                }
+            }
+            NamespaceBacking::MaskedView { invalidated, .. } => {
+                invalidated.store(true, Ordering::SeqCst);
+            }
         }
         if let Ok(mut handles) = self.handles.lock() {
             handles.clear();
@@ -80,7 +147,37 @@ impl Namespace {
     }
 
     pub fn is_invalidated(&self) -> bool {
-        self.invalidated.load(Ordering::SeqCst)
+        match &self.backing {
+            NamespaceBacking::Owned { invalidated, .. } => invalidated.load(Ordering::SeqCst),
+            NamespaceBacking::MaskedView {
+                parent,
+                invalidated,
+                ..
+            } => invalidated.load(Ordering::SeqCst) || parent.is_invalidated(),
+        }
+    }
+
+    /// Plan 9 `rfork(RFNAMEG)`: create an independent child namespace cloned from
+    /// this namespace's current mount table, with a fresh handle table. Subsequent
+    /// `bind`/`unbind` or `invalidate` calls on the child do not mutate the parent.
+    pub fn fork(&self) -> Result<Self, VfsError> {
+        self.ensure_valid()?;
+        let snapshot: BTreeMap<VfsPath, MountEntry> = self
+            .root_mounts()
+            .read()
+            .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?
+            .iter()
+            .filter(|(mp, _)| !self.is_hidden(mp))
+            .map(|(mp, entry)| (mp.clone(), entry.clone()))
+            .collect();
+        Ok(Self {
+            backing: NamespaceBacking::Owned {
+                invalidated: AtomicBool::new(false),
+                mounts: RwLock::new(snapshot),
+            },
+            handles: Mutex::new(BTreeMap::new()),
+            next_handle: AtomicU64::new(1),
+        })
     }
 
     fn ensure_valid(&self) -> Result<(), VfsError> {
@@ -99,13 +196,15 @@ impl Namespace {
         label: impl Into<String>,
     ) -> Result<(), VfsError> {
         self.ensure_valid()?;
+        let NamespaceBacking::Owned { mounts, .. } = &self.backing else {
+            return Err(VfsError::ReadOnly);
+        };
         let stored_backend: Arc<dyn VfsBackend> = if writable {
             backend
         } else {
             Arc::new(ReadOnlyBackend::new(backend))
         };
-        let mut mounts = self
-            .mounts
+        let mut mounts = mounts
             .write()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
         let replaced = mounts
@@ -131,9 +230,11 @@ impl Namespace {
 
     pub fn unbind(&self, mount_point: &VfsPath) -> Result<bool, VfsError> {
         self.ensure_valid()?;
+        let NamespaceBacking::Owned { mounts, .. } = &self.backing else {
+            return Err(VfsError::ReadOnly);
+        };
         let removed = {
-            let mut mounts = self
-                .mounts
+            let mut mounts = mounts
                 .write()
                 .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
             mounts.remove(mount_point).is_some()
@@ -160,11 +261,12 @@ impl Namespace {
     pub fn mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
         self.ensure_valid()?;
         let mounts = self
-            .mounts
+            .root_mounts()
             .read()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
         Ok(mounts
             .iter()
+            .filter(|(mp, _)| !self.is_hidden(mp))
             .map(|(mp, entry)| MountInfo {
                 mount_point: mp.clone(),
                 writable: entry.writable,
@@ -175,14 +277,17 @@ impl Namespace {
 
     fn resolve(&self, path: &VfsPath) -> Result<ResolvedTarget, VfsError> {
         self.ensure_valid()?;
+        if self.is_hidden(path) {
+            return Err(VfsError::NotFound);
+        }
         let mounts = self
-            .mounts
+            .root_mounts()
             .read()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
 
-        // Longest-prefix match over mounted roots.
+        // Longest-prefix match over visible mounted roots.
         let mut best: Option<(&VfsPath, &MountEntry, VfsPath)> = None;
-        for (mp, entry) in mounts.iter() {
+        for (mp, entry) in mounts.iter().filter(|(mp, _)| !self.is_hidden(mp)) {
             if let Some(rel) = path.strip_prefix(mp) {
                 let replace = best
                     .as_ref()
@@ -201,11 +306,11 @@ impl Namespace {
             });
         }
 
-        // Synthesize read-only ancestor directory only if at least one mount sits strictly under `path`.
-        if path.is_root() && !mounts.is_empty() {
+        // Synthesize read-only ancestor directory only if at least one visible mount sits strictly under `path`.
+        if path.is_root() && mounts.keys().any(|mp| !self.is_hidden(mp)) {
             return Ok(ResolvedTarget::SynthesizedAncestor);
         }
-        for mp in mounts.keys() {
+        for mp in mounts.keys().filter(|mp| !self.is_hidden(mp)) {
             if let Some(rel) = mp.strip_prefix(path)
                 && !rel.is_root()
             {
@@ -217,11 +322,11 @@ impl Namespace {
 
     fn descendant_mount_children(&self, path: &VfsPath) -> Result<Vec<VfsDirEntry>, VfsError> {
         let mounts = self
-            .mounts
+            .root_mounts()
             .read()
             .map_err(|_| VfsError::Backend("namespace lock poisoned".into()))?;
         let mut child_names: BTreeMap<String, bool> = BTreeMap::new();
-        for (mp, entry) in mounts.iter() {
+        for (mp, entry) in mounts.iter().filter(|(mp, _)| !self.is_hidden(mp)) {
             if let Some(rel) = mp.strip_prefix(path)
                 && let Some(first) = rel.segments().next()
             {
@@ -303,6 +408,11 @@ impl Namespace {
             }
             items.sort_by(|a, b| a.name.cmp(&b.name));
         }
+        items.retain(|entry| {
+            path.join_segment(&entry.name)
+                .map(|child| !self.is_hidden(&child))
+                .unwrap_or(true)
+        });
         Ok(items)
     }
 
@@ -426,6 +536,61 @@ impl Namespace {
                     return Err(VfsError::ReadOnly);
                 }
                 backend.write_with_policy(&rel_path, data, policy).await
+            }
+        }
+    }
+
+    pub async fn file_history(&self, path: &VfsPath) -> Result<Vec<VfsFileVersion>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => backend.file_history(&rel_path).await,
+        }
+    }
+
+    pub async fn read_tips(&self, path: &VfsPath) -> Result<Vec<VfsFileTip>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => backend.read_tips(&rel_path).await,
+        }
+    }
+
+    pub async fn read_version(
+        &self,
+        path: &VfsPath,
+        version_hex: &str,
+    ) -> Result<Vec<u8>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::IsADirectory),
+            ResolvedTarget::Mounted {
+                rel_path, backend, ..
+            } => backend.read_version(&rel_path, version_hex).await,
+        }
+    }
+
+    pub async fn merge_write(
+        &self,
+        path: &VfsPath,
+        parent_version_hexes: &[String],
+        data: &[u8],
+    ) -> Result<Option<String>, VfsError> {
+        match self.resolve(path)? {
+            ResolvedTarget::SynthesizedAncestor => Err(VfsError::ReadOnly),
+            ResolvedTarget::Mounted {
+                rel_path,
+                backend,
+                writable,
+                ..
+            } => {
+                if !writable {
+                    return Err(VfsError::ReadOnly);
+                }
+                backend
+                    .merge_write(&rel_path, parent_version_hexes, data)
+                    .await
             }
         }
     }
@@ -654,6 +819,208 @@ mod tests {
             assert_eq!(
                 ns.write_handle(handle, b"stale").await.err(),
                 Some(VfsError::NotFound)
+            );
+        });
+    }
+
+    #[test]
+    fn fork_clones_mount_table_independently_like_plan9_rfork() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let parent = Namespace::new();
+            let space_mem = Arc::new(MemoryBackend::new());
+            let home_mem = Arc::new(MemoryBackend::new());
+            space_mem
+                .write(&VfsPath::parse("/readme.md").unwrap(), b"hello")
+                .await
+                .unwrap();
+            home_mem
+                .write(&VfsPath::parse("/secret.jsonl").unwrap(), b"private")
+                .await
+                .unwrap();
+
+            parent
+                .bind(
+                    VfsPath::parse("/ctx/a").unwrap(),
+                    space_mem,
+                    true,
+                    "space:a",
+                )
+                .unwrap();
+            parent
+                .bind(VfsPath::parse("/home").unwrap(), home_mem, true, "home")
+                .unwrap();
+
+            let child = parent.fork().unwrap();
+            assert!(child.unbind(&VfsPath::parse("/home").unwrap()).unwrap());
+
+            // Child can no longer see /home, while parent retains full access.
+            assert_eq!(
+                child
+                    .read(&VfsPath::parse("/home/secret.jsonl").unwrap())
+                    .await,
+                Err(VfsError::NotFound)
+            );
+            assert_eq!(
+                child
+                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .await
+                    .unwrap(),
+                b"hello"
+            );
+            assert_eq!(
+                parent
+                    .read(&VfsPath::parse("/home/secret.jsonl").unwrap())
+                    .await
+                    .unwrap(),
+                b"private"
+            );
+
+            // Invalidating child does not invalidate parent.
+            child.invalidate();
+            assert_eq!(
+                child
+                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .await,
+                Err(VfsError::SessionInvalidated)
+            );
+            assert_eq!(
+                parent
+                    .read(&VfsPath::parse("/ctx/a/readme.md").unwrap())
+                    .await
+                    .unwrap(),
+                b"hello"
+            );
+        });
+    }
+
+    #[test]
+    fn masked_view_hides_private_roots_and_reflects_live_parent_changes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let parent = Arc::new(Namespace::new());
+            let ctx_a = Arc::new(MemoryBackend::new());
+            let ctx_b = Arc::new(MemoryBackend::new());
+            let ctx_c = Arc::new(MemoryBackend::new());
+            let var_mem = Arc::new(MemoryBackend::new());
+            let home_mem = Arc::new(MemoryBackend::new());
+
+            ctx_a
+                .write(&VfsPath::parse("/a.txt").unwrap(), b"alpha")
+                .await
+                .unwrap();
+            ctx_b
+                .write(&VfsPath::parse("/b.txt").unwrap(), b"beta")
+                .await
+                .unwrap();
+            ctx_c
+                .write(&VfsPath::parse("/c.txt").unwrap(), b"gamma")
+                .await
+                .unwrap();
+            var_mem
+                .write(&VfsPath::parse("/secret.json").unwrap(), b"var-secret")
+                .await
+                .unwrap();
+            home_mem
+                .write(&VfsPath::parse("/providers.json").unwrap(), b"home-secret")
+                .await
+                .unwrap();
+
+            parent
+                .bind(VfsPath::parse("/ctx/a").unwrap(), ctx_a, true, "ctx-a")
+                .unwrap();
+            parent
+                .bind(VfsPath::parse("/ctx/b").unwrap(), ctx_b, true, "ctx-b")
+                .unwrap();
+            parent
+                .bind(VfsPath::parse("/var").unwrap(), var_mem, true, "var")
+                .unwrap();
+            parent
+                .bind(VfsPath::parse("/home").unwrap(), home_mem, true, "home")
+                .unwrap();
+
+            let view = Arc::new(
+                Namespace::masked_view(
+                    Arc::clone(&parent),
+                    [
+                        VfsPath::parse("/var").unwrap(),
+                        VfsPath::parse("/home").unwrap(),
+                    ],
+                )
+                .unwrap(),
+            );
+
+            // Private roots hidden from stat, read, readdir("/"), and mounts().
+            assert_eq!(
+                view.read(&VfsPath::parse("/var/secret.json").unwrap())
+                    .await,
+                Err(VfsError::NotFound)
+            );
+            assert_eq!(
+                view.stat(&VfsPath::parse("/home/providers.json").unwrap())
+                    .await,
+                Err(VfsError::NotFound)
+            );
+            assert_eq!(
+                view.stat(&VfsPath::parse("/home").unwrap()).await,
+                Err(VfsError::NotFound)
+            );
+            let root_names: Vec<String> = view
+                .readdir(&VfsPath::root())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|e| e.name)
+                .collect();
+            assert_eq!(root_names, vec!["ctx".to_owned()]);
+            let mount_paths: Vec<String> = view
+                .mounts()
+                .unwrap()
+                .into_iter()
+                .map(|m| m.mount_point.as_str().to_owned())
+                .collect();
+            assert_eq!(mount_paths, vec!["/ctx/a".to_owned(), "/ctx/b".to_owned()]);
+
+            // Masked view cannot mutate mount table directly.
+            assert_eq!(
+                view.unbind(&VfsPath::parse("/ctx/a").unwrap()),
+                Err(VfsError::ReadOnly)
+            );
+
+            // Live parent unbind immediately revokes read & open handle access on masked view.
+            let h_b = view
+                .open(&VfsPath::parse("/ctx/b/b.txt").unwrap(), false)
+                .await
+                .unwrap();
+            assert_eq!(view.read_handle(h_b).await.unwrap(), b"beta");
+            assert!(parent.unbind(&VfsPath::parse("/ctx/b").unwrap()).unwrap());
+            assert_eq!(
+                view.read(&VfsPath::parse("/ctx/b/b.txt").unwrap()).await,
+                Err(VfsError::NotFound)
+            );
+            assert_eq!(view.read_handle(h_b).await, Err(VfsError::NotFound));
+
+            // Live parent bind immediately appears in masked view.
+            parent
+                .bind(VfsPath::parse("/ctx/c").unwrap(), ctx_c, false, "ctx-c")
+                .unwrap();
+            assert_eq!(
+                view.read(&VfsPath::parse("/ctx/c/c.txt").unwrap())
+                    .await
+                    .unwrap(),
+                b"gamma"
+            );
+
+            // Live parent invalidation immediately invalidates masked view.
+            parent.invalidate();
+            assert!(view.is_invalidated());
+            assert_eq!(
+                view.read(&VfsPath::parse("/ctx/a/a.txt").unwrap()).await,
+                Err(VfsError::SessionInvalidated)
             );
         });
     }

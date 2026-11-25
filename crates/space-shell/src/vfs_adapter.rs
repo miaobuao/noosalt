@@ -24,7 +24,7 @@ pub(crate) fn drive<'a, F: std::future::Future + 'a>(
     send_wrapper::SendWrapper::new(Box::pin(fut))
 }
 
-fn is_tmp_path(norm: &Path) -> bool {
+pub(crate) fn is_tmp_path(norm: &Path) -> bool {
     norm == Path::new("/tmp") || norm.starts_with("/tmp")
 }
 

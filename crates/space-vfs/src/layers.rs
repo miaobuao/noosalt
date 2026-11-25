@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use crate::{
-    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk, VfsStat,
-    VfsWritePolicy,
+    ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion, VfsNodeKind,
+    VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
 
 /// Enforces strict read-only semantics on any underlying backend.
@@ -97,6 +97,37 @@ impl VfsBackend for ReadOnlyBackend {
         _path: &'a VfsPath,
         _data: &'a [u8],
         _policy: VfsWritePolicy,
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async { Err(VfsError::ReadOnly) })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        self.inner.file_history(path)
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        self.inner.read_tips(path)
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        self.inner.read_version(path, version_hex)
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        _parent_version_hexes: &'a [String],
+        _data: &'a [u8],
     ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
         Box::pin(async { Err(VfsError::ReadOnly) })
     }
@@ -237,6 +268,51 @@ impl VfsBackend for SubtreeBackend {
         Box::pin(async move {
             let full = self.translate(path)?;
             self.inner.write_with_policy(&full, data, policy).await
+        })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.file_history(&full).await
+        })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.read_tips(&full).await
+        })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner.read_version(&full, version_hex).await
+        })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        parent_version_hexes: &'a [String],
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            let full = self.translate(path)?;
+            self.inner
+                .merge_write(&full, parent_version_hexes, data)
+                .await
         })
     }
 }
@@ -454,6 +530,76 @@ impl VfsBackend for SingleFileBackend {
             }
             self.inner
                 .write_with_policy(&self.target_path, data, policy)
+                .await
+        })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner.file_history(&self.target_path).await
+        })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner.read_tips(&self.target_path).await
+        })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move {
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::NotFound);
+            }
+            self.inner
+                .read_version(&self.target_path, version_hex)
+                .await
+        })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        parent_version_hexes: &'a [String],
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            if !self.writable {
+                return Err(VfsError::ReadOnly);
+            }
+            if path.is_root() {
+                return Err(VfsError::IsADirectory);
+            }
+            if !self.matches_file(path) {
+                return Err(VfsError::PermissionDenied);
+            }
+            self.inner
+                .merge_write(&self.target_path, parent_version_hexes, data)
                 .await
         })
     }

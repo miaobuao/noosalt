@@ -20,7 +20,7 @@ mod wasm {
 
     use send_wrapper::SendWrapper;
     use serde::Serialize;
-    use space_shell::{ShellSession, TerminalSession, TerminalStatusKind};
+    use space_shell::{ShellFsPolicy, ShellSession, TerminalSession, TerminalStatusKind};
     use space_vfs::{
         Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsStat,
         VfsWritePolicy,
@@ -404,8 +404,18 @@ mod wasm {
             })
         }
 
-        pub fn exec(&self, cwd: Option<String>, command: String) -> js_sys::Promise {
+        pub fn exec(
+            &self,
+            cwd: Option<String>,
+            command: String,
+            read_only: Option<bool>,
+        ) -> js_sys::Promise {
             let slot = Rc::clone(&self.session);
+            let policy = if read_only.unwrap_or(false) {
+                ShellFsPolicy::read_only()
+            } else {
+                ShellFsPolicy::read_write()
+            };
             future_to_promise(async move {
                 let parsed_cwd = match cwd {
                     Some(raw) => Some(
@@ -425,7 +435,9 @@ mod wasm {
                 let Some(sh) = guard.inner.as_mut() else {
                     return Err(JsValue::from(JsError::new("shell session unavailable")));
                 };
-                let out = sh.execute(parsed_cwd.as_ref(), &command).await;
+                let out = sh
+                    .execute_with_policy(parsed_cwd.as_ref(), &command, policy)
+                    .await;
                 drop(guard);
                 let obj = js_sys::Object::new();
                 js_sys::Reflect::set(&obj, &"stdout".into(), &JsValue::from_str(&out.stdout))?;

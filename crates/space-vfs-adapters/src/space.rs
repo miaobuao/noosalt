@@ -233,6 +233,23 @@ where
         .collect())
 }
 
+async fn read_version_by_ref<R, O>(
+    runtime: &RuntimeHandle<R, O>,
+    target: ResourceRef,
+    version_hex_str: &str,
+) -> Result<Vec<u8>, VfsError>
+where
+    R: InstallationRepository + Send + 'static,
+    O: ObjectRepository + Send + 'static,
+{
+    let ver = parse_version_hex(version_hex_str).ok_or(VfsError::NotFound)?;
+    let read = runtime
+        .read_file_version_committed(target, ver)
+        .await
+        .map_err(map_runtime_err)?;
+    Ok(read.bytes)
+}
+
 async fn merge_write_by_ref<R, O>(
     runtime: &RuntimeHandle<R, O>,
     target: ResourceRef,
@@ -548,6 +565,15 @@ where
         read_tips_by_ref(&self.runtime, target).await
     }
 
+    pub async fn read_version(
+        &self,
+        path: &VfsPath,
+        version_hex: &str,
+    ) -> Result<Vec<u8>, VfsError> {
+        let target = self.resolve_file_ref(path).await?;
+        read_version_by_ref(&self.runtime, target, version_hex).await
+    }
+
     pub async fn merge_write(
         &self,
         path: &VfsPath,
@@ -767,6 +793,13 @@ where
         read_tips_by_ref(&self.runtime, self.target).await
     }
 
+    pub async fn read_version(&self, version_hex: &str) -> Result<Vec<u8>, VfsError> {
+        if self.kind == VfsNodeKind::Directory {
+            return Err(VfsError::IsADirectory);
+        }
+        read_version_by_ref(&self.runtime, self.target, version_hex).await
+    }
+
     pub async fn merge_write(
         &self,
         parent_version_hexes: &[String],
@@ -938,6 +971,39 @@ where
         _to: &'a VfsPath,
     ) -> ScopedFuture<'a, Result<(), VfsError>> {
         Box::pin(async { Err(VfsError::PermissionDenied) })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        Box::pin(async move { SpaceResourceBackend::file_history(self).await })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        Box::pin(async move { SpaceResourceBackend::read_tips(self).await })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move { SpaceResourceBackend::read_version(self, version_hex).await })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        _path: &'a VfsPath,
+        parent_version_hexes: &'a [String],
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            SpaceResourceBackend::merge_write(self, parent_version_hexes, data).await
+        })
     }
 }
 
@@ -1200,6 +1266,39 @@ where
             }
             Ok(())
         })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        Box::pin(async move { SpaceBackend::file_history(self, path).await })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        Box::pin(async move { SpaceBackend::read_tips(self, path).await })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move { SpaceBackend::read_version(self, path, version_hex).await })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        parent_version_hexes: &'a [String],
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(
+            async move { SpaceBackend::merge_write(self, path, parent_version_hexes, data).await },
+        )
     }
 }
 

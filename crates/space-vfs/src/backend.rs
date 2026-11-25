@@ -272,4 +272,39 @@ pub trait VfsBackend: Send + Sync {
         let _ = path;
         Box::pin(async { Err(VfsError::Unsupported) })
     }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        _parent_version_hexes: &'a [String],
+        _data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        let _ = path;
+        Box::pin(async { Err(VfsError::Unsupported) })
+    }
 }

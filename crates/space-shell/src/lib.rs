@@ -11,13 +11,17 @@
 )]
 
 pub mod builtins;
+pub mod permission_fs;
 pub mod session;
 pub mod vfs_adapter;
 
 pub use builtins::{AppCopyBuiltin, CrdtBuiltin, is_reserved_system_package, is_valid_package_id};
+pub use permission_fs::{
+    FsOperation, FsPermissionHook, PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle,
+};
 pub use session::{
     ShellOutput, ShellSession, TerminalCommandRecord, TerminalPollResult, TerminalSession,
-    TerminalStatusKind, build_noosalt_bash,
+    TerminalStatusKind, build_noosalt_bash, build_noosalt_bash_with_policy,
 };
 
 #[cfg(test)]
@@ -469,5 +473,174 @@ cat /space/docs/list.txt /space/docs/out.txt
                 });
             }
         }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn permission_fs_read_only_allows_inspection_and_blocks_all_mutations() {
+        let ns = test_namespace();
+        let mut sh = ShellSession::new(Arc::clone(&ns));
+
+        // Seed files and a CRDT doc under normal read-write mode.
+        let seed = sh
+            .execute(
+                None,
+                "mkdir -p /space/docs && printf 'hello world\nsecond line\n' > /space/docs/note.txt && crdt init /space/docs/doc.noocrdt && crdt insert /space/docs/doc.noocrdt 0 hello",
+            )
+            .await;
+        assert_eq!(seed.exit_code, 0, "seed failed: {}", seed.stderr);
+
+        // Read-only policy permits ls, find, grep, cat, wc, and crdt show.
+        let ro_read = sh
+            .execute_with_policy(
+                Some(&VfsPath::parse("/space").unwrap()),
+                "ls /space/docs && find /space -name '*.txt' && grep -n hello /space/docs/note.txt && cat /space/docs/note.txt | wc -l && crdt show /space/docs/doc.noocrdt",
+                ShellFsPolicy::read_only(),
+            )
+            .await;
+        assert_eq!(ro_read.exit_code, 0, "ro read failed: {}", ro_read.stderr);
+        assert!(ro_read.stdout.contains("note.txt"));
+        assert!(ro_read.stdout.contains("/space/docs/note.txt"));
+        assert!(ro_read.stdout.contains("1:hello world"));
+        assert!(ro_read.stdout.contains("hello"));
+
+        // Every mutating operation is denied under strict read-only policy.
+        for cmd in [
+            "echo blocked > /space/docs/new.txt",
+            "echo blocked >> /space/docs/note.txt",
+            "mkdir /space/docs/sub",
+            "rm /space/docs/note.txt",
+            "mv /space/docs/note.txt /space/docs/moved.txt",
+            "cp /space/docs/note.txt /space/docs/copy.txt",
+            "touch /space/docs/note.txt",
+            "chmod 777 /space/docs/note.txt",
+            "echo blocked > /tmp/scratch.txt",
+            "crdt insert /space/docs/doc.noocrdt 0 hacked",
+            "app-copy /sys/apps/com.noosalt.demo /space/apps/u.alice.blocked",
+        ] {
+            let res = sh
+                .execute_with_policy(None, cmd, ShellFsPolicy::read_only())
+                .await;
+            assert_ne!(res.exit_code, 0, "expected read-only denial for: {cmd}");
+        }
+
+        // Verify original contents remain intact and blocked files were never created.
+        assert_eq!(
+            ns.read(&VfsPath::parse("/space/docs/note.txt").unwrap())
+                .await
+                .unwrap(),
+            b"hello world\nsecond line\n"
+        );
+        assert!(
+            ns.stat(&VfsPath::parse("/space/docs/new.txt").unwrap())
+                .await
+                .is_err()
+        );
+        assert!(
+            ns.stat(&VfsPath::parse("/space/apps/u.alice.blocked").unwrap())
+                .await
+                .is_err()
+        );
+
+        // `read_only_with_tmp` permits /tmp writes while still blocking /space writes and moves into /tmp.
+        let tmp_ok = sh
+            .execute_with_policy(
+                None,
+                "echo tmp-ok > /tmp/ok.txt && cat /tmp/ok.txt",
+                ShellFsPolicy::read_only_with_tmp(),
+            )
+            .await;
+        assert_eq!(tmp_ok.exit_code, 0, "tmp write failed: {}", tmp_ok.stderr);
+        assert_eq!(tmp_ok.stdout.trim(), "tmp-ok");
+
+        for blocked in [
+            "echo nope > /space/docs/blocked.txt",
+            "mv /space/docs/note.txt /tmp/stolen.txt",
+        ] {
+            let res = sh
+                .execute_with_policy(None, blocked, ShellFsPolicy::read_only_with_tmp())
+                .await;
+            assert_ne!(res.exit_code, 0, "expected denial for: {blocked}");
+        }
+
+        // Session default policy is restored after scoped overrides, and cwd is preserved.
+        assert_eq!(sh.cwd.as_str(), "/space");
+        assert_eq!(sh.policy(), ShellFsPolicy::read_write());
+        let rw_after = sh
+            .execute(None, "echo restored > docs/after.txt && cat docs/after.txt")
+            .await;
+        assert_eq!(
+            rw_after.exit_code, 0,
+            "rw restore failed: {}",
+            rw_after.stderr
+        );
+        assert_eq!(rw_after.stdout.trim(), "restored");
+    }
+
+    #[cfg_attr(target_arch = "wasm32", wasm_bindgen_test::wasm_bindgen_test)]
+    #[cfg_attr(not(target_arch = "wasm32"), tokio::test)]
+    async fn permission_fs_custom_hook_and_mode_bit_stripping() {
+        use std::path::Path;
+
+        use bashkit::{FsBackend, PosixFs};
+
+        use crate::vfs_adapter::SpaceNamespaceBackend;
+
+        struct DenySecretHook;
+
+        impl FsPermissionHook for DenySecretHook {
+            fn check(&self, _op: FsOperation, path: &Path) -> std::result::Result<(), String> {
+                if path == Path::new("/space/secret.txt") {
+                    return Err("blocked by custom hook".to_owned());
+                }
+                Ok(())
+            }
+        }
+
+        let ns = test_namespace();
+        ns.write(&VfsPath::parse("/space/public.txt").unwrap(), b"pub")
+            .await
+            .unwrap();
+        ns.write(&VfsPath::parse("/space/secret.txt").unwrap(), b"sec")
+            .await
+            .unwrap();
+
+        let policy = ShellFsPolicyHandle::new(ShellFsPolicy::read_only());
+        let perm = PermissionFsBackend::with_hook(
+            SpaceNamespaceBackend::new(Arc::clone(&ns)),
+            policy.clone(),
+            Arc::new(DenySecretHook),
+        );
+
+        let st_ro = perm.stat(Path::new("/space/public.txt")).await.unwrap();
+        assert_eq!(
+            st_ro.mode & 0o222,
+            0,
+            "read-only stat must strip write bits"
+        );
+        let entries_ro = perm.read_dir(Path::new("/space")).await.unwrap();
+        let pub_entry = entries_ro.iter().find(|e| e.name == "public.txt").unwrap();
+        assert_eq!(pub_entry.metadata.mode & 0o222, 0);
+
+        let secret_err = perm.read(Path::new("/space/secret.txt")).await.unwrap_err();
+        assert!(secret_err.to_string().contains("blocked by custom hook"));
+
+        policy.set(ShellFsPolicy::read_write());
+        let st_rw = perm.stat(Path::new("/space/public.txt")).await.unwrap();
+        assert_ne!(
+            st_rw.mode & 0o200,
+            0,
+            "read-write stat must preserve write bit"
+        );
+
+        // Ensure PosixFs wrapper over PermissionFsBackend enforces hook inside Bash.
+        let mut bash = bashkit::Bash::builder()
+            .fs(Arc::new(PosixFs::new(perm)))
+            .build();
+        let blocked = bash.exec("cat /space/secret.txt").await.unwrap();
+        assert_ne!(blocked.exit_code, 0);
+        let allowed = bash.exec("cat /space/public.txt").await.unwrap();
+        assert_eq!(allowed.exit_code, 0);
+        assert_eq!(allowed.stdout, "pub");
     }
 }

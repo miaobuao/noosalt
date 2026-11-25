@@ -10,6 +10,8 @@ use bashkit::{
 use crdt_doc::{CrdtDoc, DocEdit};
 use space_vfs::{Namespace, VfsError, VfsNodeKind, VfsPath, VfsWritePolicy};
 
+use crate::permission_fs::ShellFsPolicyHandle;
+
 const MAX_PACKAGE_ID_LEN: usize = 128;
 
 pub fn is_valid_package_id(id: &str) -> bool {
@@ -454,11 +456,16 @@ fn copy_dir_recursive_managers_only<'a>(
 /// and enforcing `ManagersOnly` write policy under `/space/apps`.
 pub struct AppCopyBuiltin {
     ns: Arc<Namespace>,
+    policy: ShellFsPolicyHandle,
 }
 
 impl AppCopyBuiltin {
     pub fn new(ns: Arc<Namespace>) -> Self {
-        Self { ns }
+        Self::with_policy(ns, ShellFsPolicyHandle::read_write())
+    }
+
+    pub fn with_policy(ns: Arc<Namespace>, policy: ShellFsPolicyHandle) -> Self {
+        Self { ns, policy }
     }
 }
 
@@ -481,6 +488,15 @@ impl Builtin for AppCopyBuiltin {
         ) else {
             return Ok(ExecResult::err("app-copy: invalid path\n", 1));
         };
+        if !self.policy.is_write_allowed(&dst) {
+            return Ok(ExecResult::err(
+                format!(
+                    "app-copy: permission denied: read-only shell policy for {}\n",
+                    dst.display()
+                ),
+                1,
+            ));
+        }
         let Some(pkg_id) = dst.file_name().and_then(|n| n.to_str()) else {
             return Ok(ExecResult::err(
                 "app-copy: destination must be a valid reverse-DNS package directory\n",

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use space_vfs::{Namespace, VfsPath};
 
 use crate::builtins::{AppCopyBuiltin, CrdtBuiltin};
+use crate::permission_fs::{PermissionFsBackend, ShellFsPolicy, ShellFsPolicyHandle};
 use crate::vfs_adapter::SpaceNamespaceBackend;
 
 const DEFAULT_MAX_COMMANDS: usize = 50_000;
@@ -45,8 +46,17 @@ pub struct TerminalCommandRecord {
 }
 
 pub fn build_noosalt_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> BashBuilder {
+    build_noosalt_bash_with_policy(ns, initial_cwd, ShellFsPolicyHandle::read_write())
+}
+
+pub fn build_noosalt_bash_with_policy(
+    ns: Arc<Namespace>,
+    initial_cwd: Option<&VfsPath>,
+    policy: ShellFsPolicyHandle,
+) -> BashBuilder {
     let backend = SpaceNamespaceBackend::new(Arc::clone(&ns));
-    let fs: Arc<dyn bashkit::FileSystem> = Arc::new(PosixFs::new(backend));
+    let permissioned = PermissionFsBackend::new(backend, policy.clone());
+    let fs: Arc<dyn bashkit::FileSystem> = Arc::new(PosixFs::new(permissioned));
     let cwd = initial_cwd
         .map(|p| PathBuf::from(p.as_str()))
         .unwrap_or_else(|| PathBuf::from("/"));
@@ -65,7 +75,10 @@ pub fn build_noosalt_bash(ns: Arc<Namespace>, initial_cwd: Option<&VfsPath>) -> 
         .hostname("noosalt")
         .limits(limits)
         .builtin("crdt", Box::new(CrdtBuiltin))
-        .builtin("app-copy", Box::new(AppCopyBuiltin::new(ns)))
+        .builtin(
+            "app-copy",
+            Box::new(AppCopyBuiltin::with_policy(ns, policy)),
+        )
 }
 
 fn single_quote(s: &str) -> String {
@@ -75,20 +88,45 @@ fn single_quote(s: &str) -> String {
 pub struct ShellSession {
     bash: Bash,
     ns: Arc<Namespace>,
+    policy: ShellFsPolicyHandle,
     pub cwd: VfsPath,
 }
 
 impl ShellSession {
     pub fn new(ns: Arc<Namespace>) -> Self {
-        let bash = build_noosalt_bash(Arc::clone(&ns), None).build();
+        Self::new_with_policy(ns, ShellFsPolicy::read_write())
+    }
+
+    pub fn new_with_policy(ns: Arc<Namespace>, default_policy: ShellFsPolicy) -> Self {
+        let policy = ShellFsPolicyHandle::new(default_policy);
+        let bash = build_noosalt_bash_with_policy(Arc::clone(&ns), None, policy.clone()).build();
         Self {
             bash,
             ns,
+            policy,
             cwd: VfsPath::root(),
         }
     }
 
+    pub fn namespace(&self) -> &Arc<Namespace> {
+        &self.ns
+    }
+
+    pub fn policy(&self) -> ShellFsPolicy {
+        self.policy.get()
+    }
+
     pub async fn execute(&mut self, cwd_override: Option<&VfsPath>, script: &str) -> ShellOutput {
+        self.execute_with_policy(cwd_override, script, self.policy.get())
+            .await
+    }
+
+    pub async fn execute_with_policy(
+        &mut self,
+        cwd_override: Option<&VfsPath>,
+        script: &str,
+        policy: ShellFsPolicy,
+    ) -> ShellOutput {
         if self.ns.is_invalidated() {
             return ShellOutput {
                 stdout: String::new(),
@@ -97,6 +135,8 @@ impl ShellSession {
                 cwd: self.cwd.clone(),
             };
         }
+
+        let _policy_guard = self.policy.scoped_override(policy);
 
         if let Some(target_cwd) = cwd_override
             && *target_cwd != self.cwd

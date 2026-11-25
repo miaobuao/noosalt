@@ -5,8 +5,8 @@ use protocol_types::SpaceId;
 use replica_kernel::authority::Role;
 use replica_kernel::repository::{InstallationRepository, ObjectRepository};
 use space_vfs::{
-    Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsNodeKind, VfsPath, VfsReadChunk,
-    VfsStat, VfsWritePolicy,
+    Namespace, ScopedFuture, VfsBackend, VfsDirEntry, VfsError, VfsFileTip, VfsFileVersion,
+    VfsNodeKind, VfsPath, VfsReadChunk, VfsStat, VfsWritePolicy,
 };
 
 use crate::space::{SpaceBackend, map_runtime_err};
@@ -442,6 +442,81 @@ where
             SpaceBackend::new(self.runtime.clone(), src_space)
                 .rename(&src_rel, &dst_rel)
                 .await
+        })
+    }
+
+    fn file_history<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileVersion>, VfsError>> {
+        Box::pin(async move {
+            match self.resolve(path).await? {
+                MultiSpaceTarget::Root => Err(VfsError::IsADirectory),
+                MultiSpaceTarget::SpaceEntry { space, rel, .. } => {
+                    SpaceBackend::new(self.runtime.clone(), space)
+                        .file_history(&rel)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn read_tips<'a>(
+        &'a self,
+        path: &'a VfsPath,
+    ) -> ScopedFuture<'a, Result<Vec<VfsFileTip>, VfsError>> {
+        Box::pin(async move {
+            match self.resolve(path).await? {
+                MultiSpaceTarget::Root => Err(VfsError::IsADirectory),
+                MultiSpaceTarget::SpaceEntry { space, rel, .. } => {
+                    SpaceBackend::new(self.runtime.clone(), space)
+                        .read_tips(&rel)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn read_version<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        version_hex: &'a str,
+    ) -> ScopedFuture<'a, Result<Vec<u8>, VfsError>> {
+        Box::pin(async move {
+            match self.resolve(path).await? {
+                MultiSpaceTarget::Root => Err(VfsError::IsADirectory),
+                MultiSpaceTarget::SpaceEntry { space, rel, .. } => {
+                    SpaceBackend::new(self.runtime.clone(), space)
+                        .read_version(&rel, version_hex)
+                        .await
+                }
+            }
+        })
+    }
+
+    fn merge_write<'a>(
+        &'a self,
+        path: &'a VfsPath,
+        parent_version_hexes: &'a [String],
+        data: &'a [u8],
+    ) -> ScopedFuture<'a, Result<Option<String>, VfsError>> {
+        Box::pin(async move {
+            match self.resolve(path).await? {
+                MultiSpaceTarget::Root => {
+                    self.reject_root_or_readonly(self.writable, true)?;
+                    unreachable!()
+                }
+                MultiSpaceTarget::SpaceEntry {
+                    space,
+                    writable,
+                    rel,
+                } => {
+                    self.reject_root_or_readonly(writable, rel.is_root())?;
+                    SpaceBackend::new(self.runtime.clone(), space)
+                        .merge_write(&rel, parent_version_hexes, data)
+                        .await
+                }
+            }
         })
     }
 }
