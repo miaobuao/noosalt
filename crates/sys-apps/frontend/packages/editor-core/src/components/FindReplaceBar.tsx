@@ -35,6 +35,21 @@ export interface FindReplaceBarProps {
   onClose: () => void;
 }
 
+const INPUT_WRAP_BASE =
+  "flex h-[30px] min-w-[160px] max-w-[340px] flex-1 items-center gap-1.5 rounded-ns-xs border bg-ns-surface px-2 transition-colors duration-140 focus-within:border-ns-primary";
+const INPUT_BASE =
+  "min-w-0 flex-1 border-0 bg-transparent p-0 font-mono text-[12.5px] text-ns-ink outline-none placeholder:font-sans placeholder:text-ns-muted";
+const ICON_BTN_BASE =
+  "inline-flex h-7 w-7 cursor-pointer items-center justify-center rounded-ns-xs border font-mono text-[11.5px] font-semibold transition duration-140 disabled:cursor-not-allowed disabled:opacity-40";
+const FLAG_BTN_BASE =
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ns-xs border px-[7px] font-mono text-[11.5px] font-semibold transition duration-140";
+const ACTIVE_TONE =
+  "border-ns-primary/35 bg-ns-primary-container text-ns-on-primary-container";
+const IDLE_TONE =
+  "border-transparent bg-transparent text-ns-muted hover:not-disabled:bg-ns-surface-high hover:not-disabled:text-ns-ink";
+const ACTION_BTN_CLASS =
+  "inline-flex h-7 cursor-pointer items-center justify-center rounded-ns-xs border border-ns-border bg-ns-surface px-2.5 font-sans text-[12px] font-semibold text-ns-ink transition duration-140 hover:not-disabled:bg-ns-surface-high disabled:cursor-not-allowed disabled:opacity-40";
+
 export function FindReplaceBar(props: FindReplaceBarProps) {
   let findInputEl: HTMLInputElement | undefined;
 
@@ -71,12 +86,15 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
 
   return (
     <Show when={props.open}>
-      <div class="find-bar" role="search">
-        <div class="find-row">
+      <div
+        class="flex shrink-0 flex-col gap-1.5 border-b border-ns-border bg-ns-surface-low px-3.5 py-2"
+        role="search"
+      >
+        <div class="flex min-w-0 flex-wrap items-center gap-1.5">
           <Show when={!props.readOnly}>
             <button
               type="button"
-              class={`find-icon-btn${props.showReplace ? " active" : ""}`}
+              class={`${ICON_BTN_BASE} ${props.showReplace ? ACTIVE_TONE : IDLE_TONE}`}
               title={props.dict.toggleReplace}
               aria-label={props.dict.toggleReplace}
               aria-expanded={props.showReplace}
@@ -91,11 +109,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
                 stroke-width="2.1"
                 stroke-linecap="round"
                 stroke-linejoin="round"
-                style={{
-                  transform: props.showReplace ? "rotate(90deg)" : "none",
-                  transition:
-                    "transform var(--ns-duration-fast) var(--ns-ease-standard)",
-                }}
+                class={`transition-transform duration-140 ${props.showReplace ? "rotate-90" : ""}`}
               >
                 <polyline points="9 18 15 12 9 6" />
               </svg>
@@ -103,14 +117,14 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
           </Show>
 
           <div
-            class={`find-input-wrap${
-              props.stats.invalidRegex ? " invalid" : ""
+            class={`${INPUT_WRAP_BASE} ${
+              props.stats.invalidRegex ? "border-ns-error" : "border-ns-border"
             }`}
           >
             <input
               ref={findInputEl}
               type="text"
-              class="find-input"
+              class={INPUT_BASE}
               placeholder={props.dict.findPlaceholder}
               value={props.query.search}
               onInput={(e) =>
@@ -129,10 +143,10 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             />
             <Show when={counterText()}>
               <span
-                class={`find-counter${
+                class={`font-mono text-[11px] whitespace-nowrap tabular-nums ${
                   props.stats.invalidRegex || props.stats.total === 0
-                    ? " warn"
-                    : ""
+                    ? "text-ns-error"
+                    : "text-ns-muted"
                 }`}
               >
                 {counterText()}
@@ -140,10 +154,10 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </Show>
           </div>
 
-          <div class="find-flags">
+          <div class="inline-flex shrink-0 items-center gap-[3px]">
             <button
               type="button"
-              class={`find-flag-btn${props.query.caseSensitive ? " active" : ""}`}
+              class={`${FLAG_BTN_BASE} ${props.query.caseSensitive ? ACTIVE_TONE : IDLE_TONE}`}
               title={props.dict.matchCase}
               aria-pressed={props.query.caseSensitive}
               onClick={() =>
@@ -156,7 +170,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </button>
             <button
               type="button"
-              class={`find-flag-btn${props.query.wholeWord ? " active" : ""}`}
+              class={`${FLAG_BTN_BASE} ${props.query.wholeWord ? ACTIVE_TONE : IDLE_TONE}`}
               title={props.dict.wholeWord}
               aria-pressed={props.query.wholeWord}
               onClick={() =>
@@ -167,7 +181,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </button>
             <button
               type="button"
-              class={`find-flag-btn${props.query.regexp ? " active" : ""}`}
+              class={`${FLAG_BTN_BASE} ${props.query.regexp ? ACTIVE_TONE : IDLE_TONE}`}
               title={props.dict.useRegex}
               aria-pressed={props.query.regexp}
               onClick={() =>
@@ -178,10 +192,10 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </button>
           </div>
 
-          <div class="find-nav">
+          <div class="inline-flex shrink-0 items-center gap-[3px]">
             <button
               type="button"
-              class="find-icon-btn"
+              class={`${ICON_BTN_BASE} ${IDLE_TONE}`}
               title={props.dict.prevMatch}
               aria-label={props.dict.prevMatch}
               disabled={!hasMatches()}
@@ -202,7 +216,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </button>
             <button
               type="button"
-              class="find-icon-btn"
+              class={`${ICON_BTN_BASE} ${IDLE_TONE}`}
               title={props.dict.nextMatch}
               aria-label={props.dict.nextMatch}
               disabled={!hasMatches()}
@@ -223,7 +237,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
             </button>
             <button
               type="button"
-              class="find-icon-btn"
+              class={`${ICON_BTN_BASE} ${IDLE_TONE}`}
               title={props.dict.closeFind}
               aria-label={props.dict.closeFind}
               onClick={() => props.onClose()}
@@ -246,12 +260,12 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
         </div>
 
         <Show when={props.showReplace && !props.readOnly}>
-          <div class="find-row replace-row">
-            <span class="find-row-spacer" aria-hidden="true" />
-            <div class="find-input-wrap">
+          <div class="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span class="w-7 shrink-0" aria-hidden="true" />
+            <div class={`${INPUT_WRAP_BASE} border-ns-border`}>
               <input
                 type="text"
-                class="find-input"
+                class={INPUT_BASE}
                 placeholder={props.dict.replacePlaceholder}
                 value={props.query.replace}
                 onInput={(e) =>
@@ -269,10 +283,10 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
                 }}
               />
             </div>
-            <div class="find-replace-actions">
+            <div class="inline-flex shrink-0 items-center gap-[3px]">
               <button
                 type="button"
-                class="find-action-btn"
+                class={ACTION_BTN_CLASS}
                 disabled={!hasMatches()}
                 onClick={() => props.onReplaceOne()}
               >
@@ -280,7 +294,7 @@ export function FindReplaceBar(props: FindReplaceBarProps) {
               </button>
               <button
                 type="button"
-                class="find-action-btn"
+                class={ACTION_BTN_CLASS}
                 disabled={!hasMatches()}
                 onClick={() => props.onReplaceAll()}
               >

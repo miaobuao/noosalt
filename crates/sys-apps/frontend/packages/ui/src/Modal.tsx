@@ -1,4 +1,6 @@
-import { Show, createEffect, createSignal, onCleanup, type JSX } from "solid-js";
+import { Show, createEffect, createSignal, type JSX } from "solid-js";
+import * as Dialog from "@kobalte/core/dialog";
+import { cn } from "./cn";
 
 export interface PromptModalProps {
   open: boolean;
@@ -24,87 +26,98 @@ export function PromptModal(props: PromptModalProps) {
   createEffect(() => {
     if (!props.open) return;
     setVal(props.initialValue || "");
-
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        props.onResult(null);
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    onCleanup(() => document.removeEventListener("keydown", onKey, true));
-
-    requestAnimationFrame(() => {
-      if (props.hasInput && inputRef) {
-        inputRef.focus();
-        if (props.selectStem && inputRef.value) {
-          const dot = inputRef.value.lastIndexOf(".");
-          inputRef.setSelectionRange(0, dot > 0 ? dot : inputRef.value.length);
-        } else {
-          inputRef.select();
-        }
-      } else {
-        confirmRef?.focus();
-      }
-    });
   });
 
   const confirmDisabled = () => !!props.hasInput && val().trim().length === 0;
 
   return (
-    <Show when={props.open}>
-      <div
-        class="ns-modal-backdrop"
-        onClick={(e) => {
-          if (e.target === e.currentTarget) props.onResult(null);
-        }}
-      >
-        <div class="ns-modal" role="dialog" aria-modal="true">
-          <h3 class="ns-modal-title">{props.title}</h3>
-          <Show when={props.body}>
-            {(b) => <div class="ns-modal-body">{b()}</div>}
-          </Show>
-          <Show when={props.hasInput}>
-            <input
-              ref={inputRef}
-              type="text"
-              class="ns-input"
-              value={val()}
-              placeholder={props.placeholder || ""}
-              onInput={(e) => setVal(e.currentTarget.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !confirmDisabled()) {
-                  e.preventDefault();
-                  props.onResult(val().trim());
+    <Dialog.Root
+      open={props.open}
+      onOpenChange={(open) => {
+        if (!open) props.onResult(null);
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay class="ns-modal-backdrop fixed inset-0 z-999 bg-ns-scrim" />
+        <div class="pointer-events-none fixed inset-0 z-1000 flex items-center justify-center p-4">
+          <Dialog.Content
+            class="ns-modal pointer-events-auto flex w-full max-w-[400px] flex-col gap-4 rounded-ns-xl bg-ns-surface-high p-6 text-ns-ink shadow-[0_12px_36px_rgba(0,0,0,0.22)] outline-none"
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              requestAnimationFrame(() => {
+                if (props.hasInput && inputRef) {
+                  inputRef.focus();
+                  if (props.selectStem && inputRef.value) {
+                    const dot = inputRef.value.lastIndexOf(".");
+                    inputRef.setSelectionRange(0, dot > 0 ? dot : inputRef.value.length);
+                  } else {
+                    inputRef.select();
+                  }
+                } else {
+                  confirmRef?.focus();
                 }
-              }}
-            />
-          </Show>
-          <Show when={props.children}>
-            <div class="ns-modal-extra">{props.children}</div>
-          </Show>
-          <div class="ns-modal-actions">
-            <Show when={!props.singleAction}>
-              <button
-                type="button"
-                class="ns-btn ns-btn-text"
-                onClick={() => props.onResult(null)}
-              >
-                {props.cancelLabel}
-              </button>
+              });
+            }}
+          >
+            <Dialog.Title class="ns-modal-title m-0 text-[18px] font-semibold text-ns-ink">
+              {props.title}
+            </Dialog.Title>
+            <Show when={props.body}>
+              {(b) => (
+                <Dialog.Description class="ns-modal-body text-[12.5px] leading-relaxed text-ns-muted">
+                  {b()}
+                </Dialog.Description>
+              )}
             </Show>
-            <button
-              ref={confirmRef}
-              type="button"
-              class={props.destructive ? "ns-btn ns-btn-danger" : "ns-btn ns-btn-primary"}
-              disabled={confirmDisabled()}
-              onClick={() => props.onResult(props.hasInput ? val().trim() : true)}
-            >
-              {props.confirmLabel}
-            </button>
-          </div>
+            <Show when={props.hasInput}>
+              <input
+                ref={inputRef}
+                type="text"
+                class="ns-input w-full rounded-ns-sm border-2 border-transparent bg-ns-surface-low px-3.5 py-2 text-[14px] text-ns-ink outline-none focus:border-ns-primary"
+                value={val()}
+                placeholder={props.placeholder || ""}
+                onInput={(e) => setVal(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !confirmDisabled()) {
+                    e.preventDefault();
+                    props.onResult(val().trim());
+                  }
+                }}
+              />
+            </Show>
+            <Show when={props.children}>
+              <div class="ns-modal-extra">{props.children}</div>
+            </Show>
+            <div class="ns-modal-actions mt-1 flex justify-end gap-2">
+              <Show when={!props.singleAction}>
+                <button
+                  type="button"
+                  class={cn(
+                    "ns-btn ns-btn-text inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ns-pill px-3 text-[12.5px] font-semibold text-ns-primary hover:bg-ns-surface-container",
+                  )}
+                  onClick={() => props.onResult(null)}
+                >
+                  {props.cancelLabel}
+                </button>
+              </Show>
+              <button
+                ref={confirmRef}
+                type="button"
+                class={cn(
+                  "ns-btn inline-flex min-h-9 cursor-pointer items-center justify-center rounded-ns-pill px-4 text-[12.5px] font-semibold disabled:cursor-not-allowed disabled:opacity-45",
+                  props.destructive
+                    ? "ns-btn-danger bg-ns-error text-ns-on-error hover:brightness-105"
+                    : "ns-btn-primary bg-ns-primary text-ns-on-primary hover:brightness-106",
+                )}
+                disabled={confirmDisabled()}
+                onClick={() => props.onResult(props.hasInput ? val().trim() : true)}
+              >
+                {props.confirmLabel}
+              </button>
+            </div>
+          </Dialog.Content>
         </div>
-      </div>
-    </Show>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

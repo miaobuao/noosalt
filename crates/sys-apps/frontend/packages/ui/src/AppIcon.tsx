@@ -1,4 +1,23 @@
 import { Show, createMemo } from "solid-js";
+import {
+  PKG_AGENT,
+  PKG_APP_STORE,
+  PKG_DESKTOP,
+  PKG_FILES,
+  PKG_MARKDOWN,
+  PKG_MEMBERS,
+  PKG_TERMINAL,
+  PKG_TEXT_EDITOR,
+} from "@noosalt/sdk";
+import {
+  AppWindowIcon,
+  FileTextIcon,
+  FolderIcon,
+  Grid2x2PlusIcon,
+  SparklesIcon,
+  SquareTerminalIcon,
+  UsersIcon,
+} from "./icons";
 
 export interface AppIconProps {
   appId: string;
@@ -8,6 +27,17 @@ export interface AppIconProps {
   radius?: number;
   class?: string;
 }
+
+const BUILTIN_ACCENTS: Record<string, string> = {
+  [PKG_DESKTOP]: "#3145D2",
+  [PKG_FILES]: "#2563EB",
+  [PKG_MEMBERS]: "#10B981",
+  [PKG_APP_STORE]: "#7C3AED",
+  [PKG_TERMINAL]: "#0F172A",
+  [PKG_MARKDOWN]: "#6366F1",
+  [PKG_TEXT_EDITOR]: "#F59E0B",
+  [PKG_AGENT]: "#6366F1",
+};
 
 const PALETTES: ReadonlyArray<readonly [string, string]> = [
   ["#60A5FA", "#2563EB"],
@@ -19,8 +49,9 @@ const PALETTES: ReadonlyArray<readonly [string, string]> = [
 ];
 
 function fallbackGradient(appId: string, accent?: string | null): string {
-  if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) {
-    return `linear-gradient(145deg, color-mix(in srgb, ${accent} 80%, #ffffff), ${accent})`;
+  const effectiveAccent = accent ?? BUILTIN_ACCENTS[appId];
+  if (effectiveAccent && /^#[0-9a-fA-F]{6}$/.test(effectiveAccent)) {
+    return `linear-gradient(145deg, color-mix(in srgb, ${effectiveAccent} 80%, #ffffff), ${effectiveAccent})`;
   }
   let h = 0;
   for (let i = 0; i < appId.length; i++) {
@@ -31,6 +62,67 @@ function fallbackGradient(appId: string, accent?: string | null): string {
   return `linear-gradient(145deg, ${from}, ${to})`;
 }
 
+function BuiltinFallbackGlyph(props: { appId: string; size: number }) {
+  const glyphSize = () => Math.round(props.size * 0.54);
+
+  if (props.appId === PKG_FILES) {
+    return <FolderIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_MEMBERS) {
+    return <UsersIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_APP_STORE) {
+    return <Grid2x2PlusIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_TERMINAL) {
+    return <SquareTerminalIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_TEXT_EDITOR) {
+    return <FileTextIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_DESKTOP) {
+    return <AppWindowIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_AGENT) {
+    return <SparklesIcon size={glyphSize()} color="#ffffff" strokeWidth={2} />;
+  }
+  if (props.appId === PKG_MARKDOWN) {
+    return (
+      <svg
+        width={glyphSize()}
+        height={glyphSize()}
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="#ffffff"
+        stroke-width="2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      >
+        <rect x="3" y="5" width="18" height="14" rx="2.5" />
+        <path d="M6.5 15V9l3 3.5L12.5 9v6" />
+        <path d="M16.5 9v6m0 0-2-2m2 2 2-2" />
+      </svg>
+    );
+  }
+  return (
+    <svg
+      width={Math.round(props.size * 0.56)}
+      height={Math.round(props.size * 0.56)}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="#ffffff"
+      stroke-width="2"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    >
+      <rect x="4" y="4" width="6.5" height="6.5" rx="2" fill="rgba(255,255,255,0.28)" />
+      <rect x="13.5" y="4" width="6.5" height="6.5" rx="2" />
+      <rect x="4" y="13.5" width="6.5" height="6.5" rx="2" />
+      <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="2" fill="rgba(255,255,255,0.28)" />
+    </svg>
+  );
+}
+
 export function AppIcon(props: AppIconProps) {
   const size = () => props.size ?? 30;
   const radius = () => props.radius ?? Math.round(size() * 0.28);
@@ -38,7 +130,7 @@ export function AppIcon(props: AppIconProps) {
     const url = props.iconDataUrl;
     if (
       typeof url === "string" &&
-      /^data:image\/(?:svg\+xml|png|webp);base64,[A-Za-z0-9+/=]+$/.test(url)
+      /^data:image\/(?:svg\+xml|png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(url)
     ) {
       return url;
     }
@@ -54,27 +146,13 @@ export function AppIcon(props: AppIconProps) {
         height: `${size()}px`,
         "border-radius": `${radius()}px`,
         background: safeSrc() ? "transparent" : fallbackGradient(props.appId, props.accent),
+        "box-shadow": safeSrc() ? "none" : undefined,
+        filter: safeSrc() ? "drop-shadow(0 2px 5px rgba(15, 23, 42, 0.14))" : undefined,
       }}
     >
       <Show
         when={safeSrc()}
-        fallback={
-          <svg
-            width={Math.round(size() * 0.56)}
-            height={Math.round(size() * 0.56)}
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="#ffffff"
-            stroke-width="2"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          >
-            <rect x="4" y="4" width="6.5" height="6.5" rx="2" fill="rgba(255,255,255,0.28)" />
-            <rect x="13.5" y="4" width="6.5" height="6.5" rx="2" />
-            <rect x="4" y="13.5" width="6.5" height="6.5" rx="2" />
-            <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="2" fill="rgba(255,255,255,0.28)" />
-          </svg>
-        }
+        fallback={<BuiltinFallbackGlyph appId={props.appId} size={size()} />}
       >
         {(src) => <img src={src()} alt="" draggable={false} />}
       </Show>

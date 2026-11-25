@@ -3,5 +3,11 @@ packages:
   - "apps/*"
 minimumReleaseAgeExclude:
   - solid-js@1.9.20
+  - "@tanstack/solid-virtual@3.13.55"
+  - "@tanstack/virtual-core@3.19.13"
+  - lucide-solid@1.78.0
 verifyDepsBeforeRun: false
 trustLockfile: true
+allowBuilds:
+  "@google/genai": false
+  protobufjs: false

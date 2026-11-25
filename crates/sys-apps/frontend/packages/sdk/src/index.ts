@@ -12,6 +12,7 @@ export const PKG_TEXT_EDITOR = "com.noosalt.text-editor" as const;
 export const PKG_MEMBERS = "com.noosalt.members" as const;
 export const PKG_APP_STORE = "com.noosalt.app-store" as const;
 export const PKG_TERMINAL = "com.noosalt.terminal" as const;
+export const PKG_AGENT = "com.noosalt.agent" as const;
 
 export const CONTRACT_SURFACE_DESKTOP = "com.noosalt.surface.desktop@1" as const;
 export const CONTRACT_BUILDER_STATIC = "com.noosalt.builder.static@1" as const;
@@ -29,6 +30,8 @@ export const CAP_SERVICE_BACKGROUND = "com.noosalt.service@1:background" as cons
 export const CAP_MEMBERS_READ = "com.noosalt.members@1:read" as const;
 export const CAP_MEMBERS_MANAGE = "com.noosalt.members@1:manage" as const;
 export const CAP_REALTIME = "com.noosalt.realtime@1" as const;
+export const CAP_NET_HTTP = "com.noosalt.net@1:http" as const;
+export const CAP_HOME_AGENT = "com.noosalt.home@1:agent" as const;
 
 export class NoosaltError extends Error {
   readonly code: NoosaltErrorCode;

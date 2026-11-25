@@ -1,5 +1,6 @@
-@layer noosalt.base;
+@layer theme, base, noosalt.base, components, utilities;
 
+@layer noosalt.base {
 :root {
   color-scheme: light;
   --ns-bg: #eff0f7;
@@ -58,6 +59,35 @@
   --ns-duration-medium: 240ms;
 }
 
+:root[data-ns-theme="dark"] {
+  color-scheme: dark;
+  --ns-bg: #121318;
+  --ns-surface: #1b1c22;
+  --ns-surface-low: #1f2028;
+  --ns-surface-container: #24252e;
+  --ns-surface-high: #2b2c36;
+  --ns-surface-highest: #343541;
+  --ns-ink: #e4e2ea;
+  --ns-muted: #a2a3b2;
+  --ns-primary: #b9c4ff;
+  --ns-on-primary: #0f206c;
+  --ns-primary-container: #23338e;
+  --ns-on-primary-container: #dfe2ff;
+  --ns-secondary-container: #383b4e;
+  --ns-on-secondary-container: #dfe2f8;
+  --ns-tertiary-container: #513850;
+  --ns-on-tertiary-container: #f5d8f2;
+  --ns-error: #ffb4ab;
+  --ns-on-error: #690005;
+  --ns-error-container: #93000a;
+  --ns-on-error-container: #ffdad6;
+  --ns-success: #4ade80;
+  --ns-outline: #8f909f;
+  --ns-outline-variant: #444654;
+  --ns-border: rgba(255, 255, 255, 0.12);
+  --ns-scrim: rgba(0, 0, 0, 0.56);
+}
+
 @media (prefers-color-scheme: dark) {
   :root:not([data-ns-theme="light"]) {
     color-scheme: dark;
@@ -89,7 +119,6 @@
   }
 }
 
-@layer noosalt.base {
 *, *::before, *::after {
   box-sizing: border-box;
 }

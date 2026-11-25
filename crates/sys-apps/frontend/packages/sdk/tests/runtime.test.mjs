@@ -517,3 +517,128 @@ test("native loopback transport uses binary framing, X-Noosalt-Token, replaceSta
   assert.equal(st.creatorUserHex, "aa");
   await api.wm.setActiveWindow(77);
 });
+
+test("Web MessagePort http.stream & http.fetch relay meta/chunks/done, support abort, and expose Plan 9 mount & version RPCs", async () => {
+  const { api, win, parentWindow } = createMockRuntimeHarness();
+  const port = createMockPort("agent");
+  win.dispatch("message", {
+    source: parentWindow,
+    data: {
+      type: "noosalt:init",
+      meta: {
+        appId: "com.noosalt.agent",
+        capabilities: ["com.noosalt.net@1:http", "com.noosalt.home@1:agent"],
+      },
+    },
+    ports: [port],
+  });
+  await api.ready();
+
+  // 1. http.stream over MessagePort relay
+  const chunks = [];
+  const streamP = api.http.stream(
+    {
+      url: "https://api.openai.com/v1/chat/completions",
+      method: "POST",
+      body: { stream: true },
+    },
+    (b) => {
+      chunks.push(new TextDecoder().decode(b));
+    },
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(port.sent[0].payload.method, "http.streamStart");
+  const streamId = port.sent[0].payload.params.streamId;
+  assert.ok(typeof streamId === "string" && streamId.length > 0);
+  port.respond({ id: port.sent[0].payload.id, ok: true, result: { started: true } });
+
+  port.respond({
+    event: "http-stream",
+    streamId,
+    kind: "meta",
+    status: 200,
+    contentType: "text/event-stream",
+  });
+  port.respond({
+    event: "http-stream",
+    streamId,
+    kind: "chunk",
+    bytes: new TextEncoder().encode("data: hi\n\n"),
+  });
+  port.respond({
+    event: "http-stream",
+    streamId,
+    kind: "done",
+  });
+  const metaSeen = await streamP;
+  assert.deepEqual(metaSeen, { status: 200, contentType: "text/event-stream" });
+  assert.deepEqual(chunks, ["data: hi\n\n"]);
+
+  // 2. vfs.readVersionText + sys.requestSpaceMount + sys.revokeMount
+  const verP = api.vfs.readVersionText("/home/sessions/s1.jsonl", "ver_1");
+  await Promise.resolve();
+  assert.equal(port.sent[1].payload.method, "vfs.readVersion");
+  assert.equal(port.sent[1].payload.params.versionHex, "ver_1");
+  port.respond({ id: port.sent[1].payload.id, ok: true, result: { text: "{\"v\":1}\n" } });
+  assert.equal(await verP, "{\"v\":1}\n");
+
+  const mountP = api.sys.requestSpaceMount({
+    spaceHex: "space_a",
+    mountPoint: "/ctx/alpha",
+    spaceSubpath: "/",
+    writable: true,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[2].payload.method, "sys.requestSpaceMount");
+  port.respond({
+    id: port.sent[2].payload.id,
+    ok: true,
+    result: [{ mountPoint: "/ctx/alpha", writable: true, source: "space:space_a:/" }],
+  });
+  const granted = await mountP;
+  assert.equal(granted.length, 1);
+  assert.equal(granted[0].mountPoint, "/ctx/alpha");
+
+  const revokeP = api.sys.revokeMount("/ctx/alpha");
+  await Promise.resolve();
+  assert.equal(port.sent[3].payload.method, "sys.revokeMount");
+  port.respond({ id: port.sent[3].payload.id, ok: true, result: [] });
+  assert.deepEqual(await revokeP, []);
+
+  // 3. shell.exec forwards readOnly only when enabled and strips AbortSignal
+  const shellAc = new AbortController();
+  const shRoP = api.shell.exec("/ctx/work", "ls", {
+    readOnly: true,
+    signal: shellAc.signal,
+  });
+  await Promise.resolve();
+  assert.equal(port.sent[4].payload.method, "shell.exec");
+  assert.deepEqual(port.sent[4].payload.params, {
+    cwd: "/ctx/work",
+    command: "ls",
+    readOnly: true,
+  });
+  assert.equal("signal" in port.sent[4].payload.params, false);
+  port.respond({
+    id: port.sent[4].payload.id,
+    ok: true,
+    result: { stdout: "a.txt\n", stderr: "", exitCode: 0, cwd: "/ctx/work" },
+  });
+  const shRoRes = await shRoP;
+  assert.equal(shRoRes.exitCode, 0);
+
+  const shRwP = api.shell.exec("/ctx/work", "touch a.txt");
+  await Promise.resolve();
+  assert.equal(port.sent[5].payload.method, "shell.exec");
+  assert.deepEqual(port.sent[5].payload.params, {
+    cwd: "/ctx/work",
+    command: "touch a.txt",
+  });
+  port.respond({
+    id: port.sent[5].payload.id,
+    ok: true,
+    result: { stdout: "", stderr: "", exitCode: 0, cwd: "/ctx/work" },
+  });
+  await shRwP;
+});

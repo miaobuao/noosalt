@@ -1,6 +1,9 @@
 import type {
   AppEnv,
   CallOptions,
+  HttpFetchResponse,
+  HttpRequest,
+  HttpStreamMeta,
   NoosaltApi,
   NoosaltErrorCode,
   OpenTarget,
@@ -17,6 +20,7 @@ export const NOOSALT_FRAME_MIME = "application/x-noosalt-frame";
 
 export interface NativeBootConfig {
   rpcUrl: string;
+  httpProxyUrl?: string;
   eventsUrl: string;
   rpcToken: string;
   meta: Partial<SessionMeta>;
@@ -164,6 +168,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
   const openTargetListeners = new Set<(target: OpenTarget) => void>();
   const packagesChangeListeners = new Set<(msg: unknown) => void>();
   const wmEventListeners = new Set<(ev: WmEvent) => void>();
+  let nextStreamSeq = 1;
+  const activeHttpStreams = new Map<
+    string,
+    {
+      onChunk: (chunk: Uint8Array) => void;
+      resolve: (meta: HttpStreamMeta) => void;
+      reject: (err: Error) => void;
+      meta: HttpStreamMeta;
+      cleanup: () => void;
+    }
+  >();
   let readyResolve!: (meta: SessionMeta) => void;
   const readyPromise = new Promise<SessionMeta>((resolve) => {
     readyResolve = resolve;
@@ -296,6 +311,46 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       const ev = (msg.payload ?? msg) as WmEvent;
       if (ev && typeof ev.kind === "string") {
         notifySet(wmEventListeners, ev);
+      }
+      return true;
+    }
+    if (msg.event === "http-stream") {
+      const streamId = typeof msg.streamId === "string" ? msg.streamId : "";
+      const entry = activeHttpStreams.get(streamId);
+      if (!entry) return true;
+      const kind = typeof msg.kind === "string" ? msg.kind : "";
+      if (kind === "meta") {
+        entry.meta = {
+          status: typeof msg.status === "number" ? msg.status : 200,
+          contentType: typeof msg.contentType === "string" ? msg.contentType : "",
+        };
+      } else if (kind === "chunk") {
+        const bytes =
+          msg.bytes !== undefined
+            ? toUint8Array(msg.bytes)
+            : typeof msg.text === "string"
+              ? textEncoder.encode(msg.text)
+              : new Uint8Array(0);
+        if (bytes.byteLength > 0) {
+          try {
+            entry.onChunk(bytes);
+          } catch {
+            // Isolate consumer callback errors.
+          }
+        }
+      } else if (kind === "done") {
+        activeHttpStreams.delete(streamId);
+        entry.cleanup();
+        entry.resolve(entry.meta);
+      } else if (kind === "error") {
+        activeHttpStreams.delete(streamId);
+        entry.cleanup();
+        const code =
+          typeof msg.errorCode === "string" && msg.errorCode
+            ? (msg.errorCode as NoosaltErrorCode)
+            : "NetworkError";
+        const message = String(msg.errorMessage ?? "http stream failed");
+        entry.reject(new RuntimeNoosaltError(code, message));
       }
       return true;
     }
@@ -657,6 +712,195 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     });
   }
 
+  async function streamHttpNative(
+    boot: NativeBootConfig,
+    req: HttpRequest,
+    onChunk: (chunk: Uint8Array) => void,
+    opts?: CallOptions,
+  ): Promise<HttpStreamMeta> {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+    }
+    const fetchFn = hostEnv?.fetchImpl ?? fetch;
+    const proxyUrl = boot.httpProxyUrl || "/_noosalt/http/proxy";
+    let response: Response;
+    try {
+      response = await fetchFn(proxyUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Noosalt-Token": boot.rpcToken,
+        },
+        body: JSON.stringify({
+          url: req.url,
+          method: req.method || "GET",
+          headers: req.headers || {},
+          body: req.body,
+        }),
+        signal,
+      });
+    } catch (err) {
+      if (
+        signal?.aborted ||
+        (err instanceof Error && err.name === "AbortError")
+      ) {
+        throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+      }
+      throw new RuntimeNoosaltError(
+        "NetworkError",
+        err instanceof Error ? err.message : String(err),
+      );
+    }
+
+    const contentType = response.headers.get("content-type") || "";
+    if (response.body) {
+      const reader = response.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            onChunk(value);
+          }
+        }
+      } catch (err) {
+        if (
+          signal?.aborted ||
+          (err instanceof Error && err.name === "AbortError")
+        ) {
+          throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+        }
+        throw new RuntimeNoosaltError(
+          "NetworkError",
+          err instanceof Error ? err.message : String(err),
+        );
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore release errors.
+        }
+      }
+    } else {
+      const buf = new Uint8Array(await response.arrayBuffer());
+      if (buf.byteLength > 0) {
+        onChunk(buf);
+      }
+    }
+
+    return { status: response.status, contentType };
+  }
+
+  async function streamHttpWeb(
+    req: HttpRequest,
+    onChunk: (chunk: Uint8Array) => void,
+    opts?: CallOptions,
+  ): Promise<HttpStreamMeta> {
+    const signal = opts?.signal;
+    if (signal?.aborted) {
+      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+    }
+    await readyPromise;
+    if (signal?.aborted) {
+      throw new RuntimeNoosaltError("Cancelled", "operation cancelled");
+    }
+    const streamId = `http-${nextStreamSeq++}`;
+    return new Promise<HttpStreamMeta>((resolve, reject) => {
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (signal && onAbort) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      };
+      const onAbort = () => {
+        if (activeHttpStreams.delete(streamId)) {
+          cleanup();
+          call("http.streamAbort", { streamId }).catch(() => {});
+          reject(new RuntimeNoosaltError("Cancelled", "operation cancelled"));
+        }
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+      activeHttpStreams.set(streamId, {
+        onChunk,
+        resolve,
+        reject,
+        meta: { status: 200, contentType: "" },
+        cleanup,
+      });
+      call(
+        "http.streamStart",
+        {
+          streamId,
+          url: req.url,
+          method: req.method || "GET",
+          headers: req.headers || {},
+          body: req.body,
+        },
+        undefined,
+        opts,
+      ).catch((err) => {
+        if (activeHttpStreams.delete(streamId)) {
+          cleanup();
+          reject(err instanceof Error ? err : new Error(String(err)));
+        }
+      });
+    });
+  }
+
+  async function streamHttp(
+    req: HttpRequest,
+    onChunk: (chunk: Uint8Array) => void,
+    opts?: CallOptions,
+  ): Promise<HttpStreamMeta> {
+    if (nativeBoot) {
+      await readyPromise;
+      return streamHttpNative(nativeBoot, req, onChunk, opts);
+    }
+    return streamHttpWeb(req, onChunk, opts);
+  }
+
+  async function fetchHttp(
+    req: HttpRequest,
+    opts?: CallOptions,
+  ): Promise<HttpFetchResponse> {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    const meta = await streamHttp(
+      req,
+      (chunk) => {
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      },
+      opts,
+    );
+    const body = new Uint8Array(total);
+    let offset = 0;
+    for (const c of chunks) {
+      body.set(c, offset);
+      offset += c.byteLength;
+    }
+    let decodedText: string | undefined;
+    const getText = () => {
+      if (decodedText === undefined) {
+        decodedText = new TextDecoder("utf-8").decode(body);
+      }
+      return decodedText;
+    };
+    return {
+      status: meta.status,
+      ok: meta.status >= 200 && meta.status < 300,
+      contentType: meta.contentType,
+      body,
+      text: getText,
+      json: <T = unknown>() => JSON.parse(getText()) as T,
+    };
+  }
+
   const api: NoosaltApi = {
     abiVersion: 1,
     ready: () => readyPromise,
@@ -787,6 +1031,32 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         ),
       close: (handleId, opts) => call("vfs.close", { handleId }, undefined, opts),
       readTips: (path, opts) => call("vfs.readTips", { path }, undefined, opts),
+      readVersionBytes: async (path, versionHex, opts) => {
+        const res = await call<Uint8Array | { bytes?: unknown }>(
+          "vfs.readVersion",
+          { path, versionHex, encoding: "bytes" },
+          undefined,
+          opts,
+        );
+        if (
+          res &&
+          typeof res === "object" &&
+          "bytes" in res &&
+          res.bytes !== undefined
+        ) {
+          return toUint8Array(res.bytes);
+        }
+        return toUint8Array(res);
+      },
+      readVersionText: async (path, versionHex, opts) => {
+        const res = await call<{ text: string }>(
+          "vfs.readVersion",
+          { path, versionHex, encoding: "utf8" },
+          undefined,
+          opts,
+        );
+        return res.text;
+      },
       mergeWrite: (path, parentVersionHexes, content, opts) =>
         call(
           "vfs.mergeWrite",
@@ -871,6 +1141,14 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
           opts?.signal ? { signal: opts.signal } : undefined,
         );
       },
+      requestSpaceMount: (opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as unknown as Record<string, unknown>,
+        );
+        return call("sys.requestSpaceMount", rest, undefined, callOpts);
+      },
+      revokeMount: (mountPoint, opts) =>
+        call("sys.revokeMount", { mountPoint }, undefined, opts),
       pickFiles: async (opts) => {
         const list = await call<PickedFilePayload[]>(
           "sys.pickFiles",
@@ -944,7 +1222,16 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
     },
     shell: {
       exec: (cwd, command, opts) =>
-        call("shell.exec", { cwd: cwd ?? null, command }, undefined, opts),
+        call(
+          "shell.exec",
+          {
+            cwd: cwd ?? null,
+            command,
+            ...(opts?.readOnly ? { readOnly: true } : {}),
+          },
+          undefined,
+          opts,
+        ),
       ptyOpen: async (opts) => {
         const res = await call<ShellPtyOpenResult>(
           "shell.ptyOpen",
@@ -982,6 +1269,11 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
         call("shell.ptyTranscript", { ptyId }, undefined, opts),
       ptyClose: (ptyId, opts) =>
         call("shell.ptyClose", { ptyId }, undefined, opts),
+      reset: (opts) => call("shell.reset", {}, undefined, opts),
+    },
+    http: {
+      fetch: fetchHttp,
+      stream: streamHttp,
     },
     members: {
       list: (opts) => call("members.list", {}, undefined, opts),

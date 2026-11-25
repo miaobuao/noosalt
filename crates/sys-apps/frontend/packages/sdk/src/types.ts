@@ -39,6 +39,14 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+export interface AvailableSpaceSummary {
+  spaceHex: string;
+  name: string;
+  role: MemberRole;
+  canWrite: boolean;
+  isPersonal: boolean;
+}
+
 export interface AppEnv {
   locale: string;
   isDark: boolean;
@@ -50,6 +58,29 @@ export interface AppEnv {
   isPersonalSpace?: boolean;
   memberCount?: number;
   userHex?: string | null;
+  activeSpace?: AvailableSpaceSummary | null;
+  availableSpaces?: AvailableSpaceSummary[];
+}
+
+export interface HttpRequest {
+  url: string;
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+export interface HttpStreamMeta {
+  status: number;
+  contentType: string;
+}
+
+export interface HttpFetchResponse {
+  status: number;
+  ok: boolean;
+  contentType: string;
+  body: Uint8Array;
+  text: () => string;
+  json: <T = unknown>() => T;
 }
 
 export interface VfsMountInfo {
@@ -366,6 +397,10 @@ export interface PackageCallOptions extends CallOptions {
   sourceSpaceHex?: string | null;
 }
 
+export interface ShellExecOptions extends CallOptions {
+  readOnly?: boolean;
+}
+
 export interface NoosaltApi {
   abiVersion: 1;
   ready: () => Promise<SessionMeta>;
@@ -413,6 +448,16 @@ export interface NoosaltApi {
     ) => Promise<string | null>;
     close: (handleId: number, opts?: CallOptions) => Promise<void>;
     readTips: (path: string, opts?: CallOptions) => Promise<VfsFileTip[]>;
+    readVersionBytes: (
+      path: string,
+      versionHex: string,
+      opts?: CallOptions,
+    ) => Promise<Uint8Array>;
+    readVersionText: (
+      path: string,
+      versionHex: string,
+      opts?: CallOptions,
+    ) => Promise<string>;
     mergeWrite: (
       path: string,
       parentVersionHexes: string[],
@@ -464,6 +509,14 @@ export interface NoosaltApi {
       appName?: string,
       opts?: CallOptions,
     ) => Promise<VfsMountInfo[]>;
+    requestSpaceMount: (opts: {
+      spaceHex: string;
+      mountPoint: string;
+      spaceSubpath?: string;
+      writable?: boolean;
+      signal?: AbortSignal;
+    }) => Promise<VfsMountInfo[]>;
+    revokeMount: (mountPoint: string, opts?: CallOptions) => Promise<VfsMountInfo[]>;
     pickFiles: (opts?: CallOptions) => Promise<PickedFilePayload[]>;
     launchTarget: () => OpenTarget | null;
   };
@@ -530,7 +583,7 @@ export interface NoosaltApi {
     exec: (
       cwd: string | null | undefined,
       command: string,
-      opts?: CallOptions,
+      opts?: ShellExecOptions,
     ) => Promise<ShellExecResult>;
     ptyOpen: (
       opts?: { initialCwd?: string; rows?: number; cols?: number; signal?: AbortSignal },
@@ -548,6 +601,15 @@ export interface NoosaltApi {
     ) => Promise<void>;
     ptyTranscript: (ptyId: number, opts?: CallOptions) => Promise<ShellCommandRecord[]>;
     ptyClose: (ptyId: number, opts?: CallOptions) => Promise<void>;
+    reset: (opts?: CallOptions) => Promise<void>;
+  };
+  http: {
+    fetch: (req: HttpRequest, opts?: CallOptions) => Promise<HttpFetchResponse>;
+    stream: (
+      req: HttpRequest,
+      onChunk: (chunk: Uint8Array) => void,
+      opts?: CallOptions,
+    ) => Promise<HttpStreamMeta>;
   };
   members: {
     list: (opts?: CallOptions) => Promise<MemberInfo[]>;

@@ -1,0 +1,53 @@
+@layer theme, base, noosalt.base, components, utilities;
+@import "tailwindcss";
+@source "../src";
+@source "../../editor-core/src";
+
+@custom-variant dark {
+  &:where([data-ns-theme="dark"], [data-ns-theme="dark"] *, .dark, .dark *) {
+    @slot;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-ns-theme="light"]) & {
+      @slot;
+    }
+  }
+}
+
+@theme inline {
+  --color-ns-bg: var(--ns-bg);
+  --color-ns-surface: var(--ns-surface);
+  --color-ns-surface-low: var(--ns-surface-low);
+  --color-ns-surface-container: var(--ns-surface-container);
+  --color-ns-surface-high: var(--ns-surface-high);
+  --color-ns-surface-highest: var(--ns-surface-highest);
+  --color-ns-ink: var(--ns-ink);
+  --color-ns-muted: var(--ns-muted);
+  --color-ns-primary: var(--ns-primary);
+  --color-ns-on-primary: var(--ns-on-primary);
+  --color-ns-primary-container: var(--ns-primary-container);
+  --color-ns-on-primary-container: var(--ns-on-primary-container);
+  --color-ns-secondary-container: var(--ns-secondary-container);
+  --color-ns-on-secondary-container: var(--ns-on-secondary-container);
+  --color-ns-tertiary-container: var(--ns-tertiary-container);
+  --color-ns-on-tertiary-container: var(--ns-on-tertiary-container);
+  --color-ns-error: var(--ns-error);
+  --color-ns-on-error: var(--ns-on-error);
+  --color-ns-error-container: var(--ns-error-container);
+  --color-ns-on-error-container: var(--ns-on-error-container);
+  --color-ns-success: var(--ns-success);
+  --color-ns-outline: var(--ns-outline);
+  --color-ns-outline-variant: var(--ns-outline-variant);
+  --color-ns-border: var(--ns-border);
+  --color-ns-scrim: var(--ns-scrim);
+
+  --radius-ns-xs: var(--ns-radius-xs);
+  --radius-ns-sm: var(--ns-radius-sm);
+  --radius-ns-md: var(--ns-radius-md);
+  --radius-ns-lg: var(--ns-radius-lg);
+  --radius-ns-xl: var(--ns-radius-xl);
+  --radius-ns-pill: var(--ns-radius-pill);
+
+  --font-sans: var(--ns-font-sans);
+  --font-mono: var(--ns-font-mono);
+}

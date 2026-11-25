@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { build } from "vite";
+import tailwindcss from "@tailwindcss/vite";
 import solidPlugin from "vite-plugin-solid";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -84,7 +85,7 @@ async function buildApp(appId) {
     root: appRoot,
     base: "./",
     logLevel: "warn",
-    plugins: [solidPlugin()],
+    plugins: [tailwindcss(), solidPlugin()],
     resolve: {
       alias: {
         "@noosalt/editor-core": path.join(
@@ -95,6 +96,10 @@ async function buildApp(appId) {
         "@noosalt/sdk-solid": path.join(
           frontendRoot,
           "packages/sdk-solid/src/index.ts",
+        ),
+        "@noosalt/ui/tailwind.css": path.join(
+          frontendRoot,
+          "packages/ui/src/tailwind.css",
         ),
         "@noosalt/ui": path.join(frontendRoot, "packages/ui/src/index.ts"),
       },
@@ -148,15 +153,29 @@ async function buildApp(appId) {
   }
 }
 
+function copySkills() {
+  const skillsSrcDir = path.join(frontendRoot, "skills");
+  if (!fs.existsSync(skillsSrcDir)) return;
+  const skillsOutDir = path.join(distRoot, "skills");
+  fs.mkdirSync(skillsOutDir, { recursive: true });
+  for (const absFile of collectFilesRecursively(skillsSrcDir)) {
+    const rel = path.relative(skillsSrcDir, absFile);
+    const dest = path.join(skillsOutDir, rel);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(absFile, dest);
+  }
+}
+
 async function main() {
   fs.rmSync(distRoot, { recursive: true, force: true });
   fs.mkdirSync(distRoot, { recursive: true });
   await buildSdk();
+  copySkills();
   for (const appId of SYSTEM_APPS) {
     await buildApp(appId);
   }
   console.log(
-    `Built sys-apps SDK and ${SYSTEM_APPS.length} system applications into ${distRoot}`,
+    `Built sys-apps SDK, skills, and ${SYSTEM_APPS.length} system applications into ${distRoot}`,
   );
 }
 
