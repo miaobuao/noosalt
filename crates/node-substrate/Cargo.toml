@@ -1,0 +1,15 @@
+[package]
+name = "node-substrate"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+causal-kernel.workspace = true
+tokio = { workspace = true, features = ["sync", "time"] }
+zeroize.workspace = true
+
+[lints]
+workspace = true

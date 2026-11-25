@@ -1,0 +1,19 @@
+[package]
+name = "space-os"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+peer-fabric.workspace = true
+space-vfs.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+
+[dev-dependencies]
+node-substrate.workspace = true
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "time"] }
+
+[lints]
+workspace = true

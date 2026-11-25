@@ -672,6 +672,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "37b2a672a2cb129a2e41c10b1224bb368f9f37a2b16b612598138befd7b37eb5"
 
 [[package]]
+name = "causal-kernel"
+version = "0.1.0"
+dependencies = [
+ "protocol-core",
+ "zeroize",
+]
+
+[[package]]
 name = "cbc"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3446,6 +3454,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-substrate"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "causal-kernel",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "nonmax"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3841,6 +3859,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "peer-fabric"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "node-substrate",
+ "tokio",
+]
+
+[[package]]
 name = "peer-runtime"
 version = "0.1.0"
 dependencies = [
@@ -4195,6 +4222,20 @@ dependencies = [
  "rusty-fork",
  "tempfile",
  "unarray",
+]
+
+[[package]]
+name = "protocol-core"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "ed25519-dalek 2.2.0",
+ "fastcdc",
+ "hkdf 0.12.4",
+ "sha2 0.10.9",
+ "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -5043,6 +5084,17 @@ dependencies = [
  "test-harness",
  "tokio",
  "wasm-bindgen-test",
+]
+
+[[package]]
+name = "space-os"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "node-substrate",
+ "peer-fabric",
+ "space-vfs",
+ "tokio",
 ]
 
 [[package]]

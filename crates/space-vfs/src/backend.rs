@@ -18,7 +18,7 @@ pub enum VfsNodeKind {
     CrdtDoc,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash, Serialize, Deserialize)]
 pub enum VfsCapability {
     Read,
     Write,

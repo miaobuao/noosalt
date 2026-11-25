@@ -1,0 +1,177 @@
+//! Four domain-agnostic HAL ports.
+//! Peripheral drivers (`driver-iroh`, `driver-storage`, `driver-keyhost`) may ONLY import
+//! `node_substrate::hal::*` and know nothing about `Identity`, `AccessDomain`, or `CausalObject`.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+
+use bytes::Bytes;
+use causal_kernel::{BlobChunkId, EndpointId, TopicId};
+use zeroize::Zeroizing;
+
+pub type HalFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HalError {
+    Net(String),
+    Store(String),
+    Key(String),
+    Closed,
+}
+
+impl fmt::Display for HalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for HalError {}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct AlpnId(pub Vec<u8>);
+
+impl AlpnId {
+    pub fn from_bytes(bytes: &[u8]) -> Self {
+        Self(bytes.to_vec())
+    }
+}
+
+/// Framed bidirectional raw byte stream (length-delimited messages over QUIC / in-memory pipe).
+pub trait ByteStream: Send + Sync {
+    fn send_frame(&self, frame: Bytes) -> HalFuture<'_, Result<(), HalError>>;
+    fn recv_frame(&self) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
+    fn close(&self) -> HalFuture<'_, ()>;
+}
+
+pub struct InboundRawStream {
+    pub peer: EndpointId,
+    pub alpn: AlpnId,
+    pub stream: Box<dyn ByteStream>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MeshEvent {
+    Message {
+        topic: TopicId,
+        from: EndpointId,
+        frame: Bytes,
+    },
+    NeighborUp {
+        topic: TopicId,
+        peer: EndpointId,
+    },
+    NeighborDown {
+        topic: TopicId,
+        peer: EndpointId,
+    },
+    Lagged {
+        topic: TopicId,
+    },
+    NetworkChanged,
+}
+
+/// 1. Raw byte stream & pure-bytes E2EE topic mesh port (zero identity/handshake/domain semantics).
+pub trait RawNetPort: Send + Sync {
+    fn local_endpoint_id(&self) -> EndpointId;
+    fn max_mesh_frame_bytes(&self) -> usize;
+
+    fn join_topic(
+        &self,
+        topic: TopicId,
+        bootstrap_peers: Vec<EndpointId>,
+    ) -> HalFuture<'_, Result<(), HalError>>;
+    fn leave_topic(&self, topic: TopicId) -> HalFuture<'_, Result<(), HalError>>;
+    fn broadcast(&self, topic: TopicId, frame: Bytes) -> HalFuture<'_, Result<(), HalError>>;
+    fn next_mesh_event(&self) -> HalFuture<'_, Option<MeshEvent>>;
+
+    fn open_raw_stream(
+        &self,
+        peer: EndpointId,
+        alpn: AlpnId,
+    ) -> HalFuture<'_, Result<Box<dyn ByteStream>, HalError>>;
+    fn accept_raw_stream(&self) -> HalFuture<'_, Option<InboundRawStream>>;
+    fn disconnect_endpoint(&self, peer: EndpointId) -> HalFuture<'_, ()>;
+}
+
+/// Strict namespace separation: `Kernel(u8)` writable ONLY by L2 `LocalNode`; `Fabric(u8)` for L3.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum KvNamespace {
+    Kernel(u8),
+    Fabric(u8),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum KvWriteOp {
+    Put {
+        ns: KvNamespace,
+        key: Vec<u8>,
+        value: Bytes,
+    },
+    Delete {
+        ns: KvNamespace,
+        key: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KeyRange {
+    pub prefix: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PageCursor(pub Vec<u8>);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KvPage {
+    pub entries: Vec<(Vec<u8>, Bytes)>,
+    pub next_cursor: Option<PageCursor>,
+}
+
+/// 2. Domain-agnostic transactional ordered KV + flat content-addressed Blob chunk store.
+pub trait RawStorePort: Send + Sync {
+    fn commit_batch(&self, ops: Vec<KvWriteOp>) -> HalFuture<'_, Result<(), HalError>>;
+    fn flush_durable(&self) -> HalFuture<'_, Result<(), HalError>>;
+
+    fn get(&self, ns: KvNamespace, key: &[u8]) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
+    fn multi_get(
+        &self,
+        ns: KvNamespace,
+        keys: &[Vec<u8>],
+    ) -> HalFuture<'_, Result<Vec<Option<Bytes>>, HalError>>;
+    fn scan_range(
+        &self,
+        ns: KvNamespace,
+        range: KeyRange,
+        cursor: Option<PageCursor>,
+        limit: u32,
+    ) -> HalFuture<'_, Result<KvPage, HalError>>;
+
+    fn put_blob_chunk(&self, id: BlobChunkId, bytes: Bytes) -> HalFuture<'_, Result<(), HalError>>;
+    fn get_blob_chunk(&self, id: BlobChunkId) -> HalFuture<'_, Result<Option<Bytes>, HalError>>;
+    fn has_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<Vec<bool>, HalError>>;
+    fn delete_blob_chunks(&self, ids: &[BlobChunkId]) -> HalFuture<'_, Result<(), HalError>>;
+    fn list_blob_chunk_ids(&self) -> HalFuture<'_, Result<Vec<BlobChunkId>, HalError>>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyHostSecurityTier {
+    SoftwareMemory,
+    OsKeychain,
+    HardwareBacked,
+}
+
+/// 3. Installation master key protection port.
+pub trait KeyPort: Send + Sync {
+    fn security_tier(&self) -> KeyHostSecurityTier;
+    fn load_or_create_master_key(&self) -> HalFuture<'_, Result<Zeroizing<[u8; 32]>, HalError>>;
+    fn wipe_master_key(&self) -> HalFuture<'_, Result<(), HalError>>;
+}
+
+/// 4. Controllable nondeterminism environment port (real clock/CSPRNG in prod; virtual clock/seeded PRNG in DST).
+pub trait EnvPort: Send + Sync {
+    fn monotonic_ms(&self) -> u64;
+    fn wall_clock_ms(&self) -> u64;
+    fn fill_random(&self, dst: &mut [u8]);
+    fn sleep_ms(&self, ms: u64) -> HalFuture<'_, ()>;
+}

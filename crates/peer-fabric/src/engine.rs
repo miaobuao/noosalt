@@ -1,0 +1,1605 @@
+//! L3 Event-Driven Fabric engine (`FabricNode`, Stage 2A pure backbone without `Drop`):
+//! - Bidirectional Ed25519 `PeerLink` handshake over L2 `RawNetPort`
+//! - E2EE Gossip Pub/Sub (3 frames: `RecordPush`, `StateDigest`, `Ephemeral`)
+//! - `Sync` + `Fetch` with Shared AOI intersection $S$ convergence cache & immediate invalidation
+//! - Atomic durable `SyncObligation` persistence in `FabricKv` (survives crash/restart & silent drops)
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use bytes::Bytes;
+use node_substrate::{
+    AcceptOutcome, AccessDomainId, AeadBox, AlpnId, BlobChunkId, BlobCompressionPolicy, BlobRef,
+    BlobWriteSessionId, CanonicalSet, ContentHash, Decoder, DomainControlId, DomainControlOp,
+    DomainControlRecordV1, DomainGenesisV1, Ed25519Signature, Encoder, EndpointId, FabricKvOp,
+    GcStepOutcome, HandshakeAuth, HandshakeHello, KernelError, LocalNode, LocalWorkEntry,
+    MeshEvent, NodeError, ObjectGenesisV1, ObjectId, ObjectNonce, PeerCaps, PhaseSecret,
+    RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
+    RetentionRef, Role, SchemaVersion, SignedRecordV1, StorageEpoch, TipsQuery, TopicId, UserId,
+    WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
+};
+use tokio::sync::broadcast;
+
+use crate::facade::{
+    AppendRecordRequest, AreaOfInterest, DomainGenesisSpec, EphemeralMessage,
+    EphemeralPublishRequest, FabricEvent, FabricFacade, FabricFuture, OpenedRecord,
+};
+use crate::wire::{
+    AckCoverageKind, DurableAckV1, EphemeralClass, GossipFrameV1, PEER_LINK_ALPN, PeerLinkReq,
+    PeerLinkResp, SyncResponsePayload,
+};
+
+const FABRIC_BUCKET_OBLIGATIONS: u8 = 1;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FabricError {
+    Node(NodeError),
+    Transport(String),
+    Rejected(KernelError),
+    RoutedToLocalWork(KernelError),
+    Unauthorized,
+}
+
+impl From<NodeError> for FabricError {
+    fn from(value: NodeError) -> Self {
+        Self::Node(value)
+    }
+}
+
+impl From<KernelError> for FabricError {
+    fn from(value: KernelError) -> Self {
+        Self::Node(NodeError::Kernel(value))
+    }
+}
+
+impl fmt::Display for FabricError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for FabricError {}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncObligationEntry {
+    pub record_id: RecordId,
+    pub domain: AccessDomainId,
+    pub object: ObjectId,
+    pub requires_blobs: bool,
+    pub satisfied: bool,
+}
+
+impl WireValue for SyncObligationEntry {
+    fn encode(&self, encoder: &mut Encoder) {
+        encoder.array(6);
+        SchemaVersion.encode(encoder);
+        self.record_id.encode(encoder);
+        self.domain.encode(encoder);
+        self.object.encode(encoder);
+        encoder.boolean(self.requires_blobs);
+        encoder.boolean(self.satisfied);
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, node_substrate::DecodeError> {
+        decoder.array(6)?;
+        SchemaVersion::decode(decoder)?;
+        Ok(Self {
+            record_id: RecordId::decode(decoder)?,
+            domain: AccessDomainId::decode(decoder)?,
+            object: ObjectId::decode(decoder)?,
+            requires_blobs: decoder.boolean()?,
+            satisfied: decoder.boolean()?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ConvergedSharedCache {
+    shared_scope_hash: ContentHash,
+    shared_objects: Option<CanonicalSet<ObjectId>>,
+    peer_control_head: DomainControlId,
+    peer_aoi_version: u64,
+    local_aoi_version: u64,
+    peer_digest: ContentHash,
+    converged_shared_root: ContentHash,
+}
+
+#[derive(Default)]
+struct FabricRuntimeState {
+    known_peers: BTreeSet<EndpointId>,
+    /// Active topic mapping: `TopicId -> (AccessDomainId, DomainControlId, SymmetricKey)`.
+    active_topics: BTreeMap<
+        TopicId,
+        (
+            AccessDomainId,
+            DomainControlId,
+            node_substrate::SymmetricKey,
+        ),
+    >,
+    domain_topic: BTreeMap<AccessDomainId, (TopicId, node_substrate::SymmetricKey)>,
+    /// Local AreaOfInterest per domain + monotonic version.
+    aoi: BTreeMap<AccessDomainId, (u64, Option<CanonicalSet<ObjectId>>)>,
+    /// Shared AOI intersection $S$ convergence cache.
+    converged_shared: BTreeMap<(EndpointId, AccessDomainId), ConvergedSharedCache>,
+    /// Durable SyncObligations mirrored in memory and persisted in `FabricKv`.
+    obligations: BTreeMap<RecordId, SyncObligationEntry>,
+    /// Last received durable acks per `(peer, domain)`.
+    peer_acks: BTreeMap<(EndpointId, AccessDomainId), DurableAckV1>,
+}
+
+pub struct FabricNode {
+    node: Arc<LocalNode>,
+    caps: PeerCaps,
+    state: Mutex<FabricRuntimeState>,
+    events_tx: broadcast::Sender<FabricEvent>,
+}
+
+impl FabricNode {
+    /// Boots L3 `FabricNode` over an L2 `LocalNode`, automatically recovering all durable
+    /// `SyncObligation` entries from `FabricKv` after crash/restart (`INV-17`).
+    pub async fn boot(node: Arc<LocalNode>, caps: PeerCaps) -> Result<Arc<Self>, FabricError> {
+        let (events_tx, _) = broadcast::channel(512);
+        let mut st = FabricRuntimeState::default();
+
+        // Recover durable SyncObligations from FabricKv
+        let kv = node.fabric_kv();
+        let mut cursor = None;
+        loop {
+            let page = kv
+                .scan_prefix(FABRIC_BUCKET_OBLIGATIONS, Vec::new(), cursor, 256)
+                .await?;
+            for (_, val) in page.entries {
+                if let Ok(entry) = SyncObligationEntry::from_canonical_bytes(&val) {
+                    st.obligations.insert(entry.record_id, entry);
+                }
+            }
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+
+        let fabric = Arc::new(Self {
+            node,
+            caps,
+            state: Mutex::new(st),
+            events_tx,
+        });
+
+        // Rejoin gossip topics for all recovered domains
+        for domain in fabric.node.list_domains()? {
+            fabric.join_domain_topic(domain).await?;
+        }
+        Ok(fabric)
+    }
+
+    pub fn local_node(&self) -> &Arc<LocalNode> {
+        &self.node
+    }
+
+    pub fn endpoint_id(&self) -> EndpointId {
+        self.node.raw_net().local_endpoint_id()
+    }
+
+    pub fn add_peer(&self, peer: EndpointId) {
+        if let Ok(mut st) = self.state.lock() {
+            st.known_peers.insert(peer);
+        }
+    }
+
+    pub fn pending_obligations(&self) -> Vec<SyncObligationEntry> {
+        self.state
+            .lock()
+            .map(|st| {
+                st.obligations
+                    .values()
+                    .filter(|o| !o.satisfied)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn step_conservative_gc(
+        &self,
+        step_budget: usize,
+    ) -> Result<GcStepOutcome, FabricError> {
+        Ok(self.node.step_conservative_gc(step_budget).await?)
+    }
+
+    pub fn list_local_works(&self) -> Result<Vec<LocalWorkEntry>, FabricError> {
+        Ok(self.node.list_local_works()?)
+    }
+
+    /// Joins the current `PhaseSecret`-derived E2EE topic for `domain`.
+    pub async fn join_domain_topic(&self, domain: AccessDomainId) -> Result<(), FabricError> {
+        let Some(dom_state) = self.node.domain_state(domain)? else {
+            return Ok(());
+        };
+        let Some(secret) = self.node.domain_phase_secret(domain, dom_state.head)? else {
+            return Ok(());
+        };
+        let (topic_id, aead_key) = derive_topic_keys(domain, &secret).map_err(KernelError::from)?;
+        let peers: Vec<EndpointId> = self
+            .state
+            .lock()
+            .map(|st| st.known_peers.iter().copied().collect())
+            .unwrap_or_default();
+        if let Ok(mut st) = self.state.lock() {
+            st.active_topics
+                .insert(topic_id, (domain, dom_state.head, aead_key.clone()));
+            st.domain_topic.insert(domain, (topic_id, aead_key));
+        }
+        self.node
+            .raw_net()
+            .join_topic(topic_id, peers)
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Computes deterministic `scoped_sync_root` over all admitted records in `domain` whose object
+    /// belongs to `scope_objects` (`None` = entire domain).
+    fn compute_scoped_root(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<(ContentHash, ContentHash), FabricError> {
+        let mut scope_enc = Encoder::default();
+        domain.encode(&mut scope_enc);
+        scope_enc.option(scope_objects);
+        let scope_hash = derive_content_hash(&scope_enc.into_bytes());
+
+        let records = self.node.domain_records(domain)?;
+        let mut ids: Vec<RecordId> = records
+            .into_iter()
+            .filter(|r| scope_objects.is_none_or(|set| set.contains(&r.context.object)))
+            .map(|r| r.record_id())
+            .collect();
+        ids.sort();
+        ids.dedup();
+
+        let mut root_enc = Encoder::default();
+        root_enc.array(ids.len() as u64);
+        for id in ids {
+            id.encode(&mut root_enc);
+        }
+        let sync_root = derive_content_hash(&root_enc.into_bytes());
+        Ok((scope_hash, sync_root))
+    }
+
+    fn intersect_aoi(
+        local: Option<&CanonicalSet<ObjectId>>,
+        remote: Option<&CanonicalSet<ObjectId>>,
+    ) -> Option<CanonicalSet<ObjectId>> {
+        match (local, remote) {
+            (None, None) => None,
+            (Some(a), None) => Some(a.clone()),
+            (None, Some(b)) => Some(b.clone()),
+            (Some(a), Some(b)) => {
+                let common: Vec<ObjectId> = a.iter().filter(|id| b.contains(id)).copied().collect();
+                Some(CanonicalSet::new(common))
+            }
+        }
+    }
+
+    fn invalidate_shared_cache_for_object(&self, domain: AccessDomainId, object: ObjectId) {
+        if let Ok(mut st) = self.state.lock() {
+            // Invalidate converged_shared_root immediately for any peer whose shared intersection S contains `object`!
+            st.converged_shared.retain(|(_, d), cache| {
+                if *d != domain {
+                    return true;
+                }
+                cache
+                    .shared_objects
+                    .as_ref()
+                    .is_some_and(|set| !set.contains(&object))
+            });
+        }
+    }
+
+    async fn broadcast_gossip_frame(
+        &self,
+        domain: AccessDomainId,
+        frame: &GossipFrameV1,
+    ) -> Result<(), FabricError> {
+        let topic_info = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.domain_topic.get(&domain).cloned());
+        let Some((topic_id, key)) = topic_info else {
+            return Ok(());
+        };
+        let plain = frame.to_canonical_bytes();
+        let mut nonce = [0u8; 24];
+        self.node.env().fill_random(&mut nonce);
+        let boxed = aead_encrypt(
+            &key,
+            ObjectNonce::from_bytes(nonce),
+            topic_id.as_bytes(),
+            &plain,
+        )
+        .map_err(KernelError::from)?;
+        let wire = Bytes::from(boxed.to_canonical_bytes());
+        let net = self.node.raw_net();
+        if wire.len() > net.max_mesh_frame_bytes() {
+            // Exceeds max_mesh_frame_bytes -> fall back to RecordPushAnnounce!
+            if let GossipFrameV1::RecordPushFull(rec) = frame {
+                let announce = GossipFrameV1::RecordPushAnnounce {
+                    object: rec.context.object,
+                    record_id: rec.record_id(),
+                    policy_phase: rec.context.policy_phase,
+                };
+                let ann_plain = announce.to_canonical_bytes();
+                let mut ann_nonce = [0u8; 24];
+                self.node.env().fill_random(&mut ann_nonce);
+                let ann_box = aead_encrypt(
+                    &key,
+                    ObjectNonce::from_bytes(ann_nonce),
+                    topic_id.as_bytes(),
+                    &ann_plain,
+                )
+                .map_err(KernelError::from)?;
+                net.broadcast(topic_id, Bytes::from(ann_box.to_canonical_bytes()))
+                    .await
+                    .map_err(|e| FabricError::Transport(e.to_string()))?;
+            }
+            return Ok(());
+        }
+        net.broadcast(topic_id, wire)
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Broadcasts a lightweight ~100B E2EE `StateDigest` over Gossip (debounce & low-freq check).
+    pub async fn emit_state_digest(&self, domain: AccessDomainId) -> Result<(), FabricError> {
+        let Some(dom) = self.node.domain_state(domain)? else {
+            return Ok(());
+        };
+        let (aoi_version, local_aoi) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.aoi.get(&domain).cloned())
+            .unwrap_or((0, None));
+        let (aoi_scope_hash, scoped_sync_root) =
+            self.compute_scoped_root(domain, local_aoi.as_ref())?;
+        let digest = GossipFrameV1::StateDigest {
+            domain,
+            control_head: dom.head,
+            aoi_version,
+            aoi_scope_hash,
+            scoped_sync_root,
+        };
+        self.broadcast_gossip_frame(domain, &digest).await
+    }
+
+    /// Spawns background inbound stream & mesh event handlers for this node.
+    pub fn spawn_handlers(self: &Arc<Self>) -> Vec<tokio::task::JoinHandle<()>> {
+        let fabric_stream = Arc::clone(self);
+        let stream_task = tokio::spawn(async move {
+            let net = fabric_stream.node.raw_net();
+            while let Some(inbound) = net.accept_raw_stream().await {
+                let handler = Arc::clone(&fabric_stream);
+                tokio::spawn(async move {
+                    if let Err(err) = handler.handle_inbound_stream(inbound).await {
+                        let _ = err;
+                    }
+                });
+            }
+        });
+
+        let fabric_mesh = Arc::clone(self);
+        let mesh_task = tokio::spawn(async move {
+            let net = fabric_mesh.node.raw_net();
+            while let Some(event) = net.next_mesh_event().await {
+                if let Err(err) = fabric_mesh.handle_mesh_event(event).await {
+                    let _ = err;
+                }
+            }
+        });
+
+        vec![stream_task, mesh_task]
+    }
+
+    async fn handle_inbound_stream(
+        &self,
+        inbound: node_substrate::InboundRawStream,
+    ) -> Result<(), FabricError> {
+        if inbound.alpn.0.as_slice() != PEER_LINK_ALPN {
+            inbound.stream.close().await;
+            return Ok(());
+        }
+        // Step 1: Receive Client Hello -> run L2/L1 bidirectional Ed25519 handshake!
+        let Some(hello_bytes) = inbound
+            .stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        let client_hello =
+            HandshakeHello::from_canonical_bytes(&hello_bytes).map_err(KernelError::from)?;
+        let (responder, server_auth) = self.node.respond_handshake(self.caps, client_hello)?;
+        inbound
+            .stream
+            .send_frame(Bytes::from(server_auth.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+
+        let Some(client_sig_bytes) = inbound
+            .stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        let client_sig =
+            Ed25519Signature::from_canonical_bytes(&client_sig_bytes).map_err(KernelError::from)?;
+        let verified = self
+            .node
+            .finish_responder_handshake(responder, &client_sig)?;
+
+        // Step 2: Receive authenticated PeerLinkReq (`Sync` or `FetchChunks`)
+        let Some(req_bytes) = inbound
+            .stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+        else {
+            return Ok(());
+        };
+        let req = PeerLinkReq::from_canonical_bytes(&req_bytes).map_err(KernelError::from)?;
+        let resp = self.process_peer_request(verified.peer, req).await?;
+        inbound
+            .stream
+            .send_frame(Bytes::from(resp.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        inbound.stream.close().await;
+        Ok(())
+    }
+
+    async fn process_peer_request(
+        &self,
+        peer: node_substrate::DeviceRef,
+        req: PeerLinkReq,
+    ) -> Result<PeerLinkResp, FabricError> {
+        match req {
+            PeerLinkReq::Sync {
+                domain,
+                aoi_objects,
+                known_record_ids,
+                offered_records,
+                offered_domain_controls,
+                offered_user_controls,
+            } => {
+                // Apply offered user controls first (enables learning new devices)
+                for uc in offered_user_controls {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort gossip/sync intake of peer user controls"
+                    )]
+                    let _ = self.node.apply_user_control(uc).await;
+                }
+                for dc in offered_domain_controls {
+                    if let Ok(head) = self.node.apply_domain_control(dc).await {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ = self
+                            .events_tx
+                            .send(FabricEvent::DomainControlUpdated { domain, head });
+                    }
+                }
+                // Check peer's effective authorization in `domain` (INV-26: domain-scoped check!)
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+
+                // Admit any offered records in causal order
+                let mut pending = offered_records;
+                for _ in 0..8 {
+                    if pending.is_empty() {
+                        break;
+                    }
+                    let mut next_pending = Vec::new();
+                    let mut progressed = false;
+                    for rec in pending {
+                        let obj_id = rec.context.object;
+                        match self
+                            .node
+                            .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                            .await?
+                        {
+                            AcceptOutcome::Admitted { record_id, .. } => {
+                                progressed = true;
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "watch channel may have no subscribers"
+                                )]
+                                let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                                    domain,
+                                    object: obj_id,
+                                    record_id,
+                                });
+                            }
+                            AcceptOutcome::PendingDependency { .. } => next_pending.push(rec),
+                            AcceptOutcome::RoutedToLocalWork(_)
+                            | AcceptOutcome::DeterministicallyRejected(_) => {}
+                        }
+                    }
+                    pending = next_pending;
+                    if !progressed {
+                        break;
+                    }
+                }
+
+                // Compute intersection S = local_aoi \cap remote_aoi
+                let (local_aoi_version, local_aoi) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.aoi.get(&domain).cloned())
+                    .unwrap_or((0, None));
+                let shared_s = Self::intersect_aoi(local_aoi.as_ref(), aoi_objects.as_ref());
+                let (shared_scope_hash, shared_scope_root) =
+                    self.compute_scoped_root(domain, shared_s.as_ref())?;
+                let (_, peer_aoi_digest) = self.compute_scoped_root(domain, local_aoi.as_ref())?;
+
+                // Return records missing from requester within shared_s
+                let all_local_records = self.node.domain_records(domain)?;
+                let missing_records: Vec<SignedRecordV1> = all_local_records
+                    .into_iter()
+                    .filter(|r| {
+                        shared_s
+                            .as_ref()
+                            .is_none_or(|set| set.contains(&r.context.object))
+                            && !known_record_ids.contains(&r.record_id())
+                    })
+                    .collect();
+
+                // Check whether all referenced blob chunks in shared_s are locally resident before
+                // issuing FullClosureWithBlobs DurableAckV1 (Assertion #3 / #13).
+                let all_blobs_present = self
+                    .has_all_blobs_for_domain(domain, shared_s.as_ref())
+                    .await?;
+                let coverage = if all_blobs_present {
+                    AckCoverageKind::FullClosureWithBlobs
+                } else {
+                    AckCoverageKind::RecordsOnly
+                };
+                let dev = self.node.local_device()?;
+                let expires_at_ms = self.node.env().wall_clock_ms().saturating_add(3_600_000);
+                let durable_ack = Some(DurableAckV1::sign(
+                    &dev,
+                    domain,
+                    shared_scope_root,
+                    coverage,
+                    expires_at_ms,
+                ));
+
+                // Also include parent domain control chain if `domain` is a managed child domain
+                let mut domain_controls = Vec::new();
+                if let Some(dom) = self.node.domain_state(domain)? {
+                    if let Some(pid) = dom.genesis.parent_domain {
+                        domain_controls.extend(self.node.domain_control_records(pid)?);
+                    }
+                    domain_controls.extend(dom.control_records);
+                }
+
+                let remote_control_head = self.node.domain_state(domain)?.map(|d| d.head);
+                Ok(PeerLinkResp::Sync(Box::new(SyncResponsePayload {
+                    user_controls: self.node.all_user_controls()?,
+                    domain_controls,
+                    missing_records,
+                    remote_control_head,
+                    shared_scope_hash,
+                    shared_scope_root,
+                    shared_objects: shared_s,
+                    peer_aoi_digest,
+                    remote_aoi_version: local_aoi_version,
+                    durable_ack,
+                })))
+            }
+            PeerLinkReq::FetchChunks { domain, chunk_ids } => {
+                if self.node.effective_role(domain, peer.user)?.is_none() {
+                    return Ok(PeerLinkResp::Unauthorized);
+                }
+                let mut chunks = Vec::new();
+                for id in chunk_ids {
+                    if let Some(raw) = self.node.get_raw_blob_chunk(id).await? {
+                        chunks.push((id, raw.to_vec()));
+                    }
+                }
+                Ok(PeerLinkResp::FetchChunks { chunks })
+            }
+        }
+    }
+
+    async fn has_all_blobs_for_domain(
+        &self,
+        domain: AccessDomainId,
+        scope_objects: Option<&CanonicalSet<ObjectId>>,
+    ) -> Result<bool, FabricError> {
+        let mut needed = Vec::new();
+        for rec in self.node.domain_records(domain)? {
+            if scope_objects.is_some_and(|set| !set.contains(&rec.context.object)) {
+                continue;
+            }
+            if let Some((_, pt, _)) = self.node.get_record(domain, rec.record_id())? {
+                for r in pt.retained_refs.iter() {
+                    if let RetentionRef::Blob(blob) = r {
+                        needed.extend(blob.chunk_ids());
+                    }
+                }
+            }
+        }
+        if needed.is_empty() {
+            return Ok(true);
+        }
+        let present = self.node.has_blob_chunks(&needed).await?;
+        Ok(present.into_iter().all(|b| b))
+    }
+
+    async fn send_peer_request(
+        &self,
+        peer: EndpointId,
+        req: PeerLinkReq,
+    ) -> Result<PeerLinkResp, FabricError> {
+        let stream = self
+            .node
+            .raw_net()
+            .open_raw_stream(peer, AlpnId::from_bytes(PEER_LINK_ALPN))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+
+        // Bidirectional Ed25519 PeerLink handshake
+        let (initiator, client_hello) = self.node.start_handshake(self.caps)?;
+        stream
+            .send_frame(Bytes::from(client_hello.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let server_auth_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| FabricError::Transport("handshake closed".into()))?;
+        let server_auth =
+            HandshakeAuth::from_canonical_bytes(&server_auth_bytes).map_err(KernelError::from)?;
+        let (_verified, client_sig) = self
+            .node
+            .finish_initiator_handshake(initiator, &server_auth)?;
+        stream
+            .send_frame(Bytes::from(client_sig.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+
+        // Send request & receive response
+        stream
+            .send_frame(Bytes::from(req.to_canonical_bytes()))
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?;
+        let resp_bytes = stream
+            .recv_frame()
+            .await
+            .map_err(|e| FabricError::Transport(e.to_string()))?
+            .ok_or_else(|| FabricError::Transport("stream closed before response".into()))?;
+        stream.close().await;
+        Ok(PeerLinkResp::from_canonical_bytes(&resp_bytes).map_err(KernelError::from)?)
+    }
+
+    /// Executes an authenticated `Sync` (+ on-demand `Fetch` for missing Blob chunks) with `peer`
+    /// for `domain`, updating the Shared AOI $S$ convergence cache and satisfying `SyncObligation`s.
+    pub async fn sync_with_peer(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+    ) -> Result<(), FabricError> {
+        let (local_aoi_version, local_aoi) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.aoi.get(&domain).cloned())
+            .unwrap_or((0, None));
+        let known_ids = self.node.domain_record_ids(domain)?;
+        let offered_records: Vec<SignedRecordV1> = self
+            .node
+            .domain_records(domain)?
+            .into_iter()
+            .filter(|r| {
+                local_aoi
+                    .as_ref()
+                    .is_none_or(|set| set.contains(&r.context.object))
+            })
+            .collect();
+
+        let mut offered_domain_controls = Vec::new();
+        if let Some(dom) = self.node.domain_state(domain)? {
+            if let Some(pid) = dom.genesis.parent_domain {
+                offered_domain_controls.extend(self.node.domain_control_records(pid)?);
+            }
+            offered_domain_controls.extend(dom.control_records);
+        }
+
+        let req = PeerLinkReq::Sync {
+            domain,
+            aoi_objects: local_aoi.clone(),
+            known_record_ids: CanonicalSet::new(known_ids.into_iter().collect()),
+            offered_records,
+            offered_domain_controls,
+            offered_user_controls: self.node.all_user_controls()?,
+        };
+        let resp = self.send_peer_request(peer, req).await?;
+        let PeerLinkResp::Sync(sync_payload) = resp else {
+            return Err(FabricError::Unauthorized);
+        };
+        let SyncResponsePayload {
+            user_controls,
+            domain_controls,
+            missing_records,
+            remote_control_head,
+            shared_scope_hash,
+            shared_scope_root,
+            shared_objects,
+            peer_aoi_digest,
+            remote_aoi_version,
+            durable_ack,
+        } = *sync_payload;
+
+        for uc in user_controls {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort intake of already-known or future user control records"
+            )]
+            let _ = self.node.apply_user_control(uc).await;
+        }
+        for dc in domain_controls {
+            if let Ok(head) = self.node.apply_domain_control(dc).await {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self
+                    .events_tx
+                    .send(FabricEvent::DomainControlUpdated { domain, head });
+            }
+        }
+
+        // Admit pulled records & collect any missing blob chunk IDs
+        let mut needed_chunks = BTreeSet::new();
+        let mut pending = missing_records;
+        for _ in 0..8 {
+            if pending.is_empty() {
+                break;
+            }
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for rec in pending {
+                let obj_id = rec.context.object;
+                let rid = rec.record_id();
+                match self
+                    .node
+                    .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                    .await?
+                {
+                    AcceptOutcome::Admitted { record_id, .. } => {
+                        progressed = true;
+                        if let Some((_, pt, _)) = self.node.get_record(domain, rid)? {
+                            for r in pt.retained_refs.iter() {
+                                if let RetentionRef::Blob(blob) = r {
+                                    for cid in blob.chunk_ids() {
+                                        needed_chunks.insert(cid);
+                                    }
+                                }
+                            }
+                        }
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                            domain,
+                            object: obj_id,
+                            record_id,
+                        });
+                    }
+                    AcceptOutcome::PendingDependency { .. } => next_pending.push(rec),
+                    AcceptOutcome::RoutedToLocalWork(_)
+                    | AcceptOutcome::DeterministicallyRejected(_) => {}
+                }
+            }
+            pending = next_pending;
+            if !progressed {
+                break;
+            }
+        }
+
+        // Pull missing Blob chunks via FetchChunks
+        if !needed_chunks.is_empty() {
+            let ids: Vec<BlobChunkId> = needed_chunks.into_iter().collect();
+            let has = self.node.has_blob_chunks(&ids).await?;
+            let missing_chunks: Vec<BlobChunkId> = ids
+                .into_iter()
+                .zip(has)
+                .filter(|(_, present)| !present)
+                .map(|(id, _)| id)
+                .collect();
+            if !missing_chunks.is_empty() {
+                self.fetch_chunks_from_peer(peer, domain, missing_chunks)
+                    .await?;
+            }
+        }
+
+        // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S)!
+        let (_, local_shared_root_after) =
+            self.compute_scoped_root(domain, shared_objects.as_ref())?;
+        let now_ms = self.node.env().wall_clock_ms();
+
+        // Check DurableAckV1 honesty (Assertion #3 / #13):
+        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; expired ack ignored!
+        let mut satisfied_ops = Vec::new();
+        if let Ok(mut st) = self.state.lock() {
+            if let Some(ref ack) = durable_ack
+                && ack.verify()
+                && ack.domain == domain
+                && now_ms < ack.expires_at_ms
+            {
+                st.peer_acks.insert((peer, domain), ack.clone());
+                for obl in st.obligations.values_mut() {
+                    if obl.domain != domain || obl.satisfied {
+                        continue;
+                    }
+                    let coverage_ok = !obl.requires_blobs
+                        || ack.coverage == AckCoverageKind::FullClosureWithBlobs;
+                    if coverage_ok {
+                        obl.satisfied = true;
+                        satisfied_ops.push(FabricKvOp::Put {
+                            bucket: FABRIC_BUCKET_OBLIGATIONS,
+                            key: obl.record_id.as_bytes().to_vec(),
+                            value: Bytes::from(obl.to_canonical_bytes()),
+                        });
+                    }
+                }
+            }
+
+            if let Some(remote_head) = remote_control_head
+                && local_shared_root_after == shared_scope_root
+            {
+                st.converged_shared.insert(
+                    (peer, domain),
+                    ConvergedSharedCache {
+                        shared_scope_hash,
+                        shared_objects,
+                        peer_control_head: remote_head,
+                        peer_aoi_version: remote_aoi_version,
+                        local_aoi_version,
+                        peer_digest: peer_aoi_digest,
+                        converged_shared_root: local_shared_root_after,
+                    },
+                );
+            }
+        }
+        if !satisfied_ops.is_empty() {
+            self.node.fabric_kv().commit(satisfied_ops).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_chunks_from_peer(
+        &self,
+        peer: EndpointId,
+        domain: AccessDomainId,
+        chunk_ids: Vec<BlobChunkId>,
+    ) -> Result<(), FabricError> {
+        let resp = self
+            .send_peer_request(peer, PeerLinkReq::FetchChunks { domain, chunk_ids })
+            .await?;
+        if let PeerLinkResp::FetchChunks { chunks } = resp {
+            for (id, raw) in chunks {
+                self.node.put_raw_blob_chunk(id, Bytes::from(raw)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconciles all pending durable `SyncObligation`s across known peers (recovers from offline
+    /// partition, crash/restart, and silent Gossip drops without `Lagged`).
+    pub async fn reconcile_obligations(&self) -> Result<(), FabricError> {
+        let (domains, peers): (BTreeSet<AccessDomainId>, Vec<EndpointId>) = {
+            let st = self
+                .state
+                .lock()
+                .map_err(|_| FabricError::Transport("fabric lock poisoned".into()))?;
+            let domains = st
+                .obligations
+                .values()
+                .filter(|o| !o.satisfied)
+                .map(|o| o.domain)
+                .collect();
+            let peers = st.known_peers.iter().copied().collect();
+            (domains, peers)
+        };
+        for domain in domains {
+            for &peer in &peers {
+                if let Err(err) = self.sync_with_peer(peer, domain).await {
+                    let _ = err;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn handle_mesh_event(&self, event: MeshEvent) -> Result<(), FabricError> {
+        match event {
+            MeshEvent::Message { topic, from, frame } => {
+                let topic_entry = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.active_topics.get(&topic).cloned());
+                let Some((domain, _phase, key)) = topic_entry else {
+                    return Ok(());
+                };
+                let Ok(boxed) = AeadBox::from_canonical_bytes(&frame) else {
+                    return Ok(());
+                };
+                let Ok(plain) = aead_decrypt(&key, &boxed, topic.as_bytes()) else {
+                    return Ok(());
+                };
+                let Ok(gossip) = GossipFrameV1::from_canonical_bytes(&plain) else {
+                    return Ok(());
+                };
+                match gossip {
+                    GossipFrameV1::RecordPushFull(rec) => {
+                        let obj_id = rec.context.object;
+                        match self
+                            .node
+                            .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                            .await?
+                        {
+                            AcceptOutcome::Admitted { record_id, .. } => {
+                                // Pull any referenced blobs on demand
+                                if let Some((_, pt, _)) = self.node.get_record(domain, record_id)? {
+                                    let mut missing = Vec::new();
+                                    for r in pt.retained_refs.iter() {
+                                        if let RetentionRef::Blob(blob) = r {
+                                            let ids = blob.chunk_ids();
+                                            let has = self.node.has_blob_chunks(&ids).await?;
+                                            for (cid, ok) in ids.into_iter().zip(has) {
+                                                if !ok {
+                                                    missing.push(cid);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !missing.is_empty() {
+                                        #[expect(
+                                            clippy::let_underscore_must_use,
+                                            reason = "best-effort eager fetch on gossip push; sync obligation reconciles on failure"
+                                        )]
+                                        let _ = self
+                                            .fetch_chunks_from_peer(from, domain, missing)
+                                            .await;
+                                    }
+                                }
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "watch channel may have no subscribers"
+                                )]
+                                let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                                    domain,
+                                    object: obj_id,
+                                    record_id,
+                                });
+                            }
+                            AcceptOutcome::PendingDependency { .. } => {
+                                // Edge-triggered Sync to fill missing causal parent / control chain!
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "best-effort edge-triggered dependency backfill"
+                                )]
+                                let _ = self.sync_with_peer(from, domain).await;
+                            }
+                            AcceptOutcome::RoutedToLocalWork(_)
+                            | AcceptOutcome::DeterministicallyRejected(_) => {}
+                        }
+                    }
+                    GossipFrameV1::RecordPushAnnounce { record_id, .. } => {
+                        if self.node.get_record(domain, record_id)?.is_none() {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort announce pull; obligations reconcile on failure"
+                            )]
+                            let _ = self.sync_with_peer(from, domain).await;
+                        }
+                    }
+                    GossipFrameV1::StateDigest {
+                        domain: d,
+                        control_head,
+                        aoi_version,
+                        aoi_scope_hash,
+                        scoped_sync_root,
+                    } => {
+                        if d != domain {
+                            return Ok(());
+                        }
+                        self.handle_inbound_state_digest(
+                            from,
+                            domain,
+                            control_head,
+                            aoi_version,
+                            aoi_scope_hash,
+                            scoped_sync_root,
+                        )
+                        .await?;
+                    }
+                    GossipFrameV1::Ephemeral {
+                        class,
+                        channel,
+                        object,
+                        author,
+                        payload,
+                        signature,
+                    } => {
+                        if !GossipFrameV1::verify_ephemeral_sig(
+                            domain, class, &channel, object, author, &payload, &signature,
+                        ) {
+                            return Ok(());
+                        }
+                        let Some(role) = self.node.effective_role(domain, author.user)? else {
+                            return Ok(());
+                        };
+                        // EditDelta strictly rejects read-only Viewer!
+                        if class == EphemeralClass::EditDelta && !role.can_edit() {
+                            return Ok(());
+                        }
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "watch channel may have no subscribers"
+                        )]
+                        let _ =
+                            self.events_tx
+                                .send(FabricEvent::EphemeralReceived(EphemeralMessage {
+                                    domain,
+                                    channel,
+                                    class,
+                                    object,
+                                    author,
+                                    payload,
+                                }));
+                    }
+                }
+            }
+            MeshEvent::NeighborUp { topic, peer } => {
+                if let Some((domain, _, _)) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.active_topics.get(&topic).cloned())
+                {
+                    self.add_peer(peer);
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort neighbor-up digest hint"
+                    )]
+                    let _ = self.emit_state_digest(domain).await;
+                }
+            }
+            MeshEvent::Lagged { topic } => {
+                if let Some((domain, _, _)) = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|st| st.active_topics.get(&topic).cloned())
+                {
+                    let peers: Vec<EndpointId> = self
+                        .state
+                        .lock()
+                        .map(|st| st.known_peers.iter().copied().collect())
+                        .unwrap_or_default();
+                    for p in peers {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "best-effort lag recovery sync across neighbors"
+                        )]
+                        let _ = self.sync_with_peer(p, domain).await;
+                    }
+                }
+            }
+            MeshEvent::NeighborDown { .. } | MeshEvent::NetworkChanged => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_inbound_state_digest(
+        &self,
+        from: EndpointId,
+        domain: AccessDomainId,
+        peer_control_head: DomainControlId,
+        peer_aoi_version: u64,
+        peer_aoi_scope_hash: ContentHash,
+        peer_scoped_root: ContentHash,
+    ) -> Result<(), FabricError> {
+        let Some(local_dom) = self.node.domain_state(domain)? else {
+            return Ok(());
+        };
+        let (local_aoi_version, local_aoi) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.aoi.get(&domain).cloned())
+            .unwrap_or((0, None));
+        let (local_scope_hash, local_scoped_root) =
+            self.compute_scoped_root(domain, local_aoi.as_ref())?;
+
+        // Fast path 1: exact same control head, AOI scope, and sync root -> ZERO Sync streams!
+        if local_dom.head == peer_control_head
+            && local_scope_hash == peer_aoi_scope_hash
+            && local_scoped_root == peer_scoped_root
+        {
+            return Ok(());
+        }
+
+        // Fast path 2 (Assertion #7 & #15): Different AOI, check converged_shared_root cache!
+        let cached = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|st| st.converged_shared.get(&(from, domain)).cloned());
+        if let Some(c) = cached {
+            let (_, current_local_shared_root) =
+                self.compute_scoped_root(domain, c.shared_objects.as_ref())?;
+            if c.peer_control_head == peer_control_head
+                && c.peer_aoi_version == peer_aoi_version
+                && c.local_aoi_version == local_aoi_version
+                && c.peer_digest == peer_scoped_root
+                && c.converged_shared_root == current_local_shared_root
+                && local_dom.head == peer_control_head
+            {
+                return Ok(());
+            }
+        }
+
+        // Otherwise reconcile via Sync!
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort digest-triggered reconciliation"
+        )]
+        let _ = self.sync_with_peer(from, domain).await;
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal single-transaction local record commit helper"
+    )]
+    async fn commit_local_record(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+        parents: CanonicalSet<RecordId>,
+        subkey: Option<node_substrate::SubkeyClaimV1>,
+        content_root: ContentHash,
+        body: RecordBodyV1,
+        retained_refs: CanonicalSet<RetentionRef>,
+    ) -> Result<RecordId, FabricError> {
+        let dom = self
+            .node
+            .domain_state(domain)?
+            .ok_or(KernelError::UnknownDomain)?;
+        let phase = dom.head;
+        let secret = self
+            .node
+            .domain_phase_secret(domain, phase)?
+            .ok_or(KernelError::MissingPhaseSecret)?;
+        let dev = self.node.local_device()?;
+        let storage_epoch = StorageEpoch::from_unix_ms(self.node.env().wall_clock_ms());
+
+        let context = RecordContextV1 {
+            domain,
+            object,
+            author: dev.device_ref(),
+            policy_phase: phase,
+            parents,
+            write_grant: None,
+        };
+        let plaintext = RecordPlaintextV1 {
+            storage_epoch,
+            subkey,
+            content_root,
+            body,
+            retained_refs: retained_refs.clone(),
+        };
+        let mut nonce = [0u8; 24];
+        self.node.env().fill_random(&mut nonce);
+        let signed = SignedRecordV1::seal_and_sign(
+            context,
+            &plaintext,
+            &secret,
+            ObjectNonce::from_bytes(nonce),
+            &dev,
+        )?;
+        let record_id = signed.record_id();
+
+        let requires_blobs = retained_refs
+            .iter()
+            .any(|r| matches!(r, RetentionRef::Blob(_)));
+        let obl = SyncObligationEntry {
+            record_id,
+            domain,
+            object,
+            requires_blobs,
+            satisfied: false,
+        };
+        let fabric_op = FabricKvOp::Put {
+            bucket: FABRIC_BUCKET_OBLIGATIONS,
+            key: record_id.as_bytes().to_vec(),
+            value: Bytes::from(obl.to_canonical_bytes()),
+        };
+
+        // Atomic single ACID L2 transaction: Kernel::accept + FabricKv SyncObligation!
+        match self
+            .node
+            .admit_record_with_fabric_ops(signed.clone(), vec![fabric_op])
+            .await?
+        {
+            AcceptOutcome::Admitted { .. } => {
+                if let Ok(mut st) = self.state.lock() {
+                    st.obligations.insert(record_id, obl);
+                }
+                // Assertion #15: Immediately invalidate converged_shared_root for local writes in S!
+                self.invalidate_shared_cache_for_object(domain, object);
+
+                // Push via Gossip Plane A (low latency) + emit watch event
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "gossip broadcast is best-effort; durable SyncObligation guarantees convergence"
+                )]
+                let _ = self
+                    .broadcast_gossip_frame(domain, &GossipFrameV1::RecordPushFull(signed))
+                    .await;
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "watch channel may have no subscribers"
+                )]
+                let _ = self.events_tx.send(FabricEvent::RecordAccepted {
+                    domain,
+                    object,
+                    record_id,
+                });
+                Ok(record_id)
+            }
+            AcceptOutcome::RoutedToLocalWork(entry) => {
+                Err(FabricError::RoutedToLocalWork(entry.reason))
+            }
+            AcceptOutcome::DeterministicallyRejected(err) => Err(FabricError::Rejected(err)),
+            AcceptOutcome::PendingDependency { .. } => {
+                Err(FabricError::Rejected(KernelError::InvalidControlChain))
+            }
+        }
+    }
+}
+
+impl FabricFacade for FabricNode {
+    fn local_user(&self) -> FabricFuture<'_, Result<UserId, FabricError>> {
+        Box::pin(async move { Ok(self.node.local_device()?.user_id) })
+    }
+
+    fn lock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.node.lock().await?;
+            Ok(())
+        })
+    }
+
+    fn unlock(&self) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            self.node.unlock().await?;
+            Ok(())
+        })
+    }
+
+    fn create_domain(
+        &self,
+        spec: DomainGenesisSpec,
+    ) -> FabricFuture<'_, Result<AccessDomainId, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let parent_anchor = match spec.parent_domain {
+                None => None,
+                Some(pid) => Some(
+                    self.node
+                        .domain_state(pid)?
+                        .ok_or(KernelError::MissingParentControlAnchor)?
+                        .head,
+                ),
+            };
+            let genesis = DomainGenesisV1 {
+                domain: spec.domain,
+                visibility: spec.visibility,
+                parent_domain: spec.parent_domain,
+                parent_control_anchor: parent_anchor,
+                founder: dev.user_id,
+            };
+            let record = DomainControlRecordV1::sign(
+                spec.domain,
+                None,
+                0,
+                parent_anchor,
+                DomainControlOp::Genesis {
+                    spec: genesis,
+                    initial_members: spec.initial_members,
+                },
+                &dev,
+            );
+            let head = self.node.apply_domain_control(record).await?;
+            let mut secret_bytes = [0u8; 32];
+            self.node.env().fill_random(&mut secret_bytes);
+            self.node
+                .register_phase_secret(spec.domain, head, PhaseSecret::from_bytes(secret_bytes))
+                .await?;
+            self.join_domain_topic(spec.domain).await?;
+            Ok(spec.domain)
+        })
+    }
+
+    fn list_domains(&self) -> FabricFuture<'_, Result<Vec<AccessDomainId>, FabricError>> {
+        Box::pin(async move { Ok(self.node.list_domains()?) })
+    }
+
+    fn domain_members(
+        &self,
+        domain: AccessDomainId,
+    ) -> FabricFuture<'_, Result<Vec<(UserId, Role)>, FabricError>> {
+        Box::pin(async move {
+            let Some(dom) = self.node.domain_state(domain)? else {
+                return Err(KernelError::UnknownDomain.into());
+            };
+            let mut out = Vec::new();
+            for &u in dom.members.keys() {
+                if let Some(eff) = self.node.effective_role(domain, u)? {
+                    out.push((u, eff));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn apply_domain_control(
+        &self,
+        domain: AccessDomainId,
+        op: DomainControlOp,
+    ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let dom = self
+                .node
+                .domain_state(domain)?
+                .ok_or(KernelError::UnknownDomain)?;
+            let parent_anchor = match dom.genesis.parent_domain {
+                None => None,
+                Some(pid) => Some(
+                    self.node
+                        .domain_state(pid)?
+                        .ok_or(KernelError::MissingParentControlAnchor)?
+                        .head,
+                ),
+            };
+            let record = DomainControlRecordV1::sign(
+                domain,
+                Some(dom.head),
+                dom.control_records.len() as u64,
+                parent_anchor,
+                op,
+                &dev,
+            );
+            let new_head = self.node.apply_domain_control(record).await?;
+            // Rotate PhaseSecret whenever control chain advances (and preserve access to new phase).
+            let mut secret_bytes = [0u8; 32];
+            self.node.env().fill_random(&mut secret_bytes);
+            self.node
+                .register_phase_secret(domain, new_head, PhaseSecret::from_bytes(secret_bytes))
+                .await?;
+            self.join_domain_topic(domain).await?;
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "watch channel may have no subscribers"
+            )]
+            let _ = self.events_tx.send(FabricEvent::DomainControlUpdated {
+                domain,
+                head: new_head,
+            });
+            Ok(new_head)
+        })
+    }
+
+    fn create_object(
+        &self,
+        domain: AccessDomainId,
+        spec: ObjectGenesisV1,
+        initial: Option<RecordPayloadV1>,
+        retained_refs: CanonicalSet<RetentionRef>,
+    ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>> {
+        Box::pin(async move {
+            let object_id = spec.derive_object_id(domain);
+            let content_root = initial
+                .as_ref()
+                .map_or_else(|| derive_content_hash(&[]), RecordPayloadV1::content_root);
+            let body = RecordBodyV1::Genesis {
+                spec,
+                initial_payload: initial,
+            };
+            let record_id = self
+                .commit_local_record(
+                    domain,
+                    object_id,
+                    CanonicalSet::default(),
+                    None,
+                    content_root,
+                    body,
+                    retained_refs,
+                )
+                .await?;
+            Ok((object_id, record_id))
+        })
+    }
+
+    fn append_record(
+        &self,
+        req: AppendRecordRequest,
+    ) -> FabricFuture<'_, Result<RecordId, FabricError>> {
+        Box::pin(async move {
+            let content_root = req.payload.content_root();
+            let body = RecordBodyV1::Append {
+                payload: req.payload,
+            };
+            self.commit_local_record(
+                req.domain,
+                req.object,
+                req.parents,
+                req.subkey,
+                content_root,
+                body,
+                req.retained_refs,
+            )
+            .await
+        })
+    }
+
+    fn read_tips(
+        &self,
+        query: TipsQuery,
+    ) -> FabricFuture<'_, Result<RecordSummaryPage, FabricError>> {
+        Box::pin(async move { Ok(self.node.read_tips(query)?) })
+    }
+
+    fn get_record(
+        &self,
+        domain: AccessDomainId,
+        record: RecordId,
+    ) -> FabricFuture<'_, Result<Option<OpenedRecord>, FabricError>> {
+        Box::pin(async move {
+            Ok(self
+                .node
+                .get_record(domain, record)?
+                .map(|(signed, plaintext, scope)| OpenedRecord {
+                    record_id: record,
+                    signed,
+                    plaintext,
+                    scope,
+                }))
+        })
+    }
+
+    fn list_object_records(
+        &self,
+        domain: AccessDomainId,
+        object: ObjectId,
+    ) -> FabricFuture<'_, Result<Vec<OpenedRecord>, FabricError>> {
+        Box::pin(async move {
+            let list = self.node.object_records(domain, object)?;
+            Ok(list
+                .into_iter()
+                .map(|r| OpenedRecord {
+                    record_id: r.record_id,
+                    signed: r.signed,
+                    plaintext: r.plaintext,
+                    scope: r.scope,
+                })
+                .collect())
+        })
+    }
+
+    fn begin_blob_write(
+        &self,
+        domain: AccessDomainId,
+        policy: BlobCompressionPolicy,
+    ) -> FabricFuture<'_, Result<BlobWriteSessionId, FabricError>> {
+        Box::pin(async move { Ok(self.node.begin_blob_write(domain, policy)?) })
+    }
+
+    fn write_blob_chunk(
+        &self,
+        session: BlobWriteSessionId,
+        chunk: Bytes,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.write_blob_chunk(session, &chunk)?) })
+    }
+
+    fn commit_blob_write(
+        &self,
+        session: BlobWriteSessionId,
+    ) -> FabricFuture<'_, Result<BlobRef, FabricError>> {
+        Box::pin(async move { Ok(self.node.commit_blob_write(session).await?) })
+    }
+
+    fn abort_blob_write(
+        &self,
+        session: BlobWriteSessionId,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move { Ok(self.node.abort_blob_write(session)?) })
+    }
+
+    fn read_blob_range(
+        &self,
+        blob: &BlobRef,
+        offset: u64,
+        len: u64,
+    ) -> FabricFuture<'_, Result<Vec<u8>, FabricError>> {
+        let blob = blob.clone();
+        Box::pin(async move { Ok(self.node.read_blob_range(&blob, offset, len).await?) })
+    }
+
+    fn watch(&self) -> broadcast::Receiver<FabricEvent> {
+        self.events_tx.subscribe()
+    }
+
+    fn publish_ephemeral(
+        &self,
+        req: EphemeralPublishRequest,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            let dev = self.node.local_device()?;
+            let role = self
+                .node
+                .effective_role(req.domain, dev.user_id)?
+                .ok_or(FabricError::Unauthorized)?;
+            if req.class == EphemeralClass::EditDelta && !role.can_edit() {
+                return Err(FabricError::Unauthorized);
+            }
+            let frame = GossipFrameV1::sign_ephemeral(
+                req.domain,
+                req.class,
+                req.channel,
+                req.object,
+                req.payload,
+                &dev,
+            );
+            self.broadcast_gossip_frame(req.domain, &frame).await
+        })
+    }
+
+    fn set_area_of_interest(
+        &self,
+        aoi: AreaOfInterest,
+    ) -> FabricFuture<'_, Result<(), FabricError>> {
+        Box::pin(async move {
+            if let Ok(mut st) = self.state.lock() {
+                let next_ver = st
+                    .aoi
+                    .get(&aoi.domain)
+                    .map_or(1, |(v, _)| v.saturating_add(1));
+                st.aoi.insert(aoi.domain, (next_ver, aoi.objects));
+                st.converged_shared.retain(|(_, d), _| *d != aoi.domain);
+            }
+            Ok(())
+        })
+    }
+}
