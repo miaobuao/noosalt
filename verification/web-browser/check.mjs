@@ -1195,28 +1195,40 @@ async function testOsKernelAppStoreAndOpenWith(browser, baseUrl) {
       `Expected Terminal main.js to be lazily fetched on launch, saw: ${JSON.stringify(sysAppRequests)}`,
     );
 
-    // Resize to mobile (390x844) -> compact shell + single-pane + M3 bottom nav + slide-over Space drawer + Quick Switcher.
+    // Resize to mobile (390x844) -> Activity Stack shell (no persistent bottom tab bar),
+    // Space Home launcher, push App Activity, Quick Switcher, and back stack navigation.
     await page.setViewportSize({ width: 390, height: 844 });
-    await desktopFrame.locator("#windowsHost.flex-col").waitFor({ timeout: 15000 });
-    await desktopFrame.locator("#mobileNavBar").waitFor({ state: "visible", timeout: 10000 });
-    const mobileBarBox = await desktopFrame.locator("#mobileNavBar").boundingBox();
+    const mobileDesktopFrame = page
+      .frameLocator('iframe[data-app-id="com.noosalt.desktop"]')
+      .first();
+    await mobileDesktopFrame.locator("#mobileSpaceHome").waitFor({ state: "visible", timeout: 15000 });
     assert(
-      mobileBarBox && mobileBarBox.x >= 0 && mobileBarBox.x + mobileBarBox.width <= 391,
-      `Expected mobile navigation bar to fit cleanly within 390px viewport, got ${JSON.stringify(mobileBarBox)}`,
+      (await mobileDesktopFrame.locator("#mobileNavBar").count()) === 0,
+      "Expected no persistent bottom MobileNavBar in Activity Stack layout",
     );
-    await desktopFrame.locator("#mobileDrawerBtn").click();
-    await desktopFrame.locator("#spaceSidebar.mobile-drawer.open").waitFor({ state: "visible", timeout: 10000 });
-    await desktopFrame.locator("#sidebarToggleBtn").click();
-    await desktopFrame.locator("#spaceSidebar.mobile-drawer.open").waitFor({ state: "detached", timeout: 10000 });
-    await desktopFrame.locator("#mobileSwitchBtn").click();
-    await desktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.files"]').waitFor({ state: "visible", timeout: 10000 });
-    await desktopFrame.locator("#appDrawerCloseBtn").click();
-    await desktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
+    const mobileHomeBox = await mobileDesktopFrame.locator("#mobileSpaceHome").boundingBox();
+    assert(
+      mobileHomeBox && mobileHomeBox.x >= 0 && mobileHomeBox.x + mobileHomeBox.width <= 391,
+      `Expected mobile Space Home to fit cleanly within 390px viewport, got ${JSON.stringify(mobileHomeBox)}`,
+    );
+    // Open Quick Switcher from Space Home search trigger.
+    await mobileDesktopFrame.locator("#mobileQuickSearchBtn").click();
+    await mobileDesktopFrame.locator('#appDrawer [data-drawer-app="com.noosalt.files"]').waitFor({ state: "visible", timeout: 10000 });
+    await mobileDesktopFrame.locator("#appDrawerCloseBtn").click();
+    await mobileDesktopFrame.locator("#appDrawer").waitFor({ state: "detached", timeout: 10000 });
+    // Push Files Activity from Space Home, verify full-screen without bottom nav bar.
+    await mobileDesktopFrame.locator('#mobileSpaceHome [data-app-launch="com.noosalt.files"]').click();
+    await mobileDesktopFrame.locator("#windowsHost.flex-col").waitFor({ state: "visible", timeout: 15000 });
+    await mobileDesktopFrame.locator("#mobileSpaceHome").waitFor({ state: "detached", timeout: 10000 });
+    const mobileFilesFrame = mobileDesktopFrame
+      .frameLocator('noosalt-app:not(.hidden) iframe[data-app-id="com.noosalt.files"]')
+      .first();
+    await mobileFilesFrame.locator("#entries").getByRole("button", { name: "notes.md", exact: true }).waitFor({ timeout: 15000 });
 
     // Adversarial sandbox penetration probes inside the running child iframe:
     // Verify opaque-origin isolation, blocked parent DOM / localStorage / cookie access,
     // and strict capability denial for privileged kernel syscalls (proc.spawn / members.list).
-    const probe = await filesFrame.locator("body").evaluate(async () => {
+    const probe = await mobileFilesFrame.locator("body").evaluate(async () => {
       const result = {
         origin: window.origin,
         parentDomBlocked: false,

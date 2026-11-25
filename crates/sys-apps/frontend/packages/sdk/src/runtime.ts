@@ -1446,8 +1446,17 @@ export function installNoosaltRuntime(hostEnv?: RuntimeHostEnv): NoosaltApi {
       kill: (pid, opts) => call("proc.kill", { pid }, undefined, opts),
     },
     wm: {
-      setActiveWindow: (pid, opts) =>
-        call("wm.setActiveWindow", { pid }, undefined, opts),
+      setActiveWindow: (pid, opts) => {
+        const { rest, callOpts } = stripCallOptions(
+          opts as Record<string, unknown> | undefined,
+        );
+        return call(
+          "wm.setActiveWindow",
+          Object.assign({ pid }, rest),
+          undefined,
+          callOpts,
+        );
+      },
       grantMount: (targetPid, opts) => {
         const { rest, callOpts } = stripCallOptions(
           opts as Record<string, unknown> | undefined,

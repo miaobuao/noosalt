@@ -1290,7 +1290,7 @@ void main() {
       // Verify compact mobile pill chevron centering & full-screen mobile Settings route.
       tester.view.physicalSize = const Size(390, 844);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Spaces').first);
+      await tester.tap(find.byKey(const ValueKey('compact_back_to_spaces')));
       await tester.pumpAndSettle();
 
       final mobileColumn = find.byKey(

@@ -23,6 +23,7 @@ class DesktopSurface extends StatefulWidget {
   final bool hidden;
   final FileImportHandler? onImportFiles;
   final AppWebSurfaceDriver? driver;
+  final ValueChanged<ActiveWindowInfo?>? onActiveWindowChanged;
 
   const DesktopSurface({
     super.key,
@@ -33,6 +34,7 @@ class DesktopSurface extends StatefulWidget {
     this.hidden = false,
     this.onImportFiles,
     this.driver,
+    this.onActiveWindowChanged,
   });
 
   @override
@@ -61,6 +63,8 @@ class DesktopSurfaceState extends State<DesktopSurface>
 
   HostRpcDispatcher? get dispatcher => _dispatcher;
   AppWebSurfaceTransport? get transport => _transport;
+  bool get canNavigateBack => _dispatcher?.activeWindowPid != null;
+  bool navigateBack() => _dispatcher?.requestNavigateBack() ?? false;
   bool get isCovered =>
       widget.hidden ||
       _modalDepth > 0 ||
@@ -225,6 +229,9 @@ class DesktopSurfaceState extends State<DesktopSurface>
     _activeDesktopPid = null;
     _dispatcher = null;
     _transport = null;
+    if (!_disposed) {
+      widget.onActiveWindowChanged?.call(null);
+    }
 
     await prevDispatcher?.dispose();
     await prevTransport?.dispose();
@@ -344,6 +351,11 @@ class DesktopSurfaceState extends State<DesktopSurface>
         transportDelegate: transport,
         useWebShell: kAppWebSurfaceUsesWebShell,
         onDesktopKilled: _handleDesktopKilled,
+        onActiveWindowChanged: (info) {
+          if (!_disposed && mounted) {
+            widget.onActiveWindowChanged?.call(info);
+          }
+        },
       );
       dispatcher.registerDesktop(launched);
       dispatcher.updateDesignState(

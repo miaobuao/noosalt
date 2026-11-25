@@ -734,9 +734,11 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       singleModeBadge = null;
     }
 
+    final isCompactActivity =
+        widget.onToggleExpand == null && widget.onClose != null;
     return Container(
-      height: 44,
-      padding: const EdgeInsets.fromLTRB(12, 0, 6, 0),
+      height: isCompactActivity ? 52 : 44,
+      padding: EdgeInsets.fromLTRB(isCompactActivity ? 6 : 12, 0, 8, 0),
       decoration: BoxDecoration(
         color: cs.surface,
         border: Border(
@@ -748,6 +750,24 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
       ),
       child: Row(
         children: [
+          if (isCompactActivity) ...[
+            IconButton(
+              key: const ValueKey('standalone_close_drawer_button'),
+              style: IconButton.styleFrom(
+                fixedSize: const Size(38, 38),
+                minimumSize: const Size(38, 38),
+                maximumSize: const Size(38, 38),
+                padding: EdgeInsets.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                foregroundColor: cs.onSurfaceVariant,
+              ),
+              iconSize: 21,
+              tooltip: l10n.standaloneCloseDrawer(widget.title),
+              onPressed: widget.onClose,
+              icon: const Icon(Icons.arrow_back_rounded),
+            ),
+            const SizedBox(width: 4),
+          ],
           Container(
             width: 24,
             height: 24,
@@ -767,7 +787,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
             widget.title,
             style: TextStyle(
               color: cs.onSurface,
-              fontSize: 13.5,
+              fontSize: isCompactActivity ? 15.5 : 13.5,
               fontWeight: FontWeight.w700,
               letterSpacing: -0.2,
             ),
@@ -926,7 +946,7 @@ class StandaloneAppSurfaceState extends State<StandaloneAppSurface>
                 color: cs.onSurfaceVariant,
               ),
             ),
-          if (widget.onClose != null)
+          if (widget.onClose != null && !isCompactActivity)
             IconButton(
               key: const ValueKey('standalone_close_drawer_button'),
               visualDensity: VisualDensity.compact,

@@ -18,14 +18,15 @@ import {
   type WmEvent,
 } from "@noosalt/sdk";
 import { useLocale, useNoosaltEnv } from "@noosalt/sdk-solid";
-import { AppIcon, cn } from "@noosalt/ui";
-import { MobileNavBar } from "./components/MobileNavBar";
+import { AppIcon, ArrowLeftIcon, cn } from "@noosalt/ui";
+import { MobileSpaceHome } from "./components/MobileSpaceHome";
 import { QuickSwitcher } from "./components/QuickSwitcher";
 import { SpaceSidebar } from "./components/SpaceSidebar";
 import { WorkspacePane } from "./components/WorkspacePane";
 import {
   displayAppName,
   filterSpaceInstalledPackages,
+  formatShortPaneLabel,
   splitWorkspacePackages,
 } from "./components/appHelpers";
 import { getDesktopDict } from "./locales";
@@ -54,6 +55,7 @@ export function App() {
   const [catalog, setCatalog] = createSignal<PackageSummary[]>([]);
   const [panes, setPanes] = createSignal<WorkspacePaneModel[]>([]);
   const [activePid, setActivePid] = createSignal<number | null>(null);
+  const [mobileStack, setMobileStack] = createSignal<number[]>([]);
   const [recentOrder, setRecentOrder] = createSignal<number[]>([]);
   const [layoutMode, setLayoutMode] = createSignal<LayoutMode>("single");
   const [splitRatio, setSplitRatio] = createSignal<number>(0.5);
@@ -61,38 +63,82 @@ export function App() {
   const [unpinnedAppIds, setUnpinnedAppIds] = createSignal<string[]>([]);
   const [prefsLoaded, setPrefsLoaded] = createSignal<boolean>(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = createSignal<boolean>(false);
-  const [mobileDrawerOpen, setMobileDrawerOpen] = createSignal<boolean>(false);
   const [permOpen, setPermOpen] = createSignal<boolean>(false);
   const [interacting, setInteracting] = createSignal<boolean>(false);
   const [isNarrow, setIsNarrow] = createSignal<boolean>(false);
 
   const prefsSaver = createWorkspacePrefsSaver();
   const unpinnedSet = createMemo(() => new Set(unpinnedAppIds()));
+  const isCompactHost = () => Boolean(env().compactHost);
+  const isMobileStack = () => isCompactHost() || isNarrow();
 
   function closeAllOverlays() {
     setQuickSwitcherOpen(false);
-    setMobileDrawerOpen(false);
     setPermOpen(false);
   }
 
   let panesHostEl: HTMLDivElement | undefined;
   let spawning = false;
   let autoBootDone = false;
+  let prevMobileStackMode: boolean | null = null;
   let catalogRefreshInFlight = false;
   let catalogRefreshPending = false;
   let catalogRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function resolveWindowMeta(
+    pid: number,
+  ): { title: string; subtitle: string } | null {
+    const pane = panes().find((p) => p.pid === pid);
+    if (!pane) return null;
+    const appName = displayAppName(pane.launch(), dict());
+    const target = pane.target();
+    const spaceName = env().spaceName || dict().defaultSpaceName;
+    if (target && target.name) {
+      return {
+        title: target.name,
+        subtitle: `${spaceName} · ${appName}`,
+      };
+    }
+    return {
+      title: appName,
+      subtitle: spaceName,
+    };
+  }
+
   function syncActivePane(pid: number | null) {
     setActivePid(pid);
-    noosalt.wm.setActiveWindow(pid).catch(() => {});
+    if (pid === null) {
+      noosalt.wm.setActiveWindow(null).catch(() => {});
+      return;
+    }
+    const meta = resolveWindowMeta(pid);
+    noosalt.wm
+      .setActiveWindow(pid, meta ?? undefined)
+      .catch(() => {});
+  }
+
+  function popMobileActivity() {
+    const cur = mobileStack();
+    if (cur.length === 0) {
+      syncActivePane(null);
+      return;
+    }
+    const next = cur.slice(0, -1);
+    setMobileStack(next);
+    const nextTop = next[next.length - 1] ?? null;
+    syncActivePane(nextTop);
   }
 
   const effectiveLayout = createMemo<LayoutMode>(() =>
-    isNarrow() ? "single" : layoutMode(),
+    isMobileStack() ? "single" : layoutMode(),
   );
 
   const activePane = createMemo(
     () => panes().find((p) => p.pid === activePid()) || null,
+  );
+
+  const showMobileHome = createMemo(
+    () => isMobileStack() && mobileStack().length === 0,
   );
 
   const recommendedApps = createMemo(() =>
@@ -136,6 +182,7 @@ export function App() {
   });
 
   const visiblePanes = createMemo(() => {
+    if (showMobileHome()) return [];
     const all = panes();
     if (all.length === 0) return [];
     const mode = effectiveLayout();
@@ -151,6 +198,7 @@ export function App() {
   });
 
   function isPaneVisible(pane: WorkspacePaneModel): boolean {
+    if (showMobileHome()) return false;
     const mode = effectiveLayout();
     if (mode === "single") {
       const cur = activePid();
@@ -165,13 +213,16 @@ export function App() {
   function focusPane(pid: number) {
     const pane = panes().find((p) => p.pid === pid);
     if (!pane) return;
+    if (isMobileStack()) {
+      setMobileStack((prev) => [...prev.filter((id) => id !== pid), pid]);
+    }
     syncActivePane(pid);
     setRecentOrder((prev) => [pid, ...prev.filter((id) => id !== pid)]);
   }
 
   function openPaneBeside(pid: number) {
     const pane = panes().find((p) => p.pid === pid);
-    if (!pane || isNarrow()) return;
+    if (!pane || isMobileStack()) return;
     const cur = activePid();
     if (cur !== null && cur !== pid) {
       setRecentOrder((prev) => [
@@ -224,11 +275,24 @@ export function App() {
     if (ev.kind === "target-updated") {
       const targetPane = panes().find((p) => p.pid === ev.pid);
       targetPane?.setTarget(ev.target);
+      if (activePid() === ev.pid) {
+        syncActivePane(ev.pid);
+      }
       return;
     }
     if (ev.kind === "mounts-updated") {
       const targetPane = panes().find((p) => p.pid === ev.pid);
       targetPane?.setLaunch((prev) => ({ ...prev, mounts: ev.mounts }));
+      return;
+    }
+    if (ev.kind === "navigate-back") {
+      if (quickSwitcherOpen()) {
+        setQuickSwitcherOpen(false);
+        return;
+      }
+      if (isMobileStack()) {
+        popMobileActivity();
+      }
     }
   }
 
@@ -244,7 +308,9 @@ export function App() {
       // Ignore DOM removal errors.
     }
     const nextList = list.filter((p) => p.pid !== pid);
+    const nextStack = mobileStack().filter((id) => id !== pid);
     setPanes(nextList);
+    setMobileStack(nextStack);
     setRecentOrder((prev) => prev.filter((id) => id !== pid));
     noosalt.proc.kill(pid).catch(() => {});
     if (nextList.length < 2 && layoutMode() === "split") {
@@ -254,8 +320,12 @@ export function App() {
       setPermOpen(false);
     }
     if (activePid() === pid) {
-      const next = nextList[Math.min(idx, nextList.length - 1)] || nextList[0] || null;
-      syncActivePane(next ? next.pid : null);
+      if (isMobileStack()) {
+        syncActivePane(nextStack[nextStack.length - 1] ?? null);
+      } else {
+        const next = nextList[Math.min(idx, nextList.length - 1)] || nextList[0] || null;
+        syncActivePane(next ? next.pid : null);
+      }
     }
   }
 
@@ -275,14 +345,20 @@ export function App() {
       }
       const goneSet = new Set(gone.map((p) => p.pid));
       const kept = cur.filter((p) => livePids.has(p.pid));
+      const nextStack = mobileStack().filter((id) => !goneSet.has(id));
       setPanes(kept);
+      setMobileStack(nextStack);
       setRecentOrder((prev) => prev.filter((id) => !goneSet.has(id)));
       if (kept.length < 2 && layoutMode() === "split") {
         setLayoutMode("single");
       }
       if (activePid() !== null && !kept.some((p) => p.pid === activePid())) {
-        const next = kept[0] || null;
-        syncActivePane(next ? next.pid : null);
+        if (isMobileStack()) {
+          syncActivePane(nextStack[nextStack.length - 1] ?? null);
+        } else {
+          const next = kept[0] || null;
+          syncActivePane(next ? next.pid : null);
+        }
       }
     } catch {
       // Ignore transient poll errors.
@@ -348,7 +424,7 @@ export function App() {
     await syncLiveProcesses();
     if (!autoBootDone) {
       autoBootDone = true;
-      if (panes().length === 0) {
+      if (!isMobileStack() && panes().length === 0) {
         const filesApp = (list || []).find((a) => a.appId === PKG_FILES);
         if (filesApp) {
           await spawnPane(filesApp, false);
@@ -447,11 +523,10 @@ export function App() {
   }
 
   onMount(() => {
-    const mq = window.matchMedia("(max-width: 700px)");
+    const mq = window.matchMedia("(max-width: 639px)");
     setIsNarrow(mq.matches);
     const onMedia = (ev: MediaQueryListEvent) => {
       setIsNarrow(ev.matches);
-      if (!ev.matches) setMobileDrawerOpen(false);
     };
     mq.addEventListener("change", onMedia);
 
@@ -508,7 +583,50 @@ export function App() {
   });
 
   createEffect(() => {
-    if (effectiveLayout() === "single" && panes().length > 0) {
+    const mobile = isMobileStack();
+    if (prevMobileStackMode === null) {
+      prevMobileStackMode = mobile;
+      return;
+    }
+    if (prevMobileStackMode === mobile) return;
+    prevMobileStackMode = mobile;
+
+    if (mobile) {
+      const cur = activePid();
+      if (cur !== null && panes().some((p) => p.pid === cur)) {
+        setMobileStack((prev) =>
+          prev.includes(cur) ? prev : [...prev, cur],
+        );
+        syncActivePane(cur);
+      } else {
+        setMobileStack([]);
+        syncActivePane(null);
+      }
+    } else {
+      const all = panes();
+      if (activePid() === null) {
+        if (all.length > 0) {
+          const preferred =
+            recentOrder().find((id) => all.some((p) => p.pid === id)) ??
+            all[all.length - 1]?.pid ??
+            null;
+          if (preferred !== null) {
+            syncActivePane(preferred);
+          }
+        } else {
+          const filesApp = visibleInstalled().find(
+            (a) => a.appId === PKG_FILES,
+          );
+          if (filesApp) {
+            spawnPane(filesApp, false).catch(() => {});
+          }
+        }
+      }
+    }
+  });
+
+  createEffect(() => {
+    if (!isMobileStack() && effectiveLayout() === "single" && panes().length > 0) {
       const all = panes();
       const last = all[all.length - 1];
       if (last && !all.some((p) => p.pid === activePid())) {
@@ -537,65 +655,117 @@ export function App() {
   return (
     <div class="flex min-h-0 min-w-0 flex-1 flex-col bg-ns-surface">
       <div class="relative flex min-h-0 min-w-0 flex-1">
-        <SpaceSidebar
-          env={env()}
-          installed={visibleInstalled()}
-          recommendedApps={recommendedApps()}
-          unpinnedSet={unpinnedSet()}
-          panes={panes()}
-          activePid={activePid()}
-          activePane={activePane()}
-          splitPair={splitPair()}
-          layoutMode={effectiveLayout()}
-          collapsed={sidebarCollapsed()}
-          isNarrow={isNarrow()}
-          mobileOpen={mobileDrawerOpen()}
-          permOpen={permOpen()}
-          dict={dict()}
-          onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
-          onCloseMobile={() => setMobileDrawerOpen(false)}
-          onLaunchApp={(app) => {
-            closeAllOverlays();
-            spawnPane(app, false).catch(() => {});
-          }}
-          onSpawnNew={(app) => {
-            closeAllOverlays();
-            spawnPane(app, true).catch(() => {});
-          }}
-          onFocusPane={(pid) => {
-            closeAllOverlays();
-            focusPane(pid);
-          }}
-          onOpenBeside={(pid) => {
-            closeAllOverlays();
-            openPaneBeside(pid);
-          }}
-          onClosePane={(pid) => {
-            closePane(pid).catch(() => {});
-          }}
-          onOpenQuickSwitcher={() => {
-            closeAllOverlays();
-            setQuickSwitcherOpen(true);
-          }}
-          onSetLayout={(next) => {
-            setLayoutMode(next);
-          }}
-          onTogglePerm={() => {
-            const next = !permOpen();
-            setQuickSwitcherOpen(false);
-            setPermOpen(next);
-          }}
-          onClosePerm={() => setPermOpen(false)}
-          onGrantDir={() => {
-            grantDirectory().catch(() => {});
-          }}
-        />
+        <Show when={!isMobileStack()}>
+          <SpaceSidebar
+            env={env()}
+            installed={visibleInstalled()}
+            recommendedApps={recommendedApps()}
+            unpinnedSet={unpinnedSet()}
+            panes={panes()}
+            activePid={activePid()}
+            activePane={activePane()}
+            splitPair={splitPair()}
+            layoutMode={effectiveLayout()}
+            collapsed={sidebarCollapsed()}
+            isNarrow={false}
+            mobileOpen={false}
+            permOpen={permOpen()}
+            dict={dict()}
+            onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+            onCloseMobile={() => {}}
+            onLaunchApp={(app) => {
+              closeAllOverlays();
+              spawnPane(app, false).catch(() => {});
+            }}
+            onSpawnNew={(app) => {
+              closeAllOverlays();
+              spawnPane(app, true).catch(() => {});
+            }}
+            onFocusPane={(pid) => {
+              closeAllOverlays();
+              focusPane(pid);
+            }}
+            onOpenBeside={(pid) => {
+              closeAllOverlays();
+              openPaneBeside(pid);
+            }}
+            onClosePane={(pid) => {
+              closePane(pid).catch(() => {});
+            }}
+            onOpenQuickSwitcher={() => {
+              closeAllOverlays();
+              setQuickSwitcherOpen(true);
+            }}
+            onSetLayout={(next) => {
+              setLayoutMode(next);
+            }}
+            onTogglePerm={() => {
+              const next = !permOpen();
+              setQuickSwitcherOpen(false);
+              setPermOpen(next);
+            }}
+            onClosePerm={() => setPermOpen(false)}
+            onGrantDir={() => {
+              grantDirectory().catch(() => {});
+            }}
+          />
+        </Show>
 
         <main
           class="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-ns-surface"
           id="stage"
         >
-          <Show when={!hasVisiblePanes()}>
+          {/* Fallback Activity Bar when running in narrow desktop pane without compact Flutter host bar */}
+          <Show when={isMobileStack() && !isCompactHost() && activePane()}>
+            {(pane) => (
+              <div
+                class="flex h-[44px] shrink-0 items-center gap-2 border-b border-ns-border bg-ns-surface px-2"
+                id="mobileFallbackActivityBar"
+              >
+                <button
+                  type="button"
+                  class="inline-flex h-8 w-8 shrink-0 cursor-pointer items-center justify-center rounded-full border-0 bg-transparent text-ns-muted transition-colors hover:bg-ns-surface-high hover:text-ns-ink"
+                  aria-label={env().spaceName || dict().defaultSpaceName}
+                  onClick={() => popMobileActivity()}
+                >
+                  <ArrowLeftIcon size={18} strokeWidth={2.1} />
+                </button>
+                <span class="ns-truncate min-w-0 flex-1 text-[14.5px] font-bold text-ns-ink">
+                  {formatShortPaneLabel(pane(), dict())}
+                </span>
+              </div>
+            )}
+          </Show>
+
+          <Show when={showMobileHome()}>
+            <MobileSpaceHome
+              env={env()}
+              installed={visibleInstalled()}
+              recommendedApps={recommendedApps()}
+              panes={panes()}
+              dict={dict()}
+              onLaunchApp={(app) => {
+                closeAllOverlays();
+                spawnPane(app, false).catch(() => {});
+              }}
+              onFocusPane={(pid) => {
+                closeAllOverlays();
+                focusPane(pid);
+              }}
+              onClosePane={(pid) => {
+                closePane(pid).catch(() => {});
+              }}
+              onOpenQuickSwitcher={() => {
+                closeAllOverlays();
+                setQuickSwitcherOpen(true);
+              }}
+              onOpenAppStore={() => {
+                launchByAppId(PKG_APP_STORE).catch(() => {});
+              }}
+            />
+          </Show>
+
+          <Show when={!isMobileStack() && !hasVisiblePanes()}>
             <div class="flex flex-1 items-center justify-center p-6" id="emptyStage">
               <div class="flex w-full max-w-[440px] flex-col items-center gap-3 text-center">
                 <div class="text-[20px] font-bold tracking-[-0.025em] text-ns-ink">
@@ -660,6 +830,7 @@ export function App() {
                   <WorkspacePane
                     pane={pane}
                     layoutMode={effectiveLayout()}
+                    mobileActivity={isMobileStack()}
                     visible={isPaneVisible(pane)}
                     isActive={activePid() === pane.pid}
                     splitRole={splitRole()}
@@ -704,29 +875,6 @@ export function App() {
           </div>
         </main>
       </div>
-
-      <Show when={isNarrow()}>
-        <MobileNavBar
-          installed={visibleInstalled()}
-          activePane={activePane()}
-          openCount={panes().length}
-          recommendedCount={recommendedApps().length}
-          drawerOpen={mobileDrawerOpen()}
-          dict={dict()}
-          onOpenDrawer={() => {
-            setQuickSwitcherOpen(false);
-            setPermOpen(false);
-            setMobileDrawerOpen((v) => !v);
-          }}
-          onLaunchById={(appId) => {
-            launchByAppId(appId).catch(() => {});
-          }}
-          onOpenQuickSwitcher={() => {
-            closeAllOverlays();
-            setQuickSwitcherOpen(true);
-          }}
-        />
-      </Show>
 
       <QuickSwitcher
         open={quickSwitcherOpen()}
