@@ -598,14 +598,15 @@ export function App() {
 
   return (
     <div class="relative flex min-h-0 flex-1 flex-col">
-      <header class="ns-bar relative justify-between gap-2.5">
-        <div class="flex min-w-0 flex-1 items-center gap-2">
+      <header class="ns-bar relative justify-between gap-2.5 max-[560px]:h-[44px] max-[560px]:gap-1.5 max-[560px]:px-2.5">
+        <div class="flex min-w-0 flex-1 items-center gap-2 max-[560px]:flex-initial">
           <NsIconButton
             size="sm"
             class={cn(
               prefs().showOutline &&
                 isEditorVisible() &&
                 "bg-ns-secondary-container text-ns-on-secondary-container",
+              "max-[560px]:hidden",
             )}
             title={dict().outlineTitle}
             aria-label={dict().outlineTitle}
@@ -627,19 +628,21 @@ export function App() {
             </svg>
           </NsIconButton>
 
-          <FileTypeIcon
-            name={target()?.name || "untitled.md"}
-            isDir={false}
-            size={24}
-          />
+          <span class="inline-flex shrink-0 max-[560px]:hidden">
+            <FileTypeIcon
+              name={target()?.name || "untitled.md"}
+              isDir={false}
+              size={24}
+            />
+          </span>
           <span
-            class="ns-truncate text-[14.5px] font-bold text-ns-ink"
+            class="ns-truncate text-[14.5px] font-semibold text-ns-ink max-[560px]:hidden"
             id="activeFileTitle"
           >
             {target() ? target()!.name : dict().untitled}
           </span>
           <span
-            class={isDirty() ? "ns-dot-unsaved" : "hidden"}
+            class={isDirty() ? "ns-dot-unsaved max-[560px]:hidden" : "hidden"}
             id="unsavedDot"
             title={dict().unsaved}
           />
@@ -648,7 +651,7 @@ export function App() {
           </Show>
         </div>
 
-        <div class="flex shrink-0 items-center gap-1.5">
+        <div class="flex shrink-0 items-center gap-1.5 max-[560px]:w-full max-[560px]:justify-between">
           <SegmentedControl
             id="modeSwitch"
             value={activeTab() === "history" ? "reading" : viewMode()}
@@ -738,12 +741,22 @@ export function App() {
             variant={
               isDirty() || (!target() && canWrite()) ? "primary" : "tonal"
             }
-            class={canWrite() ? undefined : "!hidden"}
+            class={
+              canWrite()
+                ? "max-[560px]:!min-h-[30px] max-[560px]:!px-3 max-[560px]:!text-[12px]"
+                : "!hidden"
+            }
             disabled={!canSave()}
             onClick={() => {
               void saveCurrentFile();
             }}
           >
+            <Show when={isDirty()}>
+              <span
+                class="hidden h-1.5 w-1.5 rounded-full bg-current opacity-85 max-[560px]:inline-block"
+                aria-hidden="true"
+              />
+            </Show>
             {saving()
               ? dict().saving
               : target()
@@ -917,6 +930,7 @@ export function App() {
             onRequestToggleOutline={() =>
               updatePrefs({ showOutline: !prefs().showOutline })
             }
+            onFontSizeChange={(fontSize) => updatePrefs({ fontSize })}
           />
 
           <div

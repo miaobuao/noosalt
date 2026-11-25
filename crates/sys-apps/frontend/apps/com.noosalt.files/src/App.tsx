@@ -13,6 +13,7 @@ import {
   NsIconButton,
   NsSelect,
   PromptModal,
+  SearchIcon,
   UploadIcon,
   cn,
 } from "@noosalt/ui";
@@ -818,7 +819,7 @@ export function App() {
           handleDropOnTarget(e, cwd(), cwdLabel());
         }}
       >
-        <div class="ns-bar max-[540px]:h-auto max-[540px]:min-h-[var(--ns-bar-height)] max-[540px]:flex-wrap max-[540px]:gap-y-1.5 max-[540px]:px-2.5 max-[540px]:py-2">
+        <div class="ns-bar max-[540px]:h-auto max-[540px]:min-h-0 max-[540px]:flex-wrap max-[540px]:gap-x-2 max-[540px]:gap-y-2 max-[540px]:border-b max-[540px]:border-ns-border/80 max-[540px]:bg-ns-surface max-[540px]:px-3.5 max-[540px]:py-2">
           <Breadcrumbs
             spaceRoot={spaceRoot()}
             cwd={cwd()}
@@ -836,18 +837,25 @@ export function App() {
             onCrumbDrop={handleDropOnTarget}
           />
 
-          <div class="flex shrink-0 items-center gap-2 max-[540px]:order-2 max-[540px]:flex-[1_1_100%] max-[540px]:justify-between max-[540px]:gap-1.5">
-            <input
-              type="search"
-              id="fileSearchInput"
-              class="h-8 w-[148px] rounded-ns-pill border border-ns-border bg-ns-surface-low px-3 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[192px] focus:border-ns-primary focus:bg-ns-surface max-[540px]:w-auto max-[540px]:min-w-0 max-[540px]:flex-1 max-[540px]:focus:w-auto"
-              value={filterText()}
-              placeholder={dict().searchPlaceholder}
-              onInput={(e) => setFilterText(e.currentTarget.value)}
-            />
+          <div class="flex shrink-0 items-center gap-2 max-[540px]:contents">
+            <div class="relative flex items-center max-[540px]:order-3 max-[540px]:w-full max-[540px]:flex-[1_1_100%]">
+              <SearchIcon
+                size={14}
+                strokeWidth={2}
+                class="pointer-events-none absolute left-2.5 text-ns-muted opacity-75"
+              />
+              <input
+                type="search"
+                id="fileSearchInput"
+                class="h-8 w-[156px] rounded-[10px] border border-ns-border bg-ns-surface-low pr-3 pl-8 font-[inherit] text-[12.5px] text-ns-ink transition-[width,border-color] duration-140 outline-none placeholder:text-ns-muted focus:w-[200px] focus:border-ns-primary focus:bg-ns-surface max-[540px]:h-9 max-[540px]:w-full max-[540px]:text-[13px] max-[540px]:focus:w-full"
+                value={filterText()}
+                placeholder={dict().searchPlaceholder}
+                onInput={(e) => setFilterText(e.currentTarget.value)}
+              />
+            </div>
 
             <div
-              class="inline-flex items-center gap-0.5 rounded-ns-pill border border-ns-border bg-ns-surface-container p-0.5"
+              class="inline-flex items-center gap-0.5 rounded-[10px] border border-ns-border bg-ns-surface-low p-0.5 max-[540px]:order-2"
               role="group"
               aria-label={dict().viewGrid}
             >
@@ -855,9 +863,9 @@ export function App() {
                 type="button"
                 id="viewGridBtn"
                 class={cn(
-                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-ns-pill border-0 p-0 transition",
+                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 p-0 transition",
                   viewMode() === "grid"
-                    ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                    ? "bg-ns-surface text-ns-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
                     : "bg-transparent text-ns-muted hover:text-ns-ink",
                 )}
                 title={dict().viewGrid}
@@ -865,15 +873,15 @@ export function App() {
                 aria-pressed={viewMode() === "grid"}
                 onClick={() => selectViewMode("grid")}
               >
-                <LayoutGridIcon size={15} strokeWidth={2} />
+                <LayoutGridIcon size={14} strokeWidth={2} />
               </button>
               <button
                 type="button"
                 id="viewListBtn"
                 class={cn(
-                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-ns-pill border-0 p-0 transition",
+                  "inline-flex h-[26px] w-7 cursor-pointer items-center justify-center rounded-[7px] border-0 p-0 transition",
                   viewMode() === "list"
-                    ? "bg-ns-secondary-container text-ns-on-secondary-container"
+                    ? "bg-ns-surface text-ns-ink shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
                     : "bg-transparent text-ns-muted hover:text-ns-ink",
                 )}
                 title={dict().viewList}
@@ -881,18 +889,23 @@ export function App() {
                 aria-pressed={viewMode() === "list"}
                 onClick={() => selectViewMode("list")}
               >
-                <ListIcon size={15} strokeWidth={2} />
+                <ListIcon size={14} strokeWidth={2} />
               </button>
             </div>
 
             <div
-              class={canWrite() ? "flex shrink-0 items-center gap-1" : "hidden"}
+              class={
+                canWrite()
+                  ? "flex shrink-0 items-center gap-1 max-[540px]:fixed max-[540px]:right-4 max-[540px]:bottom-[calc(18px+env(safe-area-inset-bottom,0px))] max-[540px]:z-20 max-[540px]:gap-1.5 max-[540px]:rounded-full max-[540px]:border max-[540px]:border-ns-border max-[540px]:bg-ns-surface/96 max-[540px]:p-1.5 max-[540px]:shadow-[0_6px_20px_rgba(15,23,42,0.12),0_1px_3px_rgba(15,23,42,0.06)] max-[540px]:backdrop-blur-md"
+                  : "hidden"
+              }
               id="dirActions"
             >
               <NsIconButton
                 size="sm"
                 variant="tonal"
                 id="newFileBtn"
+                class="max-[540px]:h-9 max-[540px]:w-9 max-[540px]:bg-ns-primary max-[540px]:text-ns-on-primary"
                 title={dict().newFile}
                 aria-label={dict().newFile}
                 onClick={() => {
@@ -904,6 +917,7 @@ export function App() {
               <NsIconButton
                 size="sm"
                 id="newFolderBtn"
+                class="max-[540px]:h-9 max-[540px]:w-9"
                 title={dict().newFolder}
                 aria-label={dict().newFolder}
                 onClick={() => {
@@ -915,6 +929,7 @@ export function App() {
               <NsIconButton
                 size="sm"
                 id="importBtn"
+                class="max-[540px]:h-9 max-[540px]:w-9"
                 title={dict().importFile}
                 aria-label={dict().importFile}
                 onClick={() => {
@@ -1144,7 +1159,7 @@ export function App() {
           }}
         />
 
-        <footer class="flex h-7 shrink-0 items-center justify-between bg-transparent px-3.5 text-[11.5px] text-ns-muted">
+        <footer class="flex h-7 shrink-0 items-center justify-between bg-transparent px-3.5 text-[11.5px] text-ns-muted max-[540px]:hidden">
           <span>{dict().itemsCount(sortedEntries().length)}</span>
         </footer>
       </section>

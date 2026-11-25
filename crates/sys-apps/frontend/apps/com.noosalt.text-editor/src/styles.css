@@ -15,3 +15,26 @@
     min-height: 0;
   }
 }
+
+@media (max-width: 560px) {
+  #editor .cm-foldGutter {
+    display: none !important;
+  }
+  #editor .cm-gutters {
+    padding-left: 0 !important;
+    background-color: transparent !important;
+    border-right-color: color-mix(in srgb, var(--ns-border) 55%, transparent) !important;
+  }
+  #editor .cm-lineNumbers .cm-gutterElement {
+    min-width: 2.1em !important;
+    padding: 0 5px 0 4px !important;
+    font-size: 0.78em !important;
+    opacity: 0.55 !important;
+  }
+  #editor .cm-content {
+    padding: 8px 0 28px 0 !important;
+  }
+  #editor .cm-line {
+    padding: 0 10px 0 8px !important;
+  }
+}

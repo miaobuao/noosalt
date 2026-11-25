@@ -18,7 +18,7 @@ export function FormatToolbar(props: FormatToolbarProps) {
   return (
     <Show when={props.visible}>
       <div
-        class="flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        class="relative flex h-9 shrink-0 items-center gap-0.5 overflow-x-auto border-b border-ns-border bg-ns-surface-low px-3 pr-5 [mask-image:linear-gradient(to_right,black_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         role="toolbar"
         aria-label="Markdown formatting"
       >

@@ -743,35 +743,47 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                   child: Row(
                                     children: [
                                       if (activeWin == null)
-                                        IconButton(
-                                          key: const ValueKey(
-                                            'compact_back_to_spaces',
-                                          ),
-                                          style: headerIconStyle,
-                                          onPressed: () {
-                                            setState(() {
-                                              _compactActiveWindow = null;
-                                              _compactActiveSpaceHex = null;
-                                            });
-                                            ctrl.clearSelectedSpace();
-                                          },
-                                          tooltip: l10n.spaces,
-                                          iconSize: 21,
-                                          icon: const Icon(
-                                            Icons.arrow_back_rounded,
+                                        Semantics(
+                                          button: true,
+                                          label: l10n.spaces,
+                                          child: IconButton(
+                                            key: const ValueKey(
+                                              'compact_back_to_spaces',
+                                            ),
+                                            style: headerIconStyle,
+                                            onPressed: () {
+                                              FocusManager.instance.primaryFocus
+                                                  ?.unfocus();
+                                              setState(() {
+                                                _compactActiveWindow = null;
+                                                _compactActiveSpaceHex = null;
+                                              });
+                                              ctrl.clearSelectedSpace();
+                                            },
+                                            iconSize: 20,
+                                            icon: const Icon(
+                                              Icons.arrow_back_rounded,
+                                            ),
                                           ),
                                         )
                                       else
-                                        IconButton(
-                                          key: const ValueKey(
-                                            'compact_activity_back',
-                                          ),
-                                          style: headerIconStyle,
-                                          onPressed: _handleCompactActivityBack,
-                                          tooltip: space.name,
-                                          iconSize: 21,
-                                          icon: const Icon(
-                                            Icons.arrow_back_rounded,
+                                        Semantics(
+                                          button: true,
+                                          label: space.name,
+                                          child: IconButton(
+                                            key: const ValueKey(
+                                              'compact_activity_back',
+                                            ),
+                                            style: headerIconStyle,
+                                            onPressed: () {
+                                              FocusManager.instance.primaryFocus
+                                                  ?.unfocus();
+                                              _handleCompactActivityBack();
+                                            },
+                                            iconSize: 20,
+                                            icon: const Icon(
+                                              Icons.arrow_back_rounded,
+                                            ),
                                           ),
                                         ),
                                       const SizedBox(width: 4),
@@ -781,10 +793,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                           name: space.name,
                                           iconDataUrl: space.iconDataUrl,
                                           isPersonal: space.isPersonal,
-                                          size: 28,
-                                          radius: 9,
+                                          size: 26,
+                                          radius: 8,
                                         ),
-                                        const SizedBox(width: 10),
+                                        const SizedBox(width: 9),
                                         Expanded(
                                           child: Text(
                                             space.name,
@@ -792,8 +804,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                             overflow: TextOverflow.ellipsis,
                                             style: TextStyle(
                                               color: cs.onSurface,
-                                              fontSize: 16,
-                                              fontWeight: FontWeight.w700,
+                                              fontSize: 15.5,
+                                              fontWeight: FontWeight.w600,
                                               letterSpacing: -0.2,
                                             ),
                                           ),
@@ -815,10 +827,10 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                                 overflow: TextOverflow.ellipsis,
                                                 style: TextStyle(
                                                   color: cs.onSurface,
-                                                  fontSize: 15.5,
-                                                  fontWeight: FontWeight.w700,
+                                                  fontSize: 15,
+                                                  fontWeight: FontWeight.w600,
                                                   letterSpacing: -0.2,
-                                                  height: 1.15,
+                                                  height: 1.18,
                                                 ),
                                               ),
                                               Text(
@@ -829,8 +841,8 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                                                 style: TextStyle(
                                                   color: cs.onSurfaceVariant,
                                                   fontSize: 11.5,
-                                                  fontWeight: FontWeight.w500,
-                                                  height: 1.15,
+                                                  fontWeight: FontWeight.w400,
+                                                  height: 1.18,
                                                 ),
                                               ),
                                             ],
@@ -1579,14 +1591,16 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
     final ctrl = widget.controller;
 
     return ColoredBox(
-      color: cs.surface,
+      color: cs.surfaceContainerLow,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          PaneHeaderBar(
-            showDivider: true,
-            padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
-            child: Row(
+          ColoredBox(
+            color: cs.surface,
+            child: PaneHeaderBar(
+              showDivider: true,
+              padding: const EdgeInsets.fromLTRB(12, 8, 8, 8),
+              child: Row(
               children: [
                 Expanded(
                   child: Align(
@@ -1659,6 +1673,7 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                   icon: const Icon(Icons.settings_outlined),
                 ),
               ],
+            ),
             ),
           ),
           Expanded(
@@ -1736,86 +1751,129 @@ class _WorkspaceShellState extends State<WorkspaceShell> {
                         ),
                       ),
                     )
-                  : ListView.separated(
+                  : ListView(
                       physics: const AlwaysScrollableScrollPhysics(),
-                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-                      itemCount:
-                          ctrl.spaces.length + ctrl.pendingInvitations.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 10),
-                      itemBuilder: (context, index) {
-                        if (index < ctrl.spaces.length) {
-                          final space = ctrl.spaces[index];
-                          return Builder(
-                            builder: (itemContext) => _MobileSpaceCard(
-                              space: space,
-                              roleLabel: localizeRole(l10n, space.role),
-                              memberCountLabel:
-                                  l10n.memberCount(space.memberCount.toInt()),
-                              progress: ctrl.domainSyncProgress[space.domainHex],
-                              onTap: () => unawaited(_selectSpace(space)),
-                              onLongPress: () => unawaited(
-                                _showSpaceContextMenu(itemContext, space, null),
+                      padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+                      children: [
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(2, 0, 0, 10),
+                          child: Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  l10n.spaces.toUpperCase(),
+                                  style: TextStyle(
+                                    color: cs.onSurfaceVariant,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    letterSpacing: 0.7,
+                                  ),
+                                ),
                               ),
-                              onMenuPressed: (menuContext) => unawaited(
-                                _showSpaceContextMenu(menuContext, space, null),
+                              TextButton.icon(
+                                key: const ValueKey(
+                                  'mobile_bar_join_space_button',
+                                ),
+                                style: TextButton.styleFrom(
+                                  minimumSize: const Size(0, 32),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                  ),
+                                  foregroundColor: cs.onSurfaceVariant,
+                                  textStyle: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
+                                  ),
+                                ),
+                                onPressed: ctrl.busy ? null : _openJoinSpace,
+                                icon: const Icon(
+                                  Icons.group_add_outlined,
+                                  size: 15,
+                                ),
+                                label: Text(l10n.joinSpace),
+                              ),
+                              const SizedBox(width: 4),
+                              FilledButton.tonalIcon(
+                                key: const ValueKey(
+                                  'mobile_bar_new_space_button',
+                                ),
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(0, 32),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                  ),
+                                  backgroundColor: cs.primaryContainer,
+                                  foregroundColor: cs.onPrimaryContainer,
+                                  textStyle: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                onPressed: ctrl.busy ? null : _promptNewSpace,
+                                icon: const Icon(Icons.add_rounded, size: 15),
+                                label: Text(l10n.newSpace),
+                              ),
+                            ],
+                          ),
+                        ),
+                        for (var index = 0;
+                            index <
+                                ctrl.spaces.length +
+                                    ctrl.pendingInvitations.length;
+                            index++) ...[
+                          if (index > 0) const SizedBox(height: 8),
+                          if (index < ctrl.spaces.length)
+                            Builder(
+                              builder: (itemContext) {
+                                final space = ctrl.spaces[index];
+                                return _MobileSpaceCard(
+                                  space: space,
+                                  roleLabel: localizeRole(l10n, space.role),
+                                  memberCountLabel: l10n.memberCount(
+                                    space.memberCount.toInt(),
+                                  ),
+                                  progress:
+                                      ctrl.domainSyncProgress[space.domainHex],
+                                  onTap: () => unawaited(_selectSpace(space)),
+                                  onLongPress: () => unawaited(
+                                    _showSpaceContextMenu(
+                                      itemContext,
+                                      space,
+                                      null,
+                                    ),
+                                  ),
+                                  onMenuPressed: (menuContext) => unawaited(
+                                    _showSpaceContextMenu(
+                                      menuContext,
+                                      space,
+                                      null,
+                                    ),
+                                  ),
+                                );
+                              },
+                            )
+                          else
+                            _PendingMobileSpaceCard(
+                              pending: ctrl.pendingInvitations[
+                                  index - ctrl.spaces.length],
+                              progress: ctrl.domainSyncProgress[
+                                  ctrl.pendingInvitations[
+                                          index - ctrl.spaces.length]
+                                      .domainHex],
+                              l10n: l10n,
+                              onCancel: () => unawaited(
+                                ctrl.cancelPendingInvitation(
+                                  ctrl.pendingInvitations[
+                                          index - ctrl.spaces.length]
+                                      .invitationHex,
+                                ),
                               ),
                             ),
-                          );
-                        }
-                        final pending =
-                            ctrl.pendingInvitations[index - ctrl.spaces.length];
-                        return _PendingMobileSpaceCard(
-                          pending: pending,
-                          progress: ctrl.domainSyncProgress[pending.domainHex],
-                          l10n: l10n,
-                          onCancel: () => unawaited(
-                            ctrl.cancelPendingInvitation(pending.invitationHex),
-                          ),
-                        );
-                      },
+                        ],
+                      ],
                     ),
             ),
           ),
-          if (ctrl.spaces.isNotEmpty || ctrl.pendingInvitations.isNotEmpty)
-            Container(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-              decoration: BoxDecoration(
-                color: cs.surfaceContainerLow,
-                border: Border(
-                  top: BorderSide(
-                    color: cs.outlineVariant.withValues(alpha: 0.4),
-                    width: 1,
-                  ),
-                ),
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: FilledButton.icon(
-                      key: const ValueKey('mobile_bar_new_space_button'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 44),
-                      ),
-                      onPressed: ctrl.busy ? null : _promptNewSpace,
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: Text(l10n.newSpace),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton.tonalIcon(
-                      key: const ValueKey('mobile_bar_join_space_button'),
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(0, 44),
-                      ),
-                      onPressed: ctrl.busy ? null : _openJoinSpace,
-                      icon: const Icon(Icons.group_add_rounded, size: 18),
-                      label: Text(l10n.joinSpace),
-                    ),
-                  ),
-                ],
-              ),
-            ),
         ],
       ),
     );
@@ -1920,12 +1978,24 @@ class _MobileSpaceCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final l10n = AppLocalizations.of(context)!;
+    final String? subtitle = space.isPersonal
+        ? (space.name.trim().toLowerCase() ==
+                l10n.personalSpaceBadge.trim().toLowerCase()
+            ? null
+            : l10n.personalSpaceBadge)
+        : '$roleLabel · $memberCountLabel';
     return Semantics(
       button: true,
       child: Material(
         key: ValueKey('mobile_space_card_${space.spaceHex}'),
-        color: cs.surfaceContainerLow,
-        borderRadius: BorderRadius.circular(22),
+        color: cs.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(
+            color: cs.outlineVariant.withValues(alpha: 0.9),
+            width: 1,
+          ),
+        ),
         clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
@@ -1933,7 +2003,7 @@ class _MobileSpaceCard extends StatelessWidget {
           child: Stack(
             children: [
               Padding(
-                padding: const EdgeInsets.fromLTRB(14, 14, 6, 14),
+                padding: const EdgeInsets.fromLTRB(12, 11, 4, 11),
                 child: Row(
                   children: [
                     SpaceAvatar(
@@ -1941,8 +2011,8 @@ class _MobileSpaceCard extends StatelessWidget {
                       name: space.name,
                       iconDataUrl: space.iconDataUrl,
                       isPersonal: space.isPersonal,
-                      size: 46,
-                      radius: 15,
+                      size: 40,
+                      radius: 11,
                     ),
                     const SizedBox(width: 12),
                     Expanded(
@@ -1956,54 +2026,38 @@ class _MobileSpaceCard extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: cs.onSurface,
-                              fontSize: 16,
+                              fontSize: 15,
                               fontWeight: FontWeight.w600,
+                              letterSpacing: -0.1,
                             ),
                           ),
-                          const SizedBox(height: 6),
-                          Row(
-                            children: [
-                              if (space.isPersonal)
-                                StatusPill(
-                                  label: l10n.personalSpaceBadge,
-                                  color: cs.tertiary,
-                                )
-                              else ...[
-                                StatusPill(
-                                  label: roleLabel,
-                                  color: cs.primary,
-                                ),
-                                const SizedBox(width: 8),
-                                Flexible(
-                                  child: Text(
-                                    memberCountLabel,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: cs.onSurfaceVariant,
-                                      fontSize: 12.5,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
+                          if (subtitle != null) ...[
+                            const SizedBox(height: 2),
+                            Text(
+                              subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                color: cs.onSurfaceVariant,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w400,
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 2),
                     Builder(
                       builder: (menuContext) => IconButton(
                         key: ValueKey('mobile_space_menu_${space.spaceHex}'),
                         onPressed: onMenuPressed == null
                             ? null
                             : () => onMenuPressed!(menuContext),
-                        tooltip: l10n.spaceActions,
                         visualDensity: VisualDensity.compact,
                         icon: Icon(
-                          Icons.more_vert_rounded,
-                          size: 20,
+                          Icons.more_horiz_rounded,
+                          size: 19,
                           color: cs.onSurfaceVariant,
                         ),
                       ),
@@ -2555,23 +2609,29 @@ class _PendingMobileSpaceCard extends StatelessWidget {
     final accent = spaceAccentColor(pending.domainHex);
     return Material(
       key: ValueKey('pending_mobile_space_card_${pending.invitationHex}'),
-      color: cs.surfaceContainerLow,
-      borderRadius: BorderRadius.circular(22),
+      color: cs.surface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(14),
+        side: BorderSide(
+          color: cs.outlineVariant.withValues(alpha: 0.9),
+          width: 1,
+        ),
+      ),
       clipBehavior: Clip.antiAlias,
       child: Stack(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 14, 10, 16),
+            padding: const EdgeInsets.fromLTRB(12, 11, 6, 12),
             child: Row(
               children: [
                 Container(
-                  width: 46,
-                  height: 46,
+                  width: 40,
+                  height: 40,
                   decoration: BoxDecoration(
-                    color: accent.withValues(alpha: 0.18),
-                    borderRadius: BorderRadius.circular(15),
+                    color: accent.withValues(alpha: 0.14),
+                    borderRadius: BorderRadius.circular(11),
                     border: Border.all(
-                      color: accent.withValues(alpha: 0.45),
+                      color: accent.withValues(alpha: 0.35),
                     ),
                   ),
                   alignment: Alignment.center,
@@ -2579,7 +2639,7 @@ class _PendingMobileSpaceCard extends StatelessWidget {
                     spaceMonogram(title),
                     style: TextStyle(
                       color: cs.onSurface,
-                      fontSize: 20,
+                      fontSize: 17,
                       fontWeight: FontWeight.w700,
                       height: 1,
                     ),
@@ -2597,11 +2657,12 @@ class _PendingMobileSpaceCard extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: cs.onSurface,
-                          fontSize: 16,
+                          fontSize: 15,
                           fontWeight: FontWeight.w600,
+                          letterSpacing: -0.1,
                         ),
                       ),
-                      const SizedBox(height: 4),
+                      const SizedBox(height: 2),
                       Text(
                         detail,
                         maxLines: 1,
@@ -2609,7 +2670,7 @@ class _PendingMobileSpaceCard extends StatelessWidget {
                         style: TextStyle(
                           color: cs.onSurfaceVariant,
                           fontSize: 12.5,
-                          fontWeight: FontWeight.w500,
+                          fontWeight: FontWeight.w400,
                         ),
                       ),
                     ],
@@ -2620,8 +2681,12 @@ class _PendingMobileSpaceCard extends StatelessWidget {
                     'cancel_pending_invitation_${pending.invitationHex}',
                   ),
                   onPressed: onCancel,
-                  tooltip: l10n.joiningSpaceCancelTooltip,
-                  icon: const Icon(Icons.close_rounded, size: 20),
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    Icons.close_rounded,
+                    size: 19,
+                    color: cs.onSurfaceVariant,
+                  ),
                 ),
               ],
             ),

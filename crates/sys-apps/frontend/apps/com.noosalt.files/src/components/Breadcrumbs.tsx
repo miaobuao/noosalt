@@ -48,7 +48,7 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
 
   return (
     <nav
-      class="ml-[-8px] flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-[540px]:order-1 max-[540px]:ml-[-6px] max-[540px]:flex-[1_1_100%]"
+      class="ml-[-8px] flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden max-[540px]:order-1 max-[540px]:ml-[-6px]"
       id="breadcrumbs"
       aria-label={props.ariaLabel}
     >
@@ -63,8 +63,8 @@ export function Breadcrumbs(props: BreadcrumbsProps) {
               class={cn(
                 "shrink-0 rounded-ns-xs border-0 bg-transparent px-2 py-[5px] font-[inherit] text-[14px] whitespace-nowrap max-[540px]:px-1.5",
                 c.current
-                  ? "cursor-default font-bold text-ns-ink"
-                  : "cursor-pointer font-semibold text-ns-muted hover:bg-ns-surface-container hover:text-ns-ink",
+                  ? "cursor-default font-semibold text-ns-ink"
+                  : "cursor-pointer font-medium text-ns-muted hover:bg-ns-surface-container hover:text-ns-ink",
                 !c.current &&
                   props.dropTargetPath === c.path &&
                   "bg-ns-primary-container text-ns-on-primary-container shadow-[inset_0_0_0_1.5px_var(--ns-primary)]",

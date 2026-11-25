@@ -14,8 +14,8 @@ export interface TextEditorPrefs {
   highlightActiveLine: boolean;
 }
 
-export const MIN_FONT_SIZE = 11;
-export const MAX_FONT_SIZE = 22;
+export const MIN_FONT_SIZE = 10;
+export const MAX_FONT_SIZE = 32;
 
 export function defaultTextEditorPrefs(): TextEditorPrefs {
   return {
