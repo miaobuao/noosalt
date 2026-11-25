@@ -41,6 +41,7 @@ pub struct OpenedRecord {
     pub signed: SignedRecordV1,
     pub plaintext: RecordPlaintextV1,
     pub scope: RefScope,
+    pub causal_height: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

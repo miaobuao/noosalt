@@ -23,7 +23,11 @@ pub enum KernelError {
     InvalidBodyForParents,
     InvalidParentCount,
     SubkeyRequired,
+    SubkeyForbidden,
+    SubkeyGenesisRefsForbidden,
     SubkeyUnauthorized,
+    MissingPayloadRetentionRef,
+    CompressionForbiddenForObject,
     PayloadTooLarge,
     RetainedRefsLimitExceeded,
     CrossDomainBlobForbidden,
@@ -32,6 +36,10 @@ pub enum KernelError {
     MissingBlobChunk,
     InvalidHandshake,
     QuotaExceeded,
+    TakeoverAlreadyAuthorized,
+    TakeoverUnauthorized,
+    TakeoverOwnerStillActive,
+    InvalidRetentionPin,
 }
 
 impl From<CoreError> for KernelError {

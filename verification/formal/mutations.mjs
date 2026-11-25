@@ -11,6 +11,8 @@ export const FORMAL_MODELS = [
       'lSpoof |-> "DeterministicallyRejected"',
       'budgetAbortSeen = TRUE',
       'newCommitRejected = TRUE',
+      'wallClockJumped = TRUE',
+      'dynamicLiveRefs = {5}',
       'gcPhase = "Swept"',
     ],
     mutations: [
@@ -57,35 +59,70 @@ export const FORMAL_MODELS = [
     /\\ scenario = 3
     /\\ gcPhase = "MarkedComplete"
     /\\ ~gcMissingDep
-    /\\ LET unvisited == storedRefs \\ (gcVisited \\cup ProtectedRefsS3)`,
+    /\\ LET effectiveProtected ==
+             IF rootGen # gcStartGen THEN gcVisited \\cup ProtectedRefsS3
+             ELSE gcVisited \\cup ProtectedRefsS3
+           unvisited == storedRefs \\ effectiveProtected`,
         after: `GcSweep ==
     /\\ scenario = 3
     /\\ gcPhase \\in {"AbortedBudget", "MarkedComplete"}
     /\\ LET unvisited == storedRefs \\ gcVisited`,
-        violation: /Invariant (ConservativeBudgetAbortNeverDeletesLive|CommittedAckRootSurvivesPressureAndCrash) is violated/,
+        violation: /Invariant (ConservativeBudgetAbortNeverDeletesLive|CommittedAckRootSurvivesPressureAndCrash|ConcurrentCommitDuringMarkNeverDeleted|LeasedBlobNeverDeleted) is violated/,
+      },
+      {
+        name: 'sweep-skips-generation-recheck',
+        before: `    /\\ LET effectiveProtected ==
+             IF rootGen # gcStartGen THEN gcVisited \\cup ProtectedRefsS3
+             ELSE gcVisited \\cup ProtectedRefsS3
+           unvisited == storedRefs \\ effectiveProtected`,
+        after: `    /\\ LET unvisited == storedRefs \\ gcVisited`,
+        violation: /Invariant (ConcurrentCommitDuringMarkNeverDeleted|LeasedBlobNeverDeleted) is violated/,
+      },
+      {
+        name: 'wall-clock-jump-expires-pin',
+        before: `WallClockJump ==
+    /\\ scenario = 3
+    /\\ ~wallClockJumped
+    /\\ wallClockJumped' = TRUE
+    /\\ UNCHANGED <<scenario, recState, genesisInitialized, activeByRec, superseded,
+                   storedRefs, dynamicLiveRefs, leasedRefs, rootGen, gcStartGen,
+                   committedRefs, monoTtlReached, pinExpired, quotaFull, newCommitRejected,
+                   crashed, gcPhase, gcVisited, gcMissingDep, gcStepsUsed, budgetAbortSeen>>`,
+        after: `WallClockJump ==
+    /\\ scenario = 3
+    /\\ ~wallClockJumped
+    /\\ wallClockJumped' = TRUE
+    /\\ pinExpired' = TRUE
+    /\\ UNCHANGED <<scenario, recState, genesisInitialized, activeByRec, superseded,
+                   storedRefs, dynamicLiveRefs, leasedRefs, rootGen, gcStartGen,
+                   committedRefs, monoTtlReached, quotaFull, newCommitRejected,
+                   crashed, gcPhase, gcVisited, gcMissingDep, gcStepsUsed, budgetAbortSeen>>`,
+        violation: /Invariant WallClockJumpNeverExpiresRetentionPin is violated/,
       },
       {
         name: 'quota-evicts-committed-ack',
         before: `AttemptNewCommitUnderQuota ==
     /\\ scenario = 3
     /\\ quotaFull
-    /\\ ~ackExpired
+    /\\ ~pinExpired
     /\\ ~newCommitRejected
     /\\ newCommitRejected' = TRUE
     /\\ UNCHANGED <<scenario, recState, genesisInitialized, activeByRec, superseded,
-                   storedRefs, committedRefs, ackExpired, quotaFull,
+                   storedRefs, dynamicLiveRefs, leasedRefs, rootGen, gcStartGen,
+                   committedRefs, wallClockJumped, monoTtlReached, pinExpired, quotaFull,
                    crashed, gcPhase, gcVisited, gcMissingDep, gcStepsUsed, budgetAbortSeen>>`,
         after: `AttemptNewCommitUnderQuota ==
     /\\ scenario = 3
     /\\ quotaFull
-    /\\ ~ackExpired
+    /\\ ~pinExpired
     /\\ ~newCommitRejected
     /\\ newCommitRejected' = TRUE
     /\\ storedRefs' = storedRefs \\ {3}
     /\\ UNCHANGED <<scenario, recState, genesisInitialized, activeByRec, superseded,
-                   committedRefs, ackExpired, quotaFull,
+                   dynamicLiveRefs, leasedRefs, rootGen, gcStartGen,
+                   committedRefs, wallClockJumped, monoTtlReached, pinExpired, quotaFull,
                    crashed, gcPhase, gcVisited, gcMissingDep, gcStepsUsed, budgetAbortSeen>>`,
-        violation: /Invariant CommittedAckRootSurvivesPressureAndCrash is violated/,
+        violation: /Invariant (CommittedAckRootSurvivesPressureAndCrash|WallClockJumpNeverExpiresRetentionPin) is violated/,
       },
     ],
   },
@@ -98,20 +135,27 @@ export const FORMAL_MODELS = [
       'childAnchor = 2',
       'historySealedPhase = 0',
       'uDevicesActive = {"D2"}',
+      'childControlSuccs = {"C1_ParentArb"}',
+      'childControlSuccs = {"C1_Designated"}',
+      'doubleGrantAttempted = TRUE',
+      'hijackAttempted = TRUE',
+      'wrongDeviceAttempted = TRUE',
     ],
     mutations: [
       {
         name: 'allow-uncertified-takeover',
         before: `    /\\ childFrozen' = TRUE
     /\\ childOwner' = "NONE"
-    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, childMembers,
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, designatedSuccessor, parentGrant,
                    childControlSuccs, historySealedPhase,`,
         after: `    /\\ childFrozen' = FALSE
     /\\ childOwner' = "Cand"
     /\\ childControlSuccs' = childControlSuccs \\cup {tag}
-    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, childMembers,
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, designatedSuccessor, parentGrant,
                    historySealedPhase,`,
-        violation: /Invariant (NoUncertifiedTakeover|UniqueControlSuccessor) is violated/,
+        violation: /Invariant (NoUncertifiedTakeover|UniqueControlSuccessor|SingleSeatParentArbitrationUnique) is violated/,
       },
       {
         name: 'endpoint-only-membership-check',
@@ -133,17 +177,65 @@ export const FORMAL_MODELS = [
         name: 'revoke-domain-a-tears-down-domain-b',
         before: `    /\\ domainAAuthActive' = IF scenario = 2 /\\ parentHead' = 1 THEN FALSE ELSE domainAAuthActive
     \\* INV-26: Domain A revocation NEVER tears down unrelated Domain B auth or PeerLink!
-    /\\ UNCHANGED <<scenario, parentMembersAt, childAnchor, childPhase, childMembers,
-                   childOwner, childFrozen, childControlSuccs, historySealedPhase,
+    /\\ UNCHANGED <<scenario, parentMembersAt, childAnchor, childPhase, ownerEpoch, childMembers,
+                   childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted, hijackAttempted, hijackAccepted,
+                   wrongDeviceAttempted, wrongDeviceAccepted,
                    publishedUnderOldAfterObsRevoke, localWorkCount, observedParentHead,
                    uDevicesActive, domainBAuthActive, domainBPeerLinkUp>>`,
         after: `    /\\ domainAAuthActive' = IF scenario = 2 /\\ parentHead' = 1 THEN FALSE ELSE domainAAuthActive
     /\\ domainBPeerLinkUp' = IF scenario = 2 /\\ parentHead' = 1 THEN FALSE ELSE domainBPeerLinkUp
-    /\\ UNCHANGED <<scenario, parentMembersAt, childAnchor, childPhase, childMembers,
-                   childOwner, childFrozen, childControlSuccs, historySealedPhase,
+    /\\ UNCHANGED <<scenario, parentMembersAt, childAnchor, childPhase, ownerEpoch, childMembers,
+                   childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted, hijackAttempted, hijackAccepted,
+                   wrongDeviceAttempted, wrongDeviceAccepted,
                    publishedUnderOldAfterObsRevoke, localWorkCount, observedParentHead,
                    uDevicesActive, domainBAuthActive>>`,
         violation: /Invariant ScopedRevocationIsolation is violated/,
+      },
+      {
+        name: 'double-parent-arbitration-grant',
+        before: `    \\* Single-seat uniqueness on parent chain refuses second grant!
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAccepted,`,
+        after: `    /\\ doubleGrantAccepted' = TRUE
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,`,
+        violation: /Invariant SingleSeatParentArbitrationUnique is violated/,
+      },
+      {
+        name: 'parent-hijack-outsider-allowed',
+        before: `    \\* L1 kernel enforces successor.user \\in childMembers -> Outsider is NOT in childMembers -> rejected!
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted, hijackAccepted,`,
+        after: `    /\\ hijackAccepted' = TRUE
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted,`,
+        violation: /Invariant ParentCannotHijackForOutsider is violated/,
+      },
+      {
+        name: 'wrong-device-claims-takeover',
+        before: `    \\* L1 kernel requires exact DeviceRef match ("Cand_D1") -> "Cand_D2" deterministically rejected!
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted, hijackAttempted, hijackAccepted,
+                   wrongDeviceAccepted,`,
+        after: `    /\\ wrongDeviceAccepted' = TRUE
+    /\\ UNCHANGED <<scenario, parentHead, parentMembersAt, childAnchor, childPhase, ownerEpoch,
+                   childMembers, childOwner, childFrozen, designatedSuccessor, parentGrant,
+                   childControlSuccs, historySealedPhase,
+                   doubleGrantAttempted, doubleGrantAccepted, hijackAttempted, hijackAccepted,`,
+        violation: /Invariant WrongDeviceCannotClaimTakeover is violated/,
       },
     ],
   },

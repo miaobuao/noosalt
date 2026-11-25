@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use node_substrate::{
-    AcceptOutcome, AccessDomainId, AeadBox, AlpnId, BlobChunkId, BlobCompressionPolicy, BlobRef,
-    BlobWriteSessionId, CanonicalSet, ContentHash, Decoder, DomainControlId, DomainControlOp,
-    DomainControlRecordV1, DomainGenesisV1, Ed25519Signature, Encoder, EndpointId, FabricKvOp,
-    GcStepOutcome, HandshakeAuth, HandshakeHello, KernelError, LocalNode, LocalWorkEntry,
-    MeshEvent, NodeError, ObjectGenesisV1, ObjectId, ObjectNonce, PeerCaps, PhaseSecret,
-    RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage,
-    RetentionRef, Role, SchemaVersion, SignedRecordV1, StorageEpoch, TipsQuery, TopicId, UserId,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, AlpnId, BlobChunkId,
+    BlobCompressionPolicy, BlobRef, BlobWriteSessionId, CanonicalSet, ContentHash, Decoder,
+    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, Ed25519Signature,
+    Encoder, EndpointId, FabricKvOp, GcStepOutcome, HandshakeAuth, HandshakeHello, KernelError,
+    LeaseId, LocalNode, LocalWorkEntry, MeshEvent, NodeError, ObjectGenesisV1, ObjectId,
+    ObjectLease, ObjectNonce, PeerCaps, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId,
+    RecordPayloadV1, RecordPlaintextV1, RecordSummaryPage, RetentionPinRequest, RetentionRef, Role,
+    SchemaVersion, SignedRecordV1, StorageEpoch, TakeoverProof, TipsQuery, TopicId, UserId,
     WireValue, aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys,
 };
 use tokio::sync::broadcast;
@@ -126,6 +127,10 @@ struct FabricRuntimeState {
     obligations: BTreeMap<RecordId, SyncObligationEntry>,
     /// Last received durable acks per `(peer, domain)`.
     peer_acks: BTreeMap<(EndpointId, AccessDomainId), DurableAckV1>,
+    /// Automatic runtime ObjectLeases bridging `commit_blob_write -> admit_record` (P0-1).
+    pending_blob_leases: BTreeMap<Vec<BlobChunkId>, LeaseId>,
+    /// Automatic runtime ObjectLeases bridging `create_object -> link_child_in_dir / SetDomainRoot` (P0-1 / P1-4.1).
+    pending_object_leases: BTreeMap<(AccessDomainId, ObjectId), LeaseId>,
 }
 
 pub struct FabricNode {
@@ -504,6 +509,7 @@ impl FabricNode {
                 }
 
                 // Admit any offered records in causal order
+                let had_offered = !offered_records.is_empty();
                 let mut pending = offered_records;
                 for _ in 0..8 {
                     if pending.is_empty() {
@@ -515,7 +521,11 @@ impl FabricNode {
                         let obj_id = rec.context.object;
                         match self
                             .node
-                            .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                            .admit_record_with_fabric_ops(
+                                rec.clone(),
+                                AdmissionOrigin::Remote,
+                                Vec::new(),
+                            )
                             .await?
                         {
                             AcceptOutcome::Admitted { record_id, .. } => {
@@ -565,25 +575,61 @@ impl FabricNode {
                     })
                     .collect();
 
-                // Check whether all referenced blob chunks in shared_s are locally resident before
-                // issuing FullClosureWithBlobs DurableAckV1 (Assertion #3 / #13).
-                let all_blobs_present = self
-                    .has_all_blobs_for_domain(domain, shared_s.as_ref())
+                // Collect LIVE blob chunks referenced in shared_s and verify local residency +
+                // register a domain-agnostic L2 RetentionPin BEFORE issuing FullClosureWithBlobs DurableAckV1 (P0-3)!
+                let (all_blobs_present, shared_chunks) = self
+                    .collect_blobs_for_domain(domain, shared_s.as_ref())
                     .await?;
-                let coverage = if all_blobs_present {
-                    AckCoverageKind::FullClosureWithBlobs
-                } else {
-                    AckCoverageKind::RecordsOnly
-                };
                 let dev = self.node.local_device()?;
-                let expires_at_ms = self.node.env().wall_clock_ms().saturating_add(3_600_000);
-                let durable_ack = Some(DurableAckV1::sign(
-                    &dev,
-                    domain,
-                    shared_scope_root,
-                    coverage,
-                    expires_at_ms,
-                ));
+                let default_ttl_ms = 3_600_000u64;
+                let durable_ack = if all_blobs_present {
+                    if had_offered && !shared_chunks.is_empty() {
+                        let pin_id = RecordId::from_bytes(*shared_scope_root.as_bytes());
+                        match self
+                            .node
+                            .pin_retention(
+                                RetentionPinRequest {
+                                    pin_id,
+                                    protected_chunks: shared_chunks,
+                                    ttl_ms: default_ttl_ms,
+                                },
+                                Vec::new(),
+                            )
+                            .await
+                        {
+                            Ok(receipt) => Some(DurableAckV1::sign(
+                                &dev,
+                                domain,
+                                shared_scope_root,
+                                AckCoverageKind::FullClosureWithBlobs,
+                                receipt.remaining_ttl_ms,
+                            )),
+                            Err(_) => Some(DurableAckV1::sign(
+                                &dev,
+                                domain,
+                                shared_scope_root,
+                                AckCoverageKind::RecordsOnly,
+                                default_ttl_ms,
+                            )),
+                        }
+                    } else {
+                        Some(DurableAckV1::sign(
+                            &dev,
+                            domain,
+                            shared_scope_root,
+                            AckCoverageKind::FullClosureWithBlobs,
+                            default_ttl_ms,
+                        ))
+                    }
+                } else {
+                    Some(DurableAckV1::sign(
+                        &dev,
+                        domain,
+                        shared_scope_root,
+                        AckCoverageKind::RecordsOnly,
+                        default_ttl_ms,
+                    ))
+                };
 
                 // Also include parent domain control chain if `domain` is a managed child domain
                 let mut domain_controls = Vec::new();
@@ -623,29 +669,18 @@ impl FabricNode {
         }
     }
 
-    async fn has_all_blobs_for_domain(
+    async fn collect_blobs_for_domain(
         &self,
         domain: AccessDomainId,
         scope_objects: Option<&CanonicalSet<ObjectId>>,
-    ) -> Result<bool, FabricError> {
-        let mut needed = Vec::new();
-        for rec in self.node.domain_records(domain)? {
-            if scope_objects.is_some_and(|set| !set.contains(&rec.context.object)) {
-                continue;
-            }
-            if let Some((_, pt, _)) = self.node.get_record(domain, rec.record_id())? {
-                for r in pt.retained_refs.iter() {
-                    if let RetentionRef::Blob(blob) = r {
-                        needed.extend(blob.chunk_ids());
-                    }
-                }
-            }
-        }
+    ) -> Result<(bool, BTreeSet<BlobChunkId>), FabricError> {
+        let needed = self.node.domain_live_blob_chunks(domain, scope_objects)?;
         if needed.is_empty() {
-            return Ok(true);
+            return Ok((true, needed));
         }
-        let present = self.node.has_blob_chunks(&needed).await?;
-        Ok(present.into_iter().all(|b| b))
+        let ids: Vec<BlobChunkId> = needed.iter().copied().collect();
+        let present = self.node.has_blob_chunks(&ids).await?;
+        Ok((present.into_iter().all(|b| b), needed))
     }
 
     async fn send_peer_request(
@@ -786,12 +821,12 @@ impl FabricNode {
                 let rid = rec.record_id();
                 match self
                     .node
-                    .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                    .admit_record_with_fabric_ops(rec.clone(), AdmissionOrigin::Remote, Vec::new())
                     .await?
                 {
                     AcceptOutcome::Admitted { record_id, .. } => {
                         progressed = true;
-                        if let Some((_, pt, _)) = self.node.get_record(domain, rid)? {
+                        if let Some((_, pt, _, _)) = self.node.get_record(domain, rid)? {
                             for r in pt.retained_refs.iter() {
                                 if let RetentionRef::Blob(blob) = r {
                                     for cid in blob.chunk_ids() {
@@ -840,16 +875,15 @@ impl FabricNode {
         // Update Shared AOI intersection $S$ convergence cache ONLY when root_A(S) == root_B(S)!
         let (_, local_shared_root_after) =
             self.compute_scoped_root(domain, shared_objects.as_ref())?;
-        let now_ms = self.node.env().wall_clock_ms();
 
-        // Check DurableAckV1 honesty (Assertion #3 / #13):
-        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; expired ack ignored!
+        // Check DurableAckV1 honesty (Assertion #3 / #13 & P1-4.2 monotonic TTL):
+        // RecordsOnly ack NEVER discharges a FullClosureWithBlobs obligation; zero-TTL ack ignored!
         let mut satisfied_ops = Vec::new();
         if let Ok(mut st) = self.state.lock() {
             if let Some(ref ack) = durable_ack
                 && ack.verify()
                 && ack.domain == domain
-                && now_ms < ack.expires_at_ms
+                && ack.ttl_ms > 0
             {
                 st.peer_acks.insert((peer, domain), ack.clone());
                 for obl in st.obligations.values_mut() {
@@ -961,12 +995,18 @@ impl FabricNode {
                         let obj_id = rec.context.object;
                         match self
                             .node
-                            .admit_record_with_fabric_ops(rec.clone(), Vec::new())
+                            .admit_record_with_fabric_ops(
+                                rec.clone(),
+                                AdmissionOrigin::Remote,
+                                Vec::new(),
+                            )
                             .await?
                         {
                             AcceptOutcome::Admitted { record_id, .. } => {
                                 // Pull any referenced blobs on demand
-                                if let Some((_, pt, _)) = self.node.get_record(domain, record_id)? {
+                                if let Some((_, pt, _, _)) =
+                                    self.node.get_record(domain, record_id)?
+                                {
                                     let mut missing = Vec::new();
                                     for r in pt.retained_refs.iter() {
                                         if let RetentionRef::Blob(blob) = r {
@@ -1244,12 +1284,48 @@ impl FabricNode {
             value: Bytes::from(obl.to_canonical_bytes()),
         };
 
-        // Atomic single ACID L2 transaction: Kernel::accept + FabricKv SyncObligation!
-        match self
+        // Atomic single ACID L2 Persist-Before-Commit transaction: Kernel::accept + FabricKv SyncObligation!
+        let outcome = self
             .node
-            .admit_record_with_fabric_ops(signed.clone(), vec![fabric_op])
-            .await?
-        {
+            .admit_record_with_fabric_ops(signed.clone(), AdmissionOrigin::Local, vec![fabric_op])
+            .await?;
+
+        // Release any temporary ObjectLeases bridging `commit_blob_write -> admit_record` or
+        // `create_object -> link_child_in_dir` now that LiveCausalRefRoot / LocalWorkRoot protects them!
+        if matches!(
+            outcome,
+            AcceptOutcome::Admitted { .. } | AcceptOutcome::RoutedToLocalWork(_)
+        ) {
+            let mut leases_to_release = Vec::new();
+            if let Ok(mut st) = self.state.lock() {
+                for r in retained_refs.iter() {
+                    match r {
+                        RetentionRef::Blob(blob) => {
+                            if let Some(lid) = st.pending_blob_leases.remove(&blob.chunk_ids()) {
+                                leases_to_release.push(lid);
+                            }
+                        }
+                        RetentionRef::Object {
+                            domain: d,
+                            object: o,
+                        } => {
+                            if let Some(lid) = st.pending_object_leases.remove(&(*d, *o)) {
+                                leases_to_release.push(lid);
+                            }
+                        }
+                    }
+                }
+            }
+            for lid in leases_to_release {
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "best-effort release of temporary runtime ObjectLease after durable commit"
+                )]
+                let _ = self.node.release_object_lease(lid);
+            }
+        }
+
+        match outcome {
             AcceptOutcome::Admitted { .. } => {
                 if let Ok(mut st) = self.state.lock() {
                     st.obligations.insert(record_id, obl);
@@ -1332,6 +1408,7 @@ impl FabricFacade for FabricNode {
                 spec.domain,
                 None,
                 0,
+                0,
                 parent_anchor,
                 DomainControlOp::Genesis {
                     spec: genesis,
@@ -1375,7 +1452,7 @@ impl FabricFacade for FabricNode {
     fn apply_domain_control(
         &self,
         domain: AccessDomainId,
-        op: DomainControlOp,
+        mut op: DomainControlOp,
     ) -> FabricFuture<'_, Result<DomainControlId, FabricError>> {
         Box::pin(async move {
             let dev = self.node.local_device()?;
@@ -1383,29 +1460,121 @@ impl FabricFacade for FabricNode {
                 .node
                 .domain_state(domain)?
                 .ok_or(KernelError::UnknownDomain)?;
-            let parent_anchor = match dom.genesis.parent_domain {
+            let parent_state = match dom.genesis.parent_domain {
                 None => None,
                 Some(pid) => Some(
                     self.node
                         .domain_state(pid)?
-                        .ok_or(KernelError::MissingParentControlAnchor)?
-                        .head,
+                        .ok_or(KernelError::MissingParentControlAnchor)?,
                 ),
             };
+            let parent_anchor = parent_state.as_ref().map(|p| p.head);
+
+            // Resolve base control, seq, and owner_epoch (handles two-tier ClaimTakeover cleanly!)
+            let (prev_cid, next_seq, owner_epoch, must_rotate_secret) = match &mut op {
+                DomainControlOp::ClaimTakeover {
+                    proof,
+                    sealed_records,
+                } => {
+                    let base_cid = match *proof {
+                        TakeoverProof::DesignatedSuccessor => dom.head,
+                        TakeoverProof::ParentArbitration {
+                            parent_grant_control,
+                        } => {
+                            let target_epoch = dom.owner_epoch.saturating_add(1);
+                            parent_state
+                                .as_ref()
+                                .and_then(|p| p.child_takeover_grants.get(&(domain, target_epoch)))
+                                .filter(|g| g.grant_control_id == parent_grant_control)
+                                .map_or(dom.head, |g| g.base_control)
+                        }
+                    };
+                    if sealed_records.is_empty() {
+                        *sealed_records = self.node.admitted_records_in_phase(domain, base_cid)?;
+                    }
+                    let base_idx = dom.seq_by_control.get(&base_cid).copied().unwrap_or(0);
+                    let base_epoch = dom.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
+                    (
+                        Some(base_cid),
+                        (base_idx as u64).saturating_add(1),
+                        base_epoch.saturating_add(1),
+                        true,
+                    )
+                }
+                DomainControlOp::RemoveMember {
+                    seal_prev_phase,
+                    sealed_records,
+                    ..
+                }
+                | DomainControlOp::AdvanceParentAnchor {
+                    seal_prev_phase,
+                    sealed_records,
+                } => {
+                    if *seal_prev_phase && sealed_records.is_empty() {
+                        *sealed_records = self.node.admitted_records_in_phase(domain, dom.head)?;
+                    }
+                    (
+                        Some(dom.head),
+                        dom.control_records.len() as u64,
+                        dom.owner_epoch,
+                        true,
+                    )
+                }
+                _ => (
+                    Some(dom.head),
+                    dom.control_records.len() as u64,
+                    dom.owner_epoch,
+                    false,
+                ),
+            };
+
+            let anchored_root_obj = match &op {
+                DomainControlOp::SetDomainRoot { root_object } => Some(*root_object),
+                _ => None,
+            };
+
             let record = DomainControlRecordV1::sign(
                 domain,
-                Some(dom.head),
-                dom.control_records.len() as u64,
+                prev_cid,
+                next_seq,
+                owner_epoch,
                 parent_anchor,
                 op,
                 &dev,
             );
             let new_head = self.node.apply_domain_control(record).await?;
-            // Rotate PhaseSecret whenever control chain advances (and preserve access to new phase).
-            let mut secret_bytes = [0u8; 32];
-            self.node.env().fill_random(&mut secret_bytes);
+
+            // Release temporary ObjectLease if a DomainRoot was just anchored.
+            if let Some(root_obj) = anchored_root_obj {
+                let lid = self
+                    .state
+                    .lock()
+                    .ok()
+                    .and_then(|mut st| st.pending_object_leases.remove(&(domain, root_obj)));
+                if let Some(lid) = lid {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "best-effort release of temporary root object lease after SetDomainRoot"
+                    )]
+                    let _ = self.node.release_object_lease(lid);
+                }
+            }
+
+            // Generate a brand-new random PhaseSecret on revocation/takeover; carry forward
+            // on non-revoking metadata updates so existing peers remain interoperable.
+            let next_secret = if must_rotate_secret {
+                let mut secret_bytes = [0u8; 32];
+                self.node.env().fill_random(&mut secret_bytes);
+                PhaseSecret::from_bytes(secret_bytes)
+            } else if let Some(existing) = self.node.domain_phase_secret(domain, dom.head)? {
+                existing
+            } else {
+                let mut secret_bytes = [0u8; 32];
+                self.node.env().fill_random(&mut secret_bytes);
+                PhaseSecret::from_bytes(secret_bytes)
+            };
             self.node
-                .register_phase_secret(domain, new_head, PhaseSecret::from_bytes(secret_bytes))
+                .register_phase_secret(domain, new_head, next_secret)
                 .await?;
             self.join_domain_topic(domain).await?;
             #[expect(
@@ -1429,6 +1598,11 @@ impl FabricFacade for FabricNode {
     ) -> FabricFuture<'_, Result<(ObjectId, RecordId), FabricError>> {
         Box::pin(async move {
             let object_id = spec.derive_object_id(domain);
+            // Acquire a temporary ObjectLease covering `(domain, object_id)` until linked in parent dir or anchored as DomainRoot!
+            let obj_lease_id = self.node.acquire_object_lease(ObjectLease {
+                objects: [(domain, object_id)].into_iter().collect(),
+                chunks: BTreeSet::new(),
+            })?;
             let content_root = initial
                 .as_ref()
                 .map_or_else(|| derive_content_hash(&[]), RecordPayloadV1::content_root);
@@ -1436,7 +1610,7 @@ impl FabricFacade for FabricNode {
                 spec,
                 initial_payload: initial,
             };
-            let record_id = self
+            let res = self
                 .commit_local_record(
                     domain,
                     object_id,
@@ -1446,8 +1620,24 @@ impl FabricFacade for FabricNode {
                     body,
                     retained_refs,
                 )
-                .await?;
-            Ok((object_id, record_id))
+                .await;
+            match res {
+                Ok(record_id) => {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.pending_object_leases
+                            .insert((domain, object_id), obj_lease_id);
+                    }
+                    Ok((object_id, record_id))
+                }
+                Err(err) => {
+                    #[expect(
+                        clippy::let_underscore_must_use,
+                        reason = "cleanup temporary lease on failed create_object"
+                    )]
+                    let _ = self.node.release_object_lease(obj_lease_id);
+                    Err(err)
+                }
+            }
         })
     }
 
@@ -1486,15 +1676,15 @@ impl FabricFacade for FabricNode {
         record: RecordId,
     ) -> FabricFuture<'_, Result<Option<OpenedRecord>, FabricError>> {
         Box::pin(async move {
-            Ok(self
-                .node
-                .get_record(domain, record)?
-                .map(|(signed, plaintext, scope)| OpenedRecord {
+            Ok(self.node.get_record(domain, record)?.map(
+                |(signed, plaintext, scope, causal_height)| OpenedRecord {
                     record_id: record,
                     signed,
                     plaintext,
                     scope,
-                }))
+                    causal_height,
+                },
+            ))
         })
     }
 
@@ -1512,6 +1702,7 @@ impl FabricFacade for FabricNode {
                     signed: r.signed,
                     plaintext: r.plaintext,
                     scope: r.scope,
+                    causal_height: r.causal_height,
                 })
                 .collect())
         })
@@ -1537,7 +1728,13 @@ impl FabricFacade for FabricNode {
         &self,
         session: BlobWriteSessionId,
     ) -> FabricFuture<'_, Result<BlobRef, FabricError>> {
-        Box::pin(async move { Ok(self.node.commit_blob_write(session).await?) })
+        Box::pin(async move {
+            let (blob, lease_id) = self.node.commit_blob_write(session).await?;
+            if let Ok(mut st) = self.state.lock() {
+                st.pending_blob_leases.insert(blob.chunk_ids(), lease_id);
+            }
+            Ok(blob)
+        })
     }
 
     fn abort_blob_write(

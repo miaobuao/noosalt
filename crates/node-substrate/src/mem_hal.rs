@@ -351,6 +351,8 @@ struct StoreData {
 struct InMemoryStoreInner {
     live: StoreData,
     durable: StoreData,
+    fail_next_commit: bool,
+    fail_next_flush: bool,
 }
 
 #[derive(Clone, Default)]
@@ -361,6 +363,20 @@ pub struct InMemoryRawStore {
 impl InMemoryRawStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Fault injection: makes the next `commit_batch` fail atomically without modifying `live` (P1-4.4).
+    pub fn set_fail_next_commit(&self, fail: bool) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.fail_next_commit = fail;
+        }
+    }
+
+    /// Fault injection: makes the next `flush_durable` fail before updating `durable` (P1-4.4).
+    pub fn set_fail_next_flush(&self, fail: bool) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.fail_next_flush = fail;
+        }
     }
 
     /// Simulates sudden power-loss crash: discards any unflushed writes and returns a fresh store
@@ -375,6 +391,8 @@ impl InMemoryRawStore {
             inner: Arc::new(Mutex::new(InMemoryStoreInner {
                 live: recovered.clone(),
                 durable: recovered,
+                fail_next_commit: false,
+                fail_next_flush: false,
             })),
         }
     }
@@ -387,6 +405,10 @@ impl RawStorePort for InMemoryRawStore {
                 .inner
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            if st.fail_next_commit {
+                st.fail_next_commit = false;
+                return Err(HalError::Store("injected commit_batch I/O failure".into()));
+            }
             let mut next = st.live.kv.clone();
             for op in ops {
                 match op {
@@ -409,6 +431,10 @@ impl RawStorePort for InMemoryRawStore {
                 .inner
                 .lock()
                 .map_err(|_| HalError::Store("store lock poisoned".into()))?;
+            if st.fail_next_flush {
+                st.fail_next_flush = false;
+                return Err(HalError::Store("injected flush_durable I/O failure".into()));
+            }
             st.durable = st.live.clone();
             Ok(())
         })
@@ -595,7 +621,8 @@ impl KeyPort for InMemoryKey {
 }
 
 struct DetEnvState {
-    now_ms: u64,
+    monotonic_ms: u64,
+    wall_clock_ms: u64,
     rng_state: u64,
 }
 
@@ -607,26 +634,36 @@ impl DeterministicEnv {
     pub fn new(seed: u64, initial_wall_ms: u64) -> Self {
         Self {
             state: Mutex::new(DetEnvState {
-                now_ms: initial_wall_ms,
+                monotonic_ms: 1_000,
+                wall_clock_ms: initial_wall_ms,
                 rng_state: seed.wrapping_add(0x9E37_79B9_7F4A_7C15),
             }),
         }
     }
 
+    /// Advances BOTH monotonic and wall-clock time together (normal uptime progression).
     pub fn advance_ms(&self, delta_ms: u64) {
         if let Ok(mut st) = self.state.lock() {
-            st.now_ms = st.now_ms.saturating_add(delta_ms);
+            st.monotonic_ms = st.monotonic_ms.saturating_add(delta_ms);
+            st.wall_clock_ms = st.wall_clock_ms.saturating_add(delta_ms);
+        }
+    }
+
+    /// Jumps ONLY the untrusted wall clock (forward or backward) without touching `monotonic_ms` (P1-4.2).
+    pub fn jump_wall_clock_ms(&self, new_wall_ms: u64) {
+        if let Ok(mut st) = self.state.lock() {
+            st.wall_clock_ms = new_wall_ms;
         }
     }
 }
 
 impl EnvPort for DeterministicEnv {
     fn monotonic_ms(&self) -> u64 {
-        self.state.lock().map(|st| st.now_ms).unwrap_or(0)
+        self.state.lock().map(|st| st.monotonic_ms).unwrap_or(0)
     }
 
     fn wall_clock_ms(&self) -> u64 {
-        self.monotonic_ms()
+        self.state.lock().map(|st| st.wall_clock_ms).unwrap_or(0)
     }
 
     fn fill_random(&self, dst: &mut [u8]) {

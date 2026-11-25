@@ -1,11 +1,23 @@
-//! L4 Pure Deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`, LayeredKernel ).
+//! L4 Pure Deterministic Type Projectors (`core.file@1`, `core.dir@1`, `core.log@1`, LayeredKernel & Stage 2A.5).
 //! Strictly isolated: MUST NOT import `crate::vfs` or `crate::runtime_services`.
+//!
+//! Stage 2A.5 Hardening:
+//! - P0-2: Redundant `observed` field removed from `DirOpV1` and `LogPayloadV1`; L4 uses the
+//!   EXACT same `same_scope_parents(record)` rule as L1 `Kernel::accept_record`.
+//! - P1-4.3: `NodeFlags::NO_COMPRESS` maps 1:1 to immutable L1 `ObjectFlags::NO_COMPRESSION`.
+//! - P1-4.5: All three projectors are 100% arrival-order independent:
+//!   * `core.file@1`: `(causal_height DESC, RecordId DESC)`.
+//!   * `core.dir@1`: OR-Set / Rename-Wins; concurrent renames pick `(causal_height DESC, RecordId DESC)`
+//!     and expose `active_records` + `has_conflict`.
+//!   * `core.log@1`: Monotonic Redact-Wins (any valid `Redact` permanently forces `redacted = true,
+//!     body = None, retained_refs = []`); non-redacted concurrent edits pick `(causal_height DESC, RecordId DESC)`
+//!     and expose `active_records` + `has_conflict`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use peer_fabric::{
     AccessDomainId, BlobRef, CanonicalSet, DecodeError, Decoder, Encoder, ObjectFlags, ObjectId,
-    OpenedRecord, RecordBodyV1, RecordId, RecordPayloadV1, SchemaVersion, StorageEpoch,
+    OpenedRecord, RecordBodyV1, RecordId, RecordPayloadV1, RefScope, SchemaVersion, StorageEpoch,
     SubkeyClaimV1, SubkeyId, UserId, WireValue,
 };
 
@@ -43,6 +55,12 @@ impl NodeFlags {
     pub const NONE: Self = Self(0);
     /// Maps 1:1 to Plan 9 QTTMP <-> L1 `ObjectFlags::NO_ARCHIVE`.
     pub const TMP: Self = Self(ObjectFlags::NO_ARCHIVE.0);
+    /// Maps 1:1 to L1 `ObjectFlags::NO_COMPRESSION` (immutable no-compress lock for sensitive files).
+    pub const NO_COMPRESS: Self = Self(ObjectFlags::NO_COMPRESSION.0);
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 
     pub const fn to_object_flags(self) -> ObjectFlags {
         ObjectFlags(self.0)
@@ -50,6 +68,10 @@ impl NodeFlags {
 
     pub const fn is_tmp(self) -> bool {
         (self.0 & Self::TMP.0) == Self::TMP.0
+    }
+
+    pub const fn is_no_compress(self) -> bool {
+        (self.0 & Self::NO_COMPRESS.0) == Self::NO_COMPRESS.0
     }
 }
 
@@ -64,6 +86,35 @@ impl WireValue for NodeFlags {
             .map(Self)
             .map_err(|_| DecodeError::InvalidValue)
     }
+}
+
+/// Computes arrival-order-independent DAG causal heights over an arbitrary slice of `OpenedRecord`s.
+fn compute_dag_heights(records: &[OpenedRecord]) -> BTreeMap<RecordId, u64> {
+    let mut heights: BTreeMap<RecordId, u64> = records.iter().map(|r| (r.record_id, 0)).collect();
+    // Bounded fixpoint handles any permutation of `records` deterministically.
+    for _ in 0..=records.len() {
+        let mut changed = false;
+        for rec in records {
+            let next_h = rec
+                .signed
+                .context
+                .parents
+                .iter()
+                .filter_map(|p| heights.get(p).copied())
+                .max()
+                .map_or(0, |m| m.saturating_add(1));
+            if let Some(cur) = heights.get_mut(&rec.record_id)
+                && next_h > *cur
+            {
+                *cur = next_h;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    heights
 }
 
 // ==================== 1. core.file@1 Projector ====================
@@ -82,25 +133,15 @@ pub struct FileProjection {
     pub tips: Vec<RecordId>,
 }
 
-/// Deterministic `core.file@1` reducer: picks unique winner among unconsumed tips by
-/// `(causal_height DESC, RecordId bytes DESC)`, while preserving all concurrent tips.
+/// Deterministic, order-independent `core.file@1` reducer: picks unique winner among unconsumed
+/// tips by `(causal_height DESC, RecordId bytes DESC)`, while preserving all concurrent tips.
 pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
+    let heights = compute_dag_heights(records);
     let mut consumed: BTreeSet<RecordId> = BTreeSet::new();
-    let mut heights: BTreeMap<RecordId, u64> = BTreeMap::new();
-
     for rec in records {
         for &p in rec.signed.context.parents.iter() {
             consumed.insert(p);
         }
-        let h = rec
-            .signed
-            .context
-            .parents
-            .iter()
-            .filter_map(|p| heights.get(p).copied())
-            .max()
-            .map_or(0, |m| m.saturating_add(1));
-        heights.insert(rec.record_id, h);
     }
 
     let mut tip_recs: Vec<(u64, RecordId, &OpenedRecord)> = records
@@ -153,8 +194,10 @@ pub fn project_file(records: &[OpenedRecord]) -> FileProjection {
     }
 }
 
-// ==================== 2. core.dir@1 Projector ====================
+// ==================== 2. core.dir@1 Projector (OR-Set / Rename-Wins) ====================
 
+/// P0-2: Redundant `observed` field removed — superseded predecessors are uniquely defined by
+/// `same_scope_parents(record)` identically in both L1 and L4!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DirOpV1 {
     CreateEntry {
@@ -167,18 +210,15 @@ pub enum DirOpV1 {
     },
     RenameEntry {
         entry_subkey: SubkeyClaimV1,
-        observed: CanonicalSet<RecordId>,
         name: String,
     },
     RemoveEntry {
         entry_subkey: SubkeyClaimV1,
-        observed: CanonicalSet<RecordId>,
     },
     InitializeSpace {
         space_name: String,
     },
     RenameSpace {
-        observed: CanonicalSet<RecordId>,
         space_name: String,
     },
 }
@@ -204,27 +244,18 @@ impl WireValue for DirOpV1 {
                 kind.encode(encoder);
                 flags.encode(encoder);
             }
-            Self::RenameEntry {
-                entry_subkey,
-                observed,
-                name,
-            } => {
-                encoder.array(5);
+            Self::RenameEntry { entry_subkey, name } => {
+                encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 entry_subkey.encode(encoder);
-                observed.encode(encoder);
                 encoder.text(name);
             }
-            Self::RemoveEntry {
-                entry_subkey,
-                observed,
-            } => {
-                encoder.array(4);
+            Self::RemoveEntry { entry_subkey } => {
+                encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(2);
                 entry_subkey.encode(encoder);
-                observed.encode(encoder);
             }
             Self::InitializeSpace { space_name } => {
                 encoder.array(3);
@@ -232,14 +263,10 @@ impl WireValue for DirOpV1 {
                 encoder.unsigned(3);
                 encoder.text(space_name);
             }
-            Self::RenameSpace {
-                observed,
-                space_name,
-            } => {
-                encoder.array(4);
+            Self::RenameSpace { space_name } => {
+                encoder.array(3);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(4);
-                observed.encode(encoder);
                 encoder.text(space_name);
             }
         }
@@ -258,20 +285,17 @@ impl WireValue for DirOpV1 {
                 kind: NodeKind::decode(decoder)?,
                 flags: NodeFlags::decode(decoder)?,
             }),
-            (1, 5) => Ok(Self::RenameEntry {
+            (1, 4) => Ok(Self::RenameEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
-                observed: CanonicalSet::decode(decoder)?,
                 name: decoder.text(255)?,
             }),
-            (2, 4) => Ok(Self::RemoveEntry {
+            (2, 3) => Ok(Self::RemoveEntry {
                 entry_subkey: SubkeyClaimV1::decode(decoder)?,
-                observed: CanonicalSet::decode(decoder)?,
             }),
             (3, 3) => Ok(Self::InitializeSpace {
                 space_name: decoder.text(255)?,
             }),
-            (4, 4) => Ok(Self::RenameSpace {
-                observed: CanonicalSet::decode(decoder)?,
+            (4, 3) => Ok(Self::RenameSpace {
                 space_name: decoder.text(255)?,
             }),
             _ => Err(DecodeError::InvalidValue),
@@ -298,6 +322,8 @@ pub struct DirEntryView {
     pub kind: NodeKind,
     pub flags: NodeFlags,
     pub active_records: CanonicalSet<RecordId>,
+    /// True when multiple concurrent un-superseded renames exist for this entry (P1-4.5).
+    pub has_conflict: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -306,10 +332,11 @@ pub struct DirProjection {
     pub entries: Vec<DirEntryView>,
 }
 
-/// Deterministic `core.dir@1` reducer:
-/// - Replaces ONLY `observed` causal predecessors (enforcing `observed ⊆ record.parents`).
-/// - Concurrent `Rename` + `Remove` do not observe each other -> `Rename` survives and keeps target alive!
-/// - Invalid Byzantine entry names are deterministically ignored on all honest nodes.
+/// Deterministic, order-independent `core.dir@1` OR-Set / Rename-Wins reducer:
+/// - Replaces EXACTLY `same_scope_parents(record)` (100% isomorphic with L1 Same-Scope Supersession).
+/// - Concurrent `Rename` + `Remove` do not have each other in `parents` -> `Rename` survives!
+/// - Multiple concurrent `Rename`s select winner deterministically by `(causal_height DESC, RecordId DESC)`
+///   and set `has_conflict = true`.
 pub fn project_dir(
     domain: AccessDomainId,
     dir_object: ObjectId,
@@ -321,13 +348,20 @@ pub fn project_dir(
         target_object: ObjectId,
         kind: NodeKind,
         flags: NodeFlags,
+        origin_rid: RecordId,
     }
 
-    let mut space_name: Option<String> = None;
+    let heights = compute_dag_heights(records);
+    let scope_by_rid: BTreeMap<RecordId, RefScope> =
+        records.iter().map(|r| (r.record_id, r.scope)).collect();
+
+    let mut space_names: Vec<(u64, RecordId, String)> = Vec::new();
+    let mut space_superseded: BTreeSet<RecordId> = BTreeSet::new();
     let mut meta_by_subkey: BTreeMap<SubkeyId, EntryMeta> = BTreeMap::new();
-    // Active (non-removed) version records per entry subkey: `(record_id -> name)`
-    let mut versions_by_subkey: BTreeMap<SubkeyId, BTreeMap<RecordId, String>> = BTreeMap::new();
-    let mut observed_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
+    // Active (name-bearing) records per entry subkey: `(record_id -> (height, name))`
+    let mut versions_by_subkey: BTreeMap<SubkeyId, BTreeMap<RecordId, (u64, String)>> =
+        BTreeMap::new();
+    let mut superseded_by_subkey: BTreeMap<SubkeyId, BTreeSet<RecordId>> = BTreeMap::new();
 
     for rec in records {
         let payload = match &rec.plaintext.body {
@@ -343,18 +377,20 @@ pub fn project_dir(
         let Ok(op) = DirOpV1::from_canonical_bytes(payload) else {
             continue;
         };
+        let h = heights.get(&rec.record_id).copied().unwrap_or(0);
 
         match op {
             DirOpV1::InitializeSpace { space_name: name } => {
-                if !name.is_empty() && space_name.is_none() {
-                    space_name = Some(name);
+                if !name.is_empty() {
+                    space_names.push((h, rec.record_id, name));
                 }
             }
-            DirOpV1::RenameSpace {
-                space_name: name, ..
-            } => {
+            DirOpV1::RenameSpace { space_name: name } => {
                 if !name.is_empty() {
-                    space_name = Some(name);
+                    for &p in rec.signed.context.parents.iter() {
+                        space_superseded.insert(p);
+                    }
+                    space_names.push((h, rec.record_id, name));
                 }
             }
             DirOpV1::CreateEntry {
@@ -369,74 +405,83 @@ pub fn project_dir(
                     continue;
                 }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                meta_by_subkey.entry(sid).or_insert(EntryMeta {
+                // Deterministic metadata selection if duplicate CreateEntry ever appeared: lowest RecordId
+                let candidate = EntryMeta {
                     claim: entry_subkey,
                     target_domain,
                     target_object,
                     kind,
                     flags,
-                });
+                    origin_rid: rec.record_id,
+                };
+                meta_by_subkey
+                    .entry(sid)
+                    .and_modify(|cur| {
+                        if candidate.origin_rid < cur.origin_rid {
+                            *cur = EntryMeta {
+                                claim: candidate.claim,
+                                target_domain: candidate.target_domain,
+                                target_object: candidate.target_object,
+                                kind: candidate.kind,
+                                flags: candidate.flags,
+                                origin_rid: candidate.origin_rid,
+                            };
+                        }
+                    })
+                    .or_insert(candidate);
                 versions_by_subkey
                     .entry(sid)
                     .or_default()
-                    .insert(rec.record_id, name);
+                    .insert(rec.record_id, (h, name));
             }
-            DirOpV1::RenameEntry {
-                entry_subkey,
-                observed,
-                name,
-            } => {
+            DirOpV1::RenameEntry { entry_subkey, name } => {
                 if !is_valid_entry_name(&name) || rec.plaintext.subkey != Some(entry_subkey) {
                     continue;
                 }
-                // Enforce observed ⊆ record.parents
-                if !observed
-                    .iter()
-                    .all(|p| rec.signed.context.parents.contains(p))
-                {
-                    continue;
-                }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                let obs_set = observed_by_subkey.entry(sid).or_default();
-                for &p in observed.iter() {
-                    obs_set.insert(p);
+                let expected_scope = RefScope::Subkey(sid);
+                let sup = superseded_by_subkey.entry(sid).or_default();
+                for &p in rec.signed.context.parents.iter() {
+                    if scope_by_rid.get(&p) == Some(&expected_scope) {
+                        sup.insert(p);
+                    }
                 }
                 versions_by_subkey
                     .entry(sid)
                     .or_default()
-                    .insert(rec.record_id, name);
+                    .insert(rec.record_id, (h, name));
             }
-            DirOpV1::RemoveEntry {
-                entry_subkey,
-                observed,
-            } => {
+            DirOpV1::RemoveEntry { entry_subkey } => {
                 if rec.plaintext.subkey != Some(entry_subkey) {
                     continue;
                 }
-                if !observed
-                    .iter()
-                    .all(|p| rec.signed.context.parents.contains(p))
-                {
-                    continue;
-                }
                 let sid = entry_subkey.subkey_id(domain, dir_object);
-                let obs_set = observed_by_subkey.entry(sid).or_default();
-                for &p in observed.iter() {
-                    obs_set.insert(p);
+                let expected_scope = RefScope::Subkey(sid);
+                let sup = superseded_by_subkey.entry(sid).or_default();
+                for &p in rec.signed.context.parents.iter() {
+                    if scope_by_rid.get(&p) == Some(&expected_scope) {
+                        sup.insert(p);
+                    }
                 }
             }
         }
     }
 
+    let space_name = space_names
+        .into_iter()
+        .filter(|(_, rid, _)| !space_superseded.contains(rid))
+        .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+        .map(|(_, _, n)| n);
+
     let mut entries = Vec::new();
     for (sid, meta) in meta_by_subkey {
-        let obs = observed_by_subkey.get(&sid);
-        let live: Vec<(RecordId, String)> = versions_by_subkey
+        let sup = superseded_by_subkey.get(&sid);
+        let mut live: Vec<(u64, RecordId, String)> = versions_by_subkey
             .get(&sid)
             .map(|vers| {
                 vers.iter()
-                    .filter(|(rid, _)| obs.is_none_or(|o| !o.contains(rid)))
-                    .map(|(rid, name)| (*rid, name.clone()))
+                    .filter(|(rid, _)| sup.is_none_or(|s| !s.contains(rid)))
+                    .map(|(rid, (h, name))| (*h, *rid, name.clone()))
                     .collect()
             })
             .unwrap_or_default();
@@ -444,13 +489,11 @@ pub fn project_dir(
         if live.is_empty() {
             continue;
         }
-        // Deterministic display name when multiple unconsumed concurrent renames exist: highest RecordId
-        let chosen_name = live
-            .iter()
-            .max_by_key(|(rid, _)| *rid)
-            .map(|(_, n)| n.clone())
-            .unwrap_or_default();
-        let active_records = CanonicalSet::new(live.into_iter().map(|(rid, _)| rid).collect());
+        // Deterministic OR-Set winner: `(causal_height DESC, RecordId DESC)`!
+        live.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let has_conflict = live.len() > 1;
+        let chosen_name = live[0].2.clone();
+        let active_records = CanonicalSet::new(live.into_iter().map(|(_, rid, _)| rid).collect());
         entries.push(DirEntryView {
             entry_subkey: meta.claim,
             subkey_id: sid,
@@ -460,6 +503,7 @@ pub fn project_dir(
             kind: meta.kind,
             flags: meta.flags,
             active_records,
+            has_conflict,
         });
     }
     entries.sort_by(|a, b| {
@@ -474,7 +518,7 @@ pub fn project_dir(
     }
 }
 
-// ==================== 3. core.log@1 Projector ====================
+// ==================== 3. core.log@1 Projector (Monotonic Redact-Wins) ====================
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LogMutationOp {
@@ -482,6 +526,8 @@ pub enum LogMutationOp {
     Redact,
 }
 
+/// P0-2: Redundant `observed` field removed — superseded predecessors are uniquely defined by
+/// `same_scope_parents(record)` identically in both L1 and L4!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LogPayloadV1 {
     AppendEvent {
@@ -490,7 +536,6 @@ pub enum LogPayloadV1 {
     },
     MutateEvent {
         target_subkey: SubkeyClaimV1,
-        observed: CanonicalSet<RecordId>,
         op: LogMutationOp,
     },
 }
@@ -505,16 +550,11 @@ impl WireValue for LogPayloadV1 {
                 event_subkey.encode(encoder);
                 encoder.bytes(body);
             }
-            Self::MutateEvent {
-                target_subkey,
-                observed,
-                op,
-            } => {
-                encoder.array(5);
+            Self::MutateEvent { target_subkey, op } => {
+                encoder.array(4);
                 SchemaVersion.encode(encoder);
                 encoder.unsigned(1);
                 target_subkey.encode(encoder);
-                observed.encode(encoder);
                 match op {
                     LogMutationOp::Edit(body) => {
                         encoder.array(2);
@@ -531,7 +571,7 @@ impl WireValue for LogPayloadV1 {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(5)?;
+        let len = decoder.bounded_array_len_max(4)?;
         SchemaVersion::decode(decoder)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
@@ -539,20 +579,15 @@ impl WireValue for LogPayloadV1 {
                 event_subkey: SubkeyClaimV1::decode(decoder)?,
                 body: decoder.bounded_bytes(60 * 1024)?,
             }),
-            (1, 5) => {
+            (1, 4) => {
                 let target_subkey = SubkeyClaimV1::decode(decoder)?;
-                let observed = CanonicalSet::decode(decoder)?;
                 let op_len = decoder.bounded_array_len_max(2)?;
                 let op = match (decoder.unsigned()?, op_len) {
                     (0, 2) => LogMutationOp::Edit(decoder.bounded_bytes(60 * 1024)?),
                     (1, 1) => LogMutationOp::Redact,
                     _ => return Err(DecodeError::InvalidValue),
                 };
-                Ok(Self::MutateEvent {
-                    target_subkey,
-                    observed,
-                    op,
-                })
+                Ok(Self::MutateEvent { target_subkey, op })
             }
             _ => Err(DecodeError::InvalidValue),
         }
@@ -569,6 +604,10 @@ pub struct LogEventView {
     pub body: Option<Vec<u8>>,
     pub redacted: bool,
     pub retained_refs: Vec<peer_fabric::RetentionRef>,
+    /// All un-superseded records for this event subkey.
+    pub active_records: CanonicalSet<RecordId>,
+    /// True when multiple un-superseded concurrent edits exist (and event is not redacted).
+    pub has_conflict: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -576,14 +615,36 @@ pub struct LogProjection {
     pub events: Vec<LogEventView>,
 }
 
-/// Deterministic `core.log@1` reducer.
+/// Deterministic, order-independent `core.log@1` Monotonic Redact-Wins reducer:
+/// - Any valid `Redact` permanently forces `redacted = true`, `body = None`, `retained_refs = []`;
+///   a late or concurrent `Edit` NEVER resurrects `body` or overwrites `retained_refs`!
+/// - Non-redacted concurrent `Edit`s select winner deterministically by `(causal_height DESC, RecordId DESC)`
+///   and expose `active_records` + `has_conflict = true`.
 pub fn project_log(
     domain: AccessDomainId,
     log_object: ObjectId,
     records: &[OpenedRecord],
 ) -> LogProjection {
-    let mut events_map: BTreeMap<SubkeyId, (u64, LogEventView)> = BTreeMap::new();
-    let mut order_idx: u64 = 0;
+    struct EventBucket {
+        claim: SubkeyClaimV1,
+        origin_epoch: StorageEpoch,
+        origin_height: u64,
+        origin_rid: RecordId,
+        /// Content-bearing versions (`AppendEvent` / `Edit`): `(height, record_id, body, retained_refs)`
+        content_versions: Vec<(u64, RecordId, Vec<u8>, Vec<peer_fabric::RetentionRef>)>,
+        /// Redact versions: `(height, record_id)`
+        redact_versions: Vec<(u64, RecordId)>,
+        /// All valid record IDs in this event subkey
+        all_rids: BTreeSet<RecordId>,
+        /// Same-scope superseded record IDs
+        superseded: BTreeSet<RecordId>,
+    }
+
+    let heights = compute_dag_heights(records);
+    let scope_by_rid: BTreeMap<RecordId, RefScope> =
+        records.iter().map(|r| (r.record_id, r.scope)).collect();
+
+    let mut buckets: BTreeMap<SubkeyId, EventBucket> = BTreeMap::new();
 
     for rec in records {
         let RecordBodyV1::Append {
@@ -595,6 +656,8 @@ pub fn project_log(
         let Ok(payload) = LogPayloadV1::from_canonical_bytes(bytes) else {
             continue;
         };
+        let h = heights.get(&rec.record_id).copied().unwrap_or(0);
+
         match payload {
             LogPayloadV1::AppendEvent { event_subkey, body } => {
                 if rec.plaintext.subkey != Some(event_subkey)
@@ -603,62 +666,143 @@ pub fn project_log(
                     continue;
                 }
                 let sid = event_subkey.subkey_id(domain, log_object);
-                order_idx = order_idx.saturating_add(1);
-                events_map.entry(sid).or_insert((
-                    order_idx,
-                    LogEventView {
-                        event_subkey,
-                        subkey_id: sid,
-                        author: event_subkey.owner_user,
-                        storage_epoch: rec.plaintext.storage_epoch,
-                        latest_record: rec.record_id,
-                        body: Some(body),
-                        redacted: false,
-                        retained_refs: rec.plaintext.retained_refs.as_slice().to_vec(),
-                    },
+                let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
+                    claim: event_subkey,
+                    origin_epoch: rec.plaintext.storage_epoch,
+                    origin_height: h,
+                    origin_rid: rec.record_id,
+                    content_versions: Vec::new(),
+                    redact_versions: Vec::new(),
+                    all_rids: BTreeSet::new(),
+                    superseded: BTreeSet::new(),
+                });
+                if (rec.plaintext.storage_epoch, h, rec.record_id)
+                    < (bucket.origin_epoch, bucket.origin_height, bucket.origin_rid)
+                {
+                    bucket.origin_epoch = rec.plaintext.storage_epoch;
+                    bucket.origin_height = h;
+                    bucket.origin_rid = rec.record_id;
+                }
+                bucket.all_rids.insert(rec.record_id);
+                bucket.content_versions.push((
+                    h,
+                    rec.record_id,
+                    body,
+                    rec.plaintext.retained_refs.as_slice().to_vec(),
                 ));
             }
-            LogPayloadV1::MutateEvent {
-                target_subkey,
-                observed,
-                op,
-            } => {
+            LogPayloadV1::MutateEvent { target_subkey, op } => {
                 if rec.plaintext.subkey != Some(target_subkey) {
                     continue;
                 }
-                if !observed
-                    .iter()
-                    .all(|p| rec.signed.context.parents.contains(p))
-                {
-                    continue;
-                }
                 let sid = target_subkey.subkey_id(domain, log_object);
-                if let Some((_, view)) = events_map.get_mut(&sid) {
-                    view.latest_record = rec.record_id;
-                    view.retained_refs = rec.plaintext.retained_refs.as_slice().to_vec();
-                    match op {
-                        LogMutationOp::Edit(new_body) => {
-                            if !view.redacted {
-                                view.body = Some(new_body);
-                            }
-                        }
-                        LogMutationOp::Redact => {
-                            view.redacted = true;
-                            view.body = None;
-                        }
+                let expected_scope = RefScope::Subkey(sid);
+                let bucket = buckets.entry(sid).or_insert_with(|| EventBucket {
+                    claim: target_subkey,
+                    origin_epoch: rec.plaintext.storage_epoch,
+                    origin_height: h,
+                    origin_rid: rec.record_id,
+                    content_versions: Vec::new(),
+                    redact_versions: Vec::new(),
+                    all_rids: BTreeSet::new(),
+                    superseded: BTreeSet::new(),
+                });
+                bucket.all_rids.insert(rec.record_id);
+                for &p in rec.signed.context.parents.iter() {
+                    if scope_by_rid.get(&p) == Some(&expected_scope) {
+                        bucket.superseded.insert(p);
+                    }
+                }
+                match op {
+                    LogMutationOp::Edit(new_body) => {
+                        bucket.content_versions.push((
+                            h,
+                            rec.record_id,
+                            new_body,
+                            rec.plaintext.retained_refs.as_slice().to_vec(),
+                        ));
+                    }
+                    LogMutationOp::Redact => {
+                        bucket.redact_versions.push((h, rec.record_id));
                     }
                 }
             }
         }
     }
 
-    let mut ordered: Vec<(StorageEpoch, u64, LogEventView)> = events_map
-        .into_values()
-        .map(|(ord, v)| (v.storage_epoch, ord, v))
-        .collect();
-    ordered.sort_by_key(|(ep, ord, v)| (*ep, *ord, v.latest_record));
+    let mut ordered: Vec<(StorageEpoch, u64, RecordId, LogEventView)> = Vec::new();
+    for (sid, bucket) in buckets {
+        let active_ids: Vec<RecordId> = bucket
+            .all_rids
+            .iter()
+            .filter(|rid| !bucket.superseded.contains(rid))
+            .copied()
+            .collect();
+        let active_records = CanonicalSet::new(active_ids);
+
+        if !bucket.redact_versions.is_empty() {
+            // Monotonic Redact-Wins: ANY valid Redact permanently wins over concurrent/late Edits!
+            let Some((_, redact_rid)) = bucket
+                .redact_versions
+                .iter()
+                .max_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
+                .copied()
+            else {
+                continue;
+            };
+            ordered.push((
+                bucket.origin_epoch,
+                bucket.origin_height,
+                bucket.origin_rid,
+                LogEventView {
+                    event_subkey: bucket.claim,
+                    subkey_id: sid,
+                    author: bucket.claim.owner_user,
+                    storage_epoch: bucket.origin_epoch,
+                    latest_record: redact_rid,
+                    body: None,
+                    redacted: true,
+                    retained_refs: Vec::new(),
+                    active_records,
+                    has_conflict: false,
+                },
+            ));
+        } else {
+            let mut live_edits: Vec<(u64, RecordId, Vec<u8>, Vec<peer_fabric::RetentionRef>)> =
+                bucket
+                    .content_versions
+                    .into_iter()
+                    .filter(|(_, rid, _, _)| !bucket.superseded.contains(rid))
+                    .collect();
+            if live_edits.is_empty() {
+                continue;
+            }
+            live_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            let has_conflict = live_edits.len() > 1;
+            let (_, winner_rid, winner_body, winner_refs) = live_edits.remove(0);
+            ordered.push((
+                bucket.origin_epoch,
+                bucket.origin_height,
+                bucket.origin_rid,
+                LogEventView {
+                    event_subkey: bucket.claim,
+                    subkey_id: sid,
+                    author: bucket.claim.owner_user,
+                    storage_epoch: bucket.origin_epoch,
+                    latest_record: winner_rid,
+                    body: Some(winner_body),
+                    redacted: false,
+                    retained_refs: winner_refs,
+                    active_records,
+                    has_conflict,
+                },
+            ));
+        }
+    }
+
+    ordered.sort_by_key(|(ep, h, origin_rid, _)| (*ep, *h, *origin_rid));
 
     LogProjection {
-        events: ordered.into_iter().map(|(_, _, v)| v).collect(),
+        events: ordered.into_iter().map(|(_, _, _, v)| v).collect(),
     }
 }

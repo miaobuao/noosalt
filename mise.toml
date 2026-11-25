@@ -205,9 +205,10 @@ description = "Run L0-L3 infrastructure performance benchmark suite (release)"
 run = "cargo run --release -p peer-runtime --example infra_bench --locked"
 
 [tasks.check-kani]
-description = "Run Kani bounded symbolic proofs for codec, authority RBAC, and VFS path invariants"
+description = "Run Kani bounded symbolic proofs for codec, authority RBAC, causal-kernel, and VFS path invariants"
 run = [
   "cargo kani -p protocol-types",
   "cargo kani -p replica-kernel",
+  "cargo kani -p causal-kernel",
   "cargo kani -p space-vfs",
 ]

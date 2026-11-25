@@ -232,7 +232,8 @@ pub struct DurableAckV1 {
     pub domain: AccessDomainId,
     pub frontier_root: ContentHash,
     pub coverage: AckCoverageKind,
-    pub expires_at_ms: u64,
+    /// Monotonic retention window in milliseconds backed by L2 `RetentionPinReceipt` (P0-3 + P1-4.2).
+    pub ttl_ms: u64,
     pub signature: Ed25519Signature,
 }
 
@@ -242,7 +243,7 @@ impl DurableAckV1 {
         domain: AccessDomainId,
         frontier_root: ContentHash,
         coverage: AckCoverageKind,
-        expires_at_ms: u64,
+        ttl_ms: u64,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
         enc.array(6);
@@ -251,7 +252,7 @@ impl DurableAckV1 {
         domain.encode(&mut enc);
         frontier_root.encode(&mut enc);
         coverage.encode(&mut enc);
-        enc.unsigned(expires_at_ms);
+        enc.unsigned(ttl_ms);
         enc.into_bytes()
     }
 
@@ -260,17 +261,17 @@ impl DurableAckV1 {
         domain: AccessDomainId,
         frontier_root: ContentHash,
         coverage: AckCoverageKind,
-        expires_at_ms: u64,
+        ttl_ms: u64,
     ) -> Self {
         let ack_node = signer.device_ref();
-        let bytes = Self::signable(ack_node, domain, frontier_root, coverage, expires_at_ms);
+        let bytes = Self::signable(ack_node, domain, frontier_root, coverage, ttl_ms);
         let signature = signer.signing_key.sign(PURPOSE_DURABLE_ACK, &bytes);
         Self {
             ack_node,
             domain,
             frontier_root,
             coverage,
-            expires_at_ms,
+            ttl_ms,
             signature,
         }
     }
@@ -281,7 +282,7 @@ impl DurableAckV1 {
             self.domain,
             self.frontier_root,
             self.coverage,
-            self.expires_at_ms,
+            self.ttl_ms,
         );
         verify_ed25519(
             self.ack_node.device.as_bytes(),
@@ -301,7 +302,7 @@ impl WireValue for DurableAckV1 {
         self.domain.encode(encoder);
         self.frontier_root.encode(encoder);
         self.coverage.encode(encoder);
-        encoder.unsigned(self.expires_at_ms);
+        encoder.unsigned(self.ttl_ms);
         self.signature.encode(encoder);
     }
 
@@ -313,7 +314,7 @@ impl WireValue for DurableAckV1 {
             domain: AccessDomainId::decode(decoder)?,
             frontier_root: ContentHash::decode(decoder)?,
             coverage: AckCoverageKind::decode(decoder)?,
-            expires_at_ms: decoder.unsigned()?,
+            ttl_ms: decoder.unsigned()?,
             signature: Ed25519Signature::decode(decoder)?,
         })
     }

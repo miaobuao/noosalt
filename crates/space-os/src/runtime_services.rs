@@ -6,10 +6,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use peer_fabric::{
-    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DomainControlId, DomainControlOp,
-    DomainGenesisSpec, DomainVisibility, EphemeralPublishRequest, FabricError, FabricEvent,
-    FabricFacade, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId, RecordPayloadV1,
-    Role, TypeId, UserId, WireValue, WritePolicy,
+    AccessDomainId, BaseWritePolicy, CanonicalSet, DagPolicy, DeviceRef, DomainControlId,
+    DomainControlOp, DomainGenesisSpec, DomainVisibility, EphemeralPublishRequest, FabricError,
+    FabricEvent, FabricFacade, MAX_MERGEABLE_PARENTS, ObjectFlags, ObjectGenesisV1, ObjectId,
+    RecordPayloadV1, Role, TakeoverProof, TypeId, UserId, WireValue, WritePolicy,
 };
 use space_vfs::{VfsCapability, VfsError, VfsPath};
 use tokio::sync::broadcast;
@@ -160,6 +160,15 @@ impl SpaceOs {
             .fabric
             .create_object(domain, spec, Some(payload), CanonicalSet::default())
             .await?;
+        // P1-4.1: Anchor Space root directory as permanent `DomainRoot` GC root in L1!
+        self.fabric
+            .apply_domain_control(
+                domain,
+                DomainControlOp::SetDomainRoot {
+                    root_object: root_dir,
+                },
+            )
+            .await?;
         Ok(root_dir)
     }
 
@@ -216,6 +225,7 @@ impl SpaceOs {
                 DomainControlOp::RemoveMember {
                     user,
                     seal_prev_phase: true,
+                    sealed_records: CanonicalSet::default(),
                 },
             )
             .await?)
@@ -231,6 +241,64 @@ impl SpaceOs {
                 child_domain,
                 DomainControlOp::AdvanceParentAnchor {
                     seal_prev_phase: true,
+                    sealed_records: CanonicalSet::default(),
+                },
+            )
+            .await?)
+    }
+
+    /// Path A (optional): Pre-designates a unique successor `DeviceRef` for seamless child takeover.
+    pub async fn set_designated_successor(
+        &self,
+        domain: AccessDomainId,
+        successor: Option<DeviceRef>,
+    ) -> Result<DomainControlId, SpaceOsError> {
+        Ok(self
+            .fabric
+            .apply_domain_control(
+                domain,
+                DomainControlOp::SetDesignatedSuccessor { successor },
+            )
+            .await?)
+    }
+
+    /// Path B (parent blind single-seat arbitration): Authorizes a unique `DeviceRef` on `parent_domain`
+    /// to take over `child_domain` at `target_owner_epoch` from `base_control`.
+    pub async fn authorize_child_takeover(
+        &self,
+        parent_domain: AccessDomainId,
+        child_domain: AccessDomainId,
+        target_owner_epoch: u64,
+        base_control: DomainControlId,
+        successor: DeviceRef,
+    ) -> Result<DomainControlId, SpaceOsError> {
+        Ok(self
+            .fabric
+            .apply_domain_control(
+                parent_domain,
+                DomainControlOp::AuthorizeChildTakeover {
+                    child_domain,
+                    target_owner_epoch,
+                    base_control,
+                    successor,
+                },
+            )
+            .await?)
+    }
+
+    /// Executes seamless child takeover on `child_domain` with either Path A or Path B proof.
+    pub async fn claim_child_takeover(
+        &self,
+        child_domain: AccessDomainId,
+        proof: TakeoverProof,
+    ) -> Result<DomainControlId, SpaceOsError> {
+        Ok(self
+            .fabric
+            .apply_domain_control(
+                child_domain,
+                DomainControlOp::ClaimTakeover {
+                    proof,
+                    sealed_records: CanonicalSet::default(),
                 },
             )
             .await?)

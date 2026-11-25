@@ -19,7 +19,8 @@ pub mod mem_hal;
 
 pub use engine::{
     AdmittedObjectRecord, BlobStorageStats, BlobWriteSessionId, FabricKv, FabricKvOp, LocalNode,
-    NodeError, RecordSummary, RecordSummaryPage, TipsQuery,
+    NodeError, RecordSummary, RecordSummaryPage, RetentionPinReceipt, RetentionPinRequest,
+    TipsQuery,
 };
 pub use hal::{
     AlpnId, ByteStream, EnvPort, HalError, HalFuture, InboundRawStream, KeyHostSecurityTier,
@@ -29,20 +30,21 @@ pub use hal::{
 
 // Transparent re-export of L1/L0 pure value handles.
 pub use causal_kernel::{
-    AcceptOutcome, AccessDomainId, AeadBox, BaseWritePolicy, BlobChunkId, BlobCompressionPolicy,
-    BlobCompressionPreset, BlobCompressionV1, BlobRef, CanonicalSet, ChunkDescriptor,
-    ChunkFingerprint, CipherHeaderV1, CipherKind, CipherObjectV1, CommittedAckRootEntry,
-    ContentHash, CoreError, DagPolicy, DecodeError, Decoder, DeviceId, DeviceIdentity, DeviceRef,
-    DomainControlId, DomainControlOp, DomainControlRecordV1, DomainGenesisV1, DomainIndexKey,
-    DomainState, DomainVisibility, Ed25519Signature, Encoder, EndpointId, FastCdcSplit,
-    GcStepOutcome, GroupId, HandshakeAuth, HandshakeHello, InboundState, KernelError,
-    LocalWorkEntry, MAX_CHUNK_BYTES, MAX_INLINE_RECORD_BYTES, MAX_LOG_PARENTS,
-    MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags, ObjectGenesisV1, ObjectId,
-    ObjectNonce, PeerCaps, PeerHandshakeInitiator, PeerHandshakeResponder, PhaseSecret,
-    RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1, RecordPlaintextV1, RefScope,
-    RetentionRef, Role, SchemaVersion, SignedRecordV1, SigningKeyPair, StorageClass, StorageEpoch,
-    SubkeyClaimV1, SubkeyId, SymmetricKey, TopicId, TypeId, UserControlOp, UserControlRecordV1,
-    UserControlState, UserId, UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId,
-    WriteGrantSpec, WritePolicy, aead_decrypt, aead_encrypt, derive_content_hash,
-    derive_topic_keys, split_fastcdc, verify_ed25519,
+    AcceptOutcome, AccessDomainId, AdmissionOrigin, AeadBox, BaseWritePolicy, BlobChunkId,
+    BlobCompressionPolicy, BlobCompressionPreset, BlobCompressionV1, BlobRef, CanonicalSet,
+    ChildTakeoverGrant, ChunkDescriptor, ChunkFingerprint, CipherHeaderV1, CipherKind,
+    CipherObjectV1, ContentHash, CoreError, DagPolicy, DecodeError, Decoder, DeviceId,
+    DeviceIdentity, DeviceRef, DomainControlId, DomainControlOp, DomainControlRecordV1,
+    DomainGenesisV1, DomainIndexKey, DomainState, DomainVisibility, Ed25519Signature, Encoder,
+    EndpointId, FastCdcSplit, GcStepOutcome, GroupId, HandshakeAuth, HandshakeHello, InboundState,
+    KernelError, LeaseId, LocalWorkEntry, MAX_CHUNK_BYTES, MAX_INLINE_RECORD_BYTES,
+    MAX_LOG_PARENTS, MAX_MERGEABLE_PARENTS, MAX_RETAINED_REFS_PER_RECORD, ObjectFlags,
+    ObjectGenesisV1, ObjectId, ObjectLease, ObjectNonce, PeerCaps, PeerHandshakeInitiator,
+    PeerHandshakeResponder, PhaseSecret, RecordBodyV1, RecordContextV1, RecordId, RecordPayloadV1,
+    RecordPlaintextV1, RefScope, RetentionPin, RetentionRef, Role, SchemaVersion, SignedRecordV1,
+    SigningKeyPair, StorageClass, StorageEpoch, SubkeyClaimV1, SubkeyId, SymmetricKey,
+    TakeoverProof, TopicId, TypeId, UserControlOp, UserControlRecordV1, UserControlState, UserId,
+    UserIdentity, VerifiedPeerLink, WireValue, WriteGrantId, WriteGrantSpec, WritePolicy,
+    aead_decrypt, aead_encrypt, derive_content_hash, derive_topic_keys, split_fastcdc,
+    verify_ed25519,
 };

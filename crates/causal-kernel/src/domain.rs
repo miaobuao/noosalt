@@ -1,12 +1,15 @@
 //! L1 AccessDomain primitive with single-level managed `parent_domain`,
 //! interval continuous membership check `(P_old, P_new]`, deterministic `Frozen`,
-//! `HistorySeal`, and fail-closed pre-rotation barrier.
+//! two-tier seamless takeover (`DesignatedSuccessor` + parent blind single-seat
+//! `AuthorizeChildTakeover`), explicit `HistorySeal` record sets, permanent `DomainRoot`s,
+//! and fail-closed pre-rotation barrier.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use protocol_core::{
-    AccessDomainId, DecodeError, Decoder, DeviceRef, DomainControlId, Ed25519Signature, Encoder,
-    GroupId, ObjectId, SchemaVersion, UserId, WireValue, WriteGrantId, verify_ed25519,
+    AccessDomainId, CanonicalSet, DecodeError, Decoder, DeviceRef, DomainControlId,
+    Ed25519Signature, Encoder, GroupId, ObjectId, RecordId, SchemaVersion, UserId, WireValue,
+    WriteGrantId, verify_ed25519,
 };
 
 use crate::error::KernelError;
@@ -136,6 +139,53 @@ impl WireValue for WriteGrantSpec {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TakeoverProof {
+    /// Path A: Pre-authorized unique successor `DeviceRef` designated by previous child Owner.
+    DesignatedSuccessor,
+    /// Path B: Parent single-writer blind arbitration grant locked to `(child_domain, owner_epoch, base_control, successor)`.
+    ParentArbitration {
+        parent_grant_control: DomainControlId,
+    },
+}
+
+impl WireValue for TakeoverProof {
+    fn encode(&self, encoder: &mut Encoder) {
+        match self {
+            Self::DesignatedSuccessor => {
+                encoder.array(1);
+                encoder.unsigned(0);
+            }
+            Self::ParentArbitration {
+                parent_grant_control,
+            } => {
+                encoder.array(2);
+                encoder.unsigned(1);
+                parent_grant_control.encode(encoder);
+            }
+        }
+    }
+
+    fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let len = decoder.bounded_array_len_max(2)?;
+        let tag = decoder.unsigned()?;
+        match (tag, len) {
+            (0, 1) => Ok(Self::DesignatedSuccessor),
+            (1, 2) => Ok(Self::ParentArbitration {
+                parent_grant_control: DomainControlId::decode(decoder)?,
+            }),
+            _ => Err(DecodeError::InvalidValue),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ChildTakeoverGrant {
+    pub grant_control_id: DomainControlId,
+    pub base_control: DomainControlId,
+    pub successor: DeviceRef,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DomainControlOp {
     Genesis {
@@ -149,9 +199,11 @@ pub enum DomainControlOp {
     RemoveMember {
         user: UserId,
         seal_prev_phase: bool,
+        sealed_records: CanonicalSet<RecordId>,
     },
     AdvanceParentAnchor {
         seal_prev_phase: bool,
+        sealed_records: CanonicalSet<RecordId>,
     },
     SetGroupMember {
         group: GroupId,
@@ -163,6 +215,26 @@ pub enum DomainControlOp {
     },
     RevokeWriteGrant {
         grant_id: WriteGrantId,
+    },
+    /// Optional pre-authorized unique successor device for seamless child takeover (Path A).
+    SetDesignatedSuccessor {
+        successor: Option<DeviceRef>,
+    },
+    /// Executed on ROOT parent domain: single-seat blind arbitration for a managed child domain (Path B).
+    AuthorizeChildTakeover {
+        child_domain: AccessDomainId,
+        target_owner_epoch: u64,
+        base_control: DomainControlId,
+        successor: DeviceRef,
+    },
+    /// Executed on MANAGED child domain by the exact authorized successor `DeviceRef`.
+    ClaimTakeover {
+        proof: TakeoverProof,
+        sealed_records: CanonicalSet<RecordId>,
+    },
+    /// Registers a permanent `DomainRoot` object anchor for GC reachability (P1-4.1).
+    SetDomainRoot {
+        root_object: ObjectId,
     },
 }
 
@@ -192,16 +264,22 @@ impl WireValue for DomainControlOp {
             Self::RemoveMember {
                 user,
                 seal_prev_phase,
+                sealed_records,
             } => {
-                encoder.array(3);
+                encoder.array(4);
                 encoder.unsigned(2);
                 user.encode(encoder);
                 encoder.boolean(*seal_prev_phase);
+                sealed_records.encode(encoder);
             }
-            Self::AdvanceParentAnchor { seal_prev_phase } => {
-                encoder.array(2);
+            Self::AdvanceParentAnchor {
+                seal_prev_phase,
+                sealed_records,
+            } => {
+                encoder.array(3);
                 encoder.unsigned(3);
                 encoder.boolean(*seal_prev_phase);
+                sealed_records.encode(encoder);
             }
             Self::SetGroupMember {
                 group,
@@ -224,11 +302,43 @@ impl WireValue for DomainControlOp {
                 encoder.unsigned(6);
                 grant_id.encode(encoder);
             }
+            Self::SetDesignatedSuccessor { successor } => {
+                encoder.array(2);
+                encoder.unsigned(7);
+                encoder.option(successor.as_ref());
+            }
+            Self::AuthorizeChildTakeover {
+                child_domain,
+                target_owner_epoch,
+                base_control,
+                successor,
+            } => {
+                encoder.array(5);
+                encoder.unsigned(8);
+                child_domain.encode(encoder);
+                encoder.unsigned(*target_owner_epoch);
+                base_control.encode(encoder);
+                successor.encode(encoder);
+            }
+            Self::ClaimTakeover {
+                proof,
+                sealed_records,
+            } => {
+                encoder.array(3);
+                encoder.unsigned(9);
+                proof.encode(encoder);
+                sealed_records.encode(encoder);
+            }
+            Self::SetDomainRoot { root_object } => {
+                encoder.array(2);
+                encoder.unsigned(10);
+                root_object.encode(encoder);
+            }
         }
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        let len = decoder.bounded_array_len_max(4)?;
+        let len = decoder.bounded_array_len_max(5)?;
         let tag = decoder.unsigned()?;
         match (tag, len) {
             (0, 3) => {
@@ -250,12 +360,14 @@ impl WireValue for DomainControlOp {
                 user: UserId::decode(decoder)?,
                 role: Role::decode(decoder)?,
             }),
-            (2, 3) => Ok(Self::RemoveMember {
+            (2, 4) => Ok(Self::RemoveMember {
                 user: UserId::decode(decoder)?,
                 seal_prev_phase: decoder.boolean()?,
+                sealed_records: CanonicalSet::decode(decoder)?,
             }),
-            (3, 2) => Ok(Self::AdvanceParentAnchor {
+            (3, 3) => Ok(Self::AdvanceParentAnchor {
                 seal_prev_phase: decoder.boolean()?,
+                sealed_records: CanonicalSet::decode(decoder)?,
             }),
             (4, 4) => Ok(Self::SetGroupMember {
                 group: GroupId::decode(decoder)?,
@@ -268,6 +380,22 @@ impl WireValue for DomainControlOp {
             (6, 2) => Ok(Self::RevokeWriteGrant {
                 grant_id: WriteGrantId::decode(decoder)?,
             }),
+            (7, 2) => Ok(Self::SetDesignatedSuccessor {
+                successor: decoder.option()?,
+            }),
+            (8, 5) => Ok(Self::AuthorizeChildTakeover {
+                child_domain: AccessDomainId::decode(decoder)?,
+                target_owner_epoch: decoder.unsigned()?,
+                base_control: DomainControlId::decode(decoder)?,
+                successor: DeviceRef::decode(decoder)?,
+            }),
+            (9, 3) => Ok(Self::ClaimTakeover {
+                proof: TakeoverProof::decode(decoder)?,
+                sealed_records: CanonicalSet::decode(decoder)?,
+            }),
+            (10, 2) => Ok(Self::SetDomainRoot {
+                root_object: ObjectId::decode(decoder)?,
+            }),
             _ => Err(DecodeError::InvalidValue),
         }
     }
@@ -278,6 +406,7 @@ pub struct DomainControlRecordV1 {
     pub domain: AccessDomainId,
     pub prev: Option<DomainControlId>,
     pub seq: u64,
+    pub owner_epoch: u64,
     pub parent_control_anchor: Option<DomainControlId>,
     pub op: DomainControlOp,
     pub author: DeviceRef,
@@ -289,37 +418,53 @@ impl DomainControlRecordV1 {
         domain: AccessDomainId,
         prev: Option<DomainControlId>,
         seq: u64,
+        owner_epoch: u64,
         parent_control_anchor: Option<DomainControlId>,
         op: &DomainControlOp,
         author: DeviceRef,
     ) -> Vec<u8> {
         let mut enc = Encoder::default();
-        enc.array(7);
+        enc.array(8);
         SchemaVersion.encode(&mut enc);
         domain.encode(&mut enc);
         enc.option(prev.as_ref());
         enc.unsigned(seq);
+        enc.unsigned(owner_epoch);
         enc.option(parent_control_anchor.as_ref());
         op.encode(&mut enc);
         author.encode(&mut enc);
         enc.into_bytes()
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "domain control record signing takes full canonical header"
+    )]
     pub fn sign(
         domain: AccessDomainId,
         prev: Option<DomainControlId>,
         seq: u64,
+        owner_epoch: u64,
         parent_control_anchor: Option<DomainControlId>,
         op: DomainControlOp,
         signer: &DeviceIdentity,
     ) -> Self {
         let author = signer.device_ref();
-        let bytes = Self::signable_bytes(domain, prev, seq, parent_control_anchor, &op, author);
+        let bytes = Self::signable_bytes(
+            domain,
+            prev,
+            seq,
+            owner_epoch,
+            parent_control_anchor,
+            &op,
+            author,
+        );
         let signature = signer.signing_key.sign(PURPOSE_DOMAIN_CONTROL, &bytes);
         Self {
             domain,
             prev,
             seq,
+            owner_epoch,
             parent_control_anchor,
             op,
             author,
@@ -329,7 +474,6 @@ impl DomainControlRecordV1 {
 
     pub fn control_id(&self) -> DomainControlId {
         let bytes = self.to_canonical_bytes();
-        // Reuse deterministic BLAKE3 hash via protocol_core::derive_content_hash tag separation
         let content = protocol_core::derive_content_hash(&bytes);
         DomainControlId::from_bytes(*content.as_bytes())
     }
@@ -339,6 +483,7 @@ impl DomainControlRecordV1 {
             self.domain,
             self.prev,
             self.seq,
+            self.owner_epoch,
             self.parent_control_anchor,
             &self.op,
             self.author,
@@ -355,11 +500,12 @@ impl DomainControlRecordV1 {
 
 impl WireValue for DomainControlRecordV1 {
     fn encode(&self, encoder: &mut Encoder) {
-        encoder.array(8);
+        encoder.array(9);
         SchemaVersion.encode(encoder);
         self.domain.encode(encoder);
         encoder.option(self.prev.as_ref());
         encoder.unsigned(self.seq);
+        encoder.unsigned(self.owner_epoch);
         encoder.option(self.parent_control_anchor.as_ref());
         self.op.encode(encoder);
         self.author.encode(encoder);
@@ -367,12 +513,13 @@ impl WireValue for DomainControlRecordV1 {
     }
 
     fn decode(decoder: &mut Decoder<'_>) -> Result<Self, DecodeError> {
-        decoder.array(8)?;
+        decoder.array(9)?;
         SchemaVersion::decode(decoder)?;
         Ok(Self {
             domain: AccessDomainId::decode(decoder)?,
             prev: decoder.option()?,
             seq: decoder.unsigned()?,
+            owner_epoch: decoder.unsigned()?,
             parent_control_anchor: decoder.option()?,
             op: DomainControlOp::decode(decoder)?,
             author: DeviceRef::decode(decoder)?,
@@ -385,16 +532,26 @@ impl WireValue for DomainControlRecordV1 {
 pub struct DomainState {
     pub genesis: DomainGenesisV1,
     pub head: DomainControlId,
+    pub owner_epoch: u64,
     pub locked_parent_anchor: Option<DomainControlId>,
     pub current_owner: UserId,
     pub frozen: bool,
+    pub designated_successor: Option<DeviceRef>,
+    /// On root parent domains: single-seat blind takeover grants keyed by `(child_domain, target_owner_epoch)`.
+    pub child_takeover_grants: BTreeMap<(AccessDomainId, u64), ChildTakeoverGrant>,
+    /// Permanent `DomainRoot` objects protected as GC roots (P1-4.1).
+    pub domain_roots: BTreeSet<ObjectId>,
     pub members: BTreeMap<UserId, Role>,
     pub groups: BTreeMap<GroupId, BTreeSet<UserId>>,
     pub write_grants: BTreeMap<WriteGrantId, WriteGrantSpec>,
-    pub sealed_phases: BTreeSet<DomainControlId>,
+    /// Explicit `HistorySeal` record sets: `sealed_phase -> allowed historical RecordIds`.
+    pub sealed_phases: BTreeMap<DomainControlId, BTreeSet<RecordId>>,
     pub control_records: Vec<DomainControlRecordV1>,
     /// Historical member snapshot after each control_id, enabling exact interval checks `(P_old, P_new]`.
     pub members_by_control: BTreeMap<DomainControlId, BTreeMap<UserId, Role>>,
+    pub parent_anchor_by_control: BTreeMap<DomainControlId, Option<DomainControlId>>,
+    pub epoch_by_control: BTreeMap<DomainControlId, u64>,
+    pub designated_successor_by_control: BTreeMap<DomainControlId, Option<DeviceRef>>,
     pub seq_by_control: BTreeMap<DomainControlId, usize>,
 }
 
@@ -405,7 +562,7 @@ impl DomainState {
         parent: Option<&DomainState>,
     ) -> Result<Self, KernelError> {
         record.verify_signature()?;
-        if record.prev.is_some() || record.seq != 0 {
+        if record.prev.is_some() || record.seq != 0 || record.owner_epoch != 0 {
             return Err(KernelError::InvalidControlChain);
         }
         let user_state = users
@@ -454,6 +611,9 @@ impl DomainState {
             if u == spec.founder {
                 continue;
             }
+            if r == Role::Owner {
+                return Err(KernelError::Unauthorized);
+            }
             if let (Some(parent_state), Some(anchor)) = (parent, spec.parent_control_anchor) {
                 let Some(pm) = parent_state.members_by_control.get(&anchor) else {
                     return Err(KernelError::MissingParentControlAnchor);
@@ -468,21 +628,34 @@ impl DomainState {
         let cid = record.control_id();
         let mut members_by_control = BTreeMap::new();
         members_by_control.insert(cid, members.clone());
+        let mut parent_anchor_by_control = BTreeMap::new();
+        parent_anchor_by_control.insert(cid, spec.parent_control_anchor);
+        let mut epoch_by_control = BTreeMap::new();
+        epoch_by_control.insert(cid, 0);
+        let mut designated_successor_by_control = BTreeMap::new();
+        designated_successor_by_control.insert(cid, None);
         let mut seq_by_control = BTreeMap::new();
         seq_by_control.insert(cid, 0);
 
         Ok(Self {
             genesis: spec.clone(),
             head: cid,
+            owner_epoch: 0,
             locked_parent_anchor: spec.parent_control_anchor,
             current_owner: spec.founder,
             frozen: false,
+            designated_successor: None,
+            child_takeover_grants: BTreeMap::new(),
+            domain_roots: BTreeSet::new(),
             members,
             groups: BTreeMap::new(),
             write_grants: BTreeMap::new(),
-            sealed_phases: BTreeSet::new(),
+            sealed_phases: BTreeMap::new(),
             control_records: vec![record],
             members_by_control,
+            parent_anchor_by_control,
+            epoch_by_control,
+            designated_successor_by_control,
             seq_by_control,
         })
     }
@@ -512,7 +685,6 @@ impl DomainState {
                 return Ok(false);
             }
         }
-        // Also ensure present at new_anchor (covers old_idx == new_idx).
         let Some(end_snap) = self.members_by_control.get(&new_anchor) else {
             return Err(KernelError::MissingParentControlAnchor);
         };
@@ -552,8 +724,20 @@ impl DomainState {
     }
 
     pub fn effective_role(&self, user: UserId, parent: Option<&DomainState>) -> Option<Role> {
-        let local_role = *self.members.get(&user)?;
-        match (parent, self.locked_parent_anchor) {
+        self.effective_role_at_phase(user, self.head, parent)
+    }
+
+    /// Evaluates `EffectiveAuth(child) = LocalAuth(child) ∩ EffectiveAuth(parent)` strictly
+    /// at the historical `policy_phase` and its locked `parent_control_anchor`.
+    pub fn effective_role_at_phase(
+        &self,
+        user: UserId,
+        phase: DomainControlId,
+        parent: Option<&DomainState>,
+    ) -> Option<Role> {
+        let local_role = *self.members_by_control.get(&phase)?.get(&user)?;
+        let phase_parent_anchor = self.parent_anchor_by_control.get(&phase).copied().flatten();
+        match (parent, phase_parent_anchor) {
             (Some(parent_state), Some(anchor)) => {
                 let parent_role = *parent_state.members_by_control.get(&anchor)?.get(&user)?;
                 Some(local_role.intersect(parent_role))
@@ -574,14 +758,11 @@ impl DomainState {
         if self.seq_by_control.contains_key(&cid) {
             return Ok(cid);
         }
-        if record.domain != self.genesis.domain
-            || record.prev != Some(self.head)
-            || record.seq != self.control_records.len() as u64
-        {
+        if record.domain != self.genesis.domain {
             return Err(KernelError::InvalidControlChain);
         }
 
-        // Check device is active in UserControl.
+        // Check signer device is active in UserControl.
         let user_state = users
             .get(&record.author.user)
             .ok_or(KernelError::UnknownUser)?;
@@ -589,12 +770,28 @@ impl DomainState {
             return Err(KernelError::DeviceRetired);
         }
 
+        // Two-tier seamless child takeover path (`ClaimTakeover`, LayeredKernel Rule 5).
+        if let DomainControlOp::ClaimTakeover {
+            proof,
+            ref sealed_records,
+        } = record.op
+        {
+            return self.apply_claim_takeover(record.clone(), cid, proof, sealed_records, parent);
+        }
+
+        if record.prev != Some(self.head)
+            || record.seq != self.control_records.len() as u64
+            || record.owner_epoch != self.owner_epoch
+        {
+            return Err(KernelError::InvalidControlChain);
+        }
+
         // Evaluate deterministic Frozen if sole child Owner was revoked in parent.
         if self.evaluate_parent_freeze(parent) {
             return Err(KernelError::DomainFrozen);
         }
 
-        // Single-writer control check: ONLY current_owner may extend DomainControl (prevents competing takeovers!).
+        // Single-writer control check: ONLY current_owner may extend DomainControl.
         if record.author.user != self.current_owner {
             return Err(KernelError::Unauthorized);
         }
@@ -603,6 +800,7 @@ impl DomainState {
         let mut next_members = self.members.clone();
         let mut next_anchor = self.locked_parent_anchor;
         let mut seal_old = false;
+        let mut seal_record_set: Option<BTreeSet<RecordId>> = None;
 
         if self.genesis.parent_domain.is_some() {
             let Some(new_anchor) = record.parent_control_anchor else {
@@ -643,8 +841,11 @@ impl DomainState {
             return Err(KernelError::ParentDomainInvalid);
         }
 
+        let mut next_designated = self.designated_successor;
         match &record.op {
-            DomainControlOp::Genesis { .. } => return Err(KernelError::InvalidControlChain),
+            DomainControlOp::Genesis { .. } | DomainControlOp::ClaimTakeover { .. } => {
+                return Err(KernelError::InvalidControlChain);
+            }
             DomainControlOp::SetMemberRole { user, role } => {
                 if *role == Role::Owner && *user != self.current_owner {
                     return Err(KernelError::Unauthorized);
@@ -662,18 +863,27 @@ impl DomainState {
             DomainControlOp::RemoveMember {
                 user,
                 seal_prev_phase,
+                sealed_records,
             } => {
                 if *user == self.current_owner {
                     return Err(KernelError::Unauthorized);
                 }
                 next_members.remove(user);
+                if next_designated.is_some_and(|d| d.user == *user) {
+                    next_designated = None;
+                }
                 if *seal_prev_phase {
                     seal_old = true;
+                    seal_record_set = Some(sealed_records.iter().copied().collect());
                 }
             }
-            DomainControlOp::AdvanceParentAnchor { seal_prev_phase } => {
-                if *seal_prev_phase {
+            DomainControlOp::AdvanceParentAnchor {
+                seal_prev_phase,
+                sealed_records,
+            } => {
+                if *seal_prev_phase || seal_old {
                     seal_old = true;
+                    seal_record_set = Some(sealed_records.iter().copied().collect());
                 }
             }
             DomainControlOp::SetGroupMember {
@@ -694,16 +904,236 @@ impl DomainState {
             DomainControlOp::RevokeWriteGrant { grant_id } => {
                 self.write_grants.remove(grant_id);
             }
+            DomainControlOp::SetDesignatedSuccessor { successor } => {
+                if let Some(dev) = successor {
+                    if dev.user == self.current_owner || !next_members.contains_key(&dev.user) {
+                        return Err(KernelError::TakeoverUnauthorized);
+                    }
+                    let succ_user = users.get(&dev.user).ok_or(KernelError::UnknownUser)?;
+                    if !succ_user.is_device_active(dev.device) {
+                        return Err(KernelError::DeviceRetired);
+                    }
+                }
+                next_designated = *successor;
+            }
+            DomainControlOp::AuthorizeChildTakeover {
+                child_domain,
+                target_owner_epoch,
+                base_control,
+                successor,
+            } => {
+                // Must be a root parent domain; enforces single-seat uniqueness per (child_domain, target_owner_epoch).
+                if self.genesis.parent_domain.is_some() || *child_domain == self.genesis.domain {
+                    return Err(KernelError::ParentDomainInvalid);
+                }
+                if *target_owner_epoch == 0 {
+                    return Err(KernelError::InvalidControlChain);
+                }
+                if self
+                    .child_takeover_grants
+                    .contains_key(&(*child_domain, *target_owner_epoch))
+                {
+                    return Err(KernelError::TakeoverAlreadyAuthorized);
+                }
+                if !next_members.contains_key(&successor.user) {
+                    return Err(KernelError::TakeoverUnauthorized);
+                }
+                let succ_user = users.get(&successor.user).ok_or(KernelError::UnknownUser)?;
+                if !succ_user.is_device_active(successor.device) {
+                    return Err(KernelError::DeviceRetired);
+                }
+                self.child_takeover_grants.insert(
+                    (*child_domain, *target_owner_epoch),
+                    ChildTakeoverGrant {
+                        grant_control_id: cid,
+                        base_control: *base_control,
+                        successor: *successor,
+                    },
+                );
+            }
+            DomainControlOp::SetDomainRoot { root_object } => {
+                self.domain_roots.insert(*root_object);
+            }
+        }
+
+        if let Some(dev) = next_designated
+            && !next_members.contains_key(&dev.user)
+        {
+            next_designated = None;
         }
 
         if seal_old {
-            self.sealed_phases.insert(self.head);
+            self.sealed_phases
+                .insert(self.head, seal_record_set.unwrap_or_default());
         }
         let next_idx = self.control_records.len();
         self.members = next_members;
         self.locked_parent_anchor = next_anchor;
+        self.designated_successor = next_designated;
         self.head = cid;
         self.members_by_control.insert(cid, self.members.clone());
+        self.parent_anchor_by_control
+            .insert(cid, self.locked_parent_anchor);
+        self.epoch_by_control.insert(cid, self.owner_epoch);
+        self.designated_successor_by_control
+            .insert(cid, self.designated_successor);
+        self.seq_by_control.insert(cid, next_idx);
+        self.control_records.push(record);
+        Ok(cid)
+    }
+
+    fn apply_claim_takeover(
+        &mut self,
+        record: DomainControlRecordV1,
+        cid: DomainControlId,
+        proof: TakeoverProof,
+        sealed_records: &CanonicalSet<RecordId>,
+        parent: Option<&DomainState>,
+    ) -> Result<DomainControlId, KernelError> {
+        if self.genesis.parent_domain.is_none() {
+            return Err(KernelError::ParentDomainInvalid);
+        }
+        let Some(parent_state) = parent else {
+            return Err(KernelError::MissingParentControlAnchor);
+        };
+        let Some(new_anchor) = record.parent_control_anchor else {
+            return Err(KernelError::ParentDomainInvalid);
+        };
+        let Some(base_cid) = record.prev else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let Some(&base_idx) = self.seq_by_control.get(&base_cid) else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let base_epoch = self.epoch_by_control.get(&base_cid).copied().unwrap_or(0);
+        if record.owner_epoch != base_epoch.saturating_add(1)
+            || record.owner_epoch <= self.owner_epoch
+            || record.seq != (base_idx as u64).saturating_add(1)
+        {
+            return Err(KernelError::InvalidControlChain);
+        }
+        let Some(base_anchor) = self
+            .parent_anchor_by_control
+            .get(&base_cid)
+            .copied()
+            .flatten()
+        else {
+            return Err(KernelError::ParentDomainInvalid);
+        };
+        let Some(base_members) = self.members_by_control.get(&base_cid).cloned() else {
+            return Err(KernelError::InvalidControlChain);
+        };
+        let Some(base_owner) = base_members
+            .iter()
+            .find_map(|(&u, &r)| (r == Role::Owner).then_some(u))
+        else {
+            return Err(KernelError::InvalidControlChain);
+        };
+
+        // Anti-hijack check 1: Old Owner MUST have lost continuous parent membership over (base_anchor, new_anchor].
+        let old_owner_still_ok =
+            parent_state.is_continuously_member_in_interval(base_owner, base_anchor, new_anchor)?;
+        if old_owner_still_ok {
+            return Err(KernelError::TakeoverOwnerStillActive);
+        }
+
+        // Anti-hijack check 2: Claiming successor MUST ALREADY be an existing child member at `base_cid`
+        // AND continuously a member of parent over `(base_anchor, new_anchor]`.
+        if !base_members.contains_key(&record.author.user) {
+            return Err(KernelError::TakeoverUnauthorized);
+        }
+        let successor_parent_ok = parent_state.is_continuously_member_in_interval(
+            record.author.user,
+            base_anchor,
+            new_anchor,
+        )?;
+        if !successor_parent_ok {
+            return Err(KernelError::TakeoverUnauthorized);
+        }
+
+        // Single-seat exact `DeviceRef` proof verification.
+        match proof {
+            TakeoverProof::DesignatedSuccessor => {
+                let expected = self
+                    .designated_successor_by_control
+                    .get(&base_cid)
+                    .copied()
+                    .flatten();
+                if expected != Some(record.author) {
+                    return Err(KernelError::TakeoverUnauthorized);
+                }
+            }
+            TakeoverProof::ParentArbitration {
+                parent_grant_control,
+            } => {
+                let Some(grant) = parent_state
+                    .child_takeover_grants
+                    .get(&(self.genesis.domain, record.owner_epoch))
+                else {
+                    return Err(KernelError::TakeoverUnauthorized);
+                };
+                if grant.grant_control_id != parent_grant_control
+                    || grant.base_control != base_cid
+                    || grant.successor != record.author
+                {
+                    return Err(KernelError::TakeoverUnauthorized);
+                }
+                let Some(&grant_seq) = parent_state.seq_by_control.get(&parent_grant_control)
+                else {
+                    return Err(KernelError::MissingParentControlAnchor);
+                };
+                let Some(&anchor_seq) = parent_state.seq_by_control.get(&new_anchor) else {
+                    return Err(KernelError::MissingParentControlAnchor);
+                };
+                if grant_seq > anchor_seq {
+                    return Err(KernelError::TakeoverUnauthorized);
+                }
+            }
+        }
+
+        // Deterministically truncate any unsynced old-epoch orphan suffix after `base_cid`
+        // (sealing orphaned phases as empty so orphaned writes are ClosedPhase across all nodes).
+        if base_idx + 1 < self.control_records.len() {
+            for orphan in &self.control_records[base_idx + 1..] {
+                let ocid = orphan.control_id();
+                self.seq_by_control.remove(&ocid);
+                self.sealed_phases.insert(ocid, BTreeSet::new());
+            }
+            self.control_records.truncate(base_idx + 1);
+        }
+
+        // Seal `base_cid` with the explicit `HistorySeal` record set.
+        self.sealed_phases
+            .insert(base_cid, sealed_records.iter().copied().collect());
+
+        // Compute surviving members: strip old owner and anyone not continuously in parent over (base_anchor, new_anchor].
+        let mut next_members = BTreeMap::new();
+        for (u, role) in base_members {
+            if parent_state.is_continuously_member_in_interval(u, base_anchor, new_anchor)? {
+                let mapped = if u == record.author.user {
+                    Role::Owner
+                } else if role == Role::Owner {
+                    Role::Editor
+                } else {
+                    role
+                };
+                next_members.insert(u, mapped);
+            }
+        }
+        next_members.insert(record.author.user, Role::Owner);
+
+        let next_idx = self.control_records.len();
+        self.current_owner = record.author.user;
+        self.owner_epoch = record.owner_epoch;
+        self.frozen = false;
+        self.designated_successor = None;
+        self.locked_parent_anchor = Some(new_anchor);
+        self.members = next_members;
+        self.head = cid;
+        self.members_by_control.insert(cid, self.members.clone());
+        self.parent_anchor_by_control.insert(cid, Some(new_anchor));
+        self.epoch_by_control.insert(cid, self.owner_epoch);
+        self.designated_successor_by_control.insert(cid, None);
         self.seq_by_control.insert(cid, next_idx);
         self.control_records.push(record);
         Ok(cid)

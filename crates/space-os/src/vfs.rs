@@ -150,13 +150,13 @@ impl ProcessNamespace {
         &self,
         path: &VfsPath,
         target_subkey: SubkeyClaimV1,
-        observed: Vec<RecordId>,
+        target_parents: Vec<RecordId>,
         op: LogMutationOp,
         attachments: Vec<RetentionRef>,
     ) -> Result<RecordId, VfsError> {
         self.check_epoch_and_cap(VfsCapability::Write)?;
         self.vfs
-            .mutate_log(path, target_subkey, observed, op, attachments)
+            .mutate_log(path, target_subkey, target_parents, op, attachments)
             .await
     }
 
@@ -508,8 +508,13 @@ impl SpaceVfs {
                     .map_err(Self::map_err)?;
                 let parents =
                     CanonicalSet::new(tips_page.items.into_iter().map(|s| s.record_id).collect());
+                let effective_compression = if existing.flags.is_no_compress() {
+                    BlobCompressionPolicy::Off
+                } else {
+                    compression
+                };
                 let (payload, retained) = self
-                    .encode_file_payload(existing.domain, data, compression)
+                    .encode_file_payload(existing.domain, data, effective_compression)
                     .await?;
                 let rid = self
                     .fabric
@@ -528,8 +533,13 @@ impl SpaceVfs {
             Err(VfsError::NotFound) => {
                 let (parent, name) = self.resolve_parent(path).await?;
                 let user = self.fabric.local_user().await.map_err(Self::map_err)?;
+                let effective_compression = if flags.is_no_compress() {
+                    BlobCompressionPolicy::Off
+                } else {
+                    compression
+                };
                 let (payload, retained) = self
-                    .encode_file_payload(parent.domain, data, compression)
+                    .encode_file_payload(parent.domain, data, effective_compression)
                     .await?;
                 let file_type =
                     TypeId::new(TYPE_CORE_FILE).map_err(|e| VfsError::Backend(e.to_string()))?;
@@ -672,7 +682,6 @@ impl SpaceVfs {
         };
         let op = DirOpV1::RenameEntry {
             entry_subkey: entry.entry_subkey,
-            observed: entry.active_records.clone(),
             name: new_name.to_owned(),
         };
         let retained = CanonicalSet::new(vec![RetentionRef::Object {
@@ -699,7 +708,6 @@ impl SpaceVfs {
         };
         let op = DirOpV1::RemoveEntry {
             entry_subkey: entry.entry_subkey,
-            observed: entry.active_records.clone(),
         };
         // Empty retained_refs O(1)-supersedes target object ref under RefScope::Subkey(entry_subkey)!
         self.fabric
@@ -798,7 +806,7 @@ impl SpaceVfs {
         &self,
         path: &VfsPath,
         target_subkey: SubkeyClaimV1,
-        observed: Vec<RecordId>,
+        target_parents: Vec<RecordId>,
         op: LogMutationOp,
         attachments: Vec<RetentionRef>,
     ) -> Result<RecordId, VfsError> {
@@ -806,17 +814,13 @@ impl SpaceVfs {
         if stat.kind != NodeKind::AppendLog {
             return Err(VfsError::Unsupported);
         }
-        let obs_set = CanonicalSet::new(observed);
-        let payload = LogPayloadV1::MutateEvent {
-            target_subkey,
-            observed: obs_set.clone(),
-            op,
-        };
+        let parents = CanonicalSet::new(target_parents);
+        let payload = LogPayloadV1::MutateEvent { target_subkey, op };
         self.fabric
             .append_record(AppendRecordRequest {
                 domain: stat.domain,
                 object: stat.object,
-                parents: obs_set,
+                parents,
                 subkey: Some(target_subkey),
                 payload: RecordPayloadV1::Inline(payload.to_canonical_bytes()),
                 retained_refs: CanonicalSet::new(attachments),
